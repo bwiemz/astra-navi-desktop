@@ -2,6 +2,14 @@ import { withoutUnseen } from "./unseen.ts";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import {
+  AntiCheatBoundaryGuard,
+  classifyProtectedGame,
+  type AntiCheatComplianceReport,
+  type Core0AffinityController,
+  type GameModeHudRouteState,
+  type GameModeHudRouter,
+} from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { HerStore } from "./store.ts";
@@ -86,6 +94,12 @@ export interface GameWatchOptions {
   store?: HerStore;
   /** Optional cross-platform adapter providing OS fullscreen game / VRAM detection. */
   adapter?: PlatformAdapter;
+  /** Optional shared Anti-Cheat Safe Game Mode boundary guard (created automatically if omitted). */
+  antiCheatGuard?: AntiCheatBoundaryGuard;
+  /** Optional Monitor-2 / Mobile Station HUD router shifted automatically while a game runs. */
+  hudRouter?: GameModeHudRouter;
+  /** Optional opt-in Core-0 background helper affinity/priority pinning controller. */
+  corePinning?: Core0AffinityController;
   /** Asks which game has the card. Replaced in tests. */
   look?: () => Promise<string | null>;
   now?: () => Date;
@@ -103,6 +117,7 @@ interface Sighting {
 
 export class GameWatch {
   private readonly options: GameWatchOptions;
+  private readonly guard: AntiCheatBoundaryGuard;
   private sessions: PlaySession[] = [];
   private playing: { game: string; since: Date; lastSeen: Date } | null = null;
   /** A game that has turned up but is not yet believed. */
@@ -119,6 +134,28 @@ export class GameWatch {
 
   constructor(options: GameWatchOptions) {
     this.options = options;
+    this.guard =
+      options.antiCheatGuard ?? new AntiCheatBoundaryGuard({ now: options.now });
+  }
+
+  /** Returns the Anti-Cheat Safe Game Mode boundary guard managed by this watcher. */
+  antiCheatGuard(): AntiCheatBoundaryGuard {
+    return this.guard;
+  }
+
+  /** True while virtual-HID synthesis is hard-locked due to an active fullscreen or protected game. */
+  isVirtualHidLocked(): boolean {
+    return this.guard.isVirtualHidLocked();
+  }
+
+  /** Verifiable anti-cheat boundary compliance report (0 memory reads, 0 DLL injection, HID lock state). */
+  complianceReport(env?: Record<string, string | undefined>): AntiCheatComplianceReport {
+    return this.guard.verifyCompliance(env);
+  }
+
+  /** Current Monitor-2 / Mobile Station HUD routing state, when a `hudRouter` is attached. */
+  hudRoute(): GameModeHudRouteState | null {
+    return this.options.hudRouter?.currentState() ?? null;
   }
 
   private now(): Date {
@@ -148,6 +185,9 @@ export class GameWatch {
     }
     this.arriving = null;
     this.missing = 0;
+    this.guard.exitGame();
+    this.options.hudRouter?.setGameState(false);
+    await this.options.corePinning?.restoreAll().catch(() => undefined);
     await this.save();
   }
 
@@ -261,9 +301,20 @@ export class GameWatch {
   private take(game: string | null, at: Date): void {
     // Something on the card that is not the game being played: counted towards being believed.
     const other = game !== null && game !== this.playing?.game ? game : null;
-    if (other === null) this.arriving = null;
-    else if (this.arriving?.game === other) this.arriving.looks += 1;
-    else this.arriving = { game: other, looks: this.firstLook ? LOOKS_TO_BELIEVE : 1, firstAt: at };
+    if (other === null) {
+      this.arriving = null;
+      if (!this.playing && this.guard.isVirtualHidLocked()) {
+        this.guard.exitGame();
+      }
+    } else if (this.arriving?.game === other) {
+      this.arriving.looks += 1;
+    } else {
+      this.arriving = { game: other, looks: this.firstLook ? LOOKS_TO_BELIEVE : 1, firstAt: at };
+      // Known kernel/competitive anti-cheat processes lock virtual HID immediately on first sighting.
+      if (!this.playing && classifyProtectedGame(other).protected) {
+        this.guard.enterGame(other, { fullscreen: true });
+      }
+    }
     this.firstLook = false;
 
     if (this.playing) {
@@ -281,6 +332,9 @@ export class GameWatch {
       this.playing = null;
       this.missing = 0;
       const minutes = Math.round((ended.lastSeen.getTime() - ended.since.getTime()) / 60_000);
+      this.guard.exitGame();
+      this.options.hudRouter?.setGameState(false);
+      void this.options.corePinning?.restoreAll().catch(() => undefined);
       void this.save();
       this.tell(() => this.options.onEnded?.(ended.game, minutes));
     }
@@ -290,6 +344,9 @@ export class GameWatch {
     this.playing = { game: started, since: this.arriving.firstAt, lastSeen: at };
     this.arriving = null;
     this.missing = 0;
+    this.guard.enterGame(started, { fullscreen: true });
+    this.options.hudRouter?.setGameState(true, { gameName: started, fullscreen: true });
+    void this.options.corePinning?.pinAllOwnedHelpers().catch(() => undefined);
     void this.save();
     this.tell(() => this.options.onStarted?.(started));
   }

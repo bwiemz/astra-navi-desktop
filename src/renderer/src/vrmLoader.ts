@@ -38,8 +38,8 @@ export interface LoadedVrmRig {
   setBoneLocalRotation(boneName: string, rotation: Quaternion): void;
   /** Resets every humanoid bone (including legs, hands, fingers, and hips position) back to its rest pose. */
   resetAllHumanoidBones(): void;
-  /** Advances spring-bone physics chains (`VRMC_springBone`) by `dt` seconds. */
-  stepSpringBones(dt: number): void;
+  /** Advances spring-bone physics chains (`VRMC_springBone`) by `dt` seconds with optional external wind force. */
+  stepSpringBones(dt: number, externalForce?: readonly [number, number, number]): void;
   /** Applies custom outline / specular / rim toon overrides cleanly. */
   applyShaderPreset(preset: {
     specularScale?: number;
@@ -504,26 +504,39 @@ export async function loadVrmIntoScene(
 
     const solver = new VerletSpringSolver(doc.springs, readNodePos);
 
-    const stepSpringBones = (dt: number): void => {
+    const stepSpringBones = (
+      dt: number,
+      externalForce: readonly [number, number, number] = [0, 0, 0],
+    ): void => {
       if (solver.chains.length === 0) return;
       for (const tn of nodeTransforms) tn.computeWorldMatrix(true);
-      solver.step(dt, readNodePos, (nodeIdx, headPos, tailPos) => {
-        const tn = nodeTransforms[nodeIdx];
-        if (!tn) return;
-        const dx = tailPos[0] - headPos[0];
-        const dy = tailPos[1] - headPos[1];
-        const dz = tailPos[2] - headPos[2];
-        const dir = new Vector3(dx, dy, dz);
-        if (!Number.isFinite(dir.x) || !Number.isFinite(dir.y) || !Number.isFinite(dir.z) || dir.lengthSquared() < 1e-8) {
-          return;
-        }
-        dir.normalize();
-        const rest = restLocalRotations.get(nodeIdx) ?? Quaternion.Identity();
-        // Subtle aim deflection around Y/X derived from spring tail displacement.
-        const tiltX = Math.max(-0.6, Math.min(0.6, dir.z * 0.45));
-        const tiltZ = Math.max(-0.6, Math.min(0.6, -dir.x * 0.45));
-        tn.rotationQuaternion = rest.multiply(Quaternion.RotationYawPitchRoll(0, tiltX, tiltZ));
-      });
+      solver.step(
+        dt,
+        readNodePos,
+        (nodeIdx, headPos, tailPos) => {
+          const tn = nodeTransforms[nodeIdx];
+          if (!tn) return;
+          const dx = tailPos[0] - headPos[0];
+          const dy = tailPos[1] - headPos[1];
+          const dz = tailPos[2] - headPos[2];
+          const dir = new Vector3(dx, dy, dz);
+          if (
+            !Number.isFinite(dir.x) ||
+            !Number.isFinite(dir.y) ||
+            !Number.isFinite(dir.z) ||
+            dir.lengthSquared() < 1e-8
+          ) {
+            return;
+          }
+          dir.normalize();
+          const rest = restLocalRotations.get(nodeIdx) ?? Quaternion.Identity();
+          // Subtle aim deflection around Y/X derived from spring tail displacement.
+          const tiltX = Math.max(-0.6, Math.min(0.6, dir.z * 0.45));
+          const tiltZ = Math.max(-0.6, Math.min(0.6, -dir.x * 0.45));
+          tn.rotationQuaternion = rest.multiply(Quaternion.RotationYawPitchRoll(0, tiltX, tiltZ));
+        },
+        externalForce,
+      );
     };
 
     const applyShaderPreset = (preset: {

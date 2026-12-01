@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { AntiCheatBoundaryError, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 
 /** Locates the compiled Rust `linux-hands` binary when built locally or bundled alongside `hands/`. */
@@ -111,11 +112,15 @@ export class SeveralControls extends HandsRefusal {
   }
 }
 
+export { AntiCheatBoundaryError };
+
 export interface HandsOptions {
   /** Full path of hands.py. */
   script: string;
   /** Optional cross-platform adapter delegating accessibility and input injection. */
   adapter?: PlatformAdapter;
+  /** Optional Anti-Cheat Safe Game Mode guard hard-locking virtual HID while protected games run. */
+  antiCheatGuard?: AntiCheatBoundaryGuard;
   /** The Python to run it with. The desktop's own, since that is where the accessibility bindings live. */
   python?: string;
   /** Put the helper away after this long without a request. */
@@ -211,9 +216,37 @@ export class Hands {
   private disposed = false;
   /** The helper has switched the desktop's accessibility on and not yet off again. */
   private switchOn = false;
+  private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
+  private unsubAntiCheat: (() => void) | null = null;
 
   constructor(options: HandsOptions) {
     this.options = options;
+    if (options.antiCheatGuard) {
+      this.setAntiCheatGuard(options.antiCheatGuard);
+    }
+  }
+
+  /** Attaches or clears the Anti-Cheat Safe Game Mode virtual-HID lock guard. */
+  setAntiCheatGuard(guard: AntiCheatBoundaryGuard | null): void {
+    this.unsubAntiCheat?.();
+    this.unsubAntiCheat = null;
+    this.antiCheatGuard = guard;
+    if (guard) {
+      this.unsubAntiCheat = guard.onLockChange((locked) => {
+        if (locked) {
+          // Immediately release any active virtual-HID helper device when a protected game starts.
+          void this.rest().catch(() => undefined);
+        }
+      });
+      if (guard.isVirtualHidLocked()) {
+        void this.rest().catch(() => undefined);
+      }
+    }
+  }
+
+  /** True when the Anti-Cheat Safe Game Mode hard virtual-HID lock is currently engaged. */
+  isVirtualHidLocked(): boolean {
+    return this.antiCheatGuard?.isVirtualHidLocked() ?? false;
   }
 
   private rehearsing(): boolean {
@@ -350,6 +383,13 @@ export class Hands {
   }
 
   async abilities(): Promise<HandsAbilities> {
+    if (this.antiCheatGuard?.isVirtualHidLocked()) {
+      return {
+        controls: false,
+        controlsProblem: "Anti-Cheat Safe Game Mode virtual-HID lock is active.",
+        input: false,
+      };
+    }
     if (this.options.adapter) {
       return this.options.adapter.abilities
         ? this.options.adapter.abilities()
@@ -385,6 +425,7 @@ export class Hands {
     target: { pid: number; title: string },
     control: { name?: string; which?: number },
   ): Promise<{ kind: string; name: string; on?: boolean }> {
+    this.antiCheatGuard?.assertVirtualHidAllowed("press", target.title);
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.press(target, control);
     }
@@ -403,6 +444,7 @@ export class Hands {
     control: { name?: string; which?: number },
     text: string,
   ): Promise<{ field: string; now: string }> {
+    this.antiCheatGuard?.assertVirtualHidAllowed("fill", target.title);
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.fill(target, control, text);
     }
@@ -419,6 +461,7 @@ export class Hands {
     y: number,
     click?: { button: "left" | "right" | "middle"; clicks: number },
   ): Promise<void> {
+    this.antiCheatGuard?.assertVirtualHidAllowed("pointer");
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.pointer(x, y, click);
       return;
@@ -428,6 +471,7 @@ export class Hands {
 
   /** Turns the wheel under the pointer; positive scrolls down. */
   async scroll(notches: number): Promise<void> {
+    this.antiCheatGuard?.assertVirtualHidAllowed("scroll");
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.scroll(notches);
       return;
@@ -437,6 +481,7 @@ export class Hands {
 
   /** Presses one key or combination ("ctrl", "s"), a number of times. */
   async keys(combo: readonly string[], times = 1): Promise<void> {
+    this.antiCheatGuard?.assertVirtualHidAllowed("keys");
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.keys(combo, times);
       return;
@@ -502,6 +547,9 @@ export class Hands {
   }
 
   async dispose(): Promise<void> {
+    this.unsubAntiCheat?.();
+    this.unsubAntiCheat = null;
+    this.antiCheatGuard = null;
     this.windowListener = null;
     this.onFollowLost = null;
     await this.rest();

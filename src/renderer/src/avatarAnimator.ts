@@ -1,3 +1,7 @@
+import type {
+  MusicReactiveFrame,
+  TouchReactionEvent,
+} from "./spatialStage.ts";
 import {
   blendExpressiveGesture,
   evaluateGestureMotion,
@@ -17,8 +21,9 @@ import {
  * Standalone Procedural Animation, Clip Crossfader & Damped-Spring Look-At Controller.
  *
  * Designed without DOM/Babylon coupling so it can layer `.vrma` clips, breathing,
- * idle weight shifting, critically damped spring head/neck/eye look-at IK, and real-time
- * vocal expression cues cleanly in unit tests and inside `stage.ts`.
+ * idle weight shifting, 3-tier critically damped eye -> head -> spine look-at IK,
+ * tactile head-pat/poke reactions, music-reactive sway, and real-time vocal expression
+ * cues cleanly in unit tests and inside `stage.ts`.
  */
 
 export interface AvatarFramePose {
@@ -31,8 +36,12 @@ export interface AvatarFramePose {
   headPitchDeg: number;
   eyeYawDeg: number;
   eyePitchDeg: number;
+  spineYawDeg: number;
+  spinePitchDeg: number;
   eyebrowRaise: number;
   headTiltDeg: number;
+  musicSwayDeg: number;
+  touchSquishDeg: number;
   breathPhase: number;
 }
 
@@ -117,6 +126,12 @@ export class ProceduralAvatarController {
   private headPitch: SpringChannel = { value: 0, velocity: 0 };
   private eyeYaw: SpringChannel = { value: 0, velocity: 0 };
   private eyePitch: SpringChannel = { value: 0, velocity: 0 };
+  private spineYaw: SpringChannel = { value: 0, velocity: 0 };
+  private spinePitch: SpringChannel = { value: 0, velocity: 0 };
+
+  private touchSquish: SpringChannel = { value: 0, velocity: 0 };
+  private touchExpr: { name: string; weight: number; remainingSec: number } | null = null;
+  private musicFrame: MusicReactiveFrame | null = null;
 
   private gestureKind: Gesture | null = null;
   private gestureElapsedSec = 0;
@@ -139,6 +154,8 @@ export class ProceduralAvatarController {
   readonly maxHeadPitchDeg = 24;
   readonly maxEyeYawDeg = 16;
   readonly maxEyePitchDeg = 12;
+  readonly maxSpineYawDeg = 14;
+  readonly maxSpinePitchDeg = 10;
 
   playClip(clip: VrmaClip, options: { fadeSec?: number; loop?: boolean } = {}): void {
     const fadeSec = Math.max(0, options.fadeSec ?? 0.25);
@@ -167,10 +184,36 @@ export class ProceduralAvatarController {
     this.targetPitchDeg = Number.isFinite(pitchDeg) ? clamp(pitchDeg, -45, 45) : 0;
   }
 
+  /** Sets cursor look target from normalized screen coordinates `[-1, 1]`. */
+  setCursorTarget(normX: number, normY: number): void {
+    const nx = Number.isFinite(normX) ? clamp(normX, -1, 1) : 0;
+    const ny = Number.isFinite(normY) ? clamp(normY, -1, 1) : 0;
+    this.setLookTarget(nx * 42, ny * 26);
+  }
+
   triggerGesture(kind: Gesture): void {
     this.gestureKind = kind;
     this.gestureElapsedSec = 0;
     this.gestureDurationSec = GESTURES[kind];
+  }
+
+  /** Applies a tactile head-pat or poke reaction impulse with damped head squish & expression. */
+  applyTouchReaction(event: TouchReactionEvent): void {
+    this.triggerGesture(event.gesture);
+    this.touchSquish = {
+      value: clamp(this.touchSquish.value + event.headSquishDeg * 0.45, -14, 14),
+      velocity: clamp(this.touchSquish.velocity + event.headSquishDeg * 5.5, -80, 80),
+    };
+    this.touchExpr = {
+      name: event.expression.name,
+      weight: clamp(event.expression.weight, 0, 1),
+      remainingSec: event.kind === "head-pat" ? 1.4 : 0.9,
+    };
+  }
+
+  /** Supplies the latest music-reactive sway/beat frame (or `null` to turn off). */
+  setMusicReactiveFrame(frame: MusicReactiveFrame | null): void {
+    this.musicFrame = frame && frame.active ? { ...frame } : null;
   }
 
   setExpressiveCue(
@@ -213,27 +256,38 @@ export class ProceduralAvatarController {
       this.fadeOutOnly = false;
     }
 
+    // 3-tier layered gaze chain: independent eyes lead fastest (omega=28),
+    // head/neck follow behind (omega=9.5), and spine/chest trail smoothly (omega=4.2).
+    const eyeGoalYaw = clamp(
+      this.targetYawDeg - this.headYaw.value * 0.65,
+      -this.maxEyeYawDeg,
+      this.maxEyeYawDeg,
+    );
+    const eyeGoalPitch = clamp(
+      this.targetPitchDeg - this.headPitch.value * 0.65,
+      -this.maxEyePitchDeg,
+      this.maxEyePitchDeg,
+    );
     const headGoalYaw = clamp(this.targetYawDeg * 0.72, -this.maxHeadYawDeg, this.maxHeadYawDeg);
     const headGoalPitch = clamp(
       this.targetPitchDeg * 0.7,
       -this.maxHeadPitchDeg,
       this.maxHeadPitchDeg,
     );
-    const eyeGoalYaw = clamp(
-      this.targetYawDeg - headGoalYaw * 0.65,
-      -this.maxEyeYawDeg,
-      this.maxEyeYawDeg,
-    );
-    const eyeGoalPitch = clamp(
-      this.targetPitchDeg - headGoalPitch * 0.65,
-      -this.maxEyePitchDeg,
-      this.maxEyePitchDeg,
+    const spineGoalYaw = clamp(this.headYaw.value * 0.36, -this.maxSpineYawDeg, this.maxSpineYawDeg);
+    const spineGoalPitch = clamp(
+      this.headPitch.value * 0.28,
+      -this.maxSpinePitchDeg,
+      this.maxSpinePitchDeg,
     );
 
+    this.eyeYaw = stepDampedSpring(this.eyeYaw, eyeGoalYaw, 28, dt);
+    this.eyePitch = stepDampedSpring(this.eyePitch, eyeGoalPitch, 28, dt);
     this.headYaw = stepDampedSpring(this.headYaw, headGoalYaw, 9.5, dt);
     this.headPitch = stepDampedSpring(this.headPitch, headGoalPitch, 9.5, dt);
-    this.eyeYaw = stepDampedSpring(this.eyeYaw, eyeGoalYaw, 22, dt);
-    this.eyePitch = stepDampedSpring(this.eyePitch, eyeGoalPitch, 22, dt);
+    this.spineYaw = stepDampedSpring(this.spineYaw, spineGoalYaw, 4.2, dt);
+    this.spinePitch = stepDampedSpring(this.spinePitch, spineGoalPitch, 4.2, dt);
+    this.touchSquish = stepDampedSpring(this.touchSquish, 0, 10, dt);
 
     let gestureSample = evaluateGestureMotion("nod", 0);
     if (this.gestureKind) {
@@ -247,29 +301,56 @@ export class ProceduralAvatarController {
     }
     const blendedCue = blendExpressiveGesture(gestureSample, this.cue);
 
+    const music = this.musicFrame;
+    const musicYaw = music ? music.swayYawDeg : 0;
+    const musicRoll = music ? music.swayRollDeg : 0;
+    const musicBounceY = music ? music.bounceOffsetY : 0;
+    const musicNod = music ? music.headNodDeg : 0;
+
     const energy = blendedCue.postureEnergy;
     const breathPhase = this.elapsedSec * 1.45 * (0.85 + 0.15 * energy);
     const breathSin = Math.sin(breathPhase);
     const weightShiftX = Math.sin(this.elapsedSec * 0.42) * 0.014 * energy;
-    const weightShiftY = Math.abs(Math.sin(breathPhase * 0.5)) * 0.006 * energy;
+    const weightShiftY = Math.abs(Math.sin(breathPhase * 0.5)) * 0.006 * energy + musicBounceY;
+    const eyeQuat = eulerDegToQuat(this.eyePitch.value, this.eyeYaw.value, 0);
 
     const boneRotations: Record<string, QuatTuple> = {
-      hips: eulerDegToQuat(0, Math.sin(this.elapsedSec * 0.42) * 1.8, 0),
-      spine: eulerDegToQuat(breathSin * 1.6, this.headYaw.value * 0.18, 0),
-      chest: eulerDegToQuat(breathSin * 2.1, this.headYaw.value * 0.16, 0),
+      hips: eulerDegToQuat(0, Math.sin(this.elapsedSec * 0.42) * 1.8 + musicYaw * 0.35, musicRoll * 0.35),
+      spine: eulerDegToQuat(
+        breathSin * 1.6 + this.spinePitch.value * 0.5,
+        this.spineYaw.value * 0.55 + musicYaw * 0.5,
+        musicRoll * 0.45,
+      ),
+      chest: eulerDegToQuat(
+        breathSin * 2.1 + this.spinePitch.value * 0.5,
+        this.spineYaw.value * 0.45 + musicYaw * 0.45,
+        musicRoll * 0.4,
+      ),
       neck: eulerDegToQuat(
-        this.headPitch.value * 0.35 + blendedCue.nod * 6,
+        this.headPitch.value * 0.35 + blendedCue.nod * 6 + this.touchSquish.value * 0.35 + musicNod * 0.35,
         this.headYaw.value * 0.35,
-        blendedCue.headTiltDeg * 0.35,
+        blendedCue.headTiltDeg * 0.35 + this.touchSquish.value * 0.25,
       ),
       head: eulerDegToQuat(
-        this.headPitch.value * 0.65 + blendedCue.nod * 10,
+        this.headPitch.value * 0.65 + blendedCue.nod * 10 + this.touchSquish.value * 0.65 + musicNod * 0.65,
         this.headYaw.value * 0.65 + blendedCue.shake * 14,
-        blendedCue.headTiltDeg * 0.65,
+        blendedCue.headTiltDeg * 0.65 + this.touchSquish.value * 0.4 + musicRoll * 0.3,
       ),
+      leftEye: eyeQuat,
+      rightEye: eyeQuat,
     };
     const hipsOffset: Vec3Tuple = [weightShiftX, weightShiftY, 0];
     const expressions: Record<string, number> = {};
+
+    if (this.touchExpr) {
+      this.touchExpr.remainingSec -= dt;
+      if (this.touchExpr.remainingSec <= 0) {
+        this.touchExpr = null;
+      } else {
+        const fade = clamp(this.touchExpr.remainingSec / 0.45, 0, 1);
+        expressions[this.touchExpr.name] = Number((this.touchExpr.weight * fade).toFixed(3));
+      }
+    }
 
     const sampleA = this.activeClip
       ? sampleVrmaClip(this.activeClip.clip, this.activeClip.timeSec, this.activeClip.loop)
@@ -301,7 +382,8 @@ export class ProceduralAvatarController {
       }
       for (const [k, v] of Object.entries(sampleA.expressions)) {
         const prevV = sampleP?.expressions[k] ?? 0;
-        expressions[k] = sampleP ? prevV * (1 - fadeProgress) + v * fadeProgress : v;
+        const blended = sampleP ? prevV * (1 - fadeProgress) + v * fadeProgress : v;
+        expressions[k] = Math.max(expressions[k] ?? 0, blended);
       }
     } else if (sampleP && this.fadeOutOnly) {
       clipBlendWeight = 1 - fadeProgress;
@@ -316,7 +398,7 @@ export class ProceduralAvatarController {
         hipsOffset[2] += sampleP.hipsTranslation[2] * w;
       }
       for (const [k, v] of Object.entries(sampleP.expressions)) {
-        expressions[k] = v * (1 - fadeProgress);
+        expressions[k] = Math.max(expressions[k] ?? 0, v * (1 - fadeProgress));
       }
     } else if (completedFadeOutClip) {
       // Explicitly reset every bone (legs, hands, fingers) & expression touched by the clip back to rest pose.
@@ -326,7 +408,9 @@ export class ProceduralAvatarController {
         }
       }
       for (const expr of Object.keys(completedFadeOutClip.clip.expressions)) {
-        expressions[expr] = 0;
+        if (!(expr in expressions)) {
+          expressions[expr] = 0;
+        }
       }
     }
 
@@ -344,8 +428,16 @@ export class ProceduralAvatarController {
       eyePitchDeg: Number(
         clamp(this.eyePitch.value, -this.maxEyePitchDeg, this.maxEyePitchDeg).toFixed(2),
       ),
+      spineYawDeg: Number(
+        clamp(this.spineYaw.value, -this.maxSpineYawDeg, this.maxSpineYawDeg).toFixed(2),
+      ),
+      spinePitchDeg: Number(
+        clamp(this.spinePitch.value, -this.maxSpinePitchDeg, this.maxSpinePitchDeg).toFixed(2),
+      ),
       eyebrowRaise: blendedCue.eyebrowRaise,
       headTiltDeg: blendedCue.headTiltDeg,
+      musicSwayDeg: Number(musicYaw.toFixed(2)),
+      touchSquishDeg: Number(this.touchSquish.value.toFixed(2)),
       breathPhase,
     };
   }

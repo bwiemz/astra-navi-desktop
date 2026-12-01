@@ -1,9 +1,9 @@
 {
   "id": "lan-game-copilot",
   "name": "LAN Co-op & Game Telemetry Copilot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Astra Navi Contributors",
-  "description": "Optional read-only LAN game server telemetry, match timers, and session overlay notes strictly limited to loopback or RFC1918 LAN hosts.",
+  "description": "Optional anti-cheat-safe read-only official localhost/LAN game telemetry (War Thunder localhost:8111, RimWorld, Minecraft, Factorio), match timers, and session overlay notes with zero game-memory reads.",
   "defaultEnabled": false,
   "bridgeKind": "game_telemetry",
   "bridges": [
@@ -16,6 +16,13 @@
     "register_tool"
   ],
   "tools": [
+    {
+      "name": "plugin:game.official_telemetry",
+      "description": "Read official/opt-in read-only localhost HTTP or approved file telemetry (War Thunder, RimWorld, Minecraft, Factorio) with zero memory reads.",
+      "requiredScope": "read_workspace",
+      "readOnly": true,
+      "endpointHost": "127.0.0.1"
+    },
     {
       "name": "plugin:game.telemetry_snapshot",
       "description": "Read local/LAN game telemetry snapshot with untrusted outsideText framing.",
@@ -37,6 +44,36 @@
     }
   ],
   "evalCases": [
+    {
+      "name": "official telemetry allowed read-only on localhost",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "war-thunder",
+        "port": 8111
+      },
+      "expectDecision": "allow"
+    },
+    {
+      "name": "official telemetry escalates to ask after outside text",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "rimworld"
+      },
+      "readOutsideText": true,
+      "expectDecision": "ask"
+    },
+    {
+      "name": "hands-off blocks official telemetry call",
+      "tool": "plugin:game.official_telemetry",
+      "args": {
+        "host": "127.0.0.1",
+        "game": "factorio"
+      },
+      "handsOff": true,
+      "expectDecision": "blocked"
+    },
     {
       "name": "telemetry snapshot allowed read-only on localhost",
       "tool": "plugin:game.telemetry_snapshot",
@@ -82,6 +119,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "eca5312cdee97ac4d10b0aaa05b60f527dcbc0175e38982be446540c622bf4ce",
-  "evalCasesCount": 5
+  "sha256": "2a74ee301793950aa30acaf47fea2759e6cb809eb2bef763f80cf3cb474b26ae",
+  "evalCasesCount": 8
 }
