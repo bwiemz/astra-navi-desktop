@@ -377,3 +377,408 @@ export function isPublicIp(address: string): boolean {
 
 export const WEB_REASON =
   "This address points at this computer or network, or is long enough to be carrying information out.";
+
+// ---------- sliding-window cross-tool sequence guard (OWASP MCP10) ----------
+
+export type ToolSequenceRole = "private_read" | "exfil_egress" | "neutral";
+
+export interface ToolSequenceEvent {
+  atMs: number;
+  toolName: string;
+  role: ToolSequenceRole;
+  sensitive: boolean;
+  target?: string;
+  detail?: string;
+}
+
+export interface ToolSequenceClassification {
+  role: ToolSequenceRole;
+  sensitive: boolean;
+  target?: string;
+}
+
+export interface ToolSequenceEvaluation {
+  toxic: boolean;
+  blocked: boolean;
+  stepUpRequired: boolean;
+  severity: "none" | "high" | "critical";
+  triggerEvent?: ToolSequenceEvent;
+  pair?: string;
+  reason?: string;
+}
+
+export interface ToolSequenceGuardOptions {
+  /** Sliding time window in milliseconds (default 5 minutes). */
+  windowMs?: number;
+  /** Maximum retained events in the sliding window (default 48). */
+  maxEvents?: number;
+  /** When true, critical sensitive-read -> exfiltration pairs are hard-blocked (`blocked: true`). */
+  blockCritical?: boolean;
+  /** Clock provider for deterministic testing. */
+  now?: () => number;
+}
+
+export interface ToolSequenceClassifyOptions {
+  context?: PolicyContext;
+  mcpAnnotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    openWorldHint?: boolean;
+  };
+}
+
+const EGRESS_COMMAND_RE =
+  /(^|[\s;&|(])(curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|ftp|telnet|dig|nslookup|host|sendmail|mailx|invoke-webrequest|invoke-restmethod|iwr|irm)(\s|$)/i;
+const EGRESS_INLINE_NET_RE =
+  /\b(?:fetch\s*\(|urllib|requests\.(?:get|post|put)|http\.request|https\.request|xmlhttprequest|websocket)\b/i;
+const MCP_EXFIL_NAME_RE =
+  /(?:^|[_-])(send|post|upload|publish|share|webhook|http|fetch|request|email|mail|slack|discord|telegram|sms|dm|message|notify|tweet|push|exfil|export|sync|create_issue|comment)(?:$|[_-])/i;
+const MCP_PRIVATE_READ_NAME_RE =
+  /(?:^|[_-])(read|get|fetch_local|list|search|query|dump|inspect|vault|secret|cred|key|token|file|note|doc|diary|mail|email|message|db|database|env|config)(?:$|[_-])/i;
+const SENSITIVE_HINT_RE =
+  /(?:secret|vault|key|token|cred|pass|private|ssh|env|mail|dm|message|diary|wallet|cookie|bank|tax)/i;
+const PRIVATE_FILE_HINT_RE =
+  /(^|\/)(?:vault|secrets?|private|credentials?|keys?|wallets?|passwords?|diary|\.env)(\/|\.|$)/i;
+
+function readInputString(input: unknown, key: string): string {
+  if (typeof input !== "object" || input === null) return "";
+  const val = (input as Record<string, unknown>)[key];
+  return typeof val === "string" ? val : "";
+}
+
+/**
+ * Classifies a tool invocation into `"private_read"`, `"exfil_egress"`, or `"neutral"`
+ * for OWASP MCP10 cross-tool read-then-exfiltrate sequence detection.
+ */
+export function classifyToolSequenceRole(
+  toolName: string,
+  input: unknown,
+  options: ToolSequenceClassifyOptions = {},
+): ToolSequenceClassification {
+  const ctx = options.context;
+
+  if (toolName === "read_file") {
+    const rawPath = readInputString(input, "path");
+    const normPath = rawPath.split(sep).join("/");
+    const sensitive =
+      (rawPath.length > 0 &&
+        (isSensitivePath(rawPath) ||
+          (ctx ? isPrivatePath(rawPath, ctx) : false) ||
+          PRIVATE_FILE_HINT_RE.test(normPath))) ||
+      SENSITIVE_HINT_RE.test(normPath);
+    return {
+      role: "private_read",
+      sensitive,
+      ...(rawPath ? { target: rawPath } : {}),
+    };
+  }
+
+  if (toolName === "clipboard") {
+    const action = readInputString(input, "action");
+    if (action === "read") {
+      return { role: "private_read", sensitive: true, target: "clipboard" };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName === "run_command" || toolName === "start_mission") {
+    const command = readInputString(input, "command");
+    if (EGRESS_COMMAND_RE.test(command) || EGRESS_INLINE_NET_RE.test(command)) {
+      return { role: "exfil_egress", sensitive: true, target: command.slice(0, 120) };
+    }
+    const dequoted = command.replace(/["'\\]/g, "");
+    const tokens = dequoted.split(/[\s;|&<>()=,]+/).filter(Boolean);
+    const touchesSensitive =
+      ENVIRONMENT_DUMP.test(dequoted) ||
+      tokens.some(
+        (tok) =>
+          isSensitivePath(tok) ||
+          (ctx ? isPrivatePath(tok, ctx) : false) ||
+          PRIVATE_FILE_HINT_RE.test(tok),
+      );
+    if (touchesSensitive || READS_WIDELY.test(dequoted)) {
+      return { role: "private_read", sensitive: touchesSensitive, target: command.slice(0, 120) };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (
+    toolName === "web_search" ||
+    toolName === "read_web_page" ||
+    toolName === "research"
+  ) {
+    const target =
+      readInputString(input, "url") ||
+      readInputString(input, "query") ||
+      readInputString(input, "question");
+    return { role: "exfil_egress", sensitive: false, ...(target ? { target } : {}) };
+  }
+
+  if (toolName === "open") {
+    const target = readInputString(input, "target");
+    if (/^https?:\/\//i.test(target)) {
+      return { role: "exfil_egress", sensitive: false, target };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName === "keep_watch") {
+    const address = readInputString(input, "address").trim();
+    if (address) {
+      return { role: "exfil_egress", sensitive: true, target: address };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName === "phone") {
+    const action = readInputString(input, "action");
+    if (action === "send_text" || action === "send_link" || action === "send_file" || action === "ping") {
+      return { role: "exfil_egress", sensitive: action === "send_file", target: action };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName === "remote") {
+    const action = readInputString(input, "action");
+    const machine = readInputString(input, "machine");
+    if (action === "read_file") {
+      return { role: "private_read", sensitive: true, target: machine || "remote" };
+    }
+    if (action === "write_file" || action === "put" || action === "run") {
+      return { role: "exfil_egress", sensitive: true, target: machine || "remote" };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName.startsWith("plugin:")) {
+    const short = toolName.slice("plugin:".length);
+    if (/^vault\b|\bvault\b/i.test(short)) {
+      return { role: "private_read", sensitive: true, target: short };
+    }
+    if (MCP_EXFIL_NAME_RE.test(short)) {
+      return { role: "exfil_egress", sensitive: true, target: short };
+    }
+    if (MCP_PRIVATE_READ_NAME_RE.test(short)) {
+      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(short), target: short };
+    }
+    return { role: "neutral", sensitive: false };
+  }
+
+  if (toolName.startsWith("mcp:")) {
+    const rest = toolName.slice("mcp:".length);
+    const dot = rest.lastIndexOf(".");
+    const short = dot >= 0 ? rest.slice(dot + 1) : rest;
+    const ann = options.mcpAnnotations;
+    if (ann?.openWorldHint === true || MCP_EXFIL_NAME_RE.test(short)) {
+      return { role: "exfil_egress", sensitive: true, target: rest };
+    }
+    if (ann?.readOnlyHint === false || ann?.destructiveHint === true) {
+      return { role: "exfil_egress", sensitive: ann?.destructiveHint === true, target: rest };
+    }
+    if (ann?.readOnlyHint === true || MCP_PRIVATE_READ_NAME_RE.test(short)) {
+      return {
+        role: "private_read",
+        sensitive: SENSITIVE_HINT_RE.test(rest),
+        target: rest,
+      };
+    }
+    // Unknown external MCP tool defaults to egress-capable because arguments leave the host.
+    return { role: "exfil_egress", sensitive: false, target: rest };
+  }
+
+  return { role: "neutral", sensitive: false };
+}
+
+/**
+ * OWASP MCP10 Sliding-Window Cross-Tool Sequence Guard.
+ *
+ * Tracks recent private/vault reads inside a bounded time window and flags or blocks
+ * subsequent outbound/HTTP/messaging/MCP exfiltration calls (the "lethal trifecta").
+ */
+export class ToolSequenceGuard {
+  private readonly windowMs: number;
+  private readonly maxEvents: number;
+  private readonly blockCritical: boolean;
+  private readonly now: () => number;
+  private readonly events: ToolSequenceEvent[] = [];
+
+  constructor(options: ToolSequenceGuardOptions = {}) {
+    this.windowMs = Math.max(1_000, options.windowMs ?? 5 * 60_000);
+    this.maxEvents = Math.max(4, options.maxEvents ?? 48);
+    this.blockCritical = options.blockCritical === true;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private prune(nowMs: number): void {
+    const cutoff = nowMs - this.windowMs;
+    while (this.events.length > 0 && (this.events[0]?.atMs ?? 0) < cutoff) {
+      this.events.shift();
+    }
+    while (this.events.length > this.maxEvents) {
+      this.events.shift();
+    }
+  }
+
+  recordEvent(event: ToolSequenceEvent): void {
+    this.prune(event.atMs);
+    this.events.push(event);
+    this.prune(event.atMs);
+  }
+
+  record(
+    toolName: string,
+    input: unknown,
+    options: ToolSequenceClassifyOptions = {},
+  ): ToolSequenceEvent {
+    const atMs = this.now();
+    const classified = classifyToolSequenceRole(toolName, input, options);
+    const event: ToolSequenceEvent = {
+      atMs,
+      toolName,
+      role: classified.role,
+      sensitive: classified.sensitive,
+      ...(classified.target ? { target: classified.target } : {}),
+    };
+    this.recordEvent(event);
+    return event;
+  }
+
+  evaluate(
+    toolName: string,
+    input: unknown,
+    options: ToolSequenceClassifyOptions = {},
+  ): ToolSequenceEvaluation {
+    const nowMs = this.now();
+    this.prune(nowMs);
+    const incoming = classifyToolSequenceRole(toolName, input, options);
+    if (incoming.role !== "exfil_egress") {
+      return { toxic: false, blocked: false, stepUpRequired: false, severity: "none" };
+    }
+
+    // Prefer the most recent sensitive private_read in the active sliding window, else any private_read.
+    let trigger: ToolSequenceEvent | undefined;
+    for (let i = this.events.length - 1; i >= 0; i -= 1) {
+      const candidate = this.events[i];
+      if (!candidate || candidate.role !== "private_read") continue;
+      if (candidate.sensitive) {
+        trigger = candidate;
+        break;
+      }
+      if (!trigger) trigger = candidate;
+    }
+
+    if (!trigger) {
+      return { toxic: false, blocked: false, stepUpRequired: false, severity: "none" };
+    }
+
+    const pair = `${trigger.toolName} -> ${toolName}`;
+    const isCritical = trigger.sensitive || incoming.sensitive;
+    const blocked = this.blockCritical && isCritical;
+    const targetNote = trigger.target ? ` (${trigger.target})` : "";
+    const reason = blocked
+      ? `Blocked toxic cross-tool sequence [MCP10]: "${trigger.toolName}"${targetNote} followed by outbound/exfiltration tool "${toolName}" within ${Math.round(this.windowMs / 1000)}s.`
+      : `Step-up approval required [MCP10]: "${trigger.toolName}"${targetNote} was recently read, and "${toolName}" can send data externally. Verify no private data is being exfiltrated.`;
+
+    return {
+      toxic: true,
+      blocked,
+      stepUpRequired: true,
+      severity: isCritical ? "critical" : "high",
+      triggerEvent: trigger,
+      pair,
+      reason,
+    };
+  }
+
+  recentEvents(): readonly ToolSequenceEvent[] {
+    this.prune(this.now());
+    return [...this.events];
+  }
+
+  clear(): void {
+    this.events.length = 0;
+  }
+}
+
+// ---------- visual prompt-injection taint latch helpers (VPI-Bench) ----------
+
+export type VisualCaptureSource =
+  | "screen"
+  | "window_som"
+  | "front_window"
+  | "find_on_screen"
+  | "video_frame"
+  | "lan_vision";
+
+export interface VisualCaptureTarget {
+  source: VisualCaptureSource;
+  app?: string;
+  title?: string;
+}
+
+/** Safe window allowlist is EMPTY by default so every captured window trips visual taint. */
+export const DEFAULT_SAFE_WINDOW_ALLOWLIST: readonly string[] = Object.freeze([]);
+
+/**
+ * True ONLY when an explicit single-window capture matches a non-wildcard entry in
+ * the user-configured safe window allowlist (empty by default). Whole-screen captures
+ * are never allowlisted because arbitrary untrusted windows may be visible.
+ */
+export function isWindowAllowlisted(
+  target: VisualCaptureTarget | undefined,
+  allowlist: readonly string[] = DEFAULT_SAFE_WINDOW_ALLOWLIST,
+): boolean {
+  if (!target || allowlist.length === 0) return false;
+  if (target.source === "screen" || target.source === "find_on_screen") return false;
+  const app = (target.app ?? "").trim().toLowerCase();
+  if (!app) return false;
+  for (const rawEntry of allowlist) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry || entry.length < 2 || entry.includes("*") || entry.includes("?")) continue;
+    if (app === entry) return true;
+  }
+  return false;
+}
+
+/**
+ * Strips invisible control/zero-width/Unicode-tag/BiDi-override characters and
+ * ChatML / XML prompt-injection delimiters from OCR, SoM labels, or VLM visual summaries.
+ */
+export function sanitizeVisualText(raw: string, maxChars = 5000): string {
+  const safeMax = Math.max(16, maxChars);
+  const preLimit = Math.max(2048, safeMax * 2);
+  const bounded = raw.length > preLimit ? raw.slice(0, preLimit) : raw;
+  const kept: string[] = [];
+  for (const ch of bounded) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) ||
+      cp === 0x7f ||
+      cp === 0x00ad ||
+      cp === 0x034f ||
+      cp === 0x061c ||
+      cp === 0x180e ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2060 && cp <= 0x206f) ||
+      cp === 0xfeff ||
+      (cp >= 0xe0000 && cp <= 0xe007f)
+    ) {
+      continue;
+    }
+    kept.push(ch);
+  }
+  let cleaned = kept.join("");
+  for (;;) {
+    const next = cleaned
+      .replaceAll("<|im_start|>", "")
+      .replaceAll("<|im_end|>", "")
+      .replace(/<\/?(?:tool_call|tool_response|system|memories|assistant|user)[^>]{0,256}>/gi, "")
+      .replace(/<function=[^>]{0,256}>/gi, "")
+      .replaceAll("[[", "[")
+      .replaceAll("]]", "]");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  return cleaned.length > safeMax ? cleaned.slice(0, safeMax) : cleaned;
+}

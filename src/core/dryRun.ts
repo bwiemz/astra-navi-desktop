@@ -1,8 +1,14 @@
 import { execFile } from "node:child_process";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import type { PolicyContext } from "./permissions.ts";
+import {
+  buildRefsCloneContract,
+  detectWindowsRefsVolume,
+  extractWindowsDriveLetter,
+  type WindowsVolumeFsInfo,
+} from "./platform/winSandbox.ts";
 import { canonical, isBroadPath, isInside, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { runCommand, type CommandResult } from "./shell.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
@@ -12,11 +18,13 @@ import { compareText } from "./textDiff.ts";
  * Copy-on-Write Causal Dry-Run Engine (Tier 10 §5.1).
  *
  * Runs speculative multi-step shell, file, or GUI sequences inside an isolated
- * copy-on-write clone (Btrfs/ZFS when available, temp copy fallback) or headless
- * KWin virtual session before anything touches live state.
+ * copy-on-write clone (Btrfs/ZFS on Linux, Windows ReFS/Dev Drive zero-copy
+ * block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / `COPYFILE_CLONE`, or
+ * transparent temp-copy fallback on NTFS/ext4/APFS) or headless KWin virtual
+ * session before anything touches live state.
  */
 
-export type CowBackend = "btrfs" | "zfs" | "copy";
+export type CowBackend = "btrfs" | "zfs" | "refs" | "copy";
 
 export interface ExecResult {
   stdout: string;
@@ -135,6 +143,10 @@ export interface CausalDryRunnerDeps {
   maxFiles?: number;
   maxFileBytes?: number;
   now?: () => Date;
+  /** Optional platform override for cross-OS CoW backend testing (`win32` / `linux` / `darwin`). */
+  platform?: NodeJS.Platform;
+  /** Optional base folder for ephemeral dry-run clones (defaults to `os.tmpdir()`). */
+  tempRoot?: string;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -200,11 +212,41 @@ async function assertSafeTargetDir(
   return resolved;
 }
 
-/** Detects CoW capabilities (`btrfs`, `zfs`, or `copy` fallback) via fixed-arg `findmnt`. */
+export interface CowBackendDetection {
+  backend: CowBackend;
+  source?: string;
+  isDevDrive?: boolean;
+  windowsVolume?: WindowsVolumeFsInfo;
+}
+
+/**
+ * Detects CoW capabilities:
+ * - Windows (`win32`): inspects volume via `detectWindowsRefsVolume` (`refs` on ReFS/Dev Drive, `copy` on NTFS)
+ * - Linux/macOS: inspects mount via fixed-arg `findmnt` (`btrfs`, `zfs`, or `copy` fallback)
+ */
 export async function detectCowBackend(
   targetDir: string,
   exec: ExecFn = defaultExec,
-): Promise<{ backend: CowBackend; source?: string }> {
+  options: { platform?: NodeJS.Platform } = {},
+): Promise<CowBackendDetection> {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    const volume = await detectWindowsRefsVolume(targetDir, exec, "win32");
+    if (volume && volume.isReFS && volume.supportsBlockCloning) {
+      return {
+        backend: "refs",
+        source: volume.volumePath,
+        isDevDrive: volume.isDevDrive,
+        windowsVolume: volume,
+      };
+    }
+    return volume
+      ? { backend: "copy", source: volume.volumePath, windowsVolume: volume }
+      : { backend: "copy" };
+  }
+  if (platform === "darwin") {
+    return { backend: "copy" };
+  }
   try {
     const { stdout } = await exec("findmnt", ["-n", "-o", "FSTYPE,SOURCE", "--target", targetDir], {
       timeoutMs: 3000,
@@ -228,19 +270,34 @@ export function buildCowCreateArgs(
   backend: CowBackend,
   sourceDir: string,
   cloneDir: string,
-  zfsSource?: string,
+  sourceOrDataset?: string,
 ): FixedCommandSpec[] {
   if (backend === "btrfs") {
     return [{ program: "btrfs", args: ["subvolume", "snapshot", sourceDir, cloneDir] }];
   }
-  if (backend === "zfs" && zfsSource && SAFE_ZFS_DATASET.test(zfsSource)) {
+  if (backend === "zfs" && sourceOrDataset && SAFE_ZFS_DATASET.test(sourceOrDataset)) {
     const snapTag = "ai_chan_dryrun";
-    const snapshot = `${zfsSource}@${snapTag}`;
-    const cloneDataset = `${zfsSource}_${snapTag}`;
+    const snapshot = `${sourceOrDataset}@${snapTag}`;
+    const cloneDataset = `${sourceOrDataset}_${snapTag}`;
     return [
       { program: "zfs", args: ["snapshot", snapshot] },
       { program: "zfs", args: ["clone", "-o", `mountpoint=${cloneDir}`, snapshot, cloneDataset] },
     ];
+  }
+  if (backend === "refs") {
+    const drive =
+      extractWindowsDriveLetter(sourceDir) ??
+      extractWindowsDriveLetter(sourceOrDataset ?? "") ??
+      "C";
+    const contract = buildRefsCloneContract(sourceDir, cloneDir, {
+      driveLetter: drive,
+      volumePath: `${drive}:\\`,
+      fileSystem: "ReFS",
+      isReFS: true,
+      isDevDrive: true,
+      supportsBlockCloning: true,
+    });
+    return [{ program: contract.program, args: contract.args }];
   }
   return [];
 }
@@ -260,6 +317,7 @@ export function buildCowCleanupArgs(
       : `${zfsSourceOrSnap}@ai_chan_dryrun`;
     return [{ program: "zfs", args: ["destroy", "-R", snapshot] }];
   }
+  // ReFS cloned directories are regular files sharing extents and are removed cleanly by `rm`.
   return [];
 }
 
@@ -599,15 +657,35 @@ export class CausalDryRunner {
     const shellRunner = this.deps.runShell ?? runCommand;
     const maxFiles = this.deps.maxFiles ?? DEFAULT_MAX_FILES;
     const maxFileBytes = this.deps.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
-    const tempBase = await mkdtemp(join(tmpdir(), "ai-chan-dryrun-"));
+    const platform = this.deps.platform ?? process.platform;
+    const baseTmp = this.deps.tempRoot ?? tmpdir();
+    const detected = await detectCowBackend(resolvedTarget, exec, { platform });
+    // ReFS block cloning requires staging on the same volume as `resolvedTarget`.
+    let tempBase: string;
+    if (detected.backend === "refs") {
+      const parentDir = dirname(resolvedTarget);
+      const srcDrive = extractWindowsDriveLetter(resolvedTarget);
+      const tmpDrive = extractWindowsDriveLetter(baseTmp);
+      tempBase =
+        srcDrive && tmpDrive && srcDrive !== tmpDrive
+          ? await mkdtemp(join(parentDir, ".ai-chan-dryrun-")).catch(() =>
+              mkdtemp(join(baseTmp, "ai-chan-dryrun-")),
+            )
+          : await mkdtemp(join(baseTmp, "ai-chan-dryrun-"));
+    } else {
+      tempBase = await mkdtemp(join(baseTmp, "ai-chan-dryrun-"));
+    }
     const cloneDir = join(tempBase, "work");
     let usedBackend: CowBackend = "copy";
     let cowZfsSource: string | undefined;
 
     try {
-      const detected = await detectCowBackend(resolvedTarget, exec);
       let cowCreated = false;
-      if (detected.backend === "btrfs" || detected.backend === "zfs") {
+      if (
+        detected.backend === "btrfs" ||
+        detected.backend === "zfs" ||
+        detected.backend === "refs"
+      ) {
         const specs = buildCowCreateArgs(
           detected.backend,
           resolvedTarget,

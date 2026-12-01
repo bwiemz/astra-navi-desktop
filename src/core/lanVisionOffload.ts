@@ -5,6 +5,11 @@ import {
   SENSITIVE_WINDOW_RE,
   type VideoFrameInput,
 } from "./multimodal.ts";
+import {
+  DEFAULT_SAFE_WINDOW_ALLOWLIST,
+  isWindowAllowlisted,
+  sanitizeVisualText,
+} from "./riskRules.ts";
 import { isPrivateLanHost, type WorkerNode } from "./workerMesh.ts";
 
 /**
@@ -46,6 +51,7 @@ export interface LanVisionCoachingResponse {
     summary: string;
     changedRegions: number[];
     outsideText: true;
+    visualTaintTripped: boolean;
   };
 }
 
@@ -120,10 +126,13 @@ export class LanVisionOffloadClient {
   private readonly fps: number;
   private readonly changeThreshold: number;
   private readonly maxPayloadBytes: number;
+  private readonly safeWindowAllowlist: readonly string[];
+  private readonly onOutsideText?: (info: { source: "lan_vision"; app: string; title: string }) => void;
 
   private prevGrid: Uint8Array | null = null;
   private lastSentAtMs = -Infinity;
   private seq = 0;
+  private visualTainted = false;
 
   constructor(options: {
     node: Pick<WorkerNode, "id" | "host" | "fullMirrorTrusted">;
@@ -131,6 +140,10 @@ export class LanVisionOffloadClient {
     fps?: number;
     changeThreshold?: number;
     maxPayloadBytes?: number;
+    /** Optional safe window allowlist (empty by default so all non-allowlisted captures trip taint). */
+    safeWindowAllowlist?: readonly string[];
+    /** Callback wired to `noteOutsideText()` whenever a non-allowlisted window is captured. */
+    onOutsideText?: (info: { source: "lan_vision"; app: string; title: string }) => void;
   }) {
     assertTrustedLanVisionPeer(options.node);
     if (!options.sharedSecret || options.sharedSecret.length < 16) {
@@ -142,6 +155,16 @@ export class LanVisionOffloadClient {
     this.fps = Math.max(0.5, Math.min(1.0, options.fps ?? 1.0));
     this.changeThreshold = Math.max(0.01, Math.min(1.0, options.changeThreshold ?? 0.08));
     this.maxPayloadBytes = Math.max(512, options.maxPayloadBytes ?? 16_384);
+    this.safeWindowAllowlist = [...(options.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
+    this.onOutsideText = options.onOutsideText;
+  }
+
+  isVisuallyTainted(): boolean {
+    return this.visualTainted;
+  }
+
+  resetVisualTaint(): void {
+    this.visualTainted = false;
   }
 
   /**
@@ -154,6 +177,7 @@ export class LanVisionOffloadClient {
   ): {
     packet: LanVisionDeltaPacket | null;
     reason: "hands_off" | "private" | "throttled" | "static" | "oversized" | "encoded";
+    visualTaintTripped?: boolean;
   } {
     assertTrustedLanVisionPeer(this.node);
     if (policy.handsOff || policy.away) {
@@ -208,7 +232,15 @@ export class LanVisionOffloadClient {
     if (Buffer.byteLength(JSON.stringify(packet), "utf8") > this.maxPayloadBytes) {
       return { packet: null, reason: "oversized" };
     }
-    return { packet, reason: "encoded" };
+    const allowlisted = isWindowAllowlisted(
+      { source: "lan_vision", app: frame.app, title: frame.title },
+      this.safeWindowAllowlist,
+    );
+    if (!allowlisted) {
+      this.visualTainted = true;
+      this.onOutsideText?.({ source: "lan_vision", app: frame.app, title: frame.title });
+    }
+    return { packet, reason: "encoded", visualTaintTripped: !allowlisted };
   }
 }
 
@@ -217,14 +249,19 @@ export class LanVisionOffloadServer {
   private readonly vlmEndpointUrl: URL;
   private readonly vlmModel: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly safeWindowAllowlist: readonly string[];
+  private readonly onOutsideText?: (info: { source: "lan_vision"; app: string; title: string }) => void;
   private readonly lastSeqByNode = new Map<string, number>();
   private readonly reconstructedGridByNode = new Map<string, Uint8Array>();
+  private visualTainted = false;
 
   constructor(options: {
     sharedSecret: string;
     vlmEndpointUrl: string;
     vlmModel?: string;
     fetchImpl?: typeof fetch;
+    safeWindowAllowlist?: readonly string[];
+    onOutsideText?: (info: { source: "lan_vision"; app: string; title: string }) => void;
   }) {
     if (!options.sharedSecret || options.sharedSecret.length < 16) {
       throw new Error("LAN vision shared secret must be at least 16 characters.");
@@ -245,6 +282,16 @@ export class LanVisionOffloadServer {
     this.vlmEndpointUrl = parsed;
     this.vlmModel = options.vlmModel ?? "local-vlm";
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.safeWindowAllowlist = [...(options.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
+    this.onOutsideText = options.onOutsideText;
+  }
+
+  isVisuallyTainted(): boolean {
+    return this.visualTainted;
+  }
+
+  resetVisualTaint(): void {
+    this.visualTainted = false;
   }
 
   /** Verifies HMAC + monotonic replay protection and forwards delta summary to local LAN VLM. */
@@ -273,10 +320,10 @@ export class LanVisionOffloadServer {
       return { accepted: false, reason: "Sensitive window refused on offload server." };
     }
     const sanitizeWindowField = (val: string): string =>
-      Array.from(val, (ch) => (ch.charCodeAt(0) < 32 ? " " : ch))
-        .join("")
-        .replace(/<\|[^|>]*\|>/g, "")
-        .slice(0, 120);
+      sanitizeVisualText(
+        Array.from(val, (ch) => (ch.charCodeAt(0) < 32 ? " " : ch)).join(""),
+        120,
+      ).replace(/<\|[^|>]*\|>/g, "");
     const safeApp = sanitizeWindowField(packet.app);
     const safeTitle = sanitizeWindowField(packet.title);
 
@@ -315,10 +362,19 @@ export class LanVisionOffloadServer {
           choices?: Array<{ message?: { content?: string } }>;
         };
         const content = json.choices?.[0]?.message?.content?.trim();
-        if (content) summary = content.slice(0, 300);
+        if (content) summary = sanitizeVisualText(content, 300);
       }
     } catch {
       // Keep deterministic tile summary if secondary VLM is temporarily warming.
+    }
+
+    const allowlisted = isWindowAllowlisted(
+      { source: "lan_vision", app: safeApp, title: safeTitle },
+      this.safeWindowAllowlist,
+    );
+    if (!allowlisted) {
+      this.visualTainted = true;
+      this.onOutsideText?.({ source: "lan_vision", app: safeApp, title: safeTitle });
     }
 
     return {
@@ -330,6 +386,7 @@ export class LanVisionOffloadServer {
         summary,
         changedRegions: [...packet.changedIndices],
         outsideText: true,
+        visualTaintTripped: !allowlisted,
       },
     };
   }
