@@ -55,3 +55,7 @@ evals/results/*
 *.pt
 *.pth
 steamworks-sdk/
+
+# Local agent workspace rules/skills (may contain machine-local lab details)
+.agent/
+.agents/
