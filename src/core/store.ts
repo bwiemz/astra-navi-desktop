@@ -144,6 +144,76 @@ const LAYOUT: readonly string[] = [
   ALTER TABLE actions ADD COLUMN entry_hash TEXT;
   ALTER TABLE actions ADD COLUMN approval_sig TEXT;
   `,
+  // 5: bi-temporal knowledge graph facts & edges, out-of-band provenance, owner rules, and FTS5 trigram index.
+  `
+  CREATE TABLE memory_facts (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    field TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    namespace TEXT NOT NULL DEFAULT '',
+    provenance_class TEXT NOT NULL DEFAULT 'owner_direct',
+    source_turn_id TEXT,
+    episode_id INTEGER,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT,
+    ingested_at TEXT NOT NULL,
+    invalidated_by_episode_id INTEGER,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    quarantine_reason TEXT,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    hits INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX idx_memory_facts_subject_field ON memory_facts (subject, field, valid_until, quarantined);
+  CREATE INDEX idx_memory_facts_valid_range ON memory_facts (valid_from, valid_until);
+  CREATE INDEX idx_memory_facts_provenance ON memory_facts (provenance_class, quarantined);
+  CREATE INDEX idx_memory_facts_source_turn ON memory_facts (source_turn_id);
+
+  CREATE TABLE memory_edges (
+    id TEXT PRIMARY KEY,
+    source_entity TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    target_entity TEXT NOT NULL,
+    fact_id TEXT,
+    namespace TEXT NOT NULL DEFAULT '',
+    provenance_class TEXT NOT NULL DEFAULT 'owner_direct',
+    source_turn_id TEXT,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT,
+    ingested_at TEXT NOT NULL,
+    invalidated_by_episode_id INTEGER,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    weight REAL NOT NULL DEFAULT 1.0
+  );
+  CREATE INDEX idx_memory_edges_source ON memory_edges (source_entity, valid_until, quarantined);
+  CREATE INDEX idx_memory_edges_target ON memory_edges (target_entity, valid_until, quarantined);
+  CREATE INDEX idx_memory_edges_fact ON memory_edges (fact_id);
+  CREATE INDEX idx_memory_edges_valid_range ON memory_edges (valid_from, valid_until);
+
+  CREATE TABLE owner_rules (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    authored_by TEXT NOT NULL DEFAULT 'owner'
+  );
+
+  ALTER TABLE episodes ADD COLUMN source_turn_id TEXT;
+  ALTER TABLE episodes ADD COLUMN provenance_class TEXT NOT NULL DEFAULT 'owner_direct';
+  ALTER TABLE episodes ADD COLUMN valid_from TEXT;
+  ALTER TABLE episodes ADD COLUMN valid_until TEXT;
+  ALTER TABLE episodes ADD COLUMN ingested_at TEXT;
+  ALTER TABLE episodes ADD COLUMN invalidated_by_episode_id INTEGER;
+
+  CREATE VIRTUAL TABLE memory_trigrams USING fts5(
+    id UNINDEXED,
+    words,
+    tokenize = 'trigram'
+  );
+  INSERT INTO memory_trigrams (memory_trigrams, rank) VALUES ('secure-delete', 1);
+  `,
 ];
 
 /** The newest layout this version knows. A database from a later version is not opened. */
@@ -281,6 +351,17 @@ export class HerStore {
     return !this.closed;
   }
 
+  /** True when a table or virtual table with `name` exists in the current SQLite layout. */
+  hasTable(name: string): boolean {
+    if (this.closed) return false;
+    return (
+      this.one<{ found: number }>(
+        "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?",
+        name,
+      ) !== undefined
+    );
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -301,6 +382,23 @@ export function ftsQuery(tokens: readonly string[]): string | null {
   for (const raw of tokens) {
     const token = raw.trim();
     if (!token || seen.has(token)) continue;
+    seen.add(token);
+    unique.push(`"${token.replaceAll('"', '""')}"`);
+    if (unique.length >= 24) break;
+  }
+  return unique.length > 0 ? unique.join(" OR ") : null;
+}
+
+/**
+ * Joins search tokens into a quoted OR query for an FTS5 trigram index, keeping only
+ * terms of at least 3 code points so SQLite's trigram tokenizer can match substrings.
+ */
+export function ftsTrigramQuery(tokens: readonly string[]): string | null {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tokens) {
+    const token = raw.trim();
+    if (!token || [...token].length < 3 || seen.has(token)) continue;
     seen.add(token);
     unique.push(`"${token.replaceAll('"', '""')}"`);
     if (unique.length >= 24) break;

@@ -1,0 +1,560 @@
+import type { EpisodicGraph } from "./episodic.ts";
+import { cosineSimilarity } from "./hygiene.ts";
+import {
+  detectMemoryPoisoning,
+  inferProvenanceClass,
+  isActiveMemory,
+  isTrustedProvenance,
+  searchableText,
+  type Memory,
+  type MemoryStore,
+  type ProvenanceClass,
+} from "./memory.ts";
+import type { Recall } from "./recall.ts";
+import { unpackVector, type HerStore } from "./store.ts";
+
+/**
+ * Overnight / Idle "Dreaming" Memory Consolidation (Phase 2).
+ *
+ * Runs strictly when the user is away and no game is active (plus optional AC/thermal guards):
+ * - Deduplicates and consolidates verified `owner_direct` / `agent_inferred` facts,
+ *   bi-temporally invalidating redundant entries (`valid_until = now`, `invalidated_by_episode_id`).
+ * - Resolves same-tier `(subject, field)` supersessions without ever letting `agent_inferred`
+ *   silently overwrite `owner_direct` or pinned beliefs (surfaces conflicts for owner review).
+ * - Materializes missing entity-graph edges for verified structured facts.
+ * - NEVER promotes, consolidates, or merges `outside_tainted` entries (quarantines & skips them).
+ * - NEVER modifies or overwrites the immutable human-authored `Owner Rules` block.
+ */
+
+export const DEFAULT_DREAM_MIN_IDLE_MINUTES = 15;
+export const DEFAULT_DREAM_DEDUPE_COSINE = 0.92;
+export const MAX_DREAM_GPU_TEMP_C = 72;
+
+export interface DreamingWindowState {
+  enabled?: boolean;
+  /** Must be true: dreaming runs ONLY when the user is away. */
+  userAway: boolean;
+  /** Must be false: dreaming NEVER runs while a game is active. */
+  gameActive: boolean;
+  /** Optional active conversation guard — never interrupt an active reply. */
+  conversationActive?: boolean;
+  /** Optional minutes away/idle; checked against `minIdleMinutes` when provided. */
+  idleMinutes?: number;
+  minIdleMinutes?: number;
+  /** Optional power & thermal guards. */
+  onAcPower?: boolean;
+  gpuTempC?: number | null;
+  cpuThrottled?: boolean;
+}
+
+export interface DreamingGateDecision {
+  allowed: boolean;
+  reason: string;
+}
+
+export interface DreamMergeGroup {
+  canonicalId: string;
+  canonicalProvenance: ProvenanceClass;
+  invalidatedDuplicateIds: string[];
+  maxSimilarity: number;
+}
+
+export interface DreamConflict {
+  subject: string;
+  field: string;
+  ownerDirectId: string;
+  ownerDirectValue: string;
+  inferredId: string;
+  inferredValue: string;
+  reason: string;
+}
+
+export interface DreamingRunDeps {
+  window: DreamingWindowState;
+  memory: MemoryStore;
+  db?: HerStore;
+  episodic?: EpisodicGraph;
+  recall?: Recall;
+  /** Optional precomputed vectors keyed by memory ID (falls back to SQLite `memory_vectors`). */
+  vectors?: ReadonlyMap<string, Float32Array>;
+  dedupeThreshold?: number;
+  now?: () => Date;
+}
+
+export interface DreamingReport {
+  ran: boolean;
+  reason: string;
+  episodeId: number | null;
+  mergedGroups: DreamMergeGroup[];
+  supersededIds: string[];
+  invalidatedIds: string[];
+  skippedOutsideTaintedIds: string[];
+  quarantinedIds: string[];
+  conflictsForOwner: DreamConflict[];
+  edgesConsolidated: number;
+  vacuumed: boolean;
+}
+
+function normalizeKey(text: string): string {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
+}
+
+/** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
+export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDecision {
+  if (state.enabled === false) {
+    return { allowed: false, reason: "Deferred: idle memory dreaming is disabled." };
+  }
+  if (!state.userAway) {
+    return { allowed: false, reason: "Deferred: user is currently present (not away)." };
+  }
+  if (state.gameActive) {
+    return { allowed: false, reason: "Deferred: a game is active." };
+  }
+  if (state.conversationActive) {
+    return { allowed: false, reason: "Deferred: a conversation turn is actively running." };
+  }
+  if (state.onAcPower === false) {
+    return { allowed: false, reason: "Deferred: system is on battery power." };
+  }
+  if (state.cpuThrottled) {
+    return { allowed: false, reason: "Deferred: CPU package is thermally throttled." };
+  }
+  if (
+    typeof state.gpuTempC === "number" &&
+    Number.isFinite(state.gpuTempC) &&
+    state.gpuTempC >= MAX_DREAM_GPU_TEMP_C
+  ) {
+    return {
+      allowed: false,
+      reason: `Deferred: GPU temperature (${state.gpuTempC}°C) is at or above ${MAX_DREAM_GPU_TEMP_C}°C.`,
+    };
+  }
+  const minIdle = Math.max(0, state.minIdleMinutes ?? DEFAULT_DREAM_MIN_IDLE_MINUTES);
+  if (
+    typeof state.idleMinutes === "number" &&
+    Number.isFinite(state.idleMinutes) &&
+    state.idleMinutes < minIdle
+  ) {
+    return {
+      allowed: false,
+      reason: `Deferred: idle time (${state.idleMinutes} min) is below ${minIdle} min.`,
+    };
+  }
+  return { allowed: true, reason: "User is away and no game is active; dreaming window verified." };
+}
+
+function provenanceRank(cls: ProvenanceClass): number {
+  switch (cls) {
+    case "owner_direct":
+      return 3;
+    case "agent_inferred":
+      return 2;
+    case "imported":
+      return 1;
+    case "peer_synced":
+      return 1;
+    case "outside_tainted":
+      return 0;
+  }
+}
+
+async function resolveVectors(
+  memories: readonly Memory[],
+  deps: DreamingRunDeps,
+): Promise<Map<string, Float32Array>> {
+  const vectors = new Map<string, Float32Array>();
+  if (deps.vectors) {
+    for (const [id, vec] of deps.vectors.entries()) vectors.set(id, vec);
+  }
+  if (deps.db && deps.db.isOpen && deps.db.hasTable("memory_vectors")) {
+    const rows = deps.db.all<{ id: string; vector: Uint8Array }>(
+      "SELECT id, vector FROM memory_vectors WHERE kind = 'passage'",
+    );
+    for (const row of rows) {
+      if (vectors.has(row.id)) continue;
+      const unpacked = unpackVector(row.vector);
+      if (unpacked) vectors.set(row.id, unpacked);
+    }
+  }
+  if (deps.recall) {
+    const missing = memories.filter((m) => !vectors.has(m.id));
+    if (missing.length > 0) {
+      try {
+        const embedded = await deps.recall.embedder.embed(
+          missing.map((m) => searchableText(m)),
+          "passage",
+        );
+        missing.forEach((m, idx) => {
+          const vec = embedded[idx];
+          if (vec) vectors.set(m.id, vec);
+        });
+      } catch {
+        // Offline / embedder unavailable: exact-key and structured dedupe still proceeds cleanly.
+      }
+    }
+  }
+  return vectors;
+}
+
+/**
+ * Executes one idle "Dreaming" consolidation pass when `canRunMemoryDreaming(window)` passes.
+ */
+export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<DreamingReport> {
+  const gate = canRunMemoryDreaming(deps.window);
+  if (!gate.allowed) {
+    return {
+      ran: false,
+      reason: gate.reason,
+      episodeId: null,
+      mergedGroups: [],
+      supersededIds: [],
+      invalidatedIds: [],
+      skippedOutsideTaintedIds: [],
+      quarantinedIds: [],
+      conflictsForOwner: [],
+      edgesConsolidated: 0,
+      vacuumed: false,
+    };
+  }
+
+  const nowDate = deps.now?.() ?? new Date();
+  const nowIso = nowDate.toISOString();
+  const threshold = deps.dedupeThreshold ?? DEFAULT_DREAM_DEDUPE_COSINE;
+  const { memory } = deps;
+
+  // Record a consolidation episode for full bi-temporal audit lineage.
+  let episodeId: number | null = null;
+  if (deps.episodic) {
+    episodeId = deps.episodic.recordEpisode({
+      at: nowIso,
+      kind: "dream_consolidation",
+      contextBucket: "idle:dreaming:memory_graph",
+      activeApp: "memory_dreamer",
+      mode: "away",
+      summary: "Idle dreaming memory consolidation pass",
+      provenanceClass: "agent_inferred",
+    });
+  } else if (deps.db && deps.db.isOpen && deps.db.hasTable("episodes")) {
+    episodeId = deps.db.run(
+      `INSERT INTO episodes (
+         at, kind, context_bucket, active_app, mode, summary, action_key,
+         provenance_class, valid_from, ingested_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      nowIso,
+      "dream_consolidation",
+      "idle:dreaming:memory_graph",
+      "memory_dreamer",
+      "away",
+      "Idle dreaming memory consolidation pass",
+      "memory_dreamer",
+      "agent_inferred",
+      nowIso,
+      nowIso,
+    );
+  }
+
+  const skippedOutsideTaintedIds: string[] = [];
+  const quarantinedIds: string[] = [];
+  const mergedGroups: DreamMergeGroup[] = [];
+  const supersededIds: string[] = [];
+  const invalidatedIds: string[] = [];
+  const conflictsForOwner: DreamConflict[] = [];
+  let edgesConsolidated = 0;
+
+  // Phase 1: Isolate & quarantine any `outside_tainted` or sleeper-poisoned entries.
+  // Never promote, merge, or consolidate them into verified memory.
+  for (const item of memory.allHistory()) {
+    const prov = inferProvenanceClass(item);
+    if (prov === "outside_tainted") {
+      skippedOutsideTaintedIds.push(item.id);
+      if (item.quarantined !== true) {
+        await memory.quarantine(
+          item.id,
+          "Quarantined by idle MemoryDreamer: outside_tainted entries are never promoted.",
+          { at: nowIso },
+        );
+        deps.recall?.drop([item.id]);
+        quarantinedIds.push(item.id);
+      }
+      continue;
+    }
+    if (!isActiveMemory(item)) continue;
+    if (prov !== "owner_direct") {
+      const poison = detectMemoryPoisoning(item.text, item.points);
+      if (poison.poisoned) {
+        await memory.quarantine(
+          item.id,
+          `Quarantined by idle MemoryDreamer (${poison.category}): ${poison.reasons[0] ?? "policy violation"}`,
+          { at: nowIso },
+        );
+        deps.recall?.drop([item.id]);
+        quarantinedIds.push(item.id);
+      }
+    }
+  }
+
+  // Phase 2: Deduplicate verified `owner_direct` / `agent_inferred` active facts.
+  const verifiedActive = memory
+    .all()
+    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+  const vectors = await resolveVectors(verifiedActive, deps);
+
+  const ordered = [...verifiedActive].sort((a, b) => {
+    const provDiff =
+      provenanceRank(inferProvenanceClass(b)) - provenanceRank(inferProvenanceClass(a));
+    if (provDiff !== 0) return provDiff;
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const editDiff = Number(b.source === "user-edited") - Number(a.source === "user-edited");
+    if (editDiff !== 0) return editDiff;
+    const hitsDiff = b.hits - a.hits;
+    if (hitsDiff !== 0) return hitsDiff;
+    return (b.validFrom ?? b.updatedAt).localeCompare(a.validFrom ?? a.updatedAt);
+  });
+
+  const consumed = new Set<string>();
+  for (const canonical of ordered) {
+    if (consumed.has(canonical.id)) continue;
+    consumed.add(canonical.id);
+
+    const canonicalProv = inferProvenanceClass(canonical);
+    const canonicalKey = normalizeKey(canonical.text);
+    const vecA = vectors.get(canonical.id);
+    const duplicates: Memory[] = [];
+    let maxSim = 0;
+
+    for (const other of ordered) {
+      if (consumed.has(other.id)) continue;
+      if (other.kind !== canonical.kind || other.namespace !== canonical.namespace) continue;
+
+      // Never treat two different values for the same (subject, field) as semantic duplicates!
+      if (
+        canonical.subject &&
+        canonical.field &&
+        other.subject === canonical.subject &&
+        other.field === canonical.field &&
+        canonical.value !== undefined &&
+        other.value !== undefined &&
+        normalizeKey(canonical.value) !== normalizeKey(other.value)
+      ) {
+        continue;
+      }
+
+      const exactText = normalizeKey(other.text) === canonicalKey;
+      const exactTriple =
+        Boolean(canonical.subject && canonical.field && canonical.value) &&
+        other.subject === canonical.subject &&
+        other.field === canonical.field &&
+        other.value !== undefined &&
+        normalizeKey(other.value) === normalizeKey(canonical.value ?? "");
+
+      let sim = exactText || exactTriple ? 1.0 : 0;
+      if (sim === 0 && vecA) {
+        const vecB = vectors.get(other.id);
+        if (vecB) sim = cosineSimilarity(vecA, vecB);
+      }
+
+      if (sim >= threshold) {
+        consumed.add(other.id);
+        duplicates.push(other);
+        if (sim > maxSim) maxSim = sim;
+      }
+    }
+
+    if (duplicates.length === 0) continue;
+
+    // Accumulate hits & non-conflicting tags on the canonical survivor without downgrading
+    // `owner_direct` provenance or overwriting pinned/user-edited text.
+    const liveCanonical = memory.get(canonical.id);
+    if (liveCanonical) {
+      const mergedTags = new Set(liveCanonical.tags);
+      let extraHits = 0;
+      for (const dup of duplicates) {
+        extraHits += dup.hits;
+        for (const tag of dup.tags) {
+          if (tag === "learned" && (liveCanonical.pinned || canonicalProv === "owner_direct")) {
+            continue;
+          }
+          mergedTags.add(tag);
+        }
+      }
+      liveCanonical.hits += extraHits;
+      liveCanonical.tags = [...mergedTags];
+    }
+
+    const dupIds: string[] = [];
+    for (const dup of duplicates) {
+      const invalidated = await memory.invalidateFact(dup.id, {
+        episodeId,
+        at: nowIso,
+      });
+      if (invalidated) {
+        dupIds.push(dup.id);
+        invalidatedIds.push(dup.id);
+        deps.recall?.drop([dup.id]);
+      }
+    }
+    if (dupIds.length > 0) {
+      mergedGroups.push({
+        canonicalId: canonical.id,
+        canonicalProvenance: canonicalProv,
+        invalidatedDuplicateIds: dupIds,
+        maxSimilarity: Number(maxSim.toFixed(4)),
+      });
+    }
+  }
+
+  // Phase 3: Contradiction & temporal supersession hygiene over verified `(subject, field)` facts.
+  const remainingVerified = memory
+    .all()
+    .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+  const bySlot = new Map<string, Memory[]>();
+  for (const item of remainingVerified) {
+    if (!item.subject || !item.field) continue;
+    const key = `${item.namespace ?? ""}::${item.subject}::${item.field}`;
+    const list = bySlot.get(key) ?? [];
+    list.push(item);
+    bySlot.set(key, list);
+  }
+
+  for (const group of bySlot.values()) {
+    if (group.length < 2) continue;
+    const sortedByTime = [...group].sort((a, b) =>
+      (b.validFrom ?? b.updatedAt).localeCompare(a.validFrom ?? a.updatedAt),
+    );
+    const newest = sortedByTime[0];
+    if (!newest) continue;
+    const newestProv = inferProvenanceClass(newest);
+
+    const ownerItems = sortedByTime.filter((m) => inferProvenanceClass(m) === "owner_direct");
+    const inferredItems = sortedByTime.filter((m) => inferProvenanceClass(m) === "agent_inferred");
+
+    if (ownerItems.length > 0 && inferredItems.length > 0) {
+      const topOwner = ownerItems[0] as Memory;
+      const topInferred = inferredItems[0] as Memory;
+      const ownerTime = topOwner.validFrom ?? topOwner.updatedAt;
+      const inferredTime = topInferred.validFrom ?? topInferred.updatedAt;
+
+      if (inferredTime > ownerTime && !topOwner.pinned) {
+        // Never allow agent_inferred to silently supersede owner_direct: escalate to owner!
+        conflictsForOwner.push({
+          subject: topOwner.subject ?? "",
+          field: topOwner.field ?? "",
+          ownerDirectId: topOwner.id,
+          ownerDirectValue: topOwner.value ?? topOwner.text,
+          inferredId: topInferred.id,
+          inferredValue: topInferred.value ?? topInferred.text,
+          reason: `Inferred belief "${topInferred.value ?? topInferred.text}" disagrees with owner_direct "${topOwner.value ?? topOwner.text}"; awaiting owner confirmation.`,
+        });
+      } else {
+        // Owner belief is newer or pinned: invalidate stale agent_inferred contradictions.
+        for (const stale of inferredItems) {
+          if (await memory.invalidateFact(stale.id, { episodeId, at: nowIso })) {
+            supersededIds.push(stale.id);
+            invalidatedIds.push(stale.id);
+            deps.recall?.drop([stale.id]);
+          }
+        }
+      }
+      // Also supersede older same-tier owner_direct entries if multiple exist.
+      for (const oldOwner of ownerItems.slice(1)) {
+        if (oldOwner.pinned) continue;
+        if (await memory.invalidateFact(oldOwner.id, { episodeId, at: nowIso })) {
+          supersededIds.push(oldOwner.id);
+          invalidatedIds.push(oldOwner.id);
+          deps.recall?.drop([oldOwner.id]);
+        }
+      }
+    } else if (newestProv === "owner_direct" || newestProv === "agent_inferred") {
+      // Same provenance tier: newest valid_from supersedes older entries.
+      for (const older of sortedByTime.slice(1)) {
+        if (older.pinned) continue;
+        if (await memory.invalidateFact(older.id, { episodeId, at: nowIso })) {
+          supersededIds.push(older.id);
+          invalidatedIds.push(older.id);
+          deps.recall?.drop([older.id]);
+        }
+      }
+    }
+  }
+
+  // Phase 4: Consolidate missing bi-temporal entity-graph edges for verified facts.
+  const activeEdges = memory.getEdges({
+    includeInvalidated: false,
+    includeQuarantined: false,
+    includeOutsideTainted: false,
+  });
+  const factsWithEdges = new Set(
+    activeEdges.map((e) => e.factId).filter((id): id is string => id !== null),
+  );
+  for (const item of memory.all()) {
+    if (!isActiveMemory(item)) continue;
+    const prov = inferProvenanceClass(item);
+    if (!isTrustedProvenance(prov)) continue;
+    if (!item.subject || !item.field || !item.value) continue;
+    if (factsWithEdges.has(item.id)) continue;
+    await memory.addGraphEdge({
+      sourceEntity: item.subject,
+      relation: item.field,
+      targetEntity: item.value,
+      factId: item.id,
+      namespace: item.namespace ?? "",
+      provenanceClass: prov,
+      sourceTurnId: item.sourceTurnId ?? null,
+      validFrom: item.validFrom ?? item.createdAt,
+      ingestedAt: nowIso,
+      autonomous: true,
+    });
+    edgesConsolidated += 1;
+  }
+
+  // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
+  memory.syncToStore();
+
+  let vacuumed = false;
+  if (
+    deps.db &&
+    deps.db.isOpen &&
+    (invalidatedIds.length > 0 || quarantinedIds.length > 0 || edgesConsolidated > 0)
+  ) {
+    deps.db.vacuum();
+    vacuumed = true;
+  }
+
+  return {
+    ran: true,
+    reason: gate.reason,
+    episodeId,
+    mergedGroups,
+    supersededIds,
+    invalidatedIds: [...new Set(invalidatedIds)],
+    skippedOutsideTaintedIds,
+    quarantinedIds,
+    conflictsForOwner,
+    edgesConsolidated,
+    vacuumed,
+  };
+}
+
+/** Stateful wrapper for scheduling / triggering idle overnight Dreaming passes cleanly. */
+export class MemoryDreamer {
+  private readonly deps: Omit<DreamingRunDeps, "window">;
+  private lastReport: DreamingReport | null = null;
+
+  constructor(deps: Omit<DreamingRunDeps, "window">) {
+    this.deps = deps;
+  }
+
+  get latestReport(): DreamingReport | null {
+    return this.lastReport;
+  }
+
+  async dream(window: DreamingWindowState): Promise<DreamingReport> {
+    const report = await runMemoryDreaming({
+      ...this.deps,
+      window,
+    });
+    this.lastReport = report;
+    return report;
+  }
+}
