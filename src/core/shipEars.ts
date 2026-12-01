@@ -4,6 +4,10 @@ import {
   type AcousticClassification,
 } from "./acousticEvents.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import type {
+  Qwen3AsrMultilingualClient,
+  Qwen3AsrResult,
+} from "./voice/experimentalMultilingualVoice.ts";
 
 /**
  * Her ears on the ship itself: what the PC is playing. While switched on, the last
@@ -137,6 +141,23 @@ export class ShipEars {
     classifier = new AcousticEventClassifier(),
   ): Promise<AcousticClassification> {
     return await classifier.classify(this.recent(seconds), SHIP_EARS_RATE);
+  }
+
+  /**
+   * Trims leading/trailing silence from recent PC loopback audio in RAM and routes it through
+   * a local/LAN Qwen3-ASR multilingual client without writing audio to disk.
+   */
+  async transcribeRecentWithAsr(
+    seconds: number,
+    asrClient: Pick<Qwen3AsrMultilingualClient, "transcribePcm">,
+    hintLanguages: readonly ("en" | "ja" | "zh")[] = ["en", "ja", "zh"],
+    signal?: AbortSignal,
+  ): Promise<Qwen3AsrResult> {
+    const trimmed = trimSilence(this.recent(seconds), SHIP_EARS_RATE);
+    if (trimmed.length === 0) {
+      return { text: "", language: "auto", spans: [] };
+    }
+    return asrClient.transcribePcm(trimmed, SHIP_EARS_RATE, hintLanguages, signal);
   }
 
   /** How loud a stretch of sound is on average (root mean square, 0 to about 1). */

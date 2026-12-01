@@ -100,7 +100,62 @@ export interface LlamaVisionSidecarOptions {
   killTimeoutMs?: number;
   /** Max time an internal restart waits for in-flight requests to drain before stopping the old child (default min(requestTimeoutMs, 15s)). */
   drainTimeoutMs?: number;
+  /** Optional native llama.cpp Multi-Token Prediction (`--spec-type draft-mtp`) toggle. */
+  enableMtp?(): boolean;
+  /** Optional granular MoE expert CPU offload count (`--n-cpu-moe N`, integer 1..256). */
+  cpuMoeLayers?(): number | null;
   fetchImpl?: typeof fetch;
+}
+
+export interface LlamaVisionServerArgsInput {
+  modelPath: string;
+  mmprojPath: string;
+  port: number;
+  apiKey: string;
+  gpuLayers: "0" | "99";
+  ctxSize?: number;
+  enableMtp?: boolean;
+  cpuMoeLayers?: number | null;
+}
+
+/**
+ * Builds deterministic `llama-server` CLI arguments for the loopback vision sidecar,
+ * cleanly appending optional native MTP (`--spec-type draft-mtp`) and MoE expert CPU
+ * offload (`--n-cpu-moe`) flags without conflicting with `-ngl 0` CPU-only mode.
+ */
+export function buildLlamaVisionServerArgs(input: LlamaVisionServerArgsInput): string[] {
+  const args: string[] = [
+    "--model",
+    input.modelPath,
+    "--mmproj",
+    input.mmprojPath,
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(input.port),
+    "--api-key",
+    input.apiKey,
+    "--ctx-size",
+    String(input.ctxSize ?? 4096),
+    "-ngl",
+    input.gpuLayers,
+  ];
+  if (input.gpuLayers === "0") {
+    args.push("--no-mmproj-offload");
+  }
+  if (input.enableMtp === true) {
+    args.push("--spec-type", "draft-mtp");
+  }
+  if (
+    input.gpuLayers !== "0" &&
+    typeof input.cpuMoeLayers === "number" &&
+    Number.isFinite(input.cpuMoeLayers) &&
+    input.cpuMoeLayers >= 1
+  ) {
+    const clamped = Math.min(256, Math.floor(input.cpuMoeLayers));
+    args.push("--n-cpu-moe", String(clamped));
+  }
+  return args;
 }
 
 const MAX_STDERR_TAIL_CHARS = 4096;
@@ -739,12 +794,20 @@ export class LlamaVisionSidecar implements VisionDescriber {
     const binaryPath = st.binaryPath;
     const mmprojPath = st.mmprojPath;
 
+    const enableMtp = this.opts.enableMtp?.() === true;
+    const rawCpuMoe = this.opts.cpuMoeLayers?.() ?? null;
+    const normalizedCpuMoe =
+      typeof rawCpuMoe === "number" && Number.isFinite(rawCpuMoe) && rawCpuMoe >= 1
+        ? Math.min(256, Math.floor(rawCpuMoe))
+        : 0;
+    const flagSuffix = `\0mtp=${enableMtp ? "1" : "0"}\0moe=${normalizedCpuMoe}`;
     const initialKeyPrefix = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0`;
     if (
       this.child &&
       this.runningBaseUrl &&
       this.runningKey?.startsWith(initialKeyPrefix) &&
-      (!this.opts.gpuBusy?.() || this.runningKey.endsWith("\x000"))
+      this.runningKey.endsWith(flagSuffix) &&
+      (!this.opts.gpuBusy?.() || this.runningKey.includes(`${initialKeyPrefix}0\0`))
     ) {
       this.scheduleIdleUnload();
       return { baseUrl: this.runningBaseUrl, apiKey: this.runningApiKey };
@@ -774,29 +837,22 @@ export class LlamaVisionSidecar implements VisionDescriber {
         const gpuLayers = await this.chooseGpuLayers(st.modelPath, mmprojPath, st.modelSource);
         if (isDisposed() || signal?.aborted) return null;
 
-        const key = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0${gpuLayers}`;
+        const key = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0${gpuLayers}${flagSuffix}`;
         const port = await allocateLoopbackPort();
         if (isDisposed() || signal?.aborted) return null;
 
         const apiKey = randomBytes(24).toString("hex");
         const baseUrl = `http://127.0.0.1:${port}`;
-        const args = [
-          "--model",
-          st.modelPath,
-          "--mmproj",
+        const args = buildLlamaVisionServerArgs({
+          modelPath: st.modelPath,
           mmprojPath,
-          "--host",
-          "127.0.0.1",
-          "--port",
-          String(port),
-          "--api-key",
+          port,
           apiKey,
-          "--ctx-size",
-          "4096",
-          "-ngl",
           gpuLayers,
-          ...(gpuLayers === "0" ? ["--no-mmproj-offload"] : []),
-        ];
+          ctxSize: 4096,
+          enableMtp,
+          cpuMoeLayers: normalizedCpuMoe > 0 ? normalizedCpuMoe : null,
+        });
         // Per-spawn local stderr tail so concurrent/restarted processes never clobber each other's diagnostics.
         let stderrTail = "";
         let spawnError: Error | null = null;

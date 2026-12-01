@@ -3,7 +3,7 @@
   "name": "Home Assistant & LAN MQTT Bridge",
   "version": "1.0.0",
   "author": "Astra Navi Contributors",
-  "description": "Optional LAN-only Home Assistant entity inspector and MQTT event bridge with explicit confirmation for physical device actions.",
+  "description": "Optional LAN-only Home Assistant entity inspector, MQTT event bridge, and Wyoming TCP satellite bridge with explicit confirmation for physical device actions.",
   "defaultEnabled": false,
   "bridgeKind": "home_assistant",
   "bridges": [
@@ -81,6 +81,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "e01d9de950a7dc40746f534c1128780a28f62e387586936832c88587dc36f049",
+  "sha256": "8e8a63f1672ab3b841a039c8871bd67c51018f7506fc5f6aaba1dda04e5a9065",
   "evalCasesCount": 5
 }

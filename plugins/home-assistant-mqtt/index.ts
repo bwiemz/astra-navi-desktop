@@ -1,11 +1,35 @@
 import { LocalEventBus, parseMqttPublishPacket } from "../../src/core/eventBus.ts";
 import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
+import {
+  WyomingBridgeServer,
+  WyomingFrameParser,
+  WyomingTcpClient,
+  encodeWyomingEvent,
+  WYOMING_PROTOCOL_VERSION,
+  type WyomingAudioFormat,
+  type WyomingBridgeOptions,
+  type WyomingEvent,
+  type WyomingServiceInfo,
+} from "./wyoming.ts";
+
+export {
+  WyomingBridgeServer,
+  WyomingFrameParser,
+  WyomingTcpClient,
+  encodeWyomingEvent,
+  WYOMING_PROTOCOL_VERSION,
+  type WyomingAudioFormat,
+  type WyomingBridgeOptions,
+  type WyomingEvent,
+  type WyomingServiceInfo,
+};
 
 /**
- * Optional Home Assistant & LAN MQTT Bridge Plugin (`defaultEnabled: false`).
+ * Optional Home Assistant, LAN MQTT & Wyoming Satellite Bridge Plugin (`defaultEnabled: false`).
  *
- * Connects exclusively to private LAN Home Assistant / MQTT hosts (`isPrivateLanHost`),
+ * Connects exclusively to private LAN Home Assistant / MQTT / Wyoming hosts (`isPrivateLanHost`),
  * parses incoming MQTT v3.1.1 PUBLISH payloads into normalized `LocalEventBus` events,
+ * hosts an optional Wyoming JSON-over-TCP bridge for ESP32 / RPi voice satellites,
  * and gates physical device service calls behind approval & hands-off checks.
  */
 
@@ -20,6 +44,7 @@ export interface HomeAssistantPluginDeps {
   bus?: LocalEventBus;
   initialEntities?: readonly HaEntityState[];
   onCallService?: (domain: string, service: string, entityId: string) => Promise<{ ok: boolean }>;
+  wyoming?: Omit<WyomingBridgeOptions, "bus">;
 }
 
 const DOMAIN_SERVICE_RE = /^[a-z0-9_]{1,32}\.[a-z0-9_]{1,40}$/;
@@ -36,10 +61,17 @@ export function createHomeAssistantMqttPlugin(deps: HomeAssistantPluginDeps = {}
   for (const e of deps.initialEntities ?? []) {
     entities.set(e.entityId, { ...e });
   }
+  const wyomingBridge = deps.wyoming
+    ? new WyomingBridgeServer({ ...deps.wyoming, bus })
+    : null;
 
   return {
     id: "home-assistant-mqtt",
     bus,
+    wyomingBridge,
+    createWyomingBridge(options: Omit<WyomingBridgeOptions, "bus"> = {}): WyomingBridgeServer {
+      return new WyomingBridgeServer({ ...options, bus });
+    },
     ingestMqttPacket(packet: Buffer, host = defaultHost): boolean {
       if (!isPrivateLanHost(host)) {
         throw new Error(`Refused MQTT packet from non-LAN host "${host}".`);

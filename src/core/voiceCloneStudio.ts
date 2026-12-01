@@ -107,6 +107,32 @@ export function analyzeVoiceReferenceClip(
   };
 }
 
+export const DEFAULT_REFERENCE_TRAILING_SILENCE_SEC = 0.5;
+const MAX_REFERENCE_TRAILING_SILENCE_SEC = 3.0;
+
+/**
+ * Appends digital trailing silence (default 0.5 s) to a reference voice clip so
+ * zero-shot Qwen3-TTS / Pocket TTS encoders do not clip final phonemes or leak
+ * end-of-clip breathing artifacts into synthesized utterances.
+ */
+export function padTrailingSilence(
+  samples: Float32Array,
+  sampleRate: number,
+  silenceSec = DEFAULT_REFERENCE_TRAILING_SILENCE_SEC,
+): Float32Array {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return new Float32Array(samples);
+  }
+  const safeSec = Number.isFinite(silenceSec)
+    ? Math.max(0, Math.min(MAX_REFERENCE_TRAILING_SILENCE_SEC, silenceSec))
+    : DEFAULT_REFERENCE_TRAILING_SILENCE_SEC;
+  const padSamples = Math.round(sampleRate * safeSec);
+  if (padSamples <= 0) return new Float32Array(samples);
+  const out = new Float32Array(samples.length + padSamples);
+  out.set(samples, 0);
+  return out;
+}
+
 /** Encodes normalized `[-1, 1]` mono Float32Array samples into a standard RIFF 16-bit PCM WAV buffer. */
 export function encodePcm16Wav(samples: Float32Array, sampleRate: number): Buffer {
   const dataBytes = samples.length * 2;
@@ -131,7 +157,7 @@ export function encodePcm16Wav(samples: Float32Array, sampleRate: number): Buffe
   return buf;
 }
 
-/** Validates a reference clip, saves `voice-ref.wav` into `bundleDir`, and packs a `.bundle`. */
+/** Validates a reference clip, pads default 0.5 s trailing silence, saves `voice-ref.wav` into `bundleDir`, and packs a `.bundle`. */
 export async function packageClonedVoiceArchive(options: {
   samples: Float32Array;
   sampleRate: number;
@@ -141,9 +167,15 @@ export async function packageClonedVoiceArchive(options: {
   outBundleFile: string;
   privateKeyPem?: string;
   consentConfirmed?: boolean;
+  /** Trailing silence padding appended to `voice-ref.wav` (default 0.5 s; pass 0 to disable). */
+  trailingSilenceSec?: number;
+  /** When true, marks the reference for x-vector-only cloning (no ICL transcript required). */
+  xVectorOnly?: boolean;
 }): Promise<{
   quality: VoiceReferenceQualityReport;
   packed: { files: number; bytes: number };
+  trailingSilenceSec: number;
+  paddedSampleCount: number;
 }> {
   if (options.consentConfirmed === false) {
     throw new Error("Explicit speaker consent is required for voice cloning.");
@@ -155,11 +187,19 @@ export async function packageClonedVoiceArchive(options: {
   if (!quality.ok) {
     throw new Error(`Voice reference failed quality gate: ${quality.issues.join("; ")}`);
   }
+  const trailingSilenceSec = Number.isFinite(options.trailingSilenceSec)
+    ? Math.max(0, Math.min(MAX_REFERENCE_TRAILING_SILENCE_SEC, options.trailingSilenceSec ?? DEFAULT_REFERENCE_TRAILING_SILENCE_SEC))
+    : DEFAULT_REFERENCE_TRAILING_SILENCE_SEC;
+  const padded = padTrailingSilence(options.samples, options.sampleRate, trailingSilenceSec);
+
   await mkdir(options.bundleDir, { recursive: true, mode: 0o700 });
   const wavRel = "voice-ref.wav";
   const txtRel = "voice-ref.txt";
-  await writeFile(join(options.bundleDir, wavRel), encodePcm16Wav(options.samples, options.sampleRate));
-  await writeFile(join(options.bundleDir, txtRel), scrubSecretsForSync(options.transcript).trim().slice(0, 2000), "utf8");
+  await writeFile(join(options.bundleDir, wavRel), encodePcm16Wav(padded, options.sampleRate));
+  const cleanTranscript = options.xVectorOnly
+    ? ""
+    : scrubSecretsForSync(options.transcript).trim().slice(0, 2000);
+  await writeFile(join(options.bundleDir, txtRel), cleanTranscript, "utf8");
 
   const nextManifest: CharacterBundleManifest = {
     ...options.manifest,
@@ -182,5 +222,10 @@ export async function packageClonedVoiceArchive(options: {
   const packed = await packSignedCharacterBundle(options.bundleDir, options.outBundleFile, {
     ...(options.privateKeyPem ? { privateKeyPem: options.privateKeyPem } : {}),
   });
-  return { quality, packed };
+  return {
+    quality,
+    packed,
+    trailingSilenceSec,
+    paddedSampleCount: padded.length,
+  };
 }
