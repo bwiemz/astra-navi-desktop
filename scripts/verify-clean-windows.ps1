@@ -11,6 +11,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 defaults $OutputEncoding to UTF-8 with BOM on UTF-8 consoles,
+# which prepends 0xEF 0xBB 0xBF to piped stdin and breaks strict JSON parsers in native tools.
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$OutputEncoding = $utf8NoBom
+try {
+  [Console]::InputEncoding = $utf8NoBom
+  [Console]::OutputEncoding = $utf8NoBom
+} catch {
+  # Non-interactive host without an attached console handle.
+}
 $failures = 0
 $warnings = 0
 
@@ -111,7 +121,7 @@ if ($winHandsExe) {
   }
 
   try {
-    $pingOut = & $winHandsExe ping 2>&1
+    $pingOut = (& $winHandsExe ping 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) {
       Report-Fail "WinHands ping" "Exited $LASTEXITCODE : $pingOut"
     } else {
@@ -127,7 +137,7 @@ if ($winHandsExe) {
   }
 
   try {
-    $verOut = & $winHandsExe version 2>&1
+    $verOut = (& $winHandsExe version 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) {
       Report-Fail "WinHands version" "Exited $LASTEXITCODE : $verOut"
     } else {
@@ -140,7 +150,7 @@ if ($winHandsExe) {
 
   foreach ($cmd in @("volume-get", "gpu-vram", "layout")) {
     try {
-      $cmdOut = "{}" | & $winHandsExe $cmd 2>&1
+      $cmdOut = ("{}" | & $winHandsExe $cmd 2>&1) -join "`n"
       if ($LASTEXITCODE -ne 0) {
         Report-Fail "WinHands $cmd" "Exited $LASTEXITCODE : $cmdOut"
       } else {

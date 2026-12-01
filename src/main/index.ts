@@ -139,6 +139,12 @@ import { StartupGuard, type BootStartStatus } from "../core/safeMode.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createVoiceController } from "./voiceControl.ts";
+import {
+  applyGpuCompositingEscapeHatch,
+  resolveRecreateShowBehavior,
+  Win32MpoFlickerGuard,
+  type WindowShowBehavior,
+} from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
 
 const SCHEME = "astranavi";
@@ -174,6 +180,11 @@ if (process.platform === "linux") {
     "ozone-platform",
     process.env["ASTRA_NAVI_OZONE"] ?? process.env["AI_CHAN_OZONE"] ?? display,
   );
+}
+
+// Keep Chromium's `--disable-gpu-compositing` escape hatch (CLI or env var) for Win11 DWM/MPO triage.
+if (applyGpuCompositingEscapeHatch(app.commandLine, process.argv, process.env)) {
+  console.info("[win32-mpo-guard] --disable-gpu-compositing escape hatch active.");
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -243,6 +254,7 @@ let removeKwinHelper: (() => Promise<void>) | null = null;
 let quitting = false;
 let recreatingWindow = false;
 let windowSolidDocked = false;
+const win32MpoGuard = new Win32MpoFlickerGuard();
 let clickThrough = false;
 let startupGuard: StartupGuard | null = null;
 let safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
@@ -288,6 +300,7 @@ function appState(showNotice: boolean): AppState {
   const modelFraming = modelHash ? (config.value.avatarFraming[modelHash] ?? null) : null;
   const info = modelBundle?.info;
   const modelCredit = info ? { name: info.name, terms: info.comment.slice(0, 1500) } : null;
+  const effectiveWindowMode = win32MpoGuard.effectiveWindowMode();
   return {
     modelUrl,
     modelHash,
@@ -296,8 +309,8 @@ function appState(showNotice: boolean): AppState {
     notice: UNOFFICIAL_NOTICE,
     showNotice,
     autoListen: config.value.voice.alwaysListening,
-    fixedSize: !canResize && config.value.windowMode !== "solid-docked",
-    windowMode: config.value.windowMode,
+    fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
+    windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
     clickThrough,
     inferenceBackend: describeInferenceLocality(config.value.inference),
@@ -410,8 +423,9 @@ function resizeWindow(layout: WindowLayout): void {
   }
 }
 
-function createWindow(): BrowserWindow {
-  const solidDocked = config.value.windowMode === "solid-docked";
+function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
+  win32MpoGuard.syncConfiguredMode(config.value.windowMode);
+  const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
   const size =
     canResize && !solidDocked
@@ -451,7 +465,12 @@ function createWindow(): BrowserWindow {
   if (clickThrough) {
     window.setIgnoreMouseEvents(true, { forward: true });
   }
-  window.once("ready-to-show", () => window.show());
+  const showOnReady = options?.showOnReady ?? "show";
+  if (showOnReady === "show") {
+    window.once("ready-to-show", () => window.show());
+  } else if (showOnReady === "showInactive") {
+    window.once("ready-to-show", () => window.showInactive());
+  }
   // Closing only hides her: a reply or an approval question may be in progress, and the
   // tray's Quit is the way to end the app.
   window.on("close", (event) => {
@@ -566,10 +585,16 @@ async function exportSupportBundleFromTray(): Promise<void> {
   );
 }
 
-function applyStageOptions(): void {
-  const wantSolidDocked = config.value.windowMode === "solid-docked";
+function applyStageOptions(options?: { preserveFocus?: boolean }): void {
+  win32MpoGuard.syncConfiguredMode(config.value.windowMode);
+  if (quitting) return;
+  const wantSolidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   if (mainWindow && !mainWindow.isDestroyed() && windowSolidDocked !== wantSolidDocked) {
     const wasVisible = mainWindow.isVisible();
+    const showOnReady = resolveRecreateShowBehavior({
+      wasVisible,
+      preserveFocus: options?.preserveFocus ?? true,
+    });
     recreatingWindow = true;
     try {
       mainWindow.destroy();
@@ -577,8 +602,7 @@ function applyStageOptions(): void {
       recreatingWindow = false;
     }
     mainWindow = null;
-    const created = createWindow();
-    if (wasVisible) created.showInactive();
+    createWindow({ showOnReady });
     sendPresence();
     return;
   }
@@ -1007,6 +1031,13 @@ function startShipServices(workspace: string): void {
     adapter: platformAdapter ?? undefined,
     onStarted: (game) => {
       sendToWindow("stage:reaction", { event: "game-started", detail: game });
+      const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
+      if (mpoTransition.changed) {
+        console.info(
+          `[win32-mpo-guard] Switching floating overlay to solid-docked while fullscreen game "${mpoTransition.activeGame}" runs.`,
+        );
+        applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
+      }
       if (config.value.yieldToGames) {
         void visionSidecar?.dispose().catch(() => undefined);
         void voice.yieldForGame(game).catch(() => undefined);
@@ -1014,6 +1045,13 @@ function startShipServices(workspace: string): void {
     },
     onEnded: (game, minutes) => {
       sendToWindow("stage:reaction", { event: "game-ended", detail: game });
+      const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
+      if (mpoTransition.changed) {
+        console.info(
+          `[win32-mpo-guard] Restoring floating overlay after fullscreen game "${game}" ended.`,
+        );
+        applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
+      }
       void voice.resumeAfterGame().catch(() => undefined);
       initiative?.gameEnded(game, minutes);
       // What was held for the game goes on.
@@ -1474,6 +1512,7 @@ async function main(): Promise<void> {
 
   await app.whenReady();
   await config.load();
+  win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   startupGuard = new StartupGuard(dataDir(), 2);
   safeModeBoot = await startupGuard.recordBootStart();
   if (safeModeBoot.safeMode && safeModeBoot.reason) {
