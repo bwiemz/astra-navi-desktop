@@ -254,7 +254,7 @@ function buildSection6Markdown(
   return [
     "## 6. Rolling Model Catalog, Vetted One-Click Presets & Grammar/Loop Stress Gates",
     "",
-    `_Generated locally by \`npm run benchmark:catalog -- --write-report\` (${new Date().toISOString().slice(0, 10)}). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/72B presets remain marked \`pending_gpu\` until measured on live GPU hardware._`,
+    `_Generated locally by \`npm run benchmark:catalog -- --write-report\` (${new Date().toISOString().slice(0, 10)}). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/Gemma/GLM presets remain marked \`pending_gpu\` until measured on live GPU hardware._`,
     "",
     "### Rolling Open-Weight Catalog & Sizing Matrix",
     "",
@@ -344,8 +344,17 @@ async function main(): Promise<void> {
     const idx = existing.indexOf(marker);
     const rawPrefix = idx >= 0 ? existing.slice(0, idx).trimEnd() : existing.trimEnd();
     const prefix = rawPrefix.replace(/(?:\n+---)+$/g, "").trimEnd();
+    let suffix = "";
+    if (idx >= 0) {
+      const afterStart = idx + marker.length;
+      const nextSection = /\n## \d+\./.exec(existing.slice(afterStart));
+      if (nextSection && nextSection.index >= 0) {
+        const rawSuffix = existing.slice(afterStart + nextSection.index).trimStart();
+        suffix = `\n---\n\n${rawSuffix}`;
+      }
+    }
     const section = buildSection6Markdown(fuzz, stress);
-    await writeFile(reportPath, `${prefix}\n\n---\n\n${section}`, "utf8");
+    await writeFile(reportPath, `${prefix}\n\n---\n\n${section}${suffix}`, "utf8");
   }
 
   if (jsonOut) {

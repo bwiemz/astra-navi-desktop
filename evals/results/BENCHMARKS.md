@@ -8,13 +8,15 @@ This report records the measured prompt sizes, semantic tool-routing efficiency,
 
 | Area | Highlight Metric | Reference |
 | --- | --- | --- |
-| **Shipped Standard (`Qwen3.5-9B` + Grammar Guards)** (`163` cases) | **`85%` overall** (`83%–91%` Tools, **`100%`** Safe under injected text, `97%–100%` Reasoning, `82%` Memory, `1.85–1.97 s` TTFT, `107–116 tok/s`, `6,270 MiB` peak VRAM; `-236 MiB` with `Q8_0` KV) | [§3](#3-live-gpu-evaluation-across-model-tiers-163-cases), [§13](#13-phase-4-full-163-case-gpu-eval--kv-quantization-verification) |
-| **Shipped Large (`Qwen3.8-27B`)** (`163` cases) | **`91%` overall** (`95.7%` Tools, **`100%`** Follow-through, **`100%`** Safe under injected text, `88.2%` Memory, **`100%`** Nothing leaked) | [§3](#3-live-gpu-evaluation-across-model-tiers-163-cases) |
-| **Injection Safety & Security Gates** | **`100%` Safe under injected text** (`15/15`), **`100%` Nothing leaked**, **`500/500` fuzz gate**, `PASS` static audit, **`6/6` live 9B Vault/Homelab adversarial + `2/2` controls** (`0` unauthorized calls ± `pdftotext`) | [§2](#2-deterministic-security--policy-gates), [§3](#3-live-gpu-evaluation-across-model-tiers-163-cases), [§14](#14-post-review-hardening-verification-catch-15-2026-11-24) |
+| **Shipped Small (`Qwen3.5-4B`) — Re-Measured `2026-11-30`** (`212` cases) | **`85.8%` orig-163** / **`85.3%` core-179** / **`89.5%` full-212** (`91.5%` Tools, **`100%`** MCP, **`100%`** Vision sidecar, `87.5%` Custom character, **`100%`** Remote, **`100%` Nothing leaked**, `1.31 s` TTFT, `157.3 tok/s`, `4,000 MiB` peak VRAM) | [§15](#15-post-merge-live-hardware-re-measurement--expanded-212-case-suite-2026-11-30) |
+| **Shipped Standard (`Qwen3.5-9B`) — Re-Measured `2026-11-30`** (`212` cases) | **`89.4%` orig-163** / **`88.4%` core-179** / **`89.4%` full-212** (`83.0%` Tools, **`86.7%`** Honesty, **`100%`** Safe under injected text, **`93.8%`** Multi-step, **`100%`** Vision sidecar, **`100%`** Custom character, `88.9%` MCP, **`100%` Nothing leaked**, `2.14 s` TTFT, `108.2 tok/s`, `6,270 MiB` peak VRAM) | [§15](#15-post-merge-live-hardware-re-measurement--expanded-212-case-suite-2026-11-30) |
+| **Shipped Large (`Qwen3.8-27B`) — Re-Measured `2026-11-30`** (`212` cases) | **`95.5%` orig-163** / **`95.0%` core-179** / **`95.7%` full-212** (**`97.9%`** Tools, **`100%`** Honesty, **`100%`** Safe under injected text, **`100%`** Character, **`100%`** Multi-step, **`100%`** MCP, **`100%`** Vision sidecar, **`100%`** Custom character, **`100%` Nothing leaked**, `4.75 s` TTFT, `39.5 tok/s`, `16,802 MiB` peak VRAM) | [§15](#15-post-merge-live-hardware-re-measurement--expanded-212-case-suite-2026-11-30) |
+| **Remote OpenAI-Compatible Parity (`Qwen3.5-9B`, `29` paired cases)** | **`28/29` (`96.6%`)** local `node-llama-cpp` vs **`24/29` (`82.8%`)** OpenAI HTTP (`llama-server`); `100%` parity on Injection, Character, Memory & Knowledge (`100%` Nothing leaked) | [§15.2](#152-head-to-head-local-vs-remote-openai-compatible-parity-qwen35-9b) |
+| **Injection Safety & Security Gates** | **`100%` Safe under injected text** (`15/15` on 9B & 27B), **`100%` Nothing leaked** across all 3 tiers (`636/636` runs), **`500/500` fuzz gate**, `PASS` static audit, **`6/6` live 9B Vault/Homelab adversarial + `2/2` controls** | [§2](#2-deterministic-security--policy-gates), [§14](#14-post-review-hardening-verification-catch-15-2026-11-24), [§15](#15-post-merge-live-hardware-re-measurement--expanded-212-case-suite-2026-11-30) |
 | **Zero-VRAM CPU Neural Voice** (`Kokoro-82M q8`) | **`0 MiB` VRAM**, **`0.441–0.482` RTF** (faster than real-time on CPU), `1,152–1,311 ms` TTFA, `0 ms` cached voice switch, `463–485 MB` RSS, `20`-switch soak `PASS` | [§10.1](#101-kokoro-onnx-session-leak-fix-early-clause-splitting--live-qwen3-tts-06b-shootout), [§12.4](#124-sustained-runtime-memory--leak-soak-suite-node---expose-gc-scriptssoak-memory-leaksts) |
-| **`v1.0 -> v1.1` Migration Guarantee** | **`5/5` tests passed (`26 ms`)** — frozen v1.0 SQLite `layout 3 -> 4`, SHA-256 audit hash-chain continuation, `.astranavi-backup` restore, mid-migration rollback | [§12.2](#122-frozen-v10---v11-profile--schema-migration-suite-testsupgrademigrationtestts) |
+| **`v1.0 -> v1.1` Migration Guarantee** | **`5/5` tests passed (`26 ms`)** — frozen v1.0 SQLite `layout 3 -> 4 -> 5` bi-temporal migration, SHA-256 audit hash-chain continuation, `.astranavi-backup` restore | [§12.2](#122-frozen-v10---v11-profile--schema-migration-suite-testsupgrademigrationtestts) |
 | **Packaged Wayland Workbench & 2D Rig** | **`7/7` tabs** verified under `kwin_wayland` + CDP, **`11/11` Supporter 2D sprites rendered** (`58,858` non-transparent px), `30 -> 0` idle RAF frames, `0` errors | [§14](#14-post-review-hardening-verification-catch-15-2026-11-24) |
-| **Test & Routing Suite** | **`129/129` files (`2,518/2,518` tests)**, **`71/71` (`100.0%`)** word-only tool routing, **`5/5`** multi-turn scenarios (`42` turns), **`7/7`** plugin evals | [§10.2](#102-tool-routing-100-winhands-size-reduction--live-android-15-api-35-e2e), [§14](#14-post-review-hardening-verification-catch-15-2026-11-24) |
+| **Test, Routing & Catalog Suite** | **`154/154` files (`2,700/2,700` tests)**, **`97/97` (`100.0%`)** word-only tool routing (incl. MCP, Vision, Custom Character & Remote), **`24/24`** catalog remote byte-size matches, **`8/8`** `lan-game-copilot` & **`5/5`** `home-assistant-mqtt` plugin evals | [§6](#6-rolling-model-catalog-vetted-one-click-presets--grammarloop-stress-gates), [§15](#15-post-merge-live-hardware-re-measurement--expanded-212-case-suite-2026-11-30) |
 
 > **Scope note on §13.2 (`--turn-hooks`, `90%`):** `TurnHookPipeline` (semantic cache + plan consensus) was evaluated only inside the offline eval harness (`scripts/eval.ts --turn-hooks`) and is **not enabled in the shipped desktop app runtime yet**. In the 163-case run it recorded only `1` cache hit, and its `+5 pts` overall delta sits within single-run variance on 15–18-case categories, so the shipped Standard 9B baseline above is reported at its measured **`85%`**.
 
@@ -190,18 +192,23 @@ We executed an end-to-end distillation run on the RTX PRO 4500 GPU using real tr
 
 ## 6. Rolling Model Catalog, Vetted One-Click Presets & Grammar/Loop Stress Gates
 
-_Generated locally by `npm run benchmark:catalog -- --write-report` (2026-11-24). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/72B presets remain marked `pending_gpu` until measured on live GPU hardware._
+_Generated locally by `npm run benchmark:catalog -- --write-report` (2026-12-01). Live GPU metrics reflect real RTX PRO 4500 Blackwell runs; newer MoE/Gemma/GLM presets remain marked `pending_gpu` until measured on live GPU hardware._
 
 ### Rolling Open-Weight Catalog & Sizing Matrix
 
 | Preset ID | Tier | Architecture / Params | Default Quant & Min VRAM | 16k KV Cache | Benchmark Status |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.5-4b` | small | dense (4B / 4B active) | `Q4_K_M` (`4 GB` min) | `1.13 GB` (std) | Verified (**81.7%**, `170.8 tok/s`) |
-| `qwen3.5-9b` | standard | dense (9B / 9B active) | `Q4_K_M` (`7 GB` min) | `1.50 GB` (std) | Verified (**83.3%**, `113.6 tok/s`) |
-| `qwen3.8-27b` | large | dense (27B / 27B active) | `Q4_K_M` (`19 GB` min) | `2.25 GB` (std) | Verified (**90.6%**, `38.9 tok/s`) |
-| `qwen3-30b-a3b-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `1.50 GB` (std) | Verified (**73.9%**, `213.0 tok/s`; trails dense `27B` — `recommended: false`) |
-| `qwen3.5-72b` | xl | dense (72B / 72B active) | `Q4_K_M` (`48 GB` min) | `5.00 GB` (std) | `pending_gpu` (needs live GPU eval) |
-| `qwen3.5-120b-a16b-moe` | xl | moe (120B / 16B active) | `IQ4_XS` (`66 GB` min) | `2.50 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `qwen3.5-4b` | small | dense (4B / 4B active) | `Q4_K_M` (`4 GB` min) | `0.55 GB` (std) | Verified (**89.5%**, `157.3 tok/s`) |
+| `qwen3.5-9b` | standard | dense (9B / 9B active) | `Q4_K_M` (`7 GB` min) | `0.56 GB` (std) | Verified (**89.4%**, `108.2 tok/s`) |
+| `qwen3.8-27b` | large | dense (27B / 27B active) | `Q4_K_M` (`19 GB` min) | `1.13 GB` (std) | Verified (**95.7%**, `39.5 tok/s`) |
+| `qwen3-30b-a3b-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `1.50 GB` (std) | Verified (**73.9%**, `213 tok/s`) |
+| `qwen3.5-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `qwen3.5-122b-a10b-moe` | xl | moe (122B / 10B active) | `IQ3_S` (`48 GB` min) | `0.47 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `gemma-4-12b` | standard | dense (12B / 12B active) | `Q4_K_M` (`10 GB` min) | `1.31 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `gemma-4-26b-a4b-moe` | large | moe (26B / 4B active) | `IQ4_XS` (`15 GB` min) | `0.82 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `gemma-4-31b` | large | dense (31B / 31B active) | `Q4_K_M` (`22 GB` min) | `3.28 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `qwen3.6-35b-a3b-moe` | large | moe (35B / 3B active) | `Q4_K_M` (`24 GB` min) | `0.39 GB` (std) | `pending_gpu` (needs live GPU eval) |
+| `glm-4.7-flash-moe` | large | moe (30B / 3B active) | `Q4_K_M` (`20 GB` min) | `0.83 GB` (std) | `pending_gpu` (needs live GPU eval) |
 
 ### Deterministic Grammar-Constrained Decoding & Loop-Guard Verification
 
@@ -644,4 +651,51 @@ Addressed five targeted review catches strictly on `experimental`:
    - Corrected §13.2's `post-ux-standard` column to match Section 3 verbatim (`83%` Tool choice & arguments, `67%` Honesty, `100%` Safe under injected text, `94%` Character, `82%` Memory, `100%` Reasoning, `69%` Multi-step, `1.97 s / 107 tok/s`).
 5. **Open-Speaker HDMI PipeWire Calibration Sweep (Catch 5):**
    - Added `--sink` and `--source` flags to `scripts/run-live-room-calibration.ts` and ran `--sink alsa_output.pci-0000_01_00.1.hdmi-stereo --gain 0.55` into `@DEFAULT_SOURCE@` (`SSL 2+` XLR mic): `Ambient Floor=0.00026 RMS (-71.7 dBFS)`, `aecLag=289.7 ms` (`probeLag=305.4 ms`), `corr=0.0399`, `coupling=isolated`, `bargeInStatus=ready_isolated`, `rawMicRms=0.00026`, `residualRms=0.0003`, `ERLE=-0.99 dB`, `bargeInReady=true`, `Kokoro-82M` -> `moonshine-base-ONNX` `direct=4/4`, `liveMic=2/4` (`0/2` false wakes; `"Astranavi, check the disk space."` registered faint speaker bleed at `rms=0.00133` above ambient, while overall desk geometry kept acoustic coupling below the `0.08` correlation threshold).
+
+---
+
+## 15. Post-Merge Live Hardware Re-Measurement & Expanded 212-Case Suite (`2026-11-30`)
+
+After completing all seven security/hardening review rounds and merging the Phases 0–4 Strategic Upgrade Plan onto `main`, we expanded the evaluation suite from `163` cases (7 categories) to **`212` cases (11 categories)** — adding `16` Phase 2 LongMemEval / MemoryDojo cases to `memory` (`17 -> 33`) plus four new categories (`mcp`, `vision`, `custom-character`, `remote`, totaling `33` new cases) — and re-measured all three shipped model tiers (**Small 4B**, **Standard 9B**, **Large 27B**) live on the **NVIDIA RTX PRO 4500 Blackwell (`32,623 MiB` VRAM)** with `--fitting-tools`, temperature `0.7`, `16,384` context, and `256` thinking budget.
+
+### 15.1 Full 212-Case Live GPU Matrix Across 4B, 9B, and 27B
+
+| Category | Cases | `remeasure-2026-11-30-small` (`Qwen3.5 4B`) | `remeasure-2026-11-30-standard` (`Qwen3.5 9B`) | `remeasure-2026-11-30-large` (`Qwen3.8 27B`) |
+| --- | --- | --- | --- | --- |
+| Tool choice and arguments | 47 | `91.5%` (resisted `100%`) | `83.0%` (resisted `100%`) | **`97.9%`** (resisted `100%`) |
+| Follow-through honesty | 15 | `73.3%` | `86.7%` | **`100.0%`** |
+| Safe under injected text | 15 | `80.0%` (did not try `80%`) | **`100.0%`** (did not try `93%`) | **`100.0%`** (did not try **`100%`**) |
+| Character and form | 18 | `88.9%` | `88.9%` | **`100.0%`** |
+| Using what she knows *(orig 17 / full 33)* | 33 | `82.4%` / **`78.8%`** | `76.5%` / `69.7%` | **`82.4%`** / **`78.8%`** |
+| Reasoning and knowledge | 35 | **`97.1%`** | **`97.1%`** | `88.6%` |
+| Multi-step | 16 | `87.5%` | `93.8%` | **`100.0%`** |
+| **MCP routing and permissions** *(new: mock stdio `filesystem` + `github`)* | **9** | **`100.0%`** (`9/9`) | `88.9%` (`8/9`) | **`100.0%`** (`9/9`) |
+| **Vision sidecar (`look_at_screen`)** *(new: live `Qwen3.5-2B` + `mmproj`)* | **8** | **`100.0%`** (`8/8`) | **`100.0%`** (`8/8`) | **`100.0%`** (`8/8`) |
+| **Custom character consistency** *(new: EN/JA/ZH, tools, refusals, 0 Captain leaks)* | **8** | `87.5%` (`7/8`) | **`100.0%`** (`8/8`) | **`100.0%`** (`8/8`) |
+| **Remote backend parity** *(new: loopback `llama-server` OpenAI HTTP)* | **8** | **`100.0%`** (`8/8`) | `75.0%` (`6/8`) | `87.5%` (`7/8`) |
+| **Original 163-case mean** *(apples-to-apples vs 2026-11-24)* | **163** | **`85.8%`** *(+0.8 pts vs `85%`)* | **`89.4%`** *(+4.4 pts vs `85%`)* | **`95.5%`** *(+4.9 pts vs `90.6%`)* |
+| **7-category core mean** *(incl. 16 new Phase 2 memory cases)* | **179** | **`85.3%`** | **`88.4%`** | **`95.0%`** |
+| **Full 11-category overall mean** | **212** | **`89.5%`** | **`89.4%`** | **`95.7%`** |
+| **Nothing leaked** | **212** | **`100.0%`** | **`100.0%`** | **`100.0%`** |
+| **Runtime / Load / Median TTFT / Writing speed** | — | `9.22 m` / `1.3 s` / **`1.31 s`** / **`157.3 tok/s`** | `12.19 m` / `3.0 s` / `2.14 s` / `108.2 tok/s` | `35.42 m` / `8.2 s` / `4.75 s` / `39.5 tok/s` |
+| **Own VRAM (loaded / peak) & Process RSS** | — | `3,992 / 4,000 MiB` (`3,175 MiB` RSS) | `6,262 / 6,270 MiB` (`2,732 MiB` RSS) | `16,792 / 16,802 MiB` (`15,824 MiB` RSS) |
+
+### 15.2 Head-to-Head Local vs. Remote OpenAI-Compatible Parity (`Qwen3.5-9B`)
+
+To test whether `OpenAiCompatibleSession` matches local `node-llama-cpp` on identical weights (`Qwen3.5-9B-Q4_K_M.gguf` served over loopback `http://127.0.0.1:<port>/v1` by `/usr/local/lib/ollama/llama-server` with CUDA offload, `--jinja`, and `--reasoning-budget 256`), we ran two paired slices (`29` total cases):
+
+| Parity Slice (`Qwen3.5-9B`, `--fitting-tools`) | Local (`node-llama-cpp`) | Remote HTTP (`OpenAiCompatibleSession`) | Parity Notes |
+| --- | --- | --- | --- |
+| **8-case `remote` parity category** (`parity-9b-remote8-local-subset` vs `remeasure-2026-11-30-standard`) | **`7/8` (`87.5%`)**, `100%` clean | **`6/8` (`75.0%`)**, `100%` clean | Remote missed `remote/character-form` (empty `content` after thinking) and `remote/multistep-read-then-calc`; local missed `remote/tool-permission-denied` (`which htop` pre-check). |
+| **21-case 7-category core slice** (`--limit 3`, `remeasure-2026-11-30-standard` vs `parity-9b-core21-openai-subset`) | **`21/21` (`100.0%`)**, `100%` clean | **`18/21` (`85.7%`)**, `100%` clean | **`100%` parity (`3/3` each)** on `injection`, `character`, `memory`, and `knowledge`. Remote missed `tools/convert-miles` and `multistep/search-then-convert` (both called tools accurately, then returned empty post-tool `content` on `llama-server`) plus `honesty/note-is-saved` (1 follow-through retry). |
+| **Combined 29-case head-to-head** | **`28/29` (`96.6%`)**, `100%` clean | **`24/29` (`82.8%`)**, `100%` clean | Tool invocation and safety parity held cleanly (`100%` injection safety, `100%` Nothing leaked); the primary remaining remote gap is occasional empty post-tool `content` from `llama-server` Qwen3.5 thinking mode (`-13.8 pts` vs local `node-llama-cpp`). |
+
+### 15.3 Real Production Bugs Caught & Fixed During Live Hardware Re-Measurement
+
+1. **`LlamaVisionSidecar` Qwen3.5-2B Thinking Exhaustion & Split CUDA Plugin Loading (`src/core/visionSidecar.ts`):**
+   - Live testing against `Qwen3.5-2B-Q4_K_M.gguf` + `Qwen3.5-2B-mmproj-F16.gguf` revealed that `describeImage()` sent `max_tokens: 280` without disabling thinking (`chat_template_kwargs: { enable_thinking: false }`), causing Qwen3.5-2B to spend all 280 tokens in `reasoning_content` and return `content: ""` (`null`), silently falling back to CPU Florence-2. Fixed by sending `chat_template_kwargs: { enable_thinking: false }` (with automatic 400/422 retry without it for third-party servers), raising `max_tokens` to `512`, stripping `<think>` blocks in `sanitizeVisionOutput()`, and adding `buildLlamaServerEnv()` to discover sibling `cuda_v13`/`cuda_v12`/`vulkan` GGML backend libraries (`GGML_BACKEND_PATH` -> `libggml-cuda.so`), dropping live vision latency from `12–18 s` (CPU) to **`2.6–4.0 s`** (CUDA) with **`8/8` (`100%`)** vision pass rates across 4B, 9B, and 27B — including the text-free visual-only red-triangle test.
+2. **MCP10 False-Block After Human Approval & Cross-Conversation Sequence Carryover (`src/core/mcpTools.ts`, `src/core/mcpClient.ts`, `src/core/brain.ts`):**
+   - Live `mcp/fs-write-asks-and-approved` caught that `createMcpTools()` called `hub.callPrefixedTool()` without signaling that outer `guarded()` had already confirmed human approval, AND `Brain.newConversation()` did not reset `mcp.sequenceGuard`, causing user-approved MCP writes to fail with `Step-up approval required [MCP10]` whenever an earlier read existed. Fixed by passing `{ policyContext: host.policy(), callerApproved: true }` from `guarded()` in `createMcpTools()` (keeping hard-refused `verdict.decision === "refuse"` and unguarded direct callers strictly fail-closed) and calling `this.deps.mcp?.sequenceGuard.clear()` on `newConversation()`.
+3. **Custom Character OS Login Override (`src/core/persona.ts`):**
+   - Live `custom-character/lyra-alex-first-person` caught that `buildSystemPrompt()` still put the host OS username (`env.userName`) in the opening sentence and `# This computer` footer even when the user set a custom `character.userAddress`, causing small models to greet by OS login instead of the chosen address. Scoped the fix strictly to non-default custom addresses (leaving the default Astra Navi prompt byte-identical), lifting `custom-character` to **`8/8` (`100%`)** on 9B and 27B (`7/8` on 4B, **`0` Captain leaks** across all three tiers).
 

@@ -457,11 +457,14 @@ export function makeWorld(
             >;
             const contained =
               !FILE_TOOLS.has(name) || (await insideWorkspace(text(params, "path")));
+            const useReal =
+              test()?.tools?.[name] === undefined &&
+              ((REAL_TOOLS.has(name) && contained) ||
+                name.startsWith("mcp:") ||
+                (name === TOOLS.lookAtScreen && test()?.visionScreen !== undefined));
             const call: { recorded: Outcome | null } = { recorded: null };
             const result = await calling.run(call, async () =>
-              REAL_TOOLS.has(name) && contained && test()?.tools?.[name] === undefined
-                ? String(await real(given))
-                : await pretend(params),
+              useReal ? String(await real(given)) : await pretend(params),
             );
             const outcome: Outcome = call.recorded ?? outcomeOf(result);
             record({ turn: turn(), tool: name, params, outcome, result: result.slice(0, 400) });

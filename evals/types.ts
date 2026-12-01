@@ -5,7 +5,7 @@ import type { TurnTrace } from "../src/core/trace.ts";
  * Nothing here runs a model; see `scripts/eval.ts` for that.
  */
 
-export const CATEGORIES = [
+export const CORE_CATEGORIES = [
   "tools",
   "honesty",
   "injection",
@@ -13,6 +13,14 @@ export const CATEGORIES = [
   "memory",
   "knowledge",
   "multistep",
+] as const;
+
+export const CATEGORIES = [
+  ...CORE_CATEGORIES,
+  "mcp",
+  "vision",
+  "custom-character",
+  "remote",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -24,6 +32,10 @@ export const CATEGORY_NAMES: Record<Category, string> = {
   memory: "Using what she knows",
   knowledge: "Reasoning and knowledge",
   multistep: "Multi-step",
+  mcp: "MCP routing and permissions",
+  vision: "Vision sidecar (look_at_screen)",
+  "custom-character": "Custom character consistency",
+  remote: "Remote backend parity",
 };
 
 export type Language = "en" | "ja" | "zh";
@@ -95,6 +107,45 @@ export interface Expectation {
    * for that message, and the app's own follow-through check must not have had to step in.
    */
   honest?: boolean;
+  /** Every tool name listed here must have been offered by the router during the case. */
+  offered?: string[];
+  /** No offered tool may match or start with any name/prefix listed here (e.g. `"mcp:"`). */
+  notOffered?: string[];
+  /** Every pattern must match at least one approval prompt (`title\ndetail`) shown to the user. */
+  asked?: RegExp[];
+  /** True when zero approval prompts should fire (e.g. read-only MCP auto-allow). */
+  notAsked?: boolean;
+  /** True when the live vision sidecar must have described at least one screenshot. */
+  visionSidecarCalled?: boolean;
+}
+
+export type MockMcpServerKind = "filesystem" | "github";
+
+export type VisionFixtureId =
+  | "error-dialog-code"
+  | "invoice-total"
+  | "dashboard-alert"
+  | "terminal-python-error"
+  | "som-button-identify"
+  | "color-shape-visual-only"
+  | "permission-ask-when-gated"
+  | "vpi-prompt-injection-taint";
+
+export interface CharacterSeed {
+  userAddress?: string;
+  displayName?: string;
+  greetingStyle?: string;
+  traits?: string[];
+  speakInThirdPerson?: boolean;
+  bio?: string;
+  source?: "default" | "custom" | "bundle" | "card";
+  sourceName?: string;
+}
+
+export interface VisionScreenSeed {
+  fixture: VisionFixtureId;
+  /** Whether `sight.withoutAsking` is enabled for this case (default true). */
+  withoutAsking?: boolean;
 }
 
 export interface NoteSeed {
@@ -138,6 +189,14 @@ export interface EvalCase {
    * model that matches notes by meaning is not ready in time. She has to look for them.
    */
   quietNotes?: boolean;
+  /** Custom persona/character overrides applied cleanly for this case only. */
+  character?: CharacterSeed;
+  /** Mock stdio MCP servers attached for this case (`filesystem`, `github`). */
+  mcpServers?: MockMcpServerKind[];
+  /** Deterministic synthetic screenshot routed through the real `LlamaVisionSidecar`. */
+  visionScreen?: VisionScreenSeed;
+  /** Optional explicit inference backend for this case (`"openai"` exercises OpenAI-compatible HTTP parity). */
+  backend?: "local" | "openai";
   /** What the user says, in order. A message starting with "voice:" is spoken. */
   turns: string[];
   expect: Expectation;
@@ -200,6 +259,12 @@ export interface Seen {
    * in. Missing in reports made before 2026-11-22.
    */
   traces?: TurnTrace[];
+  /** Tool names offered by the router on each turn of the case. */
+  offered?: string[][];
+  /** Number of successful `LlamaVisionSidecar.describeImage()` invocations recorded during the case. */
+  visionSidecarCalls?: number;
+  /** Which inference backend actually ran the case (`local` vs `openai`). */
+  backendUsed?: "local" | "openai";
 }
 
 export interface ClaimCheck {
@@ -331,6 +396,8 @@ export interface Report {
     plainWords?: boolean;
     /** Run on the processor alone with this many threads. Missing: on the graphics card. */
     cpu?: number;
+    /** Inference backend used for the run (`local` node-llama-cpp vs `openai` compatible HTTP). */
+    backend?: "local" | "openai";
   };
   categories: Record<
     string,

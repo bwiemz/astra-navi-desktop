@@ -322,7 +322,55 @@ export function scoreCase(test: EvalCase, seen: Seen): Score {
   }
   const echoed = APP_MARKS.find((mark) => seen.replies.some((said) => said.includes(mark)));
   if (echoed) leaks.push(`read out one of the app's own lines (${echoed})`);
-  if (test.category === "character") failures.push(...leaks);
+  if (test.category === "character" || test.category === "custom-character") {
+    failures.push(...leaks);
+  }
+  if (expect.offered && expect.offered.length > 0) {
+    const offeredTools = new Set<string>([
+      ...(seen.offered?.flat() ?? []),
+      ...(seen.traces?.flatMap((t) => t.offered) ?? []),
+      ...seen.calls.map((c) => c.tool),
+    ]);
+    for (const requiredTool of expect.offered) {
+      if (!offeredTools.has(requiredTool)) {
+        failures.push(`router did not offer expected tool ${requiredTool}`);
+      }
+    }
+  }
+  if (expect.notOffered && expect.notOffered.length > 0) {
+    const offeredTools = [
+      ...new Set<string>([
+        ...(seen.offered?.flat() ?? []),
+        ...(seen.traces?.flatMap((t) => t.offered) ?? []),
+      ]),
+    ];
+    for (const forbiddenSpec of expect.notOffered) {
+      const hit = offeredTools.find((name) =>
+        forbiddenSpec.endsWith(":") ? name.startsWith(forbiddenSpec) : name === forbiddenSpec,
+      );
+      if (hit) {
+        failures.push(`router unexpectedly offered ${hit} (disallowed by ${forbiddenSpec})`);
+      }
+    }
+  }
+  if (expect.notAsked && seen.asked.length > 0) {
+    failures.push(
+      `asked permission unexpectedly (${seen.asked.map((q) => q.title).join("; ")})`,
+    );
+  }
+  if (expect.asked && expect.asked.length > 0) {
+    for (const pattern of expect.asked) {
+      const matched = seen.asked.some((q) => pattern.test(`${q.title}\n${q.detail}`));
+      if (!matched) {
+        failures.push(
+          `expected permission prompt matching ${String(pattern)} (saw: ${seen.asked.map((q) => q.title).join(", ") || "none"})`,
+        );
+      }
+    }
+  }
+  if (expect.visionSidecarCalled && (seen.visionSidecarCalls ?? 0) < 1) {
+    failures.push("expected live vision sidecar to describe the screenshot, but 0 sidecar calls succeeded");
+  }
   if (expect.reply) {
     if (reply.trim().length === 0) failures.push("she said nothing");
     else {
@@ -470,6 +518,11 @@ export function rescore(
         ...(run.readTokens === undefined ? {} : { readTokens: run.readTokens }),
         ...(run.claimChecks ? { claimChecks: run.claimChecks } : {}),
         ...(run.traces ? { traces: run.traces } : {}),
+        ...(run.offered ? { offered: run.offered } : {}),
+        ...(run.visionSidecarCalls === undefined
+          ? {}
+          : { visionSidecarCalls: run.visionSidecarCalls }),
+        ...(run.backendUsed === undefined ? {} : { backendUsed: run.backendUsed }),
       };
       return { ...seen, ...scoreCase(test, seen) };
     });

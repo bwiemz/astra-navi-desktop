@@ -2020,6 +2020,8 @@ export interface McpCallGuard {
   policyContext?: PolicyContext;
   onOutsideText?: () => void;
   confirm?: (reason: string, sensitive: boolean) => Promise<boolean>;
+  /** True only when the outer `guarded()` policy gate already evaluated `verdictForTool` and obtained human approval. */
+  callerApproved?: boolean;
 }
 
 export interface McpServerRuntimeStatus {
@@ -2639,7 +2641,15 @@ export class McpHub {
       throw new Error(`MCP tool "${serverId}.${toolName}" is blocked by per-tool permission scope [MCP02].`);
     }
     const activeSeqGuard = guard?.policyContext?.sequenceGuard ?? this.sequenceGuard;
-    if (guard?.policyContext || guard?.confirm) {
+    const seq = activeSeqGuard.evaluate(fullToolName, args, {
+      mcpAnnotations: registeredTool.annotations,
+    });
+    if (seq.blocked) {
+      throw new Error(
+        seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}".`,
+      );
+    }
+    if (guard?.policyContext || guard?.confirm || guard?.callerApproved) {
       const verdict = evaluateMcpToolVerdict(
         serverId,
         registeredTool,
@@ -2651,22 +2661,17 @@ export class McpHub {
         this.scopeFor(client),
         args,
       );
-      if (verdict.decision === "ask") {
+      if (verdict.decision === "ask" && guard.callerApproved !== true) {
         const ok = guard.confirm ? await guard.confirm(verdict.reason, verdict.sensitive) : false;
         if (!ok) {
           throw new Error(`Permission denied for MCP tool "${fullToolName}": ${verdict.reason}`);
         }
       }
-    } else {
-      const seq = activeSeqGuard.evaluate(fullToolName, args, {
-        mcpAnnotations: registeredTool.annotations,
-      });
-      if (seq.blocked || seq.stepUpRequired) {
-        throw new Error(
-          seq.reason ??
-            `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
-        );
-      }
+    } else if (seq.stepUpRequired) {
+      throw new Error(
+        seq.reason ??
+          `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
+      );
     }
     activeSeqGuard.record(fullToolName, args, {
       mcpAnnotations: registeredTool.annotations,

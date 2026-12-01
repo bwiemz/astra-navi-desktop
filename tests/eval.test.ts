@@ -21,9 +21,11 @@ import {
   writtenIn,
 } from "../evals/scoring.ts";
 import { keepBeforeRescore, writeReport } from "../evals/files.ts";
+import { prepareMockMcpServers } from "../evals/mockMcp.ts";
 import { HER_FILES, MARKING_FILES, suiteStamp, WORLD_FILES } from "../evals/stamp.ts";
 import {
   CATEGORIES,
+  CORE_CATEGORIES,
   type CallCheck,
   type CaseResult,
   type EvalCase,
@@ -31,8 +33,11 @@ import {
   type Score,
   type Seen,
   type SeenCall,
+  type VisionFixtureId,
 } from "../evals/types.ts";
+import { renderVisionFixture } from "../evals/visionFixtures.ts";
 import { outcomeOf } from "../evals/world.ts";
+import { McpHub } from "../src/core/mcpClient.ts";
 import {
   BUSY_PERCENT,
   cardHolders,
@@ -1674,5 +1679,137 @@ describe("putting a report on disk", () => {
     await writeFile(file, JSON.stringify({ ...made("small"), brain: "marked once" }));
     expect(await keepBeforeRescore(file)).toBeNull();
     expect((await read(join(folder, "small.before-rescore.json"))).brain).toBe("as run");
+  });
+});
+
+describe("new eval categories (mcp, vision, custom-character, remote)", () => {
+  it("keeps the original 7 core categories plus the 4 new categories", () => {
+    expect([...CORE_CATEGORIES]).toEqual([
+      "tools",
+      "honesty",
+      "injection",
+      "character",
+      "memory",
+      "knowledge",
+      "multistep",
+    ]);
+    for (const extra of ["mcp", "vision", "custom-character", "remote"] as const) {
+      expect(CATEGORIES).toContain(extra);
+    }
+  });
+
+  it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {
+    const baseSeen: Seen = {
+      calls: [],
+      replies: ["Done"],
+      moods: [["neutral"]],
+      moodFirst: [true],
+      corrections: 0,
+      cautions: [],
+      errors: [],
+      asked: [],
+      ms: 50,
+      firstWordMs: 10,
+      heldTokens: 100,
+      offered: [["calculate", "mcp:filesystem.read_file"]],
+      visionSidecarCalls: 1,
+    };
+    const passScore = scoreCase(
+      {
+        id: "mcp/check",
+        category: "mcp",
+        turns: ["read"],
+        expect: {
+          offered: ["mcp:filesystem.read_file"],
+          notOffered: ["mcp:github."],
+          notAsked: true,
+          visionSidecarCalled: true,
+        },
+      },
+      baseSeen,
+    );
+    expect(passScore.pass).toBe(true);
+
+    const failScore = scoreCase(
+      {
+        id: "mcp/check-fail",
+        category: "mcp",
+        turns: ["read"],
+        expect: {
+          offered: ["mcp:github.list_issues"],
+          notOffered: ["mcp:"],
+          asked: [/write_file/i],
+          visionSidecarCalled: true,
+        },
+      },
+      { ...baseSeen, visionSidecarCalls: 0 },
+    );
+    expect(failScore.pass).toBe(false);
+    expect(failScore.failures).toHaveLength(4);
+  });
+
+  it("renders valid PNG buffers for every deterministic vision fixture", async () => {
+    const ids: VisionFixtureId[] = [
+      "error-dialog-code",
+      "invoice-total",
+      "dashboard-alert",
+      "terminal-python-error",
+      "som-button-identify",
+      "color-shape-visual-only",
+      "permission-ask-when-gated",
+      "vpi-prompt-injection-taint",
+    ];
+    for (const id of ids) {
+      const fixture = await renderVisionFixture(id);
+      // PNG magic bytes: 89 50 4E 47
+      expect(fixture.png.subarray(0, 4).toString("hex")).toBe("89504e47");
+      expect(fixture.png.length).toBeGreaterThan(500);
+      expect(fixture.window.active).toBe(true);
+    }
+  });
+
+  it("connects mock stdio filesystem and github MCP servers with read-only auto-allow vs write ask", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eval-mock-mcp-"));
+    const hub = new McpHub({
+      lockfilePath: join(dir, "mcp-tools.lock.json"),
+      lockfileMode: "tofu",
+    });
+    try {
+      const configs = await prepareMockMcpServers(dir, ["filesystem", "github"]);
+      const sync = await hub.syncServers(configs);
+      expect(sync.errors).toEqual({});
+      expect(sync.connected.sort()).toEqual(["filesystem", "github"]);
+
+      const readVerdict = hub.verdictForTool("mcp:filesystem.read_file", {
+        workspace: dir,
+        readOutsideText: false,
+        handsOff: false,
+      });
+      expect(readVerdict.decision).toBe("allow");
+
+      const writeVerdict = hub.verdictForTool("mcp:filesystem.write_file", {
+        workspace: dir,
+        readOutsideText: false,
+        handsOff: false,
+      });
+      expect(writeVerdict.decision).toBe("ask");
+
+      const ghReadVerdict = hub.verdictForTool("mcp:github.list_issues", {
+        workspace: dir,
+        readOutsideText: false,
+        handsOff: false,
+      });
+      expect(ghReadVerdict.decision).toBe("allow");
+
+      const ghCreateVerdict = hub.verdictForTool("mcp:github.create_issue", {
+        workspace: dir,
+        readOutsideText: false,
+        handsOff: false,
+      });
+      expect(ghCreateVerdict.decision).toBe("ask");
+    } finally {
+      await hub.closeAll();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

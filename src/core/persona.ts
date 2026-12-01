@@ -322,8 +322,10 @@ export function buildSystemPrompt(
     .join("\n");
   const lines = (...parts: (string | false)[]): string =>
     parts.filter((part): part is string => part !== false).join("\n");
+  const screenOwner =
+    !isDefaultAddress && customAddress.trim().length > 0 ? userLabel : env.userName;
   const identityIntro = characterOverride?.displayName
-    ? `You are ${displayName}, a desktop companion living on ${env.userName}'s screen.${characterOverride.greetingStyle ? ` Your greeting style is ${characterOverride.greetingStyle}.` : ""}`
+    ? `You are ${displayName}, a desktop companion living on ${screenOwner}'s screen.${characterOverride.greetingStyle ? ` Your greeting style is ${characterOverride.greetingStyle}.` : ""}`
     : `You are Astra Navi (short name "Astra"), a local AI navigator who lives in a small window on ${env.userName}'s screen. You chat with them and do things on their PC with your tools.\n\nYou run locally on an open AI model on this computer under Astra Navi Desktop, keeping ${userPossessive} files, memory, and screen private on their own hardware.`;
   const extraTraits =
     characterOverride?.traits && characterOverride.traits.length > 0
@@ -444,7 +446,7 @@ ${memorySnapshot}
 </memories>
 
 # This computer
-- User: ${env.userName}, home folder ${env.home}
+- ${!isDefaultAddress && customAddress.trim().length > 0 ? `OS login: ${env.userName}, home folder ${env.home} (always address them as "${userLabel}", not "${env.userName}")` : `User: ${env.userName}, home folder ${env.home}`}
 - System: ${env.osName}, ${env.desktop}
 - Your own folder for files you make: ${env.workspace}
 - Today is ${today}

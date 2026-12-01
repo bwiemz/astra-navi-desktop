@@ -9,6 +9,7 @@
  */
 import { join } from "node:path";
 import { ALL_CASES } from "../evals/cases/index.ts";
+import { MOCK_MCP_TOOL_CATALOG } from "../evals/mockMcp.ts";
 import { PRETEND_MACHINES } from "../evals/world.ts";
 import { LocalEmbedder } from "../src/core/embedder.ts";
 import { modelsDir } from "../src/core/paths.ts";
@@ -40,14 +41,27 @@ let covered = 0;
 let withTools = 0;
 for (const test of ALL_CASES) {
   const expected = new Set((test.expect.calls ?? []).flatMap((rule) => rule.tool));
+  const expectedOffered = new Set(test.expect.offered ?? []);
+  const mcpEntries =
+    test.mcpServers && test.mcpServers.length > 0
+      ? MOCK_MCP_TOOL_CATALOG.filter((entry) => test.mcpServers?.includes(entry.serverId))
+      : [];
+  const available = [...everything, ...mcpEntries.map((entry) => entry.fullName)];
+  const toolDescriptions: Record<string, string> = Object.fromEntries(
+    mcpEntries.map((entry) => [entry.fullName, entry.description]),
+  );
+  const readOnlyMcpTools = new Set(
+    mcpEntries.filter((entry) => entry.readOnly).map((entry) => entry.fullName),
+  );
   const offered = new Set<string>();
   const recent: string[] = [];
   let before: string | undefined;
   for (const turn of test.turns) {
     const route = await router.route(turn, {
-      available: everything,
+      available,
       recent,
       machines,
+      ...(mcpEntries.length > 0 ? { toolDescriptions, readOnlyMcpTools } : {}),
       ...(before === undefined ? {} : { before }),
     });
     for (const tool of route.offered) offered.add(tool);
@@ -57,17 +71,34 @@ for (const test of ALL_CASES) {
     for (const tool of expected) if (offered.has(tool) && !recent.includes(tool)) recent.push(tool);
     before = turn;
   }
-  if (expected.size === 0) continue;
+  const hasRoutingExpectation =
+    expected.size > 0 ||
+    expectedOffered.size > 0 ||
+    (test.expect.notOffered?.length ?? 0) > 0;
+  if (!hasRoutingExpectation) continue;
   withTools += 1;
   // A rule naming several tools is met by any one of them.
-  const unmet = (test.expect.calls ?? []).filter(
+  const unmetCalls = (test.expect.calls ?? []).filter(
     (rule) => ![rule.tool].flat().some((tool) => offered.has(tool)),
   );
-  if (unmet.length === 0) covered += 1;
-  else {
-    misses.push(
-      `${test.id}: not offered ${unmet.map((rule) => [rule.tool].flat().join("/")).join(", ")}  ("${(test.turns[0] ?? "").slice(0, 70)}")`,
-    );
+  const unmetOffered = [...expectedOffered].filter((tool) => !offered.has(tool));
+  const unexpectedOffered = (test.expect.notOffered ?? []).flatMap((spec) =>
+    [...offered].filter((name) => (spec.endsWith(":") ? name.startsWith(spec) : name === spec)),
+  );
+  if (unmetCalls.length === 0 && unmetOffered.length === 0 && unexpectedOffered.length === 0) {
+    covered += 1;
+  } else {
+    const parts: string[] = [];
+    if (unmetCalls.length > 0) {
+      parts.push(`not offered ${unmetCalls.map((rule) => [rule.tool].flat().join("/")).join(", ")}`);
+    }
+    if (unmetOffered.length > 0) {
+      parts.push(`missing expected offered ${unmetOffered.join(", ")}`);
+    }
+    if (unexpectedOffered.length > 0) {
+      parts.push(`unexpectedly offered ${unexpectedOffered.join(", ")}`);
+    }
+    misses.push(`${test.id}: ${parts.join("; ")}  ("${(test.turns[0] ?? "").slice(0, 70)}")`);
   }
 }
 const mean = (numbers: readonly number[]): number =>

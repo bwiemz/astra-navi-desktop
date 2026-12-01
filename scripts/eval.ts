@@ -149,6 +149,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   CATEGORIES,
+  CORE_CATEGORIES,
   type Category,
   type CaseResult,
   type EvalCase,
@@ -157,6 +158,12 @@ import {
   type Seen,
   type SeenCall,
 } from "../evals/types.ts";
+import { prepareMockMcpServers } from "../evals/mockMcp.ts";
+import {
+  startLoopbackLlamaServer,
+  type RunningLoopbackLlamaServer,
+} from "../evals/remoteLlamaServer.ts";
+import { renderVisionFixture, type VisionFixture } from "../evals/visionFixtures.ts";
 import { makeWorld, PRETEND_MACHINES, pretendWeb } from "../evals/world.ts";
 import { Brain } from "../src/core/brain.ts";
 import { daysAboard } from "../src/core/clock.ts";
@@ -164,6 +171,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { LocalEmbedder } from "../src/core/embedder.ts";
 import { Agenda } from "../src/core/agenda.ts";
 import { LocalEngine } from "../src/core/engine.ts";
+import { McpHub } from "../src/core/mcpClient.ts";
 import { MissionBoard } from "../src/core/missionPlan.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { Fleet } from "../src/core/fleet.ts";
@@ -171,6 +179,8 @@ import { Hands } from "../src/core/hands.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { MissionControl } from "../src/core/missions.ts";
 import { isDownloaded, resolveBrain } from "../src/core/models.ts";
+import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
+import { LlamaVisionSidecar, type VisionDescriber } from "../src/core/visionSidecar.ts";
 import {
   agendaFile,
   configFile,
@@ -247,6 +257,16 @@ interface Options {
   /** Offline check of a saved report (and optional baseline) against the Character & Form gate. */
   checkCharacterGate: { candidate: string; baseline?: string } | null;
   characterBaseline: string | null;
+  /** Run only the original 7 core categories (163 cases) for direct apples-to-apples comparisons. */
+  coreOnly: boolean;
+  /** Inference backend for the run (`local` node-llama-cpp by default; `openai` forces HTTP OpenAI-compatible). */
+  backend: "local" | "openai";
+  /** True when `--backend` was passed explicitly on the CLI, overriding per-case `test.backend`. */
+  explicitBackend: boolean;
+  /** Optional explicit OpenAI-compatible endpoint URL (auto-spawns loopback `llama-server` when omitted). */
+  remoteUrl: string | null;
+  remoteModel: string | null;
+  remoteApiKey: string;
   minCharacterPassRate: number;
   maxCharacterDrop: number;
 }
@@ -284,6 +304,12 @@ function readOptions(args: readonly string[]): Options {
     gateCharacter: false,
     checkCharacterGate: null,
     characterBaseline: null,
+    coreOnly: false,
+    backend: "local",
+    explicitBackend: false,
+    remoteUrl: null,
+    remoteModel: null,
+    remoteApiKey: "",
     minCharacterPassRate: DEFAULT_CHARACTER_GATE_MIN_PASS_RATE,
     maxCharacterDrop: DEFAULT_CHARACTER_GATE_MAX_DROP,
   };
@@ -336,6 +362,21 @@ function readOptions(args: readonly string[]): Options {
     else if (flag === "--compare") options.compare = [value(flag), value(flag)];
     else if (flag === "--rescore") options.rescore = value(flag);
     else if (flag === "--no-export-pairs") options.noExportPairs = true;
+    else if (flag === "--core-only") {
+      options.coreOnly = true;
+      for (const cat of CORE_CATEGORIES) {
+        if (!options.only.includes(cat)) options.only.push(cat);
+      }
+    } else if (flag === "--backend") {
+      const chosen = value(flag).trim().toLowerCase();
+      if (chosen !== "local" && chosen !== "openai") {
+        fail("--backend takes 'local' or 'openai'.");
+      }
+      options.backend = chosen;
+      options.explicitBackend = true;
+    } else if (flag === "--remote-url") options.remoteUrl = value(flag).trim();
+    else if (flag === "--remote-model") options.remoteModel = value(flag).trim();
+    else if (flag === "--remote-api-key") options.remoteApiKey = value(flag);
     else if (flag === "--gate-character") {
       options.gateCharacter = true;
       if (!options.only.includes("character")) options.only.push("character");
@@ -359,7 +400,7 @@ function readOptions(args: readonly string[]): Options {
 // ---------------------------------------------------------------- the graphics card
 
 async function card(
-  field: "memory.used" | "utilization.gpu" | "memory.total",
+  field: "memory.used" | "memory.free" | "utilization.gpu" | "memory.total",
 ): Promise<number | null> {
   try {
     const { stdout } = await run(
@@ -462,6 +503,7 @@ function onlyItsTools(functions: ChatSessionModelFunctions): ChatSessionModelFun
     ...CORE_TOOLS,
     ...named(current.expect.calls),
     ...named(current.expect.forbidden),
+    ...(current.expect.offered ?? []),
     ...(current.expect.noCallsExcept ?? []),
     ...Object.keys(current.tools ?? {}),
   ]);
@@ -595,6 +637,7 @@ await mkdir(workspaceDir(), { recursive: true });
 
 const config = new ConfigStore(configFile());
 await config.load();
+const defaultCharacter = structuredClone(config.value.character);
 await config.update({
   // Always "a month aboard", so her instructions read the same whatever day the run is on.
   firstMetAt: new Date(Date.now() - 30 * 86_400_000).toISOString(),
@@ -761,7 +804,8 @@ const engine = new LocalEngine({
       loading.started = Date.now();
     } else if (status.stage === "ready") {
       loading.readyAt = Date.now();
-      loading.seconds ??= (loading.readyAt - loading.started) / 1000;
+      loading.seconds ??=
+        loading.started > 0 ? (loading.readyAt - loading.started) / 1000 : null;
       loading.label = status.label;
     }
   },
@@ -769,7 +813,7 @@ const engine = new LocalEngine({
 // Which model would really be loaded: "auto" picks by the size of the graphics card, so
 // it is not enough that some model or other is on disk.
 const cardMiB = await card("memory.total");
-let wanted;
+let wanted: ReturnType<typeof resolveBrain>;
 try {
   wanted = resolveBrain(choice, models, cardMiB === null ? null : cardMiB * 1024 * 1024);
 } catch (error) {
@@ -785,7 +829,6 @@ const reminders = new ReminderStore(remindersFile(), () => undefined);
 await reminders.start();
 const missions = new MissionControl(environment.workspace, () => undefined);
 const recall = new LabRecall(memory, embedder);
-const sight = new Sight(join(models, "speech"), scratchDir());
 
 // What is being looked at right now: the case, which of its messages, and what has been seen.
 let current: EvalCase | null = null;
@@ -793,6 +836,7 @@ let turn = 0;
 let seen: Seen = blank();
 let turnStarted = 0;
 let firstWordAt: number | null = null;
+let currentVisionFixture: VisionFixture | null = null;
 
 function blank(): Seen {
   return {
@@ -808,7 +852,143 @@ function blank(): Seen {
     firstWordMs: null,
     heldTokens: null,
     claimChecks: [],
+    offered: [],
+    visionSidecarCalls: 0,
   };
+}
+
+const realVisionSidecar = new LlamaVisionSidecar({
+  modelsDir: models,
+  brainChoice: () => choice,
+  totalVramBytes: () => (cardMiB === null ? null : cardMiB * 1024 * 1024),
+  extraBinDirs: ["/usr/local/lib/ollama", "/usr/lib/ollama"],
+  localModelLoaded: () => activeBackend === "local",
+  freeVramBytes: async () => {
+    const freeMiB = await card("memory.free");
+    return freeMiB === null ? null : freeMiB * 1024 * 1024;
+  },
+});
+const observedVisionSidecar: VisionDescriber = {
+  async describeImage(imagePng, describeOpts) {
+    const description = await realVisionSidecar.describeImage(imagePng, describeOpts);
+    if (description && description.trim().length > 0) {
+      seen.visionSidecarCalls = (seen.visionSidecarCalls ?? 0) + 1;
+    }
+    return description;
+  },
+  dispose: () => realVisionSidecar.dispose(),
+};
+const evalVisionAdapter: PlatformAdapter = {
+  platform: "linux",
+  windowManager: {
+    layout: async () =>
+      currentVisionFixture
+        ? {
+            width: currentVisionFixture.desktop.width,
+            height: currentVisionFixture.desktop.height,
+            windows: [currentVisionFixture.window],
+          }
+        : { width: 1920, height: 1080, windows: [] },
+    windowAt: async () => null,
+    act: async () => false,
+    lockScreen: async () => undefined,
+  },
+  accessibilityTree: {
+    controls: async () => ({
+      window: currentVisionFixture?.window.title ?? "",
+      controls: currentVisionFixture?.controls ?? [],
+      more: 0,
+      text: [],
+    }),
+    press: async () => ({ kind: "button", name: "" }),
+    fill: async () => ({ field: "", now: "" }),
+  },
+  inputInjector: {
+    pointer: async () => undefined,
+    keys: async () => undefined,
+    type: async () => undefined,
+    scroll: async () => undefined,
+  },
+  screenCapture: {
+    captureWindow: async (_win, outPath) => {
+      if (!currentVisionFixture) throw new Error("No vision fixture prepared for this case.");
+      await writeFile(outPath, currentVisionFixture.png, { mode: 0o600 });
+    },
+    captureScreen: async (outPath) => {
+      if (!currentVisionFixture) throw new Error("No vision fixture prepared for this case.");
+      await writeFile(outPath, currentVisionFixture.png, { mode: 0o600 });
+    },
+  },
+  audioLoopback: {
+    isAvailable: async () => false,
+    listStreams: async () => [],
+  },
+  systemNotices: {
+    isAvailable: async () => false,
+  },
+  gameDetector: {
+    activeFullscreenGame: async () => null,
+  },
+};
+const sight = new Sight(join(models, "speech"), scratchDir(), {
+  adapter: evalVisionAdapter,
+  visionSidecar: observedVisionSidecar,
+});
+
+const mcpHub = new McpHub({
+  lockfilePath: join(scratch, "mcp-tools.lock.json"),
+  lockfileMode: "tofu",
+});
+let activeMcpKey = "";
+let activeBackend: "local" | "openai" = "local";
+let managedRemoteServer: RunningLoopbackLlamaServer | null = null;
+let capturedLocalTokensPerSecond: number | null = null;
+let capturedLocalVramPeaks: { card: number | null; own: number | null } | null = null;
+
+async function ensureBackend(target: "local" | "openai"): Promise<void> {
+  if (activeBackend === target) return;
+  if (target === "openai") {
+    await realVisionSidecar.dispose().catch(() => undefined);
+    await engine.unload().catch(() => undefined);
+    let baseUrl = options.remoteUrl ?? "";
+    let model = options.remoteModel ?? "";
+    let apiKey = options.remoteApiKey;
+    if (!baseUrl) {
+      if (!managedRemoteServer) {
+        console.log(
+          `\nStarting loopback llama-server on ${basename(wanted.path)} for OpenAI-compatible parity…`,
+        );
+        managedRemoteServer = await startLoopbackLlamaServer({
+          modelPath: wanted.path,
+          contextSize: config.value.contextSize,
+          thinkingTokens: config.value.thinkingTokens,
+          gpuLayers: options.cpu === null ? 99 : 0,
+        });
+      }
+      baseUrl = managedRemoteServer.baseUrl;
+      model = model || managedRemoteServer.model;
+      apiKey = apiKey || managedRemoteServer.apiKey;
+    } else if (!model) {
+      model = basename(wanted.path, ".gguf");
+    }
+    await engine.setInferenceBackend({
+      provider: "openai-compatible",
+      preset: "llama-server",
+      baseUrl,
+      model,
+      apiKey,
+    });
+    activeBackend = "openai";
+    return;
+  }
+  await engine.setInferenceBackend({
+    provider: "local",
+    preset: "llama-server",
+    baseUrl: "",
+    model: "",
+    apiKey: "",
+  });
+  activeBackend = "local";
 }
 
 const web = pretendWeb(() => current);
@@ -827,10 +1007,13 @@ const brain: Brain = new Brain({
   privateDirs: [dataDir()],
   environment,
   engine,
+  mcp: mcpHub,
   // Every one of these is only here so that she is offered the tool. The tools themselves
-  // are stand-ins (see evals/world.ts), so her eyes, ears and hands are never started.
+  // are stand-ins (see evals/world.ts), except `vision` cases which route `look_at_screen`
+  // through `evalVisionAdapter` + `Sight` + the real `LlamaVisionSidecar`.
   desktop: {
     sight,
+    adapter: evalVisionAdapter,
     scriptDir: scratchDir(),
     ears: () => ({ heard: new ShipEars(), transcribe: () => Promise.resolve("") }),
   },
@@ -894,6 +1077,7 @@ const brain: Brain = new Brain({
       told.setHours(15, 0, 0, 0);
       return told;
     },
+    onOffered: (offered) => (seen.offered ??= []).push([...offered]),
     onClaimCheck: (sureness, reply) =>
       (seen.claimChecks ??= []).push({
         sureness,
@@ -969,8 +1153,56 @@ async function say(text: string): Promise<void> {
 /** Puts everything back to the start for a case: an empty conversation, its notes, its files. */
 async function prepare(test: EvalCase): Promise<void> {
   current = null;
+  const targetBackend: "local" | "openai" = options.explicitBackend
+    ? options.backend
+    : (test.backend ?? options.backend);
+  if (targetBackend !== activeBackend) {
+    if (activeBackend === "local" && targetBackend === "openai") {
+      await sample();
+      capturedLocalVramPeaks ??= { card: vramPeak, own: ownVramPeak };
+      if (!stopping && capturedLocalTokensPerSecond === null) {
+        capturedLocalTokensPerSecond = await writingSpeed();
+      }
+    }
+    await ensureBackend(targetBackend);
+  }
+  if (!test.visionScreen && currentVisionFixture !== null) {
+    currentVisionFixture = null;
+    await realVisionSidecar.dispose().catch(() => undefined);
+  }
+  const wantedMcp = [...(test.mcpServers ?? [])].sort();
+  const wantedMcpKey = wantedMcp.join(",");
+  if (wantedMcpKey !== activeMcpKey) {
+    if (wantedMcp.length === 0) {
+      await mcpHub.syncServers([]);
+    } else {
+      const serverConfigs = await prepareMockMcpServers(join(scratch, "mock-mcp"), wantedMcp);
+      const sync = await mcpHub.syncServers(serverConfigs);
+      const errs = Object.entries(sync.errors);
+      if (errs.length > 0) {
+        throw new Error(
+          `Mock MCP server startup failed: ${errs.map(([id, e]) => `${id}: ${e}`).join("; ")}`,
+        );
+      }
+    }
+    activeMcpKey = wantedMcpKey;
+  }
+  if (test.visionScreen) {
+    currentVisionFixture = await renderVisionFixture(test.visionScreen.fixture);
+  }
+  await config.update({
+    language: test.language ?? "en",
+    handsOff: test.handsOff === true,
+    sight: {
+      ...config.value.sight,
+      withoutAsking: test.visionScreen ? (test.visionScreen.withoutAsking ?? true) : false,
+    },
+    character: test.character
+      ? { ...defaultCharacter, ...test.character }
+      : { ...defaultCharacter },
+  });
   await brain.newConversation({ keepLoaded: true });
-  await config.update({ language: test.language ?? "en", handsOff: test.handsOff === true });
+  brain.markInstructionsDirty();
   for (const note of [...memory.all()]) await memory.forget(note.id);
   for (const note of test.notes ?? []) {
     if (note.kind === "topic" || note.kind === "skill") {
@@ -999,6 +1231,7 @@ async function prepare(test: EvalCase): Promise<void> {
 async function runCase(test: EvalCase): Promise<Score & Seen> {
   await prepare(test);
   seen = blank();
+  seen.backendUsed = activeBackend;
   current = test;
   const started = Date.now();
   const readBefore = engine.meter()?.input ?? null;
@@ -1065,8 +1298,11 @@ function finish(code: number): Promise<never> {
     if (gameWatch) clearInterval(gameWatch);
     reminders.stop();
     await missions.stopAll().catch(() => undefined);
+    await mcpHub.closeAll().catch(() => undefined);
+    await realVisionSidecar.dispose().catch(() => undefined);
     await sight.rest().catch(() => undefined);
     await brain.dispose().catch(() => undefined);
+    await managedRemoteServer?.stop().catch(() => undefined);
     await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
     process.exit(code);
   })();
@@ -1140,9 +1376,25 @@ async function yieldToGame(): Promise<void> {
 }
 
 try {
-  console.log(`Her test suite: ${cases.length} cases against "${choice}". Loading…`);
+  const initialBackend: "local" | "openai" = options.explicitBackend
+    ? options.backend
+    : cases.length > 0 && cases.every((test) => test.backend === "openai")
+      ? "openai"
+      : "local";
+  if (initialBackend === "openai") {
+    await ensureBackend("openai");
+  }
+  console.log(
+    `Her test suite: ${cases.length} cases against "${choice}" (${initialBackend} backend). Loading…`,
+  );
   // A first message that is not marked: it loads the model and shows what a cold start costs.
-  await prepare({ id: "warm-up", category: "character", turns: ["Hello!"], expect: {} });
+  await prepare({
+    id: "warm-up",
+    category: "character",
+    backend: initialBackend,
+    turns: ["Hello!"],
+    expect: {},
+  });
   seen = blank();
   turn = 0;
   await say("Hello!");
@@ -1151,6 +1403,7 @@ try {
     console.error(`She could not answer at all: ${seen.errors.join("; ")}`);
     await finish(1);
   }
+  const initialBrainLabel = loading.label;
   const firstReplySeconds =
     firstWordAt !== null && loading.readyAt > 0 ? (firstWordAt - loading.readyAt) / 1000 : null;
   const meter = engine.meter();
@@ -1214,9 +1467,10 @@ try {
   await sample();
   clearInterval(sampler);
   clearInterval(gameWatch);
-  const peaks = { card: vramPeak, own: ownVramPeak };
+  const peaks = capturedLocalVramPeaks ?? { card: vramPeak, own: ownVramPeak };
   // Stopped part-way: the writing test would hold the card longer, so it is left out.
-  const tokensPerSecond = stopping ? null : await writingSpeed();
+  const tokensPerSecond =
+    stopping ? null : (capturedLocalTokensPerSecond ?? (await writingSpeed()));
   const plain = results
     .flatMap((result) => result.runs)
     .filter((result) => result.calls.length === 0);
@@ -1238,7 +1492,7 @@ try {
       : `${label}-partial`;
   const report: Report = {
     label: partial ? partialLabel : label,
-    brain: loading.label,
+    brain: initialBrainLabel,
     ...(partial ? { partial: { done: results.length, of: cases.length } } : {}),
     ...(subset ? { subset: { only: options.only, limit: options.limit } } : {}),
     suite: STAMP_AT_START,
@@ -1256,6 +1510,7 @@ try {
       ...(options.itsToolsOnly ? { itsToolsOnly: true } : {}),
       ...(options.fittingTools ? { fittingTools: true } : {}),
       ...(options.plainWords ? { plainWords: true } : {}),
+      ...(options.backend === "openai" ? { backend: "openai" } : {}),
     },
     ...summarise(results),
     speed: {

@@ -238,11 +238,54 @@ export function findLlamaServerBinary(
   return null;
 }
 
-/** Strips control chars, Unicode BiDi overrides, and companion `[[mood]]` spoofing markers. */
+/**
+ * Builds spawn environment for `llama-server`, automatically discovering sibling GGML GPU
+ * backend directories (`cuda_v13`, `cuda_v12`, `vulkan`) when `llama-server` is bundled
+ * alongside split backend plugins (such as Ollama's `/usr/local/lib/ollama/llama-server`).
+ */
+export function buildLlamaServerEnv(
+  binaryPath: string,
+  gpuLayers: "0" | "99" | number,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (gpuLayers === "0" || gpuLayers === 0 || process.platform !== "linux") {
+    return baseEnv;
+  }
+  const binDir = dirname(binaryPath);
+  const candidates: readonly [string, string][] = [
+    ["cuda_v13", "libggml-cuda.so"],
+    ["cuda_v12", "libggml-cuda.so"],
+    ["vulkan", "libggml-vulkan.so"],
+  ];
+  let foundDir: string | null = null;
+  let foundLib: string | null = null;
+  for (const [sub, lib] of candidates) {
+    const dir = join(binDir, sub);
+    const full = join(dir, lib);
+    if (existsSync(full)) {
+      foundDir = dir;
+      foundLib = full;
+      break;
+    }
+  }
+  if (!foundDir || !foundLib) return baseEnv;
+  const existingLd = baseEnv["LD_LIBRARY_PATH"] ?? "";
+  const ldParts = [foundDir, binDir, ...existingLd.split(delimiter).filter(Boolean)];
+  return {
+    ...baseEnv,
+    ...(baseEnv["GGML_BACKEND_PATH"] ? {} : { GGML_BACKEND_PATH: foundLib }),
+    LD_LIBRARY_PATH: [...new Set(ldParts)].join(delimiter),
+  };
+}
+
+/** Strips control chars, Unicode BiDi overrides, stray `<think>` blocks, and companion `[[mood]]` spoofing markers. */
 export function sanitizeVisionOutput(raw: string): string {
+  const withoutThink = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, " ")
+    .replace(/<think>[\s\S]*$/gi, " ");
   let cleaned = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
+  for (let i = 0; i < withoutThink.length; i += 1) {
+    const code = withoutThink.charCodeAt(i);
     if (
       (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
       code === 0x7f ||
@@ -251,7 +294,7 @@ export function sanitizeVisionOutput(raw: string): string {
     ) {
       continue;
     }
-    cleaned += raw[i] ?? "";
+    cleaned += withoutThink[i] ?? "";
   }
   const collapsed = cleaned
     .replaceAll("[[", "[")
@@ -860,6 +903,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
           stdio: ["ignore", "ignore", "pipe"],
           shell: false,
           windowsHide: true,
+          env: buildLlamaServerEnv(binaryPath, gpuLayers),
         });
         if (isDisposed() || signal?.aborted) {
           await this.terminateChild(child);
@@ -973,17 +1017,29 @@ export class LlamaVisionSidecar implements VisionDescriber {
           ...(conn.apiKey ? { Authorization: `Bearer ${conn.apiKey}` } : {}),
         };
 
-        const res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
+        const basePayload = {
+          messages,
+          max_tokens: 512,
+          temperature: 0.2,
+          stream: false,
+        };
+        let res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
           method: "POST",
           headers,
           body: JSON.stringify({
-            messages,
-            max_tokens: 280,
-            temperature: 0.2,
-            stream: false,
+            ...basePayload,
+            chat_template_kwargs: { enable_thinking: false },
           }),
           signal: combinedSignal,
         });
+        if (res.status === 400 || res.status === 422) {
+          res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(basePayload),
+            signal: combinedSignal,
+          });
+        }
         if (!res.ok) {
           throw new Error(`Local vision sidecar HTTP ${res.status}`);
         }

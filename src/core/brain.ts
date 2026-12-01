@@ -560,6 +560,7 @@ export class Brain {
     this.lastTurnRecord = null;
     this.clock.reset();
     this.deps.screen?.reset();
+    this.deps.mcp?.sequenceGuard.clear();
     this.readOutsideText = false;
     this.instructionsDirty = false;
     this.deps.engine.setHistory([]);
