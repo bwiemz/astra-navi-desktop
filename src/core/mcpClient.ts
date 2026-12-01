@@ -1932,6 +1932,7 @@ export function evaluateMcpToolVerdict(
   readOnlyAutoAllow: boolean,
   context: Pick<PolicyContext, "readOutsideText" | "handsOff" | "visualTaint" | "sequenceGuard">,
   scope?: McpToolScopeOptions,
+  args: Record<string, unknown> = {},
 ): Verdict {
   if (context.handsOff) {
     return {
@@ -1956,7 +1957,7 @@ export function evaluateMcpToolVerdict(
     };
   }
   if (context.sequenceGuard) {
-    const seq = context.sequenceGuard.evaluate(`mcp:${serverId}.${tool.name}`, {}, {
+    const seq = context.sequenceGuard.evaluate(`mcp:${serverId}.${tool.name}`, args, {
       mcpAnnotations: tool.annotations,
     });
     if (seq.blocked) {
@@ -2544,7 +2545,11 @@ export class McpHub {
   }
 
   /** Evaluates `permissions.ts` policy for any prefixed `mcp:<server>.<tool>` call. */
-  verdictForTool(fullToolName: string, context: PolicyContext): Verdict {
+  verdictForTool(
+    fullToolName: string,
+    context: PolicyContext,
+    args: Record<string, unknown> = {},
+  ): Verdict {
     const parsed = this.parsePrefixedToolName(fullToolName);
     if (!parsed) {
       return {
@@ -2567,8 +2572,12 @@ export class McpHub {
       parsed.serverId,
       tool,
       client?.config.readOnlyAutoAllow === true,
-      context,
+      {
+        ...context,
+        sequenceGuard: context.sequenceGuard ?? this.sequenceGuard,
+      },
       this.scopeFor(client),
+      args,
     );
   }
 
@@ -2626,6 +2635,9 @@ export class McpHub {
     if (!registeredTool) {
       throw new Error(`Refused unknown or undeclared MCP tool "${fullToolName}".`);
     }
+    if (!isMcpToolAllowedByScope(toolName, this.scopeFor(client))) {
+      throw new Error(`MCP tool "${serverId}.${toolName}" is blocked by per-tool permission scope [MCP02].`);
+    }
     const activeSeqGuard = guard?.policyContext?.sequenceGuard ?? this.sequenceGuard;
     if (guard?.policyContext || guard?.confirm) {
       const verdict = evaluateMcpToolVerdict(
@@ -2637,6 +2649,7 @@ export class McpHub {
           sequenceGuard: activeSeqGuard,
         },
         this.scopeFor(client),
+        args,
       );
       if (verdict.decision === "ask") {
         const ok = guard.confirm ? await guard.confirm(verdict.reason, verdict.sensitive) : false;
@@ -2648,8 +2661,11 @@ export class McpHub {
       const seq = activeSeqGuard.evaluate(fullToolName, args, {
         mcpAnnotations: registeredTool.annotations,
       });
-      if (seq.blocked) {
-        throw new Error(seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}".`);
+      if (seq.blocked || seq.stepUpRequired) {
+        throw new Error(
+          seq.reason ??
+            `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
+        );
       }
     }
     activeSeqGuard.record(fullToolName, args, {

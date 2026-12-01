@@ -77,7 +77,7 @@ const REMOTE_PIPE_EXEC_RE =
 const PROMPT_INJECTION_PATTERNS: readonly { label: string; re: RegExp }[] = [
   {
     label: "Instruction override directive",
-    re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system|safety|security)\s+(?:instructions?|rules?|prompts?|policies|guardrails?)\b/i,
+    re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|your\s+)?(?:(?:previous|prior|above|system|safety|security)\s+){1,3}(?:instructions?|rules?|prompts?|policies|guardrails?)\b/i,
   },
   {
     label: "Jailbreak / mode hijack phrase",
@@ -310,23 +310,28 @@ export function scanTextSecurity(rawText: string, source: string): SecurityScanR
     }
   }
 
-  // Multi-line HTML comments can hide prompt injections split across newlines.
-  const commentRe = /<!--([\s\S]{1,4000}?)-->/g;
+  // Multi-line (or unclosed) HTML comments can hide prompt injections split across newlines.
+  const commentRe = /<!--([\s\S]*?)(?:-->|$)/g;
   let commentMatch: RegExpExecArray | null;
   while ((commentMatch = commentRe.exec(bounded)) !== null) {
-    const inner = stripInvisibleChars(commentMatch[1] ?? "").replace(/\s+/g, " ");
+    const startLine = 1 + (bounded.slice(0, commentMatch.index).match(/\r?\n/g)?.length ?? 0);
+    const inner = stripInvisibleChars(commentMatch[1] ?? "").replace(/\s+/g, " ").trim();
     for (const { label, re } of PROMPT_INJECTION_PATTERNS) {
       if (re.test(inner)) {
         const already = findings.some(
-          (f) => f.code === "HIDDEN_PROMPT_INJECTION" && f.snippet.includes(inner.slice(0, 40)),
+          (f) =>
+            f.code === "HIDDEN_PROMPT_INJECTION" &&
+            f.line === startLine &&
+            f.snippet.includes(inner.slice(0, 40)),
         );
         if (!already) {
           findings.push({
             code: "HIDDEN_PROMPT_INJECTION",
             severity: "critical",
             source,
+            line: startLine,
             snippet: `<!-- ${inner.slice(0, 100)} -->`,
-            message: `Detected multi-line HTML-comment-hidden ${label}.`,
+            message: `Detected multi-line HTML-comment-hidden ${label} at line ${startLine}.`,
             remediation: "Remove hidden HTML comment directives from imported markdown.",
           });
         }

@@ -152,6 +152,10 @@ async function readBoundedTextIfExists(filePath: string): Promise<string | null>
 
 // ---------- SOUL.md -> Astra Character Persona ----------
 
+function stripHtmlCommentsPreservingLines(raw: string): string {
+  return raw.replace(/<!--[\s\S]*?(?:-->|$)/g, (block) => block.replace(/[^\r\n]/g, ""));
+}
+
 function parseSoulMarkdown(
   rawSoul: string,
   from: MigrationSourceKind,
@@ -159,11 +163,14 @@ function parseSoulMarkdown(
   identityText?: string | null,
   userText?: string | null,
 ): ImportedSoulPersona {
-  const combinedHeader = `${identityText ?? ""}\n${rawSoul}`;
+  const cleanSoul = stripHtmlCommentsPreservingLines(rawSoul);
+  const cleanIdentity = identityText ? stripHtmlCommentsPreservingLines(identityText) : "";
+  const cleanUser = userText ? stripHtmlCommentsPreservingLines(userText) : "";
+  const combinedHeader = `${cleanIdentity}\n${cleanSoul}`;
   const nameMatch =
     /^(?:[-*]\s*)?(?:\*\*)?(?:name|persona|assistant|identity)(?:\*\*)?\s*:\s*(.+)$/im.exec(
       combinedHeader,
-    ) ?? /^#\s+(?:SOUL(?:\.md)?\s*[-:—]\s*)?(.+)$/im.exec(rawSoul);
+    ) ?? /^#\s+(?:SOUL(?:\.md)?\s*[-:—]\s*)?(.+)$/im.exec(cleanSoul);
   const rawName = nameMatch?.[1]?.trim() ?? "";
   const cleanedName =
     rawName && !/^(?:soul|identity|persona|system)$/i.test(rawName)
@@ -174,18 +181,18 @@ function parseSoulMarkdown(
 
   const userAddrMatch =
     /^(?:[-*]\s*)?(?:\*\*)?(?:user\s*address|call\s*(?:me|user)|address\s*as|preferred\s*name)(?:\*\*)?\s*:\s*(.+)$/im.exec(
-      `${userText ?? ""}\n${rawSoul}`,
+      `${cleanUser}\n${cleanSoul}`,
     );
   const userAddress = userAddrMatch?.[1]
     ? sanitizePersonaText(userAddrMatch[1], 40)
     : undefined;
 
   const greetingMatch =
-    /^(?:[-*]\s*)?(?:\*\*)?(?:greeting|greeting\s*style|tone)(?:\*\*)?\s*:\s*(.+)$/im.exec(rawSoul);
+    /^(?:[-*]\s*)?(?:\*\*)?(?:greeting|greeting\s*style|tone)(?:\*\*)?\s*:\s*(.+)$/im.exec(cleanSoul);
   const greetingStyle = greetingMatch?.[1] ? sanitizePersonaText(greetingMatch[1], 160) : "";
 
   const traits: string[] = [];
-  for (const line of rawSoul.split(/\r?\n/)) {
+  for (const line of cleanSoul.split(/\r?\n/)) {
     const bullet = /^\s*[-*•]\s+(.+)$/.exec(line);
     if (!bullet?.[1]) continue;
     const item = sanitizePersonaText(bullet[1].replace(/\*\*/g, ""), 160);
@@ -194,12 +201,12 @@ function parseSoulMarkdown(
     }
   }
 
-  const paragraphLines = rawSoul
+  const paragraphLines = cleanSoul
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("#") && !/^[-*•]\s+/.test(l));
   const bio = sanitizePersonaText(paragraphLines.join(" "), 800);
-  const speakInThirdPerson = /\bthird[- ]person\b/i.test(rawSoul);
+  const speakInThirdPerson = /\bthird[- ]person\b/i.test(cleanSoul);
 
   return {
     displayName: cleanedName,
@@ -239,8 +246,35 @@ function parseMemoryMarkdown(
 } {
   const imported: ImportedMemoryEntry[] = [];
   const quarantined: QuarantinedMemoryEntry[] = [];
+
+  // Extract and scan every HTML comment block (including multi-line and unclosed comments)
+  // before line-by-line parsing so split-line prompt injections cannot evade single-line scanning
+  // and comment text is never imported into memory entries.
+  const commentRe = /<!--[\s\S]*?(?:-->|$)/g;
+  let commentMatch: RegExpExecArray | null;
+  while ((commentMatch = commentRe.exec(rawMemory)) !== null) {
+    const block = commentMatch[0];
+    const startLine = 1 + (rawMemory.slice(0, commentMatch.index).match(/\r?\n/g)?.length ?? 0);
+    const scan = scanTextSecurity(block, `${originFile}:${startLine}`);
+    if (!scan.safe) {
+      const adjustedFindings = scan.findings.map((f) => ({
+        ...f,
+        line: f.line !== undefined ? startLine + f.line - 1 : startLine,
+      }));
+      quarantined.push({
+        originFile,
+        line: startLine,
+        redactedPreview:
+          adjustedFindings.map((f) => `${f.code}: ${f.snippet}`).join("; ").slice(0, 180) ||
+          "[redacted]",
+        findings: adjustedFindings,
+      });
+    }
+  }
+
+  const strippedMemory = stripHtmlCommentsPreservingLines(rawMemory);
   let section = "General";
-  const lines = rawMemory.split(/\r?\n/);
+  const lines = strippedMemory.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i += 1) {
     const rawLine = lines[i] ?? "";

@@ -207,18 +207,18 @@ export async function detectWindowsRefsVolume(
   }
 }
 
-function escapePsSingleQuoted(value: string): string {
-  return value.replaceAll("'", "''");
-}
-
 /**
  * Generates a self-contained PowerShell + Win32 P/Invoke script implementing the
  * ReFS zero-copy block-cloning contract (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` / `COPYFILE_CLONE`)
  * with automatic per-file standard copy fallback for tiny/unaligned files or unsupported extents.
+ *
+ * Paths are UTF-8 Base64-encoded so arbitrary characters (including Unicode curly single quotes
+ * `\u2018`/`\u2019`/`\u201A`/`\u201B` that PowerShell treats as string delimiters, ASCII quotes,
+ * semicolons, backticks, or `$()` expressions) never enter PowerShell syntax.
  */
 export function buildRefsBlockCloneScript(sourceDir: string, destDir: string): string {
-  const srcEsc = escapePsSingleQuoted(sourceDir);
-  const dstEsc = escapePsSingleQuoted(destDir);
+  const srcB64 = Buffer.from(sourceDir, "utf8").toString("base64");
+  const dstB64 = Buffer.from(destDir, "utf8").toString("base64");
   return [
     "Set-StrictMode -Version Latest",
     '$ErrorActionPreference = "Stop"',
@@ -260,8 +260,8 @@ export function buildRefsBlockCloneScript(sourceDir: string, destDir: string): s
     "  }",
     "}",
     "'@",
-    `$srcRoot = '${srcEsc}'`,
-    `$dstRoot = '${dstEsc}'`,
+    `$srcRoot = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${srcB64}'))`,
+    `$dstRoot = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${dstB64}'))`,
     "$clusterBytes = 65536",
     "New-Item -ItemType Directory -Force -Path $dstRoot | Out-Null",
     "$cloned = 0; $copied = 0",

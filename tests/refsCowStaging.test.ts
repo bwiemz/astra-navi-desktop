@@ -152,7 +152,8 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     const script = buildRefsBlockCloneScript("D:\\src'dir", "D:\\dst'dir");
     expect(script).toContain("FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344");
     expect(script).toContain("COPYFILE_CLONE");
-    expect(script).toContain("D:\\src''dir");
+    expect(script).toContain(Buffer.from("D:\\src'dir", "utf8").toString("base64"));
+    expect(script).not.toContain("D:\\src'dir");
 
     const volume = {
       driveLetter: "D",
@@ -258,5 +259,24 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     expect(result.backend).toBe("copy");
     expect(result.diffs.map((d) => `${d.status}:${d.path}`)).toEqual(["modified:settings.env"]);
     expect(await readFile(join(src, "settings.env"), "utf8")).toBe("MODE=dev\n");
+  });
+
+  it("Base64-encodes paths in buildRefsBlockCloneScript so Unicode curly quotes, ASCII quotes, and semicolons cannot inject PowerShell", () => {
+    const evilSrc = "D:\\Bob\u2019s; calc.exe; 'quoted'\u2018dir";
+    const evilDst = "D:\\Stage\u2019s; whoami; $(id); 'dst'";
+    const script = buildRefsBlockCloneScript(evilSrc, evilDst);
+
+    // Raw path characters / injection tokens must NEVER appear unencoded in PowerShell syntax.
+    expect(script).not.toContain("calc.exe");
+    expect(script).not.toContain("whoami");
+    expect(script).not.toContain("\u2019");
+    expect(script).not.toContain("\u2018");
+    expect(script).toContain("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(");
+
+    // Extracting the Base64 payloads decodes cleanly to the exact original paths.
+    const matches = [...script.matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)];
+    expect(matches).toHaveLength(2);
+    expect(Buffer.from(matches[0]?.[1] ?? "", "base64").toString("utf8")).toBe(evilSrc);
+    expect(Buffer.from(matches[1]?.[1] ?? "", "base64").toString("utf8")).toBe(evilDst);
   });
 });
