@@ -36,7 +36,10 @@ export interface PairPeerRecord {
   models: string[];
   vramFreeMb: number;
   vramTotalMb?: number;
+  /** Explicitly paired/pinned 64-hex SHA-256 certificate digest (NEVER populated from unauthenticated mDNS). */
   certFingerprintSha256?: string;
+  /** Unauthenticated fingerprint hint advertised in mDNS TXT (`fp=...`) for UI display only; never trusted for pinning. */
+  advertisedFingerprintSha256?: string;
   /** Shortened 16-hex fingerprint tail advertised in mDNS TXT (`fp=...`). */
   fingerprintTail?: string;
   /** True only when user explicitly marked this peer trusted for sensitive/private payloads. */
@@ -370,9 +373,10 @@ export function parsePairMdnsPacket(
     models,
     vramFreeMb,
     ...(Number.isFinite(vramTotalRaw) && vramTotalRaw > 0 ? { vramTotalMb: vramTotalRaw } : {}),
+    // Unauthenticated mDNS TXT `fp=` is strictly an informational hint, NEVER a trusted cert pin.
     ...(fp && /^[0-9a-f]{8,64}$/.test(fp)
       ? fp.length === 64
-        ? { certFingerprintSha256: fp, fingerprintTail: fp.slice(-16) }
+        ? { advertisedFingerprintSha256: fp, fingerprintTail: fp.slice(-16) }
         : { fingerprintTail: fp }
       : {}),
     fullMirrorTrusted: false,
@@ -397,9 +401,11 @@ export class PairMdnsDiscovery {
     const existing = this.peers.get(parsed.id);
     this.peers.set(parsed.id, {
       ...parsed,
-      // Preserve explicit user trust & pinned full SHA-256 across mDNS refreshes.
+      // Preserve ONLY explicit user trust & explicitly paired SHA-256 pin; never trust mDNS `fp=`.
       fullMirrorTrusted: existing?.fullMirrorTrusted ?? false,
-      certFingerprintSha256: existing?.certFingerprintSha256 ?? parsed.certFingerprintSha256,
+      ...(existing?.certFingerprintSha256
+        ? { certFingerprintSha256: existing.certFingerprintSha256 }
+        : {}),
     });
     return this.peers.get(parsed.id) ?? null;
   }
@@ -512,19 +518,52 @@ export class PairMtlsClient {
     body?: unknown,
   ): Promise<{ status: number; json: Record<string, unknown>; serverCertSha256: string }> {
     assertPrivatePeer(peer);
-    const expectedPin = peer.certFingerprintSha256
-      ? normalizeSha256Hex(peer.certFingerprintSha256)
-      : this.tls.expectedServerCertSha256;
+    // Always enforce the client's pinned SHA-256; fail closed if peer metadata conflicts with it.
+    const expectedPin = this.tls.expectedServerCertSha256;
+    if (
+      peer.certFingerprintSha256 &&
+      !fingerprintsEqual(peer.certFingerprintSha256, expectedPin)
+    ) {
+      throw new Error(
+        `PAIR peer certificate pin conflict (peer metadata does not match client expectedServerCertSha256 pin).`,
+      );
+    }
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const timeoutMs = Math.max(1_000, this.tls.timeoutMs ?? 30_000);
 
     return new Promise((resolve, reject) => {
       let verifiedCertSha = "";
       let settled = false;
+      let requestSent = false;
       const fail = (err: Error): void => {
         if (settled) return;
         settled = true;
         reject(err);
+      };
+
+      const verifyAndSend = (tlsSocket: TLSSocket): void => {
+        if (settled || requestSent) return;
+        const peerCert = tlsSocket.getPeerCertificate(true);
+        if (!peerCert.raw || peerCert.raw.length === 0) {
+          const err = new Error("PAIR server did not present a TLS certificate.");
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        const actualSha = certDerSha256(peerCert.raw);
+        if (!fingerprintsEqual(actualSha, expectedPin)) {
+          const err = new Error(
+            `PAIR server TLS certificate fingerprint mismatch (expected ${expectedPin.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…).`,
+          );
+          tlsSocket.destroy(err);
+          fail(err);
+          return;
+        }
+        verifiedCertSha = actualSha;
+        requestSent = true;
+        // Only write HTTP headers + prompt payload AFTER the peer TLS certificate SHA-256 pin matches!
+        if (payload) req.write(payload);
+        req.end();
       };
 
       const req = httpsRequest(
@@ -536,7 +575,7 @@ export class PairMtlsClient {
           cert: this.tls.clientCertPem,
           key: this.tls.clientKeyPem,
           ...(this.tls.caCertPem ? { ca: this.tls.caCertPem } : {}),
-          // Pin verification is performed strictly via constant-time DER SHA-256 comparison below.
+          // Pin verification is enforced pre-transmit on `secureConnect` AND in `checkServerIdentity` when CA is set.
           rejectUnauthorized: Boolean(this.tls.caCertPem),
           checkServerIdentity: (_hostname, cert) => {
             if (!cert.raw || cert.raw.length === 0) {
@@ -599,12 +638,19 @@ export class PairMtlsClient {
         },
       );
 
+      req.on("socket", (rawSocket) => {
+        const tlsSocket = rawSocket as TLSSocket;
+        if (tlsSocket.encrypted && tlsSocket.getPeerCertificate(true).raw?.length) {
+          verifyAndSend(tlsSocket);
+        } else {
+          tlsSocket.once("secureConnect", () => verifyAndSend(tlsSocket));
+        }
+      });
+
       req.on("timeout", () => {
         req.destroy(new Error(`PAIR mTLS request timed out after ${timeoutMs} ms.`));
       });
       req.on("error", (err) => fail(err));
-      if (payload) req.write(payload);
-      req.end();
     });
   }
 
@@ -678,6 +724,7 @@ export async function startPairMtlsServer(options: {
   caCertPem?: string;
   allowedClientCertSha256: readonly string[];
   models: readonly string[];
+  maxBodyBytes?: number;
   onChatCompletion: (body: {
     model: string;
     messages: { role: string; content: string }[];
@@ -688,6 +735,7 @@ export async function startPairMtlsServer(options: {
     throw new Error(`Refused non-LAN PAIR server bind host "${host}".`);
   }
   const allowedPins = options.allowedClientCertSha256.map(normalizeSha256Hex).filter((h) => h.length === 64);
+  const maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 256 * 1024);
 
   const server: HttpsServer = createHttpsServer(
     {
@@ -698,6 +746,13 @@ export async function startPairMtlsServer(options: {
       rejectUnauthorized: Boolean(options.caCertPem),
     },
     (req: IncomingMessage, res: ServerResponse) => {
+      const remoteIp = (req.socket.remoteAddress ?? "").trim().replace(/^::ffff:/i, "");
+      if (!remoteIp || !isPrivateLanHost(remoteIp)) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "PAIR mTLS server accepts private LAN peers only." }));
+        return;
+      }
+
       const tlsSocket = req.socket as TLSSocket;
       const clientCert = tlsSocket.getPeerCertificate(true);
       if (!clientCert.raw || clientCert.raw.length === 0) {
@@ -726,8 +781,23 @@ export async function startPairMtlsServer(options: {
 
       if (req.method === "POST" && req.url === "/v1/chat/completions") {
         const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
+        let receivedBytes = 0;
+        let overflowed = false;
+        req.on("data", (c: Buffer) => {
+          receivedBytes += c.length;
+          if (receivedBytes > maxBodyBytes) {
+            if (!overflowed) {
+              overflowed = true;
+              res.writeHead(413, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: `PAIR request body exceeded ${maxBodyBytes} bytes.` }));
+              req.destroy();
+            }
+            return;
+          }
+          chunks.push(c);
+        });
         req.on("end", () => {
+          if (overflowed) return;
           let parsed: { model?: string; messages?: { role: string; content: string }[] };
           try {
             parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as typeof parsed;

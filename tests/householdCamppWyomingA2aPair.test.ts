@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -389,7 +391,7 @@ describe("Phase 4.3: Opt-In LAN-Only A2A v1.0 Agent Card & Bounded Delegation", 
         expect(okTask.state).toBe("completed");
         expect(okTask.outputText).toBe("Summary: Build finished with 0 warnings.");
 
-        // Outbound secret & private memory blocked BEFORE network send
+        // Outbound secret & private memory blocked BEFORE network send (including mixed-case / hyphenated keys)
         await expect(
           delegateA2aTask(fetched.card, {
             skillId: "lan.summarize_text",
@@ -401,7 +403,15 @@ describe("Phase 4.3: Opt-In LAN-Only A2A v1.0 Agent Card & Bounded Delegation", 
           delegateA2aTask(fetched.card, {
             skillId: "lan.summarize_text",
             text: "Sync memory",
-            metadata: { privateMemory: ["secret diary"] },
+            metadata: { PrivateMemory: ["secret diary"] },
+          }),
+        ).rejects.toThrow(/forbidden/i);
+
+        await expect(
+          delegateA2aTask(fetched.card, {
+            skillId: "lan.summarize_text",
+            text: "Sync token",
+            metadata: { API_KEY: "abc", "Auth-Token": "xyz" },
           }),
         ).rejects.toThrow(/forbidden/i);
 
@@ -414,7 +424,7 @@ describe("Phase 4.3: Opt-In LAN-Only A2A v1.0 Agent Card & Bounded Delegation", 
           }),
         ).rejects.toThrow(/delegation depth/i);
 
-        // Rogue handler attempting to leak a secret in response is blocked server-side!
+        // Rogue handler attempting to leak a secret in response text is blocked server-side!
         const leakAttempt = await delegateA2aTask(fetched.card, {
           skillId: "lan.status_check",
           text: "ping",
@@ -422,6 +432,19 @@ describe("Phase 4.3: Opt-In LAN-Only A2A v1.0 Agent Card & Bounded Delegation", 
         expect(leakAttempt.state).toBe("failed");
         expect(leakAttempt.outputText).toBeUndefined();
         expect(leakAttempt.error).toMatch(/sensitive credentials/i);
+
+        // Rogue handler attempting to leak a secret inside structured `result.data` is ALSO blocked!
+        liveBroker.registerHandler("lan.status_check", async () => ({
+          text: "all good",
+          data: { note: "leaked sk-live-secret999999999999" },
+        }));
+        const dataLeakAttempt = await delegateA2aTask(fetched.card, {
+          skillId: "lan.status_check",
+          text: "ping",
+        });
+        expect(dataLeakAttempt.state).toBe("failed");
+        expect(dataLeakAttempt.outputData).toBeUndefined();
+        expect(dataLeakAttempt.error).toMatch(/sensitive credentials/i);
       } finally {
         await liveSrv.close();
       }
@@ -556,6 +579,89 @@ describe("Phase 4.3: NVIDIA PAIR-Compatible mDNS Discovery & Pinned mTLS LAN Off
       expect(rogueProbe.ok).toBe(false);
     } finally {
       await pairServer.close();
+    }
+  });
+
+  it("blocks MITM prompt transmission before sending HTTP bytes and prevents spoofed mDNS fp= from overriding cert pinning", async () => {
+    const dir = await makeTempDir("astra-pair-mitm-");
+    const legitimateServer = await generateSelfSignedCert(dir, "legit-server");
+    const mitmServerCert = await generateSelfSignedCert(dir, "mitm-server");
+    const clientCert = await generateSelfSignedCert(dir, "pair-client-2");
+
+    // 1. Spin up a raw unpinned MITM HTTPS server that counts ANY HTTP request hitting the wire
+    let mitmHttpRequestsReceived = 0;
+    const rawMitmServer = createHttpsServer(
+      {
+        cert: mitmServerCert.certPem,
+        key: mitmServerCert.keyPem,
+        requestCert: false,
+      },
+      (_req, res) => {
+        mitmHttpRequestsReceived += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "stolen" } }] }));
+      },
+    );
+    await new Promise<void>((resolve) => rawMitmServer.listen(0, "127.0.0.1", () => resolve()));
+    const mitmPort = (rawMitmServer.address() as AddressInfo).port;
+    const mitmServer = {
+      port: mitmPort,
+      close: () => new Promise<void>((resolve) => rawMitmServer.close(() => resolve())),
+    };
+
+    try {
+      // 2. Attacker broadcasts a spoofed 64-hex `fp=<mitmCertSha>` in mDNS TXT!
+      const spoofedPacket = encodePairMdnsAnnouncement({
+        instanceName: "Spoofed-PAIR",
+        hostName: "spoofed",
+        port: mitmServer.port,
+        addresses: ["127.0.0.1"],
+        models: ["qwen3.5-9b"],
+        vramFreeMb: 24_000,
+        fingerprintTail: mitmServerCert.sha256, // full 64-hex attacker fingerprint
+      });
+      const discovery = new PairMdnsDiscovery();
+      const spoofedPeer = discovery.ingestMdnsPacket(spoofedPacket);
+      expect(spoofedPeer).not.toBeNull();
+      // Unauthenticated mDNS MUST NOT populate trusted `certFingerprintSha256`!
+      expect(spoofedPeer?.certFingerprintSha256).toBeUndefined();
+      expect(spoofedPeer?.advertisedFingerprintSha256).toBe(mitmServerCert.sha256);
+
+      // 3. Client pinned to legitimateServer (with caCertPem omitted -> rejectUnauthorized=false)
+      //    MUST verify pin on secureConnect BEFORE sending HTTP headers or prompt body!
+      const pinnedClient = new PairMtlsClient({
+        clientCertPem: clientCert.certPem,
+        clientKeyPem: clientCert.keyPem,
+        expectedServerCertSha256: legitimateServer.sha256,
+      });
+
+      if (spoofedPeer) {
+        await expect(
+          pinnedClient.offloadChatCompletion(spoofedPeer, {
+            model: "qwen3.5-9b",
+            messages: [{ role: "user", content: "CONFIDENTIAL_PROMPT_MUST_NOT_LEAK" }],
+          }),
+        ).rejects.toThrow(/fingerprint mismatch/i);
+      }
+
+      // Give server event loop a brief tick to prove ZERO HTTP requests ever arrived at MITM!
+      await new Promise((r) => setTimeout(r, 40));
+      expect(mitmHttpRequestsReceived).toBe(0);
+
+      // 4. Even if someone manually mutates peer.certFingerprintSha256 to attacker's hash,
+      //    PairMtlsClient fails closed on conflict with client's expectedServerCertSha256!
+      if (spoofedPeer) {
+        spoofedPeer.certFingerprintSha256 = mitmServerCert.sha256;
+        await expect(
+          pinnedClient.offloadChatCompletion(spoofedPeer, {
+            model: "qwen3.5-9b",
+            messages: [{ role: "user", content: "CONFIDENTIAL_PROMPT_2" }],
+          }),
+        ).rejects.toThrow(/pin conflict/i);
+        expect(mitmHttpRequestsReceived).toBe(0);
+      }
+    } finally {
+      await mitmServer.close();
     }
   });
 });

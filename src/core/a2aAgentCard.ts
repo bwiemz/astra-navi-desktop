@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -37,30 +37,41 @@ const SECRET_LEAK_PATTERNS: readonly RegExp[] = [
   /\b(?:password|passwd|api[_-]?key|secret[_-]?token|auth[_-]?token)\s*[:=]\s*["']?[^\s"']{6,}/i,
 ];
 
-const FORBIDDEN_PRIVATE_KEYS = new Set([
+const FORBIDDEN_PRIVATE_KEYS_NORMALIZED = new Set([
   "credentials",
+  "credential",
   "secrets",
-  "apiKey",
-  "api_key",
-  "authToken",
-  "auth_token",
-  "privateKey",
-  "private_key",
+  "secret",
+  "apikey",
+  "authtoken",
+  "privatekey",
   "password",
-  "privateMemory",
-  "private_memory",
+  "passwd",
+  "privatememory",
   "memories",
-  "memoryDump",
-  "memory_dump",
+  "memorydump",
   "vault",
-  "vaultItems",
-  "screenCapture",
-  "screen_capture",
+  "vaultitems",
+  "screencapture",
   "notifications",
   "cookies",
-  "sessionToken",
-  "session_token",
+  "sessiontoken",
+  "accesstoken",
+  "refreshtoken",
 ]);
+
+function normalizeSensitiveKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function bearerTokensMatch(authHeader: string, expectedToken: string): boolean {
+  const prefix = "Bearer ";
+  if (!authHeader.startsWith(prefix)) return false;
+  const presented = Buffer.from(authHeader.slice(prefix.length), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (presented.length !== expected.length) return false;
+  return timingSafeEqual(presented, expected);
+}
 
 function isLanHttpUrl(rawUrl: string): boolean {
   try {
@@ -88,7 +99,7 @@ function findForbiddenKeys(value: unknown, path = ""): string[] {
   if (typeof value === "object" && value !== null) {
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       const nextPath = path ? `${path}.${key}` : key;
-      if (FORBIDDEN_PRIVATE_KEYS.has(key)) {
+      if (FORBIDDEN_PRIVATE_KEYS_NORMALIZED.has(normalizeSensitiveKey(key))) {
         hits.push(nextPath);
         continue;
       }
@@ -498,9 +509,14 @@ export class A2aTaskBroker {
         signal: controller.signal,
       });
 
-      // Double-scrub outbound response to guarantee zero accidental secret or private-memory leakage!
+      // Double-scrub outbound response (BOTH text AND structured data!) to guarantee zero accidental secret or private-memory leakage!
       const rawOutText = result.text ?? "";
-      if (containsCredentialOrSecret(rawOutText) || findForbiddenKeys(result.data ?? {}).length > 0) {
+      const serializedData = result.data ? JSON.stringify(result.data) : "";
+      if (
+        containsCredentialOrSecret(rawOutText) ||
+        containsCredentialOrSecret(serializedData) ||
+        findForbiddenKeys(result.data ?? {}).length > 0
+      ) {
         record.state = "failed";
         record.error = "Blocked outbound A2A response containing sensitive credentials or private memory.";
       } else if (controller.signal.aborted) {
@@ -578,7 +594,7 @@ export async function startA2aLanServer(options: {
     if (req.method === "POST" && (urlPath === "/a2a" || urlPath === "/")) {
       if (options.bearerToken) {
         const auth = req.headers.authorization ?? "";
-        if (auth !== `Bearer ${options.bearerToken}`) {
+        if (!bearerTokensMatch(auth, options.bearerToken)) {
           sendJson(res, 401, { error: "Unauthorized A2A peer." });
           return;
         }
@@ -688,8 +704,9 @@ export async function startA2aLanServer(options: {
     });
   });
   const addr = server.address() as AddressInfo;
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return {
-    url: `http://${host}:${addr.port}`,
+    url: `http://${formattedHost}:${addr.port}`,
     port: addr.port,
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
