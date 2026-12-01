@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile, readlink, stat } from "node:fs/promises";
+import { readdir, readFile, readlink, stat } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 /**
@@ -207,11 +208,289 @@ export async function gameOnCard(
   return null;
 }
 
+export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "unknown";
+
+/** Dedicated VRAM & utilization telemetry read from Linux DRM sysfs (`/sys/class/drm/cardN/device/`). */
+export interface LinuxDrmVramCard {
+  card: string;
+  vendor: GpuVendor;
+  vendorId: string | null;
+  deviceId: string | null;
+  driver: string | null;
+  gpuName: string;
+  totalVramBytes: number;
+  usedVramBytes: number;
+  freeVramBytes: number;
+  busyPercent: number | null;
+  pcieBandwidthGbps?: number;
+}
+
+/** Unified Linux GPU VRAM snapshot sourced from either `nvidia-smi` (NVML) or DRM sysfs (AMD/Intel). */
+export interface GpuVramSnapshot {
+  gpuName: string | null;
+  totalVramBytes: number;
+  freeVramBytes: number;
+  usedVramBytes: number;
+  utilizationPercent: number | null;
+  vendor: GpuVendor;
+  source: "nvml" | "sysfs";
+  pcieBandwidthGbps?: number;
+}
+
+/** Maps a Linux sysfs PCI vendor hex string (`0x1002`, `0x8086`, `0x10de`) to a normalized vendor tag. */
+export function mapLinuxPciVendor(rawVendor: string | null | undefined): GpuVendor {
+  const norm = (rawVendor ?? "").trim().toLowerCase();
+  if (norm === "0x1002") return "amd";
+  if (norm === "0x8086") return "intel";
+  if (norm === "0x10de") return "nvidia";
+  return "unknown";
+}
+
+async function readTrimmedFile(path: string): Promise<string | null> {
+  try {
+    const raw = (await readFile(path, "utf8")).trim();
+    return raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readNonNegativeIntFile(path: string): Promise<number | null> {
+  const raw = await readTrimmedFile(path);
+  if (raw === null) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+}
+
+function parseDriverFromUevent(uevent: string | null): string | null {
+  if (!uevent) return null;
+  const match = /^DRIVER=(.+)$/m.exec(uevent);
+  return match?.[1]?.trim() || null;
+}
+
+function parseSysfsPcieBandwidthGbps(
+  maxLinkSpeed: string | null,
+  maxLinkWidth: string | null,
+): number | undefined {
+  if (!maxLinkSpeed || !maxLinkWidth) return undefined;
+  const gtMatch = /([\d.]+)\s*GT\/s/i.exec(maxLinkSpeed);
+  const gtPerSec = gtMatch?.[1] ? Number(gtMatch[1]) : Number.NaN;
+  const width = Number(maxLinkWidth.trim());
+  if (!Number.isFinite(gtPerSec) || !Number.isFinite(width) || gtPerSec <= 0 || width <= 0) {
+    return undefined;
+  }
+  // Effective one-way GB/s per lane accounting for 128b/130b (PCIe 3+) or 8b/10b (PCIe 1/2) encoding.
+  const perLaneGbps =
+    gtPerSec >= 32
+      ? 3.938
+      : gtPerSec >= 16
+        ? 1.969
+        : gtPerSec >= 8
+          ? 0.985
+          : gtPerSec >= 5
+            ? 0.5
+            : 0.25;
+  return Number((perLaneGbps * width).toFixed(1));
+}
+
+function formatLinuxDrmGpuName(
+  vendor: GpuVendor,
+  driver: string | null,
+  deviceId: string | null,
+  productName: string | null,
+): string {
+  if (productName) return productName;
+  const prefix =
+    vendor === "amd"
+      ? "AMD Radeon"
+      : vendor === "intel"
+        ? "Intel Arc"
+        : vendor === "nvidia"
+          ? "NVIDIA GPU"
+          : "Linux DRM GPU";
+  const detail = [driver, deviceId].filter(Boolean).join(" ");
+  return detail ? `${prefix} (${detail})` : prefix;
+}
+
+/**
+ * Enumerates Linux DRM cards exposing dedicated VRAM via sysfs
+ * (`/sys/class/drm/card*\/device/mem_info_vram_total` and `mem_info_vram_used`, with
+ * fallback to `lmem_total_bytes` / `lmem_used_bytes` for Intel discrete GPUs).
+ * Sorted descending by total dedicated VRAM so discrete GPUs precede integrated GPUs.
+ */
+export async function listLinuxDrmVramCards(
+  drmRoot = "/sys/class/drm",
+): Promise<LinuxDrmVramCard[]> {
+  let entries: string[];
+  try {
+    entries = await readdir(drmRoot);
+  } catch {
+    return [];
+  }
+
+  const cardNames = entries
+    .filter((entry) => /^card\d+$/.test(entry))
+    .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)));
+
+  const cards: LinuxDrmVramCard[] = [];
+  for (const card of cardNames) {
+    const devDir = join(drmRoot, card, "device");
+    const totalPrimary = await readNonNegativeIntFile(join(devDir, "mem_info_vram_total"));
+    const totalBytes =
+      totalPrimary !== null
+        ? totalPrimary
+        : await readNonNegativeIntFile(join(devDir, "lmem_total_bytes"));
+    if (totalBytes === null || totalBytes <= 0) continue;
+
+    const usedPrimary = await readNonNegativeIntFile(join(devDir, "mem_info_vram_used"));
+    const usedRaw =
+      usedPrimary !== null
+        ? usedPrimary
+        : await readNonNegativeIntFile(join(devDir, "lmem_used_bytes"));
+    const usedVramBytes =
+      usedRaw !== null ? Math.max(0, Math.min(totalBytes, usedRaw)) : 0;
+    const freeVramBytes = Math.max(0, totalBytes - usedVramBytes);
+
+    const [vendorId, deviceId, uevent, productName, busyRaw, maxSpeed, maxWidth] =
+      await Promise.all([
+        readTrimmedFile(join(devDir, "vendor")),
+        readTrimmedFile(join(devDir, "device")),
+        readTrimmedFile(join(devDir, "uevent")),
+        readTrimmedFile(join(devDir, "product_name")),
+        readNonNegativeIntFile(join(devDir, "gpu_busy_percent")),
+        readTrimmedFile(join(devDir, "max_link_speed")),
+        readTrimmedFile(join(devDir, "max_link_width")),
+      ]);
+
+    const vendor = mapLinuxPciVendor(vendorId);
+    const driver = parseDriverFromUevent(uevent);
+    const busyPercent = busyRaw !== null ? Math.max(0, Math.min(100, busyRaw)) : null;
+    const pcieBandwidthGbps = parseSysfsPcieBandwidthGbps(maxSpeed, maxWidth);
+
+    cards.push({
+      card,
+      vendor,
+      vendorId,
+      deviceId,
+      driver,
+      gpuName: formatLinuxDrmGpuName(vendor, driver, deviceId, productName),
+      totalVramBytes: totalBytes,
+      usedVramBytes,
+      freeVramBytes,
+      busyPercent,
+      ...(pcieBandwidthGbps !== undefined ? { pcieBandwidthGbps } : {}),
+    });
+  }
+
+  cards.sort((a, b) => b.totalVramBytes - a.totalVramBytes);
+  return cards;
+}
+
+/** Reads dedicated VRAM for the primary (largest-VRAM) AMD/Intel GPU via Linux DRM sysfs. */
+export async function readLinuxDrmVram(options?: {
+  drmRoot?: string;
+}): Promise<LinuxDrmVramCard | null> {
+  const cards = await listLinuxDrmVramCards(options?.drmRoot);
+  return cards[0] ?? null;
+}
+
+async function queryNvidiaSmiVram(command = "nvidia-smi"): Promise<GpuVramSnapshot | null> {
+  try {
+    const { stdout } = await run(
+      command,
+      ["--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
+      { timeout: 4000, windowsHide: true },
+    );
+    let best: GpuVramSnapshot | null = null;
+    const MIB = 1024 * 1024;
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split(",").map((part) => part.trim());
+      if (parts.length < 3) continue;
+      const totalMb = Number(parts[1]);
+      const freeMb = Number(parts[2]);
+      if (!Number.isFinite(totalMb) || totalMb <= 0) continue;
+      const totalVramBytes = Math.round(totalMb * MIB);
+      const freeVramBytes = Math.max(
+        0,
+        Math.min(totalVramBytes, Math.round((Number.isFinite(freeMb) ? freeMb : 0) * MIB)),
+      );
+      const util = parts.length >= 4 ? Number(parts[3]) : Number.NaN;
+      if (!best || totalVramBytes > best.totalVramBytes) {
+        best = {
+          gpuName: parts[0] || null,
+          totalVramBytes,
+          freeVramBytes,
+          usedVramBytes: Math.max(0, totalVramBytes - freeVramBytes),
+          utilizationPercent: Number.isFinite(util) && util >= 0 ? util : null,
+          vendor: "nvidia",
+          source: "nvml",
+        };
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads dedicated GPU VRAM on Linux across NVIDIA (`nvidia-smi`) and AMD/Intel
+ * (`/sys/class/drm/card*\/device/mem_info_vram_total` + `mem_info_vram_used`).
+ */
+export async function readLinuxGpuVram(options?: {
+  nvidiaSmiCommand?: string;
+  drmRoot?: string;
+}): Promise<GpuVramSnapshot | null> {
+  const [nv, drm] = await Promise.all([
+    queryNvidiaSmiVram(options?.nvidiaSmiCommand ?? "nvidia-smi"),
+    readLinuxDrmVram({ drmRoot: options?.drmRoot }),
+  ]);
+  if (nv && drm) {
+    if (drm.totalVramBytes > nv.totalVramBytes) {
+      return {
+        gpuName: drm.gpuName,
+        totalVramBytes: drm.totalVramBytes,
+        freeVramBytes: drm.freeVramBytes,
+        usedVramBytes: drm.usedVramBytes,
+        utilizationPercent: drm.busyPercent,
+        vendor: drm.vendor,
+        source: "sysfs",
+        ...(drm.pcieBandwidthGbps !== undefined
+          ? { pcieBandwidthGbps: drm.pcieBandwidthGbps }
+          : {}),
+      };
+    }
+    return nv;
+  }
+  if (nv) return nv;
+  if (drm) {
+    return {
+      gpuName: drm.gpuName,
+      totalVramBytes: drm.totalVramBytes,
+      freeVramBytes: drm.freeVramBytes,
+      usedVramBytes: drm.usedVramBytes,
+      utilizationPercent: drm.busyPercent,
+      vendor: drm.vendor,
+      source: "sysfs",
+      ...(drm.pcieBandwidthGbps !== undefined
+        ? { pcieBandwidthGbps: drm.pcieBandwidthGbps }
+        : {}),
+    };
+  }
+  return null;
+}
+
 /**
  * Current graphics card compute utilisation (0-100), or null when the card will not say.
+ * Checks `nvidia-smi` first and falls back to Linux DRM sysfs (`gpu_busy_percent`) for AMD/Intel.
  * Used to wait for an idle GPU window before running heavy background steps.
  */
-export async function gpuUtilization(command = "nvidia-smi"): Promise<number | null> {
+export async function gpuUtilization(
+  command = "nvidia-smi",
+  options?: { drmRoot?: string },
+): Promise<number | null> {
   try {
     const { stdout } = await run(
       command,
@@ -222,8 +501,10 @@ export async function gpuUtilization(command = "nvidia-smi"): Promise<number | n
       .split("\n")
       .map((line) => Number(line.trim()))
       .filter((value) => Number.isFinite(value) && value >= 0);
-    return numbers.length > 0 ? Math.max(...numbers) : null;
+    if (numbers.length > 0) return Math.max(...numbers);
   } catch {
-    return null;
+    // Fall through to Linux DRM sysfs for AMD/Intel GPUs.
   }
+  const drm = await readLinuxDrmVram({ drmRoot: options?.drmRoot });
+  return drm?.busyPercent ?? null;
 }

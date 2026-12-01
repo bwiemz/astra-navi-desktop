@@ -58,6 +58,57 @@ const KV_PRECISION_FACTOR: Record<KvCachePrecision, number> = {
   tq3: 0.21,
 };
 
+export type ReasoningHistoryPolicyId =
+  | "preserve-across-tools"
+  | "strip-before-user-turn"
+  | "default";
+
+/** Per-model-family rules governing whether `<think>` / `thought` segments stay in chat history. */
+export interface ReasoningHistoryRule {
+  policy: ReasoningHistoryPolicyId;
+  family: string;
+  /** Preserve `thought` segments across multi-step tool-call turns within the active turn. */
+  preserveThinkingDuringToolTurns: boolean;
+  /** Keep completed prior turns' `thought` segments when the next user turn starts. */
+  preservePriorTurnThoughtsOnNextUserTurn: boolean;
+  notes: string;
+}
+
+/** Hybrid attention layout metadata used to compute exact KV-cache memory growth vs context length. */
+export interface HybridAttentionSpec {
+  /** Architecture class: uniform full attention, hybrid linear+full (Qwen3.5/3.6/3.8 DeltaNet), hybrid sliding+full (Gemma 4), or MLA (GLM-4.7-Flash). */
+  kind: "full" | "hybrid-linear" | "hybrid-sliding" | "mla";
+  totalLayers: number;
+  /** Layers whose KV cache scales linearly with full context length (e.g. 16 of 64 on Qwen3.8-27B). */
+  fullAttentionLayers: number;
+  /** Recurrent/linear-attention layers with O(1) constant state independent of context length. */
+  linearAttentionLayers?: number;
+  /** Bounded sliding-window attention layers capped at `slidingWindowTokens`. */
+  slidingAttentionLayers?: number;
+  /** Sliding-window length in tokens when `slidingAttentionLayers > 0`. */
+  slidingWindowTokens?: number;
+  /** Number of KV heads per attention layer. */
+  kvHeads?: number;
+  /** Per-head dimension in elements. */
+  headDim?: number;
+  /** Constant-size recurrent state memory in bytes for linear-attention layers. */
+  recurrentStateBytes?: number;
+  /** Compressed Multi-Head Latent Attention KV dimension (`kv_lora_rank + qk_rope_head_dim`). */
+  mlaKvDim?: number;
+}
+
+export interface HybridKvCacheBreakdown {
+  totalBytes: number;
+  fullAttentionBytes: number;
+  boundedOrRecurrentBytes: number;
+  effectiveBytesPerToken: number;
+  naiveFullAttentionBytes: number;
+  /** Ratio of full-attention layers to total layers (`1` for pure full attention, `0.25` for 16/64 Qwen3.8-27B). */
+  fullAttentionRatio: number;
+  /** Fraction of KV memory saved compared to naive all-layer full attention (`0..1`). */
+  hybridSavingsRatio: number;
+}
+
 export interface BrainMmprojAsset {
   /** Model-scoped local filename so switching brain tiers never collides on `mmproj-F16.gguf`. */
   fileName: string;
@@ -75,8 +126,14 @@ export interface BrainModel {
   vramGb: number;
   architecture?: "dense" | "moe";
   quantization?: ModelQuantization;
-  /** Approximate FP16 KV-cache bytes per token across all layers/heads. */
+  /** Approximate FP16 KV-cache bytes per token across full-attention layers (fallback when `attentionLayout` is absent). */
   kvBytesPerToken?: number;
+  /** Structured hybrid linear/sliding/MLA attention geometry for exact long-context KV sizing. */
+  attentionLayout?: HybridAttentionSpec;
+  /** True when the checkpoint includes native Multi-Token Prediction (`--spec-type draft-mtp`) head weights. */
+  supportsMtp?: boolean;
+  /** Per-family reasoning-history retention policy (`Qwen3.8`/`GLM-4.7-Flash` vs `Gemma 4`). */
+  reasoningHistoryPolicy?: ReasoningHistoryPolicyId;
   totalParamsB?: number;
   activeParamsB?: number;
   /** Optional expected lowercase SHA-256 hex digest for first-launch bundle verification. */
@@ -95,7 +152,17 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     vramGb: 4,
     architecture: "dense",
     quantization: "Q4_K_M",
-    kvBytesPerToken: 73_728,
+    kvBytesPerToken: 32_768,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 32,
+      fullAttentionLayers: 8,
+      linearAttentionLayers: 24,
+      kvHeads: 4,
+      headDim: 256,
+      recurrentStateBytes: 50_331_648, // ~48 MiB fixed DeltaNet recurrent state
+    },
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 4,
     activeParamsB: 4,
     mmproj: {
@@ -113,7 +180,17 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     vramGb: 7,
     architecture: "dense",
     quantization: "Q4_K_M",
-    kvBytesPerToken: 98_304,
+    kvBytesPerToken: 32_768,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 32,
+      fullAttentionLayers: 8,
+      linearAttentionLayers: 24,
+      kvHeads: 4,
+      headDim: 256,
+      recurrentStateBytes: 67_108_864, // ~64 MiB fixed DeltaNet recurrent state
+    },
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 9,
     activeParamsB: 9,
     mmproj: {
@@ -131,7 +208,18 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     vramGb: 19,
     architecture: "dense",
     quantization: "Q4_K_M",
-    kvBytesPerToken: 147_456,
+    kvBytesPerToken: 65_536,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 64,
+      fullAttentionLayers: 16,
+      linearAttentionLayers: 48,
+      kvHeads: 4,
+      headDim: 256,
+      recurrentStateBytes: 134_217_728, // ~128 MiB fixed recurrent state across 48 linear layers
+    },
+    supportsMtp: true,
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 27,
     activeParamsB: 27,
     mmproj: {
@@ -149,7 +237,17 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     vramGb: 48,
     architecture: "moe",
     quantization: "IQ3_S",
-    kvBytesPerToken: 163_840,
+    kvBytesPerToken: 24_576,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 48,
+      fullAttentionLayers: 12,
+      linearAttentionLayers: 36,
+      kvHeads: 2,
+      headDim: 256,
+      recurrentStateBytes: 100_663_296, // ~96 MiB fixed recurrent state across 36 linear layers
+    },
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 122,
     activeParamsB: 10,
     mmproj: {
@@ -171,7 +269,17 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     vramGb: 24,
     architecture: "moe",
     quantization: "Q4_K_M",
-    kvBytesPerToken: 98_304,
+    kvBytesPerToken: 20_480,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 40,
+      fullAttentionLayers: 10,
+      linearAttentionLayers: 30,
+      kvHeads: 2,
+      headDim: 256,
+      recurrentStateBytes: 83_886_080, // ~80 MiB fixed recurrent state across 30 linear layers
+    },
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 35,
     activeParamsB: 3,
     mmproj: {
@@ -189,7 +297,17 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     vramGb: 48,
     architecture: "moe",
     quantization: "IQ3_S",
-    kvBytesPerToken: 163_840,
+    kvBytesPerToken: 24_576,
+    attentionLayout: {
+      kind: "hybrid-linear",
+      totalLayers: 48,
+      fullAttentionLayers: 12,
+      linearAttentionLayers: 36,
+      kvHeads: 2,
+      headDim: 256,
+      recurrentStateBytes: 100_663_296,
+    },
+    reasoningHistoryPolicy: "preserve-across-tools",
     totalParamsB: 122,
     activeParamsB: 10,
     mmproj: {
@@ -218,6 +336,106 @@ const QUANT_PRECISION_ORDER: readonly ModelQuantization[] = [
   "IQ3_S",
 ];
 
+/**
+ * Computes an exact KV-cache memory breakdown accounting for hybrid linear/full attention
+ * (e.g. Qwen3.8-27B with 16/64 full-attention layers + 48 O(1) DeltaNet linear layers),
+ * hybrid sliding-window attention (e.g. Gemma 4), and Multi-Head Latent Attention (GLM-4.7-Flash).
+ */
+export function estimateHybridKvCacheBreakdown(
+  model: Pick<BrainModel, "kvBytesPerToken" | "attentionLayout">,
+  contextSize: number,
+  precision: KvCachePrecision = "f16",
+): HybridKvCacheBreakdown {
+  const safeCtx = Math.max(512, Math.trunc(contextSize));
+  const factor = KV_PRECISION_FACTOR[precision];
+  const layout = model.attentionLayout;
+
+  if (!layout || layout.kind === "full") {
+    const perTok = model.kvBytesPerToken ?? 98_304;
+    const totalBytes = Math.round(perTok * safeCtx * factor);
+    return {
+      totalBytes,
+      fullAttentionBytes: totalBytes,
+      boundedOrRecurrentBytes: 0,
+      effectiveBytesPerToken: Math.round(totalBytes / safeCtx),
+      naiveFullAttentionBytes: totalBytes,
+      fullAttentionRatio: 1,
+      hybridSavingsRatio: 0,
+    };
+  }
+
+  const totalLayers = Math.max(1, layout.totalLayers);
+  const fullLayers = Math.max(0, Math.min(totalLayers, layout.fullAttentionLayers));
+  const fullAttentionRatio = Number((fullLayers / totalLayers).toFixed(4));
+
+  if (layout.kind === "mla") {
+    const mlaDim = layout.mlaKvDim ?? 576;
+    // Compressed latent KV per token (FP16 = 2 bytes per element) across all MLA layers.
+    const fullAttentionBytes = Math.round(totalLayers * mlaDim * 2 * safeCtx * factor);
+    const kvHeads = layout.kvHeads ?? 16;
+    const headDim = layout.headDim ?? 128;
+    const naiveFullAttentionBytes = Math.round(
+      totalLayers * 2 * kvHeads * headDim * 2 * safeCtx * factor,
+    );
+    const hybridSavingsRatio =
+      naiveFullAttentionBytes > 0
+        ? Number(
+            Math.max(0, 1 - fullAttentionBytes / naiveFullAttentionBytes).toFixed(4),
+          )
+        : 0;
+    return {
+      totalBytes: fullAttentionBytes,
+      fullAttentionBytes,
+      boundedOrRecurrentBytes: 0,
+      effectiveBytesPerToken: Math.round(fullAttentionBytes / safeCtx),
+      naiveFullAttentionBytes,
+      fullAttentionRatio: 1,
+      hybridSavingsRatio,
+    };
+  }
+
+  const kvHeads = layout.kvHeads ?? 4;
+  const headDim = layout.headDim ?? 256;
+  // FP16 K + V = 2 tensors * kvHeads * headDim * 2 bytes/element per layer per token.
+  const fp16BytesPerLayerPerToken = 2 * kvHeads * headDim * 2;
+  const naiveFullAttentionBytes = Math.round(
+    totalLayers * fp16BytesPerLayerPerToken * safeCtx * factor,
+  );
+  const fullAttentionBytes = Math.round(
+    fullLayers * fp16BytesPerLayerPerToken * safeCtx * factor,
+  );
+
+  let boundedOrRecurrentBytes = 0;
+  if (layout.kind === "hybrid-linear") {
+    const linearLayers = layout.linearAttentionLayers ?? Math.max(0, totalLayers - fullLayers);
+    // O(1) recurrent state is independent of context length (defaults to ~2.6 MiB/layer if unspecified).
+    boundedOrRecurrentBytes =
+      layout.recurrentStateBytes ?? Math.round(linearLayers * 2.6 * 1024 * 1024);
+  } else if (layout.kind === "hybrid-sliding") {
+    const slidingLayers = layout.slidingAttentionLayers ?? Math.max(0, totalLayers - fullLayers);
+    const windowTokens = Math.min(safeCtx, Math.max(128, layout.slidingWindowTokens ?? 1024));
+    boundedOrRecurrentBytes = Math.round(
+      slidingLayers * fp16BytesPerLayerPerToken * windowTokens * factor,
+    );
+  }
+
+  const totalBytes = fullAttentionBytes + boundedOrRecurrentBytes;
+  const hybridSavingsRatio =
+    naiveFullAttentionBytes > 0
+      ? Number(Math.max(0, 1 - totalBytes / naiveFullAttentionBytes).toFixed(4))
+      : 0;
+
+  return {
+    totalBytes,
+    fullAttentionBytes,
+    boundedOrRecurrentBytes,
+    effectiveBytesPerToken: Math.round(totalBytes / safeCtx),
+    naiveFullAttentionBytes,
+    fullAttentionRatio,
+    hybridSavingsRatio,
+  };
+}
+
 /** Estimates working KV-cache memory in bytes for a model, context length, and precision/lean setting. */
 export function estimateKvCacheBytes(
   model: BrainModel,
@@ -225,10 +443,8 @@ export function estimateKvCacheBytes(
   lean: boolean,
   precision?: KvCachePrecision,
 ): number {
-  const safeCtx = Math.max(512, Math.trunc(contextSize));
-  const perTok = model.kvBytesPerToken ?? 98_304;
   const resolved: KvCachePrecision = precision ?? (lean ? "q8_0" : "f16");
-  return Math.round(perTok * safeCtx * KV_PRECISION_FACTOR[resolved]);
+  return estimateHybridKvCacheBreakdown(model, contextSize, resolved).totalBytes;
 }
 
 /** Auto-pairs a same-family tiny draft model when spare VRAM allows speculative decoding (`-md`). */
@@ -251,19 +467,97 @@ export function selectSpeculativeDraft(
   return candidates[0] ?? null;
 }
 
+export type LlamaCliKvPrecision = "f16" | "f8_e4m3" | "q8_0" | "q4_0";
+
 export interface LlamaCpp10LaunchConfig {
   modelPath: string;
   contextSize: number;
   draftModelPath?: string | null;
-  /** Optional Qwen3.5 Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max N`). */
+  /** Optional native Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max N`). */
   mtpDraftTokens?: number;
-  kvCachePrecision?: "f16" | "f8_e4m3" | "q8_0" | "q4_0";
+  /**
+   * KV cache precision for the small MTP draft head. Defaults to `"f16"` (unquantized) when
+   * `mtpDraftTokens >= 1` so Q8_0 KV quantization stays on the main sequence without degrading
+   * MTP acceptance rate.
+   */
+  mtpDraftKvPrecision?: "f16";
+  kvCachePrecision?: LlamaCliKvPrecision;
+  /** Optional independent Key cache precision (overrides `kvCachePrecision` for `-ctk`). */
+  kvCacheKeyPrecision?: LlamaCliKvPrecision;
+  /** Optional independent Value cache precision (forced to `f16` when `flashAttention === false`). */
+  kvCacheValuePrecision?: LlamaCliKvPrecision;
   moeCacheSizeMb?: number;
   moeCacheCpuShare?: number;
+  /** Granular MoE expert CPU offloading (`--n-cpu-moe N`) for 8–12 GB VRAM cards. */
+  moeCpuOffloadLayers?: number;
+  /** Regex tensor override (`-ot ".ffn_.*_exps.=CPU"`) when offloading all routed MoE experts to CPU RAM. */
+  moeTensorOverride?: string | null;
   flashAttention?: boolean;
 }
 
-/** Builds llama.cpp 1.0.0 CLI/server flags (`-md`, `--spec-type draft-mtp`, `-ctk`/`-ctv`, `--moe-cache-*`). */
+/**
+ * Resolves native llama.cpp Multi-Token Prediction (`--spec-type draft-mtp`) settings for a model:
+ * enables Q8_0 KV quantization on the main sequence (when flash attention is safe) while keeping
+ * the small MTP draft cache unquantized (`f16`).
+ */
+export function resolveMtpLaunchConfig(
+  model: Pick<BrainModel, "supportsMtp" | "fileName" | "label"> | null | undefined,
+  options?: {
+    enabled?: boolean;
+    draftTokens?: number;
+    flashAttentionSafe?: boolean;
+    preferQuantizedMainKv?: boolean;
+  },
+): {
+  enabled: boolean;
+  mtpDraftTokens: number;
+  mainKvKeyPrecision: LlamaCliKvPrecision;
+  mainKvValuePrecision: LlamaCliKvPrecision;
+  mtpDraftKvPrecision: "f16";
+  reason: string;
+} {
+  const flashSafe = options?.flashAttentionSafe !== false;
+  const preferQuantKv = options?.preferQuantizedMainKv !== false;
+  const modelSupports =
+    model?.supportsMtp === true ||
+    /(?:^|[-_])mtp(?:[-_.]|$)|qwen3\.6-35b-a3b|qwen3\.8-27b|glm-4\.7-flash/i.test(
+      `${model?.fileName ?? ""} ${model?.label ?? ""}`,
+    );
+  const enabled =
+    options?.enabled === false
+      ? false
+      : options?.enabled === true
+        ? true
+        : modelSupports;
+
+  const mtpDraftTokens = enabled
+    ? Math.min(8, Math.max(1, Math.trunc(options?.draftTokens ?? 3)))
+    : 0;
+  const mainKvKeyPrecision: LlamaCliKvPrecision = preferQuantKv ? "q8_0" : "f16";
+  // Never quantize V cache when Flash Attention is unavailable (prevents Vulkan crash).
+  const mainKvValuePrecision: LlamaCliKvPrecision =
+    preferQuantKv && flashSafe ? "q8_0" : "f16";
+
+  const reason = enabled
+    ? `Native MTP enabled (--spec-type draft-mtp, n_max=${mtpDraftTokens}); main sequence KV=${mainKvKeyPrecision}/${mainKvValuePrecision}, MTP draft KV=f16 (unquantized).`
+    : "Native MTP disabled (model checkpoint does not advertise MTP head weights or MTP disabled by policy).";
+
+  return {
+    enabled,
+    mtpDraftTokens,
+    mainKvKeyPrecision,
+    mainKvValuePrecision,
+    mtpDraftKvPrecision: "f16",
+    reason,
+  };
+}
+
+/**
+ * Builds llama.cpp 1.0.0 CLI/server flags (`-md`, `--spec-type draft-mtp`, `-ctk`/`-ctv`,
+ * unquantized `-ctkd f16`/`-ctvd f16` for MTP, `--n-cpu-moe` / `-ot`, and `--moe-cache-*`),
+ * enforcing the Vulkan safety invariant that V-cache quantization is never emitted when
+ * `flashAttention === false`.
+ */
 export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
   const args: string[] = [
     "-m",
@@ -271,19 +565,42 @@ export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
     "-c",
     String(Math.max(512, Math.trunc(cfg.contextSize))),
   ];
-  if (cfg.flashAttention !== false) {
+  const flashOn = cfg.flashAttention !== false;
+  if (flashOn) {
     args.push("-fa", "on");
+  } else {
+    args.push("-fa", "off");
   }
-  if (typeof cfg.mtpDraftTokens === "number" && cfg.mtpDraftTokens >= 1) {
-    const nMax = Math.min(8, Math.max(1, Math.trunc(cfg.mtpDraftTokens)));
+
+  const mtpActive = typeof cfg.mtpDraftTokens === "number" && cfg.mtpDraftTokens >= 1;
+  if (mtpActive) {
+    const nMax = Math.min(8, Math.max(1, Math.trunc(cfg.mtpDraftTokens as number)));
     args.push("--spec-type", "draft-mtp", "--spec-draft-n-max", String(nMax), "-np", "1");
   } else if (cfg.draftModelPath) {
     args.push("-md", cfg.draftModelPath);
   }
-  const kvType = cfg.kvCachePrecision ?? "f16";
-  if (kvType !== "f16") {
-    args.push("-ctk", kvType, "-ctv", kvType);
+
+  const keyType: LlamaCliKvPrecision = cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? "f16";
+  const requestedValType: LlamaCliKvPrecision =
+    cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? "f16";
+  // Hard guard: llama.cpp aborts with "V cache quantization requires flash_attn" when FA is off.
+  const valType: LlamaCliKvPrecision = flashOn ? requestedValType : "f16";
+
+  if (keyType !== "f16" || valType !== "f16") {
+    args.push("-ctk", keyType, "-ctv", valType);
   }
+  if (mtpActive) {
+    // Keep the small MTP draft KV cache unquantized (f16) even when the main sequence uses q8_0.
+    const draftKv = cfg.mtpDraftKvPrecision ?? "f16";
+    args.push("--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
+  }
+
+  if (typeof cfg.moeTensorOverride === "string" && cfg.moeTensorOverride.trim() !== "") {
+    args.push("-ot", cfg.moeTensorOverride.trim());
+  } else if (typeof cfg.moeCpuOffloadLayers === "number" && cfg.moeCpuOffloadLayers >= 1) {
+    args.push("--n-cpu-moe", String(Math.trunc(cfg.moeCpuOffloadLayers)));
+  }
+
   if (typeof cfg.moeCacheSizeMb === "number" && cfg.moeCacheSizeMb > 0) {
     args.push("--moe-cache-size", String(Math.round(cfg.moeCacheSizeMb)));
   }
@@ -295,6 +612,67 @@ export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
     args.push("--moe-cache-cpu-share", cfg.moeCacheCpuShare.toFixed(2));
   }
   return args;
+}
+
+/** Per-family reasoning-history retention policies for multi-turn chat and tool-calling loops. */
+export const FAMILY_REASONING_HISTORY_RULES: Record<
+  ReasoningHistoryPolicyId,
+  ReasoningHistoryRule
+> = {
+  "preserve-across-tools": {
+    policy: "preserve-across-tools",
+    family: "Qwen3.5/3.6/3.8 & GLM-4.7-Flash",
+    preserveThinkingDuringToolTurns: true,
+    preservePriorTurnThoughtsOnNextUserTurn: true,
+    notes:
+      "Preserves thinking blocks across interleaved tool-calling turns and subsequent turns per Qwen3.8 / GLM-4.7 reasoning templates.",
+  },
+  "strip-before-user-turn": {
+    policy: "strip-before-user-turn",
+    family: "Gemma 4",
+    preserveThinkingDuringToolTurns: true,
+    preservePriorTurnThoughtsOnNextUserTurn: false,
+    notes:
+      "Strips prior completed turns' thought segments before the next user turn while preserving thoughts during an active tool-call turn per Gemma 4 spec.",
+  },
+  default: {
+    policy: "default",
+    family: "Generic",
+    preserveThinkingDuringToolTurns: true,
+    preservePriorTurnThoughtsOnNextUserTurn: false,
+    notes:
+      "Conservative default: preserves thoughts inside active tool loops and strips completed prior thoughts before the next user turn.",
+  },
+};
+
+/** Resolves the per-family reasoning-history rule for a `BrainModel`, catalog preset ID, or GGUF filename/label. */
+export function resolveReasoningHistoryRule(
+  modelOrId:
+    | string
+    | Pick<BrainModel, "fileName" | "label" | "reasoningHistoryPolicy">
+    | null
+    | undefined,
+): ReasoningHistoryRule {
+  if (!modelOrId) return FAMILY_REASONING_HISTORY_RULES.default;
+  if (typeof modelOrId !== "string") {
+    if (modelOrId.reasoningHistoryPolicy) {
+      return FAMILY_REASONING_HISTORY_RULES[modelOrId.reasoningHistoryPolicy];
+    }
+    const text = `${modelOrId.fileName} ${modelOrId.label}`;
+    return resolveReasoningHistoryRule(text);
+  }
+  const catalogHit = findCatalogEntry(modelOrId);
+  if (catalogHit?.model.reasoningHistoryPolicy) {
+    return FAMILY_REASONING_HISTORY_RULES[catalogHit.model.reasoningHistoryPolicy];
+  }
+  const norm = modelOrId.toLowerCase();
+  if (/gemma[-_.\s]?4/.test(norm)) {
+    return FAMILY_REASONING_HISTORY_RULES["strip-before-user-turn"];
+  }
+  if (/qwen3\.[568]|glm[-_.\s]?4\.7/.test(norm)) {
+    return FAMILY_REASONING_HISTORY_RULES["preserve-across-tools"];
+  }
+  return FAMILY_REASONING_HISTORY_RULES.default;
 }
 
 /**
@@ -902,6 +1280,187 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
     benchmarkStatus: "pending_gpu",
     model: MOE_WORKSTATION_MODELS.xlMoe,
     notes: "10B-active 122B workstation MoE preset (single-file UD-IQ3_S) for 48+ GB VRAM / 64+ GB unified memory; awaiting full 163-case GPU run.",
+  },
+  {
+    presetId: "gemma-4-12b",
+    tier: "standard",
+    family: "Gemma4",
+    releaseTag: "2026.11",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "standard",
+      label: "Mid Tier (Gemma 4 12B)",
+      fileName: "gemma-4-12b-it-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/gemma-4-12b-it-Q4_K_M.gguf",
+      sizeBytes: 7_121_861_440,
+      vramGb: 10,
+      architecture: "dense",
+      quantization: "Q4_K_M",
+      kvBytesPerToken: 65_536,
+      attentionLayout: {
+        kind: "hybrid-sliding",
+        totalLayers: 48,
+        fullAttentionLayers: 8,
+        slidingAttentionLayers: 40,
+        slidingWindowTokens: 1024,
+        kvHeads: 8,
+        headDim: 256,
+      },
+      reasoningHistoryPolicy: "strip-before-user-turn",
+      totalParamsB: 12,
+      activeParamsB: 12,
+      mmproj: {
+        fileName: "gemma-4-12b-it-mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/mmproj-F16.gguf",
+        sizeBytes: 175_115_840,
+      },
+    },
+    notes: "Apache-2.0 12–16 GB VRAM tier multimodal dense preset (8/48 full-attention + 40 sliding-window layers); strips prior thoughts before next user turn except during active tool loops.",
+  },
+  {
+    presetId: "gemma-4-26b-a4b-moe",
+    tier: "large",
+    family: "Gemma4-MoE",
+    releaseTag: "2026.11",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Mid/High MoE (Gemma 4 26B-A4B)",
+      fileName: "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+      sizeBytes: 13_597_177_568,
+      vramGb: 15,
+      architecture: "moe",
+      quantization: "IQ4_XS",
+      kvBytesPerToken: 40_960,
+      attentionLayout: {
+        kind: "hybrid-sliding",
+        totalLayers: 30,
+        fullAttentionLayers: 5,
+        slidingAttentionLayers: 25,
+        slidingWindowTokens: 1024,
+        kvHeads: 8,
+        headDim: 256,
+      },
+      reasoningHistoryPolicy: "strip-before-user-turn",
+      totalParamsB: 26,
+      activeParamsB: 4,
+      mmproj: {
+        fileName: "gemma-4-26B-A4B-it-mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+        sizeBytes: 1_193_058_784,
+      },
+    },
+    notes: "Apache-2.0 4B-active 26B MoE preset for 16 GB VRAM (or 8–12 GB VRAM with --n-cpu-moe / -ot expert CPU offload); strips prior thoughts before next user turn.",
+  },
+  {
+    presetId: "gemma-4-31b",
+    tier: "large",
+    family: "Gemma4",
+    releaseTag: "2026.11",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Large Dense (Gemma 4 31B)",
+      fileName: "gemma-4-31B-it-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/gemma-4-31B-it-Q4_K_M.gguf",
+      sizeBytes: 18_323_733_440,
+      vramGb: 22,
+      architecture: "dense",
+      quantization: "Q4_K_M",
+      kvBytesPerToken: 163_840,
+      attentionLayout: {
+        kind: "hybrid-sliding",
+        totalLayers: 60,
+        fullAttentionLayers: 10,
+        slidingAttentionLayers: 50,
+        slidingWindowTokens: 1024,
+        kvHeads: 16,
+        headDim: 256,
+      },
+      reasoningHistoryPolicy: "strip-before-user-turn",
+      totalParamsB: 31,
+      activeParamsB: 31,
+      mmproj: {
+        fileName: "gemma-4-31B-it-mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/mmproj-F16.gguf",
+        sizeBytes: 1_198_957_024,
+      },
+    },
+    notes: "Apache-2.0 24–32 GB VRAM tier dense 31B multimodal preset (10/60 full-attention + 50 sliding-window layers); strips prior thoughts before next user turn.",
+  },
+  {
+    presetId: "qwen3.6-35b-a3b-moe",
+    tier: "large",
+    family: "Qwen3.6-MoE",
+    releaseTag: "2026.11",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Large MoE MTP (Qwen3.6 35B-A3B)",
+      fileName: "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      sizeBytes: 22_663_387_424,
+      vramGb: 24,
+      architecture: "moe",
+      quantization: "Q4_K_M",
+      kvBytesPerToken: 20_480,
+      attentionLayout: {
+        kind: "hybrid-linear",
+        totalLayers: 40,
+        fullAttentionLayers: 10,
+        linearAttentionLayers: 30,
+        kvHeads: 2,
+        headDim: 256,
+        recurrentStateBytes: 83_886_080,
+      },
+      supportsMtp: true,
+      reasoningHistoryPolicy: "preserve-across-tools",
+      totalParamsB: 35,
+      activeParamsB: 3,
+      mmproj: {
+        fileName: "Qwen3.6-35B-A3B-MTP-mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/main/mmproj-F16.gguf",
+        sizeBytes: 899_283_584,
+      },
+    },
+    notes: "Apache-2.0 24–32 GB VRAM MoE preset with native Multi-Token Prediction (--spec-type draft-mtp) weights and 10/40 hybrid linear/full attention; supports MoE CPU offload on 8–12 GB GPUs.",
+  },
+  {
+    presetId: "glm-4.7-flash-moe",
+    tier: "large",
+    family: "GLM-4.7",
+    releaseTag: "2026.11",
+    recommended: false,
+    benchmarkStatus: "pending_gpu",
+    model: {
+      id: "large",
+      label: "Large MoE MLA (GLM-4.7-Flash 30B-A3B)",
+      fileName: "GLM-4.7-Flash-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/main/GLM-4.7-Flash-Q4_K_M.gguf",
+      sizeBytes: 18_312_339_808,
+      vramGb: 20,
+      architecture: "moe",
+      quantization: "Q4_K_M",
+      kvBytesPerToken: 54_144,
+      attentionLayout: {
+        kind: "mla",
+        totalLayers: 47,
+        fullAttentionLayers: 47,
+        kvHeads: 20,
+        headDim: 128,
+        mlaKvDim: 576,
+      },
+      supportsMtp: true,
+      reasoningHistoryPolicy: "preserve-across-tools",
+      totalParamsB: 30,
+      activeParamsB: 3,
+    },
+    notes: "MIT-licensed 24–32 GB VRAM (or 12 GB + MoE CPU offload) 30B-A3B MLA MoE preset with native MTP head weights; preserves thinking across tool turns.",
   },
 ];
 

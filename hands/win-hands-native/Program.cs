@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -39,8 +40,15 @@ internal sealed record WindowAtResult(string id, string app, string title);
 internal sealed record VramStatusResult(
     long totalBytes,
     long freeBytes,
-    double? utilizationPercent,
-    string source);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? utilizationPercent,
+    string source,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? budgetBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? currentUsageBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? dedicatedVideoMemoryBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? adapterName = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? vendor = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? adapterLuid = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? luidMatched = null);
 
 internal sealed record GameStateResult(
     int code,
@@ -48,7 +56,11 @@ internal sealed record GameStateResult(
     string process,
     long? vramTotalBytes,
     long? vramFreeBytes,
-    string? vramSource);
+    string? vramSource,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? vramBudgetBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? vramCurrentUsageBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? vramAdapterLuid = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? vramVendor = null);
 
 internal sealed record VolumeStateResult(int percent, bool muted);
 
@@ -65,6 +77,7 @@ internal sealed record AudioStreamResult(string id, string app, string mediaName
 [JsonSerializable(typeof(GameStateResult))]
 [JsonSerializable(typeof(VolumeStateResult))]
 [JsonSerializable(typeof(AudioStreamResult[]))]
+[JsonSerializable(typeof(string))]
 internal partial class WinHandsJsonContext : JsonSerializerContext;
 
 internal static class Program
@@ -87,6 +100,10 @@ internal static class Program
 
         var verb = args[0];
         var rawStdin = SkipsStdinRead(verb) ? string.Empty : Console.In.ReadToEnd();
+        if (string.IsNullOrWhiteSpace(rawStdin) && args.Length >= 3 && args[1] == "--luid")
+        {
+            rawStdin = $"{{\"adapterLuid\":{JsonSerializer.Serialize(args[2], WinHandsJsonContext.Default.String)}}}";
+        }
         using var doc = ParsePayloadDocument(rawStdin);
         try
         {
@@ -409,10 +426,103 @@ internal static class Win32Bridge
     [DllImport("winmm.dll")]
     private static extern int waveOutSetVolume(IntPtr hwo, uint volume);
 
+    // --- DXGI 1.4 (dxgi1_4.h) & DisplayConfig LUID-matched VRAM interop ---
+
+    private const uint QdcOnlyActivePaths = 0x00000002;
+    private const uint MonitorDefaultToPrimary = 0x00000001;
+    private const int DisplayConfigDeviceInfoGetSourceName = 1;
+    private const uint DxgiMemorySegmentGroupLocal = 0;
+    private const uint DxgiAdapterFlagSoftware = 0x00000002;
+    private const int MonitorInfoExWBytes = 104;
+    private const int DisplayConfigPathInfoBytes = 72;
+    private const int DisplayConfigModeInfoBytes = 64;
+    private const int DisplayConfigSourceDeviceNameBytes = 84;
+
+    // IID_IDXGIFactory4 = {1bc6ea02-ef36-464f-bf0c-21ca39e5168a}
+    private static readonly Guid IidDxgiFactory4 = new("1bc6ea02-ef36-464f-bf0c-21ca39e5168a");
+    // IID_IDXGIAdapter3 = {645967a4-1392-4310-a798-8053ce3e93fd}
+    private static readonly Guid IidDxgiAdapter3 = new("645967a4-1392-4310-a798-8053ce3e93fd");
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID : IEquatable<LUID>
+    {
+        public uint LowPart;
+        public int HighPart;
+
+        public bool IsZero => LowPart == 0 && HighPart == 0;
+        public bool Equals(LUID other) => LowPart == other.LowPart && HighPart == other.HighPart;
+        public override bool Equals(object? obj) => obj is LUID other && Equals(other);
+        public override int GetHashCode() => HashCode.Combine(LowPart, HighPart);
+        public string FormatHex() => $"0x{unchecked((uint)HighPart):x8}:0x{LowPart:x8}";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_QUERY_VIDEO_MEMORY_INFO
+    {
+        public ulong Budget;
+        public ulong CurrentUsage;
+        public ulong AvailableForReservation;
+        public ulong CurrentReservation;
+    }
+
+    // COM vtable method delegates (strictly blittable primitives/IntPtr for NativeAOT safety):
+    // IUnknown::Release -> slot 2
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint ComReleaseDelegate(IntPtr self);
+
+    // IDXGIFactory4::EnumAdapterByLuid -> slot 26 (IUnknown[3] + IDXGIObject[4] + IDXGIFactory[5] + IDXGIFactory1[2] + IDXGIFactory2[11] + IDXGIFactory3[1])
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiFactory4EnumAdapterByLuidDelegate(
+        IntPtr self,
+        LUID adapterLuid,
+        in Guid riid,
+        out IntPtr ppvAdapter);
+
+    // IDXGIAdapter1::GetDesc1 -> slot 10 (IUnknown[3] + IDXGIObject[4] + IDXGIAdapter[3])
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiAdapter1GetDesc1Delegate(
+        IntPtr self,
+        IntPtr pDesc);
+
+    // IDXGIAdapter3::QueryVideoMemoryInfo -> slot 14 (IDXGIAdapter1[11] + IDXGIAdapter2[1] + RegisterHcp[1] + UnregisterHcp[1])
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiAdapter3QueryVideoMemoryInfoDelegate(
+        IntPtr self,
+        uint nodeIndex,
+        uint memorySegmentGroup,
+        out DXGI_QUERY_VIDEO_MEMORY_INFO pVideoMemoryInfo);
+
+    [DllImport("dxgi.dll")]
+    private static extern int CreateDXGIFactory1(in Guid riid, out IntPtr ppFactory);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, IntPtr lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern int GetDisplayConfigBufferSizes(
+        uint flags,
+        out uint numPathArrayElements,
+        out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    private static extern int QueryDisplayConfig(
+        uint flags,
+        ref uint numPathArrayElements,
+        IntPtr pathArray,
+        ref uint numModeInfoArrayElements,
+        IntPtr modeInfoArray,
+        IntPtr currentTopologyId);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(IntPtr requestPacket);
+
     public static string Dispatch(string verb, JsonElement payload) => verb switch
     {
-        "game-state" => HandleGameState(),
-        "gpu-vram" => HandleGpuVram(),
+        "game-state" => HandleGameState(payload),
+        "gpu-vram" => HandleGpuVram(payload),
         "lock" => LockWorkStation() ? "true" : "false",
         "layout" => HandleLayout(),
         "window-at" => HandleWindowAt(payload),
@@ -433,7 +543,7 @@ internal static class Win32Bridge
         _ => throw new InvalidOperationException($"Unsupported Win32 bridge verb: {verb}"),
     };
 
-    private static string HandleGameState()
+    private static string HandleGameState(JsonElement payload)
     {
         _ = SHQueryUserNotificationState(out int code);
         string stateName = code switch
@@ -446,24 +556,387 @@ internal static class Win32Bridge
         var fg = GetForegroundWindow();
         _ = GetWindowThreadProcessId(fg, out uint pid);
         string procName = TryProcessName((int)pid);
-        var vram = QueryNvidiaVram();
+        var vram = QueryActiveGpuVram(payload, fg);
         var result = new GameStateResult(
             code,
             stateName,
             procName,
             vram?.totalBytes,
             vram?.freeBytes,
-            vram?.source);
+            vram?.source,
+            vram?.budgetBytes,
+            vram?.currentUsageBytes,
+            vram?.adapterLuid,
+            vram?.vendor);
         return JsonSerializer.Serialize(result, WinHandsJsonContext.Default.GameStateResult);
     }
 
-    private static string HandleGpuVram()
+    private static string HandleGpuVram(JsonElement payload)
     {
-        var vram = QueryNvidiaVram();
+        var fg = GetForegroundWindow();
+        var vram = QueryActiveGpuVram(payload, fg);
         return vram is null
             ? "null"
             : JsonSerializer.Serialize(vram, WinHandsJsonContext.Default.VramStatusResult);
     }
+
+    /// <summary>
+    /// Queries dedicated VRAM budget and current usage via LUID-matched DXGI 1.4
+    /// (<c>IDXGIFactory4::EnumAdapterByLuid</c> + <c>IDXGIAdapter3::QueryVideoMemoryInfo</c>)
+    /// across NVIDIA, AMD Radeon, and Intel Arc without enumerating or waking sleeping
+    /// hybrid-laptop dGPUs in D3 state. Falls back to <c>nvidia-smi</c> only when no active
+    /// display LUID can be resolved (e.g. headless environments).
+    /// </summary>
+    private static VramStatusResult? QueryActiveGpuVram(JsonElement payload, IntPtr foregroundHwnd)
+    {
+        if (TryReadPayloadLuid(payload, out LUID explicitLuid))
+        {
+            // Strict LUID match requested: never fall back to nvidia-smi or enumerate other adapters,
+            // ensuring sleeping hybrid-laptop dGPUs in D3 state are never woken.
+            return QueryDxgiAdapter3ByLuid(explicitLuid);
+        }
+
+        if (TryResolveActiveDisplayAdapterLuid(foregroundHwnd, out LUID activeDisplayLuid))
+        {
+            var dxgi = QueryDxgiAdapter3ByLuid(activeDisplayLuid);
+            if (dxgi is not null)
+            {
+                // Active LUID matched via DXGI 1.4: return immediately without calling
+                // nvidia-smi or enumerating other adapters so sleeping D3 dGPUs stay asleep.
+                return dxgi;
+            }
+        }
+
+        return QueryNvidiaVram();
+    }
+
+    private static bool TryReadPayloadLuid(JsonElement payload, out LUID luid)
+    {
+        luid = default;
+        if (payload.ValueKind != JsonValueKind.Object) return false;
+
+        string luidStr = GetString(payload, "adapterLuid");
+        if (!string.IsNullOrWhiteSpace(luidStr) && TryParseLuidString(luidStr, out luid))
+        {
+            return !luid.IsZero;
+        }
+
+        if (payload.TryGetProperty("luidLow", out var lowProp)
+            && payload.TryGetProperty("luidHigh", out var highProp)
+            && TryReadUInt32(lowProp, out uint low)
+            && TryReadInt32(highProp, out int high))
+        {
+            luid = new LUID { LowPart = low, HighPart = high };
+            return !luid.IsZero;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseLuidString(string raw, out LUID luid)
+    {
+        luid = default;
+        var parts = raw.Trim().Split(':');
+        if (parts.Length != 2) return false;
+        if (!TryParseHexOrDecUInt32(parts[0], out uint highBits)) return false;
+        if (!TryParseHexOrDecUInt32(parts[1], out uint lowBits)) return false;
+        luid = new LUID { HighPart = unchecked((int)highBits), LowPart = lowBits };
+        return true;
+    }
+
+    private static bool TryParseHexOrDecUInt32(string text, out uint value)
+    {
+        string s = text.Trim();
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return uint.TryParse(s[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        }
+        if (s.StartsWith('-'))
+        {
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int signed))
+            {
+                value = unchecked((uint)signed);
+                return true;
+            }
+            value = 0;
+            return false;
+        }
+        return uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool TryReadUInt32(JsonElement el, out uint value)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetUInt32(out value)) return true;
+        if (el.ValueKind == JsonValueKind.String && TryParseHexOrDecUInt32(el.GetString() ?? "", out value)) return true;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryReadInt32(JsonElement el, out int value)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value)) return true;
+        if (el.ValueKind == JsonValueKind.String && TryParseHexOrDecUInt32(el.GetString() ?? "", out uint bits))
+        {
+            value = unchecked((int)bits);
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Reads the kernel CCD active display topology (<c>QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)</c>)
+    /// to obtain the rendering adapter LUID for the foreground window's monitor (or primary active
+    /// monitor). Because CCD reads kernel display state only, sleeping hybrid-laptop dGPUs in D3
+    /// state are never powered on.
+    /// </summary>
+    private static bool TryResolveActiveDisplayAdapterLuid(IntPtr foregroundHwnd, out LUID adapterLuid)
+    {
+        adapterLuid = default;
+        IntPtr monBuf = IntPtr.Zero;
+        IntPtr pathsBuf = IntPtr.Zero;
+        IntPtr modesBuf = IntPtr.Zero;
+        IntPtr srcNameBuf = IntPtr.Zero;
+        try
+        {
+            string? targetDeviceName = null;
+            var hMon = MonitorFromWindow(foregroundHwnd, MonitorDefaultToPrimary);
+            if (hMon != IntPtr.Zero)
+            {
+                monBuf = AllocZeroed(MonitorInfoExWBytes);
+                Marshal.WriteInt32(monBuf, 0, MonitorInfoExWBytes);
+                if (GetMonitorInfoW(hMon, monBuf))
+                {
+                    targetDeviceName = ReadUnicodeStringFromBuffer(monBuf + 40, 32);
+                }
+            }
+
+            if (GetDisplayConfigBufferSizes(QdcOnlyActivePaths, out uint pathCount, out uint modeCount) != 0
+                || pathCount == 0)
+            {
+                return false;
+            }
+
+            pathsBuf = AllocZeroed(checked((int)pathCount * DisplayConfigPathInfoBytes));
+            modesBuf = AllocZeroed(checked((int)Math.Max(1u, modeCount) * DisplayConfigModeInfoBytes));
+            if (QueryDisplayConfig(QdcOnlyActivePaths, ref pathCount, pathsBuf, ref modeCount, modesBuf, IntPtr.Zero) != 0
+                || pathCount == 0)
+            {
+                return false;
+            }
+
+            srcNameBuf = AllocZeroed(DisplayConfigSourceDeviceNameBytes);
+            LUID firstActiveLuid = default;
+            for (int i = 0; i < pathCount; i++)
+            {
+                IntPtr pathPtr = pathsBuf + (i * DisplayConfigPathInfoBytes);
+                var srcLuid = new LUID
+                {
+                    LowPart = unchecked((uint)Marshal.ReadInt32(pathPtr, 0)),
+                    HighPart = Marshal.ReadInt32(pathPtr, 4),
+                };
+                uint sourceId = unchecked((uint)Marshal.ReadInt32(pathPtr, 8));
+                if (srcLuid.IsZero) continue;
+                if (firstActiveLuid.IsZero) firstActiveLuid = srcLuid;
+
+                if (!string.IsNullOrEmpty(targetDeviceName))
+                {
+                    ZeroMemory(srcNameBuf, DisplayConfigSourceDeviceNameBytes);
+                    Marshal.WriteInt32(srcNameBuf, 0, DisplayConfigDeviceInfoGetSourceName);
+                    Marshal.WriteInt32(srcNameBuf, 4, DisplayConfigSourceDeviceNameBytes);
+                    Marshal.WriteInt32(srcNameBuf, 8, unchecked((int)srcLuid.LowPart));
+                    Marshal.WriteInt32(srcNameBuf, 12, srcLuid.HighPart);
+                    Marshal.WriteInt32(srcNameBuf, 16, unchecked((int)sourceId));
+                    if (DisplayConfigGetDeviceInfo(srcNameBuf) == 0)
+                    {
+                        string pathDevice = ReadUnicodeStringFromBuffer(srcNameBuf + 20, 32);
+                        if (string.Equals(pathDevice, targetDeviceName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            adapterLuid = srcLuid;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (!firstActiveLuid.IsZero)
+            {
+                adapterLuid = firstActiveLuid;
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            FreeIfAllocated(srcNameBuf);
+            FreeIfAllocated(modesBuf);
+            FreeIfAllocated(pathsBuf);
+            FreeIfAllocated(monBuf);
+        }
+    }
+
+    /// <summary>
+    /// Resolves the exact adapter for <paramref name="targetLuid"/> via <c>IDXGIFactory4::EnumAdapterByLuid</c>
+    /// and queries <c>IDXGIAdapter3::QueryVideoMemoryInfo</c> (<c>DXGI_MEMORY_SEGMENT_GROUP_LOCAL</c>).
+    /// Never enumerates other adapters, preserving D3 sleep state on hybrid laptops.
+    /// </summary>
+    private static VramStatusResult? QueryDxgiAdapter3ByLuid(LUID targetLuid)
+    {
+        IntPtr factory4 = IntPtr.Zero;
+        IntPtr adapter3 = IntPtr.Zero;
+        IntPtr descBuf = IntPtr.Zero;
+        try
+        {
+            int hrFactory = CreateDXGIFactory1(in IidDxgiFactory4, out factory4);
+            if (hrFactory < 0 || factory4 == IntPtr.Zero) return null;
+
+            var enumByLuid = GetComMethod<DxgiFactory4EnumAdapterByLuidDelegate>(factory4, 26);
+            int hrAdapter = enumByLuid(factory4, targetLuid, in IidDxgiAdapter3, out adapter3);
+            if (hrAdapter < 0 || adapter3 == IntPtr.Zero) return null;
+
+            // DXGI_ADAPTER_DESC1 layout (dxgi.h):
+            //   0..255: WCHAR Description[128]
+            //   256: UINT VendorId, 260: DeviceId, 264: SubSysId, 268: Revision
+            //   272: SIZE_T DedicatedVideoMemory
+            //   272 + ptrSize: SIZE_T DedicatedSystemMemory
+            //   272 + 2*ptrSize: SIZE_T SharedSystemMemory
+            //   272 + 3*ptrSize: LUID AdapterLuid (8 bytes)
+            //   280 + 3*ptrSize: UINT Flags
+            int ptrSize = IntPtr.Size;
+            int descBytes = 288 + (3 * ptrSize);
+            descBuf = AllocZeroed(descBytes);
+
+            var getDesc1 = GetComMethod<DxgiAdapter1GetDesc1Delegate>(adapter3, 10);
+            int hrDesc = getDesc1(adapter3, descBuf);
+            if (hrDesc < 0) return null;
+
+            string adapterName = ReadUnicodeStringFromBuffer(descBuf, 128);
+            uint vendorId = unchecked((uint)Marshal.ReadInt32(descBuf, 256));
+            ulong dedicatedU64 = ptrSize == 8
+                ? unchecked((ulong)Marshal.ReadInt64(descBuf, 272))
+                : unchecked((uint)Marshal.ReadInt32(descBuf, 272));
+            int luidOffset = 272 + (3 * ptrSize);
+            var descLuid = new LUID
+            {
+                LowPart = unchecked((uint)Marshal.ReadInt32(descBuf, luidOffset)),
+                HighPart = Marshal.ReadInt32(descBuf, luidOffset + 4),
+            };
+            uint flags = unchecked((uint)Marshal.ReadInt32(descBuf, luidOffset + 8));
+
+            // Strict LUID verification + reject software/WARP fallback adapters.
+            if (!descLuid.Equals(targetLuid)) return null;
+            if ((flags & DxgiAdapterFlagSoftware) != 0) return null;
+
+            var queryVideoMem = GetComMethod<DxgiAdapter3QueryVideoMemoryInfoDelegate>(adapter3, 14);
+            int hrMem = queryVideoMem(adapter3, 0, DxgiMemorySegmentGroupLocal, out var memInfo);
+            if (hrMem < 0) return null;
+
+            long dedicatedBytes = dedicatedU64 <= (ulong)long.MaxValue
+                ? (long)dedicatedU64
+                : long.MaxValue;
+            long budgetBytes = memInfo.Budget <= (ulong)long.MaxValue
+                ? (long)memInfo.Budget
+                : long.MaxValue;
+            long currentUsageBytes = memInfo.CurrentUsage <= (ulong)long.MaxValue
+                ? (long)memInfo.CurrentUsage
+                : long.MaxValue;
+
+            long totalBytes = dedicatedBytes > 0 ? dedicatedBytes : budgetBytes;
+            if (totalBytes <= 0) return null;
+
+            long rawFreeBytes = memInfo.Budget > memInfo.CurrentUsage
+                ? (long)Math.Min(memInfo.Budget - memInfo.CurrentUsage, (ulong)long.MaxValue)
+                : 0L;
+            long freeBytes = Math.Clamp(rawFreeBytes, 0L, totalBytes);
+
+            string vendor = MapPciVendorId(vendorId);
+
+            return new VramStatusResult(
+                totalBytes: totalBytes,
+                freeBytes: freeBytes,
+                utilizationPercent: null,
+                source: "dxgi",
+                budgetBytes: budgetBytes,
+                currentUsageBytes: currentUsageBytes,
+                dedicatedVideoMemoryBytes: dedicatedBytes,
+                adapterName: string.IsNullOrEmpty(adapterName) ? null : adapterName,
+                vendor: vendor,
+                adapterLuid: descLuid.FormatHex(),
+                luidMatched: true);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            FreeIfAllocated(descBuf);
+            ReleaseComObject(adapter3);
+            ReleaseComObject(factory4);
+        }
+    }
+
+    private static IntPtr AllocZeroed(int byteCount)
+    {
+        IntPtr ptr = Marshal.AllocHGlobal(byteCount);
+        ZeroMemory(ptr, byteCount);
+        return ptr;
+    }
+
+    private static void ZeroMemory(IntPtr ptr, int byteCount)
+    {
+        for (int i = 0; i < byteCount; i++)
+        {
+            Marshal.WriteByte(ptr, i, 0);
+        }
+    }
+
+    private static void FreeIfAllocated(IntPtr ptr)
+    {
+        if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr);
+    }
+
+    private static string ReadUnicodeStringFromBuffer(IntPtr ptr, int maxChars)
+    {
+        string raw = Marshal.PtrToStringUni(ptr, maxChars) ?? "";
+        int nul = raw.IndexOf('\0');
+        if (nul >= 0) raw = raw[..nul];
+        return raw.Trim();
+    }
+
+    private static TDelegate GetComMethod<TDelegate>(IntPtr comObject, int vtableSlot)
+        where TDelegate : Delegate
+    {
+        IntPtr vtable = Marshal.ReadIntPtr(comObject);
+        IntPtr fnPtr = Marshal.ReadIntPtr(vtable, vtableSlot * IntPtr.Size);
+        return Marshal.GetDelegateForFunctionPointer<TDelegate>(fnPtr);
+    }
+
+    private static void ReleaseComObject(IntPtr comObject)
+    {
+        if (comObject == IntPtr.Zero) return;
+        try
+        {
+            var release = GetComMethod<ComReleaseDelegate>(comObject, 2);
+            _ = release(comObject);
+        }
+        catch
+        {
+            // Ignore cleanup errors on already-torn-down COM objects.
+        }
+    }
+
+    private static string MapPciVendorId(uint vendorId) => vendorId switch
+    {
+        0x10DE => "nvidia",
+        0x1002 => "amd",
+        0x8086 => "intel",
+        _ => "other",
+    };
 
     private static VramStatusResult? QueryNvidiaVram()
     {

@@ -29,7 +29,7 @@ export interface PlatformGpuVramStatus {
   totalBytes: number;
   freeBytes: number;
   utilizationPercent?: number;
-  source: "nvml" | "dxgi" | "metal" | "unknown";
+  source: "nvml" | "dxgi" | "metal" | "sysfs" | "unknown";
 }
 
 /**
