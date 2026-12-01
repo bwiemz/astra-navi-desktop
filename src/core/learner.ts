@@ -1,7 +1,14 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
-import type { Memory, MemoryStore } from "./memory.ts";
+import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  MemoryContractError,
+  PROVENANCE_CLASSES,
+  type Memory,
+  type MemoryStore,
+  type ProvenanceClass,
+} from "./memory.ts";
 import { TOOLS } from "./permissions.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -24,6 +31,14 @@ export interface JournalTurn {
   /** What she answered, or null when it may not be kept; see `Learner`. */
   reply: string | null;
   did: ToolRecord[];
+  /** True when the turn observed external untrusted text (blocks autonomous writes unless ownerConfirmed). */
+  readOutsideText?: boolean;
+  /** Explicit human owner confirmation overriding a readOutsideText taint latch for this turn. */
+  ownerConfirmed?: boolean;
+  /** Originating conversation turn ID for bi-temporal lineage and selective quarantine. */
+  turnId?: string;
+  /** Out-of-band provenance class attached to the turn. */
+  provenanceClass?: ProvenanceClass;
 }
 
 export interface Learned {
@@ -32,6 +47,10 @@ export interface Learned {
   skills: Memory[];
   /** When the conversation that was written up took place. */
   when: string;
+  /** Count of readOutsideText-tainted turns blocked from autonomous memory writes. */
+  blockedTaintedTurns?: number;
+  /** Count of candidate writes rejected by Memory Contracts (poisoning / owner rules / provenance). */
+  blockedPoisonWrites?: number;
 }
 
 export interface LearnerDeps {
@@ -45,6 +64,8 @@ export interface LearnerDeps {
   journalFile: string;
   /** How long after her last reply she waits before writing things up. */
   quietMs: number;
+  /** Optional active user form of address so learned notes don't say "Captain" when customized. */
+  userAddress?(): string;
   onLearned?(learned: Learned): void;
 }
 
@@ -99,7 +120,7 @@ const FIRST_PERSON = /\b(?:i|i'm|i've|i'll|my|we|we're|our)\b|私|僕|俺|我/i;
 const STATES_A_PREFERENCE =
   /\b(?:prefer|like|love|hate|dislike|favou?rite|always|never|can't stand|rather)\b|好き|嫌い|苦手|いつも|喜欢|讨厌|总是|從不|从不|习惯|習慣/i;
 /** How many facts picked up by herself are kept; the oldest go first. Ones the user asked her to keep are never dropped. */
-const MAX_LEARNED_FACTS = 40;
+export const MAX_LEARNED_FACTS = 40;
 const ABOUT_THE_USER = ["profile", "preference", "project"] as const;
 
 const TurnSchema = z.object({
@@ -107,6 +128,10 @@ const TurnSchema = z.object({
   said: z.string(),
   reply: z.string().nullable(),
   did: z.array(z.object({ tool: z.string(), detail: z.string(), ok: z.boolean() })),
+  readOutsideText: z.boolean().optional(),
+  ownerConfirmed: z.boolean().optional(),
+  turnId: z.string().optional(),
+  provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
 });
 const JournalSchema = z.object({ version: z.literal(1), turns: z.array(TurnSchema) });
 
@@ -202,17 +227,24 @@ function clipText(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+function isTurnTaintedBlocked(turn: JournalTurn): boolean {
+  if (turn.ownerConfirmed === true) return false;
+  return turn.readOutsideText === true || turn.provenanceClass === "outside_tainted";
+}
+
 /**
  * How she learns from use. Each exchange is jotted in a journal; when things go quiet she
  * reads the journal back and writes up what is worth keeping: facts about the user, the
  * topics they talk about with their key points, and the tasks she is asked to do with the
  * steps that worked. Those notes are then brought back when the subject returns.
  *
- * What may go in the journal is decided by the caller, and it matters: these notes are
- * saved without asking the user. So the journal only ever holds the user's own words,
- * plus her replies and the details of her actions when nothing from outside (a web page,
- * a file, a program's output) could have shaped them, or when the user approved that
- * exact action. Text from outside never reaches long-term memory this way.
+ * Deterministic Memory Contracts:
+ * - Any turn marked `readOutsideText` (or `outside_tainted`) without explicit `ownerConfirmed`
+ *   is hard-blocked from autonomous memory writes.
+ * - Every learned write carries out-of-band `provenanceClass: "agent_inferred"` (or
+ *   `"owner_direct"` when explicitly owner-confirmed) and is screened against MemoryDojo /
+ *   MINJA / MemoryGraft sleeper-poisoning patterns.
+ * - Background learning can never modify or overwrite the immutable `Owner Rules` block.
  */
 export class Learner {
   private readonly deps: LearnerDeps;
@@ -251,15 +283,29 @@ export class Learner {
   /** Jots down one finished exchange. */
   record(turn: JournalTurn): void {
     if (this.disposed) return;
+    const tainted = isTurnTaintedBlocked(turn);
     this.turns.push({
       at: turn.at,
       said: clipText(withoutSecrets(turn.said), MAX_SAID_CHARS),
-      reply: turn.reply === null ? null : clipText(withoutSecrets(turn.reply), MAX_REPLY_CHARS),
-      did: turn.did.slice(0, 12).map((record) => ({
-        tool: record.tool,
-        detail: clipText(withoutSecrets(record.detail), MAX_DETAIL_CHARS),
-        ok: record.ok,
-      })),
+      reply:
+        tainted || turn.reply === null
+          ? null
+          : clipText(withoutSecrets(turn.reply), MAX_REPLY_CHARS),
+      did: tainted
+        ? []
+        : turn.did.slice(0, 12).map((record) => ({
+            tool: record.tool,
+            detail: clipText(withoutSecrets(record.detail), MAX_DETAIL_CHARS),
+            ok: record.ok,
+          })),
+      ...(turn.readOutsideText !== undefined ? { readOutsideText: turn.readOutsideText } : {}),
+      ...(turn.ownerConfirmed !== undefined ? { ownerConfirmed: turn.ownerConfirmed } : {}),
+      ...(turn.turnId !== undefined ? { turnId: turn.turnId } : {}),
+      ...(tainted
+        ? { provenanceClass: "outside_tainted" as const }
+        : turn.provenanceClass !== undefined
+          ? { provenanceClass: turn.provenanceClass }
+          : {}),
     });
     this.turns = this.turns.slice(-MAX_TURNS);
     void this.persist();
@@ -319,19 +365,46 @@ export class Learner {
       batch.push(turn);
       size += turnSize;
     }
-    const saidChars = batch.reduce((sum, turn) => sum + turn.said.length, 0);
+    if (batch.length === 0) return null;
+
+    const taintedTurns = batch.filter(isTurnTaintedBlocked);
+    const cleanBatch = batch.filter((turn) => !isTurnTaintedBlocked(turn));
+
+    // Deterministic Memory Contract: if every turn in the batch is readOutsideText-tainted
+    // without explicit owner confirmation, block all autonomous memory writes and drain them.
+    if (cleanBatch.length === 0 && taintedTurns.length > 0) {
+      const done = new Set(batch);
+      this.turns = this.turns.filter((turn) => !done.has(turn));
+      await this.persist();
+      return {
+        facts: [],
+        topics: [],
+        skills: [],
+        when: batch[0]?.at ?? new Date().toISOString(),
+        blockedTaintedTurns: taintedTurns.length,
+        blockedPoisonWrites: 0,
+      };
+    }
+
+    const saidChars = cleanBatch.reduce((sum, turn) => sum + turn.said.length, 0);
     // Only actions whose details were kept count. Told merely that "a command worked", the
     // model would make the steps up, and made-up steps would replace good ones.
-    const usedTools = batch.some((turn) =>
+    const usedTools = cleanBatch.some((turn) =>
       turn.did.some(
         (record) => record.ok && record.detail.length > 0 && !JUST_LOOKING.has(record.tool),
       ),
     );
-    if (batch.length === 0 || (saidChars < MIN_SAID_CHARS && !usedTools)) return null;
+    if (cleanBatch.length === 0 || (saidChars < MIN_SAID_CHARS && !usedTools)) return null;
 
     const working = new AbortController();
     this.working = working;
-    const run = this.writeUp(batch, usedTools, working.signal).finally(() => {
+    const run = this.writeUp(
+      batch,
+      cleanBatch,
+      taintedTurns.length,
+      usedTools,
+      working.signal,
+    ).finally(() => {
       if (this.working === working) this.working = null;
       if (this.running === run) this.running = null;
     });
@@ -340,25 +413,38 @@ export class Learner {
   }
 
   private async writeUp(
-    batch: readonly JournalTurn[],
+    fullBatch: readonly JournalTurn[],
+    cleanBatch: readonly JournalTurn[],
+    blockedTaintedTurns: number,
     usedTools: boolean,
     signal: AbortSignal,
   ): Promise<Learned | null> {
     try {
-      const said = batch.map((turn) => turn.said).join(" ");
-      const answer = await this.deps.ask(INSTRUCTIONS, await this.describe(batch, said), signal);
+      const said = cleanBatch.map((turn) => turn.said).join(" ");
+      const sourceTurnId = cleanBatch.find((t) => t.turnId)?.turnId;
+      const userAddress = this.deps.userAddress?.();
+      const instructions = replaceInternalCaptain(INSTRUCTIONS, userAddress);
+      const answer = await this.deps.ask(
+        instructions,
+        await this.describe(cleanBatch, said),
+        signal,
+      );
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[learner] write-up:\n${answer ?? "(none)"}`);
       if (signal.aborted || answer === null) return null;
       const writeUp = parseWriteUp(answer);
 
       // From here on nothing is waited for but the disk and a little arithmetic, so it runs
       // to the end even if a reply starts: half a write-up saved would be counted twice.
+      let blockedPoisonWrites = 0;
       const learned: Learned = {
         facts: [],
         topics: [],
         skills: [],
         when:
-          batch.find((turn) => turn.did.length > 0)?.at ?? batch[0]?.at ?? new Date().toISOString(),
+          cleanBatch.find((turn) => turn.did.length > 0)?.at ??
+          cleanBatch[0]?.at ??
+          new Date().toISOString(),
+        ...(blockedTaintedTurns > 0 ? { blockedTaintedTurns } : {}),
       };
       for (const fact of writeUp.facts) {
         const text = fact.text.trim();
@@ -373,12 +459,27 @@ export class Learner {
         // and again as "what they are working on" is still the same thing.
         const near = await this.deps.recall.closest(text, ABOUT_THE_USER);
         if (near && near.score >= SAME_NOTE) continue;
-        const { memory, merged } = await this.deps.memory.save({
-          kind: fact.kind,
-          text,
-          tags: ["learned"],
-        });
-        if (!merged) learned.facts.push(memory);
+        try {
+          const { memory, merged } = await this.deps.memory.save({
+            kind: fact.kind,
+            text,
+            tags: ["learned"],
+            source: "learned",
+            provenanceClass: "agent_inferred",
+            autonomous: true,
+            enforcePoisonCheck: true,
+            ...(sourceTurnId ? { sourceTurnId } : {}),
+            reason: "Picked up automatically after a quiet pause in conversation.",
+            sourceExcerpt: said.slice(0, 200),
+          });
+          if (!merged) learned.facts.push(memory);
+        } catch (error) {
+          if (error instanceof MemoryContractError) {
+            blockedPoisonWrites += 1;
+            continue;
+          }
+          throw error;
+        }
       }
       await this.dropOldestLearnedFacts();
       for (const topic of writeUp.topics) {
@@ -392,24 +493,54 @@ export class Learner {
         );
         // A topic that came up again with nothing new to add still counts as having come up.
         if (topic.title.trim().length < 3 || (points.length === 0 && !existingId)) continue;
-        const { memory } = await this.deps.memory.learn("topic", topic.title, points, {
-          existingId,
-        });
-        learned.topics.push(memory);
+        try {
+          const { memory } = await this.deps.memory.learn("topic", topic.title, points, {
+            existingId,
+            source: "learned",
+            provenanceClass: "agent_inferred",
+            autonomous: true,
+            ...(sourceTurnId ? { sourceTurnId } : {}),
+            reason: "Summarized automatically as a recurring topic after a quiet pause.",
+            sourceExcerpt: said.slice(0, 200),
+          });
+          learned.topics.push(memory);
+        } catch (error) {
+          if (error instanceof MemoryContractError) {
+            blockedPoisonWrites += 1;
+            continue;
+          }
+          throw error;
+        }
       }
       // A task is only believed when the journal shows a tool actually working.
       for (const task of usedTools ? writeUp.tasks : []) {
         const steps = task.steps.map(tidy).filter(Boolean);
         if (task.title.trim().length < 3 || steps.length === 0) continue;
-        const { memory } = await this.deps.memory.learn("skill", task.title, steps, {
-          existingId: await this.sameAs(task.title, "skill"),
-          replace: true,
-        });
-        learned.skills.push(memory);
+        try {
+          const { memory } = await this.deps.memory.learn("skill", task.title, steps, {
+            existingId: await this.sameAs(task.title, "skill"),
+            replace: true,
+            source: "learned",
+            provenanceClass: "agent_inferred",
+            autonomous: true,
+            ...(sourceTurnId ? { sourceTurnId } : {}),
+            reason: "Recorded automatically from tool steps that succeeded in conversation.",
+            sourceExcerpt: said.slice(0, 200),
+          });
+          learned.skills.push(memory);
+        } catch (error) {
+          if (error instanceof MemoryContractError) {
+            blockedPoisonWrites += 1;
+            continue;
+          }
+          throw error;
+        }
       }
 
+      if (blockedPoisonWrites > 0) learned.blockedPoisonWrites = blockedPoisonWrites;
+
       // Only now is the batch done with. Turns jotted down meanwhile stay.
-      const done = new Set(batch);
+      const done = new Set(fullBatch);
       this.turns = this.turns.filter((turn) => !done.has(turn));
       await this.persist();
       this.deps.onLearned?.(learned);
@@ -427,6 +558,8 @@ export class Learner {
       .filter(
         (memory) =>
           memory.tags.includes("learned") &&
+          memory.pinned !== true &&
+          memory.source !== "user-edited" &&
           (ABOUT_THE_USER as readonly string[]).includes(memory.kind),
       )
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
@@ -466,18 +599,22 @@ export class Learner {
       .slice(0, 3)
       .map((entry) => `- "${entry.memory.text}": ${entry.memory.points.join("; ")}`);
 
+    const userAddress = this.deps.userAddress?.();
+    const speakerLabel =
+      userAddress === undefined || userAddress.trim() === "Captain" ? "Captain" : "User";
+    const aboutHeader = replaceInternalCaptain("Already known about Captain:", userAddress);
     const lines = [
       `Known topics: ${names("topic")}`,
       `Known tasks: ${names("skill")}`,
       ...(related.length > 0
         ? ["Steps noted so far for tasks that may be coming up again:", ...related]
         : []),
-      ...(known.length > 0 ? ["Already known about Captain:", ...known] : []),
+      ...(known.length > 0 ? [aboutHeader, ...known] : []),
       "",
       "The conversation:",
     ];
     for (const turn of batch) {
-      lines.push(`Captain: ${turn.said}`);
+      lines.push(`${speakerLabel}: ${turn.said}`);
       for (const record of turn.did) {
         // An action whose details were not kept is left out: there is nothing to learn from it.
         if (!record.detail) continue;

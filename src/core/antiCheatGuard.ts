@@ -1,0 +1,931 @@
+import { execFile } from "node:child_process";
+import { constants as osConstants, getPriority, setPriority } from "node:os";
+import { promisify } from "node:util";
+import type { DisplayWorkArea } from "../shared/spatialStage.ts";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Phase 3.4 Verifiable Anti-Cheat Safe Game Mode Boundary, Core-0 Helper Affinity
+ * Pinning, and Monitor-2 / Mobile Station HUD Routing.
+ *
+ * Security & Anti-Cheat Invariants:
+ * 1. ZERO game-process memory reads (no `/proc/<pid>/mem`, no `ReadProcessMemory`, no `ptrace`).
+ * 2. ZERO DirectX / Vulkan DLL injection or graphics overlay hooks (`LD_PRELOAD`, `VK_LAYER_*`, `dxgi.dll`).
+ * 3. HARD virtual-HID lock blocking `hands` from synthesizing/creating virtual pointer, scroll,
+ *    or keyboard actions while any fullscreen or protected game runs.
+ * 4. Opt-in Core-0 background helper affinity/priority pinning targets ONLY Astra's own process
+ *    and explicitly registered Astra background helper PIDs — never game processes.
+ * 5. Active fullscreen games cleanly shift HUD status/alerts off Monitor 1 to Monitor 2,
+ *    Mobile Station, or quiet-hold.
+ */
+
+export type AntiCheatViolationCode =
+  | "VIRTUAL_HID_LOCKED"
+  | "MEMORY_READ_FORBIDDEN"
+  | "DLL_INJECTION_FORBIDDEN"
+  | "GAME_PROCESS_TOUCH_FORBIDDEN";
+
+export type ForbiddenAntiCheatOperation =
+  | "memory_read"
+  | "dll_inject"
+  | "graphics_hook"
+  | "virtual_hid_input"
+  | "process_priority_external";
+
+export class AntiCheatBoundaryError extends Error {
+  readonly code: AntiCheatViolationCode;
+  readonly activeGame: string | null;
+  readonly operation: ForbiddenAntiCheatOperation;
+
+  constructor(
+    code: AntiCheatViolationCode,
+    operation: ForbiddenAntiCheatOperation,
+    activeGame: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = "AntiCheatBoundaryError";
+    this.code = code;
+    this.activeGame = activeGame;
+    this.operation = operation;
+  }
+}
+
+export interface AntiCheatAuditEntry {
+  timestamp: string;
+  operation: ForbiddenAntiCheatOperation;
+  code: AntiCheatViolationCode;
+  blocked: true;
+  game: string | null;
+  detail: string;
+}
+
+export interface ActiveGameBoundaryState {
+  game: string;
+  fullscreen: boolean;
+  protected: boolean;
+  antiCheat: string | null;
+  pid: number | null;
+  sinceIso: string;
+}
+
+export interface AntiCheatComplianceReport {
+  compliant: boolean;
+  activeGame: string | null;
+  fullscreenGameActive: boolean;
+  protectedGameActive: boolean;
+  antiCheatKind: string | null;
+  virtualHidLocked: boolean;
+  guarantees: {
+    zeroGameMemoryReads: true;
+    zeroDllInjection: true;
+    hardVirtualHidLock: boolean;
+  };
+  counters: {
+    memoryReadAttemptsBlocked: number;
+    dllInjectionAttemptsBlocked: number;
+    virtualHidAttemptsBlocked: number;
+    externalProcessPinAttemptsBlocked: number;
+  };
+  environmentViolations: string[];
+  auditLog: readonly AntiCheatAuditEntry[];
+}
+
+const PROTECTED_GAME_SIGNATURES: readonly {
+  pattern: RegExp;
+  antiCheat: string;
+  label: string;
+}[] = [
+  {
+    pattern: /(?:^|[\\/._\-\s])(vgk|vgc|vanguard|valorant|valorant-win64-shipping|leagueclient|league of legends)(?:$|[\\/._\-\s])/i,
+    antiCheat: "Riot Vanguard",
+    label: "vanguard",
+  },
+  {
+    pattern: /(?:^|[\\/._\-\s])(easyanticheat|eac|fortnite|r5apex|apex legends|eldenring|elden ring|aces(?:\.exe)?|war thunder|rustclient|deadbydaylight|helldivers2|haloinfinite|lostark|vrchat)(?:$|[\\/._\-\s])/i,
+    antiCheat: "Easy Anti-Cheat",
+    label: "eac",
+  },
+  {
+    pattern: /(?:^|[\\/._\-\s])(battleye|beservice|bedaisy|rainbowsix|escapefromtarkov|tslgame|pubg|destiny2|arma3|dayz)(?:$|[\\/._\-\s])/i,
+    antiCheat: "BattlEye",
+    label: "battleye",
+  },
+  {
+    pattern: /(?:^|[\\/._\-\s])(ricochet|modernwarfare|warzone|cod(?:\.exe)?|bf2042|eaanticheat|javelin|fc24|fc25)(?:$|[\\/._\-\s])/i,
+    antiCheat: "Ricochet / EA Anti-Cheat",
+    label: "ricochet-ea",
+  },
+  {
+    pattern: /(?:^|[\\/._\-\s])(faceit|cs2(?:\.exe)?|counter-strike 2|overwatch|genshinimpact|starrail|mhyprot|gameguard|nprotect|xigncode|denuvo)(?:$|[\\/._\-\s])/i,
+    antiCheat: "Kernel / Competitive Anti-Cheat",
+    label: "competitive-ac",
+  },
+];
+
+const FORBIDDEN_MEMORY_PATH_PATTERNS: readonly RegExp[] = [
+  /^\/proc\/(?:self|\d+)\/(?:mem|pagemap|maps|smaps|auxv|syscall|environ)$/i,
+  /^\/dev\/(?:mem|kmem|port)$/i,
+  /^\\\\\.\\(?:physicaldrive|globalroot|device)/i,
+];
+
+const INJECTION_ENV_KEYS = [
+  "LD_PRELOAD",
+  "DYLD_INSERT_LIBRARIES",
+  "VK_INSTANCE_LAYERS",
+  "VK_LAYER_PATH",
+  "DXVK_HUD",
+  "MANGOHUD",
+] as const;
+
+/** Classifies whether a process/window name corresponds to a known anti-cheat protected title. */
+export function classifyProtectedGame(nameOrPath: string): {
+  protected: boolean;
+  antiCheat: string | null;
+  matchedRule: string | null;
+} {
+  const clean = nameOrPath.trim();
+  if (!clean) return { protected: false, antiCheat: null, matchedRule: null };
+  for (const sig of PROTECTED_GAME_SIGNATURES) {
+    if (sig.pattern.test(clean)) {
+      return { protected: true, antiCheat: sig.antiCheat, matchedRule: sig.label };
+    }
+  }
+  return { protected: false, antiCheat: null, matchedRule: null };
+}
+
+/** True when a filesystem path targets OS process memory or raw kernel memory devices. */
+export function isForbiddenProcessMemoryPath(filePath: string): boolean {
+  const normalized = filePath.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (FORBIDDEN_MEMORY_PATH_PATTERNS.some((re) => re.test(normalized))) return true;
+  if (FORBIDDEN_MEMORY_PATH_PATTERNS.some((re) => re.test(filePath.trim()))) return true;
+  return false;
+}
+
+export interface AntiCheatGuardOptions {
+  /** Lock virtual HID for ALL detected fullscreen games, not just known kernel anti-cheats. Default `true`. */
+  protectAllFullscreenGames?: boolean;
+  now?: () => Date;
+  maxAuditEntries?: number;
+}
+
+/**
+ * Verifiable runtime enforcement boundary active during fullscreen / protected games.
+ * Blocks virtual HID synthesis, game-process memory reads, and DirectX/Vulkan DLL injection.
+ */
+export class AntiCheatBoundaryGuard {
+  private readonly protectAllFullscreenGames: boolean;
+  private readonly now: () => Date;
+  private readonly maxAuditEntries: number;
+  private active: ActiveGameBoundaryState | null = null;
+  private readonly audit: AntiCheatAuditEntry[] = [];
+  private readonly lockListeners = new Set<
+    (locked: boolean, state: ActiveGameBoundaryState | null) => void
+  >();
+
+  private memoryReadAttemptsBlocked = 0;
+  private dllInjectionAttemptsBlocked = 0;
+  private virtualHidAttemptsBlocked = 0;
+  private externalProcessPinAttemptsBlocked = 0;
+
+  constructor(options: AntiCheatGuardOptions = {}) {
+    this.protectAllFullscreenGames = options.protectAllFullscreenGames ?? true;
+    this.now = options.now ?? (() => new Date());
+    this.maxAuditEntries = Math.max(20, options.maxAuditEntries ?? 250);
+  }
+
+  onLockChange(
+    listener: (locked: boolean, state: ActiveGameBoundaryState | null) => void,
+  ): () => void {
+    this.lockListeners.add(listener);
+    return () => {
+      this.lockListeners.delete(listener);
+    };
+  }
+
+  enterGame(
+    game: string,
+    options: { fullscreen?: boolean; pid?: number | null } = {},
+  ): ActiveGameBoundaryState {
+    const cleanGame = game.trim() || "a game";
+    const fullscreen = options.fullscreen ?? true;
+    const classified = classifyProtectedGame(cleanGame);
+    const wasLocked = this.isVirtualHidLocked();
+    this.active = {
+      game: cleanGame,
+      fullscreen,
+      protected: classified.protected || (this.protectAllFullscreenGames && fullscreen),
+      antiCheat: classified.antiCheat,
+      pid: typeof options.pid === "number" && Number.isInteger(options.pid) ? options.pid : null,
+      sinceIso: this.now().toISOString(),
+    };
+    const isNowLocked = this.isVirtualHidLocked();
+    if (wasLocked !== isNowLocked || isNowLocked) {
+      this.notifyLockChange(isNowLocked, this.active);
+    }
+    return { ...this.active };
+  }
+
+  exitGame(): void {
+    if (!this.active) return;
+    const wasLocked = this.isVirtualHidLocked();
+    this.active = null;
+    if (wasLocked) {
+      this.notifyLockChange(false, null);
+    }
+  }
+
+  activeGame(): ActiveGameBoundaryState | null {
+    return this.active ? { ...this.active } : null;
+  }
+
+  isVirtualHidLocked(): boolean {
+    if (!this.active) return false;
+    return this.active.protected || (this.protectAllFullscreenGames && this.active.fullscreen);
+  }
+
+  /**
+   * Hard virtual-HID gate invoked before `Hands` / `HandsTools` can synthesize or spawn
+   * virtual mouse/keyboard events. Throws `AntiCheatBoundaryError` when locked or targeting
+   * a protected game window.
+   */
+  assertVirtualHidAllowed(action: string, targetApp?: string): void {
+    if (this.isVirtualHidLocked() && this.active) {
+      this.virtualHidAttemptsBlocked += 1;
+      const reason =
+        `Anti-Cheat Safe Game Mode virtual-HID lock active for "${this.active.game}"` +
+        `${this.active.antiCheat ? ` (${this.active.antiCheat})` : ""}: blocked "${action}".`;
+      this.record("virtual_hid_input", "VIRTUAL_HID_LOCKED", this.active.game, reason);
+      throw new AntiCheatBoundaryError(
+        "VIRTUAL_HID_LOCKED",
+        "virtual_hid_input",
+        this.active.game,
+        reason,
+      );
+    }
+    if (targetApp) {
+      const classified = classifyProtectedGame(targetApp);
+      if (classified.protected) {
+        this.virtualHidAttemptsBlocked += 1;
+        const reason = `Anti-Cheat Safe Game Mode refused virtual-HID "${action}" targeting protected game "${targetApp}" (${classified.antiCheat}).`;
+        this.record("virtual_hid_input", "VIRTUAL_HID_LOCKED", targetApp, reason);
+        throw new AntiCheatBoundaryError(
+          "VIRTUAL_HID_LOCKED",
+          "virtual_hid_input",
+          targetApp,
+          reason,
+        );
+      }
+    }
+  }
+
+  /** Hard boundary refusing any attempt to read external/game process memory. */
+  assertNoMemoryRead(targetDescription: string): never {
+    this.memoryReadAttemptsBlocked += 1;
+    const game = this.active?.game ?? null;
+    const reason = `Anti-Cheat Safe Game Mode enforces zero game-process memory reads: refused "${targetDescription}".`;
+    this.record("memory_read", "MEMORY_READ_FORBIDDEN", game, reason);
+    throw new AntiCheatBoundaryError("MEMORY_READ_FORBIDDEN", "memory_read", game, reason);
+  }
+
+  /** Hard boundary refusing any DirectX/Vulkan DLL injection or overlay hook. */
+  assertNoDllInjection(targetDescription: string): never {
+    this.dllInjectionAttemptsBlocked += 1;
+    const game = this.active?.game ?? null;
+    const reason = `Anti-Cheat Safe Game Mode enforces zero DirectX/Vulkan DLL injection: refused "${targetDescription}".`;
+    this.record("dll_inject", "DLL_INJECTION_FORBIDDEN", game, reason);
+    throw new AntiCheatBoundaryError("DLL_INJECTION_FORBIDDEN", "dll_inject", game, reason);
+  }
+
+  /** Records and rejects attempts to alter affinity/priority of non-Astra / external game PIDs. */
+  recordExternalProcessPinBlocked(pid: number, reason: string): AntiCheatBoundaryError {
+    this.externalProcessPinAttemptsBlocked += 1;
+    const game = this.active?.game ?? null;
+    const detail = `Refused affinity/priority change on non-Astra PID ${pid}: ${reason}`;
+    this.record("process_priority_external", "GAME_PROCESS_TOUCH_FORBIDDEN", game, detail);
+    return new AntiCheatBoundaryError(
+      "GAME_PROCESS_TOUCH_FORBIDDEN",
+      "process_priority_external",
+      game,
+      detail,
+    );
+  }
+
+  /** Produces a verifiable compliance snapshot confirming zero hooks/memory reads and lock status. */
+  verifyCompliance(
+    env: Record<string, string | undefined> = process.env,
+  ): AntiCheatComplianceReport {
+    const environmentViolations: string[] = [];
+    for (const key of INJECTION_ENV_KEYS) {
+      const val = env[key]?.trim();
+      if (val) {
+        environmentViolations.push(`Forbidden graphics/DLL preload variable "${key}" is set.`);
+      }
+    }
+    return {
+      compliant: environmentViolations.length === 0,
+      activeGame: this.active?.game ?? null,
+      fullscreenGameActive: this.active?.fullscreen ?? false,
+      protectedGameActive: this.active?.protected ?? false,
+      antiCheatKind: this.active?.antiCheat ?? null,
+      virtualHidLocked: this.isVirtualHidLocked(),
+      guarantees: {
+        zeroGameMemoryReads: true,
+        zeroDllInjection: true,
+        hardVirtualHidLock: this.isVirtualHidLocked(),
+      },
+      counters: {
+        memoryReadAttemptsBlocked: this.memoryReadAttemptsBlocked,
+        dllInjectionAttemptsBlocked: this.dllInjectionAttemptsBlocked,
+        virtualHidAttemptsBlocked: this.virtualHidAttemptsBlocked,
+        externalProcessPinAttemptsBlocked: this.externalProcessPinAttemptsBlocked,
+      },
+      environmentViolations,
+      auditLog: [...this.audit],
+    };
+  }
+
+  private record(
+    operation: ForbiddenAntiCheatOperation,
+    code: AntiCheatViolationCode,
+    game: string | null,
+    detail: string,
+  ): void {
+    this.audit.push({
+      timestamp: this.now().toISOString(),
+      operation,
+      code,
+      blocked: true,
+      game,
+      detail,
+    });
+    if (this.audit.length > this.maxAuditEntries) {
+      this.audit.shift();
+    }
+  }
+
+  private notifyLockChange(locked: boolean, state: ActiveGameBoundaryState | null): void {
+    for (const listener of this.lockListeners) {
+      try {
+        listener(locked, state ? { ...state } : null);
+      } catch {
+        // Isolate listener failures from guard state transitions.
+      }
+    }
+  }
+}
+
+// --- Opt-In Core-0 Background Helper Affinity & Priority Pinning -----------
+
+export type HelperPriorityLevel = "below-normal" | "low";
+
+export interface Core0PinningPlan {
+  pid: number;
+  platform: NodeJS.Platform;
+  coreIndex: number;
+  nicePriority: number;
+  affinitySupported: boolean;
+  command: { bin: string; args: readonly string[] } | null;
+}
+
+export interface Core0PinningResult {
+  applied: boolean;
+  pid: number;
+  coreIndex: number;
+  priorityApplied: boolean;
+  affinityApplied: boolean;
+  reason?: string;
+}
+
+export interface Core0AffinityOptions {
+  /** Strictly opt-in (`false` by default). */
+  enabled?: boolean;
+  coreIndex?: number;
+  priority?: HelperPriorityLevel;
+  platform?: NodeJS.Platform;
+  selfPid?: number;
+  guard?: AntiCheatBoundaryGuard;
+  execFileFn?: (bin: string, args: readonly string[]) => Promise<{ stdout: string; stderr: string }>;
+  setPriorityFn?: (pid: number, priority: number) => void;
+  getPriorityFn?: (pid: number) => number;
+}
+
+/**
+ * Pure planner constructing safe argv-array commands (zero shell interpolation)
+ * for pinning an Astra helper PID to Core 0 and lowering OS scheduling priority.
+ */
+export function buildCore0PinningPlan(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  options: { coreIndex?: number; priority?: HelperPriorityLevel } = {},
+): Core0PinningPlan {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new RangeError(`Invalid PID for Core-0 helper pinning: ${String(pid)}`);
+  }
+  const coreIndex =
+    typeof options.coreIndex === "number" && Number.isInteger(options.coreIndex) && options.coreIndex >= 0
+      ? Math.min(31, options.coreIndex)
+      : 0;
+  const level: HelperPriorityLevel = options.priority ?? "below-normal";
+  const nicePriority =
+    level === "low"
+      ? (osConstants.priority.PRIORITY_LOW ?? 19)
+      : (osConstants.priority.PRIORITY_BELOW_NORMAL ?? 10);
+
+  if (platform === "linux") {
+    return {
+      pid,
+      platform,
+      coreIndex,
+      nicePriority,
+      affinitySupported: true,
+      command: { bin: "taskset", args: ["-cp", String(coreIndex), String(pid)] },
+    };
+  }
+  if (platform === "win32") {
+    const mask = (1n << BigInt(coreIndex)).toString();
+    const winClass = level === "low" ? "Idle" : "BelowNormal";
+    return {
+      pid,
+      platform,
+      coreIndex,
+      nicePriority,
+      affinitySupported: true,
+      command: {
+        bin: "powershell.exe",
+        args: [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = Get-Process -Id ${pid}; $p.ProcessorAffinity = ${mask}; $p.PriorityClass = '${winClass}'`,
+        ],
+      },
+    };
+  }
+  // macOS does not support hard CPU core pinning from userspace; lower QoS/nice cleanly.
+  return {
+    pid,
+    platform,
+    coreIndex,
+    nicePriority,
+    affinitySupported: false,
+    command: null,
+  };
+}
+
+/**
+ * Opt-in utility that pins ONLY Astra's own process and registered Astra background
+ * helper PIDs to Core 0 with lowered scheduling priority while a game runs.
+ * Explicitly refuses to touch any unregistered / game PID.
+ */
+export class Core0AffinityController {
+  private enabled: boolean;
+  private coreIndex: number;
+  private priority: HelperPriorityLevel;
+  private readonly platform: NodeJS.Platform;
+  private readonly selfPid: number;
+  private readonly guard?: AntiCheatBoundaryGuard;
+  private readonly execFileFn: (
+    bin: string,
+    args: readonly string[],
+  ) => Promise<{ stdout: string; stderr: string }>;
+  private readonly setPriorityFn: (pid: number, priority: number) => void;
+  private readonly getPriorityFn: (pid: number) => number;
+  private readonly ownedHelperPids: Set<number>;
+  private readonly savedPriorities = new Map<number, number>();
+  private readonly pinnedPids = new Set<number>();
+
+  constructor(options: Core0AffinityOptions = {}) {
+    this.enabled = options.enabled ?? false;
+    this.coreIndex =
+      typeof options.coreIndex === "number" && Number.isInteger(options.coreIndex) && options.coreIndex >= 0
+        ? Math.min(31, options.coreIndex)
+        : 0;
+    this.priority = options.priority ?? "below-normal";
+    this.platform = options.platform ?? process.platform;
+    this.selfPid = options.selfPid ?? process.pid;
+    this.guard = options.guard;
+    this.execFileFn =
+      options.execFileFn ??
+      ((bin, args) => execFileAsync(bin, [...args], { timeout: 4000, windowsHide: true }));
+    this.setPriorityFn = options.setPriorityFn ?? setPriority;
+    this.getPriorityFn = options.getPriorityFn ?? getPriority;
+    this.ownedHelperPids = new Set<number>([this.selfPid]);
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+  }
+
+  registerHelperPid(pid: number): void {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new RangeError(`Cannot register invalid Astra helper PID: ${String(pid)}`);
+    }
+    this.ownedHelperPids.add(pid);
+  }
+
+  unregisterHelperPid(pid: number): void {
+    if (pid === this.selfPid) return;
+    this.ownedHelperPids.delete(pid);
+    this.savedPriorities.delete(pid);
+    this.pinnedPids.delete(pid);
+  }
+
+  listOwnedHelperPids(): number[] {
+    return [...this.ownedHelperPids];
+  }
+
+  listPinnedPids(): number[] {
+    return [...this.pinnedPids];
+  }
+
+  async pinHelperProcess(pid = this.selfPid): Promise<Core0PinningResult> {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new RangeError(`Invalid PID: ${String(pid)}`);
+    }
+    if (!this.ownedHelperPids.has(pid)) {
+      const msg = `PID ${pid} is not an Astra-owned helper process; game and external processes are never touched.`;
+      if (this.guard) {
+        throw this.guard.recordExternalProcessPinBlocked(pid, msg);
+      }
+      throw new AntiCheatBoundaryError(
+        "GAME_PROCESS_TOUCH_FORBIDDEN",
+        "process_priority_external",
+        null,
+        msg,
+      );
+    }
+    if (!this.enabled) {
+      return {
+        applied: false,
+        pid,
+        coreIndex: this.coreIndex,
+        priorityApplied: false,
+        affinityApplied: false,
+        reason: "Core-0 helper pinning is opt-in and currently disabled.",
+      };
+    }
+
+    const plan = buildCore0PinningPlan(pid, this.platform, {
+      coreIndex: this.coreIndex,
+      priority: this.priority,
+    });
+
+    if (!this.savedPriorities.has(pid)) {
+      try {
+        this.savedPriorities.set(pid, this.getPriorityFn(pid));
+      } catch {
+        this.savedPriorities.set(pid, 0);
+      }
+    }
+
+    let priorityApplied: boolean;
+    try {
+      this.setPriorityFn(pid, plan.nicePriority);
+      priorityApplied = true;
+    } catch {
+      priorityApplied = false;
+    }
+
+    let affinityApplied = false;
+    if (plan.command) {
+      try {
+        await this.execFileFn(plan.command.bin, plan.command.args);
+        affinityApplied = true;
+      } catch {
+        affinityApplied = false;
+      }
+    }
+
+    const applied = priorityApplied || affinityApplied;
+    if (applied) this.pinnedPids.add(pid);
+    return {
+      applied,
+      pid,
+      coreIndex: plan.coreIndex,
+      priorityApplied,
+      affinityApplied,
+      ...(!plan.affinitySupported
+        ? { reason: "OS priority lowered; CPU core affinity pinning is unsupported on this OS." }
+        : {}),
+    };
+  }
+
+  async pinAllOwnedHelpers(): Promise<Core0PinningResult[]> {
+    const results: Core0PinningResult[] = [];
+    for (const pid of this.ownedHelperPids) {
+      results.push(await this.pinHelperProcess(pid));
+    }
+    return results;
+  }
+
+  async restoreAll(): Promise<number> {
+    let restored = 0;
+    for (const pid of [...this.pinnedPids]) {
+      const prevPriority = this.savedPriorities.get(pid) ?? 0;
+      try {
+        this.setPriorityFn(pid, prevPriority);
+      } catch {
+        // Process may already have exited.
+      }
+      if (this.platform === "linux") {
+        await this.execFileFn("taskset", ["-cp", "0-1023", String(pid)]).catch(() => undefined);
+      } else if (this.platform === "win32") {
+        await this.execFileFn("powershell.exe", [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = Get-Process -Id ${pid}; $p.PriorityClass = 'Normal'`,
+        ]).catch(() => undefined);
+      }
+      this.pinnedPids.delete(pid);
+      this.savedPriorities.delete(pid);
+      restored += 1;
+    }
+    return restored;
+  }
+}
+
+// --- Monitor-2 / Mobile Station HUD Routing State Helper -------------------
+
+export type HudRouteKind = "monitor-1-normal" | "monitor-2" | "mobile-station" | "quiet-hold";
+export type HudRoutePreference = "auto" | "monitor-2" | "mobile-station" | "quiet-hold";
+
+export interface GameModeHudRouteInput {
+  gameActive: boolean;
+  gameName?: string | null;
+  fullscreen?: boolean;
+  displays: readonly DisplayWorkArea[];
+  gameDisplayId?: string | null;
+  mobileStationConnected: boolean;
+  preferredRoute?: HudRoutePreference;
+}
+
+export interface GameModeHudRouteState {
+  route: HudRouteKind;
+  gameActive: boolean;
+  gameName: string | null;
+  fullscreen: boolean;
+  gameDisplayId: string | null;
+  targetDisplayId: string | null;
+  suppressMonitor1Overlay: boolean;
+  forwardToMobileStation: boolean;
+  holdNonUrgentAlerts: boolean;
+  reason: string;
+}
+
+export interface HudAlertEnvelope {
+  id: string;
+  title: string;
+  body: string;
+  urgent: boolean;
+  timestampIso?: string;
+}
+
+export interface HudAlertDispatch {
+  route: HudRouteKind;
+  delivered: boolean;
+  held: boolean;
+  targetDisplayId: string | null;
+  sentToMobileStation: boolean;
+  alert: HudAlertEnvelope;
+}
+
+/**
+ * Pure deterministic HUD router: while an active fullscreen game occupies Monitor 1,
+ * suppresses Monitor 1 overlays cleanly and shifts status/alerts to Monitor 2 (when
+ * available), Mobile Station (when paired/connected), or quiet-hold.
+ */
+export function resolveGameModeHudRoute(input: GameModeHudRouteInput): GameModeHudRouteState {
+  const primaryDisplay = input.displays.find((d) => d.primary) ?? input.displays[0] ?? null;
+  const gameDisplayId = input.gameDisplayId ?? primaryDisplay?.id ?? null;
+  const fullscreen = input.fullscreen ?? true;
+  const gameName = input.gameName?.trim() || null;
+
+  if (!input.gameActive) {
+    return {
+      route: "monitor-1-normal",
+      gameActive: false,
+      gameName: null,
+      fullscreen: false,
+      gameDisplayId: null,
+      targetDisplayId: primaryDisplay?.id ?? null,
+      suppressMonitor1Overlay: false,
+      forwardToMobileStation: false,
+      holdNonUrgentAlerts: false,
+      reason: "No active game; companion HUD stays on primary monitor.",
+    };
+  }
+
+  const secondaryDisplay = input.displays.find((d) => d.id !== gameDisplayId) ?? null;
+  const pref = input.preferredRoute ?? "auto";
+
+  if (pref === "quiet-hold") {
+    return {
+      route: "quiet-hold",
+      gameActive: true,
+      gameName,
+      fullscreen,
+      gameDisplayId,
+      targetDisplayId: null,
+      suppressMonitor1Overlay: fullscreen,
+      forwardToMobileStation: false,
+      holdNonUrgentAlerts: true,
+      reason: "Quiet-hold selected; suppressing Monitor 1 overlay and holding non-urgent alerts.",
+    };
+  }
+
+  if (pref === "mobile-station" && input.mobileStationConnected) {
+    return {
+      route: "mobile-station",
+      gameActive: true,
+      gameName,
+      fullscreen,
+      gameDisplayId,
+      targetDisplayId: null,
+      suppressMonitor1Overlay: fullscreen,
+      forwardToMobileStation: true,
+      holdNonUrgentAlerts: false,
+      reason: "Routing active game status/alerts to paired Mobile Station off Monitor 1.",
+    };
+  }
+
+  if (secondaryDisplay && pref !== "mobile-station") {
+    return {
+      route: "monitor-2",
+      gameActive: true,
+      gameName,
+      fullscreen,
+      gameDisplayId,
+      targetDisplayId: secondaryDisplay.id,
+      suppressMonitor1Overlay: fullscreen,
+      forwardToMobileStation: input.mobileStationConnected,
+      holdNonUrgentAlerts: false,
+      reason: `Shifted companion HUD off Monitor 1 onto secondary display "${secondaryDisplay.id}".`,
+    };
+  }
+
+  if (input.mobileStationConnected) {
+    return {
+      route: "mobile-station",
+      gameActive: true,
+      gameName,
+      fullscreen,
+      gameDisplayId,
+      targetDisplayId: null,
+      suppressMonitor1Overlay: fullscreen,
+      forwardToMobileStation: true,
+      holdNonUrgentAlerts: false,
+      reason: "Single monitor in fullscreen game; routed status/alerts to Mobile Station.",
+    };
+  }
+
+  return {
+    route: "quiet-hold",
+    gameActive: true,
+    gameName,
+    fullscreen,
+    gameDisplayId,
+    targetDisplayId: null,
+    suppressMonitor1Overlay: fullscreen,
+    forwardToMobileStation: false,
+    holdNonUrgentAlerts: true,
+    reason: "Single monitor without Mobile Station; suppressed Monitor 1 overlay and holding non-urgent alerts.",
+  };
+}
+
+/** Stateful Monitor-2 / Mobile Station HUD routing helper synced with `GameWatch`. */
+export class GameModeHudRouter {
+  private displays: DisplayWorkArea[];
+  private mobileStationConnected: boolean;
+  private preferredRoute: HudRoutePreference;
+  private gameActive = false;
+  private gameName: string | null = null;
+  private fullscreen = false;
+  private gameDisplayId: string | null = null;
+  private state: GameModeHudRouteState;
+  private readonly heldAlerts: HudAlertEnvelope[] = [];
+  private readonly listeners = new Set<(state: GameModeHudRouteState) => void>();
+
+  constructor(
+    options: {
+      displays?: readonly DisplayWorkArea[];
+      mobileStationConnected?: boolean;
+      preferredRoute?: HudRoutePreference;
+    } = {},
+  ) {
+    this.displays = [...(options.displays ?? [])];
+    this.mobileStationConnected = options.mobileStationConnected ?? false;
+    this.preferredRoute = options.preferredRoute ?? "auto";
+    this.state = this.recompute();
+  }
+
+  currentState(): GameModeHudRouteState {
+    return { ...this.state };
+  }
+
+  onRouteChange(listener: (state: GameModeHudRouteState) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  setDisplays(displays: readonly DisplayWorkArea[]): GameModeHudRouteState {
+    this.displays = [...displays];
+    return this.refresh();
+  }
+
+  setMobileStationConnected(connected: boolean): GameModeHudRouteState {
+    this.mobileStationConnected = connected;
+    return this.refresh();
+  }
+
+  setPreferredRoute(pref: HudRoutePreference): GameModeHudRouteState {
+    this.preferredRoute = pref;
+    return this.refresh();
+  }
+
+  setGameState(
+    active: boolean,
+    options: { gameName?: string | null; fullscreen?: boolean; gameDisplayId?: string | null } = {},
+  ): GameModeHudRouteState {
+    this.gameActive = active;
+    this.gameName = active ? (options.gameName ?? null) : null;
+    this.fullscreen = active ? (options.fullscreen ?? true) : false;
+    this.gameDisplayId = active ? (options.gameDisplayId ?? null) : null;
+    return this.refresh();
+  }
+
+  routeAlert(alert: HudAlertEnvelope): HudAlertDispatch {
+    const s = this.state;
+    if (s.holdNonUrgentAlerts && !alert.urgent) {
+      this.heldAlerts.push(alert);
+      if (this.heldAlerts.length > 50) this.heldAlerts.shift();
+      return {
+        route: s.route,
+        delivered: false,
+        held: true,
+        targetDisplayId: null,
+        sentToMobileStation: false,
+        alert,
+      };
+    }
+    return {
+      route: s.route,
+      delivered: true,
+      held: false,
+      targetDisplayId: s.targetDisplayId,
+      sentToMobileStation: s.forwardToMobileStation,
+      alert,
+    };
+  }
+
+  flushHeldAlerts(): HudAlertEnvelope[] {
+    if (this.heldAlerts.length === 0) return [];
+    return this.heldAlerts.splice(0, this.heldAlerts.length);
+  }
+
+  pendingHeldCount(): number {
+    return this.heldAlerts.length;
+  }
+
+  private recompute(): GameModeHudRouteState {
+    return resolveGameModeHudRoute({
+      gameActive: this.gameActive,
+      gameName: this.gameName,
+      fullscreen: this.fullscreen,
+      displays: this.displays,
+      gameDisplayId: this.gameDisplayId,
+      mobileStationConnected: this.mobileStationConnected,
+      preferredRoute: this.preferredRoute,
+    });
+  }
+
+  private refresh(): GameModeHudRouteState {
+    const prev = this.state;
+    const next = this.recompute();
+    this.state = next;
+    if (
+      prev.route !== next.route ||
+      prev.targetDisplayId !== next.targetDisplayId ||
+      prev.suppressMonitor1Overlay !== next.suppressMonitor1Overlay ||
+      prev.forwardToMobileStation !== next.forwardToMobileStation ||
+      prev.gameActive !== next.gameActive
+    ) {
+      for (const listener of this.listeners) {
+        try {
+          listener({ ...next });
+        } catch {
+          // Isolate HUD route listener failures.
+        }
+      }
+    }
+    return { ...next };
+  }
+}

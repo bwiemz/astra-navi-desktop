@@ -1,11 +1,13 @@
+import { MemoryContractError, PROVENANCE_CLASSES, type ProvenanceClass } from "./memory.ts";
 import type { HerStore } from "./store.ts";
 
 /**
- * Implicit-Feedback Episodic Graph & Threshold Calibration (Tier 10 §6.1).
+ * Implicit-Feedback Episodic Graph & Threshold Calibration (Tier 10 §6.1) +
+ * Layout v5 Bi-Temporal Episode Lineage & Out-of-Band Provenance.
  *
- * Links proactive alerts, reminders, standing orders, and desktop actions with their
- * surrounding context bucket and any implicit reaction within a 120-second observation
- * window, smoothly adapting `tauAct` and `tauSpeak` via an exponential moving average.
+ * Links proactive alerts, reminders, standing orders, desktop actions, and bi-temporal
+ * memory mutations with their surrounding context bucket, originating turn ID, provenance
+ * class, and any implicit reaction within a 120-second observation window.
  */
 
 export const OBSERVATION_WINDOW_MS = 120_000;
@@ -22,16 +24,12 @@ export type EpisodeKind =
   | "reminder"
   | "standing_order"
   | "window_action"
-  | "routine_offer";
+  | "routine_offer"
+  | "memory_mutation"
+  | "dream_consolidation";
 
 export type FeedbackSignal =
-  | "acted"
-  | "followup"
-  | "kept_intact"
-  | "undo"
-  | "quick_dismiss"
-  | "cancelled"
-  | "overridden";
+  "acted" | "followup" | "kept_intact" | "undo" | "quick_dismiss" | "cancelled" | "overridden";
 
 export interface EpisodeRecord {
   id: number;
@@ -42,6 +40,12 @@ export interface EpisodeRecord {
   mode: string;
   summary: string;
   actionKey: string | null;
+  sourceTurnId?: string | null;
+  provenanceClass?: ProvenanceClass;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  ingestedAt?: string | null;
+  invalidatedByEpisodeId?: number | null;
 }
 
 export interface ContextThresholds {
@@ -77,6 +81,12 @@ interface EpisodeRow {
   mode: string;
   summary: string;
   action_key: string | null;
+  source_turn_id?: string | null;
+  provenance_class?: string | null;
+  valid_from?: string | null;
+  valid_until?: string | null;
+  ingested_at?: string | null;
+  invalidated_by_episode_id?: number | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -84,7 +94,8 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function timeBucket(hour: number | undefined): string {
-  const h = typeof hour === "number" && Number.isFinite(hour) ? ((Math.trunc(hour) % 24) + 24) % 24 : 12;
+  const h =
+    typeof hour === "number" && Number.isFinite(hour) ? ((Math.trunc(hour) % 24) + 24) % 24 : 12;
   if (h < 6) return "night";
   if (h < 12) return "morning";
   if (h < 18) return "afternoon";
@@ -101,12 +112,38 @@ function sanitizeSegment(raw: string): string {
   return cleaned || "general";
 }
 
+function parseProvenance(raw: string | null | undefined): ProvenanceClass {
+  if (raw && (PROVENANCE_CLASSES as readonly string[]).includes(raw)) {
+    return raw as ProvenanceClass;
+  }
+  return "owner_direct";
+}
+
+function rowToEpisode(row: EpisodeRow): EpisodeRecord {
+  return {
+    id: row.id,
+    at: row.at,
+    kind: row.kind as EpisodeKind,
+    contextBucket: row.context_bucket,
+    activeApp: row.active_app,
+    mode: row.mode,
+    summary: row.summary,
+    actionKey: row.action_key,
+    ...(row.source_turn_id !== undefined ? { sourceTurnId: row.source_turn_id } : {}),
+    ...(row.provenance_class !== undefined
+      ? { provenanceClass: parseProvenance(row.provenance_class) }
+      : {}),
+    ...(row.valid_from !== undefined ? { validFrom: row.valid_from } : {}),
+    ...(row.valid_until !== undefined ? { validUntil: row.valid_until } : {}),
+    ...(row.ingested_at !== undefined ? { ingestedAt: row.ingested_at } : {}),
+    ...(row.invalidated_by_episode_id !== undefined
+      ? { invalidatedByEpisodeId: row.invalidated_by_episode_id }
+      : {}),
+  };
+}
+
 /** Builds a stable normalized key partitioning time-of-day, attention mode, and active app. */
-export function buildContextBucket(input: {
-  mode: string;
-  app?: string;
-  hour?: number;
-}): string {
+export function buildContextBucket(input: { mode: string; app?: string; hour?: number }): string {
   const period = timeBucket(input.hour);
   const mode = sanitizeSegment(input.mode);
   const app = input.app ? sanitizeSegment(input.app) : "any";
@@ -120,7 +157,11 @@ export function buildContextBucket(input: {
 export function classifyImplicitReaction(
   reaction: Pick<ImplicitReactionInput, "kind" | "delayMs">,
 ): { signal: FeedbackSignal; reward: number } | null {
-  if (!Number.isFinite(reaction.delayMs) || reaction.delayMs < 0 || reaction.delayMs > OBSERVATION_WINDOW_MS) {
+  if (
+    !Number.isFinite(reaction.delayMs) ||
+    reaction.delayMs < 0 ||
+    reaction.delayMs > OBSERVATION_WINDOW_MS
+  ) {
     return null;
   }
   switch (reaction.kind) {
@@ -160,11 +201,37 @@ export class EpisodicGraph {
     mode: string;
     summary: string;
     actionKey?: string | null;
+    sourceTurnId?: string | null;
+    provenanceClass?: ProvenanceClass;
+    validFrom?: string;
+    ingestedAt?: string;
+    readOutsideText?: boolean;
+    ownerConfirmed?: boolean;
   }): number {
+    if (
+      (entry.kind === "memory_mutation" || entry.kind === "dream_consolidation") &&
+      entry.readOutsideText === true &&
+      entry.ownerConfirmed !== true
+    ) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        `Blocked recording ${entry.kind} episode on a readOutsideText-tainted turn without explicit owner confirmation.`,
+      );
+    }
     const at = entry.at ?? this.now().toISOString();
+    const ingestedAt = entry.ingestedAt ?? this.now().toISOString();
+    const validFrom = entry.validFrom ?? at;
+    const provenanceClass: ProvenanceClass =
+      entry.readOutsideText && !entry.ownerConfirmed
+        ? "outside_tainted"
+        : (entry.provenanceClass ?? "owner_direct");
+
     return this.store.run(
-      `INSERT INTO episodes (at, kind, context_bucket, active_app, mode, summary, action_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO episodes (
+         at, kind, context_bucket, active_app, mode, summary, action_key,
+         source_turn_id, provenance_class, valid_from, ingested_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       at,
       entry.kind,
       entry.contextBucket,
@@ -172,36 +239,72 @@ export class EpisodicGraph {
       entry.mode,
       entry.summary.slice(0, 300),
       entry.actionKey ?? null,
+      entry.sourceTurnId ?? null,
+      provenanceClass,
+      validFrom,
+      ingestedAt,
     );
   }
 
   getEpisode(id: number): EpisodeRecord | undefined {
     const row = this.store.one<EpisodeRow>(
-      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key
+      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
+              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id
        FROM episodes WHERE id = ?`,
       id,
     );
-    if (!row) return undefined;
-    return {
-      id: row.id,
-      at: row.at,
-      kind: row.kind as EpisodeKind,
-      contextBucket: row.context_bucket,
-      activeApp: row.active_app,
-      mode: row.mode,
-      summary: row.summary,
-      actionKey: row.action_key,
-    };
+    return row ? rowToEpisode(row) : undefined;
+  }
+
+  /** Bi-temporally invalidates an episode record while preserving full lineage. */
+  invalidateEpisode(id: number, invalidatedByEpisodeId: number, at?: string): boolean {
+    const existing = this.getEpisode(id);
+    if (!existing) return false;
+    const stamp = at ?? this.now().toISOString();
+    this.store.run(
+      `UPDATE episodes
+       SET valid_until = ?, invalidated_by_episode_id = ?
+       WHERE id = ? AND valid_until IS NULL`,
+      stamp,
+      invalidatedByEpisodeId,
+      id,
+    );
+    return true;
+  }
+
+  /** Lists all episodes linked to a given originating turn ID (for selective quarantine & audit). */
+  listByTurn(sourceTurnId: string): EpisodeRecord[] {
+    const rows = this.store.all<EpisodeRow>(
+      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
+              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id
+       FROM episodes WHERE source_turn_id = ? ORDER BY id ASC`,
+      sourceTurnId,
+    );
+    return rows.map(rowToEpisode);
+  }
+
+  /** Lists active (non-invalidated, non-outside_tainted) episodic records, newest first. */
+  listActive(limit = 50): EpisodeRecord[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+    const rows = this.store.all<EpisodeRow>(
+      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
+              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id
+       FROM episodes
+       WHERE valid_until IS NULL AND provenance_class != 'outside_tainted'
+       ORDER BY id DESC LIMIT ?`,
+      safeLimit,
+    );
+    return rows.map(rowToEpisode);
   }
 
   /**
    * Records implicit user feedback inside the 120s observation window and adapts
    * per-context `tauAct` / `tauSpeak` via EMA.
    */
-  recordReaction(
-    episodeId: number,
-    reaction: ImplicitReactionInput,
-  ): ContextThresholds | null {
+  recordReaction(episodeId: number, reaction: ImplicitReactionInput): ContextThresholds | null {
     const classified = classifyImplicitReaction(reaction);
     if (!classified) return null;
     const episode = this.getEpisode(episodeId);
@@ -228,7 +331,9 @@ export class EpisodicGraph {
       const emaReward = existing
         ? (1 - EMA_ALPHA) * prevEma + EMA_ALPHA * classified.reward
         : EMA_ALPHA * classified.reward;
-      const tauAct = Number(clamp(DEFAULT_TAU_ACT - emaReward * 0.25, MIN_TAU_ACT, MAX_TAU).toFixed(4));
+      const tauAct = Number(
+        clamp(DEFAULT_TAU_ACT - emaReward * 0.25, MIN_TAU_ACT, MAX_TAU).toFixed(4),
+      );
       const tauSpeak = Number(
         clamp(DEFAULT_TAU_SPEAK - emaReward * 0.25, MIN_TAU_SPEAK, MAX_TAU).toFixed(4),
       );
@@ -292,5 +397,45 @@ export class EpisodicGraph {
 
   shouldSpeak(contextBucket: string, confidence: number): boolean {
     return confidence >= this.thresholdsFor(contextBucket).tauSpeak;
+  }
+
+  /** Lists the most recent episodic records (newest first) for the Memory Inspector. */
+  listRecent(limit = 50): EpisodeRecord[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+    const rows = this.store.all<EpisodeRow>(
+      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
+              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id
+       FROM episodes ORDER BY id DESC LIMIT ?`,
+      safeLimit,
+    );
+    return rows.map(rowToEpisode);
+  }
+
+  /** Lists calibrated per-context EMA reward thresholds sorted by sample volume. */
+  listThresholds(): ContextThresholds[] {
+    const rows = this.store.all<ThresholdRow>(
+      `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
+       FROM episode_thresholds ORDER BY sample_count DESC, context_bucket ASC`,
+    );
+    return rows.map((row) => ({
+      contextBucket: row.context_bucket,
+      emaReward: row.ema_reward,
+      tauAct: row.tau_act,
+      tauSpeak: row.tau_speak,
+      sampleCount: row.sample_count,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  /** Deletes an episodic event and its implicit feedback records by ID. */
+  deleteEpisode(id: number): boolean {
+    const existing = this.getEpisode(id);
+    if (!existing) return false;
+    this.store.together(() => {
+      this.store.run(`DELETE FROM episode_feedback WHERE episode_id = ?`, id);
+      this.store.run(`DELETE FROM episodes WHERE id = ?`, id);
+    });
+    return true;
   }
 }

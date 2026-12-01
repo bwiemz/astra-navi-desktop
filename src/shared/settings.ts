@@ -1,4 +1,12 @@
 import type { LanguageCode } from "../core/languages.ts";
+import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
+import type { MemoryKind } from "../core/memory.ts";
+import type {
+  InferenceProvider,
+  InferenceScope,
+  OpenAiProbeResult,
+  OpenAiServerPreset,
+} from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { UpdateCheckResult } from "./edition.ts";
@@ -112,6 +120,14 @@ export interface SettingsView {
   mcpServers: McpServerView[];
   /** Readiness of the local semantic embedder used for natural-language MCP routing. */
   semanticRoutingStatus?: "ready" | "downloading" | "unavailable";
+  /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
+  wakeAliasWarnings?: string[];
+  /** Active companion identity, user address, traits, and persona/bundle source. */
+  character: CharacterSettingsView;
+  /** Local `llama-server` + `mmproj` native vision sidecar configuration and readiness. */
+  vision: VisionSidecarView;
+  /** Optional OpenAI-compatible inference server configuration (never includes raw API key). */
+  inference: InferenceSettingsView;
   /** The desktop has a password window she can have SSH ask with. */
   canAskPassword: boolean;
   /** Whether the first-run setup wizard has been completed. */
@@ -220,6 +236,50 @@ export interface McpServerAddRequest {
   alwaysOffer?: boolean;
 }
 
+/** Editable companion character & persona state shown in Settings. */
+export interface CharacterSettingsView {
+  userAddress: string;
+  displayName: string;
+  greetingStyle: string;
+  traits: string[];
+  speakInThirdPerson: boolean;
+  bio: string;
+  source: "default" | "custom" | "bundle" | "card";
+  sourceName: string;
+  characterBundle: string | null;
+}
+
+/** Local `llama-server` + `mmproj` native vision status shown in Settings. */
+export interface VisionSidecarView {
+  nativeVision: boolean;
+  llamaServerPath: string;
+  visionEndpoint: string;
+  available: boolean;
+  mode: "managed-sidecar" | "loopback-endpoint" | "unavailable";
+  mmprojReady: boolean;
+  mmprojFileName: string | null;
+  mmprojSizeBytes: number | null;
+  /** True when currently using a legacy brain projector and a lighter dedicated vision pair is available. */
+  upgradeAvailable?: boolean;
+  upgradeLabel?: string | null;
+  upgradeBytes?: number | null;
+  binaryFound: boolean;
+  reason: string;
+}
+
+/** Optional OpenAI-compatible inference backend view shown in Settings (secret key redacted). */
+export interface InferenceSettingsView {
+  provider: InferenceProvider;
+  preset: OpenAiServerPreset;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  scope: InferenceScope;
+  host: string | null;
+  leavesMachine: boolean;
+  label: string;
+}
+
 /** One kept backup on a remote machine, as the Settings rollback drawer shows it. */
 export interface RemoteBackupView {
   id: string;
@@ -281,6 +341,9 @@ export interface SettingsPatch {
   needsName?: boolean;
   otherNames?: string[];
   lookWithoutAsking?: boolean;
+  nativeVision?: boolean;
+  llamaServerPath?: string;
+  visionEndpoint?: string;
   handsOff?: boolean;
   keepConversations?: boolean;
   doNotDisturb?: boolean;
@@ -311,6 +374,22 @@ export interface SettingsPatch {
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
+  character?: Partial<{
+    userAddress: string;
+    displayName: string;
+    greetingStyle: string;
+    traits: string[];
+    speakInThirdPerson: boolean;
+    bio: string;
+  }>;
+  inference?: Partial<{
+    provider: InferenceProvider;
+    preset: OpenAiServerPreset;
+    baseUrl: string;
+    model: string;
+    /** A new Bearer key, or an empty string `""` to clear the saved key. */
+    apiKey: string;
+  }>;
   tier10?: Partial<Tier10Settings>;
 }
 
@@ -391,10 +470,49 @@ export interface SettingsBridge {
   ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Toggles whether read-only tools on an MCP server may run without confirmation before outside text is read. */
   setMcpReadOnlyAuto(id: string, on: boolean): Promise<SettingsView>;
-  /** Toggles whether this MCP server's tools are always offered without naming the server/tool explicitly. */
   setMcpAlwaysOffer(id: string, on: boolean): Promise<SettingsView>;
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  /** Opens a file picker to import a Character Card (.json or .png) and applies its persona. */
+  importPersonaCard(): Promise<
+    { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
+  >;
+  /** Opens a file picker for a `.bundle` character pack and binds its 3D avatar, persona, and voice. */
+  loadCharacterBundle(): Promise<
+    { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
+  >;
+  /** Resets persona fields back to default Astra Navi / Captain. */
+  resetCharacter(): Promise<SettingsView>;
+  /** Downloads the matching `mmproj-F16.gguf` vision projector for the selected brain tier. */
+  downloadVisionMmproj(): Promise<
+    { ok: true; view: SettingsView; path: string } | { ok: false; view: SettingsView; error: string }
+  >;
+  /** Lists all long-term memories with provenance ("why do you remember this?") and ownership stats. */
+  listMemories(): Promise<MemoryManagerSnapshot>;
+  /** Adds a new memory note directly from Settings. */
+  addMemory(input: {
+    kind: MemoryKind;
+    text: string;
+    pinned?: boolean;
+  }): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /** Corrects/edits an existing memory note's text, kind, or topic/skill points. */
+  updateMemory(input: {
+    id: string;
+    text: string;
+    kind?: MemoryKind;
+    points?: string[];
+  }): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /** Pins or unpins a memory so pinned notes stay at the top of her working prompt. */
+  pinMemory(
+    id: string,
+    pinned: boolean,
+  ): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /** Forgets (deletes) one stored memory by ID. */
+  forgetMemory(
+    id: string,
+  ): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /** Probes `/models` on an OpenAI-compatible endpoint to verify connectivity and discover models. */
+  testInferenceBackend(input: { baseUrl: string; apiKey?: string }): Promise<OpenAiProbeResult>;
   /** Probes local GPU/VRAM/RAM and recommends the optimal brain tier & quantization. */
   hardwareProfile(force?: boolean): Promise<HardwareRecommendationView>;
   /** Reads a bundled voice sample wav as a base64 data URI, or null if missing. */
@@ -537,6 +655,8 @@ export type ProfileBackupActionResult =
 export type ProfileRestoreActionResult =
   | { ok: true; canceled: false; path: string; result: ProfileRestoreResult }
   | { ok: false; canceled: boolean; error?: string };
+
+export type { MemoryManagerEntry, MemoryManagerSnapshot };
 
 export interface SupportBundleResultView {
   path: string;

@@ -10,6 +10,9 @@ import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.t
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
+import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
+import { refreshMemoryManager, wireMemoryManager } from "./settings/memory.ts";
+import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
 
@@ -23,6 +26,8 @@ function show(view: SettingsView): void {
 
   showPosture(view);
   showOnboarding(view);
+  showCharacterAndVision(view);
+  showInferenceBackend(view);
   showSystem(view);
 
   fill(
@@ -84,6 +89,12 @@ function show(view: SettingsView): void {
   needsName.disabled = view.alwaysListening;
   const names = element<HTMLInputElement>("otherNames");
   if (document.activeElement !== names) names.value = view.otherNames.join(", ");
+  const wakeWarnEl = document.getElementById("otherNames-warning");
+  if (wakeWarnEl) {
+    const warnings = view.wakeAliasWarnings ?? [];
+    wakeWarnEl.hidden = warnings.length === 0;
+    wakeWarnEl.textContent = warnings.join(" ");
+  }
 
   element<HTMLInputElement>("lookWithoutAsking").checked = view.lookWithoutAsking;
   element<HTMLInputElement>("handsOff").checked = view.handsOff;
@@ -121,6 +132,7 @@ function show(view: SettingsView): void {
         ].join(" ");
   showStation(view, show);
   showMcpServers(view, show);
+  refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
 
@@ -322,7 +334,10 @@ onChange<HTMLInputElement>("advancedSettings", (control) => {
 wireSearchAndPresets(save);
 wireOnboarding(show, save);
 wireDevices(show);
+wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wireMemoryManager(show);
+wireInferenceBackend(save);
 wireFleet(show);
 wireTraces();
 wireSystem(show, save);

@@ -1,6 +1,7 @@
 import "babylon-mmd/esm/Loader/pmxLoader";
 import "babylon-mmd/esm/Loader/pmdLoader";
 import "babylon-mmd/esm/Loader/mmdOutlineRenderer";
+import "babylon-mmd/esm/Runtime/Animation/mmdRuntimeModelAnimation";
 
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { Engine } from "@babylonjs/core/Engines/engine";
@@ -18,6 +19,7 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Scene } from "@babylonjs/core/scene";
 import { MmdStandardMaterialBuilder } from "babylon-mmd/esm/Loader/mmdStandardMaterialBuilder";
 import { SdefInjector } from "babylon-mmd/esm/Loader/sdefInjector";
+import { VmdLoader } from "babylon-mmd/esm/Loader/vmdLoader";
 import type { IMmdRuntimeLinkedBone } from "babylon-mmd/esm/Runtime/IMmdRuntimeLinkedBone";
 import type { MmdModel } from "babylon-mmd/esm/Runtime/mmdModel";
 import { MmdRuntime } from "babylon-mmd/esm/Runtime/mmdRuntime";
@@ -55,7 +57,50 @@ import {
   type VisemeWeights,
   type VowelViseme,
 } from "../../shared/visemes.ts";
+import {
+  detectMotionClipFormat,
+  evaluateIdleLoop,
+  IDLE_LOOP_PROFILES,
+  IdleFlourishScheduler,
+  inspectVmdHeader,
+  resolveEventReaction,
+  type AvatarEventKind,
+  type AvatarEventReaction,
+  type EmoteItem,
+  type IdleLoopPreset,
+} from "../../shared/avatarMotion.ts";
+import type { LayeredSpriteRigManifest } from "../../shared/avatar2d.ts";
+import { Canvas2DAvatarRenderer, type Canvas2DContextLike } from "./canvas2dStage.ts";
+import {
+  detectAvatarAssetFormat,
+  hasVrmExtension,
+  loadGlbFallbackIntoScene,
+  loadGltfJsonIntoScene,
+  parseDropped2DSpriteManifest,
+  type AvatarAssetFormat,
+  type LoadedGlbFallbackRig,
+} from "./glbFallbackLoader.ts";
+import {
+  MusicReactiveController,
+  playSubtleTactileCue,
+  StrictFrameRateLimiter,
+  TactileSittingController,
+  TactileTouchController,
+  WindPhysicsModulator,
+  type MusicReactiveConfig,
+  type MusicReactiveFrame,
+  type SittingMode,
+  type SittingPlacement,
+  type SittingUpdateInput,
+  type StageFpsCap,
+  type TouchAudioCue,
+  type TouchReactionEvent,
+  type TouchRegion,
+  type WindPhysicsConfig,
+} from "./spatialStage.ts";
 import { loadVrmIntoScene, type LoadedVrmRig } from "./vrmLoader.ts";
+import { createCanvas2DLayer, StageLayerManager, type StageLayer } from "./stageLayers.ts";
+import { VrmaStageBridge } from "./vrmaStageBridge.ts";
 
 export { GESTURES, evaluateGestureMotion, type Gesture, type GestureMotionSample };
 
@@ -114,16 +159,10 @@ const VRM_VISEME_CANDIDATES: Record<VowelViseme, readonly string[]> = {
   O: ["oh", ...VISEME_MORPH_CANDIDATES.O],
 };
 
-/**
- * How often she is drawn. A figure standing still does not need the screen's full rate,
- * and every frame she takes is one the graphics card is not giving to a game.
- */
-const FRAMES_PER_SECOND = { lively: 60, idle: 20, asleep: 6 } as const;
-const LOW_POWER_FPS = { lively: 30, idle: 15, asleep: 4 } as const;
 /** After something happens she stays at the lively rate this long, so easing finishes smoothly. */
 const LIVELY_FOR_MS = 2500;
 
-const TALK_MORPHS = ["あ", "aa", "a", "A"] as const;
+const TALK_MORPHS = ["あ", "aa", "a", "A", "jawOpen", "mouthOpen"] as const;
 const DEG = Math.PI / 180;
 
 /** Moves a value toward its target at a rate that does not depend on the frame rate. */
@@ -147,16 +186,18 @@ type RigBoneKey =
   | "rightElbow";
 
 interface Rig {
-  readonly kind: "mmd" | "vrm";
+  readonly kind: "mmd" | "vrm" | "glb" | "sprite2d";
   readonly mmdModel?: MmdModel;
   readonly vrmRig?: LoadedVrmRig;
+  readonly glbRig?: LoadedGlbFallbackRig;
+  readonly sprite2dRenderer?: Canvas2DAvatarRenderer;
   morphNames: ReadonlySet<string>;
   talkMorph: string | null;
   visemeMorphs: Record<VowelViseme, string | null>;
   visemeWeights: VisemeWeights;
   setMorphWeight(name: string, weight: number): void;
   setBoneRotation(bone: RigBoneKey, rotation: Quaternion): void;
-  stepPhysics(dt: number): void;
+  stepPhysics(dt: number, windForce?: readonly [number, number, number]): void;
   /** Everything the loader created for this model, so it can all be released together. */
   dispose(): void;
   /** Morph weights currently applied for the mood, eased toward their targets. */
@@ -172,6 +213,7 @@ export class Stage {
   private readonly skyLight: HemisphericLight;
   private readonly sunLight: DirectionalLight;
   private readonly mmdRuntime: MmdRuntime;
+  private readonly physicsRuntime: MultiPhysicsRuntime | null;
   private readonly hasPhysics: boolean;
   private rig: Rig | null = null;
   private loadToken = 0;
@@ -193,6 +235,20 @@ export class Stage {
   private readonly presenceTracker = new PresenceTracker({ enabled: false });
   private webcamStream: MediaStream | null = null;
   private webcamTimer: number | null = null;
+  private readonly layers = new StageLayerManager();
+  private readonly vrmaBridge = new VrmaStageBridge();
+  private vrmaClipName: string | null = null;
+  private onMotionClipEnded: (() => void) | null = null;
+  private activeVmd: {
+    name: string;
+    handle: ReturnType<MmdModel["createRuntimeAnimation"]>;
+    loop: boolean;
+    frameTime30: number;
+    maxFrameTime30: number;
+  } | null = null;
+  private idlePreset: IdleLoopPreset = "calm-breathe";
+  private readonly idleFlourishes = new IdleFlourishScheduler(18);
+  private reactionRevertTimer: number | null = null;
 
   private mood: Mood = "neutral";
   private thinking = false;
@@ -213,6 +269,8 @@ export class Stage {
   private saccadeTarget = { x: 0, y: 0 };
   private nextSaccadeAt = 1.4;
   private gaze = { x: 0, y: 0 };
+  private eyeGaze = { x: 0, y: 0 };
+  private spineGaze = { x: 0, y: 0 };
   private gazeTarget = { x: 0, y: 0 };
   private tilt = 0;
   private lookUp = 0;
@@ -225,18 +283,26 @@ export class Stage {
   private gesture: { kind: Gesture; startedAt: number } | null = null;
   /** A start that fades by itself: used when she is woken. */
   private startle = 0;
+  private touchSquishDeg = 0;
+  private touchAudioEnabled = true;
   private visible = true;
   private livelyUntil = 0;
   private breathingScale = 1;
   private talkGestureScale = 1;
   private paralinguisticTarget = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
   private paralinguistic = { leanForward: 0, headTiltDeg: 0, energyScale: 1 };
-  private lastFrameAt = 0;
   private frameRequest = 0;
   private framesDrawn = 0;
   private countedSince = 0;
   private lowPower = false;
   private solidBackdrop = false;
+  private readonly fpsLimiter = new StrictFrameRateLimiter({ cap: 60 });
+  private readonly sitting = new TactileSittingController({ mode: "off" });
+  private readonly touch = new TactileTouchController();
+  private readonly wind = new WindPhysicsModulator();
+  private readonly music = new MusicReactiveController();
+  private lastMusicFrame: MusicReactiveFrame | null = null;
+  private lastSlideOffsetPx = 0;
 
   /** Sets up the scene. Hair and cloth physics are loaded first; the character still works without them. */
   static async create(canvas: HTMLCanvasElement): Promise<Stage> {
@@ -251,16 +317,18 @@ export class Stage {
     SdefInjector.OverrideEngineCreateEffect(engine);
     const scene = new Scene(engine);
     let physics: MmdBulletPhysics | null = null;
+    let physicsRuntime: MultiPhysicsRuntime | null;
     try {
       const wasm = await GetMmdWasmInstance(new MmdWasmInstanceTypeSPR());
-      const physicsRuntime = new MultiPhysicsRuntime(wasm);
+      physicsRuntime = new MultiPhysicsRuntime(wasm);
       physicsRuntime.setGravity(new Vector3(0, -98, 0));
       physicsRuntime.register(scene);
       physics = new MmdBulletPhysics(physicsRuntime);
     } catch (error) {
+      physicsRuntime = null;
       console.warn("Physics engine did not load; hair and cloth will not move.", error);
     }
-    return new Stage(canvas, engine, scene, physics);
+    return new Stage(canvas, engine, scene, physics, physicsRuntime);
   }
 
   private constructor(
@@ -268,10 +336,12 @@ export class Stage {
     engine: Engine,
     scene: Scene,
     physics: MmdBulletPhysics | null,
+    physicsRuntime: MultiPhysicsRuntime | null,
   ) {
     this.canvas = canvas;
     this.engine = engine;
     this.scene = scene;
+    this.physicsRuntime = physicsRuntime;
     this.hasPhysics = physics !== null;
     this.scene.clearColor = new Color4(0, 0, 0, 0);
     this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
@@ -291,6 +361,24 @@ export class Stage {
     // Our motion has to be written to the bones before the runtime reads them each frame.
     this.scene.onBeforeAnimationsObservable.add(() => this.animate());
     this.mmdRuntime.register(this.scene);
+    this.layers.attachHost({
+      canvas: this.canvas,
+      scene: this.scene,
+      camera: this.camera,
+      skyLight: this.skyLight,
+      sunLight: this.sunLight,
+    });
+
+    this.touch.onReaction((event) => {
+      this.setMood(event.mood);
+      this.play(event.gesture);
+      this.touchSquishDeg = event.headSquishDeg;
+      this.wind.injectImpulse(event.kind === "head-pat" ? 0.45 : -0.35, -0.2, 0.15);
+      this.stir();
+    });
+    this.touch.onAudioCue((cue) => {
+      if (this.touchAudioEnabled) playSubtleTactileCue(cue);
+    });
 
     this.frameRequest = requestAnimationFrame(this.tick);
     new ResizeObserver(() => {
@@ -304,18 +392,22 @@ export class Stage {
   }
 
   /**
-   * The drawing loop. It runs at the screen's rate but only draws when a frame is due:
-   * sixty a second while something is happening, far fewer while she just stands
-   * there, and none at all while her window is hidden.
+   * The drawing loop. Enforces the strict user-selectable FPS cap (`15 | 30 | 60`)
+   * alongside pace scaling (lively / idle / asleep) and draws nothing while hidden.
    */
   private readonly tick = (now: number): void => {
     this.frameRequest = this.visible ? requestAnimationFrame(this.tick) : 0;
+    const motionPlaying =
+      this.activeVmd !== null ||
+      this.vrmaClipName !== null ||
+      (this.lastMusicFrame?.active ?? false);
     const pace =
-      this.asleep && now > this.livelyUntil ? "asleep" : now < this.livelyUntil ? "lively" : "idle";
-    // A little slack, or a frame that arrives a hair early would be skipped and the rate halved.
-    const fpsTable = this.lowPower ? LOW_POWER_FPS : FRAMES_PER_SECOND;
-    if (now - this.lastFrameAt < 1000 / fpsTable[pace] - 2) return;
-    this.lastFrameAt = now;
+      motionPlaying || now < this.livelyUntil
+        ? "lively"
+        : this.asleep
+          ? "asleep"
+          : "idle";
+    if (!this.fpsLimiter.shouldRender(now, pace)) return;
     this.engine.beginFrame();
     this.scene.render();
     this.engine.endFrame();
@@ -323,7 +415,7 @@ export class Stage {
     this.framesDrawn += 1;
     if (now - this.countedSince >= 10_000) {
       console.debug(
-        `[stage] ${(this.framesDrawn / ((now - this.countedSince) / 1000)).toFixed(1)} frames a second (${pace})`,
+        `[stage] ${(this.framesDrawn / ((now - this.countedSince) / 1000)).toFixed(1)} frames a second (${pace}, cap ${this.fpsLimiter.getCap()})`,
       );
       this.framesDrawn = 0;
       this.countedSince = now;
@@ -345,12 +437,127 @@ export class Stage {
     }
   }
 
+  /** Enforces a strict user-selectable stage FPS cap (`15 | 30 | 60`). */
+  setFpsCap(cap: StageFpsCap): StageFpsCap {
+    const applied = this.fpsLimiter.setCap(cap);
+    this.stir();
+    return applied;
+  }
+
+  getFpsCap(): StageFpsCap {
+    return this.fpsLimiter.getCap();
+  }
+
   /** Caps stage FPS (30/15/4) and lowers render resolution scaling for battery-conscious laptops. */
   setLowPowerMode(on: boolean): void {
     if (on === this.lowPower) return;
     this.lowPower = on;
+    this.fpsLimiter.setLowPower(on);
     this.engine.setHardwareScalingLevel(on ? 1.5 : 1);
     this.stir();
+  }
+
+  // --- Phase 3.3 Tactile Embodied Presence Controls ------------------------
+
+  /** Configures optional window-top / taskbar sitting mode (`off | window-top | taskbar | auto`). */
+  setSittingMode(mode: SittingMode): void {
+    this.sitting.setMode(mode);
+    this.stir();
+  }
+
+  getSittingMode(): SittingMode {
+    return this.sitting.getMode();
+  }
+
+  /** Updates active window rect & cursor geometry for smooth window-top/taskbar sitting. */
+  updateSittingGeometry(input: SittingUpdateInput, dtSec = 1 / 60): SittingPlacement {
+    const placement = this.sitting.step(dtSec, input);
+    const slideVel = (placement.slideAsideOffsetPx - this.lastSlideOffsetPx) / Math.max(0.016, dtSec);
+    this.lastSlideOffsetPx = placement.slideAsideOffsetPx;
+    if (Math.abs(slideVel) > 25) {
+      this.wind.injectImpulse(Math.max(-1.8, Math.min(1.8, -slideVel / 320)), 0, 0);
+    }
+    this.dockFacingDegTarget = placement.facingYawDeg;
+    if (placement.slidingAside) this.stir();
+    return placement;
+  }
+
+  getSittingPlacement(): SittingPlacement | null {
+    return this.sitting.currentPlacement();
+  }
+
+  /** Pointer interaction hooks for tactile head-pat and poke hit regions. */
+  handlePointerDown(normX: number, normY: number, nowMs = performance.now()): TouchRegion {
+    return this.touch.onPointerDown(normX, normY, nowMs, this.framing);
+  }
+
+  handlePointerMove(normX: number, normY: number, nowMs = performance.now()): TouchReactionEvent | null {
+    return this.touch.onPointerMove(normX, normY, nowMs, this.framing);
+  }
+
+  handlePointerUp(normX: number, normY: number, nowMs = performance.now()): TouchReactionEvent | null {
+    return this.touch.onPointerUp(normX, normY, nowMs, this.framing);
+  }
+
+  onTouchReaction(listener: (event: TouchReactionEvent) => void): () => void {
+    return this.touch.onReaction(listener);
+  }
+
+  onTouchAudioCue(listener: (cue: TouchAudioCue, event: TouchReactionEvent) => void): () => void {
+    return this.touch.onAudioCue(listener);
+  }
+
+  setTouchAudioEnabled(enabled: boolean): void {
+    this.touchAudioEnabled = enabled;
+  }
+
+  /** Configures VRM SpringBone & MMD Bullet wind physics modulation. */
+  setWindPhysics(patch: Partial<WindPhysicsConfig>): WindPhysicsConfig {
+    const next = this.wind.setConfig(patch);
+    this.stir();
+    return next;
+  }
+
+  getWindPhysics(): WindPhysicsConfig {
+    return this.wind.getConfig();
+  }
+
+  injectWindImpulse(vx: number, vy = 0, vz = 0): void {
+    this.wind.injectImpulse(vx, vy, vz);
+    this.stir();
+  }
+
+  /** Enables/configures the lightweight FFT music-reactive sway/dance hook. */
+  setMusicReactiveEnabled(enabled: boolean): void {
+    this.music.setEnabled(enabled);
+    if (!enabled) this.lastMusicFrame = null;
+    this.stir();
+  }
+
+  setMusicReactiveConfig(patch: Partial<MusicReactiveConfig>): MusicReactiveConfig {
+    const next = this.music.setConfig(patch);
+    this.stir();
+    return next;
+  }
+
+  /** Feeds WebAudio `AnalyserNode` FFT bins (`Uint8Array` 0..255 or normalized `0..1` floats). */
+  feedAudioSpectrum(bins: ArrayLike<number>, nowMs = performance.now()): MusicReactiveFrame {
+    const frame = this.music.feedFrequencyBins(bins, nowMs);
+    this.lastMusicFrame = frame;
+    if (frame.active) this.stir();
+    return frame;
+  }
+
+  /** Feeds raw mono PCM audio samples into the lightweight Goertzel beat/sway analyzer. */
+  feedAudioPcm(
+    pcm: ArrayLike<number>,
+    sampleRateHz = 16_000,
+    nowMs = performance.now(),
+  ): MusicReactiveFrame {
+    const frame = this.music.feedPcmSamples(pcm, sampleRateHz, nowMs);
+    this.lastMusicFrame = frame;
+    if (frame.active) this.stir();
+    return frame;
   }
 
   /** Uses an opaque navy backdrop in Solid-Docked window mode instead of transparent overlay compositing. */
@@ -644,6 +851,152 @@ export class Stage {
     this.livelyUntil = performance.now() + GESTURES[kind] * 1000 + LIVELY_FOR_MS;
   }
 
+  /** Returns the loaded rig format (`"vrm"`, `"mmd"`, `"glb"`, `"sprite2d"`, or `null`). */
+  rigKind(): "mmd" | "vrm" | "glb" | "sprite2d" | null {
+    return this.rig?.kind ?? null;
+  }
+
+  /** Selects the active procedural idle-loop personality preset. */
+  setIdleLoopPreset(preset: IdleLoopPreset): void {
+    this.idlePreset = preset;
+    this.idleFlourishes.reset(this.clock, preset);
+    this.stir();
+  }
+
+  getIdleLoopPreset(): IdleLoopPreset {
+    return this.idlePreset;
+  }
+
+  /** Plays a coordinated mood + gesture reaction for a desktop/companion event. */
+  triggerEventReaction(event: AvatarEventKind): AvatarEventReaction {
+    const reaction = resolveEventReaction(event);
+    if (this.reactionRevertTimer !== null) {
+      window.clearTimeout(this.reactionRevertTimer);
+      this.reactionRevertTimer = null;
+    }
+    this.setMood(reaction.mood);
+    this.play(reaction.gesture);
+    if (reaction.mood !== "neutral" && reaction.holdMoodMs > 0) {
+      this.reactionRevertTimer = window.setTimeout(() => {
+        this.reactionRevertTimer = null;
+        if (!this.thinking && this.talkLevel < 0.05) {
+          this.setMood("neutral");
+        }
+      }, reaction.holdMoodMs);
+    }
+    return reaction;
+  }
+
+  /** Plays an emote item from a built-in or data-only emote pack. */
+  playEmote(emote: EmoteItem): void {
+    if (emote.mood) this.setMood(emote.mood);
+    if (emote.gesture) this.play(emote.gesture);
+    this.stir();
+  }
+
+  /**
+   * Plays a `.vrma` (for VRM rigs) or `.vmd` (for MMD rigs) motion clip from raw bytes.
+   * Rejects mismatched formats cleanly without disturbing the current rig.
+   */
+  async playMotionBytes(
+    bytes: Uint8Array,
+    options: { name?: string; format?: "vrma" | "vmd"; loop?: boolean; fadeSec?: number } = {},
+  ): Promise<{ ok: true; kind: "vrma" | "vmd"; name: string } | { ok: false; reason: string }> {
+    const rig = this.rig;
+    if (!rig) {
+      return { ok: false, reason: "No 3D avatar is loaded yet." };
+    }
+    const name = options.name?.trim() || "motion";
+    const format = options.format ?? detectMotionClipFormat(bytes, name);
+    if (format === "unknown") {
+      return { ok: false, reason: "Unrecognized animation file. Expected a .vrma or .vmd clip." };
+    }
+
+    if (format === "vrma") {
+      if (rig.kind !== "vrm" || !rig.vrmRig) {
+        return {
+          ok: false,
+          reason: "VRMA animation files require a VRM avatar (.vrm). For MMD (.pmx/.pmd) avatars, load a .vmd file.",
+        };
+      }
+      this.stopMotionClip();
+      try {
+        const clip = this.vrmaBridge.loadVrmaBytes(bytes, {
+          loop: options.loop ?? false,
+          fadeSec: options.fadeSec ?? 0.25,
+        });
+        this.vrmaClipName = clip.name || name;
+        this.stir();
+        return { ok: true, kind: "vrma", name: this.vrmaClipName };
+      } catch (error) {
+        return {
+          ok: false,
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    // VMD playback via babylon-mmd
+    if (rig.kind !== "mmd" || !rig.mmdModel) {
+      return {
+        ok: false,
+        reason: "VMD animation files require an MMD avatar (.pmx/.pmd). For VRM avatars, load a .vrma file.",
+      };
+    }
+    try {
+      inspectVmdHeader(bytes);
+      this.stopMotionClip();
+      const loader = new VmdLoader(this.scene);
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const animation = await loader.loadFromBufferAsync(name, buffer);
+      const handle = rig.mmdModel.createRuntimeAnimation(animation);
+      rig.mmdModel.setRuntimeAnimation(handle);
+      this.activeVmd = {
+        name,
+        handle,
+        loop: options.loop ?? false,
+        frameTime30: 0,
+        maxFrameTime30: Math.max(1, animation.endFrame),
+      };
+      void this.mmdRuntime.seekAnimation(0, true);
+      this.stir();
+      return { ok: true, kind: "vmd", name };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /** Registers a callback invoked when a non-looping `.vrma`/`.vmd` motion clip finishes naturally. */
+  setOnMotionClipEnded(listener: (() => void) | null): void {
+    this.onMotionClipEnded = listener;
+  }
+
+  /** Stops any active `.vrma` or `.vmd` motion clip and returns smoothly to procedural idle. */
+  stopMotionClip(): void {
+    if (this.vrmaClipName !== null) {
+      this.vrmaBridge.clearClip(0.01);
+      this.vrmaClipName = null;
+      this.rig?.vrmRig?.resetAllHumanoidBones();
+    }
+    if (this.activeVmd !== null) {
+      const { handle } = this.activeVmd;
+      this.activeVmd = null;
+      const mmdModel = this.rig?.mmdModel;
+      if (mmdModel) {
+        try {
+          mmdModel.setRuntimeAnimation(null);
+          mmdModel.destroyRuntimeAnimation(handle);
+        } catch {
+          // Model may already be disposing.
+        }
+      }
+    }
+    this.stir();
+  }
+
   /** Applies paralinguistic posture hints from native S2S audio analysis. */
   setParalinguisticPosture(hint: {
     leanForward: number;
@@ -665,6 +1018,7 @@ export class Stage {
     specularScale?: number;
   }): void {
     this.rig?.vrmRig?.applyShaderPreset(preset);
+    this.rig?.glbRig?.applyShaderPreset(preset);
     for (const mat of this.scene.materials) {
       const mmdMat = mat as unknown as {
         outlineWidth?: number;
@@ -700,6 +1054,8 @@ export class Stage {
 
   /** Removes the current model, if any. */
   clearModel(): void {
+    this.stopMotionClip();
+    this.layers.unregister("canvas-2d-avatar");
     this.loadToken += 1;
     const rig = this.rig;
     this.rig = null;
@@ -710,72 +1066,335 @@ export class Stage {
     rig.dispose();
   }
 
-  /** Loads an MMD (`.pmx`/`.pmd`) or VRM 1.0/0.x (`.vrm`) avatar. */
+  private mountVrmRig(vrmRig: LoadedVrmRig): void {
+    const morphNames = vrmRig.expressionNames;
+    const vrmViseme = (key: VowelViseme): string | null =>
+      VRM_VISEME_CANDIDATES[key].find((name) => morphNames.has(name)) ?? null;
+
+    const VRM_BONE_MAP: Record<RigBoneKey, readonly string[]> = {
+      hips: ["hips"],
+      upper: ["chest", "upperChest", "spine"],
+      neck: ["neck"],
+      head: ["head"],
+      eyes: [],
+      leftEye: ["leftEye"],
+      rightEye: ["rightEye"],
+      leftShoulder: ["leftShoulder"],
+      rightShoulder: ["rightShoulder"],
+      leftArm: ["leftUpperArm"],
+      rightArm: ["rightUpperArm"],
+      leftElbow: ["leftLowerArm"],
+      rightElbow: ["rightLowerArm"],
+    };
+
+    this.rig = {
+      kind: "vrm",
+      vrmRig,
+      morphNames,
+      talkMorph: TALK_MORPHS.find((name) => morphNames.has(name)) ?? null,
+      visemeMorphs: {
+        A: vrmViseme("A"),
+        I: vrmViseme("I"),
+        U: vrmViseme("U"),
+        E: vrmViseme("E"),
+        O: vrmViseme("O"),
+      },
+      visemeWeights: { A: 0, I: 0, U: 0, E: 0, O: 0 },
+      setMorphWeight: (name, weight) => vrmRig.setExpression(name, weight),
+      setBoneRotation: (boneKey, rotation) => {
+        const targetBone = VRM_BONE_MAP[boneKey].find((b) => vrmRig.humanNodes.has(b));
+        if (targetBone) vrmRig.setBoneLocalRotation(targetBone, rotation);
+      },
+      stepPhysics: (dt, windForce) => vrmRig.stepSpringBones(dt, windForce),
+      face: new Map(),
+      dispose: () => vrmRig.dispose(),
+    };
+    this.frameMeshes(vrmRig.meshes);
+    console.info(
+      `VRM ${vrmRig.meta.specVersion} model loaded (${vrmRig.meta.name}): ${vrmRig.humanNodes.size} humanoid bones, ${morphNames.size} expressions, ${vrmRig.doc.springs.length} spring chains.`,
+    );
+  }
+
+  private mountGlbFallbackRig(glbRig: LoadedGlbFallbackRig): void {
+    const morphNames = glbRig.morphNames;
+    const glbViseme = (key: VowelViseme): string | null =>
+      VRM_VISEME_CANDIDATES[key].find((name) => morphNames.has(name)) ?? null;
+
+    const GLB_BONE_MAP: Record<RigBoneKey, readonly string[]> = {
+      hips: ["hips"],
+      upper: ["chest", "spine"],
+      neck: ["neck"],
+      head: ["head"],
+      eyes: [],
+      leftEye: ["leftEye"],
+      rightEye: ["rightEye"],
+      leftShoulder: ["leftShoulder"],
+      rightShoulder: ["rightShoulder"],
+      leftArm: ["leftUpperArm"],
+      rightArm: ["rightUpperArm"],
+      leftElbow: ["leftLowerArm"],
+      rightElbow: ["rightLowerArm"],
+    };
+
+    this.rig = {
+      kind: "glb",
+      glbRig,
+      morphNames,
+      talkMorph: TALK_MORPHS.find((name) => morphNames.has(name)) ?? null,
+      visemeMorphs: {
+        A: glbViseme("A"),
+        I: glbViseme("I"),
+        U: glbViseme("U"),
+        E: glbViseme("E"),
+        O: glbViseme("O"),
+      },
+      visemeWeights: { A: 0, I: 0, U: 0, E: 0, O: 0 },
+      setMorphWeight: (name, weight) => glbRig.setMorphWeight(name, weight),
+      setBoneRotation: (boneKey, rotation) => {
+        const targetBone = GLB_BONE_MAP[boneKey].find((b) => glbRig.humanNodes.has(b));
+        if (targetBone) {
+          glbRig.setBoneLocalRotation(targetBone, rotation);
+        } else if (!glbRig.hasHumanoidRig && boneKey === "upper") {
+          glbRig.setRootSwayRotation(rotation);
+        }
+      },
+      stepPhysics: () => undefined,
+      face: new Map(),
+      dispose: () => glbRig.dispose(),
+    };
+    this.frameMeshes(glbRig.meshes);
+    console.info(
+      `glTF/GLB fallback model loaded (${glbRig.doc.name}): ${glbRig.meshes.length} mesh(es), ${glbRig.humanNodes.size} inferred bone(s), ${morphNames.size} morph(s).`,
+    );
+  }
+
+  /**
+   * Loads an open 2D layered-sprite rig (`Avatar2DRenderer` / `Canvas2DAvatarRenderer`),
+   * preserving MIT-clean 2D fallback avatar support alongside 3D VRM/PMX/GLB models.
+   */
+  async load2DSpriteRig(
+    manifest: LayeredSpriteRigManifest,
+    options: {
+      ctx?: Canvas2DContextLike | null;
+      loadAsset?: (assetPath: string) => Promise<unknown>;
+    } = {},
+  ): Promise<boolean> {
+    this.clearModel();
+    const token = this.loadToken;
+    const renderer = new Canvas2DAvatarRenderer(options);
+    await renderer.load(manifest);
+    if (token !== this.loadToken) {
+      await renderer.dispose();
+      return false;
+    }
+
+    const layer = createCanvas2DLayer(
+      renderer,
+      (frame) => ({
+        mood: frame.mood,
+        visemes: this.rig?.visemeWeights ?? {
+          A: Math.min(1, frame.mouthOpen * 0.85),
+          I: 0,
+          U: 0,
+          E: 0,
+          O: Math.min(1, frame.mouthOpen * 0.45),
+        },
+        blink: frame.asleep ? 1 : 0,
+        gazeX: this.eyeGaze.x,
+        gazeY: this.eyeGaze.y,
+        cue: {
+          eyebrowRaise: this.attention * 0.35,
+          headTiltDeg: this.paralinguistic.headTiltDeg + this.touchSquishDeg * 0.4,
+          nodDrive: this.lastMusicFrame?.beatPulse ?? 0,
+          emphasis: this.talkLevel,
+          postureEnergy: this.paralinguistic.energyScale,
+        },
+      }),
+      { priority: 40, enabled: true },
+    );
+    const keyedLayer: StageLayer = { ...layer, id: "canvas-2d-avatar" };
+    this.layers.register(keyedLayer);
+
+    this.rig = {
+      kind: "sprite2d",
+      sprite2dRenderer: renderer,
+      morphNames: new Set(),
+      talkMorph: null,
+      visemeMorphs: { A: null, I: null, U: null, E: null, O: null },
+      visemeWeights: { A: 0, I: 0, U: 0, E: 0, O: 0 },
+      setMorphWeight: () => undefined,
+      setBoneRotation: () => undefined,
+      stepPhysics: () => undefined,
+      face: new Map(),
+      dispose: () => {
+        this.layers.unregister("canvas-2d-avatar");
+        void renderer.dispose();
+      },
+    };
+    this.stir();
+    return true;
+  }
+
+  /**
+   * Loads an avatar directly from dropped/selected bytes: supports `.vrm`, plain `.glb`,
+   * self-contained `.gltf`, and open 2D layered-sprite `rig.json` manifests.
+   */
+  async loadAvatarBytes(
+    bytes: Uint8Array,
+    filename: string,
+    options: {
+      sprite2dCtx?: Canvas2DContextLike | null;
+      loadSprite2dAsset?: (assetPath: string) => Promise<unknown>;
+    } = {},
+  ): Promise<{ ok: true; format: AvatarAssetFormat } | { ok: false; reason: string }> {
+    const format = detectAvatarAssetFormat(filename, bytes);
+    if (format === "unknown") {
+      return {
+        ok: false,
+        reason: "Unsupported avatar format. Expected .vrm, .glb, .gltf, .pmx, .pmd, or 2D rig.json.",
+      };
+    }
+
+    if (format === "sprite2d") {
+      try {
+        const manifest = parseDropped2DSpriteManifest(bytes);
+        await this.load2DSpriteRig(manifest, {
+          ctx: options.sprite2dCtx,
+          loadAsset: options.loadSprite2dAsset,
+        });
+        return { ok: true, format: "sprite2d" };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    if (format === "vrm") {
+      this.clearModel();
+      const token = this.loadToken;
+      try {
+        const vrmRig = await loadVrmIntoScene(this.scene, bytes, filename);
+        if (token !== this.loadToken) {
+          vrmRig.dispose();
+          return { ok: false, reason: "Avatar load was superseded by a newer request." };
+        }
+        this.mountVrmRig(vrmRig);
+        return { ok: true, format: "vrm" };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    if (format === "glb" || format === "gltf") {
+      this.clearModel();
+      const token = this.loadToken;
+      try {
+        const glbRig =
+          format === "glb"
+            ? await loadGlbFallbackIntoScene(this.scene, bytes, filename)
+            : await loadGltfJsonIntoScene(this.scene, bytes, filename);
+        if (token !== this.loadToken) {
+          glbRig.dispose();
+          return { ok: false, reason: "Avatar load was superseded by a newer request." };
+        }
+        this.mountGlbFallbackRig(glbRig);
+        return { ok: true, format };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    // `.pmx` / `.pmd` require URL-based texture sibling resolution; create an object URL if available.
+    if (typeof URL !== "undefined" && typeof Blob !== "undefined") {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const objUrl = URL.createObjectURL(new Blob([copy]));
+      try {
+        const loaded = await this.loadModel(`${objUrl}#${encodeURIComponent(filename)}`);
+        return loaded
+          ? { ok: true, format }
+          : { ok: false, reason: "MMD model load was superseded." };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
+    return { ok: false, reason: "PMX/PMD byte loading requires browser Blob/URL support." };
+  }
+
+  /** Attaches a drag-and-drop listener for `.glb`/`.gltf`/`.vrm`/2D `rig.json` directly on a DOM target. */
+  attachAvatarDropTarget(
+    target: HTMLElement = this.canvas,
+    onResult?: (
+      res: { ok: true; format: AvatarAssetFormat; filename: string } | { ok: false; reason: string; filename: string },
+    ) => void,
+  ): () => void {
+    const onDragOver = (event: DragEvent): void => {
+      if (!event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+    };
+    const onDrop = (event: DragEvent): void => {
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const candidate = [...files].find((f) => {
+        const fmt = detectAvatarAssetFormat(f.name);
+        return fmt === "vrm" || fmt === "glb" || fmt === "gltf" || fmt === "sprite2d";
+      });
+      if (!candidate) return;
+      event.preventDefault();
+      void candidate.arrayBuffer().then(async (buf) => {
+        const res = await this.loadAvatarBytes(new Uint8Array(buf), candidate.name);
+        onResult?.({ ...res, filename: candidate.name });
+      });
+    };
+    target.addEventListener("dragover", onDragOver);
+    target.addEventListener("drop", onDrop);
+    return () => {
+      target.removeEventListener("dragover", onDragOver);
+      target.removeEventListener("drop", onDrop);
+    };
+  }
+
+  /** Loads an MMD (`.pmx`/`.pmd`), VRM 1.0/0.x (`.vrm`), or plain glTF/GLB fallback (`.glb`/`.gltf`) avatar. */
   async loadModel(url: string): Promise<boolean> {
     this.clearModel();
     const token = this.loadToken;
-    const cleanUrl = url.split("?")[0]?.toLowerCase() ?? "";
+    const cleanUrl = url.split("?")[0]?.split("#")[0]?.toLowerCase() ?? "";
 
-    if (cleanUrl.endsWith(".vrm") || cleanUrl.endsWith(".glb")) {
+    if (cleanUrl.endsWith(".vrm") || cleanUrl.endsWith(".glb") || cleanUrl.endsWith(".gltf")) {
       const response = await fetch(url);
       if (!response.ok) {
-        throw new Error(`Could not load VRM model (${response.status}).`);
+        throw new Error(`Could not load 3D model (${response.status}).`);
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (token !== this.loadToken) return false;
 
-      const vrmRig = await loadVrmIntoScene(this.scene, bytes, "avatar");
-      if (token !== this.loadToken) {
-        vrmRig.dispose();
-        return false;
+      if (cleanUrl.endsWith(".gltf")) {
+        const glbRig = await loadGltfJsonIntoScene(this.scene, bytes, "avatar");
+        if (token !== this.loadToken) {
+          glbRig.dispose();
+          return false;
+        }
+        this.mountGlbFallbackRig(glbRig);
+        return true;
       }
 
-      const morphNames = vrmRig.expressionNames;
-      const vrmViseme = (key: VowelViseme): string | null =>
-        VRM_VISEME_CANDIDATES[key].find((name) => morphNames.has(name)) ?? null;
+      if (cleanUrl.endsWith(".vrm") || hasVrmExtension(bytes)) {
+        const vrmRig = await loadVrmIntoScene(this.scene, bytes, "avatar");
+        if (token !== this.loadToken) {
+          vrmRig.dispose();
+          return false;
+        }
+        this.mountVrmRig(vrmRig);
+        return true;
+      }
 
-      const VRM_BONE_MAP: Record<RigBoneKey, readonly string[]> = {
-        hips: ["hips"],
-        upper: ["chest", "upperChest", "spine"],
-        neck: ["neck"],
-        head: ["head"],
-        eyes: [],
-        leftEye: ["leftEye"],
-        rightEye: ["rightEye"],
-        leftShoulder: ["leftShoulder"],
-        rightShoulder: ["rightShoulder"],
-        leftArm: ["leftUpperArm"],
-        rightArm: ["rightUpperArm"],
-        leftElbow: ["leftLowerArm"],
-        rightElbow: ["rightLowerArm"],
-      };
-
-      this.rig = {
-        kind: "vrm",
-        vrmRig,
-        morphNames,
-        talkMorph: TALK_MORPHS.find((name) => morphNames.has(name)) ?? null,
-        visemeMorphs: {
-          A: vrmViseme("A"),
-          I: vrmViseme("I"),
-          U: vrmViseme("U"),
-          E: vrmViseme("E"),
-          O: vrmViseme("O"),
-        },
-        visemeWeights: { A: 0, I: 0, U: 0, E: 0, O: 0 },
-        setMorphWeight: (name, weight) => vrmRig.setExpression(name, weight),
-        setBoneRotation: (boneKey, rotation) => {
-          const targetBone = VRM_BONE_MAP[boneKey].find((b) => vrmRig.humanNodes.has(b));
-          if (targetBone) vrmRig.setBoneLocalRotation(targetBone, rotation);
-        },
-        stepPhysics: (dt) => vrmRig.stepSpringBones(dt),
-        face: new Map(),
-        dispose: () => vrmRig.dispose(),
-      };
-      this.frameMeshes(vrmRig.meshes);
-      console.info(
-        `VRM ${vrmRig.meta.specVersion} model loaded (${vrmRig.meta.name}): ${vrmRig.humanNodes.size} humanoid bones, ${morphNames.size} expressions, ${vrmRig.doc.springs.length} spring chains.`,
-      );
+      const glbRig = await loadGlbFallbackIntoScene(this.scene, bytes, "avatar");
+      if (token !== this.loadToken) {
+        glbRig.dispose();
+        return false;
+      }
+      this.mountGlbFallbackRig(glbRig);
       return true;
     }
 
@@ -857,7 +1476,21 @@ export class Stage {
         const b = mmdBones[boneKey];
         if (b) b.rotationQuaternion = rotation;
       },
-      stepPhysics: () => undefined,
+      stepPhysics: (_dt, windForce) => {
+        if (!this.physicsRuntime) return;
+        const [wx, wy, wz] = windForce ?? [0, 0, 0];
+        try {
+          this.physicsRuntime.setGravity(
+            new Vector3(
+              Math.max(-35, Math.min(35, wx * 11)),
+              Math.max(-112, Math.min(-82, -98 + wy * 8)),
+              Math.max(-35, Math.min(35, wz * 11)),
+            ),
+          );
+        } catch {
+          // Ignore disposed physics runtime cleanly.
+        }
+      },
       face: new Map(),
       dispose: () => container.dispose(),
     };
@@ -929,6 +1562,10 @@ export class Stage {
     this.skyLight.intensity = this.baseLighting.skyIntensity * this.framing.rimLight;
     this.sunLight.intensity = this.baseLighting.sunIntensity * this.framing.rimLight;
     this.rig?.vrmRig?.applyShaderPreset({
+      rimLight: this.framing.rimLight,
+      outlineThickness: this.framing.outlineThickness,
+    });
+    this.rig?.glbRig?.applyShaderPreset({
       rimLight: this.framing.rimLight,
       outlineThickness: this.framing.outlineThickness,
     });
@@ -1016,7 +1653,10 @@ export class Stage {
     const dt = Math.min(0.1, this.engine.getDeltaTime() / 1000);
     this.clock += dt;
     const rig = this.rig;
-    if (!rig) return;
+    if (!rig) {
+      this.runStageLayers(dt);
+      return;
+    }
     const t = this.clock;
 
     // --- face ---------------------------------------------------------------
@@ -1128,20 +1768,82 @@ export class Stage {
     }
     for (const [name, weight] of applied) rig.setMorphWeight(name, weight);
 
-    // --- body + procedural idle polish -------------------------------------
+    const musicFrame = this.music.enabled && !this.asleep
+      ? this.music.step(dt, performance.now())
+      : null;
+    this.lastMusicFrame = musicFrame;
+    const windSample = this.wind.step(dt, {
+      audioEnergy: musicFrame?.active ? musicFrame.overallEnergy : 0,
+    });
+
+    // --- body + motion clips (VMD / VRMA) + procedural idle polish ---------
+    if (this.activeVmd && rig.kind === "mmd" && rig.mmdModel) {
+      this.activeVmd.frameTime30 += dt * 30;
+      if (this.activeVmd.frameTime30 >= this.activeVmd.maxFrameTime30) {
+        if (this.activeVmd.loop) {
+          this.activeVmd.frameTime30 %= this.activeVmd.maxFrameTime30;
+        } else {
+          this.stopMotionClip();
+          this.onMotionClipEnded?.();
+        }
+      }
+      if (this.activeVmd) {
+        void this.mmdRuntime.seekAnimation(this.activeVmd.frameTime30, true);
+        this.runStageLayers(dt);
+        rig.stepPhysics(dt, windSample.vector);
+        return;
+      }
+    }
+
+    if (this.vrmaClipName !== null && rig.kind === "vrm" && rig.vrmRig) {
+      const vrmaPose = this.vrmaBridge.step(dt);
+      for (const [boneName, q] of Object.entries(vrmaPose.boneRotations)) {
+        rig.vrmRig.setBoneLocalRotation(boneName, new Quaternion(q[0], q[1], q[2], q[3]));
+      }
+      for (const [exprName, w] of Object.entries(vrmaPose.expressions)) {
+        rig.vrmRig.setExpression(exprName, Math.max(applied.get(exprName) ?? 0, w));
+      }
+      if (!vrmaPose.clipActive && vrmaPose.clipBlendWeight <= 0.001) {
+        this.vrmaClipName = null;
+        rig.vrmRig.resetAllHumanoidBones();
+        this.onMotionClipEnded?.();
+      }
+      this.runStageLayers(dt);
+      rig.stepPhysics(dt, windSample.vector);
+      return;
+    }
+
     const awake = 1 - this.sleep;
+    const idleProfile = IDLE_LOOP_PROFILES[this.idlePreset] ?? IDLE_LOOP_PROFILES["calm-breathe"];
     if (t >= this.nextSaccadeAt) {
-      this.nextSaccadeAt = t + 2.1 + Math.random() * 2.8;
+      const saccadeSpan = Math.max(
+        0.5,
+        idleProfile.saccadeIntervalMaxSec - idleProfile.saccadeIntervalMinSec,
+      );
+      this.nextSaccadeAt = t + idleProfile.saccadeIntervalMinSec + Math.random() * saccadeSpan;
       this.saccadeTarget = {
         x: (Math.random() - 0.5) * 0.32,
         y: (Math.random() - 0.5) * 0.18,
       };
     }
+    const ambientGesture = this.idleFlourishes.poll(
+      t,
+      this.idlePreset,
+      awake > 0.9 && !this.thinking && !this.listening && !this.gesture && this.talkLevel < 0.05,
+    );
+    if (ambientGesture) this.play(ambientGesture);
     this.saccade.x = approach(this.saccade.x, this.saccadeTarget.x * awake, 14, dt);
     this.saccade.y = approach(this.saccade.y, this.saccadeTarget.y * awake, 14, dt);
 
-    this.gaze.x = approach(this.gaze.x, this.gazeTarget.x * awake, 4, dt);
-    this.gaze.y = approach(this.gaze.y, this.gazeTarget.y * awake, 4, dt);
+    // 3-tier layered gaze tracking: independent eyes lead fastest -> head follows -> spine trails.
+    this.eyeGaze.x = approach(this.eyeGaze.x, this.gazeTarget.x * awake, 26, dt);
+    this.eyeGaze.y = approach(this.eyeGaze.y, this.gazeTarget.y * awake, 26, dt);
+    this.gaze.x = approach(this.gaze.x, this.gazeTarget.x * awake, 7.5, dt);
+    this.gaze.y = approach(this.gaze.y, this.gazeTarget.y * awake, 7.5, dt);
+    this.spineGaze.x = approach(this.spineGaze.x, this.gaze.x * awake, 3.0, dt);
+    this.spineGaze.y = approach(this.spineGaze.y, this.gaze.y * awake, 3.0, dt);
+    this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, dt);
+
     this.dockFacingDeg = approach(this.dockFacingDeg, this.dockFacingDegTarget * awake, 3, dt);
     this.tilt = approach(this.tilt, mood === "thinking" ? 1 : 0, 3, dt);
     this.lookUp = approach(this.lookUp, mood === "thinking" ? 1 : mood === "sad" ? -1 : 0, 3, dt);
@@ -1164,14 +1866,18 @@ export class Stage {
       4,
       dt,
     );
-    const breath =
-      Math.sin(t * (1.7 - 0.8 * this.sleep)) *
-      (1 + 0.8 * this.sleep) *
-      this.breathingScale *
-      this.paralinguistic.energyScale;
-    const sway = Math.sin(t * 0.53) * awake * this.talkGestureScale;
-    const weightShift = Math.sin(t * 0.37 + 0.6) * 1.4 * awake;
-    const drift = Math.sin(t * 0.31 + 1.3) * awake;
+    const { breath, sway, weightShift, drift } = evaluateIdleLoop(
+      this.idlePreset,
+      t,
+      awake,
+      this.sleep,
+      this.breathingScale,
+      this.talkGestureScale,
+      this.paralinguistic.energyScale,
+    );
+    const musicYaw = musicFrame?.active ? musicFrame.swayYawDeg * awake : 0;
+    const musicRoll = musicFrame?.active ? musicFrame.swayRollDeg * awake : 0;
+    const musicNod = musicFrame?.active ? musicFrame.headNodDeg * awake : 0;
     const listenNod = this.attention * Math.sin(t * 3.1) * 1.6;
     const lean =
       -this.attention * 3 -
@@ -1181,8 +1887,8 @@ export class Stage {
       this.sleep * 4;
 
     const eyeRotation = Quaternion.RotationYawPitchRoll(
-      (this.gaze.x * 8 + this.saccade.x * 5) * DEG * awake,
-      (this.gaze.y * 6 + this.saccade.y * 4) * DEG * awake,
+      (this.eyeGaze.x * 9.5 + this.saccade.x * 5) * DEG * awake,
+      (this.eyeGaze.y * 7 + this.saccade.y * 4) * DEG * awake,
       0,
     );
     rig.setBoneRotation("eyes", eyeRotation);
@@ -1191,22 +1897,27 @@ export class Stage {
 
     rig.setBoneRotation(
       "hips",
-      Quaternion.RotationYawPitchRoll(weightShift * 0.9 * DEG, 0, weightShift * 0.7 * DEG),
+      Quaternion.RotationYawPitchRoll(
+        (weightShift * 0.9 + musicYaw * 0.35) * DEG,
+        0,
+        (weightShift * 0.7 + musicRoll * 0.35) * DEG,
+      ),
     );
     rig.setBoneRotation(
       "upper",
       Quaternion.RotationYawPitchRoll(
-        (sway * 1.2 + this.gaze.x * 3 + this.dockFacingDeg * 0.45) * DEG - motion.point * 7 * DEG,
-        breath * 0.75 * DEG + lean * DEG,
-        drift * 0.8 * DEG - weightShift * 0.5 * DEG,
+        (sway * 1.2 + this.spineGaze.x * 4.2 + this.dockFacingDeg * 0.45 + musicYaw * 0.55) * DEG -
+          motion.point * 7 * DEG,
+        (breath * 0.75 + lean + this.spineGaze.y * 1.8) * DEG,
+        (drift * 0.8 - weightShift * 0.5 + musicRoll * 0.5) * DEG,
       ),
     );
     rig.setBoneRotation(
       "neck",
       Quaternion.RotationYawPitchRoll(
         (this.gaze.x * 6 + this.dockFacingDeg * 0.25) * DEG,
-        this.gaze.y * 3 * DEG - motion.bow * 6 * DEG,
-        0,
+        (this.gaze.y * 3 - motion.bow * 6 + this.touchSquishDeg * 0.35 + musicNod * 0.35) * DEG,
+        (this.touchSquishDeg * 0.25) * DEG,
       ),
     );
     rig.setBoneRotation(
@@ -1216,16 +1927,18 @@ export class Stage {
         this.gaze.y * 7 * DEG +
           this.lookUp * 6 * DEG * awake -
           breath * 0.5 * DEG -
-          (motion.nod * 9 + listenNod + motion.bow * 14) * DEG -
+          (motion.nod * 9 + listenNod + motion.bow * 14 + musicNod * 0.65) * DEG -
           this.sleep * 20 * DEG +
-          this.startle * 6 * DEG,
+          this.startle * 6 * DEG +
+          this.touchSquishDeg * 0.65 * DEG,
         this.tilt * 9 * DEG * awake +
           this.paralinguistic.headTiltDeg * DEG * awake +
           drift * 1.5 * DEG +
           this.attention * 5 * DEG +
           motion.think * 11 * DEG +
           motion.shrug * 7 * DEG +
-          this.sleep * 6 * DEG,
+          this.sleep * 6 * DEG +
+          (this.touchSquishDeg * 0.4 + musicRoll * 0.3) * DEG,
       ),
     );
 
@@ -1282,10 +1995,52 @@ export class Stage {
       ),
     );
 
-    rig.stepPhysics(dt);
+    this.runStageLayers(dt);
+    rig.stepPhysics(dt, windSample.vector);
+  }
+
+  /** Registers an optional feature-flagged stage layer onto the render loop. */
+  registerLayer(layer: StageLayer): void {
+    this.layers.register(layer);
+    this.stir();
+  }
+
+  /** Unregisters a stage layer by ID. */
+  unregisterLayer(id: string): boolean {
+    return this.layers.unregister(id);
+  }
+
+  private runStageLayers(dtSec: number): void {
+    if (this.layers.list().length === 0) return;
+    this.layers.update({
+      dtSec,
+      elapsedSec: this.clock,
+      mood: this.mood,
+      thinking: this.thinking,
+      listening: this.listening,
+      asleep: this.asleep,
+      voiceLevel: this.voiceLevel,
+      mouthOpen: this.mouthOpen,
+      hasModel: this.rig !== null,
+      setBoneRotation: (bone, quat) => {
+        this.rig?.setBoneRotation(
+          bone as RigBoneKey,
+          new Quaternion(quat[0], quat[1], quat[2], quat[3]),
+        );
+      },
+      setMorphWeight: (name, weight) => {
+        this.rig?.setMorphWeight(name, weight);
+      },
+      applyLighting: (state) => this.applyLightingState(state),
+    });
   }
 
   dispose(): void {
+    if (this.reactionRevertTimer !== null) {
+      window.clearTimeout(this.reactionRevertTimer);
+      this.reactionRevertTimer = null;
+    }
+    this.layers.dispose();
     this.stopWebcamPresence();
     this.disposeRoomScene();
     this.clearModel();

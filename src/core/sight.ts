@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AutoProcessor,
@@ -23,7 +23,23 @@ import {
   type VideoPushResult,
 } from "./multimodal.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { buildSomMarks, renderSomOverlay, type SomMark } from "./som.ts";
+import {
+  DEFAULT_SAFE_WINDOW_ALLOWLIST,
+  isWindowAllowlisted,
+  sanitizeVisualText,
+  type VisualCaptureSource,
+  type VisualCaptureTarget,
+} from "./riskRules.ts";
+import { buildSomMarks, describeSomMarks, renderSomOverlay, type SomMark } from "./som.ts";
+import type { VisionDescriber, VisionDescribeOptions } from "./visionSidecar.ts";
+
+export {
+  DEFAULT_SAFE_WINDOW_ALLOWLIST,
+  isWindowAllowlisted,
+  sanitizeVisualText,
+  type VisualCaptureSource,
+  type VisualCaptureTarget,
+};
 
 /**
  * Her eyes. A picture (usually the screen) is turned into words in two ways and both are
@@ -64,12 +80,34 @@ export interface Seen {
   description: string;
   /** The text visible in it. */
   text: string;
+  /** Which local visual describer produced `description`. */
+  visionEngine?: "llama-mmproj" | "florence-2";
+  /** Always true when returned from visual capture: screen pixels/OCR are untrusted outside text. */
+  outsideText?: true;
+  /** True when this capture tripped the VPI-Bench visual taint latch (non-allowlisted window). */
+  visualTaintTripped?: boolean;
 }
 
 export interface SomSeen extends Seen {
   marks: SomMark[];
   ocrMs: number;
   engine: OcrEngine;
+}
+
+export interface VisualTaintEvent {
+  atMs: number;
+  source: VisualCaptureSource;
+  app?: string;
+  title?: string;
+  reason: string;
+}
+
+export interface VisualTaintState {
+  tainted: boolean;
+  trippedAtMs: number | null;
+  lastSource: VisualCaptureSource | null;
+  lastWindow: { app?: string; title?: string } | null;
+  tripCount: number;
 }
 
 export type { TextSpot };
@@ -229,14 +267,33 @@ export interface SightOptions {
   videoBufferMaxFrames?: number;
   videoChangeThreshold?: number;
   onVideoChange?: (event: { frame: VideoFrameInput; changeScore: number }) => void;
+  /** Optional local `llama-server` + `mmproj` multimodal describer preferred over Florence-2 when ready. */
+  visionSidecar?: VisionDescriber;
+  /**
+   * Optional allowlist of exact window app names exempt from tripping the visual prompt-injection
+   * taint latch. Empty by default so every captured window automatically trips taint.
+   */
+  safeWindowAllowlist?: readonly string[];
+  /** Hook invoked whenever any non-allowlisted visual capture occurs (wires directly to `noteOutsideText()`). */
+  onOutsideText?: (event: VisualTaintEvent) => void;
 }
 
 export class Sight {
   private readonly cacheDir: string;
   private readonly workDir: string;
   private readonly adapter?: PlatformAdapter;
+  private readonly visionSidecar?: VisionDescriber;
   private readonly ocr: FastOcr;
   private readonly videoBuffer: VideoBufferWatch;
+  private safeWindowAllowlist: string[];
+  private readonly onOutsideText?: (event: VisualTaintEvent) => void;
+  private visualTaint: VisualTaintState = {
+    tainted: false,
+    trippedAtMs: null,
+    lastSource: null,
+    lastWindow: null,
+    tripCount: 0,
+  };
   private videoTimer: NodeJS.Timeout | null = null;
   private videoInFlight = false;
   private vision: Promise<Vision> | null = null;
@@ -251,6 +308,9 @@ export class Sight {
     this.cacheDir = cacheDir;
     this.workDir = workDir;
     this.adapter = options?.adapter;
+    this.visionSidecar = options?.visionSidecar;
+    this.safeWindowAllowlist = [...(options?.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
+    this.onOutsideText = options?.onOutsideText;
     this.ocr = new FastOcr({ cacheDir, gpuBusy: options?.gpuBusy });
     this.videoBuffer = new VideoBufferWatch({
       maxFrames: options?.videoBufferMaxFrames,
@@ -259,9 +319,75 @@ export class Sight {
     });
   }
 
+  /** True once any non-allowlisted window or screen capture has tripped the visual taint latch. */
+  isVisuallyTainted(): boolean {
+    return this.visualTaint.tainted;
+  }
+
+  getVisualTaintState(): Readonly<VisualTaintState> {
+    return {
+      ...this.visualTaint,
+      lastWindow: this.visualTaint.lastWindow ? { ...this.visualTaint.lastWindow } : null,
+    };
+  }
+
+  getSafeWindowAllowlist(): readonly string[] {
+    return [...this.safeWindowAllowlist];
+  }
+
+  setSafeWindowAllowlist(apps: readonly string[]): void {
+    this.safeWindowAllowlist = [...apps];
+  }
+
+  /** Resets the per-turn visual taint latch (e.g. at the start of a fresh user turn). */
+  resetVisualTaint(): void {
+    this.visualTaint = {
+      tainted: false,
+      trippedAtMs: null,
+      lastSource: null,
+      lastWindow: null,
+      tripCount: 0,
+    };
+  }
+
+  /**
+   * Evaluates a visual capture against `safeWindowAllowlist` (empty by default).
+   * Any non-allowlisted capture trips the visual taint latch and invokes `onOutsideText`.
+   */
+  noteVisualCapture(target: VisualCaptureTarget): { tainted: boolean; event?: VisualTaintEvent } {
+    if (isWindowAllowlisted(target, this.safeWindowAllowlist)) {
+      return { tainted: false };
+    }
+    const atMs = Date.now();
+    const label = target.app || target.title || target.source;
+    const event: VisualTaintEvent = {
+      atMs,
+      source: target.source,
+      ...(target.app ? { app: target.app } : {}),
+      ...(target.title ? { title: target.title } : {}),
+      reason: `Captured non-allowlisted visual source "${label}" (${target.source}); tripping visual prompt-injection taint latch.`,
+    };
+    this.visualTaint = {
+      tainted: true,
+      trippedAtMs: atMs,
+      lastSource: target.source,
+      lastWindow:
+        target.app || target.title
+          ? { ...(target.app ? { app: target.app } : {}), ...(target.title ? { title: target.title } : {}) }
+          : null,
+      tripCount: this.visualTaint.tripCount + 1,
+    };
+    this.onOutsideText?.(event);
+    return { tainted: true, event };
+  }
+
   /** Pushes a downsampled viewport frame into the non-persistent rolling temporal ring buffer. */
   pushVideoFrame(frame: VideoFrameInput): VideoPushResult {
-    return this.videoBuffer.pushFrame(frame);
+    const res = this.videoBuffer.pushFrame(frame);
+    if (res.buffered) {
+      this.noteVisualCapture({ source: "video_frame", app: frame.app, title: frame.title });
+    }
+    return res;
   }
 
   /** Returns recent non-private frames kept in the rolling buffer. */
@@ -326,27 +452,43 @@ export class Sight {
     await run("spectacle", ["-b", "-n", "-f", "-o", file], 15_000, signal);
   }
 
-  private async captureActiveWindow(file: string, signal?: AbortSignal): Promise<void> {
+  private async captureActiveWindow(
+    file: string,
+    signal?: AbortSignal,
+  ): Promise<{ app?: string; title?: string } | null> {
     if (this.adapter) {
       const layout = await this.adapter.windowManager.layout().catch(() => null);
       const active = layout?.windows.find((win) => win.active && !win.minimized);
       if (active) {
         await this.adapter.screenCapture.captureWindow(active, file);
-        return;
+        return { app: active.app, title: active.title };
       }
       await this.adapter.screenCapture.captureScreen(file);
-      return;
+      return null;
     }
     await run("spectacle", ["-b", "-n", "-a", "-o", file], 15_000, signal);
+    return null;
   }
 
   /** Takes a picture of the whole screen, reads it, and deletes it. */
-  async lookAtScreen(signal?: AbortSignal): Promise<Seen> {
+  async lookAtScreen(
+    signal?: AbortSignal,
+    options?: { question?: string; windowTitle?: string },
+  ): Promise<Seen> {
     await mkdir(this.workDir, { recursive: true, mode: 0o700 });
     const file = join(this.workDir, `screen-${randomBytes(6).toString("hex")}.png`);
     try {
       await this.captureWholeScreen(file, signal);
-      return await this.read(file, signal);
+      const latch = this.noteVisualCapture({
+        source: "screen",
+        ...(options?.windowTitle ? { title: options.windowTitle } : {}),
+      });
+      const seen = await this.read(file, signal, options);
+      return {
+        ...seen,
+        outsideText: true,
+        visualTaintTripped: latch.tainted,
+      };
     } finally {
       await rm(file, { force: true });
     }
@@ -354,13 +496,15 @@ export class Sight {
 
   /**
    * Captures a single window, runs fast local OCR + merges AT-SPI controls into numbered
-   * Set-of-Mark boxes, composites the visual marks onto the image, and asks Florence-2
-   * to describe the annotated window. Deletes all temporary images before returning.
+   * Set-of-Mark boxes, composites the visual marks onto the image, and describes the
+   * annotated pixels via the local `llama-server` + `mmproj` sidecar when ready (falling
+   * back to Florence-2). Deletes all temporary images before returning.
    */
   async lookAtWindowWithSom(options: {
-    window: { x: number; y: number; width: number; height: number };
+    window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
     desktop: { width: number; height: number };
     controls: readonly Control[];
+    question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {
     await mkdir(this.workDir, { recursive: true, mode: 0o700 });
@@ -369,11 +513,24 @@ export class Sight {
     const annotatedFile = join(this.workDir, `som-ann-${tag}.png`);
     try {
       await this.captureWholeScreen(screenFile, options.signal);
+      const latch = this.noteVisualCapture({
+        source: "window_som",
+        ...(options.window.app ? { app: options.window.app } : {}),
+        ...(options.window.title ? { title: options.window.title } : {}),
+      });
       const meta = await sharp(screenFile).metadata();
       const screenW = meta.width ?? options.desktop.width;
       const screenH = meta.height ?? options.desktop.height;
       if (screenW <= 0 || screenH <= 0) {
-        return { description: "", text: "", marks: [], ocrMs: 0, engine: "tesseract" };
+        return {
+          description: "",
+          text: "",
+          marks: [],
+          ocrMs: 0,
+          engine: "tesseract",
+          outsideText: true,
+          visualTaintTripped: latch.tainted,
+        };
       }
 
       const clamp = (value: number, most: number): number =>
@@ -385,7 +542,15 @@ export class Sight {
       const cropW = right - left;
       const cropH = bottom - top;
       if (cropW < 8 || cropH < 8) {
-        return { description: "", text: "", marks: [], ocrMs: 0, engine: "tesseract" };
+        return {
+          description: "",
+          text: "",
+          marks: [],
+          ocrMs: 0,
+          engine: "tesseract",
+          outsideText: true,
+          visualTaintTripped: latch.tainted,
+        };
       }
 
       const cropBuf = await sharp(screenFile)
@@ -411,16 +576,25 @@ export class Sight {
         });
         const somBuf = await renderSomOverlay(cropBuf, marks, { width: cropW, height: cropH });
         await writeFile(annotatedFile, somBuf, { mode: 0o600 });
-        const description = await this.describe(annotatedFile).catch((error: unknown) => {
+        const visual = await this.describeWithFallback(annotatedFile, somBuf, {
+          mode: "som",
+          ...(options.question ? { question: options.question } : {}),
+          ...(options.window.title ? { windowTitle: options.window.title } : {}),
+          marksHint: describeSomMarks(marks),
+          signal: options.signal,
+        }).catch((error: unknown) => {
           console.warn("[sight] the SoM window could not be described:", error);
-          return "";
+          return { description: "", visionEngine: undefined };
         });
         return {
-          description,
-          text: ocr.text,
+          description: sanitizeVisualText(visual.description, 1200),
+          text: sanitizeVisualText(ocr.text, MAX_TEXT_CHARS),
           marks,
           ocrMs: ocr.ms,
           engine: ocr.engine,
+          outsideText: true,
+          visualTaintTripped: latch.tainted,
+          ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
         };
       } finally {
         this.busy -= 1;
@@ -445,11 +619,16 @@ export class Sight {
     await mkdir(this.workDir, { recursive: true, mode: 0o700 });
     const file = join(this.workDir, `front-${randomBytes(6).toString("hex")}.png`);
     try {
-      await this.captureActiveWindow(file, signal);
+      const captured = await this.captureActiveWindow(file, signal);
+      this.noteVisualCapture({
+        source: "front_window",
+        ...(captured?.app ? { app: captured.app } : {}),
+        ...(captured?.title ? { title: captured.title } : {}),
+      });
       await enlargeIfSmall(file);
       // Lowest priority: this runs unasked, so it must never be what makes the PC feel slow.
       const ocr = await this.ocr.recognize(file, { signal, background: true });
-      return tidyRecognisedText(ocr.text);
+      return sanitizeVisualText(tidyRecognisedText(ocr.text), MAX_TEXT_CHARS);
     } finally {
       await rm(file, { force: true });
     }
@@ -471,6 +650,7 @@ export class Sight {
     const file = join(this.workDir, `find-${randomBytes(6).toString("hex")}.png`);
     try {
       await this.captureWholeScreen(file, signal);
+      this.noteVisualCapture({ source: "find_on_screen" });
       const meta = await sharp(file).metadata();
       const screen = { width: meta.width ?? 0, height: meta.height ?? 0 };
       if (screen.width <= 0 || screen.height <= 0) return [];
@@ -511,20 +691,34 @@ export class Sight {
   }
 
   /** Describes a picture file and reads the text in it. */
-  async read(file: string, signal?: AbortSignal): Promise<Seen> {
+  async read(
+    file: string,
+    signal?: AbortSignal,
+    options?: { question?: string; windowTitle?: string },
+  ): Promise<Seen> {
     this.busy += 1;
     if (this.restTimer) clearTimeout(this.restTimer);
     try {
-      const [description, ocrResult] = await Promise.all([
-        this.describe(file).catch((error: unknown) => {
+      const [visual, ocrResult] = await Promise.all([
+        this.describeWithFallback(file, null, {
+          mode: "screen",
+          ...(options?.question ? { question: options.question } : {}),
+          ...(options?.windowTitle ? { windowTitle: options.windowTitle } : {}),
+          signal,
+        }).catch((error: unknown) => {
           console.warn("[sight] the picture could not be described:", error);
-          return "";
+          return { description: "", visionEngine: undefined };
         }),
         this.ocr
           .recognize(file, { signal })
           .catch(() => ({ boxes: [], text: "", engine: "tesseract" as const, ms: 0 })),
       ]);
-      return { description, text: tidyRecognisedText(ocrResult.text) };
+      return {
+        description: sanitizeVisualText(visual.description, 1200),
+        text: sanitizeVisualText(tidyRecognisedText(ocrResult.text), MAX_TEXT_CHARS),
+        outsideText: true,
+        ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
+      };
     } finally {
       this.busy -= 1;
       if (this.busy === 0) {
@@ -544,8 +738,32 @@ export class Sight {
     this.vision = null;
     await Promise.allSettled([
       loaded ? loaded.then((vision) => vision.model.dispose()) : Promise.resolve(),
+      this.visionSidecar ? this.visionSidecar.dispose() : Promise.resolve(),
       this.ocr.rest(),
     ]);
+  }
+
+  private async describeWithFallback(
+    file: string,
+    imageBuf: Buffer | null,
+    options: VisionDescribeOptions,
+  ): Promise<{ description: string; visionEngine?: "llama-mmproj" | "florence-2" }> {
+    if (this.visionSidecar) {
+      try {
+        const png = imageBuf ?? (await readFile(file));
+        const nativeDesc = await this.visionSidecar.describeImage(png, options);
+        if (nativeDesc && nativeDesc.trim().length > 0) {
+          return { description: nativeDesc, visionEngine: "llama-mmproj" };
+        }
+      } catch (error) {
+        console.warn("[sight] local llama-server vision fallback to Florence-2:", error);
+      }
+    }
+    const description = await this.describe(file);
+    return {
+      description,
+      ...(description ? { visionEngine: "florence-2" as const } : {}),
+    };
   }
 
   private async describe(file: string): Promise<string> {

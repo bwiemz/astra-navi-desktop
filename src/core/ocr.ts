@@ -3,9 +3,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import * as ort from "onnxruntime-node";
 import sharp from "sharp";
+import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
  * Fast local OCR for desktop windows and menus.
@@ -27,7 +28,7 @@ export interface OcrBox {
   confidence: number;
 }
 
-export type OcrEngine = "onnx-cuda" | "onnx-cpu" | "tesseract";
+export type OcrEngine = "onnx-cuda" | "onnx-cpu" | "tesseract" | "glm-ocr" | "paddleocr-vl";
 
 export interface OcrResult {
   boxes: OcrBox[];
@@ -809,4 +810,441 @@ export class FastOcr {
 
 export async function ensureOcrDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
+}
+
+// --- GLM-OCR / PaddleOCR-VL Local HTTP & CLI Document OCR Adapter ---------
+
+export type DocumentOcrBackend = "glm-ocr" | "paddleocr-vl";
+
+export interface ExtractedTable {
+  headers: string[];
+  rows: string[][];
+  markdown: string;
+  page?: number;
+}
+
+export interface DocumentOcrPage {
+  page: number;
+  text: string;
+  markdown: string;
+  tables: ExtractedTable[];
+}
+
+export interface DocumentOcrResult {
+  engine: DocumentOcrBackend;
+  text: string;
+  markdown: string;
+  tables: ExtractedTable[];
+  pages: DocumentOcrPage[];
+  ms: number;
+}
+
+export interface DocumentOcrAdapterOptions {
+  backend: DocumentOcrBackend;
+  /** Local loopback/private-LAN HTTP endpoint (e.g. `http://127.0.0.1:8090`). */
+  endpointUrl?: string;
+  /** Local CLI executable path (e.g. `glm-ocr` or `paddleocr`). Executed via `execFile`, `shell: false`. */
+  cliPath?: string;
+  /** Optional extra fixed CLI args (must not contain control/shell metacharacters). */
+  cliExtraArgs?: readonly string[];
+  model?: string;
+  authToken?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  /** Injectable CLI runner for deterministic unit testing. */
+  execCli?: (program: string, args: readonly string[], signal?: AbortSignal) => Promise<string>;
+}
+
+function assertSafeOcrEndpoint(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid document OCR endpoint URL "${rawUrl}".`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported document OCR scheme "${parsed.protocol}".`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Document OCR endpoint URL must not embed credentials.");
+  }
+  if (!isPrivateLanHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing non-LAN document OCR endpoint host "${parsed.hostname}"; scanned documents must stay local or on private LAN.`,
+    );
+  }
+  return parsed;
+}
+
+function hasUnsafeCliChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return /[;&|`$<>]/.test(value);
+}
+
+/** Converts simple HTML `<table>...</table>` fragments (common in PaddleOCR-VL output) into GFM Markdown tables. */
+export function htmlTableToMarkdown(html: string): string {
+  const rowMatches = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi);
+  if (!rowMatches || rowMatches.length === 0) return "";
+  const parsedRows: string[][] = [];
+  for (const rowHtml of rowMatches) {
+    const cells = rowHtml.match(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]>/gi) ?? [];
+    const values = cells.map((cell) =>
+      cell
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&nbsp;/g, " ")
+        .replace(/\|/g, "\\|")
+        .replace(/\s+/g, " ")
+        .trim(),
+    );
+    if (values.length > 0) parsedRows.push(values);
+  }
+  if (parsedRows.length === 0) return "";
+  const colCount = Math.max(...parsedRows.map((r) => r.length));
+  const normalize = (row: string[]): string[] =>
+    Array.from({ length: colCount }, (_, i) => row[i] ?? "");
+  const header = normalize(parsedRows[0] ?? []);
+  const sep = header.map(() => "---");
+  const body = parsedRows.slice(1).map(normalize);
+  return [
+    `| ${header.join(" | ")} |`,
+    `| ${sep.join(" | ")} |`,
+    ...body.map((r) => `| ${r.join(" | ")} |`),
+  ].join("\n");
+}
+
+function splitMarkdownRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").trim());
+}
+
+/** Extracts structured Markdown (and embedded HTML) tables from GLM-OCR / PaddleOCR-VL output. */
+export function parseMarkdownTables(markdown: string, page?: number): ExtractedTable[] {
+  const normalized = markdown.replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (tableHtml) => {
+    const converted = htmlTableToMarkdown(tableHtml);
+    return converted ? `\n${converted}\n` : "";
+  });
+
+  const lines = normalized.split(/\r?\n/);
+  const tables: ExtractedTable[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const headerLine = lines[i] ?? "";
+    const sepLine = lines[i + 1] ?? "";
+    if (
+      headerLine.includes("|") &&
+      /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(sepLine)
+    ) {
+      const headers = splitMarkdownRow(headerLine);
+      const blockLines = [headerLine.trim(), sepLine.trim()];
+      const rows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length) {
+        const rowLine = lines[j] ?? "";
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        const cells = splitMarkdownRow(rowLine);
+        if (cells.length === 0) break;
+        rows.push(
+          Array.from({ length: headers.length }, (_, idx) => cells[idx] ?? ""),
+        );
+        blockLines.push(rowLine.trim());
+        j += 1;
+      }
+      if (headers.length >= 2) {
+        tables.push({
+          headers,
+          rows,
+          markdown: blockLines.join("\n"),
+          ...(page !== undefined ? { page } : {}),
+        });
+      }
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return tables;
+}
+
+function inferDocumentMimeType(inputPath: string): string {
+  const ext = extname(inputPath).toLowerCase();
+  if (ext === ".pdf") return "application/pdf";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".tif" || ext === ".tiff") return "image/tiff";
+  return "image/png";
+}
+
+function stripMarkdownToPlainText(markdown: string): string {
+  return markdown
+    .replace(/<[^>]+>/g, " ")
+    .replace(/^[#>*\s]+/gm, "")
+    .replace(/\|/g, " ")
+    .replace(/-{3,}/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Local HTTP / CLI adapter for high-accuracy structured document & table OCR
+ * supporting **GLM-OCR** and **PaddleOCR-VL** on scanned PDFs, invoices, and tables.
+ */
+export class DocumentOcrAdapter {
+  readonly backend: DocumentOcrBackend;
+  private readonly endpointUrl: URL | null;
+  private readonly cliPath: string | null;
+  private readonly cliExtraArgs: readonly string[];
+  private readonly model: string;
+  private readonly authToken?: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly execCli: (
+    program: string,
+    args: readonly string[],
+    signal?: AbortSignal,
+  ) => Promise<string>;
+
+  constructor(options: DocumentOcrAdapterOptions) {
+    this.backend = options.backend;
+    this.endpointUrl = options.endpointUrl ? assertSafeOcrEndpoint(options.endpointUrl) : null;
+    if (options.cliPath) {
+      const cleanCli = options.cliPath.trim();
+      if (!cleanCli || hasUnsafeCliChars(cleanCli)) {
+        throw new Error(`Unsafe document OCR CLI path "${options.cliPath}".`);
+      }
+      this.cliPath = cleanCli;
+    } else {
+      this.cliPath = null;
+    }
+    this.cliExtraArgs = (options.cliExtraArgs ?? []).map((arg) => {
+      if (hasUnsafeCliChars(arg)) {
+        throw new Error(`Unsafe document OCR CLI argument "${arg}".`);
+      }
+      return arg;
+    });
+    if (!this.endpointUrl && !this.cliPath) {
+      throw new Error(
+        `DocumentOcrAdapter (${options.backend}) requires either a local endpointUrl or a cliPath.`,
+      );
+    }
+    this.model =
+      options.model ?? (options.backend === "glm-ocr" ? "glm-ocr" : "paddleocr-vl-0.9b");
+    this.authToken = options.authToken;
+    this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 60_000);
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.execCli =
+      options.execCli ??
+      ((program, args, signal) => runCommand(program, args, this.timeoutMs, signal));
+  }
+
+  /** Builds fixed argv for local GLM-OCR / PaddleOCR-VL CLI execution (`shell: false`). */
+  buildCliArgs(filePath: string): string[] {
+    if (this.backend === "glm-ocr") {
+      return [
+        "parse",
+        "--input",
+        filePath,
+        "--format",
+        "markdown",
+        "--tables",
+        ...this.cliExtraArgs,
+      ];
+    }
+    return [
+      "doc_parser",
+      "--input",
+      filePath,
+      "--output_format",
+      "markdown",
+      "--use_table_recognition",
+      "true",
+      ...this.cliExtraArgs,
+    ];
+  }
+
+  async recognizeDocument(
+    input: string | Buffer,
+    options: { mimeType?: string; prompt?: string; page?: number; signal?: AbortSignal } = {},
+  ): Promise<DocumentOcrResult> {
+    const startMs = Date.now();
+    if (this.endpointUrl) {
+      return this.recognizeViaHttp(input, options, startMs);
+    }
+    return this.recognizeViaCli(input, options, startMs);
+  }
+
+  private async recognizeViaHttp(
+    input: string | Buffer,
+    options: { mimeType?: string; prompt?: string; page?: number; signal?: AbortSignal },
+    startMs: number,
+  ): Promise<DocumentOcrResult> {
+    if (!this.endpointUrl) {
+      throw new Error("DocumentOcrAdapter HTTP endpoint is not configured.");
+    }
+    const bytes = typeof input === "string" ? await readFile(input) : input;
+    const mimeType =
+      options.mimeType ?? (typeof input === "string" ? inferDocumentMimeType(input) : "image/png");
+    const base64 = bytes.toString("base64");
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
+
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
+    const endpointPath =
+      this.backend === "glm-ocr" ? "/v1/chat/completions" : "/v1/ocr/document";
+    const url = new URL(endpointPath, this.endpointUrl);
+    const body =
+      this.backend === "glm-ocr"
+        ? {
+            model: this.model,
+            temperature: 0,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text:
+                      options.prompt ??
+                      "Parse this scanned document page into clean Markdown, preserving all tables faithfully.",
+                  },
+                  {
+                    type: "image_url",
+                    image_url: { url: `data:${mimeType};base64,${base64}` },
+                  },
+                ],
+              },
+            ],
+          }
+        : {
+            model: this.model,
+            mime_type: mimeType,
+            document_base64: base64,
+            extract_tables: true,
+            output_format: "markdown",
+          };
+
+    const res = await this.fetchImpl(url.toString(), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`${this.backend} HTTP OCR failed with status ${res.status}.`);
+    }
+
+    const payload = (await res.json()) as {
+      markdown?: string;
+      text?: string;
+      pages?: { page?: number; markdown?: string; text?: string }[];
+      choices?: { message?: { content?: string } }[];
+    };
+
+    const rawPages: DocumentOcrPage[] = [];
+    if (Array.isArray(payload.pages) && payload.pages.length > 0) {
+      payload.pages.forEach((p, idx) => {
+        const pageNum = p.page ?? idx + 1;
+        const md = (p.markdown ?? p.text ?? "").trim();
+        const tables = parseMarkdownTables(md, pageNum);
+        rawPages.push({
+          page: pageNum,
+          markdown: md,
+          text: (p.text ?? stripMarkdownToPlainText(md)).trim(),
+          tables,
+        });
+      });
+    } else {
+      const md = (
+        payload.markdown ??
+        payload.choices?.[0]?.message?.content ??
+        payload.text ??
+        ""
+      ).trim();
+      const pageNum = options.page ?? 1;
+      const tables = parseMarkdownTables(md, pageNum);
+      rawPages.push({
+        page: pageNum,
+        markdown: md,
+        text: (payload.text ?? stripMarkdownToPlainText(md)).trim(),
+        tables,
+      });
+    }
+
+    const markdown = rawPages.map((p) => p.markdown).filter(Boolean).join("\n\n---\n\n");
+    const text = rawPages.map((p) => p.text).filter(Boolean).join("\n\n");
+    const tables = rawPages.flatMap((p) => p.tables);
+
+    return {
+      engine: this.backend,
+      text,
+      markdown,
+      tables,
+      pages: rawPages,
+      ms: Math.max(0, Date.now() - startMs),
+    };
+  }
+
+  private async recognizeViaCli(
+    input: string | Buffer,
+    options: { mimeType?: string; page?: number; signal?: AbortSignal },
+    startMs: number,
+  ): Promise<DocumentOcrResult> {
+    if (!this.cliPath) {
+      throw new Error("DocumentOcrAdapter CLI path is not configured.");
+    }
+    let filePath: string;
+    let tempFile: string | null = null;
+    if (typeof input === "string") {
+      filePath = input;
+    } else {
+      const ext = options.mimeType === "application/pdf" ? ".pdf" : ".png";
+      tempFile = join(tmpdir(), `astra-doc-ocr-${randomBytes(6).toString("hex")}${ext}`);
+      await writeFile(tempFile, input, { mode: 0o600 });
+      filePath = tempFile;
+    }
+
+    try {
+      const stdout = await this.execCli(this.cliPath, this.buildCliArgs(filePath), options.signal);
+      const trimmed = stdout.trim();
+      let markdown = trimmed;
+      let plainText = stripMarkdownToPlainText(trimmed);
+
+      // Support JSON-formatted CLI responses from PaddleOCR-VL / GLM-OCR wrappers as well as raw Markdown.
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed) as { markdown?: string; text?: string };
+          if (typeof parsed.markdown === "string") markdown = parsed.markdown.trim();
+          if (typeof parsed.text === "string") plainText = parsed.text.trim();
+          else plainText = stripMarkdownToPlainText(markdown);
+        } catch {
+          // Treat stdout as Markdown directly.
+        }
+      }
+
+      const pageNum = options.page ?? 1;
+      const tables = parseMarkdownTables(markdown, pageNum);
+      return {
+        engine: this.backend,
+        text: plainText,
+        markdown,
+        tables,
+        pages: [{ page: pageNum, text: plainText, markdown, tables }],
+        ms: Math.max(0, Date.now() - startMs),
+      };
+    } finally {
+      if (tempFile) {
+        await rm(tempFile, { force: true }).catch(() => undefined);
+      }
+    }
+  }
 }

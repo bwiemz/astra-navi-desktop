@@ -1,6 +1,11 @@
 import sharp from "sharp";
 import type { Control } from "./hands.ts";
 import type { OcrBox } from "./ocr.ts";
+import {
+  DEFAULT_SAFE_WINDOW_ALLOWLIST,
+  isWindowAllowlisted,
+  sanitizeVisualText,
+} from "./riskRules.ts";
 
 /**
  * Set-of-Mark (SoM) visual grounding: merges visible AT-SPI controls and cropped-window
@@ -31,11 +36,51 @@ export interface SomMark {
 }
 
 export interface BuildSomOptions {
-  window: { x: number; y: number; width: number; height: number };
+  window: { x: number; y: number; width: number; height: number; app?: string; title?: string };
   desktop: { width: number; height: number };
   controls: readonly Control[];
   ocrBoxes: readonly OcrBox[];
   maxMarks?: number;
+  /** Optional safe window allowlist (empty by default). */
+  safeWindowAllowlist?: readonly string[];
+  /** Optional hook triggered when building SoM marks for a non-allowlisted window. */
+  onOutsideText?: (info: { source: "window_som"; app?: string; title?: string }) => void;
+}
+
+export interface SomCaptureTaintResult {
+  tainted: boolean;
+  outsideText: true;
+}
+
+/**
+ * Evaluates a Set-of-Mark window capture against the safe window allowlist (empty by default)
+ * and trips `onOutsideText` whenever the captured window is not explicitly allowlisted.
+ */
+export function evaluateSomWindowTaint(
+  window: { app?: string; title?: string } | undefined,
+  safeWindowAllowlist: readonly string[] = DEFAULT_SAFE_WINDOW_ALLOWLIST,
+  onOutsideText?: (info: { source: "window_som"; app?: string; title?: string }) => void,
+): SomCaptureTaintResult {
+  const allowlisted = isWindowAllowlisted(
+    {
+      source: "window_som",
+      ...(window?.app ? { app: window.app } : {}),
+      ...(window?.title ? { title: window.title } : {}),
+    },
+    safeWindowAllowlist,
+  );
+  if (!allowlisted) {
+    onOutsideText?.({
+      source: "window_som",
+      ...(window?.app ? { app: window.app } : {}),
+      ...(window?.title ? { title: window.title } : {}),
+    });
+  }
+  return { tainted: !allowlisted, outsideText: true };
+}
+
+function sanitizeSomLabel(raw: string, maxChars: number): string {
+  return sanitizeVisualText(raw, maxChars).replace(/\s+/g, " ").trim();
 }
 
 interface CandidateMark {
@@ -75,6 +120,9 @@ function pointInside(px: number, py: number, box: SomBox): boolean {
 /** Merges AT-SPI controls and window-relative OCR boxes into numbered Set-of-Mark targets. */
 export function buildSomMarks(options: BuildSomOptions): SomMark[] {
   const { window: win, desktop, controls, ocrBoxes } = options;
+  if (options.onOutsideText) {
+    evaluateSomWindowTaint(win, options.safeWindowAllowlist, options.onOutsideText);
+  }
   const maxMarks = Math.max(1, options.maxMarks ?? 60);
   if (win.width <= 0 || win.height <= 0 || desktop.width <= 0 || desktop.height <= 0) return [];
 
@@ -83,7 +131,7 @@ export function buildSomMarks(options: BuildSomOptions): SomMark[] {
 
   for (const control of controls) {
     if (control.hidden || !control.rect) continue;
-    const label = control.name.trim();
+    const label = sanitizeSomLabel(control.name, 100);
     if (!label && !control.kind.includes("field")) continue;
     const relLeft = clamp(control.rect.x - win.x, 0, win.width);
     const relTop = clamp(control.rect.y - win.y, 0, win.height);
@@ -106,7 +154,7 @@ export function buildSomMarks(options: BuildSomOptions): SomMark[] {
   }
 
   for (const ocr of ocrBoxes) {
-    const label = ocr.text.trim();
+    const label = sanitizeSomLabel(ocr.text, 100);
     if (!label) continue;
     const relLeft = clamp(ocr.left, 0, win.width);
     const relTop = clamp(ocr.top, 0, win.height);
@@ -126,7 +174,7 @@ export function buildSomMarks(options: BuildSomOptions): SomMark[] {
       source: "ocr",
       kind: "text",
       label,
-      near: ocr.near.trim() || label,
+      near: sanitizeSomLabel(ocr.near, 120) || label,
       box,
     });
   }

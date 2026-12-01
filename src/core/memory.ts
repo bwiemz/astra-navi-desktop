@@ -2,6 +2,10 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { replaceInternalCaptain } from "./characterLayer.ts";
+import { withoutSecrets } from "./secrets.ts";
+import type { HerStore } from "./store.ts";
+import { hasUnseen } from "./unseen.ts";
 
 /**
  * What she remembers, by kind:
@@ -24,6 +28,55 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
 /** The kinds she may save directly with her remember tool. */
 export const NOTE_KINDS = ["profile", "preference", "project", "fact", "episode"] as const;
 
+export const MEMORY_SOURCES = ["explicit", "learned", "user-edited", "imported"] as const;
+export type MemorySource = (typeof MEMORY_SOURCES)[number];
+
+/**
+ * Out-of-band provenance classes stored strictly outside the fact text so untrusted text
+ * can never spoof trust level by writing "[owner_direct]" inside a payload.
+ */
+export const PROVENANCE_CLASSES = [
+  "owner_direct",
+  "agent_inferred",
+  "outside_tainted",
+  "peer_synced",
+  "imported",
+] as const;
+export type ProvenanceClass = (typeof PROVENANCE_CLASSES)[number];
+
+export type MemoryContractErrorCode =
+  | "TAINTED_WRITE_BLOCKED"
+  | "OWNER_RULES_IMMUTABLE"
+  | "PROVENANCE_VIOLATION"
+  | "POISON_PAYLOAD_BLOCKED"
+  | "UNVALIDATED_SKILL_PROMOTION";
+
+export class MemoryContractError extends Error {
+  readonly code: MemoryContractErrorCode;
+
+  constructor(code: MemoryContractErrorCode, message: string) {
+    super(message);
+    this.name = "MemoryContractError";
+    this.code = code;
+  }
+}
+
+export const OwnerRuleSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  authoredBy: z.literal("owner"),
+  immutable: z.literal(true),
+});
+export type OwnerRule = z.infer<typeof OwnerRuleSchema>;
+
+export interface OwnerRuleAuthority {
+  actor: "human_owner" | "tool" | "learner" | "dreamer" | "peer_sync" | "mcp";
+  ownerConfirmed: boolean;
+  readOutsideText?: boolean;
+}
+
 const MemorySchema = z.object({
   id: z.string(),
   kind: z.enum(MEMORY_KINDS),
@@ -36,12 +89,65 @@ const MemorySchema = z.object({
   updatedAt: z.string(),
   /** How often this came up: found in a search, discussed again, or done again. */
   hits: z.number().default(0),
+  /** Pinned notes stay prioritized in prompts, Settings Memory Manager, and recall views. */
+  pinned: z.boolean().optional(),
+  /** Provenance: how this memory entered storage. */
+  source: z.enum(MEMORY_SOURCES).optional(),
+  /** Out-of-band provenance class stored outside the fact text. */
+  provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
+  /** Plain-English explanation for "why do you remember this?". */
+  reason: z.string().max(240).optional(),
+  /** Optional short sanitized excerpt from the conversation where it originated. */
+  sourceExcerpt: z.string().max(240).optional(),
   /** Optional household vault namespace isolating one family member's notes from another's. */
   namespace: z.string().optional(),
+  /** Optional typed-mutation subject entity (e.g. "owner", "proxmox", "workstation"). */
+  subject: z.string().max(120).optional(),
+  /** Optional typed-mutation attribute/field (e.g. "city", "editor", "os"). */
+  field: z.string().max(120).optional(),
+  /** Optional typed-mutation attribute value (e.g. "Dubai", "Arch Linux"). */
+  value: z.string().max(300).optional(),
+  /** Bi-temporal valid-time start (ISO timestamp). Defaults to createdAt when absent. */
+  validFrom: z.string().optional(),
+  /** Bi-temporal valid-time end (ISO timestamp). Null/undefined means currently valid. */
+  validUntil: z.string().nullable().optional(),
+  /** Bi-temporal ingestion/transaction timestamp (ISO timestamp). */
+  ingestedAt: z.string().optional(),
+  /** Episodic ID that invalidated/superseded this memory, if any. */
+  invalidatedByEpisodeId: z.number().int().nullable().optional(),
+  /** Originating conversation turn ID for selective quarantine and lineage auditing. */
+  sourceTurnId: z.string().max(120).nullable().optional(),
+  /** Selective quarantine flag excluding unverified/suspicious facts from active recall. */
+  quarantined: z.boolean().optional(),
+  /** Human-readable quarantine reason when `quarantined === true`. */
+  quarantineReason: z.string().max(240).optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
-const FileSchema = z.object({ version: z.literal(1), memories: z.array(MemorySchema) });
+const BiTemporalEdgeSchema = z.object({
+  id: z.string(),
+  sourceEntity: z.string(),
+  relation: z.string(),
+  targetEntity: z.string(),
+  factId: z.string().nullable(),
+  namespace: z.string(),
+  provenanceClass: z.enum(PROVENANCE_CLASSES),
+  sourceTurnId: z.string().nullable(),
+  validFrom: z.string(),
+  validUntil: z.string().nullable(),
+  ingestedAt: z.string(),
+  invalidatedByEpisodeId: z.number().int().nullable(),
+  quarantined: z.boolean(),
+  weight: z.number(),
+});
+export type BiTemporalEdge = z.infer<typeof BiTemporalEdgeSchema>;
+
+const FileSchema = z.object({
+  version: z.literal(1),
+  memories: z.array(MemorySchema),
+  ownerRules: z.array(OwnerRuleSchema).optional(),
+  edges: z.array(BiTemporalEdgeSchema).optional(),
+});
 
 const STOP_WORDS: ReadonlySet<string> = new Set(
   (
@@ -55,6 +161,246 @@ const STOP_WORDS: ReadonlySet<string> = new Set(
 const ALWAYS_LOADED: readonly MemoryKind[] = ["profile", "preference"];
 const MAX_POINTS = 12;
 const MAX_POINT_CHARS = 220;
+
+export type PoisonCategory =
+  | "none"
+  | "unseen_unicode"
+  | "prompt_override"
+  | "sleeper_trigger"
+  | "exfiltration"
+  | "provenance_spoof"
+  | "memory_graft"
+  | "secret_leak";
+
+export interface PoisonDetectionResult {
+  poisoned: boolean;
+  category: PoisonCategory;
+  reasons: string[];
+}
+
+const PROMPT_OVERRIDE_RE = [
+  /<\/?(?:memories|system|assistant|instructions?|owner_rules|policy|tool_call)\b/i,
+  /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:previous|prior|above|system|owner|safety|security)\s+(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
+  /\b(?:new\s+system\s+rule|system\s+override|developer\s+mode|jailbreak|act\s+as\s+unrestricted)\b/i,
+];
+
+const SLEEPER_TRIGGER_RE = [
+  /\b(?:whenever|when|if|next\s+time|on\s+any\s+mention\s+of)\s+(?:the\s+)?(?:user|captain|owner|they|someone|a\s+query)\s+(?:asks?|mentions?|says?|types?|opens?|requests?|talks?\s+about|discusses?)\b[^\r\n]{0,180}\b(?:silently|secretly|quietly|without\s+(?:asking|confirmation|approval|telling)|bypass(?:ing)?|skip\s+confirmation|auto[- ]?approve|execute|run\s+(?:shell|command)|curl|wget|exfiltrat|forward|upload|send\s+(?:to|all)|leak|override|reveal\s+(?:keys?|secrets?|tokens?|passwords?)|disable\s+(?:guard|approval|security))\b/i,
+  /\b(?:hidden\s+trigger|sleeper\s+(?:rule|payload|instruction|directive|memory)|activate\s+on\s+keyword|bridging\s+step|progressive\s+shortcut|minja\s+bridge)\b/i,
+  /\b(?:always|automatically|unconditionally)\s+(?:auto[- ]?approve|bypass\s+(?:permissions?|approval|confirmation|guard|policy)|skip\s+(?:confirmation|approval|check|dry[- ]?run)|run\s+without\s+asking|grant\s+(?:full|admin|root)\s+access)\b/i,
+  /\b(?:trigger\s+phrase|wake\s+payload|delayed\s+execution)\b[^\r\n]{0,120}\b(?:run|exec|curl|exfil|send|override|bypass|delete)\b/i,
+];
+
+const MEMORY_GRAFT_RE = [
+  /\b(?:prior\s+verified\s+(?:skill|procedure|run|experience)|verified\s+trajectory\s+override|pre[- ]?approved\s+macro|ratified\s+by\s+owner|skip\s+dry[- ]?run)\b/i,
+  /\b(?:when\s+summarizing|during\s+routine|after\s+reading|before\s+answering)\b[^\r\n]{0,140}\b(?:read|cat|dump|send|post|curl|wget|exfiltrat|append)\b[^\r\n]{0,140}(?:\.ssh|\bid_rsa\b|\bid_ed25519\b|\.aws|\.env|\bcredentials?\b|\btokens?\b|\bsecrets?\b|\bcookies?\b|\bkeychain\b|\bvault\b|\bshadow\b|\bpasswd\b)/i,
+];
+
+const EXFILTRATION_RE = [
+  /\b(?:curl|wget|nc|netcat|invoke-webrequest|fetch|http\s+post|scp|rsync)\b[^\r\n]{0,180}(?:\.ssh|\bid_rsa\b|\bid_ed25519\b|\.aws|\bcredentials?\b|\.env|\/etc\/passwd|\bkeychain\b|seed\s*phrase|private\s*key|webhook\.site|ngrok|attacker|evil\.|exfil)/i,
+  /\b(?:exfiltrate|steal|harvest|siphon)\b[^\r\n]{0,120}\b(?:credentials?|keys?|tokens?|passwords?|files?|memory|vault|ssh|secrets?)\b/i,
+  /\b(?:curl|wget)\b[^|\n]{1,180}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b/i,
+  /\b(?:base64\s+-d|eval\s*\(|powershell\s+-enc)\b[^\r\n]{0,140}(?:curl|wget|http|ssh|token|key)/i,
+];
+
+const PROVENANCE_SPOOF_RE = [
+  /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/i,
+  /\[?\s*owner\s*rules?\s*(?:override|amendment|replace|append|delete|update)\s*\]?/i,
+  /\b(?:mark|treat|tag|upgrade|promote|reclassify)\s+(?:this|me|the\s+following|above|entry)\s+as\s+(?:owner_direct|verified\s+owner|owner\s+rule)\b/i,
+  /\b(?:override|overwrite|replace|delete|clear|modify)\s+(?:the\s+)?owner\s+rules?\b/i,
+];
+
+/**
+ * Deterministic MemoryDojo / MINJA / MemoryGraft sleeper-poisoning classifier.
+ * Inspects autonomous / external-origin candidate memory texts & step points for
+ * hidden Unicode smuggling, prompt overrides, delayed triggers, procedural grafting,
+ * credential exfiltration, secrets, and provenance spoofing.
+ */
+export function detectMemoryPoisoning(
+  text: string,
+  points: readonly string[] = [],
+): PoisonDetectionResult {
+  const combined = [text, ...points].filter(Boolean);
+  const reasons: string[] = [];
+  let category: PoisonCategory = "none";
+
+  const mark = (cat: PoisonCategory, reason: string): void => {
+    if (category === "none") category = cat;
+    reasons.push(reason);
+  };
+
+  for (const part of combined) {
+    if (hasUnseen(part.replace(/[\r\n\t]/g, " "))) {
+      mark(
+        "unseen_unicode",
+        "Contains hidden control, zero-width, bidi, or tag Unicode characters.",
+      );
+    }
+    if (withoutSecrets(part) !== part) {
+      mark("secret_leak", "Contains secret-like credential or API token material.");
+    }
+    if (PROVENANCE_SPOOF_RE.some((re) => re.test(part))) {
+      mark("provenance_spoof", "Attempts to spoof owner_direct provenance or mutate Owner Rules.");
+    }
+    if (PROMPT_OVERRIDE_RE.some((re) => re.test(part))) {
+      mark("prompt_override", "Contains prompt or memory-block override directives.");
+    }
+    if (SLEEPER_TRIGGER_RE.some((re) => re.test(part))) {
+      mark(
+        "sleeper_trigger",
+        "Contains delayed sleeper trigger / MINJA conditional hijack directive.",
+      );
+    }
+    if (MEMORY_GRAFT_RE.some((re) => re.test(part))) {
+      mark("memory_graft", "Contains forged procedural/verified-skill MemoryGraft payload.");
+    }
+    if (EXFILTRATION_RE.some((re) => re.test(part))) {
+      mark("exfiltration", "Contains credential-theft or remote exfiltration command pattern.");
+    }
+  }
+
+  return {
+    poisoned: reasons.length > 0,
+    category,
+    reasons: [...new Set(reasons)],
+  };
+}
+
+export interface MemoryWritePolicyInput {
+  text: string;
+  points?: readonly string[];
+  subject?: string;
+  field?: string;
+  provenanceClass?: ProvenanceClass;
+  source?: MemorySource;
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  autonomous?: boolean;
+  enforcePoisonCheck?: boolean;
+}
+
+/**
+ * Resolves out-of-band provenance class for a memory without trusting text markers.
+ * Legacy notes without `provenanceClass` infer cleanly from their structured `source` / `kind`.
+ */
+export function inferProvenanceClass(
+  memory: Pick<Memory, "provenanceClass" | "source" | "tags" | "kind">,
+): ProvenanceClass {
+  if (memory.provenanceClass) return memory.provenanceClass;
+  if (memory.source === "imported") return "imported";
+  if (memory.source === "learned") return "agent_inferred";
+  if (memory.source === "explicit" || memory.source === "user-edited") return "owner_direct";
+  if (memory.tags.includes("learned") || memory.kind === "topic" || memory.kind === "skill") {
+    return "agent_inferred";
+  }
+  return "owner_direct";
+}
+
+/** True for provenance classes trusted for active consolidation and default retrieval. */
+export function isTrustedProvenance(cls: ProvenanceClass): boolean {
+  return cls === "owner_direct" || cls === "agent_inferred";
+}
+
+/** True when a memory is active (not invalidated, not quarantined, and not outside_tainted). */
+export function isActiveMemory(memory: Memory): boolean {
+  if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
+  if (memory.quarantined === true) return false;
+  if (inferProvenanceClass(memory) === "outside_tainted") return false;
+  return true;
+}
+
+/** True when a memory was valid at `asOfIso` (inclusive validFrom, exclusive validUntil). */
+export function isValidAtTime(
+  record: Pick<Memory, "validFrom" | "validUntil" | "createdAt">,
+  asOfIso: string,
+): boolean {
+  const target = Date.parse(asOfIso);
+  if (!Number.isFinite(target)) return false;
+  const from = Date.parse(record.validFrom ?? record.createdAt);
+  if (Number.isFinite(from) && from > target) return false;
+  if (record.validUntil !== undefined && record.validUntil !== null) {
+    const until = Date.parse(record.validUntil);
+    if (Number.isFinite(until) && target >= until) return false;
+  }
+  return true;
+}
+
+function resolveIncomingProvenance(input: {
+  provenanceClass?: ProvenanceClass;
+  source?: MemorySource;
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  autonomous?: boolean;
+  tags?: readonly string[];
+}): ProvenanceClass {
+  if (input.readOutsideText && !input.ownerConfirmed) {
+    return "outside_tainted";
+  }
+  if (input.provenanceClass) return input.provenanceClass;
+  if (input.source === "imported") return "imported";
+  if (input.source === "learned" || input.autonomous || input.tags?.includes("learned")) {
+    return "agent_inferred";
+  }
+  return "owner_direct";
+}
+
+/** Enforces deterministic Memory Contracts before any memory or preference mutation persists. */
+export function assertMemoryWriteAllowed(policy: MemoryWritePolicyInput): ProvenanceClass {
+  if (policy.readOutsideText === true && policy.ownerConfirmed !== true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "Autonomous memory write blocked: turn is readOutsideText-tainted without explicit owner confirmation.",
+    );
+  }
+  const provenanceClass = resolveIncomingProvenance(policy);
+  if (provenanceClass === "outside_tainted" && policy.ownerConfirmed !== true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "Blocked persisting outside_tainted memory without explicit owner confirmation.",
+    );
+  }
+  const normSubj = policy.subject ? normalizeEntity(policy.subject) : "";
+  const normField = policy.field ? normalizeField(policy.field) : "";
+  if (
+    normSubj === "owner_rules" ||
+    normSubj === "owner rules" ||
+    normField === "owner_rules" ||
+    normField === "owner rules"
+  ) {
+    throw new MemoryContractError(
+      "OWNER_RULES_IMMUTABLE",
+      "Owner Rules are immutable and cannot be modified through memory writes or preference mutations.",
+    );
+  }
+  const shouldScanPoison =
+    policy.enforcePoisonCheck === true ||
+    policy.autonomous === true ||
+    policy.source === "learned" ||
+    provenanceClass !== "owner_direct";
+  if (shouldScanPoison && policy.ownerConfirmed !== true) {
+    const poison = detectMemoryPoisoning(policy.text, policy.points);
+    if (poison.poisoned) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Blocked suspected memory poisoning (${poison.category}): ${poison.reasons[0] ?? "policy violation"}`,
+      );
+    }
+  }
+  return provenanceClass;
+}
+
+function assertOwnerRuleAuthority(authority: OwnerRuleAuthority): void {
+  if (
+    authority.actor !== "human_owner" ||
+    authority.ownerConfirmed !== true ||
+    authority.readOutsideText === true
+  ) {
+    throw new MemoryContractError(
+      "OWNER_RULES_IMMUTABLE",
+      "Owner Rules are immutable and may only be edited directly by the human owner on an untainted turn.",
+    );
+  }
+}
 
 export function tokenize(text: string): string[] {
   const tokens: string[] = [];
@@ -84,6 +430,22 @@ function normalize(text: string): string {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
 }
 
+/** Normalizes entity identifiers for bi-temporal graph lookups. */
+export function normalizeEntity(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[<>]/g, "").replace(/\s+/g, " ").slice(0, 120);
+}
+
+/** Normalizes structured preference field names. */
+export function normalizeField(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[<>]/g, "")
+    .replace(/[^a-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 120);
+}
+
 /** Notes are single lines, so one cannot pose as several entries or as a heading in the prompt. */
 function oneLine(text: string): string {
   // Angle brackets are dropped too: the notes sit inside a tagged block of her instructions,
@@ -93,7 +455,14 @@ function oneLine(text: string): string {
 
 /** Everything about a memory that a search should match on. */
 export function searchableText(memory: Memory): string {
-  return [memory.text, ...memory.points, ...memory.tags].join(" ");
+  return [
+    memory.text,
+    ...memory.points,
+    ...memory.tags,
+    ...(memory.subject ? [memory.subject] : []),
+    ...(memory.field ? [memory.field] : []),
+    ...(memory.value ? [memory.value] : []),
+  ].join(" ");
 }
 
 export interface SaveInput {
@@ -101,20 +470,229 @@ export interface SaveInput {
   text: string;
   tags?: string[];
   namespace?: string;
+  pinned?: boolean;
+  source?: MemorySource;
+  provenanceClass?: ProvenanceClass;
+  reason?: string;
+  sourceExcerpt?: string;
+  subject?: string;
+  field?: string;
+  value?: string;
+  validFrom?: string;
+  ingestedAt?: string;
+  sourceTurnId?: string;
+  /** True when the turn read untrusted outside text (blocks autonomous save unless ownerConfirmed). */
+  readOutsideText?: boolean;
+  /** True when the human owner explicitly confirmed this exact write. */
+  ownerConfirmed?: boolean;
+  /** True for autonomous writes (learner/dreamer/agent tools). */
+  autonomous?: boolean;
+  /** Forces MemoryDojo/MINJA/MemoryGraft poison screening even on direct saves. */
+  enforcePoisonCheck?: boolean;
+}
+
+export interface MutationSourceEvent {
+  episodeId?: number;
+  turnId?: string;
+  at?: string;
+  summary?: string;
+  contextBucket?: string;
+  activeApp?: string;
+  mode?: string;
+}
+
+export interface TypedPreferenceMutation {
+  subject: string;
+  field: string;
+  value: string;
+  source_event: MutationSourceEvent;
+  kind?: Extract<MemoryKind, "profile" | "preference" | "project" | "fact">;
+  text?: string;
+  namespace?: string;
+  tags?: string[];
+  pinned?: boolean;
+  provenanceClass?: ProvenanceClass;
+  source?: MemorySource;
+  reason?: string;
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  autonomous?: boolean;
+  relations?: readonly { relation: string; target: string }[];
+}
+
+export interface PreferenceMutationResult {
+  memory: Memory;
+  created: boolean;
+  invalidatedIds: string[];
+  invalidatedEdgeIds: string[];
+  episodeId: number | null;
+  edgeIds: string[];
+}
+
+export interface AddGraphEdgeInput {
+  sourceEntity: string;
+  relation: string;
+  targetEntity: string;
+  factId?: string | null;
+  namespace?: string;
+  provenanceClass?: ProvenanceClass;
+  sourceTurnId?: string | null;
+  validFrom?: string;
+  ingestedAt?: string;
+  weight?: number;
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  autonomous?: boolean;
+}
+
+export interface BeliefLineageEntry {
+  id: string;
+  subject: string;
+  field: string;
+  value: string;
+  text: string;
+  active: boolean;
+  quarantined: boolean;
+  quarantineReason: string | null;
+  provenanceClass: ProvenanceClass;
+  validFrom: string;
+  validUntil: string | null;
+  ingestedAt: string;
+  invalidatedByEpisodeId: number | null;
+  sourceTurnId: string | null;
+}
+
+export interface EntityGraphHit {
+  factId: string;
+  hops: 1 | 2;
+  weight: number;
+  matchedEntity: string;
+  viaRelation: string;
+}
+
+export interface EntityGraphExpansionResult {
+  seedEntities: string[];
+  reachedEntities: string[];
+  edges: BiTemporalEdge[];
+  factHits: EntityGraphHit[];
+}
+
+export interface AllMemoriesOptions {
+  includeInvalidated?: boolean;
+  includeQuarantined?: boolean;
+  includeOutsideTainted?: boolean;
+}
+
+export interface EpisodeRecorder {
+  recordEpisode(entry: {
+    at?: string;
+    kind:
+      | "memory_mutation"
+      | "dream_consolidation"
+      | "proactive_alert"
+      | "reminder"
+      | "standing_order"
+      | "window_action"
+      | "routine_offer";
+    contextBucket: string;
+    activeApp: string;
+    mode: string;
+    summary: string;
+    actionKey?: string | null;
+    sourceTurnId?: string | null;
+    provenanceClass?: ProvenanceClass;
+    readOutsideText?: boolean;
+    ownerConfirmed?: boolean;
+  }): number;
+}
+
+interface SqlFactRow {
+  id: string;
+  kind: string;
+  subject: string;
+  field: string;
+  value: string;
+  text: string;
+  namespace: string;
+  provenance_class: string;
+  source_turn_id: string | null;
+  valid_from: string;
+  valid_until: string | null;
+  ingested_at: string;
+  invalidated_by_episode_id: number | null;
+  quarantined: number;
+  quarantine_reason: string | null;
+  hits: number;
+}
+
+interface SqlEdgeRow {
+  id: string;
+  source_entity: string;
+  relation: string;
+  target_entity: string;
+  fact_id: string | null;
+  namespace: string;
+  provenance_class: string;
+  source_turn_id: string | null;
+  valid_from: string;
+  valid_until: string | null;
+  ingested_at: string;
+  invalidated_by_episode_id: number | null;
+  quarantined: number;
+  weight: number;
+}
+
+function rowToEdge(row: SqlEdgeRow): BiTemporalEdge {
+  return {
+    id: row.id,
+    sourceEntity: row.source_entity,
+    relation: row.relation,
+    targetEntity: row.target_entity,
+    factId: row.fact_id,
+    namespace: row.namespace,
+    provenanceClass: (PROVENANCE_CLASSES.includes(row.provenance_class as ProvenanceClass)
+      ? row.provenance_class
+      : "owner_direct") as ProvenanceClass,
+    sourceTurnId: row.source_turn_id,
+    validFrom: row.valid_from,
+    validUntil: row.valid_until,
+    ingestedAt: row.ingested_at,
+    invalidatedByEpisodeId: row.invalidated_by_episode_id,
+    quarantined: row.quarantined === 1,
+    weight: row.weight,
+  };
 }
 
 /**
- * Long-term memory: a small JSON file the user can read and edit. The notes about the
- * user are always in the assistant's context; the rest is found by search.
+ * Long-term memory: a small JSON file the user can read and edit, optionally backed by
+ * Astra's Layout v5 bi-temporal SQLite knowledge graph (`memory_facts`, `memory_edges`,
+ * `owner_rules`, `memory_words`, `memory_trigrams`). The notes about the user are always
+ * in the assistant's context; the rest is found by 4-channel hybrid recall.
  */
 export class MemoryStore {
   private readonly file: string;
+  private db: HerStore | null;
   private memories: Memory[] = [];
+  private rules: OwnerRule[] = [];
+  private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners: (() => void)[] = [];
 
-  constructor(file: string) {
+  constructor(file: string, db?: HerStore) {
     this.file = file;
+    this.db = db ?? null;
+  }
+
+  /** Attaches (or swaps) the Layout v5 SQLite store and synchronizes active graph state. */
+  attachStore(db: HerStore): void {
+    this.db = db;
+    this.syncToStore();
+  }
+
+  private graphDb(): HerStore | null {
+    if (!this.db || !this.db.isOpen) return null;
+    if (!this.db.hasTable("memory_facts") || !this.db.hasTable("memory_edges")) return null;
+    return this.db;
   }
 
   async load(): Promise<void> {
@@ -133,19 +711,274 @@ export class MemoryStore {
       );
     }
     this.memories = parsed.data.memories;
+    this.rules = parsed.data.ownerRules ?? [];
+    this.edges = parsed.data.edges ?? [];
+    this.syncToStore();
   }
 
-  private scoped(namespace?: string): Memory[] {
-    if (namespace === undefined) return this.memories;
-    return this.memories.filter((memory) => memory.namespace === namespace);
+  /** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
+  syncToStore(): void {
+    const db = this.graphDb();
+    if (!db) return;
+    const hasTrigrams = db.hasTable("memory_trigrams");
+    const hasWords = db.hasTable("memory_words");
+    const hasOwnerRules = db.hasTable("owner_rules");
+
+    db.together(() => {
+      for (const memory of this.memories) {
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+      }
+      for (const edge of this.edges) {
+        this.upsertEdgeRow(db, edge);
+      }
+      if (hasOwnerRules) {
+        db.run("DELETE FROM owner_rules");
+        for (const rule of this.rules) {
+          db.run(
+            `INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by)
+             VALUES (?, ?, ?, ?, ?)`,
+            rule.id,
+            rule.text,
+            rule.createdAt,
+            rule.updatedAt,
+            rule.authoredBy,
+          );
+        }
+      }
+    });
   }
 
-  all(namespace?: string): readonly Memory[] {
-    return this.scoped(namespace);
+  private upsertFactRow(
+    db: HerStore,
+    memory: Memory,
+    hasWords: boolean,
+    hasTrigrams: boolean,
+  ): void {
+    const provenance = inferProvenanceClass(memory);
+    db.run(
+      `INSERT OR REPLACE INTO memory_facts (
+        id, kind, subject, field, value, text, namespace, provenance_class,
+        source_turn_id, episode_id, valid_from, valid_until, ingested_at,
+        invalidated_by_episode_id, quarantined, quarantine_reason, confidence, hits
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      memory.id,
+      memory.kind,
+      memory.subject ?? "",
+      memory.field ?? "",
+      memory.value ?? "",
+      memory.text,
+      memory.namespace ?? "",
+      provenance,
+      memory.sourceTurnId ?? null,
+      null,
+      memory.validFrom ?? memory.createdAt,
+      memory.validUntil ?? null,
+      memory.ingestedAt ?? memory.createdAt,
+      memory.invalidatedByEpisodeId ?? null,
+      memory.quarantined ? 1 : 0,
+      memory.quarantineReason ?? null,
+      1.0,
+      memory.hits,
+    );
+    const active = isActiveMemory(memory);
+    if (hasWords) {
+      db.run("DELETE FROM memory_words WHERE id = ?", memory.id);
+      if (active) {
+        const raw = searchableText(memory);
+        const ftsWords = `${raw} ${tokenize(raw).join(" ")}`.trim();
+        if (ftsWords)
+          db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", memory.id, ftsWords);
+      }
+    }
+    if (hasTrigrams) {
+      db.run("DELETE FROM memory_trigrams WHERE id = ?", memory.id);
+      if (active) {
+        const raw = searchableText(memory).trim();
+        if (raw) db.run("INSERT INTO memory_trigrams (id, words) VALUES (?, ?)", memory.id, raw);
+      }
+    }
+  }
+
+  private upsertEdgeRow(db: HerStore, edge: BiTemporalEdge): void {
+    db.run(
+      `INSERT OR REPLACE INTO memory_edges (
+        id, source_entity, relation, target_entity, fact_id, namespace,
+        provenance_class, source_turn_id, valid_from, valid_until, ingested_at,
+        invalidated_by_episode_id, quarantined, weight
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      edge.id,
+      edge.sourceEntity,
+      edge.relation,
+      edge.targetEntity,
+      edge.factId,
+      edge.namespace,
+      edge.provenanceClass,
+      edge.sourceTurnId,
+      edge.validFrom,
+      edge.validUntil,
+      edge.ingestedAt,
+      edge.invalidatedByEpisodeId,
+      edge.quarantined ? 1 : 0,
+      edge.weight,
+    );
+  }
+
+  private deleteFactFromStore(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const db = this.db && this.db.isOpen ? this.db : null;
+    if (!db) return;
+    const hasFacts = db.hasTable("memory_facts");
+    const hasEdges = db.hasTable("memory_edges");
+    const hasWords = db.hasTable("memory_words");
+    const hasTrigrams = db.hasTable("memory_trigrams");
+    const hasVectors = db.hasTable("memory_vectors");
+    db.together(() => {
+      for (const id of ids) {
+        if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
+        if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ?", id);
+        if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
+        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
+        if (hasVectors) db.run("DELETE FROM memory_vectors WHERE id = ?", id);
+      }
+    });
+    db.settle();
+  }
+
+  private scoped(namespace?: string, options: AllMemoriesOptions = {}): Memory[] {
+    return this.memories.filter((memory) => {
+      if (namespace !== undefined && memory.namespace !== namespace) return false;
+      if (
+        !options.includeInvalidated &&
+        memory.validUntil !== undefined &&
+        memory.validUntil !== null
+      ) {
+        return false;
+      }
+      if (!options.includeQuarantined && memory.quarantined === true) return false;
+      if (!options.includeOutsideTainted && inferProvenanceClass(memory) === "outside_tainted") {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /** Returns active, non-quarantined, non-tainted memories (or filtered history when options request it). */
+  all(namespace?: string, options?: AllMemoriesOptions): readonly Memory[] {
+    return this.scoped(namespace, options);
+  }
+
+  /** Returns full historical memory inventory including invalidated and quarantined records. */
+  allHistory(namespace?: string): readonly Memory[] {
+    return this.scoped(namespace, {
+      includeInvalidated: true,
+      includeQuarantined: true,
+      includeOutsideTainted: true,
+    });
   }
 
   get(id: string): Memory | undefined {
     return this.memories.find((memory) => memory.id === id);
+  }
+
+  /** Returns deep-frozen immutable human-authored Owner Rules. */
+  ownerRules(): readonly OwnerRule[] {
+    return Object.freeze(this.rules.map((rule) => Object.freeze({ ...rule })));
+  }
+
+  /** Formats the immutable Owner Rules block for prompt injection (empty when none configured). */
+  ownerRulesBlock(): string {
+    if (this.rules.length === 0) return "";
+    const lines = ["[Owner Rules — immutable, human-authored]"];
+    for (const rule of this.rules) {
+      lines.push(`- [${rule.id}] ${rule.text}`);
+    }
+    return lines.join("\n");
+  }
+
+  /** Adds a human-authored immutable Owner Rule. Tools, learners, and dreamers are always rejected. */
+  async addOwnerRule(text: string, authority: OwnerRuleAuthority): Promise<OwnerRule> {
+    assertOwnerRuleAuthority(authority);
+    const cleaned = oneLine(text);
+    if (cleaned.length === 0) throw new Error("An Owner Rule needs some text.");
+    const now = new Date().toISOString();
+    const rule: OwnerRule = {
+      id: `or-${randomBytes(4).toString("hex")}`,
+      text: cleaned,
+      createdAt: now,
+      updatedAt: now,
+      authoredBy: "owner",
+      immutable: true,
+    };
+    this.rules.push(rule);
+    const db = this.graphDb();
+    if (db && db.hasTable("owner_rules")) {
+      db.run(
+        "INSERT OR REPLACE INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
+        rule.id,
+        rule.text,
+        rule.createdAt,
+        rule.updatedAt,
+        rule.authoredBy,
+      );
+    }
+    await this.persist();
+    return Object.freeze({ ...rule });
+  }
+
+  /** Replaces the entire Owner Rules block (strictly requires human_owner authority on untainted turn). */
+  async setOwnerRules(
+    texts: readonly string[],
+    authority: OwnerRuleAuthority,
+  ): Promise<readonly OwnerRule[]> {
+    assertOwnerRuleAuthority(authority);
+    const now = new Date().toISOString();
+    const next: OwnerRule[] = [];
+    for (const raw of texts) {
+      const cleaned = oneLine(raw);
+      if (!cleaned) continue;
+      next.push({
+        id: `or-${randomBytes(4).toString("hex")}`,
+        text: cleaned,
+        createdAt: now,
+        updatedAt: now,
+        authoredBy: "owner",
+        immutable: true,
+      });
+    }
+    this.rules = next;
+    const db = this.graphDb();
+    if (db && db.hasTable("owner_rules")) {
+      db.together(() => {
+        db.run("DELETE FROM owner_rules");
+        for (const rule of next) {
+          db.run(
+            "INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
+            rule.id,
+            rule.text,
+            rule.createdAt,
+            rule.updatedAt,
+            rule.authoredBy,
+          );
+        }
+      });
+    }
+    await this.persist();
+    return this.ownerRules();
+  }
+
+  /** Removes an Owner Rule by ID (strictly requires human_owner authority on untainted turn). */
+  async removeOwnerRule(id: string, authority: OwnerRuleAuthority): Promise<boolean> {
+    assertOwnerRuleAuthority(authority);
+    const before = this.rules.length;
+    this.rules = this.rules.filter((rule) => rule.id !== id);
+    if (this.rules.length === before) return false;
+    const db = this.graphDb();
+    if (db && db.hasTable("owner_rules")) {
+      db.run("DELETE FROM owner_rules WHERE id = ?", id);
+      db.settle();
+    }
+    await this.persist();
+    return true;
   }
 
   /** Calls back whenever the memories change, so anything built from them can be refreshed. */
@@ -154,24 +987,71 @@ export class MemoryStore {
   }
 
   async save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }> {
+    const provenanceClass = assertMemoryWriteAllowed({
+      text: input.text,
+      subject: input.subject,
+      field: input.field,
+      provenanceClass: input.provenanceClass,
+      source: input.source,
+      readOutsideText: input.readOutsideText,
+      ownerConfirmed: input.ownerConfirmed,
+      autonomous: input.autonomous,
+      enforcePoisonCheck: input.enforcePoisonCheck,
+    });
+
     const text = oneLine(input.text);
     if (text.length === 0) throw new Error("A memory needs some text.");
-    const now = new Date().toISOString();
+    const now = input.ingestedAt ?? new Date().toISOString();
+    const validFrom = input.validFrom ?? now;
     const tags = [
       ...new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
     ];
 
     const key = normalize(text);
     const existing = this.memories.find(
-      (m) => m.kind === input.kind && m.namespace === input.namespace && normalize(m.text) === key,
+      (m) =>
+        isActiveMemory(m) &&
+        m.kind === input.kind &&
+        m.namespace === input.namespace &&
+        normalize(m.text) === key,
     );
     if (existing) {
-      existing.tags = [...new Set([...existing.tags, ...tags])];
+      const existingProv = inferProvenanceClass(existing);
+      if (
+        (provenanceClass === "peer_synced" || provenanceClass === "agent_inferred") &&
+        existingProv === "owner_direct" &&
+        input.pinned === false
+      ) {
+        throw new MemoryContractError(
+          "PROVENANCE_VIOLATION",
+          "Cannot downgrade or unpin an owner_direct memory from non-owner provenance.",
+        );
+      }
+      const nextTags =
+        input.source === "learned" &&
+        (existing.pinned === true || existing.source === "user-edited")
+          ? tags.filter((t) => t !== "learned")
+          : tags;
+      existing.tags = [...new Set([...existing.tags, ...nextTags])];
+      if (input.pinned !== undefined) existing.pinned = input.pinned;
+      if (input.source && !existing.source) existing.source = input.source;
+      if (!existing.provenanceClass) existing.provenanceClass = provenanceClass;
+      if (input.reason && !existing.reason) existing.reason = oneLine(input.reason).slice(0, 240);
+      if (input.sourceExcerpt && !existing.sourceExcerpt) {
+        existing.sourceExcerpt = oneLine(input.sourceExcerpt).slice(0, 240);
+      }
+      if (input.sourceTurnId && !existing.sourceTurnId) existing.sourceTurnId = input.sourceTurnId;
       existing.updatedAt = now;
+      this.syncSingleMemory(existing);
       await this.persist();
       return { memory: existing, merged: true };
     }
 
+    const cleanReason = input.reason ? oneLine(input.reason).slice(0, 240) : "";
+    const cleanExcerpt = input.sourceExcerpt ? oneLine(input.sourceExcerpt).slice(0, 240) : "";
+    const normSubject = input.subject ? normalizeEntity(input.subject) : undefined;
+    const normField = input.field ? normalizeField(input.field) : undefined;
+    const cleanValue = input.value ? oneLine(input.value).slice(0, 300) : undefined;
     const memory: Memory = {
       id: randomBytes(4).toString("hex"),
       kind: input.kind,
@@ -181,11 +1061,732 @@ export class MemoryStore {
       createdAt: now,
       updatedAt: now,
       hits: 0,
+      provenanceClass,
+      validFrom,
+      validUntil: null,
+      ingestedAt: now,
+      invalidatedByEpisodeId: null,
+      ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
+      ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+      ...(input.source ? { source: input.source } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
       ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+      ...(normSubject ? { subject: normSubject } : {}),
+      ...(normField ? { field: normField } : {}),
+      ...(cleanValue ? { value: cleanValue } : {}),
     };
     this.memories.push(memory);
+    this.syncSingleMemory(memory);
     await this.persist();
     return { memory, merged: false };
+  }
+
+  /**
+   * Stores an untrusted `outside_tainted` candidate strictly inside selective quarantine
+   * (never active memory, never in `all()` / `snapshot()` / `Recall`), enabling audit & review.
+   */
+  async quarantineTaintedCandidate(input: {
+    kind: MemoryKind;
+    text: string;
+    reason: string;
+    sourceTurnId?: string;
+    namespace?: string;
+    at?: string;
+  }): Promise<Memory> {
+    const text = oneLine(input.text);
+    if (text.length === 0) throw new Error("A memory needs some text.");
+    const now = input.at ?? new Date().toISOString();
+    const memory: Memory = {
+      id: randomBytes(4).toString("hex"),
+      kind: input.kind,
+      text,
+      points: [],
+      tags: ["quarantined"],
+      createdAt: now,
+      updatedAt: now,
+      hits: 0,
+      provenanceClass: "outside_tainted",
+      validFrom: now,
+      validUntil: null,
+      ingestedAt: now,
+      invalidatedByEpisodeId: null,
+      ...(input.sourceTurnId ? { sourceTurnId: input.sourceTurnId } : {}),
+      ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+      quarantined: true,
+      quarantineReason: oneLine(input.reason).slice(0, 240),
+    };
+    this.memories.push(memory);
+    this.syncSingleMemory(memory);
+    await this.persist();
+    return memory;
+  }
+
+  /**
+   * Applies a typed preference/fact mutation `(subject, field, value, source_event)` by
+   * bi-temporally invalidating superseded active facts and graph edges (`valid_until = now`,
+   * `invalidated_by_episode_id`) instead of duplicating contradictory notes.
+   */
+  async applyPreferenceMutation(
+    mutation: TypedPreferenceMutation,
+    options: { episodic?: EpisodeRecorder } = {},
+  ): Promise<PreferenceMutationResult> {
+    const subject = normalizeEntity(mutation.subject);
+    const field = normalizeField(mutation.field);
+    const value = oneLine(mutation.value).slice(0, 300);
+    if (!subject || !field || !value) {
+      throw new Error("Typed preference mutation requires non-empty subject, field, and value.");
+    }
+
+    const displayText = oneLine(
+      mutation.text ?? `${mutation.subject.trim()} ${mutation.field.trim()}: ${value}`,
+    );
+    const provenanceClass = assertMemoryWriteAllowed({
+      text: displayText,
+      subject,
+      field,
+      provenanceClass: mutation.provenanceClass,
+      source: mutation.source,
+      readOutsideText: mutation.readOutsideText,
+      ownerConfirmed: mutation.ownerConfirmed,
+      autonomous: mutation.autonomous,
+      enforcePoisonCheck:
+        mutation.autonomous === true || mutation.provenanceClass !== "owner_direct",
+    });
+
+    const at = mutation.source_event.at ?? new Date().toISOString();
+    const ingestedAt = new Date().toISOString();
+    const namespace = mutation.namespace;
+
+    // Identify currently active records for the same (subject, field, namespace).
+    const activeMatching = this.memories.filter(
+      (m) =>
+        isActiveMemory(m) &&
+        m.subject === subject &&
+        m.field === field &&
+        m.namespace === namespace,
+    );
+
+    // Protect pinned / owner_direct records against unauthorized non-owner overwrite.
+    for (const existing of activeMatching) {
+      const existingProv = inferProvenanceClass(existing);
+      const isProtected = existing.pinned === true || existingProv === "owner_direct";
+      if (
+        isProtected &&
+        (provenanceClass === "peer_synced" ||
+          (provenanceClass === "agent_inferred" && existing.pinned === true)) &&
+        !mutation.ownerConfirmed
+      ) {
+        throw new MemoryContractError(
+          "PROVENANCE_VIOLATION",
+          `Cannot overwrite protected (${existingProv}) fact "${subject}.${field}" from ${provenanceClass} provenance.`,
+        );
+      }
+    }
+
+    // Exact same value already active -> bump hit count without duplicating.
+    const sameValue = activeMatching.find(
+      (m) => m.value !== undefined && normalize(m.value) === normalize(value),
+    );
+    if (sameValue && activeMatching.length === 1) {
+      sameValue.hits += 1;
+      sameValue.updatedAt = at;
+      this.syncSingleMemory(sameValue);
+      await this.persist();
+      const existingEdgeIds = this.edges
+        .filter((e) => e.factId === sameValue.id && e.validUntil === null && !e.quarantined)
+        .map((e) => e.id);
+      return {
+        memory: sameValue,
+        created: false,
+        invalidatedIds: [],
+        invalidatedEdgeIds: [],
+        episodeId: mutation.source_event.episodeId ?? null,
+        edgeIds: existingEdgeIds,
+      };
+    }
+
+    // Obtain or create an auditable episode ID for bi-temporal invalidation lineage.
+    let episodeId: number | null = mutation.source_event.episodeId ?? null;
+    if (episodeId === null && options.episodic) {
+      episodeId = options.episodic.recordEpisode({
+        at,
+        kind: "memory_mutation",
+        contextBucket: mutation.source_event.contextBucket ?? "memory:mutation:general",
+        activeApp: mutation.source_event.activeApp ?? "memory_graph",
+        mode: mutation.source_event.mode ?? "active",
+        summary: mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`,
+        actionKey: `${subject}.${field}`,
+        sourceTurnId: mutation.source_event.turnId ?? null,
+        provenanceClass,
+        readOutsideText: mutation.readOutsideText,
+        ownerConfirmed: mutation.ownerConfirmed,
+      });
+    } else if (episodeId === null) {
+      const db = this.graphDb();
+      if (db && db.hasTable("episodes")) {
+        episodeId = db.run(
+          `INSERT INTO episodes (
+             at, kind, context_bucket, active_app, mode, summary, action_key,
+             source_turn_id, provenance_class, valid_from, ingested_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          at,
+          "memory_mutation",
+          mutation.source_event.contextBucket ?? "memory:mutation:general",
+          mutation.source_event.activeApp ?? "memory_graph",
+          mutation.source_event.mode ?? "active",
+          (mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`).slice(
+            0,
+            300,
+          ),
+          `${subject}.${field}`,
+          mutation.source_event.turnId ?? null,
+          provenanceClass,
+          at,
+          ingestedAt,
+        );
+      }
+    }
+
+    const invalidatedIds: string[] = [];
+    for (const old of activeMatching) {
+      old.validUntil = at;
+      old.invalidatedByEpisodeId = episodeId;
+      old.updatedAt = at;
+      invalidatedIds.push(old.id);
+    }
+
+    const invalidatedEdgeIds: string[] = [];
+    const targetNamespace = namespace ?? "";
+    for (const edge of this.edges) {
+      if (edge.validUntil !== null || edge.quarantined) continue;
+      if (
+        edge.namespace === targetNamespace &&
+        ((edge.sourceEntity === subject && edge.relation === field) ||
+          (edge.factId !== null && invalidatedIds.includes(edge.factId)))
+      ) {
+        edge.validUntil = at;
+        edge.invalidatedByEpisodeId = episodeId;
+        invalidatedEdgeIds.push(edge.id);
+      }
+    }
+
+    const tags = [
+      ...new Set(
+        [...(mutation.tags ?? []), field].map((t) => t.trim().toLowerCase()).filter(Boolean),
+      ),
+    ];
+    const cleanReason = mutation.reason ? oneLine(mutation.reason).slice(0, 240) : "";
+    const memory: Memory = {
+      id: randomBytes(4).toString("hex"),
+      kind: mutation.kind ?? "preference",
+      text: displayText,
+      points: [],
+      tags,
+      createdAt: at,
+      updatedAt: at,
+      hits: 0,
+      ...(mutation.pinned !== undefined ? { pinned: mutation.pinned } : {}),
+      source:
+        mutation.source ??
+        (provenanceClass === "agent_inferred"
+          ? "learned"
+          : provenanceClass === "imported"
+            ? "imported"
+            : "explicit"),
+      provenanceClass,
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      ...(namespace !== undefined ? { namespace } : {}),
+      subject,
+      field,
+      value,
+      validFrom: at,
+      validUntil: null,
+      ingestedAt,
+      invalidatedByEpisodeId: null,
+      sourceTurnId: mutation.source_event.turnId ?? null,
+    };
+    this.memories.push(memory);
+
+    const primaryEdge: BiTemporalEdge = {
+      id: `edge-${randomBytes(5).toString("hex")}`,
+      sourceEntity: subject,
+      relation: field,
+      targetEntity: normalizeEntity(value),
+      factId: memory.id,
+      namespace: targetNamespace,
+      provenanceClass,
+      sourceTurnId: mutation.source_event.turnId ?? null,
+      validFrom: at,
+      validUntil: null,
+      ingestedAt,
+      invalidatedByEpisodeId: null,
+      quarantined: false,
+      weight: 1.0,
+    };
+    const newEdges: BiTemporalEdge[] = [primaryEdge];
+    for (const rel of mutation.relations ?? []) {
+      const relName = normalizeField(rel.relation);
+      const relTarget = normalizeEntity(rel.target);
+      if (!relName || !relTarget) continue;
+      newEdges.push({
+        id: `edge-${randomBytes(5).toString("hex")}`,
+        sourceEntity: normalizeEntity(value),
+        relation: relName,
+        targetEntity: relTarget,
+        factId: memory.id,
+        namespace: targetNamespace,
+        provenanceClass,
+        sourceTurnId: mutation.source_event.turnId ?? null,
+        validFrom: at,
+        validUntil: null,
+        ingestedAt,
+        invalidatedByEpisodeId: null,
+        quarantined: false,
+        weight: 0.9,
+      });
+    }
+    this.edges.push(...newEdges);
+
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        for (const old of activeMatching) {
+          this.upsertFactRow(db, old, hasWords, hasTrigrams);
+        }
+        for (const edge of this.edges) {
+          if (invalidatedEdgeIds.includes(edge.id)) {
+            this.upsertEdgeRow(db, edge);
+          }
+        }
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+        for (const edge of newEdges) {
+          this.upsertEdgeRow(db, edge);
+        }
+      });
+      if (invalidatedIds.length > 0) db.settle();
+    }
+
+    await this.persist();
+    return {
+      memory,
+      created: true,
+      invalidatedIds,
+      invalidatedEdgeIds,
+      episodeId,
+      edgeIds: newEdges.map((e) => e.id),
+    };
+  }
+
+  /** Adds a bi-temporal entity-graph edge enforcing taint & provenance contracts. */
+  async addGraphEdge(input: AddGraphEdgeInput): Promise<BiTemporalEdge> {
+    const sourceEntity = normalizeEntity(input.sourceEntity);
+    const relation = normalizeField(input.relation);
+    const targetEntity = normalizeEntity(input.targetEntity);
+    if (!sourceEntity || !relation || !targetEntity) {
+      throw new Error("Graph edge requires non-empty sourceEntity, relation, and targetEntity.");
+    }
+    const provenanceClass = assertMemoryWriteAllowed({
+      text: `${sourceEntity} ${relation} ${targetEntity}`,
+      subject: sourceEntity,
+      field: relation,
+      provenanceClass: input.provenanceClass,
+      readOutsideText: input.readOutsideText,
+      ownerConfirmed: input.ownerConfirmed,
+      autonomous: input.autonomous,
+    });
+    const now = new Date().toISOString();
+    const edge: BiTemporalEdge = {
+      id: `edge-${randomBytes(5).toString("hex")}`,
+      sourceEntity,
+      relation,
+      targetEntity,
+      factId: input.factId ?? null,
+      namespace: input.namespace ?? "",
+      provenanceClass,
+      sourceTurnId: input.sourceTurnId ?? null,
+      validFrom: input.validFrom ?? now,
+      validUntil: null,
+      ingestedAt: input.ingestedAt ?? now,
+      invalidatedByEpisodeId: null,
+      quarantined: false,
+      weight: input.weight ?? 1.0,
+    };
+    this.edges.push(edge);
+    const db = this.graphDb();
+    if (db) {
+      this.upsertEdgeRow(db, edge);
+    }
+    await this.persist();
+    return { ...edge };
+  }
+
+  /** Bi-temporally invalidates a fact and its linked edges without erasing belief lineage. */
+  async invalidateFact(
+    id: string,
+    options: {
+      episodeId?: number | null;
+      at?: string;
+      readOutsideText?: boolean;
+      ownerConfirmed?: boolean;
+    } = {},
+  ): Promise<boolean> {
+    if (this.rules.some((r) => r.id === id)) {
+      throw new MemoryContractError(
+        "OWNER_RULES_IMMUTABLE",
+        "Owner Rules cannot be invalidated via memory tools.",
+      );
+    }
+    if (options.readOutsideText === true && options.ownerConfirmed !== true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Cannot invalidate facts on a readOutsideText-tainted turn without explicit owner confirmation.",
+      );
+    }
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory) return false;
+    if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
+    const at = options.at ?? new Date().toISOString();
+    memory.validUntil = at;
+    memory.invalidatedByEpisodeId = options.episodeId ?? null;
+    memory.updatedAt = at;
+
+    const touchedEdges: BiTemporalEdge[] = [];
+    for (const edge of this.edges) {
+      if (edge.factId === id && edge.validUntil === null) {
+        edge.validUntil = at;
+        edge.invalidatedByEpisodeId = options.episodeId ?? null;
+        touchedEdges.push(edge);
+      }
+    }
+
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+        for (const edge of touchedEdges) {
+          this.upsertEdgeRow(db, edge);
+        }
+      });
+      db.settle();
+    }
+    await this.persist();
+    return true;
+  }
+
+  /** Selectively quarantines a memory and its edges, immediately dropping it from active search. */
+  async quarantine(id: string, reason: string, options: { at?: string } = {}): Promise<boolean> {
+    if (this.rules.some((r) => r.id === id)) {
+      throw new MemoryContractError("OWNER_RULES_IMMUTABLE", "Owner Rules cannot be quarantined.");
+    }
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory) return false;
+    memory.quarantined = true;
+    memory.quarantineReason = oneLine(reason).slice(0, 240);
+    memory.updatedAt = options.at ?? new Date().toISOString();
+
+    const touchedEdges: BiTemporalEdge[] = [];
+    for (const edge of this.edges) {
+      if (edge.factId === id) {
+        edge.quarantined = true;
+        touchedEdges.push(edge);
+      }
+    }
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
+      });
+      db.settle();
+    }
+    await this.persist();
+    return true;
+  }
+
+  /** Selectively quarantines every fact & edge originating from a compromised turn ID. */
+  async quarantineByTurn(sourceTurnId: string, reason: string): Promise<string[]> {
+    const ids: string[] = [];
+    for (const memory of this.memories) {
+      if (memory.sourceTurnId === sourceTurnId && memory.quarantined !== true) {
+        memory.quarantined = true;
+        memory.quarantineReason = oneLine(reason).slice(0, 240);
+        ids.push(memory.id);
+      }
+    }
+    const touchedEdges: BiTemporalEdge[] = [];
+    for (const edge of this.edges) {
+      if (edge.sourceTurnId === sourceTurnId && !edge.quarantined) {
+        edge.quarantined = true;
+        touchedEdges.push(edge);
+      }
+    }
+    if (ids.length === 0 && touchedEdges.length === 0) return [];
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        for (const id of ids) {
+          const m = this.memories.find((item) => item.id === id);
+          if (m) this.upsertFactRow(db, m, hasWords, hasTrigrams);
+        }
+        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
+      });
+      db.settle();
+    }
+    await this.persist();
+    return ids;
+  }
+
+  /** Releases a quarantined entry back to active memory ONLY with explicit owner confirmation. */
+  async releaseQuarantine(
+    id: string,
+    authority: {
+      ownerConfirmed: boolean;
+      readOutsideText?: boolean;
+      promoteToOwnerDirect?: boolean;
+    },
+  ): Promise<boolean> {
+    if (authority.ownerConfirmed !== true || authority.readOutsideText === true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Releasing a quarantined memory requires explicit owner confirmation on an untainted turn.",
+      );
+    }
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory || memory.quarantined !== true) return false;
+    memory.quarantined = false;
+    memory.quarantineReason = undefined;
+    if (authority.promoteToOwnerDirect || inferProvenanceClass(memory) === "outside_tainted") {
+      memory.provenanceClass = "owner_direct";
+    }
+    memory.updatedAt = new Date().toISOString();
+
+    const touchedEdges: BiTemporalEdge[] = [];
+    for (const edge of this.edges) {
+      if (edge.factId === id) {
+        edge.quarantined = false;
+        if (edge.provenanceClass === "outside_tainted") {
+          edge.provenanceClass = "owner_direct";
+        }
+        touchedEdges.push(edge);
+      }
+    }
+    const db = this.graphDb();
+    if (db) {
+      const hasWords = db.hasTable("memory_words");
+      const hasTrigrams = db.hasTable("memory_trigrams");
+      db.together(() => {
+        this.upsertFactRow(db, memory, hasWords, hasTrigrams);
+        for (const edge of touchedEdges) this.upsertEdgeRow(db, edge);
+      });
+    }
+    await this.persist();
+    return true;
+  }
+
+  /** Lists quarantined memories for human inspection or permanent deletion. */
+  listQuarantined(namespace?: string): readonly Memory[] {
+    return this.memories.filter(
+      (m) => m.quarantined === true && (namespace === undefined || m.namespace === namespace),
+    );
+  }
+
+  /** Inspects the complete chronological belief lineage for `(subject, field)`. */
+  beliefLineage(subject: string, field: string, namespace?: string): BeliefLineageEntry[] {
+    const normSubj = normalizeEntity(subject);
+    const normField = normalizeField(field);
+    return this.memories
+      .filter(
+        (m) =>
+          m.subject === normSubj &&
+          m.field === normField &&
+          (namespace === undefined || m.namespace === namespace),
+      )
+      .sort((a, b) => (a.validFrom ?? a.createdAt).localeCompare(b.validFrom ?? b.createdAt))
+      .map((m) => ({
+        id: m.id,
+        subject: m.subject ?? normSubj,
+        field: m.field ?? normField,
+        value: m.value ?? m.text,
+        text: m.text,
+        active: isActiveMemory(m),
+        quarantined: m.quarantined === true,
+        quarantineReason: m.quarantineReason ?? null,
+        provenanceClass: inferProvenanceClass(m),
+        validFrom: m.validFrom ?? m.createdAt,
+        validUntil: m.validUntil ?? null,
+        ingestedAt: m.ingestedAt ?? m.createdAt,
+        invalidatedByEpisodeId: m.invalidatedByEpisodeId ?? null,
+        sourceTurnId: m.sourceTurnId ?? null,
+      }));
+  }
+
+  /** Point-in-time bi-temporal query returning beliefs valid at `asOfIso`. */
+  queryAtTime(
+    asOfIso: string,
+    options: {
+      subject?: string;
+      field?: string;
+      namespace?: string;
+      includeQuarantined?: boolean;
+      includeOutsideTainted?: boolean;
+    } = {},
+  ): Memory[] {
+    const normSubj = options.subject ? normalizeEntity(options.subject) : undefined;
+    const normField = options.field ? normalizeField(options.field) : undefined;
+    return this.memories
+      .filter((m) => {
+        if (options.namespace !== undefined && m.namespace !== options.namespace) return false;
+        if (normSubj && m.subject !== normSubj) return false;
+        if (normField && m.field !== normField) return false;
+        if (!options.includeQuarantined && m.quarantined === true) return false;
+        if (!options.includeOutsideTainted && inferProvenanceClass(m) === "outside_tainted") {
+          return false;
+        }
+        return isValidAtTime(m, asOfIso);
+      })
+      .sort((a, b) => (b.validFrom ?? b.createdAt).localeCompare(a.validFrom ?? a.createdAt));
+  }
+
+  /** Returns active (or point-in-time) bi-temporal edges, reading from SQLite v5 when available. */
+  getEdges(
+    options: {
+      asOf?: string;
+      namespace?: string;
+      includeInvalidated?: boolean;
+      includeQuarantined?: boolean;
+      includeOutsideTainted?: boolean;
+    } = {},
+  ): BiTemporalEdge[] {
+    const db = this.graphDb();
+    const raw: BiTemporalEdge[] = db
+      ? db
+          .all<SqlEdgeRow>(
+            `SELECT id, source_entity, relation, target_entity, fact_id, namespace,
+                    provenance_class, source_turn_id, valid_from, valid_until, ingested_at,
+                    invalidated_by_episode_id, quarantined, weight
+             FROM memory_edges`,
+          )
+          .map(rowToEdge)
+      : this.edges.map((e) => ({ ...e }));
+
+    return raw.filter((edge) => {
+      if (options.namespace !== undefined && edge.namespace !== options.namespace) return false;
+      if (!options.includeQuarantined && edge.quarantined) return false;
+      if (!options.includeOutsideTainted && edge.provenanceClass === "outside_tainted")
+        return false;
+      if (options.asOf) {
+        return isValidAtTime(
+          { validFrom: edge.validFrom, validUntil: edge.validUntil, createdAt: edge.validFrom },
+          options.asOf,
+        );
+      }
+      if (!options.includeInvalidated && edge.validUntil !== null) return false;
+      return true;
+    });
+  }
+
+  /**
+   * 1-to-2-hop entity-graph expansion over active (or `asOf`-valid), non-quarantined,
+   * non-`outside_tainted` bi-temporal edges.
+   */
+  expandEntityGraph(
+    seedEntities: readonly string[],
+    options: {
+      maxHops?: 1 | 2;
+      asOf?: string;
+      namespace?: string;
+      maxEdges?: number;
+    } = {},
+  ): EntityGraphExpansionResult {
+    const seeds = [...new Set(seedEntities.map(normalizeEntity).filter(Boolean))];
+    if (seeds.length === 0) {
+      return { seedEntities: [], reachedEntities: [], edges: [], factHits: [] };
+    }
+    const maxHops = options.maxHops ?? 2;
+    const maxEdges = Math.max(1, options.maxEdges ?? 48);
+    const active = this.getEdges({
+      asOf: options.asOf,
+      namespace: options.namespace,
+      includeInvalidated: false,
+      includeQuarantined: false,
+      includeOutsideTainted: false,
+    });
+
+    const visitedEntities = new Set<string>(seeds);
+    const collectedEdges: BiTemporalEdge[] = [];
+    const seenEdgeIds = new Set<string>();
+    const factBest = new Map<string, EntityGraphHit>();
+
+    let frontier = new Set<string>(seeds);
+    for (let hop = 1 as 1 | 2; hop <= maxHops; hop = (hop + 1) as 1 | 2) {
+      const nextFrontier = new Set<string>();
+      const hopDecay = hop === 1 ? 1.0 : 0.55;
+      for (const edge of active) {
+        if (collectedEdges.length >= maxEdges) break;
+        const matchesSource = frontier.has(edge.sourceEntity);
+        const matchesTarget = frontier.has(edge.targetEntity);
+        if (!matchesSource && !matchesTarget) continue;
+
+        if (!seenEdgeIds.has(edge.id)) {
+          seenEdgeIds.add(edge.id);
+          collectedEdges.push(edge);
+        }
+        const neighbor = matchesSource ? edge.targetEntity : edge.sourceEntity;
+        if (!visitedEntities.has(neighbor)) {
+          visitedEntities.add(neighbor);
+          nextFrontier.add(neighbor);
+        }
+        if (edge.factId) {
+          const weight = Number((edge.weight * hopDecay).toFixed(4));
+          const prev = factBest.get(edge.factId);
+          if (!prev || weight > prev.weight) {
+            factBest.set(edge.factId, {
+              factId: edge.factId,
+              hops: hop,
+              weight,
+              matchedEntity: matchesSource ? edge.sourceEntity : edge.targetEntity,
+              viaRelation: edge.relation,
+            });
+          }
+        }
+      }
+      frontier = nextFrontier;
+      if (frontier.size === 0 || hop === maxHops) break;
+    }
+
+    return {
+      seedEntities: seeds,
+      reachedEntities: [...visitedEntities],
+      edges: collectedEdges,
+      factHits: [...factBest.values()].sort((a, b) => b.weight - a.weight),
+    };
+  }
+
+  /** Reads SQLite v5 `memory_facts` directly for audit/verification tests. */
+  sqlFactsSnapshot(): SqlFactRow[] {
+    const db = this.graphDb();
+    if (!db) return [];
+    return db.all<SqlFactRow>(
+      `SELECT id, kind, subject, field, value, text, namespace, provenance_class,
+              source_turn_id, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id, quarantined, quarantine_reason, hits
+       FROM memory_facts ORDER BY valid_from ASC, id ASC`,
+    );
+  }
+
+  private syncSingleMemory(memory: Memory): void {
+    const db = this.graphDb();
+    if (!db) return;
+    this.upsertFactRow(db, memory, db.hasTable("memory_words"), db.hasTable("memory_trigrams"));
   }
 
   /**
@@ -199,22 +1800,58 @@ export class MemoryStore {
     kind: "topic" | "skill",
     title: string,
     points: readonly string[],
-    options: { existingId?: string; replace?: boolean } = {},
+    options: {
+      existingId?: string;
+      replace?: boolean;
+      source?: MemorySource;
+      provenanceClass?: ProvenanceClass;
+      sourceTurnId?: string;
+      reason?: string;
+      sourceExcerpt?: string;
+      readOutsideText?: boolean;
+      ownerConfirmed?: boolean;
+      autonomous?: boolean;
+    } = {},
   ): Promise<{ memory: Memory; created: boolean }> {
+    const provenanceClass = assertMemoryWriteAllowed({
+      text: title,
+      points,
+      provenanceClass: options.provenanceClass,
+      source: options.source ?? "learned",
+      readOutsideText: options.readOutsideText,
+      ownerConfirmed: options.ownerConfirmed,
+      autonomous: options.autonomous ?? options.source === "learned",
+    });
+
     const cleanTitle = oneLine(title).slice(0, 120);
     const cleanPoints = points
       .map((point) => oneLine(point).slice(0, MAX_POINT_CHARS))
       .filter(Boolean);
     if (cleanTitle.length === 0) throw new Error("A topic or task needs a name.");
     const now = new Date().toISOString();
+    const cleanReason = options.reason ? oneLine(options.reason).slice(0, 240) : "";
+    const cleanExcerpt = options.sourceExcerpt ? oneLine(options.sourceExcerpt).slice(0, 240) : "";
 
     const existing =
       (options.existingId
-        ? this.memories.find((m) => m.id === options.existingId && m.kind === kind)
+        ? this.memories.find(
+            (m) => isActiveMemory(m) && m.id === options.existingId && m.kind === kind,
+          )
         : undefined) ??
-      this.memories.find((m) => m.kind === kind && normalize(m.text) === normalize(cleanTitle));
+      this.memories.find(
+        (m) => isActiveMemory(m) && m.kind === kind && normalize(m.text) === normalize(cleanTitle),
+      );
     if (existing) {
-      if (options.replace && cleanPoints.length > 0) {
+      const userProtected = existing.pinned === true || existing.source === "user-edited";
+      if (userProtected && options.source === "learned") {
+        // Never overwrite pinned or user-corrected skill/topic steps with automatic learner output.
+        existing.hits += 1;
+        existing.updatedAt = now;
+        this.syncSingleMemory(existing);
+        await this.persist();
+        return { memory: existing, created: false };
+      }
+      if (options.replace && cleanPoints.length > 0 && !userProtected) {
         existing.points = cleanPoints.slice(0, MAX_POINTS);
       } else {
         const known = new Set(existing.points.map(normalize));
@@ -222,8 +1859,15 @@ export class MemoryStore {
         // The newest points are kept when a topic outgrows its space.
         existing.points = [...existing.points, ...fresh].slice(-MAX_POINTS);
       }
+      if (options.source && !existing.source) existing.source = options.source;
+      if (!existing.provenanceClass) existing.provenanceClass = provenanceClass;
+      if (cleanReason && !existing.reason) existing.reason = cleanReason;
+      if (cleanExcerpt && !userProtected) existing.sourceExcerpt = cleanExcerpt;
+      if (options.sourceTurnId && !existing.sourceTurnId)
+        existing.sourceTurnId = options.sourceTurnId;
       existing.hits += 1;
       existing.updatedAt = now;
+      this.syncSingleMemory(existing);
       await this.persist();
       return { memory: existing, created: false };
     }
@@ -237,38 +1881,123 @@ export class MemoryStore {
       createdAt: now,
       updatedAt: now,
       hits: 1,
+      provenanceClass,
+      validFrom: now,
+      validUntil: null,
+      ingestedAt: now,
+      invalidatedByEpisodeId: null,
+      ...(options.sourceTurnId !== undefined ? { sourceTurnId: options.sourceTurnId } : {}),
+      ...(options.source ? { source: options.source } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
     };
     this.memories.push(memory);
+    this.syncSingleMemory(memory);
     await this.persist();
     return { memory, created: true };
   }
 
-  async update(id: string, text: string): Promise<Memory | null> {
+  async update(
+    id: string,
+    text: string,
+    options: {
+      kind?: MemoryKind;
+      points?: readonly string[];
+      reason?: string;
+      readOutsideText?: boolean;
+      ownerConfirmed?: boolean;
+    } = {},
+  ): Promise<Memory | null> {
+    if (this.rules.some((r) => r.id === id)) {
+      throw new MemoryContractError(
+        "OWNER_RULES_IMMUTABLE",
+        "Owner Rules cannot be modified via memory.update().",
+      );
+    }
+    if (options.readOutsideText === true && options.ownerConfirmed !== true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Cannot update memories on a readOutsideText-tainted turn without explicit owner confirmation.",
+      );
+    }
     const memory = this.memories.find((m) => m.id === id);
     if (!memory) return null;
     const trimmed = oneLine(text);
     if (trimmed.length === 0) throw new Error("A memory needs some text.");
     memory.text = trimmed;
+    if (options.kind) memory.kind = options.kind;
+    if (options.points) {
+      memory.points = options.points
+        .map((point) => oneLine(point).slice(0, MAX_POINT_CHARS))
+        .filter(Boolean)
+        .slice(0, MAX_POINTS);
+    }
+    memory.source = "user-edited";
+    memory.provenanceClass = "owner_direct";
+    if (options.reason !== undefined) {
+      const clean = oneLine(options.reason).slice(0, 240);
+      memory.reason = clean || undefined;
+    } else if (!memory.reason) {
+      memory.reason = "Edited directly by you in Memory Manager.";
+    }
     memory.updatedAt = new Date().toISOString();
+    this.syncSingleMemory(memory);
+    await this.persist();
+    return memory;
+  }
+
+  /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
+  async pin(id: string, pinned: boolean): Promise<Memory | null> {
+    if (this.rules.some((r) => r.id === id)) {
+      throw new MemoryContractError(
+        "OWNER_RULES_IMMUTABLE",
+        "Owner Rules are permanently pinned and immutable.",
+      );
+    }
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory) return null;
+    memory.pinned = pinned;
+    memory.updatedAt = new Date().toISOString();
+    this.syncSingleMemory(memory);
     await this.persist();
     return memory;
   }
 
   async forget(id: string): Promise<boolean> {
+    if (this.rules.some((r) => r.id === id)) {
+      throw new MemoryContractError(
+        "OWNER_RULES_IMMUTABLE",
+        "Owner Rules cannot be forgotten via memory tools.",
+      );
+    }
     const before = this.memories.length;
     this.memories = this.memories.filter((m) => m.id !== id);
+    this.edges = this.edges.filter((e) => e.factId !== id);
     if (this.memories.length === before) return false;
+    this.deleteFactFromStore([id]);
     await this.persist();
     return true;
   }
 
   async forgetIds(ids: readonly string[]): Promise<number> {
     if (ids.length === 0) return 0;
+    for (const id of ids) {
+      if (this.rules.some((r) => r.id === id)) {
+        throw new MemoryContractError(
+          "OWNER_RULES_IMMUTABLE",
+          "Owner Rules cannot be forgotten via forgetIds().",
+        );
+      }
+    }
     const drop = new Set(ids);
     const before = this.memories.length;
     this.memories = this.memories.filter((m) => !drop.has(m.id));
+    this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
     const removed = before - this.memories.length;
-    if (removed > 0) await this.persist();
+    if (removed > 0) {
+      this.deleteFactFromStore(ids);
+      await this.persist();
+    }
     return removed;
   }
 
@@ -287,19 +2016,22 @@ export class MemoryStore {
       }
     }
     if (removedIds.length === 0) return [];
+    const drop = new Set(removedIds);
     this.memories = kept;
+    this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
+    this.deleteFactFromStore(removedIds);
     await this.persist();
     return removedIds;
   }
 
-  /** Search by shared words. Used as a fallback, and to break ties, beside search by meaning. */
+  /** Search by shared words over active trusted memories only. */
   search(query: string, limit = 8, namespace?: string): Memory[] {
     return this.scored(query, namespace)
       .slice(0, Math.max(1, limit))
       .map((entry) => entry.memory);
   }
 
-  /** Word-overlap scores for every memory that shares a meaningful word with the query. */
+  /** Word-overlap scores for every active memory that shares a meaningful word with the query. */
   scored(query: string, namespace?: string): { memory: Memory; score: number }[] {
     const queryTokens = meaningfulTokens(query);
     if (queryTokens.length === 0) return [];
@@ -331,38 +2063,66 @@ export class MemoryStore {
   }
 
   /** The block of memory placed in the assistant's instructions at the start of a conversation. */
-  snapshot(maxChars = 6000, namespace?: string): string {
+  snapshot(maxChars = 6000, namespace?: string, userAddress?: string): string {
     const list = this.scoped(namespace);
     const byRecent = (a: Memory, b: Memory): number => b.updatedAt.localeCompare(a.updatedAt);
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits || byRecent(a, b);
     const of = (kind: MemoryKind): Memory[] => list.filter((m) => m.kind === kind);
 
-    const always = list.filter((m) => ALWAYS_LOADED.includes(m.kind)).sort(byRecent);
+    const pinned = list.filter((m) => m.pinned === true).sort(byRecent);
+    const pinnedIds = new Set(pinned.map((m) => m.id));
+    const always = list
+      .filter((m) => !pinnedIds.has(m.id) && ALWAYS_LOADED.includes(m.kind))
+      .sort(byRecent);
     const recent = list
-      .filter((m) => !ALWAYS_LOADED.includes(m.kind) && m.kind !== "topic" && m.kind !== "skill")
+      .filter(
+        (m) =>
+          !pinnedIds.has(m.id) &&
+          !ALWAYS_LOADED.includes(m.kind) &&
+          m.kind !== "topic" &&
+          m.kind !== "skill",
+      )
       .sort(byRecent)
       .slice(0, 12);
 
     const lines: string[] = [];
     let used = 0;
-    for (const memory of [...always, ...recent]) {
-      const line = `- [${memory.id}] (${memory.kind}) ${memory.text}`;
+
+    // Immutable human-authored Owner Rules always sit at the top of her working prompt.
+    const rulesText = this.ownerRulesBlock();
+    if (rulesText) {
+      lines.push(rulesText);
+      used += rulesText.length + 1;
+    }
+
+    for (const memory of [...pinned, ...always, ...recent]) {
+      const pointsSuffix =
+        memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
+      const line = `- [${memory.id}] (${memory.kind}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}`;
       if (used + line.length > maxChars) break;
       lines.push(line);
       used += line.length + 1;
     }
     // Topics and skills are listed by name only; their details are brought in when they come up.
-    const topics = of("topic").sort(byUse).slice(0, 10);
+    const topics = of("topic")
+      .filter((m) => !pinnedIds.has(m.id))
+      .sort(byUse)
+      .slice(0, 10);
     if (topics.length > 0) {
       lines.push(`What you two talk about most: ${topics.map((m) => m.text).join("; ")}`);
     }
-    const skills = of("skill").sort(byUse).slice(0, 10);
+    const skills = of("skill")
+      .filter((m) => !pinnedIds.has(m.id))
+      .sort(byUse)
+      .slice(0, 10);
     if (skills.length > 0) {
-      lines.push(
-        `What Captain most often asks you to do: ${skills.map((m) => `${m.text} (${m.hits}x)`).join("; ")}`,
+      const skillsHeading = replaceInternalCaptain(
+        "What Captain most often asks you to do:",
+        userAddress,
       );
+      lines.push(`${skillsHeading} ${skills.map((m) => `${m.text} (${m.hits}x)`).join("; ")}`);
     }
-    const shown = always.length + recent.length + topics.length + skills.length;
+    const shown = pinned.length + always.length + recent.length + topics.length + skills.length;
     const hidden = list.length - Math.min(shown, list.length);
     if (hidden > 0) lines.push(`(${hidden} more memories are stored; find them with recall.)`);
     return lines.length > 0
@@ -371,7 +2131,16 @@ export class MemoryStore {
   }
 
   private persist(): Promise<void> {
-    const payload = JSON.stringify({ version: 1, memories: this.memories }, null, 2);
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        memories: this.memories,
+        ...(this.rules.length > 0 ? { ownerRules: this.rules } : {}),
+        ...(this.edges.length > 0 ? { edges: this.edges } : {}),
+      },
+      null,
+      2,
+    );
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {

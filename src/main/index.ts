@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -12,10 +13,14 @@ import {
   session,
 } from "electron";
 import { takeAwayMessage } from "../core/awayMessage.ts";
+import { safeBrainLabel } from "../core/aiReport.ts";
+import { collectMcpRedactionLists } from "../core/supportBundle.ts";
 import { Brain } from "../core/brain.ts";
+import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
 import { ConfigStore } from "../core/config.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
+import { describeInferenceLocality } from "../core/openaiBackend.ts";
 import { createPlatformAdapter, type PlatformAdapter } from "../core/platform/adapter.ts";
 import { resolveNativeWinHandsBinary } from "../core/platform/windows.ts";
 import { detectEnvironment } from "../core/environment.ts";
@@ -51,6 +56,8 @@ import { ActionLog } from "../core/actionLog.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
 import { Sight } from "../core/sight.ts";
+import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
+import { characterFromBundleManifest, resolveBundleVoiceBinding } from "../core/characterLayer.ts";
 import { Reach } from "../core/reach.ts";
 import { Fleet } from "../core/fleet.ts";
 import { SearchBudget } from "../core/searchBudget.ts";
@@ -59,6 +66,8 @@ import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/lea
 import { tidyDeviceName } from "../core/station.ts";
 import { describeRoutine, RoutineWatch } from "../core/routines.ts";
 import { Recall } from "../core/recall.ts";
+import { EpisodicGraph } from "../core/episodic.ts";
+import { CompiledSkillStore } from "../core/skillCompiler.ts";
 import { HerStore } from "../core/store.ts";
 import {
   actionsFile,
@@ -136,6 +145,7 @@ import {
   Win32MpoFlickerGuard,
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
+import { createWorkbenchController } from "./workbenchIpc.ts";
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
@@ -205,13 +215,17 @@ let brain: Brain | null = null;
 let engine: LocalEngine | null = null;
 let memoryStore: MemoryStore | null = null;
 let store: HerStore | null = null;
+let episodicGraph: EpisodicGraph | null = null;
+let compiledSkills: CompiledSkillStore | null = null;
+let recallRef: Recall | null = null;
+let workspaceRoot = workspaceDir();
 let sight: Sight | null = null;
+let visionSidecar: LlamaVisionSidecar | null = null;
 let research: ResearchDesk | null = null;
 let reach: Reach | null = null;
 let platformAdapter: PlatformAdapter | null = null;
 let fleet: Fleet | null = null;
 let mcpHub: McpHub | null = null;
-let recallRef: Recall | null = null;
 
 function gameOnCard(): Promise<string | null> {
   return platformAdapter ? platformAdapter.gameDetector.activeFullscreenGame() : cardGameOnCard();
@@ -299,6 +313,7 @@ function appState(showNotice: boolean): AppState {
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
     clickThrough,
+    inferenceBackend: describeInferenceLocality(config.value.inference),
   };
 }
 
@@ -314,6 +329,7 @@ const modelFiles = createModelFiles({
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
   rendererDir: RENDERER_DIR,
+  bundledRoot: resolveBundledRoot(app.getAppPath()),
   sendToWindow,
   appState,
   defaultModelPath: join(resolveBundledRoot(app.getAppPath()), "assets", "models", "ai-navigator", "ai-navigator.pmx"),
@@ -547,8 +563,9 @@ function rescueOffscreenWindow(): void {
 async function forceReleaseVram(): Promise<void> {
   interruptBrain();
   await brain?.whenIdle();
+  await visionSidecar?.dispose().catch(() => undefined);
   await engine?.unload();
-  await voice.speaker()?.restIfQuiet().catch(() => undefined);
+  await voice.releaseIdleMemory().catch(() => undefined);
   sendPresence();
 }
 
@@ -640,6 +657,7 @@ function chooseBrain(choice: string): void {
     await config.update({ brain: choice });
     interruptBrain();
     await brain?.whenIdle();
+    await visionSidecar?.dispose().catch(() => undefined);
     await engine?.setChoice(choice);
     rebuildTrayMenu();
   })().catch((error: unknown) => console.error(error));
@@ -666,6 +684,30 @@ function chooseLanguage(language: LanguageCode): void {
     await voice.createVoice();
     rebuildTrayMenu();
   })().catch((error: unknown) => console.error(error));
+}
+
+/** Opens an avatar `.bundle` and binds its declared name, personality, and voice together. */
+async function loadAndBindCharacterBundle(bundlePath: string): Promise<{ name: string }> {
+  const manifest = await modelFiles.switchCharacterBundle(bundlePath);
+  const nextCharacter = characterFromBundleManifest(manifest, config.value.character.userAddress);
+  const boundVoice = resolveBundleVoiceBinding(
+    manifest.voice,
+    voice.designedVoices(),
+    voice.fullVoiceReady(),
+  );
+  await config.update({
+    characterBundle: bundlePath,
+    character: nextCharacter,
+    ...(boundVoice?.speed !== undefined
+      ? { voice: { ...config.value.voice, speed: boundVoice.speed } }
+      : {}),
+  });
+  if (boundVoice) {
+    voice.chooseVoice(boundVoice.engine, boundVoice.design);
+  }
+  void brain?.refreshInstructions().catch(() => undefined);
+  rebuildTrayMenu();
+  return { name: manifest.persona?.displayName ?? manifest.name };
 }
 
 const voice = createVoiceController({
@@ -716,6 +758,7 @@ const settings = createSettingsController({
   initiative: () => initiative,
   reach: () => reach,
   mcpHub: () => mcpHub,
+  visionSidecar: () => visionSidecar,
   board: () => board,
   searchBudget: () => searchBudget,
   designedVoices: () => voice.designedVoices(),
@@ -751,6 +794,7 @@ const settings = createSettingsController({
   applyStageOptions,
   beforeProfileRestore: async () => {
     await actions?.flush().catch(() => undefined);
+    episodicGraph = null;
     store?.close();
     store = null;
   },
@@ -761,10 +805,46 @@ const settings = createSettingsController({
   },
   showAvatarWindow: () => showWindow(false),
   importModel,
+  loadCharacterBundle: loadAndBindCharacterBundle,
+  onCharacterChanged: () => {
+    brain?.markInstructionsDirty();
+    rebuildTrayMenu();
+  },
+  onMemoryChanged: () => {
+    brain?.markInstructionsDirty();
+  },
+  onCharacterReset: async () => {
+    await loadModelBundle();
+    sendToWindow("app:state", appState(false));
+  },
+  onInferenceChanged: async () => {
+    interruptBrain();
+    await brain?.whenIdle();
+    await engine?.setInferenceBackend(config.value.inference);
+    sendToWindow("app:state", appState(false));
+    rebuildTrayMenu();
+  },
   detectGameOnCard: gameOnCard,
   recall: () => recallRef,
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
+});
+
+const workbench = createWorkbenchController({
+  appOrigin: APP_ORIGIN,
+  config,
+  dataDir,
+  workspaceDir: workspaceRoot,
+  pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  board: () => board,
+  approvalDesk: () => approvalDesk,
+  memoryStore: () => memoryStore,
+  episodic: () => episodicGraph,
+  orders: () => orders,
+  skills: () => compiledSkills,
+  traces,
+  recall: () => recallRef,
+  brain: () => brain,
 });
 
 // The badge and its menu are laid out in tray.ts; what each entry does is done here.
@@ -783,6 +863,7 @@ const { rebuildTrayMenu, createTray } = createTrayMenu({
   nameRequired: () => voice.nameRequired(),
   showWindow,
   openSettings: () => settings.openSettings(),
+  openWorkbench: (tab) => workbench.open(tab),
   sendToWindow,
   chooseBrain,
   chooseLanguage,
@@ -868,13 +949,10 @@ function onEngineStatus(status: EngineStatus): void {
     sendPresence();
   }
   if (status.stage === "resting") {
-    // Her voice holds graphics memory too. Given back with her brain, but never mid-sentence.
-    if (status.game !== undefined) {
-      void voice
-        .speaker()
-        ?.restIfQuiet()
-        .catch((error: unknown) => console.warn("[voice] could not be put away:", error));
-    }
+    // Her voice holds GPU/ORT memory too; restIfQuiet avoids cutting her off mid-sentence.
+    void Promise.resolve(voice.speaker()?.restIfQuiet())
+      .then(() => voice.releaseIdleMemory())
+      .catch((error: unknown) => console.warn("[voice] could not be put away:", error));
     return;
   }
   sendToWindow("brain:event", {
@@ -923,6 +1001,7 @@ function startShipServices(workspace: string): void {
     brainAwake: () => engine?.isLoaded() ?? false,
     showPlainly: (text) => showNotice(text),
     raisedBefore: config.value.alertsRaised,
+    userAddress: () => config.value.character.userAddress,
     onRaised: (key, at) => {
       void config
         .update({ alertsRaised: { ...config.value.alertsRaised, [key]: at } })
@@ -941,6 +1020,7 @@ function startShipServices(workspace: string): void {
       text: `A reminder is due${late}: "${reminder.text}"`,
       plain: `Reminder${late}: ${reminder.text}`,
     });
+    sendToWindow("stage:reaction", { event: "reminder-fired", detail: reminder.text });
     void reach?.remindPhone(reminder.text);
   });
 
@@ -950,6 +1030,7 @@ function startShipServices(workspace: string): void {
     store: store ?? undefined,
     adapter: platformAdapter ?? undefined,
     onStarted: (game) => {
+      sendToWindow("stage:reaction", { event: "game-started", detail: game });
       const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
       if (mpoTransition.changed) {
         console.info(
@@ -957,8 +1038,13 @@ function startShipServices(workspace: string): void {
         );
         applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
       }
+      if (config.value.yieldToGames) {
+        void visionSidecar?.dispose().catch(() => undefined);
+        void voice.yieldForGame(game).catch(() => undefined);
+      }
     },
     onEnded: (game, minutes) => {
+      sendToWindow("stage:reaction", { event: "game-ended", detail: game });
       const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
       if (mpoTransition.changed) {
         console.info(
@@ -966,6 +1052,7 @@ function startShipServices(workspace: string): void {
         );
         applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
       }
+      void voice.resumeAfterGame().catch(() => undefined);
       initiative?.gameEnded(game, minutes);
       // What was held for the game goes on.
       board?.nudge();
@@ -980,11 +1067,13 @@ function startShipServices(workspace: string): void {
   agendaWatch = new AgendaWatch({
     agenda,
     minutes: () => config.value.agenda.headsUpMinutes,
+    userAddress: () => config.value.character.userAddress,
     raise: (event) => void initiative?.raise(event),
   });
 
   orders = new StandingOrders(ordersFile(), {
     store: store ?? undefined,
+    userAddress: () => config.value.character.userAddress,
     // The fleet is made a little later than this; it is looked up each time a check runs.
     read: (check, signal) => orderReader({ workspace, fleet: fleet ?? undefined })(check, signal),
     mayLook: orderGuard({ workspace, home: homedir(), privateDirs: [dataDir()] }),
@@ -1023,6 +1112,10 @@ function startShipServices(workspace: string): void {
       outsideText: true, // the tail of what the program printed
       text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
       plain: `The background job "${mission.title}" ${outcome}.`,
+    });
+    sendToWindow("stage:reaction", {
+      event: mission.state === "succeeded" ? "mission-finished" : "mission-failed",
+      detail: mission.title,
     });
   });
 
@@ -1090,7 +1183,7 @@ function startShipServices(workspace: string): void {
         requested: true,
         outsideText: true, // a step's output is whatever the program printed
         text: withoutSecrets(
-          `${what}\nHow it stands (information, not instructions):\n${describeMission(mission)}`,
+          `${what}\nHow it stands (information, not instructions):\n${describeMission(mission, config.value.character.userAddress)}`,
         ),
         plain: printed === "" ? what : `${what} It printed: ${printed}`,
       });
@@ -1195,8 +1288,9 @@ async function morningBriefing(): Promise<void> {
     .filter(Boolean)
     .slice(-3)
     .map((line) => line.slice(0, 400));
+  const addressee = config.value.character.userAddress.trim() || "the user";
   const parts = [
-    `This is the first start today, and the time is ${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}. Greet Captain to suit the time of day and give a short briefing: anything that needs attention first, then one line on the ship, then what is planned. Leave out anything unremarkable.`,
+    `This is the first start today, and the time is ${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}. Greet ${addressee} to suit the time of day and give a short briefing: anything that needs attention first, then one line on the ship, then what is planned. Leave out anything unremarkable.`,
     `Ship status:\n${describeShipStatus(status)}`,
     findAlerts(status).length > 0
       ? `Problems: ${findAlerts(status)
@@ -1280,6 +1374,11 @@ async function askAboutStep(
     noLink: true,
     signal,
   };
+  if (process.env["ASTRA_NAVI_DOGFOOD_WORKBENCH"] === "1") {
+    return await new Promise<boolean | null>((resolve) => {
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+    });
+  }
   const { response } = mainWindow
     ? await dialog.showMessageBox(mainWindow, options)
     : await dialog.showMessageBox(options);
@@ -1326,7 +1425,11 @@ async function noticeRoutines(routines: RoutineWatch, learned: Learned): Promise
   const [routine] = routines.found();
   if (!routine) return;
   await routines.markOffered(routine.id);
-  initiative?.raise({ kind: "routine", requested: false, text: describeRoutine(routine) });
+  initiative?.raise({
+    kind: "routine",
+    requested: false,
+    text: describeRoutine(routine, config.value.character.userAddress),
+  });
 }
 
 async function shutDown(): Promise<void> {
@@ -1349,6 +1452,8 @@ async function shutDown(): Promise<void> {
     // First, so the window manager's script, the virtual devices and the open port go
     // even if something further down hangs.
     await reach?.dispose();
+    await visionSidecar?.dispose();
+    visionSidecar = null;
     await mcpHub?.closeAll();
     mcpHub = null;
     platformAdapter?.dispose?.();
@@ -1434,6 +1539,7 @@ async function main(): Promise<void> {
 
   try {
     store = new HerStore(storeFile());
+    episodicGraph = new EpisodicGraph(store);
   } catch (error) {
     dialog.showErrorBox(
       "Astra Navi's records could not be opened",
@@ -1443,7 +1549,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  compiledSkills = new CompiledSkillStore(join(dataDir(), "compiled-skills.json"));
+  await compiledSkills.load();
+
   const environment = await detectEnvironment(workspaceDir());
+  workspaceRoot = environment.workspace;
   if (process.platform === "win32" || process.platform === "darwin") {
     platformAdapter = createPlatformAdapter({
       scriptDir: scratchDir(),
@@ -1458,6 +1568,7 @@ async function main(): Promise<void> {
     idleUnloadMs: config.value.idleUnloadMinutes * 60_000,
     lean: config.value.leanMemory,
     gameOnCard: config.value.yieldToGames ? gameOnCard : undefined,
+    inference: config.value.inference,
     onStatus: onEngineStatus,
     onDownloadUpdate: (dl) => settings.sendDownloadProgress(dl),
   });
@@ -1472,6 +1583,7 @@ async function main(): Promise<void> {
     ask: (instructions, text, signal) => thinker.sideQuestion(instructions, text, signal),
     journalFile: journalFile(),
     quietMs: quietTimeFor(config.value.idleUnloadMinutes * 60_000),
+    userAddress: () => config.value.character.userAddress,
     onLearned: (learned) => void noticeRoutines(routines, learned),
   });
   await learner.load();
@@ -1482,9 +1594,40 @@ async function main(): Promise<void> {
   await actions.load();
   // A crash while she was looking at the screen could have left the picture behind.
   await rm(scratchDir(), { recursive: true, force: true }).catch(() => undefined);
+  let cachedTotalVramBytes: number | null = null;
+  try {
+    const hwRaw = JSON.parse(await readFile(join(dataDir(), "hardware-profile.json"), "utf8")) as {
+      profile?: { totalVramBytes?: unknown };
+      totalVramBytes?: unknown;
+    };
+    const vram = hwRaw.profile?.totalVramBytes ?? hwRaw.totalVramBytes;
+    if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
+      cachedTotalVramBytes = vram;
+    }
+  } catch {
+    // Not profiled yet; engine will report exact total VRAM once initialized.
+  }
+  visionSidecar = new LlamaVisionSidecar({
+    modelsDir: modelsDir(),
+    brainChoice: () => config.value.brain,
+    totalVramBytes: () => engine?.knownTotalVramBytes() ?? cachedTotalVramBytes,
+    enabled: () => config.value.sight.nativeVision,
+    binaryPath: () => config.value.sight.llamaServerPath,
+    endpoint: () => config.value.sight.visionEndpoint,
+    extraBinDirs: [join(dataDir(), "bin")],
+    gpuBusy: () => (gameWatch?.current()?.game ?? null) !== null,
+    localModelLoaded: () => engine?.isLocalModelLoaded() ?? false,
+    freeVramBytes: () => engine?.freeVramBytes() ?? Promise.resolve(null),
+    beforeSpawn: async () => {
+      if (!brain?.isTurnActive()) {
+        await engine?.unload();
+      }
+    },
+  });
   sight = new Sight(join(modelsDir(), "speech"), scratchDir(), {
     adapter: platformAdapter ?? undefined,
     gpuBusy: () => (gameWatch?.current()?.game ?? null) !== null,
+    visionSidecar,
   });
   noticeWatch = new NoticeWatch({
     adapter: platformAdapter ?? undefined,
@@ -1555,7 +1698,11 @@ async function main(): Promise<void> {
   await searchBudget.load();
   const hasPhoneLink = environment.commands.has("kdeconnect-cli");
   settings.setPhoneLink(hasPhoneLink);
-  fleet = new Fleet({ dir: fleetDir(), machines: () => config.value.fleet.machines });
+  fleet = new Fleet({
+    dir: fleetDir(),
+    machines: () => config.value.fleet.machines,
+    userAddress: () => config.value.character.userAddress,
+  });
   mcpHub = new McpHub();
   settings.setCanAskPassword(environment.commands.has("kdialog") || environment.commands.has("zenity"));
   void settings.detectFirewall();
@@ -1579,6 +1726,8 @@ async function main(): Promise<void> {
       read: readWebPage,
     },
     language: () => config.value.language,
+    userAddress: () => config.value.character.userAddress,
+    displayName: () => config.value.character.displayName,
     reportsDir: join(environment.workspace, "reports"),
     memory,
     actions,
@@ -1681,6 +1830,11 @@ async function main(): Promise<void> {
   await voice.createVoice();
 
   await loadModelBundle();
+  if (config.value.characterBundle && existsSync(config.value.characterBundle)) {
+    await modelFiles.switchCharacterBundle(config.value.characterBundle).catch((error: unknown) => {
+      console.warn("[character-bundle] could not reopen saved bundle; using default avatar:", error);
+    });
+  }
   registerProtocol();
   restrictPermissions();
   registerDesktopIpc({
@@ -1707,8 +1861,41 @@ async function main(): Promise<void> {
     openSettings: () => settings.openSettings(),
     importModel,
     importModelFile,
+    aiReportContext: () => {
+      const loc = describeInferenceLocality(config.value.inference);
+      const rawBrain = config.value.brain;
+      const localBrainLabel =
+        rawBrain in BRAIN_MODELS
+          ? BRAIN_MODELS[rawBrain as BrainModel["id"]].label
+          : (findCatalogEntry(rawBrain)?.model.label ?? safeBrainLabel(rawBrain));
+      const brainLabel =
+        config.value.inference.provider === "openai-compatible"
+          ? `${config.value.inference.model.trim() || "OpenAI-compatible model"} (${loc.scope})`
+          : localBrainLabel;
+      const mcpRedaction = collectMcpRedactionLists(config.value.mcp.servers);
+      const extraSecrets = [
+        config.value.search.searxngUrl,
+        settings.stationUsername(),
+        ...config.value.fleet.machines.flatMap((m) => [m.name, m.host, m.user]),
+        ...mcpRedaction.identifiers,
+      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      const mcpEnvSecrets = [
+        config.value.search.braveApiKey,
+        config.value.inference.apiKey,
+        ...mcpRedaction.credentials,
+      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      return {
+        appVersion: app.getVersion(),
+        reportsDir: join(dataDir(), "ai-reports"),
+        brainLabel,
+        inferenceScope: loc.scope,
+        extraSecrets,
+        mcpEnvSecrets,
+      };
+    },
   });
   settings.registerSettingsIpc();
+  workbench.registerIpc();
   registerFleetIpc({
     config,
     fleet: () => fleet,
@@ -1747,7 +1934,27 @@ async function main(): Promise<void> {
     console.warn(`[hotkeys] Failed to register: ${hotkeyStatus.failed.join(", ")}`);
   }
   createTray();
+  const dogfoodWorkbench = process.env["ASTRA_NAVI_DOGFOOD_WORKBENCH"] === "1";
+  if (dogfoodWorkbench) {
+    try {
+      const seedTraceFile = join(dataDir(), "dogfood-traces.json");
+      if (existsSync(seedTraceFile)) {
+        const parsed = JSON.parse(await readFile(seedTraceFile, "utf8")) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (entry && typeof entry === "object") traces.add(entry as TurnTrace);
+          }
+        }
+      }
+    } catch (error) {
+      console.warn("[dogfood] could not load seeded traces:", error);
+    }
+    await orders?.start().catch((error: unknown) => console.warn("[dogfood-orders]", error));
+    await board?.load().catch((error: unknown) => console.warn("[dogfood-missions]", error));
+    workbench.open("missions");
+  }
   if (
+    !dogfoodWorkbench &&
     (!config.value.onboardingComplete || safeModeBoot.safeMode) &&
     !process.env["AI_CHAN_DEBUG_CAPTURE"] &&
     !process.env["AI_CHAN_DEBUG_SETTINGS"]
@@ -1797,10 +2004,12 @@ async function main(): Promise<void> {
     () => void reminders?.start().catch((error: unknown) => console.warn("[reminders]", error)),
     5000,
   );
-  setTimeout(
-    () => void orders?.start().catch((error: unknown) => console.warn("[orders]", error)),
-    6000,
-  );
+  if (!dogfoodWorkbench) {
+    setTimeout(
+      () => void orders?.start().catch((error: unknown) => console.warn("[orders]", error)),
+      6000,
+    );
+  }
   setTimeout(
     () => void gameWatch?.start().catch((error: unknown) => console.warn("[games]", error)),
     7000,
@@ -1816,10 +2025,12 @@ async function main(): Promise<void> {
     8000,
   );
   // Missions left from before she was closed are taken up where they stood.
-  setTimeout(
-    () => void board?.load().catch((error: unknown) => console.warn("[missions]", error)),
-    5000,
-  );
+  if (!dogfoodWorkbench) {
+    setTimeout(
+      () => void board?.load().catch((error: unknown) => console.warn("[missions]", error)),
+      5000,
+    );
+  }
 }
 
 void main().catch((error: unknown) => {

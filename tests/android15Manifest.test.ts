@@ -20,11 +20,14 @@ describe("Android 15 (API 35) companion app manifest and AlertPollerService sche
       /<uses-permission\s+android:name="android\.permission\.POST_NOTIFICATIONS"\s*\/>/,
     );
 
-    // Security baseline: no cloud backup, no cleartext traffic, non-exported background service.
+    // Security baseline: no cloud backup, no cleartext traffic, non-exported background services/receivers.
     expect(manifest).toContain('android:allowBackup="false"');
     expect(manifest).toContain('android:usesCleartextTraffic="false"');
     expect(manifest).toMatch(
       /<service[^>]*android:name="\.AlertPollerService"[^>]*android:exported="false"[^>]*android:permission="android\.permission\.BIND_JOB_SERVICE"/s,
+    );
+    expect(manifest).toMatch(
+      /<receiver[^>]*android:name="\.ApprovalActionReceiver"[^>]*android:exported="false"/s,
     );
     // Avoids Android 15 foregroundServiceType timeout restrictions by using JobService instead.
     expect(manifest).not.toContain("FOREGROUND_SERVICE");
@@ -56,5 +59,15 @@ describe("Android 15 (API 35) companion app manifest and AlertPollerService sche
     expect(poller).toContain("PinnedTls.openPinned(");
     expect(poller).toContain("onStopJob(JobParameters");
     expect(poller).toContain("conn::disconnect");
+  });
+
+  it("keeps notification on 401 and clears session_token in ApprovalActionReceiver", async () => {
+    const receiver = await readFile(join(JAVA_DIR, "ApprovalActionReceiver.java"), "utf8");
+
+    expect(receiver).toContain('PinnedTls.openPinned(address, fingerprint, "/approve")');
+    expect(receiver).toContain("if (status >= 200 && status < 300)");
+    expect(receiver).toContain("nm.cancel(notifyId)");
+    expect(receiver).toContain("status == 401");
+    expect(receiver).toContain("remove(MainActivity.KEY_SESSION_TOKEN)");
   });
 });

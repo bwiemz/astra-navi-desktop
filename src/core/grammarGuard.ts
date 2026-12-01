@@ -655,3 +655,229 @@ export function hardenFunctionsForGrammar(
   }
   return out;
 }
+
+// --- Per-Checkpoint GBNF Non-Empty Response Preflight ---------------------
+
+export interface GbnfPreflightProbeResult {
+  checkpointId: string;
+  multimodal: boolean;
+  gbnfSafe: boolean;
+  emptyResponseDetected: boolean;
+  fallbackMode: "strict-gbnf" | "json-schema-validator-only";
+  rawSample: string;
+  latencyMs: number;
+  checkedAtMs: number;
+  reason: string;
+}
+
+export type GbnfPreflightProbeFn = (
+  prompt: string,
+  gbnfGrammar: string,
+) => Promise<{ text: string; tokensGenerated?: number }>;
+
+const DEFAULT_PREFLIGHT_SCHEMA: JsonSchemaLike = {
+  type: "object",
+  additionalProperties: false,
+  required: ["ok", "status"],
+  properties: {
+    ok: { type: "boolean" },
+    status: { type: "string", minLength: 1 },
+  },
+};
+
+const DEFAULT_PREFLIGHT_PROMPT =
+  'Return strictly valid JSON matching {"ok": true, "status": "ready"}.';
+
+/**
+ * Matches checkpoints known to suffer from empty-response/BOS-EOS collisions under strict
+ * llama.cpp GBNF grammars (notably Qwen3-VL / Qwen2.5-VL multimodal checkpoints).
+ */
+const GBNF_SENSITIVE_CHECKPOINT_RE =
+  /\b(?:qwen3(?:\.\d+)?-vl|qwen2\.5-vl|qwen-vl|internvl|minicpm-v|minicpm-o)\b/i;
+
+export function isKnownGbnfSensitiveCheckpoint(checkpointId: string): boolean {
+  return GBNF_SENSITIVE_CHECKPOINT_RE.test(checkpointId.trim());
+}
+
+/**
+ * Executes a deterministic single-turn GBNF probe against a checkpoint to verify it emits
+ * a non-empty schema-valid JSON response under strict GBNF decoding rather than returning
+ * an empty string (Qwen3-VL strict-grammar bug).
+ */
+export async function runGbnfCheckpointPreflight(
+  checkpointId: string,
+  probeFn: GbnfPreflightProbeFn,
+  options: {
+    multimodal?: boolean;
+    schema?: JsonSchemaLike;
+    prompt?: string;
+    nowMs?: () => number;
+  } = {},
+): Promise<GbnfPreflightProbeResult> {
+  const cleanId = checkpointId.trim() || "unknown-checkpoint";
+  const multimodal = options.multimodal === true;
+  const schema = hardenJsonSchema(options.schema ?? DEFAULT_PREFLIGHT_SCHEMA);
+  const gbnf = compileJsonSchemaToGbnf(schema, "root");
+  const prompt = options.prompt ?? DEFAULT_PREFLIGHT_PROMPT;
+  const now = options.nowMs ?? (() => Date.now());
+  const started = now();
+
+  let rawText: string;
+  let tokensGenerated: number | undefined;
+  try {
+    const out = await probeFn(prompt, gbnf);
+    rawText = typeof out.text === "string" ? out.text : "";
+    tokensGenerated = out.tokensGenerated;
+  } catch (err) {
+    const latencyMs = Math.max(0, now() - started);
+    return {
+      checkpointId: cleanId,
+      multimodal,
+      gbnfSafe: false,
+      emptyResponseDetected: false,
+      fallbackMode: "json-schema-validator-only",
+      rawSample: "",
+      latencyMs,
+      checkedAtMs: now(),
+      reason: `GBNF preflight probe threw (${err instanceof Error ? err.message : String(err)}); disabling strict GBNF in favor of runtime JSON Schema validation.`,
+    };
+  }
+
+  const latencyMs = Math.max(0, now() - started);
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0 || tokensGenerated === 0) {
+    return {
+      checkpointId: cleanId,
+      multimodal,
+      gbnfSafe: false,
+      emptyResponseDetected: true,
+      fallbackMode: "json-schema-validator-only",
+      rawSample: "",
+      latencyMs,
+      checkedAtMs: now(),
+      reason: `Checkpoint "${cleanId}" returned an empty response under strict GBNF (known Qwen3-VL grammar conflict); falling back to json-schema-validator-only.`,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      checkpointId: cleanId,
+      multimodal,
+      gbnfSafe: false,
+      emptyResponseDetected: false,
+      fallbackMode: "json-schema-validator-only",
+      rawSample: trimmed.slice(0, 200),
+      latencyMs,
+      checkedAtMs: now(),
+      reason: `Checkpoint "${cleanId}" emitted non-JSON output under strict GBNF; falling back to json-schema-validator-only.`,
+    };
+  }
+
+  const valid = validateToolArguments(schema, parsed);
+  if (!valid.ok) {
+    return {
+      checkpointId: cleanId,
+      multimodal,
+      gbnfSafe: false,
+      emptyResponseDetected: false,
+      fallbackMode: "json-schema-validator-only",
+      rawSample: trimmed.slice(0, 200),
+      latencyMs,
+      checkedAtMs: now(),
+      reason: `Checkpoint "${cleanId}" failed GBNF probe schema validation (${valid.errors.join("; ")}); falling back to json-schema-validator-only.`,
+    };
+  }
+
+  return {
+    checkpointId: cleanId,
+    multimodal,
+    gbnfSafe: true,
+    emptyResponseDetected: false,
+    fallbackMode: "strict-gbnf",
+    rawSample: trimmed.slice(0, 200),
+    latencyMs,
+    checkedAtMs: now(),
+    reason: `Checkpoint "${cleanId}" passed non-empty GBNF preflight check.`,
+  };
+}
+
+/**
+ * Per-checkpoint cache of GBNF preflight results so each loaded GGUF/multimodal pair is
+ * probed once per session and unsafe checkpoints automatically bypass strict GBNF while
+ * retaining full runtime `validateToolArguments` + `ToolLoopGuard` protection.
+ */
+export class GbnfCheckpointPreflightCache {
+  private readonly results = new Map<string, GbnfPreflightProbeResult>();
+
+  private static keyOf(checkpointId: string, multimodal: boolean): string {
+    return `${checkpointId.trim().toLowerCase()}::${multimodal ? "mm" : "text"}`;
+  }
+
+  getCached(checkpointId: string, multimodal = false): GbnfPreflightProbeResult | null {
+    return this.results.get(GbnfCheckpointPreflightCache.keyOf(checkpointId, multimodal)) ?? null;
+  }
+
+  async preflight(
+    checkpointId: string,
+    probeFn: GbnfPreflightProbeFn,
+    options: {
+      multimodal?: boolean;
+      schema?: JsonSchemaLike;
+      prompt?: string;
+      force?: boolean;
+      nowMs?: () => number;
+    } = {},
+  ): Promise<GbnfPreflightProbeResult> {
+    const multimodal = options.multimodal === true;
+    const key = GbnfCheckpointPreflightCache.keyOf(checkpointId, multimodal);
+    if (!options.force) {
+      const existing = this.results.get(key);
+      if (existing) return existing;
+    }
+    const result = await runGbnfCheckpointPreflight(checkpointId, probeFn, options);
+    this.results.set(key, result);
+    return result;
+  }
+
+  shouldUseStrictGbnf(
+    checkpointId: string,
+    multimodal = false,
+  ): { useGbnf: boolean; reason: string; cached: GbnfPreflightProbeResult | null } {
+    const cached = this.getCached(checkpointId, multimodal);
+    if (cached) {
+      return { useGbnf: cached.gbnfSafe, reason: cached.reason, cached };
+    }
+    if (multimodal || isKnownGbnfSensitiveCheckpoint(checkpointId)) {
+      return {
+        useGbnf: false,
+        reason: `Checkpoint "${checkpointId}" requires a passing non-empty GBNF preflight before enabling strict GBNF.`,
+        cached: null,
+      };
+    }
+    return {
+      useGbnf: true,
+      reason: `Checkpoint "${checkpointId}" is not flagged as GBNF-sensitive.`,
+      cached: null,
+    };
+  }
+
+  invalidate(checkpointId: string, multimodal?: boolean): void {
+    if (multimodal !== undefined) {
+      this.results.delete(GbnfCheckpointPreflightCache.keyOf(checkpointId, multimodal));
+      return;
+    }
+    this.results.delete(GbnfCheckpointPreflightCache.keyOf(checkpointId, false));
+    this.results.delete(GbnfCheckpointPreflightCache.keyOf(checkpointId, true));
+  }
+
+  listResults(): GbnfPreflightProbeResult[] {
+    return [...this.results.values()];
+  }
+
+  clear(): void {
+    this.results.clear();
+  }
+}

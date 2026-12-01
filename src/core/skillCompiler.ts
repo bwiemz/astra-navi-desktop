@@ -3,16 +3,27 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import type { Embedder } from "./embedder.ts";
+import {
+  detectMemoryPoisoning,
+  MemoryContractError,
+  PROVENANCE_CLASSES,
+  type ProvenanceClass,
+} from "./memory.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen } from "./unseen.ts";
 
 /**
- * Compiled Reusable Skill Synthesis (Tier 10 §5.2).
+ * Compiled Reusable Skill Synthesis (Tier 10 §5.2) + Phase 2 Deterministic Memory Contracts
+ * & Agent S4 Dry-Run Macro Validation.
  *
  * Distills recurring verified multi-step workflows into parameterized, capability-bounded
- * local skill definitions requiring explicit user ratification before router activation
- * and automatic drift demotion when post-conditions diverge.
+ * local skill definitions:
+ * - Blocks synthesis, proposal, recalibration, and promotion whenever a turn is
+ *   `readOutsideText`-tainted (unless explicit owner confirmation).
+ * - Screens all macro literals and sayings against MemoryGraft / sleeper-poisoning payloads.
+ * - Requires dry-run harness validation (`dryRunValidateSkill` / `promoteValidated` /
+ *   `evolveMacro`) with digest pinning before promoting evolved/compiled desktop macros.
  */
 
 export const SkillParamSchema = z.object({
@@ -33,8 +44,37 @@ export const SkillStepSchema = z.object({
 });
 export type SkillStep = z.infer<typeof SkillStepSchema>;
 
-export const CompiledSkillStatusSchema = z.enum(["proposed", "active", "needs_recalibration"]);
+export const CompiledSkillStatusSchema = z.enum([
+  "proposed",
+  "active",
+  "needs_recalibration",
+  "revoked",
+]);
 export type CompiledSkillStatus = z.infer<typeof CompiledSkillStatusSchema>;
+
+export const DryRunStepOutcomeSchema = z.object({
+  caseName: z.string().min(1).max(120),
+  stepIndex: z.number().int().min(0),
+  tool: z.string(),
+  capability: z.string(),
+  passed: z.boolean(),
+  permissionDecision: z.enum(["allow", "ask", "blocked"]),
+  postConditionMatched: z.boolean(),
+  outputSample: z.string().max(400).optional(),
+  error: z.string().max(300).optional(),
+});
+export type DryRunStepOutcome = z.infer<typeof DryRunStepOutcomeSchema>;
+
+export const DryRunValidationReportSchema = z.object({
+  passed: z.boolean(),
+  validatedAt: z.string(),
+  skillDigest: z.string(),
+  casesRun: z.number().int().min(0),
+  casesPassed: z.number().int().min(0),
+  stepOutcomes: z.array(DryRunStepOutcomeSchema),
+  failures: z.array(z.string()),
+});
+export type DryRunValidationReport = z.infer<typeof DryRunValidationReportSchema>;
 
 export const CompiledSkillSchema = z.object({
   id: z.string().min(1).max(120),
@@ -52,6 +92,10 @@ export const CompiledSkillSchema = z.object({
   driftReason: z.string().nullable(),
   sayings: z.array(z.string().min(1).max(200)).max(16),
   embedding: z.array(z.number()).optional(),
+  provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
+  sourceTurnId: z.string().max(120).nullable().optional(),
+  dryRunValidation: DryRunValidationReportSchema.nullable().optional(),
+  version: z.number().int().min(1).optional(),
 });
 export type CompiledSkill = z.infer<typeof CompiledSkillSchema>;
 
@@ -73,11 +117,24 @@ export interface ObservedTrajectory {
   title: string;
   steps: readonly ObservedStep[];
   at: string;
+  /** True when external untrusted text was observed during this trajectory. */
+  readOutsideText?: boolean;
+  /** Explicit human owner confirmation overriding a readOutsideText taint latch. */
+  ownerConfirmed?: boolean;
+  /** Out-of-band provenance class attached to the trajectory. */
+  provenanceClass?: ProvenanceClass;
+  /** Originating conversation turn ID. */
+  sourceTurnId?: string;
 }
 
-export type SynthesisOutcome =
-  | { ok: true; skill: CompiledSkill }
-  | { ok: false; reason: string };
+export interface SkillWriteContext {
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  provenanceClass?: ProvenanceClass;
+  sourceTurnId?: string;
+}
+
+export type SynthesisOutcome = { ok: true; skill: CompiledSkill } | { ok: false; reason: string };
 
 export interface RenderedSkillStep {
   index: number;
@@ -111,6 +168,22 @@ export interface RouterSkillDescriptor {
   embeddings?: Float32Array[];
 }
 
+export interface DryRunCase {
+  name: string;
+  params: Readonly<Record<string, string | number | boolean>>;
+  policyContext: PolicyContext;
+  simulateStep: (
+    step: RenderedSkillStep,
+  ) => Promise<{ ok: boolean; output?: string; postConditionMet?: boolean; error?: string }>;
+}
+
+export interface DryRunHarness {
+  cases: readonly DryRunCase[];
+  now?: () => Date;
+  /** Defaults to true: a macro that triggers `ask` prompts on its own validation fixture cannot promote. */
+  failOnAsk?: boolean;
+}
+
 function toSlug(raw: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -134,13 +207,88 @@ function validateSafeLiteral(label: string, value: string | number | boolean): s
   if (typeof value !== "string") return null;
   if (hasUnseen(value)) return `${label} contains hidden or control characters.`;
   if (containsSecret(value)) return `${label} contains secret-like credentials.`;
+  const poison = detectMemoryPoisoning(value);
+  if (poison.poisoned) {
+    return `${label} failed memory-safety screening (${poison.category}): ${poison.reasons[0] ?? "blocked"}`;
+  }
   return null;
+}
+
+function assertUntaintedSkillWrite(
+  context: SkillWriteContext | undefined,
+  skillProvenance?: ProvenanceClass,
+): void {
+  if (context?.readOutsideText === true && context.ownerConfirmed !== true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "Compiled-skill write blocked: turn is readOutsideText-tainted without explicit owner confirmation.",
+    );
+  }
+  const effective = context?.provenanceClass ?? skillProvenance;
+  if (effective === "outside_tainted" && context?.ownerConfirmed !== true) {
+    throw new MemoryContractError(
+      "TAINTED_WRITE_BLOCKED",
+      "Blocked compiled-skill write with outside_tainted provenance without explicit owner confirmation.",
+    );
+  }
+}
+
+function assertSkillContentsClean(
+  skill: Pick<CompiledSkill, "name" | "description" | "sayings" | "steps">,
+): void {
+  const texts = [skill.name, skill.description, ...skill.sayings];
+  for (const text of texts) {
+    const poison = detectMemoryPoisoning(text);
+    if (poison.poisoned) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Compiled skill rejected (${poison.category}): ${poison.reasons[0] ?? "poisoned metadata"}`,
+      );
+    }
+  }
+  for (const [idx, step] of skill.steps.entries()) {
+    for (const [key, val] of Object.entries(step.argsTemplate)) {
+      const err = validateSafeLiteral(`Step ${idx + 1} arg "${key}"`, val);
+      if (err) {
+        throw new MemoryContractError("POISON_PAYLOAD_BLOCKED", err);
+      }
+    }
+  }
+}
+
+/**
+ * Computes a canonical SHA-256 digest over a compiled skill's parameters, steps, and
+ * required capabilities so any post-validation mutation invalidates prior dry-run results.
+ */
+export function computeSkillDigest(
+  skill: Pick<CompiledSkill, "params" | "steps" | "requiredCapabilities">,
+): string {
+  const canonical = {
+    params: skill.params.map((p) => ({
+      name: p.name,
+      type: p.type,
+      required: p.required,
+      pattern: p.pattern ?? null,
+      defaultValue: p.defaultValue ?? null,
+    })),
+    steps: skill.steps.map((s) => ({
+      tool: s.tool,
+      capability: s.capability,
+      expectedOutputPattern: s.expectedOutputPattern ?? null,
+      argsTemplate: Object.keys(s.argsTemplate)
+        .sort((a, b) => a.localeCompare(b))
+        .map((k) => [k, s.argsTemplate[k]]),
+    })),
+    requiredCapabilities: [...skill.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
 /**
  * Compiles verified recurring trajectories into a `proposed` parameterized `CompiledSkill`.
- * Rejects secrets, invisible characters, mismatched step sequences, or capability escalation
- * beyond the intersection of capabilities granted across training runs.
+ * Rejects tainted trajectories (`readOutsideText` without `ownerConfirmed`), secrets,
+ * invisible characters, MemoryGraft/sleeper-poison payloads, mismatched step sequences,
+ * or capability escalation beyond the intersection of capabilities granted across training runs.
  */
 export function synthesizeSkillFromTrajectories(
   trajectories: readonly ObservedTrajectory[],
@@ -167,6 +315,15 @@ export function synthesizeSkillFromTrajectories(
   for (let runIdx = 0; runIdx < trajectories.length; runIdx += 1) {
     const traj = trajectories[runIdx];
     if (!traj) continue;
+    if (
+      (traj.readOutsideText === true || traj.provenanceClass === "outside_tainted") &&
+      traj.ownerConfirmed !== true
+    ) {
+      return {
+        ok: false,
+        reason: `Blocked: trajectory ${runIdx + 1} is readOutsideText-tainted without explicit owner confirmation.`,
+      };
+    }
     const runTextErr =
       validateSafeLiteral("Task key", traj.taskKey) ?? validateSafeLiteral("Title", traj.title);
     if (runTextErr) return { ok: false, reason: runTextErr };
@@ -191,11 +348,20 @@ export function synthesizeSkillFromTrajectories(
         };
       }
       for (const [k, v] of Object.entries(step.args)) {
-        if (typeof v === "string" && hasUnseen(v)) {
-          return {
-            ok: false,
-            reason: `Argument "${k}" on step ${stepIdx + 1} contains hidden characters.`,
-          };
+        if (typeof v === "string") {
+          if (hasUnseen(v)) {
+            return {
+              ok: false,
+              reason: `Argument "${k}" on step ${stepIdx + 1} contains hidden characters.`,
+            };
+          }
+          const poison = detectMemoryPoisoning(v);
+          if (poison.poisoned) {
+            return {
+              ok: false,
+              reason: `Argument "${k}" on step ${stepIdx + 1} rejected (${poison.category}): ${poison.reasons[0] ?? "unsafe"}`,
+            };
+          }
         }
       }
     }
@@ -246,9 +412,9 @@ export function synthesizeSkillFromTrajectories(
     }
     capabilitySet.add(chosenCap);
 
-    const allArgKeys = [
-      ...new Set(stepsAtIndex.flatMap((s) => Object.keys(s.args))),
-    ].sort((a, b) => a.localeCompare(b));
+    const allArgKeys = [...new Set(stepsAtIndex.flatMap((s) => Object.keys(s.args)))].sort((a, b) =>
+      a.localeCompare(b),
+    );
     for (const step of stepsAtIndex) {
       if (Object.keys(step.args).length !== allArgKeys.length) {
         return {
@@ -295,6 +461,11 @@ export function synthesizeSkillFromTrajectories(
     .slice(0, 8);
   const nowIso = (options.now?.() ?? new Date()).toISOString();
   const sayings = [...new Set(trajectories.map((t) => t.title.trim()).filter(Boolean))].slice(0, 8);
+  const allOwnerDirect = trajectories.every(
+    (t) => t.provenanceClass === "owner_direct" || t.ownerConfirmed === true,
+  );
+  const provenanceClass: ProvenanceClass = allOwnerDirect ? "owner_direct" : "agent_inferred";
+  const lastTurnId = [...trajectories].reverse().find((t) => t.sourceTurnId)?.sourceTurnId ?? null;
 
   return {
     ok: true,
@@ -313,6 +484,10 @@ export function synthesizeSkillFromTrajectories(
       ratifiedAt: null,
       driftReason: null,
       sayings: sayings.length > 0 ? sayings : [first.title.trim()],
+      provenanceClass,
+      sourceTurnId: lastTurnId,
+      dryRunValidation: null,
+      version: 1,
     },
   };
 }
@@ -327,7 +502,9 @@ export function renderSkillSteps(
     const raw = inputParams[param.name] ?? param.defaultValue;
     if (raw === undefined) {
       if (param.required) {
-        throw new Error(`Compiled skill "${skill.slug}" missing required parameter "${param.name}".`);
+        throw new Error(
+          `Compiled skill "${skill.slug}" missing required parameter "${param.name}".`,
+        );
       }
       continue;
     }
@@ -335,9 +512,7 @@ export function renderSkillSteps(
       throw new Error(`Parameter "${param.name}" must be a finite number.`);
     }
     if (valueType(raw) !== param.type) {
-      throw new Error(
-        `Parameter "${param.name}" expected ${param.type}, received ${typeof raw}.`,
-      );
+      throw new Error(`Parameter "${param.name}" expected ${param.type}, received ${typeof raw}.`);
     }
     if (typeof raw === "string") {
       if (hasUnseen(raw)) {
@@ -384,6 +559,167 @@ export function renderSkillSteps(
   });
 }
 
+/**
+ * Agent S4 dry-run harness validator for evolved/compiled desktop macros.
+ * Executes every dry-run test case through parameter rendering, `permissions.ts` (`toolVerdict`),
+ * capability bounds, and simulated post-condition verification, binding the result to the
+ * canonical SHA-256 `skillDigest`.
+ */
+export async function dryRunValidateSkill(
+  skill: CompiledSkill,
+  harness: DryRunHarness,
+): Promise<DryRunValidationReport> {
+  const validatedAt = (harness.now?.() ?? new Date()).toISOString();
+  const skillDigest = computeSkillDigest(skill);
+  const failures: string[] = [];
+  const stepOutcomes: DryRunStepOutcome[] = [];
+
+  if (skill.provenanceClass === "outside_tainted") {
+    failures.push("Cannot validate an outside_tainted skill for promotion.");
+  }
+  try {
+    assertSkillContentsClean(skill);
+  } catch (error) {
+    failures.push(error instanceof Error ? error.message : String(error));
+  }
+  if (harness.cases.length === 0) {
+    failures.push("Dry-run harness must provide at least one validation case.");
+  }
+
+  let casesPassed = 0;
+  const failOnAsk = harness.failOnAsk !== false;
+
+  for (const testCase of harness.cases) {
+    let casePassed = failures.length === 0;
+    if (testCase.policyContext.readOutsideText === true) {
+      failures.push(
+        `Case "${testCase.name}": dry-run validation cannot run under readOutsideText-tainted context.`,
+      );
+      continue;
+    }
+
+    let rendered: RenderedSkillStep[];
+    try {
+      rendered = renderSkillSteps(skill, testCase.params);
+    } catch (error) {
+      failures.push(
+        `Case "${testCase.name}": parameter rendering failed — ${error instanceof Error ? error.message : String(error)}`,
+      );
+      continue;
+    }
+
+    for (const step of rendered) {
+      if (!skill.requiredCapabilities.includes(step.capability)) {
+        const msg = `Case "${testCase.name}" step ${step.index + 1}: undeclared capability "${step.capability}".`;
+        failures.push(msg);
+        stepOutcomes.push({
+          caseName: testCase.name,
+          stepIndex: step.index,
+          tool: step.tool,
+          capability: step.capability,
+          passed: false,
+          permissionDecision: "blocked",
+          postConditionMatched: false,
+          error: msg,
+        });
+        casePassed = false;
+        continue;
+      }
+
+      let permissionDecision: "allow" | "ask" | "blocked";
+      let permError: string | undefined;
+      try {
+        const verdict = await toolVerdict(step.tool, step.args, testCase.policyContext);
+        permissionDecision = verdict.decision;
+        if (verdict.decision === "ask" && failOnAsk) {
+          permError = `Step ${step.index + 1} (${step.tool}) requires interactive approval (${verdict.reason ?? "policy ask"}).`;
+        }
+      } catch (error) {
+        permissionDecision = "blocked";
+        permError = error instanceof Error ? error.message : String(error);
+      }
+
+      if (permissionDecision === "blocked" || permError) {
+        const msg = `Case "${testCase.name}" step ${step.index + 1}: ${permError ?? "blocked by permissions"}`;
+        failures.push(msg);
+        stepOutcomes.push({
+          caseName: testCase.name,
+          stepIndex: step.index,
+          tool: step.tool,
+          capability: step.capability,
+          passed: false,
+          permissionDecision,
+          postConditionMatched: false,
+          error: msg.slice(0, 300),
+        });
+        casePassed = false;
+        continue;
+      }
+
+      try {
+        const sim = await testCase.simulateStep(step);
+        const output = sim.output ?? "";
+        const patternOk = step.expectedOutputPattern
+          ? new RegExp(step.expectedOutputPattern).test(output)
+          : true;
+        const postOk = sim.ok && sim.postConditionMet !== false && patternOk;
+        const errMsg = !sim.ok
+          ? (sim.error ?? "Simulated step execution failed.")
+          : sim.postConditionMet === false
+            ? (sim.error ?? "Simulated post-condition returned false.")
+            : !patternOk
+              ? `Output did not match expectedOutputPattern /${step.expectedOutputPattern}/.`
+              : undefined;
+
+        if (!postOk) {
+          failures.push(`Case "${testCase.name}" step ${step.index + 1}: ${errMsg ?? "failed"}`);
+          casePassed = false;
+        }
+        stepOutcomes.push({
+          caseName: testCase.name,
+          stepIndex: step.index,
+          tool: step.tool,
+          capability: step.capability,
+          passed: postOk,
+          permissionDecision,
+          postConditionMatched: postOk,
+          ...(output ? { outputSample: output.slice(0, 400) } : {}),
+          ...(errMsg ? { error: errMsg.slice(0, 300) } : {}),
+        });
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        failures.push(
+          `Case "${testCase.name}" step ${step.index + 1}: simulator threw — ${errMsg}`,
+        );
+        stepOutcomes.push({
+          caseName: testCase.name,
+          stepIndex: step.index,
+          tool: step.tool,
+          capability: step.capability,
+          passed: false,
+          permissionDecision,
+          postConditionMatched: false,
+          error: errMsg.slice(0, 300),
+        });
+        casePassed = false;
+      }
+    }
+
+    if (casePassed) casesPassed += 1;
+  }
+
+  return {
+    passed:
+      failures.length === 0 && harness.cases.length > 0 && casesPassed === harness.cases.length,
+    validatedAt,
+    skillDigest,
+    casesRun: harness.cases.length,
+    casesPassed,
+    stepOutcomes,
+    failures,
+  };
+}
+
 export class CompiledSkillStore {
   private readonly filePath: string;
   private readonly now: () => Date;
@@ -418,37 +754,171 @@ export class CompiledSkillStore {
     return found ? structuredClone(found) : undefined;
   }
 
-  async propose(skill: CompiledSkill): Promise<CompiledSkill> {
+  async propose(skill: CompiledSkill, context?: SkillWriteContext): Promise<CompiledSkill> {
+    assertUntaintedSkillWrite(context, skill.provenanceClass);
     const parsed = CompiledSkillSchema.parse(skill);
     if (parsed.status !== "proposed" || parsed.ratifiedAt !== null) {
       throw new Error("Newly proposed skills must start unratified in state 'proposed'.");
+    }
+    if (!context?.ownerConfirmed) {
+      assertSkillContentsClean(parsed);
     }
     if (this.skills.some((s) => s.slug === parsed.slug || s.id === parsed.id)) {
       throw new Error(`Skill "${parsed.slug}" already exists.`);
     }
     for (const step of parsed.steps) {
       if (!parsed.requiredCapabilities.includes(step.capability)) {
-        throw new Error(`Skill "${parsed.slug}" declares undeclared capability "${step.capability}".`);
+        throw new Error(
+          `Skill "${parsed.slug}" declares undeclared capability "${step.capability}".`,
+        );
       }
     }
     const stored = structuredClone(parsed);
+    if (!stored.provenanceClass) {
+      stored.provenanceClass =
+        context?.provenanceClass ?? (context?.ownerConfirmed ? "owner_direct" : "agent_inferred");
+    }
+    if (context?.sourceTurnId && !stored.sourceTurnId) {
+      stored.sourceTurnId = context.sourceTurnId;
+    }
     this.skills.push(stored);
     await this.persist();
     return structuredClone(stored);
   }
 
-  /** Transitions a `proposed` skill to `active` upon explicit user ratification. */
-  async ratify(id: string): Promise<CompiledSkill> {
+  /**
+   * Executes the Agent S4 dry-run harness against a stored skill and records the digest-pinned
+   * validation report without activating the skill yet.
+   */
+  async runDryRunValidation(id: string, harness: DryRunHarness): Promise<DryRunValidationReport> {
     const skill = this.skills.find((s) => s.id === id);
     if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    const report = await dryRunValidateSkill(skill, {
+      ...harness,
+      now: harness.now ?? this.now,
+    });
+    skill.dryRunValidation = report;
+    skill.updatedAt = report.validatedAt;
+    await this.persist();
+    return structuredClone(report);
+  }
+
+  /**
+   * Transitions a `proposed` skill to `active` upon explicit user ratification.
+   * Blocks tainted writes unless `ownerConfirmed` and optionally enforces prior dry-run validation.
+   */
+  async ratify(
+    id: string,
+    options: SkillWriteContext & { requireDryRun?: boolean } = {},
+  ): Promise<CompiledSkill> {
+    const skill = this.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    assertUntaintedSkillWrite(options, skill.provenanceClass);
     if (skill.status !== "proposed") {
-      throw new Error(`Skill "${skill.slug}" must be in 'proposed' state to ratify (currently '${skill.status}').`);
+      throw new Error(
+        `Skill "${skill.slug}" must be in 'proposed' state to ratify (currently '${skill.status}').`,
+      );
+    }
+    if (options.requireDryRun) {
+      const digest = computeSkillDigest(skill);
+      if (
+        !skill.dryRunValidation ||
+        !skill.dryRunValidation.passed ||
+        skill.dryRunValidation.skillDigest !== digest
+      ) {
+        throw new MemoryContractError(
+          "UNVALIDATED_SKILL_PROMOTION",
+          `Compiled skill "${skill.slug}" cannot be promoted without a fresh passing dry-run harness validation matching its current digest.`,
+        );
+      }
     }
     const nowIso = this.now().toISOString();
     skill.status = "active";
     skill.ratifiedAt = nowIso;
     skill.updatedAt = nowIso;
     skill.driftReason = null;
+    await this.persist();
+    return structuredClone(skill);
+  }
+
+  /**
+   * Strictly promotes a compiled/evolved skill ONLY when a fresh, digest-matching dry-run
+   * harness validation has passed and the write context is untainted (Agent S4 pattern).
+   */
+  async promoteValidated(id: string, context?: SkillWriteContext): Promise<CompiledSkill> {
+    return this.ratify(id, { ...context, requireDryRun: true });
+  }
+
+  /**
+   * Agent S4 macro evolution workflow: validates candidate evolved desktop macro steps in
+   * an isolated dry-run harness BEFORE mutating or promoting the live macro. If any dry-run
+   * check fails, the existing macro remains completely untouched.
+   */
+  async evolveMacro(
+    id: string,
+    candidateSteps: readonly SkillStep[],
+    grantedCapabilities: readonly string[],
+    harness: DryRunHarness,
+    context?: SkillWriteContext,
+  ): Promise<{ promoted: boolean; skill: CompiledSkill; report: DryRunValidationReport }> {
+    const skill = this.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    assertUntaintedSkillWrite(context, skill.provenanceClass);
+
+    const validatedSteps = z.array(SkillStepSchema).min(1).max(30).parse(candidateSteps);
+    for (const [idx, step] of validatedSteps.entries()) {
+      if (!grantedCapabilities.includes(step.capability)) {
+        throw new Error(
+          `Evolved step ${idx + 1} capability "${step.capability}" exceeds granted capabilities.`,
+        );
+      }
+      for (const [k, v] of Object.entries(step.argsTemplate)) {
+        const err = validateSafeLiteral(`Evolved step ${idx + 1} arg "${k}"`, v);
+        if (err) throw new MemoryContractError("POISON_PAYLOAD_BLOCKED", err);
+      }
+    }
+
+    const candidate: CompiledSkill = {
+      ...structuredClone(skill),
+      steps: validatedSteps,
+      requiredCapabilities: [...new Set(validatedSteps.map((s) => s.capability))].sort((a, b) =>
+        a.localeCompare(b),
+      ),
+    };
+    const report = await dryRunValidateSkill(candidate, {
+      ...harness,
+      now: harness.now ?? this.now,
+    });
+    if (!report.passed) {
+      return { promoted: false, skill: structuredClone(skill), report };
+    }
+
+    const nowIso = report.validatedAt;
+    skill.steps = validatedSteps;
+    skill.requiredCapabilities = candidate.requiredCapabilities;
+    skill.dryRunValidation = report;
+    skill.version = (skill.version ?? 1) + 1;
+    skill.driftReason = null;
+    skill.updatedAt = nowIso;
+    if (context?.ownerConfirmed === true) {
+      skill.status = "active";
+      skill.ratifiedAt = nowIso;
+    } else {
+      skill.status = "proposed";
+      skill.ratifiedAt = null;
+    }
+    await this.persist();
+    return { promoted: true, skill: structuredClone(skill), report };
+  }
+
+  /** Revokes a compiled skill so it cannot be executed until rebuilt. */
+  async revoke(id: string): Promise<CompiledSkill> {
+    const skill = this.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    const nowIso = this.now().toISOString();
+    skill.status = "revoked";
+    skill.updatedAt = nowIso;
+    skill.driftReason = "Revoked via Mission Control.";
     await this.persist();
     return structuredClone(skill);
   }
@@ -477,15 +947,17 @@ export class CompiledSkillStore {
 
   /**
    * Updates steps for a drifted skill while enforcing the capability ceiling and returning it to
-   * `proposed` (requiring fresh user ratification).
+   * `proposed` (clearing any stale dry-run pass and requiring fresh validation / ratification).
    */
   async recalibrate(
     id: string,
     steps: readonly SkillStep[],
     grantedCapabilities: readonly string[],
+    context?: SkillWriteContext,
   ): Promise<CompiledSkill> {
     const skill = this.skills.find((s) => s.id === id);
     if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    assertUntaintedSkillWrite(context, skill.provenanceClass);
     const validatedSteps = z.array(SkillStepSchema).min(1).max(30).parse(steps);
     for (const [idx, step] of validatedSteps.entries()) {
       if (!grantedCapabilities.includes(step.capability)) {
@@ -500,12 +972,13 @@ export class CompiledSkillStore {
     }
     const nowIso = this.now().toISOString();
     skill.steps = validatedSteps;
-    skill.requiredCapabilities = [...new Set(validatedSteps.map((s) => s.capability))].sort((a, b) =>
-      a.localeCompare(b),
+    skill.requiredCapabilities = [...new Set(validatedSteps.map((s) => s.capability))].sort(
+      (a, b) => a.localeCompare(b),
     );
     skill.status = "proposed";
     skill.ratifiedAt = null;
     skill.driftReason = null;
+    skill.dryRunValidation = null;
     skill.updatedAt = nowIso;
     await this.persist();
     return structuredClone(skill);

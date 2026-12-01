@@ -17,7 +17,11 @@ import {
   type Token,
 } from "node-llama-cpp";
 import {
+  detectVulkanFlashAttentionDrop,
   recommendHardwareTier,
+  recommendModelRunPlan,
+  selectComputeBackend,
+  type ComputeBackend,
   type HardwareProfile,
 } from "./hardwareTuner.ts";
 import {
@@ -26,12 +30,24 @@ import {
   probeDiskSpace,
 } from "./modelBundle.ts";
 import {
+  classifyInferenceEndpoint,
+  describeInferenceLocality,
+  openAiSideQuestion,
+  OpenAiCompatibleSession,
+  type InferenceBackendConfig,
+} from "./openaiBackend.ts";
+import type { TurnHookPipeline } from "./turnHooks.ts";
+import {
   BRAIN_MODELS,
+  buildLlamaCpp10Args,
   findCatalogEntry,
   isDownloaded,
   resolveBrain,
+  resolveMtpLaunchConfig,
+  resolveReasoningHistoryRule,
   type BrainChoice,
   type BrainModel,
+  type ReasoningHistoryRule,
   type ResolvedModel,
 } from "./models.ts";
 
@@ -111,6 +127,21 @@ export interface EngineOptions {
   hardwareProfile?: () => Promise<HardwareProfile>;
   /** How soon after a reply the model is put away while a game is running. */
   yieldAfterMs?: number;
+  /** Optional feature-flagged turn hook pipeline (`turnHooks.ts`). */
+  turnHooks?: TurnHookPipeline;
+  /** Optional OpenAI-compatible server backend (Ollama, LM Studio, llama-server, LAN PC). Default is local GGUF. */
+  inference?: InferenceBackendConfig;
+  /** Optional native llama.cpp Multi-Token Prediction (`--spec-type draft-mtp`) configuration. */
+  mtp?: {
+    enabled?: boolean;
+    draftTokens?: number;
+  };
+  /** Optional compute backend preference (`auto` | `cuda` | `rocm` | `vulkan` | `metal` | `cpu`). */
+  preferredBackend?: "auto" | ComputeBackend;
+  /** Optional Vulkan Flash-Attention preflight flag (false prevents V-cache quantization on Vulkan). */
+  vulkanFlashAttentionSupported?: boolean;
+  /** Optional fetch implementation override for testing OpenAI-compatible backends. */
+  fetchImpl?: typeof fetch;
   onStatus(status: EngineStatus): void;
   onDownloadUpdate?(state: ModelDownloadState): void;
 }
@@ -149,6 +180,93 @@ export function isVramMemoryError(error: unknown): boolean {
   );
 }
 
+/** True when llama.cpp rejected quantized V-cache because Vulkan or the driver disabled Flash Attention. */
+export function isVulkanFlashAttentionKvError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return detectVulkanFlashAttentionDrop(error.message);
+}
+
+const INLINE_THOUGHT_TAG_RE =
+  /<(?:think|thought|\|thought\|)>[\s\S]*?<\/?(?:think|thought|\|thought\|)>/gi;
+
+function isModelResponseActiveToolTurn(
+  response: Extract<ChatHistoryItem, { type: "model" }>["response"],
+): boolean {
+  for (let i = response.length - 1; i >= 0; i -= 1) {
+    const part = response[i];
+    if (!part) continue;
+    if (typeof part === "string") {
+      if (part.trim() === "") continue;
+      return false;
+    }
+    if (part.type === "segment" && part.segmentType === "thought") {
+      continue;
+    }
+    if (part.type === "functionCall") {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function stripThoughtsFromModelResponse(
+  response: Extract<ChatHistoryItem, { type: "model" }>["response"],
+): Extract<ChatHistoryItem, { type: "model" }>["response"] {
+  const cleaned: Extract<ChatHistoryItem, { type: "model" }>["response"] = [];
+  for (const part of response) {
+    if (typeof part === "string") {
+      const stripped = part.replace(INLINE_THOUGHT_TAG_RE, "").replace(/^\s*\n+/, "");
+      if (stripped.length > 0) cleaned.push(stripped);
+      continue;
+    }
+    if (part.type === "segment" && part.segmentType === "thought") {
+      continue;
+    }
+    cleaned.push(part);
+  }
+  return cleaned;
+}
+
+/**
+ * Applies per-family reasoning-history retention rules to a conversation history:
+ * - Qwen3.8 / Qwen3.6 / Qwen3.5 / GLM-4.7-Flash (`preservePriorTurnThoughtsOnNextUserTurn: true`):
+ *   preserves thinking blocks across tool turns and subsequent turns.
+ * - Gemma 4 (`preservePriorTurnThoughtsOnNextUserTurn: false`, `preserveThinkingDuringToolTurns: true`):
+ *   strips prior completed turns' thoughts before the next user turn, while preserving thoughts
+ *   during an active tool-call turn.
+ */
+export function applyReasoningHistoryPolicy(
+  history: readonly ChatHistoryItem[],
+  rule: ReasoningHistoryRule,
+  options?: { activeToolTurn?: boolean },
+): ChatHistoryItem[] {
+  if (rule.preservePriorTurnThoughtsOnNextUserTurn) {
+    return history.map((item) =>
+      item.type === "model" ? { ...item, response: [...item.response] } : { ...item },
+    );
+  }
+
+  const lastIndex = history.length - 1;
+  const lastItem = lastIndex >= 0 ? history[lastIndex] : undefined;
+  const keepTrailingThoughts =
+    rule.preserveThinkingDuringToolTurns &&
+    lastItem?.type === "model" &&
+    (options?.activeToolTurn === true ||
+      (options?.activeToolTurn === undefined && isModelResponseActiveToolTurn(lastItem.response)));
+
+  return history.map((item, idx) => {
+    if (item.type !== "model") return { ...item };
+    if (keepTrailingThoughts && idx === lastIndex) {
+      return { ...item, response: [...item.response] };
+    }
+    return {
+      ...item,
+      response: stripThoughtsFromModelResponse(item.response),
+    };
+  });
+}
+
 export interface ModelContextLoader<M> {
   loadModel(options: LlamaModelOptions): Promise<M>;
 }
@@ -167,12 +285,17 @@ export interface FallbackLoadOptions {
   freeVramBytes: number | null;
   adapter: string | null;
   processorOnly?: { threads: number };
+  /** Active compute backend (`cuda` / `rocm` / `vulkan` / `metal` / `cpu`). */
+  computeBackend?: ComputeBackend;
+  /** False when Vulkan preflight determined Flash Attention is unavailable/dropped. */
+  vulkanFlashAttentionSupported?: boolean;
 }
 
 /**
- * Loads a GGUF model and creates its context with progressive VRAM-pressure fallbacks:
- * 1) Normal GPU offload reserving context headroom (and Q8_0 KV when free VRAM < 2.5 GB),
- * 2) Tight-VRAM retry capped at 8192 max / 2048 min tokens with Q8_0 KV,
+ * Loads a GGUF model and creates its context with progressive VRAM-pressure & Vulkan-FA fallbacks:
+ * 1) Normal GPU offload reserving context headroom (and Q8_0 KV when free VRAM < 2.5 GB, strictly
+ *    guarding against Vulkan `V cache quantization requires flash_attn` crashes when FA is unsupported),
+ * 2) Tight-VRAM retry capped at 8192 max / 2048 min tokens with Q8_0 KV (or unquantized V on non-FA Vulkan),
  * 3) Full CPU+RAM offload (`gpuLayers: 0`) so another GPU-heavy app never bricks chat.
  */
 export async function loadModelAndContextWithFallback<M extends LoadableModel<unknown>>(
@@ -182,36 +305,48 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
   model: M;
   context: Awaited<ReturnType<M["createContext"]>>;
   cpuFallback: boolean;
+  flashAttentionFallback?: boolean;
 }> {
   const minCtx = Math.min(4096, opts.effectiveContextSize);
   const lowFreeVram =
     opts.freeVramBytes !== null && opts.freeVramBytes > 0 && opts.freeVramBytes < 2.5 * GIB;
   const attemptLean = opts.effectiveLean || (lowFreeVram && opts.allowLeanKv);
+  const vulkanFaBlocked =
+    opts.computeBackend === "vulkan" && opts.vulkanFlashAttentionSupported === false;
 
   const attempt = async (
     gpuLayers: LlamaModelOptions["gpuLayers"],
     minContext: number,
     maxContext: number,
     useLeanKv: boolean,
+    allowQuantizedKvValue: boolean,
   ): Promise<{ model: M; context: Awaited<ReturnType<M["createContext"]>> }> => {
     let model: M | null = null;
     try {
+      const requestFlash = useLeanKv && opts.allowLeanKv && allowQuantizedKvValue;
       model = await loader.loadModel({
         modelPath: opts.modelPath,
         gpuLayers,
-        defaultContextFlashAttention: useLeanKv && opts.allowLeanKv ? true : "auto",
+        defaultContextFlashAttention: !allowQuantizedKvValue
+          ? false
+          : requestFlash
+            ? true
+            : "auto",
       });
+      const canUseQ8Kv = requestFlash && model.flashAttentionSupported;
       const context = (await model.createContext({
         contextSize: { min: minContext, max: maxContext },
         ...(opts.processorOnly ? { threads: opts.processorOnly.threads } : {}),
         ...tuned(opts.adapter),
-        ...(useLeanKv && opts.allowLeanKv && model.flashAttentionSupported
-          ? {
-              flashAttention: true,
-              experimentalKvCacheKeyType: "Q8_0" as const,
-              experimentalKvCacheValueType: "Q8_0" as const,
-            }
-          : {}),
+        ...(!allowQuantizedKvValue
+          ? { flashAttention: false }
+          : canUseQ8Kv
+            ? {
+                flashAttention: true,
+                experimentalKvCacheKeyType: "Q8_0" as const,
+                experimentalKvCacheValueType: "Q8_0" as const,
+              }
+            : {}),
       })) as Awaited<ReturnType<M["createContext"]>>;
       return { model, context };
     } catch (error) {
@@ -226,9 +361,25 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
       minCtx,
       opts.effectiveContextSize,
       attemptLean,
+      !vulkanFaBlocked,
     );
-    return { ...first, cpuFallback: false };
+    return {
+      ...first,
+      cpuFallback: false,
+      ...(vulkanFaBlocked ? { flashAttentionFallback: true } : {}),
+    };
   } catch (error1) {
+    // Runtime Vulkan Flash-Attention drop guard: retry immediately on GPU with FA off & unquantized V cache.
+    if (isVulkanFlashAttentionKvError(error1) && !vulkanFaBlocked) {
+      const safeGpu = await attempt(
+        opts.processorOnly ? 0 : { fitContext: { contextSize: minCtx } },
+        minCtx,
+        opts.effectiveContextSize,
+        false,
+        false,
+      );
+      return { ...safeGpu, cpuFallback: false, flashAttentionFallback: true };
+    }
     if (!isVramMemoryError(error1) || opts.processorOnly) throw error1;
     const cappedMax = Math.min(8192, opts.effectiveContextSize);
     const relaxedMin = Math.min(2048, cappedMax);
@@ -238,14 +389,83 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
         relaxedMin,
         cappedMax,
         opts.allowLeanKv,
+        !vulkanFaBlocked,
       );
-      return { ...second, cpuFallback: false };
+      return {
+        ...second,
+        cpuFallback: false,
+        ...(vulkanFaBlocked ? { flashAttentionFallback: true } : {}),
+      };
     } catch (error2) {
+      if (isVulkanFlashAttentionKvError(error2)) {
+        const safeSecond = await attempt(
+          { fitContext: { contextSize: relaxedMin } },
+          relaxedMin,
+          cappedMax,
+          false,
+          false,
+        );
+        return { ...safeSecond, cpuFallback: false, flashAttentionFallback: true };
+      }
       if (!isVramMemoryError(error2)) throw error2;
-      const third = await attempt(0, relaxedMin, cappedMax, false);
+      const third = await attempt(0, relaxedMin, cappedMax, false, false);
       return { ...third, cpuFallback: true };
     }
   }
+}
+
+/**
+ * Builds native llama.cpp / `llama-server` CLI arguments for a model with Multi-Token Prediction
+ * (`--spec-type draft-mtp`), keeping Q8_0 KV quantization on the main sequence while leaving the
+ * small MTP draft cache unquantized (`f16`), plus Vulkan FA safety and optional MoE CPU offload.
+ */
+export function buildEngineLlamaCppArgs(options: {
+  modelPath: string;
+  model?: Pick<BrainModel, "supportsMtp" | "fileName" | "label"> | null;
+  contextSize: number;
+  lean?: boolean;
+  mtpEnabled?: boolean;
+  mtpDraftTokens?: number;
+  flashAttentionSafe?: boolean;
+  moeCpuOffloadLayers?: number;
+  moeTensorOverride?: string | null;
+}): {
+  args: string[];
+  mtp: ReturnType<typeof resolveMtpLaunchConfig>;
+} {
+  const flashSafe = options.flashAttentionSafe !== false;
+  const mtp = resolveMtpLaunchConfig(options.model, {
+    enabled: options.mtpEnabled,
+    draftTokens: options.mtpDraftTokens,
+    flashAttentionSafe: flashSafe,
+    preferQuantizedMainKv: options.lean !== false,
+  });
+
+  const args = buildLlamaCpp10Args({
+    modelPath: options.modelPath,
+    contextSize: options.contextSize,
+    flashAttention: flashSafe,
+    ...(mtp.enabled
+      ? {
+          mtpDraftTokens: mtp.mtpDraftTokens,
+          mtpDraftKvPrecision: mtp.mtpDraftKvPrecision,
+          kvCacheKeyPrecision: mtp.mainKvKeyPrecision,
+          kvCacheValuePrecision: mtp.mainKvValuePrecision,
+        }
+      : options.lean
+        ? {
+            kvCacheKeyPrecision: "q8_0",
+            kvCacheValuePrecision: flashSafe ? "q8_0" : "f16",
+          }
+        : {}),
+    ...(options.moeTensorOverride
+      ? { moeTensorOverride: options.moeTensorOverride }
+      : options.moeCpuOffloadLayers
+        ? { moeCpuOffloadLayers: options.moeCpuOffloadLayers }
+        : {}),
+  });
+
+  return { args, mtp };
 }
 
 async function isFile(path: string): Promise<boolean> {
@@ -258,7 +478,7 @@ async function isFile(path: string): Promise<boolean> {
 
 /** A separate conversation with the model for work done beside the main one. */
 export interface EngineWorker {
-  session: LlamaChatSession;
+  session: LlamaChatSession | OpenAiCompatibleSession;
   /** Fires when the work must stop: the model is being let go. */
   signal: AbortSignal;
   /** Frees the worker's memory. Must always be called, however the work ended. */
@@ -357,6 +577,9 @@ export class LocalEngine {
   private llama: Llama | null = null;
   private loaded: Loaded | null = null;
   private loading: Promise<Loaded> | null = null;
+  /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
+  private remoteSession: OpenAiCompatibleSession | null = null;
+  private remoteStale = false;
   /** The conversation so far, kept here while the model is not in memory. */
   private history: ChatHistoryItem[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
@@ -393,9 +616,38 @@ export class LocalEngine {
   /** True between a reply ending and the next one starting. */
   private resting = false;
   private disposed = false;
+  /** Last observed GPU total VRAM in bytes, shared with vision sidecar `"auto"` resolution. */
+  private lastTotalVramBytes: number | null = null;
 
   constructor(options: EngineOptions) {
     this.options = options;
+  }
+
+  /** Returns the last observed GPU total VRAM in bytes, or null if not yet probed / CPU-only. */
+  knownTotalVramBytes(): number | null {
+    return this.lastTotalVramBytes;
+  }
+
+  /** True when a local `node-llama-cpp` GGUF model is currently resident in memory/VRAM. */
+  isLocalModelLoaded(): boolean {
+    return this.loaded !== null;
+  }
+
+  /** Probes current free GPU VRAM in bytes if `llama` has a GPU backend initialized. */
+  async freeVramBytes(): Promise<number | null> {
+    if (!this.llama || this.llama.gpu === false) return null;
+    try {
+      const state = await this.llama.getVramState();
+      this.lastTotalVramBytes = state.total;
+      return state.free;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Optional turn hook pipeline registered on the engine (null by default). */
+  hooks(): TurnHookPipeline | null {
+    return this.options.turnHooks ?? null;
   }
 
   /** Registers or replaces an observer for background model download progress. */
@@ -422,6 +674,7 @@ export class LocalEngine {
         : await getLlama();
       if (this.llama.gpu !== false) {
         totalVram = (await this.llama.getVramState()).total;
+        this.lastTotalVramBytes = totalVram;
       }
     } catch {
       totalVram = null;
@@ -688,7 +941,88 @@ export class LocalEngine {
     return this.startBackgroundDownload(this.lastDownloadChoice ?? this.options.choice);
   }
 
-  /** Switches to another model. It is loaded (and downloaded if needed) on the next message. */
+  /** Returns a validated OpenAI-compatible backend config, or null when local GGUF is active or remote is incomplete. */
+  private activeRemoteConfig(): InferenceBackendConfig | null {
+    const inf = this.options.inference;
+    if (!inf || inf.provider !== "openai-compatible") return null;
+    if (!inf.model.trim()) return null;
+    const checked = classifyInferenceEndpoint(inf.baseUrl);
+    if (!checked.ok) return null;
+    return inf;
+  }
+
+  /**
+   * When the user explicitly selected `provider: "openai-compatible"`, validates that
+   * `baseUrl` and `model` are configured and throws a clear error if not — NEVER silently
+   * falling back to downloading multi-gigabyte local GGUF weights.
+   */
+  private requireRemoteConfigIfSelected(): InferenceBackendConfig | null {
+    const inf = this.options.inference;
+    if (!inf || inf.provider !== "openai-compatible") return null;
+    const checked = classifyInferenceEndpoint(inf.baseUrl);
+    if (!checked.ok) {
+      throw new Error(
+        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Update Settings → Mind or switch back to Built-in local model.`,
+      );
+    }
+    if (!inf.model.trim()) {
+      throw new Error(
+        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Mind or switch back to Built-in local model.",
+      );
+    }
+    return inf;
+  }
+
+  /** Returns locality metadata (`local-gguf`, `local-loopback`, `private-lan`, `remote-internet`). */
+  inferenceLocality(): ReturnType<typeof describeInferenceLocality> {
+    return describeInferenceLocality(
+      this.options.inference ?? {
+        provider: "local",
+        preset: "ollama",
+        baseUrl: "",
+        model: "",
+        apiKey: "",
+      },
+    );
+  }
+
+  /** Aborts and awaits all active background workers / side questions (e.g. research jobs). */
+  private async stopSideWorks(): Promise<void> {
+    const works = [...this.sideWorks];
+    for (const work of works) work.stop.abort();
+    await Promise.all(works.map((work) => work.done));
+  }
+
+  /** Switches between built-in local GGUF and an optional OpenAI-compatible server without losing history. */
+  async setInferenceBackend(inference: InferenceBackendConfig): Promise<void> {
+    const prev = this.options.inference;
+    const prevProvider = prev?.provider ?? "local";
+    const sameEffectiveBackend =
+      prevProvider === inference.provider &&
+      (inference.provider === "local" ||
+        (prev?.baseUrl === inference.baseUrl &&
+          prev?.model === inference.model &&
+          prev?.apiKey === inference.apiKey));
+    this.options = { ...this.options, inference };
+    if (sameEffectiveBackend) return;
+    // Stop any running remote/local research workers immediately so switching back to local
+    // never lets an existing remote job keep sending prompts or tool results off-machine.
+    await this.stopSideWorks();
+    if (this.remoteSession && !this.remoteStale) {
+      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+    }
+    this.remoteSession?.dispose();
+    this.remoteSession = null;
+    this.remoteStale = false;
+    if (inference.provider === "openai-compatible") {
+      await this.unload();
+      const loc = this.inferenceLocality();
+      this.options.onStatus({ stage: "ready", label: loc.label });
+    } else if (this.resting) {
+      this.restingNow();
+    }
+  }
+
   async setChoice(choice: BrainChoice): Promise<void> {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
@@ -701,6 +1035,9 @@ export class LocalEngine {
    * download of several gigabytes. Things she brings up by herself must never do that.
    */
   async isDownloaded(): Promise<boolean> {
+    if (this.options.inference?.provider === "openai-compatible") {
+      return this.activeRemoteConfig() !== null;
+    }
     if (this.loaded) return true;
     try {
       // Without asking the graphics card: "auto" then checks for the small model, which
@@ -724,6 +1061,15 @@ export class LocalEngine {
     onDisk: boolean;
     loaded: boolean;
   }> {
+    if (this.options.inference?.provider === "openai-compatible") {
+      const ready = this.activeRemoteConfig() !== null;
+      return {
+        label: this.inferenceLocality().label,
+        fileName: null,
+        onDisk: ready,
+        loaded: ready,
+      };
+    }
     if (this.loaded) {
       return {
         label: this.loaded.label,
@@ -771,6 +1117,9 @@ export class LocalEngine {
 
   /** The conversation without its system prompt. */
   getHistory(): ChatHistoryItem[] {
+    if (this.remoteSession && !this.remoteStale) {
+      return this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+    }
     const items =
       this.loaded && !this.loaded.stale ? this.loaded.session.getChatHistory() : this.history;
     return items.filter((item) => item.type !== "system");
@@ -778,6 +1127,10 @@ export class LocalEngine {
 
   setHistory(items: ChatHistoryItem[]): void {
     this.history = items.filter((item) => item.type !== "system");
+    if (this.remoteSession && !this.remoteStale) {
+      const system = this.remoteSession.getChatHistory().filter((item) => item.type === "system");
+      this.remoteSession.setChatHistory([...system, ...this.history]);
+    }
     if (this.loaded && !this.loaded.stale) {
       const system = this.loaded.session.getChatHistory().filter((item) => item.type === "system");
       this.loaded.session.setChatHistory([...system, ...this.history]);
@@ -785,11 +1138,139 @@ export class LocalEngine {
   }
 
   /**
-   * Returns a chat session, loading (and if necessary downloading) the model first.
+   * Returns the active model's per-family reasoning-history rule (e.g. preserve thinking across
+   * tool turns for Qwen3.8 / GLM-4.7-Flash; strip prior thoughts before next user turn for Gemma 4
+   * except during active tool-call turns).
+   */
+  reasoningHistoryRule(): ReasoningHistoryRule {
+    const remote = this.activeRemoteConfig();
+    if (remote?.model) {
+      return resolveReasoningHistoryRule(remote.model);
+    }
+    if (this.loaded) {
+      return resolveReasoningHistoryRule(`${basename(this.loaded.path)} ${this.loaded.label}`);
+    }
+    const catalogHit = findCatalogEntry(this.options.choice);
+    if (catalogHit) {
+      return resolveReasoningHistoryRule(catalogHit.model);
+    }
+    if (this.options.choice in BRAIN_MODELS) {
+      return resolveReasoningHistoryRule(BRAIN_MODELS[this.options.choice as BrainModel["id"]]);
+    }
+    return resolveReasoningHistoryRule(this.options.choice);
+  }
+
+  /**
+   * Applies the active model family's reasoning-history rule before sending the next user turn
+   * (or keeping active tool-turn thoughts when `activeToolTurn: true`), syncing the sanitized
+   * history into the live session and returning it.
+   */
+  prepareHistoryForNextUserTurn(options?: { activeToolTurn?: boolean }): ChatHistoryItem[] {
+    const rule = this.reasoningHistoryRule();
+    const sanitized = applyReasoningHistoryPolicy(this.getHistory(), rule, options);
+    this.setHistory(sanitized);
+    return sanitized;
+  }
+
+  /**
+   * Produces a native `llama-server` / `llama.cpp` launch plan for the configured model & hardware
+   * profile, including `--spec-type draft-mtp` (Q8_0 main sequence KV + unquantized `f16` MTP draft
+   * cache), Vulkan Flash-Attention V-cache guards, hybrid KV sizing, and MoE CPU offloading.
+   */
+  buildLlamaServerLaunchPlan(profile?: HardwareProfile): {
+    modelPath: string;
+    label: string;
+    args: string[];
+    mtp: ReturnType<typeof resolveMtpLaunchConfig>;
+    computeBackend: ComputeBackend;
+    backendFallbackOrder: ComputeBackend[];
+    flashAttentionSafe: boolean;
+  } {
+    const resolved = resolveBrain(
+      this.options.choice,
+      this.options.modelsDir,
+      profile?.totalVramBytes ?? this.lastTotalVramBytes,
+    );
+    const effectiveProfile: HardwareProfile = profile ?? {
+      gpuName: null,
+      totalVramBytes: this.lastTotalVramBytes ?? 0,
+      freeVramBytes: this.lastTotalVramBytes ?? 0,
+      systemRamBytes: 16 * GIB,
+      cpuThreads: this.options.processorOnly?.threads ?? 4,
+      activeGameOrRender: false,
+      ...(this.options.vulkanFlashAttentionSupported !== undefined
+        ? { vulkanFlashAttentionSupported: this.options.vulkanFlashAttentionSupported }
+        : {}),
+    };
+    const backendSel = selectComputeBackend(effectiveProfile, {
+      preferred: this.options.processorOnly ? "cpu" : this.options.preferredBackend,
+    });
+    if (resolved.download) {
+      const plan = recommendModelRunPlan(effectiveProfile, resolved.download, {
+        modelPath: resolved.path,
+        requestedContextSize: this.options.contextSize,
+        enableMtp: this.options.mtp?.enabled,
+        mtpDraftTokens: this.options.mtp?.draftTokens,
+        preferredBackend: this.options.processorOnly ? "cpu" : this.options.preferredBackend,
+      });
+      return {
+        modelPath: resolved.path,
+        label: resolved.label,
+        args: plan.cliArgs,
+        mtp: plan.mtp,
+        computeBackend: plan.backend.selectedBackend,
+        backendFallbackOrder: plan.backend.fallbackOrder,
+        flashAttentionSafe: plan.backend.flashAttentionSafe,
+      };
+    }
+    const built = buildEngineLlamaCppArgs({
+      modelPath: resolved.path,
+      model: { fileName: basename(resolved.path), label: resolved.label },
+      contextSize: this.options.contextSize,
+      lean: this.options.lean,
+      mtpEnabled: this.options.mtp?.enabled,
+      mtpDraftTokens: this.options.mtp?.draftTokens,
+      flashAttentionSafe: backendSel.flashAttentionSafe,
+    });
+    return {
+      modelPath: resolved.path,
+      label: resolved.label,
+      args: built.args,
+      mtp: built.mtp,
+      computeBackend: backendSel.selectedBackend,
+      backendFallbackOrder: backendSel.fallbackOrder,
+      flashAttentionSafe: backendSel.flashAttentionSafe,
+    };
+  }
+
+  /**
+   * Returns a chat session, loading (and if necessary downloading) the model first,
+   * or routing through the configured OpenAI-compatible server when selected.
    * @param systemPrompt Used when a session has to be created; an existing one keeps its own.
    */
-  async session(systemPrompt: string): Promise<LlamaChatSession> {
+  async session(systemPrompt: string): Promise<LlamaChatSession | OpenAiCompatibleSession> {
     if (this.disposed) throw new Error("The engine has been shut down.");
+    const remote = this.requireRemoteConfigIfSelected();
+    if (remote) {
+      this.cancelIdleUnload();
+      this.resting = false;
+      if (!this.remoteSession || this.remoteStale) {
+        this.remoteSession = new OpenAiCompatibleSession(
+          remote,
+          systemPrompt,
+          this.options.fetchImpl,
+        );
+        this.remoteStale = false;
+        if (this.history.length > 0) {
+          this.remoteSession.setChatHistory([
+            { type: "system", text: systemPrompt },
+            ...this.history,
+          ]);
+        }
+        this.options.onStatus({ stage: "ready", label: this.inferenceLocality().label });
+      }
+      return this.remoteSession;
+    }
     this.cancelIdleUnload();
     this.resting = false;
     // Being put away right now: wait, then load afresh, instead of taking a session
@@ -826,6 +1307,11 @@ export class LocalEngine {
    */
   renew(): void {
     this.history = [];
+    if (this.remoteSession) {
+      this.remoteSession.dispose();
+      this.remoteSession = null;
+      this.remoteStale = true;
+    }
     if (!this.loaded || this.loaded.stale) return;
     this.loaded.session.dispose();
     this.loaded.stale = true;
@@ -837,6 +1323,10 @@ export class LocalEngine {
    * takes a second or two; nothing is reloaded.
    */
   refresh(): void {
+    if (this.remoteSession && !this.remoteStale) {
+      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      this.remoteStale = true;
+    }
     if (!this.loaded || this.loaded.stale) return;
     this.history = this.loaded.session.getChatHistory().filter((item) => item.type !== "system");
     this.loaded.session.dispose();
@@ -849,6 +1339,7 @@ export class LocalEngine {
    * not in memory.
    */
   meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+    if (this.remoteSession) return this.remoteSession.meter();
     if (!this.loaded) return null;
     const { tokenMeter, contextTokens, contextSize, checkpointsMemoryUsage } = this.loaded.sequence;
     return {
@@ -976,9 +1467,9 @@ export class LocalEngine {
     return loaded.bias;
   }
 
-  /** True while the model is in memory, so using it costs no loading time. */
+  /** True while the model is in memory (or an OpenAI-compatible server is configured). */
   isLoaded(): boolean {
-    return this.loaded !== null;
+    return this.loaded !== null || this.remoteSession !== null;
   }
 
   /**
@@ -993,6 +1484,16 @@ export class LocalEngine {
     text: string,
     signal?: AbortSignal,
   ): Promise<string | null> {
+    const remote = this.activeRemoteConfig();
+    if (remote) {
+      if (this.disposed || this.answering) return null;
+      this.answering = true;
+      try {
+        return await openAiSideQuestion(remote, instructions, text, signal, this.options.fetchImpl);
+      } finally {
+        this.answering = false;
+      }
+    }
     const { loaded } = this;
     // Not while the model is being put away: work begun now would lose it half-way.
     if (!loaded || this.disposed || this.answering || this.unloading) return null;
@@ -1064,8 +1565,33 @@ export class LocalEngine {
     instructions: string,
     workerOptions?: { adapterPath?: string | null; contextMax?: number },
   ): Promise<EngineWorker | null> {
+    if (this.disposed || this.unloading) return null;
+    const remote = this.activeRemoteConfig();
+    if (remote) {
+      const stop = new AbortController();
+      let finish: () => void = () => undefined;
+      const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
+      this.sideWorks.add(entry);
+      const session = new OpenAiCompatibleSession(remote, instructions, this.options.fetchImpl);
+      let closed = false;
+      return {
+        session,
+        signal: stop.signal,
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          try {
+            session.dispose();
+          } finally {
+            this.sideWorks.delete(entry);
+            finish();
+            if (this.resting) this.restingNow();
+          }
+        },
+      };
+    }
     const { loaded } = this;
-    if (!loaded || this.disposed || this.unloading) return null;
+    if (!loaded) return null;
     const stop = new AbortController();
     let finish: () => void = () => undefined;
     const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
@@ -1208,9 +1734,13 @@ export class LocalEngine {
     if (this.bgDownloadPromise) await this.bgDownloadPromise.catch(() => undefined);
     if (this.loading) await this.loading.catch(() => undefined);
     // Whoever owns a piece of side work closes it when told to stop; wait for that.
-    const works = [...this.sideWorks];
-    for (const work of works) work.stop.abort();
-    await Promise.all(works.map((work) => work.done));
+    await this.stopSideWorks();
+    if (this.remoteSession && !this.remoteStale) {
+      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+    }
+    this.remoteSession?.dispose();
+    this.remoteSession = null;
+    this.remoteStale = false;
     const loaded = this.loaded;
     if (!loaded) return;
     if (!loaded.stale) {
@@ -1252,9 +1782,20 @@ export class LocalEngine {
       : await getLlama();
     const llama = this.llama;
     const card = llama.gpu === false ? null : await llama.getVramState();
+    if (card) this.lastTotalVramBytes = card.total;
     let chosen = resolveBrain(options.choice, options.modelsDir, card?.total ?? null);
     let effectiveContextSize = options.contextSize;
     let effectiveLean = Boolean(options.lean);
+
+    let detectedBackend: ComputeBackend =
+      llama.gpu === "cuda"
+        ? "cuda"
+        : llama.gpu === "vulkan"
+          ? "vulkan"
+          : llama.gpu === "metal"
+            ? "metal"
+            : "cpu";
+    let vulkanFaSupported = options.vulkanFlashAttentionSupported;
 
     if (options.hardwareProfile) {
       const hw = await options.hardwareProfile().catch(() => null);
@@ -1271,6 +1812,12 @@ export class LocalEngine {
         const rec = recommendHardwareTier(hw, tierPref);
         effectiveContextSize = Math.min(effectiveContextSize, rec.contextSize);
         effectiveLean = effectiveLean || rec.leanMemory;
+        if (rec.computeBackend) detectedBackend = rec.computeBackend;
+        if (hw.vulkanFlashAttentionSupported !== undefined) {
+          vulkanFaSupported = hw.vulkanFlashAttentionSupported;
+        } else if (rec.flashAttentionSafe === false && detectedBackend === "vulkan") {
+          vulkanFaSupported = false;
+        }
         if (options.choice === "auto" || rec.stepDownFrom) {
           const candidate = resolveBrain(rec.tier, options.modelsDir, card?.total ?? hw.totalVramBytes);
           if (rec.stepDownFrom === undefined || (await isDownloaded(candidate))) {
@@ -1385,6 +1932,10 @@ export class LocalEngine {
       freeVramBytes: card?.free ?? null,
       adapter,
       processorOnly: options.processorOnly,
+      computeBackend: detectedBackend,
+      ...(vulkanFaSupported !== undefined
+        ? { vulkanFlashAttentionSupported: vulkanFaSupported }
+        : {}),
     });
     if (cpuFallback) {
       console.warn(

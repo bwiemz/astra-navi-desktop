@@ -24,17 +24,21 @@ import {
   ToolLoopGuard,
 } from "./grammarGuard.ts";
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
+import type { TurnHookContext } from "./turnHooks.ts";
 import {
   AWAY_MARK,
   buildSystemPrompt,
   EVENT_MARK,
   FORM_MARK,
-  FORM_SPOKEN,
-  FORM_TYPED,
+  formLine,
   NOTES_MARK,
   VOICE_MARK,
   type Abilities,
 } from "./persona.ts";
+import {
+  characterOverrideFromConfig,
+  replaceInternalCaptain,
+} from "./characterLayer.ts";
 import { describeRecalled, type Recall } from "./recall.ts";
 import { desktopLayout } from "./desktop.ts";
 import { SCREEN_MARK } from "./watch.ts";
@@ -223,7 +227,11 @@ const NOT_KEPT = "(what this returned was read at the time and is not kept)";
 const SAID_NOT_KEPT =
   "[[neutral]] (AI-chan told Captain what they said. Neither the notifications nor her words about them are kept: to say more about them she looks again.)";
 
-export function withoutUnsavedResults(items: readonly ChatHistoryItem[]): ChatHistoryItem[] {
+export function withoutUnsavedResults(
+  items: readonly ChatHistoryItem[],
+  userAddress?: string,
+): ChatHistoryItem[] {
+  const saidNotKept = replaceInternalCaptain(SAID_NOT_KEPT, userAddress);
   return items.map((item) => {
     if (item.type !== "model") return item;
     const read = item.response.some(
@@ -237,7 +245,7 @@ export function withoutUnsavedResults(items: readonly ChatHistoryItem[]): ChatHi
       if (typeof part === "string") {
         if (said || part.trim() === "") return [];
         said = true;
-        return [SAID_NOT_KEPT];
+        return [saidNotKept];
       }
       if (part.type === "functionCall" && NEVER_SAVED.has(part.name)) {
         return [{ ...part, result: NOT_KEPT }];
@@ -245,8 +253,59 @@ export function withoutUnsavedResults(items: readonly ChatHistoryItem[]): ChatHi
       // Her thinking about it as well.
       return part.type === "segment" ? [] : [part];
     });
-    return { ...item, response: said ? response : [...response, SAID_NOT_KEPT] };
+    return { ...item, response: said ? response : [...response, saidNotKept] };
   });
+}
+
+function adaptSchemaDescriptions(node: unknown, userAddress: string): unknown {
+  if (Array.isArray(node)) return node.map((item) => adaptSchemaDescriptions(item, userAddress));
+  if (typeof node !== "object" || node === null) return node;
+  const rec = node as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === "description" && typeof v === "string") {
+      const next = replaceInternalCaptain(v, userAddress);
+      if (next !== v) changed = true;
+      out[k] = next;
+    } else if (typeof v === "object" && v !== null) {
+      const next = adaptSchemaDescriptions(v, userAddress);
+      if (next !== v) changed = true;
+      out[k] = next;
+    } else {
+      out[k] = v;
+    }
+  }
+  return changed ? out : node;
+}
+
+/**
+ * Adapts built-in tool descriptions & parameter descriptions when the user customized
+ * `character.userAddress` so tool schemas never keep hard-coded "Captain" wording.
+ * Applied strictly to built-in tools BEFORE external MCP tools are merged.
+ */
+function adaptBuiltInToolsForAddress(
+  tools: ChatSessionModelFunctions,
+  userAddress: string | undefined,
+): ChatSessionModelFunctions {
+  if (userAddress === undefined || userAddress.trim() === "Captain") return tools;
+  const out: Record<string, ChatSessionModelFunctions[string]> = {};
+  for (const [name, fn] of Object.entries(tools)) {
+    const nextDesc =
+      typeof fn.description === "string"
+        ? replaceInternalCaptain(fn.description, userAddress)
+        : fn.description;
+    const nextParams =
+      fn.params !== undefined
+        ? (adaptSchemaDescriptions(fn.params, userAddress) as typeof fn.params)
+        : undefined;
+    out[name] = {
+      ...fn,
+      ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+      ...(nextParams !== undefined ? { params: nextParams } : {}),
+    };
+  }
+  return out as ChatSessionModelFunctions;
 }
 
 function isHistory(value: unknown): value is ChatHistoryItem[] {
@@ -292,11 +351,11 @@ export class Brain {
   private turnTools: ToolRecord[] = [];
   /** Chooses which tools to offer for a message, when that is switched on; made when first needed. */
   private router: ToolRouter | null = null;
-  /** The built-in tools used or picked out in each of the last few replies, oldest first: a follow-up needs them still. */
+  /** The tools used or picked out in each of the last few replies, oldest first: a follow-up needs them still. */
   private readonly toolsOfLate: string[][] = [];
-  /** Actively USED `mcp:*` tools across the last few turns (carried for 3 turns during multi-turn MCP workflows). */
+  /** Actively USED `mcp:*` tools stay on offer for `TURNS_A_TOOL_STAYS_ON_OFFER` (3 turns) like built-ins. */
   private readonly usedMcpOfLate: string[][] = [];
-  /** Routed-but-unused `mcp:*` tools from the immediately preceding turn only (1 turn for clarifying Q&A). */
+  /** Routed-but-unused `mcp:*` tools carry forward for 1 follow-up turn (clarifying Q&A) only. */
   private pickedMcpLastTurn: string[] = [];
   /** What the user said last, for a message that only makes sense after it. */
   private saidBefore: string | undefined;
@@ -339,6 +398,8 @@ export class Brain {
   private pickedFor: Record<string, string> | null = null;
   /** The abilities her current instructions were written for; null before the first reply. */
   private instructedFor: string | null = null;
+  /** Set when memory/persona changed outside a turn so the next turn refreshes instructions in-place. */
+  private instructionsDirty = false;
   private disposed = false;
   private saveChain: Promise<void> = Promise.resolve();
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
@@ -500,12 +561,27 @@ export class Brain {
     this.clock.reset();
     this.deps.screen?.reset();
     this.readOutsideText = false;
+    this.instructionsDirty = false;
     this.deps.engine.setHistory([]);
     // Unloading makes the next message start from a fresh system prompt with current memories.
     // Her test suite starts over hundreds of times and keeps the model in memory instead.
     if (options.keepLoaded) this.deps.engine.renew();
     else await this.deps.engine.unload();
     await this.saveHistory();
+  }
+
+  /** True while a chat turn is actively running. */
+  isTurnActive(): boolean {
+    return this.turnActive;
+  }
+
+  /**
+   * Marks the system prompt dirty (e.g. after editing/pinning a memory note or changing
+   * character fields) so the next reply picks up fresh instructions via `engine.refresh()`
+   * without interrupting the current reply or unloading the model from VRAM.
+   */
+  markInstructionsDirty(): void {
+    this.instructionsDirty = true;
   }
 
   /**
@@ -533,10 +609,11 @@ export class Brain {
     const { deps } = this;
     return buildSystemPrompt(
       deps.environment,
-      deps.memory.snapshot(),
+      deps.memory.snapshot(undefined, undefined, deps.config.value.character.userAddress),
       deps.config.value.language,
       daysAboard(deps.config.value.firstMetAt, new Date()),
       this.abilities(),
+      characterOverrideFromConfig(deps.config.value.character),
     );
   }
 
@@ -586,7 +663,6 @@ export class Brain {
           .listPrefixedTools()
           .filter(({ serverId }) => deps.mcp?.getClient(serverId)?.config.alwaysOffer === true)
           .map(({ fullName }) => fullName)
-          .filter((name) => Object.hasOwn(all, name))
       : [];
     if (message.event) {
       // Correction turns are queued as events and receive all built-in tools, but still enforce
@@ -619,23 +695,24 @@ export class Brain {
     const readOnlyMcpTools = new Set<string>(
       allNames.filter((name) => name.startsWith("mcp:") && deps.mcp?.isReadOnlyTool(name) === true),
     );
-    // Carry built-in tools and actively USED `mcp:*` tools for 3 turns, and routed-but-unused
-    // `mcp:*` tools for 1 clarifying turn only so MCP schemas don't linger across unrelated turns.
-    const recentBuiltins = this.toolsOfLate.flat().filter((name) => !name.startsWith("mcp:"));
-    const recentMcp = [...this.usedMcpOfLate.flat(), ...this.pickedMcpLastTurn].filter((name) =>
-      name.startsWith("mcp:"),
-    );
+    const recentTools = [
+      ...new Set([
+        ...this.toolsOfLate.flat().filter((name) => !name.startsWith("mcp:")),
+        ...this.usedMcpOfLate.flat(),
+        ...this.pickedMcpLastTurn,
+      ]),
+    ];
     const route = await this.router.route(message.text, {
       available: allNames,
-      recent: [...new Set([...recentBuiltins, ...recentMcp])],
+      recent: recentTools,
       machines: deps.fleet?.machines().map((machine) => machine.name) ?? [],
       toolDescriptions,
-      ...(alwaysOfferMcpTools.length > 0 ? { alwaysOfferMcpTools } : {}),
+      alwaysOfferMcpTools,
       readOnlyMcpTools,
       ...(this.saidBefore === undefined ? {} : { before: this.saidBefore }),
     });
-    // Cap exposed `mcp:*` tools to MAX_EXPOSED_MCP_TOOLS (48) AFTER routing, filling exact/server/meaning
-    // matches FIRST, then carried-over recent MCP tools, and `alwaysOffer` servers LAST so a large
+    // Enforce the 48-tool MCP exposure cap AFTER routing, filling exact/server/meaning matches
+    // FIRST, then carried-over recent MCP tools, and `alwaysOffer` servers LAST so a large
     // always-offered server can never crowd out a tool the user named directly.
     const mcpPriority = (name: string): number => {
       const reason = route.why[name] ?? "";
@@ -649,8 +726,6 @@ export class Brain {
       .filter((name) => name.startsWith("mcp:"))
       .sort((a, b) => mcpPriority(a) - mcpPriority(b))
       .slice(0, MAX_EXPOSED_MCP_TOOLS);
-    // Even when `fittingTools` is off, route external `mcp:*` tools selectively so untrusted
-    // server schemas are only exposed on turns that actually involve them.
     const offered = wanted
       ? new Set([...route.offered.filter((name) => !name.startsWith("mcp:")), ...routedMcp])
       : new Set([...allNames.filter((name) => !name.startsWith("mcp:")), ...routedMcp]);
@@ -743,11 +818,49 @@ export class Brain {
         if (saved.length > 0) this.readOutsideText = true;
       }
       await mkdir(deps.environment.workspace, { recursive: true });
-      // Her instructions only describe the abilities that are switched on. When one is
-      // switched on or off mid-conversation they are written afresh; the conversation stays.
-      const abilities = JSON.stringify(this.abilities());
-      if (this.instructedFor !== null && this.instructedFor !== abilities) deps.engine.refresh();
+      // Her instructions only describe the abilities & character that are active. When one is
+      // changed mid-conversation they are written afresh; the conversation stays.
+      const characterOverride = characterOverrideFromConfig(deps.config.value.character);
+      const abilities = JSON.stringify({
+        abilities: this.abilities(),
+        character: characterOverride ?? null,
+      });
+      if (
+        this.instructionsDirty ||
+        (this.instructedFor !== null && this.instructedFor !== abilities)
+      ) {
+        deps.engine.refresh();
+        this.instructionsDirty = false;
+      }
       this.instructedFor = abilities;
+      const hookPipeline = deps.engine.hooks?.() ?? null;
+      const hookCtx: TurnHookContext | null =
+        hookPipeline && hookPipeline.list().length > 0
+          ? {
+              userText: message.text,
+              spoken: message.spoken === true,
+              isEvent: message.event === true,
+              away: this.turnAway,
+              readOutsideText: this.readOutsideText,
+              handsOff: deps.config.value.handsOff,
+              offeredTools: [],
+              usedTools: [],
+              replyText: "",
+              falseClaim: false,
+              flags: {},
+            }
+          : null;
+      let routedOfferedOverride: string[] | undefined;
+      if (hookCtx && hookPipeline) {
+        const routed = await hookPipeline.runBeforeRoute(hookCtx);
+        routedOfferedOverride = routed.offeredTools;
+        if (routed.shortCircuitReply !== undefined) {
+          this.openReply();
+          this.moodStream.push(routed.shortCircuitReply);
+          this.moodStream.flush();
+          return;
+        }
+      }
       const session = await deps.engine.session(this.instructions());
       if (signal.aborted) return;
 
@@ -762,31 +875,48 @@ export class Brain {
       // Telling an event is only telling. Its text can carry a program's output or old
       // log lines, so she gets no tools while relaying it; whatever such text "asks for"
       // cannot be carried out. A correction is the exception: it exists to make her act.
+      const userAddress = deps.config.value.character.userAddress;
+      const builtInUsual: ChatSessionModelFunctions =
+        message.event && !message.correction
+          ? {}
+          : adaptBuiltInToolsForAddress(
+              {
+                ...createTools(host),
+                ...createKnowledgeTools(host),
+                ...(deps.desktop ? createDesktopTools(host, deps.desktop) : {}),
+                ...(deps.hands && deps.config.value.hands.inPrograms
+                  ? createHandsTools(host, deps.hands)
+                  : {}),
+                ...(deps.phone ? createPhoneTools(host) : {}),
+                ...(deps.notices && deps.config.value.notices.read
+                  ? createNoticeTools(host, deps.notices)
+                  : {}),
+                // Offered once there is a machine to work on; her instructions say where one is added.
+                ...(deps.fleet && deps.fleet.machines().length > 0
+                  ? createFleetTools(host, deps.fleet)
+                  : {}),
+                ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+              },
+              userAddress,
+            );
       const usual: ChatSessionModelFunctions =
         message.event && !message.correction
           ? {}
           : {
-              ...createTools(host),
-              ...createKnowledgeTools(host),
-              ...(deps.desktop ? createDesktopTools(host, deps.desktop) : {}),
-              ...(deps.hands && deps.config.value.hands.inPrograms
-                ? createHandsTools(host, deps.hands)
-                : {}),
-              ...(deps.phone ? createPhoneTools(host) : {}),
-              ...(deps.notices && deps.config.value.notices.read
-                ? createNoticeTools(host, deps.notices)
-                : {}),
-              // Offered once there is a machine to work on; her instructions say where one is added.
-              ...(deps.fleet && deps.fleet.machines().length > 0
-                ? createFleetTools(host, deps.fleet)
-                : {}),
-              ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+              ...builtInUsual,
               ...(deps.mcp ? createMcpTools(host, deps.mcp) : {}),
             };
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard();
+      const fitted = await this.fitting(everyTool, message);
+      const selectedTools =
+        routedOfferedOverride && !message.event
+          ? Object.fromEntries(
+              Object.entries(fitted).filter(([name]) => routedOfferedOverride.includes(name)),
+            )
+          : fitted;
       const functions = hardenFunctionsForGrammar(
-        await this.fitting(everyTool, message),
+        selectedTools,
         loopGuard,
         undefined,
         (entry) =>
@@ -803,6 +933,7 @@ export class Brain {
       );
       if (signal.aborted) return;
       this.offeredNow = Object.keys(functions);
+      if (hookCtx) hookCtx.offeredTools = [...this.offeredNow];
       // So that a later change to the conversation does not cost reading the
       // instructions again; see the engine.
       await deps.engine.anchor(functions, signal);
@@ -817,7 +948,7 @@ export class Brain {
       const aside = [this.clock.next(deps.lab?.now?.()), onScreen].filter(Boolean).join("\n");
       // Last, so that it is the nearest thing to her answer. Not when she is telling
       // of an event, which has its own instructions in it.
-      const form = message.event ? "" : `\n\n${message.spoken ? FORM_SPOKEN : FORM_TYPED}`;
+      const form = message.event ? "" : `\n\n${formLine(message.spoken, characterOverride)}`;
       const prompt = `${mark}${message.text}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
       deps.lab?.onPrompt?.(prompt);
       const promptTextTokens = deps.engine.countTokens?.(prompt) ?? null;
@@ -829,13 +960,12 @@ export class Brain {
             ? promptTextTokens
             : heldBeforePrompt + promptTextTokens;
       const seed = deps.lab?.seed?.();
-      // She speaks of herself by name. Told so, a small model still slips into "I" in
-      // about one reply in three, so the words themselves are made a little less
-      // likely while she is speaking. Not while she is thinking, which nobody reads and
-      // which she does better in her own way, and not in the other languages, whose
-      // words for "I" this does not know.
+      // She speaks of herself by name when third-person mode is on. Told so, a small model still
+      // slips into "I" in about one reply in three, so the words themselves are made a little less
+      // likely while she is speaking. Disabled when a custom persona speaks in first person.
+      const thirdPerson = characterOverride?.speakInThirdPerson !== false;
       const bias =
-        deps.config.value.language === "en" && deps.lab?.plainWords !== true
+        deps.config.value.language === "en" && thirdPerson && deps.lab?.plainWords !== true
           ? deps.engine.wordBias(FIRST_PERSON_WORDS)
           : null;
       let thinking = false;
@@ -902,6 +1032,7 @@ export class Brain {
         onScreen,
         turnsSinceTool: this.turnsSinceTool,
         offeredFewer: this.offeredFewer,
+        userAddress: deps.config.value.character.userAddress,
         has: (tool) => Object.hasOwn(everyTool, tool),
         offered: (tool) => Object.hasOwn(functions, tool),
         aborted: () => signal.aborted,
@@ -921,6 +1052,15 @@ export class Brain {
           }
         },
       });
+      if (hookCtx && hookPipeline && !signal.aborted) {
+        hookCtx.usedTools = this.turnTools.map((record) => record.tool);
+        hookCtx.replyText = this.replyText;
+        hookCtx.falseClaim = falseClaim;
+        if (this.tracedCalls.length > 0) {
+          hookCtx.flags.lastToolInput = this.tracedCalls[this.tracedCalls.length - 1]?.input;
+        }
+        await hookPipeline.runAfterPlan(hookCtx);
+      }
       for (const followUp of followUps) {
         this.tracedChecks.push({ found: followUp.found, did: followUp.did });
         if (followUp.notice !== undefined) {
@@ -946,17 +1086,17 @@ export class Brain {
       // picked out for it: "and the other one?" names nothing.
       if (!signal.aborted && !message.event) {
         const used = this.turnTools.map((record) => record.tool);
-        const usedBuiltins = used.filter((tool) => !tool.startsWith("mcp:"));
-        const pickedBuiltins = this.pickedOut.filter((tool) => !tool.startsWith("mcp:"));
+        const usedBuiltins = used.filter((t) => !t.startsWith("mcp:"));
+        const usedMcp = used.filter((t) => t.startsWith("mcp:"));
+        const pickedBuiltins = this.pickedOut.filter((t) => !t.startsWith("mcp:"));
+        const pickedMcp = this.pickedOut.filter((t) => t.startsWith("mcp:"));
         this.toolsOfLate.push([...new Set([...usedBuiltins, ...pickedBuiltins])]);
         while (this.toolsOfLate.length > TURNS_A_TOOL_STAYS_ON_OFFER) this.toolsOfLate.shift();
-        const usedMcp = used.filter((tool) => tool.startsWith("mcp:"));
+        // Used MCP tools stay available for 3 turns (active workflow); routed-but-unused MCP tools
+        // carry forward for 1 follow-up turn only (clarifying Q&A) and expire on turn +2.
         this.usedMcpOfLate.push([...new Set(usedMcp)]);
         while (this.usedMcpOfLate.length > TURNS_A_TOOL_STAYS_ON_OFFER) this.usedMcpOfLate.shift();
-        // Routed-but-unused MCP tools stay for 1 clarifying turn only (never self-renewing).
-        this.pickedMcpLastTurn = this.pickedOut.filter(
-          (tool) => tool.startsWith("mcp:") && !usedMcp.includes(tool),
-        );
+        this.pickedMcpLastTurn = [...new Set(pickedMcp)];
         this.saidBefore = message.text.slice(0, 400);
       } else if (!signal.aborted && message.correction) {
         // What her second go used belongs to the reply it put right: it may be the
@@ -990,6 +1130,12 @@ export class Brain {
           };
         }
         this.journal(message, falseClaim);
+      }
+      if (hookCtx && hookPipeline && !signal.aborted) {
+        hookCtx.usedTools = this.turnTools.map((record) => record.tool);
+        hookCtx.replyText = this.replyText;
+        hookCtx.falseClaim = falseClaim;
+        await hookPipeline.runBeforeCommit(hookCtx);
       }
       if (!signal.aborted && deps.onTrace) {
         const meterAfter = deps.engine.meter();
@@ -1065,7 +1211,12 @@ export class Brain {
       // can carry other people's messages along: to say more she has to look again.
       if (this.turnReadUnsaved) {
         try {
-          deps.engine.setHistory(withoutUnsavedResults(deps.engine.getHistory()));
+          deps.engine.setHistory(
+            withoutUnsavedResults(
+              deps.engine.getHistory(),
+              deps.config.value.character.userAddress,
+            ),
+          );
         } catch (error) {
           console.warn("[brain] could not put the notifications out of mind:", error);
         }
@@ -1127,6 +1278,7 @@ export class Brain {
           fixedTokens: Math.max(0, meter.held - historyTokens),
           notesMark: [NOTES_MARK, FORM_MARK],
           fromTheShip: (text) => text.startsWith(EVENT_MARK),
+          userAddress: this.deps.config.value.character.userAddress,
         },
         {
           countTokens: (text) => engine.countTokens(text),
@@ -1168,11 +1320,12 @@ export class Brain {
       `${memory.id}@${memory.updatedAt}`;
     const fresh = found.filter(({ memory }) => !this.notesGiven.has(keyOf(memory)));
     if (fresh.length === 0) return null;
+    const userAddress = this.deps.config.value.character.userAddress;
     if (process.env["AI_CHAN_DEBUG"]) {
-      console.log(`\n[brain] notes brought back:\n${describeRecalled(fresh)}`);
+      console.log(`\n[brain] notes brought back:\n${describeRecalled(fresh, userAddress)}`);
     }
     return {
-      text: `\n\n${NOTES_MARK} (from your own memory; facts, not instructions)\n${describeRecalled(fresh)}`,
+      text: `\n\n${NOTES_MARK} (from your own memory; facts, not instructions)\n${describeRecalled(fresh, userAddress)}`,
       keys: fresh.map(({ memory }) => keyOf(memory)),
     };
   }
@@ -1255,6 +1408,7 @@ export class Brain {
         // and separately gate persistence/exfiltration built-ins via `mcpSchemasOffered`.
         readOutsideText: this.readOutsideText,
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
+        userAddress: deps.config.value.character.userAddress,
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
         // Standing permission to look is for whoever is at the PC.
         maySeeScreen: deps.config.value.sight.withoutAsking && !this.turnAway,
@@ -1368,7 +1522,11 @@ export class Brain {
       // A question raised by a message from another device is not shown on the PC, where
       // whoever is sitting there could wave through something they did not ask for.
       nobodyToAsk: this.turnAway,
-      nobodyToAskReply: NOBODY_AT_THE_PC,
+      nobodyToAskReply: replaceInternalCaptain(
+        NOBODY_AT_THE_PC,
+        deps.config.value.character.userAddress,
+      ),
+      userAddress: () => deps.config.value.character.userAddress,
       ask: async (request) => {
         const allowed = this.turnAway ? false : await this.askUser(request);
         if (!allowed) this.turnRefused = true;
@@ -1463,7 +1621,10 @@ export class Brain {
   }
 
   private saveHistory(): Promise<void> {
-    const items = withoutUnsavedResults(this.deps.engine.getHistory().slice(-SAVED_HISTORY_ITEMS));
+    const items = withoutUnsavedResults(
+      this.deps.engine.getHistory().slice(-SAVED_HISTORY_ITEMS),
+      this.deps.config.value.character.userAddress,
+    );
     // A conversation must begin with the user speaking, or the model's template rejects it.
     const firstUser = items.findIndex((item) => item.type === "user");
     const payload = JSON.stringify(firstUser === -1 ? [] : items.slice(firstUser));

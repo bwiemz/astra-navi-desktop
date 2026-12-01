@@ -1,19 +1,36 @@
 import { createHash } from "node:crypto";
+import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
 import {
+  inferProvenanceClass,
+  isActiveMemory,
   meaningfulTokens,
+  normalizeEntity,
   searchableText,
   tokenize,
+  type BeliefLineageEntry,
   type Memory,
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
-import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
+import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
+
+export interface RecallChannelScores {
+  semantic: number;
+  lexical: number;
+  trigram: number;
+  graph: number;
+  temporal: number;
+}
 
 export interface Recalled {
   memory: Memory;
-  /** How well it matches, 0 to 1. */
+  /** Combined relevance score. */
   score: number;
+  /** Per-channel score attribution across the 4 local retrieval channels. */
+  channels?: RecallChannelScores;
+  /** Graph hop distance (0 = direct hit, 1 = 1-hop neighbor, 2 = 2-hop neighbor). */
+  graphHops?: number;
 }
 
 export interface RelevantOptions {
@@ -25,16 +42,66 @@ export interface RelevantOptions {
    * time (and a download the very first time); a reply should not be held up for that.
    */
   patienceMs?: number;
+  /** Optional household vault namespace. */
+  namespace?: string;
+  /** Point-in-time bi-temporal query timestamp (ISO). Filters to beliefs valid at `asOf`. */
+  asOf?: string;
+  /** Include bi-temporally invalidated facts (default: false; active beliefs only). */
+  includeInvalidated?: boolean;
+  /** Include selectively quarantined facts (default: false). */
+  includeQuarantined?: boolean;
+  /** Include outside_tainted entries (default: false). */
+  includeOutsideTainted?: boolean;
+  /** Maximum entity-graph expansion depth (default: 2). */
+  maxHops?: 1 | 2;
+  /**
+   * When true, allows FTS5 lexical + trigram + entity-graph retrieval to run even when
+   * the embedding model is unavailable (defaults to false on `relevant()` for backwards compat).
+   */
+  allowLexicalFallback?: boolean;
+  /** Override minimum confidence threshold for the abstention gate. */
+  minScore?: number;
+}
+
+export interface HybridRecallResult {
+  results: Recalled[];
+  abstained: boolean;
+  abstentionReason: string | null;
+  channelsUsed: string[];
+  filteredOutCount: number;
+}
+
+export interface AbstentionInput {
+  query: string;
+  candidates: readonly Recalled[];
+  totalCorpusSize: number;
+  semanticAvailable: boolean;
+  minScore?: number;
+}
+
+export interface AbstentionDecision {
+  abstain: boolean;
+  reason: string | null;
 }
 
 /**
- * Scores from this model sit in a narrow band: unrelated texts land near 0.75 to 0.8 and
- * a real match near 0.85. So the bar is absolute and high, and only the best few clear it.
+ * Scores from `multilingual-e5-small` sit in a narrow band: unrelated texts land near
+ * 0.75 to 0.8 and a real match near 0.85. So the bar is absolute and high, and only the
+ * best few clear it.
  */
 const MIN_SCORE = 0.815;
 /** A memory that also shares a meaningful word with the question gets this much added. */
 const SHARED_WORD_BONUS = 0.03;
+/** Trigram substring match bonus (catches partial model codes, names, and minor typos). */
+const TRIGRAM_BONUS = 0.095;
+/** Entity-graph 1-to-2-hop expansion bonus (scaled by hop decay weight). */
+const GRAPH_BONUS = 0.045;
+/** Lexical-only / offline hybrid floor when embeddings are unavailable. */
+const OFFLINE_HYBRID_MIN_SCORE = 0.32;
 const NEAR_BEST = 0.035;
+
+const CHITCHAT_ONLY_RE =
+  /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|what['’]?s\s+up|sounds\s+good|got\s+it|alright|cheers)[\s!?.…,]*$/i;
 
 function dot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
@@ -46,15 +113,114 @@ function hashOf(text: string): string {
   return createHash("sha1").update(text).digest("hex");
 }
 
+function extractTrigramTerms(query: string): string[] {
+  const terms = new Set<string>();
+  for (const tok of meaningfulTokens(query)) {
+    if ([...tok].length >= 3) terms.add(tok);
+  }
+  for (const match of query.matchAll(/[A-Za-z0-9][A-Za-z0-9._-]{2,}/g)) {
+    terms.add(match[0]);
+  }
+  return [...terms].slice(0, 24);
+}
+
+function trigramOverlapScore(queryTerms: readonly string[], haystack: string): number {
+  if (queryTerms.length === 0 || !haystack) return 0;
+  const lower = haystack.toLowerCase();
+  let matched = 0;
+  for (const term of queryTerms) {
+    const t = term.toLowerCase();
+    if (t.length < 3) continue;
+    if (lower.includes(t)) {
+      matched += 1;
+    } else if (t.length >= 5) {
+      // Check 3-char sliding trigrams for typo resilience when SQLite trigram isn't available.
+      let subHits = 0;
+      const totalTri = t.length - 2;
+      for (let i = 0; i < totalTri; i += 1) {
+        if (lower.includes(t.slice(i, i + 3))) subHits += 1;
+      }
+      if (subHits / totalTri >= 0.6) matched += 0.7;
+    }
+  }
+  return Math.min(1, matched / Math.max(1, Math.min(queryTerms.length, 4)));
+}
+
+function temporalValidityRank(memory: Memory, asOfIso?: string): number {
+  const refMs = asOfIso ? Date.parse(asOfIso) : Date.now();
+  const validFromMs = Date.parse(memory.validFrom ?? memory.updatedAt);
+  const ageDays =
+    Number.isFinite(refMs) && Number.isFinite(validFromMs)
+      ? Math.max(0, (refMs - validFromMs) / 86_400_000)
+      : 30;
+  const recency = 0.01 / (1 + ageDays / 30);
+  const prov = inferProvenanceClass(memory);
+  const provenanceBoost = prov === "owner_direct" ? 0.008 : prov === "agent_inferred" ? 0.003 : 0;
+  return Number((recency + provenanceBoost).toFixed(5));
+}
+
+/**
+ * Lightweight retrieval-abstention gate: prevents low-confidence, chitchat, or off-topic
+ * turns from injecting noisy memories that bias unrelated assistant replies.
+ */
+export function evaluateAbstentionGate(input: AbstentionInput): AbstentionDecision {
+  const trimmed = input.query.trim();
+  if (!trimmed || CHITCHAT_ONLY_RE.test(trimmed)) {
+    return { abstain: true, reason: "chitchat_or_empty_query" };
+  }
+  const tokens = meaningfulTokens(trimmed);
+  if (tokens.length === 0) {
+    return { abstain: true, reason: "no_searchable_tokens" };
+  }
+  if (input.candidates.length === 0) {
+    return { abstain: true, reason: "no_candidates" };
+  }
+
+  const top = input.candidates[0];
+  if (!top) return { abstain: true, reason: "no_candidates" };
+
+  const minScore =
+    input.minScore ?? (input.semanticAvailable ? MIN_SCORE : OFFLINE_HYBRID_MIN_SCORE);
+  const ch = top.channels;
+  const hasNonSemanticSupport =
+    (ch?.lexical ?? 0) > 0 || (ch?.trigram ?? 0) > 0 || (ch?.graph ?? 0) > 0;
+
+  if (top.score < minScore) {
+    return { abstain: true, reason: "below_confidence_threshold" };
+  }
+
+  // Flat semantic distribution check: when an off-topic query produces uniformly mediocre
+  // cosine scores across a populated memory store with zero lexical/trigram/graph grounding,
+  // abstain rather than returning a false positive.
+  if (
+    input.semanticAvailable &&
+    !hasNonSemanticSupport &&
+    input.totalCorpusSize >= 3 &&
+    input.candidates.length >= 2 &&
+    (ch?.semantic ?? top.score) < 0.855
+  ) {
+    const scores = input.candidates.map((c) => c.channels?.semantic ?? c.score);
+    const median = scores[Math.floor(scores.length / 2)] ?? 0;
+    const margin = (ch?.semantic ?? top.score) - median;
+    if (margin < 0.025) {
+      return { abstain: true, reason: "low_semantic_margin_off_topic" };
+    }
+  }
+
+  return { abstain: false, reason: null };
+}
+
 interface Stored {
   hash: string;
   vector: Float32Array;
 }
 
 /**
- * Finds the memories that bear on what was just said, by meaning rather than by exact
- * words. This is what lets her notes come back by themselves when a topic or task
- * returns, instead of depending on her to think of searching.
+ * 4-Channel Local Hybrid Retrieval + Abstention Gate:
+ * 1. `multilingual-e5-small` dense semantic embeddings (`memory_vectors`)
+ * 2. SQLite FTS5 lexical (`memory_words`) + trigram (`memory_trigrams`) matching
+ * 3. 1-to-2-hop entity-graph expansion (`memory_edges`)
+ * 4. Bi-temporal validity ranking & active-belief filtering (with lineage & quarantine support)
  */
 export class Recall {
   private readonly store: MemoryStore;
@@ -71,7 +237,7 @@ export class Recall {
     this.db = db ?? null;
   }
 
-  /** Drops vector & FTS entries for forgotten memory IDs immediately. */
+  /** Drops vector, FTS5 word, and FTS5 trigram entries for forgotten/quarantined IDs immediately. */
   drop(ids: readonly string[]): void {
     if (ids.length === 0) return;
     for (const id of ids) {
@@ -80,16 +246,30 @@ export class Recall {
     }
     const db = this.db && this.db.isOpen ? this.db : null;
     if (!db) return;
+    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
       for (const id of ids) {
         db.run("DELETE FROM memory_vectors WHERE id = ?", id);
         db.run("DELETE FROM memory_words WHERE id = ?", id);
+        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
       }
     });
     db.settle();
   }
 
-  /** Loads the meaning model and prepares every memory, so the first real question is quick. */
+  /** Selectively quarantines a memory and immediately wipes it from active recall caches/indexes. */
+  async quarantineAndDrop(id: string, reason: string): Promise<boolean> {
+    const quarantined = await this.store.quarantine(id, reason);
+    this.drop([id]);
+    return quarantined;
+  }
+
+  /** Inspects complete chronological belief lineage for `(subject, field)`. */
+  inspectBeliefLineage(subject: string, field: string, namespace?: string): BeliefLineageEntry[] {
+    return this.store.beliefLineage(subject, field, namespace);
+  }
+
+  /** Loads the meaning model and prepares every active memory, so the first real question is quick. */
   async warm(): Promise<void> {
     await this.refresh(this.passages, this.store.all(), searchableText, "passage", "passage");
   }
@@ -103,6 +283,8 @@ export class Recall {
     cacheKind: "passage" | "statement",
   ): Promise<void> {
     const db = this.db && this.db.isOpen ? this.db : null;
+    const hasTrigrams = db ? db.hasTable("memory_trigrams") : false;
+
     if (db && memories.some((memory) => !cache.has(memory.id))) {
       const rows = db.all<{ id: string; hash: string; vector: Uint8Array }>(
         "SELECT id, hash, vector FROM memory_vectors WHERE kind = ?",
@@ -115,34 +297,53 @@ export class Recall {
       }
     }
 
-    const stale: { id: string; text: string; hash: string }[] = [];
+    const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
     for (const memory of memories) {
       const text = textOf(memory);
       const hash = hashOf(text);
-      if (cache.get(memory.id)?.hash !== hash) stale.push({ id: memory.id, text, hash });
+      if (cache.get(memory.id)?.hash !== hash) {
+        stale.push({ id: memory.id, text, hash, active: isActiveMemory(memory) });
+      }
     }
-    const present = new Set(this.store.all().map((memory) => memory.id));
-    for (const id of [...cache.keys()]) if (!present.has(id)) cache.delete(id);
+
+    const activePresent = new Set(this.store.all().map((memory) => memory.id));
+    const allPresent = new Set(this.store.allHistory().map((memory) => memory.id));
+    for (const id of [...cache.keys()]) if (!allPresent.has(id)) cache.delete(id);
 
     if (db) {
-      const orphanIds = db
+      const vectorOrphans = db
         .all<{ id: string }>("SELECT id FROM memory_vectors WHERE kind = ?", cacheKind)
         .map((row) => row.id)
-        .filter((id) => !present.has(id));
-      const ftsOrphans =
+        .filter((id) => !allPresent.has(id));
+      const ftsWordOrphans =
         cacheKind === "passage"
           ? db
               .all<{ id: string }>("SELECT id FROM memory_words")
               .map((row) => row.id)
-              .filter((id) => !present.has(id))
+              .filter((id) => !activePresent.has(id))
           : [];
-      if (orphanIds.length > 0 || ftsOrphans.length > 0) {
+      const ftsTriOrphans =
+        cacheKind === "passage" && hasTrigrams
+          ? db
+              .all<{ id: string }>("SELECT id FROM memory_trigrams")
+              .map((row) => row.id)
+              .filter((id) => !activePresent.has(id))
+          : [];
+
+      if (vectorOrphans.length > 0 || ftsWordOrphans.length > 0 || ftsTriOrphans.length > 0) {
         db.together(() => {
-          for (const id of orphanIds) {
+          for (const id of vectorOrphans) {
             db.run("DELETE FROM memory_vectors WHERE id = ? AND kind = ?", id, cacheKind);
           }
-          for (const id of new Set([...orphanIds, ...ftsOrphans])) {
-            if (cacheKind === "passage") db.run("DELETE FROM memory_words WHERE id = ?", id);
+          if (cacheKind === "passage") {
+            for (const id of new Set([...vectorOrphans, ...ftsWordOrphans])) {
+              db.run("DELETE FROM memory_words WHERE id = ?", id);
+            }
+            if (hasTrigrams) {
+              for (const id of new Set([...vectorOrphans, ...ftsTriOrphans])) {
+                db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
+              }
+            }
           }
         });
         db.settle();
@@ -151,8 +352,19 @@ export class Recall {
         db.together(() => {
           for (const entry of stale) {
             db.run("DELETE FROM memory_words WHERE id = ?", entry.id);
+            if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", entry.id);
+            if (!entry.active) continue;
             const ftsWords = `${entry.text} ${tokenize(entry.text).join(" ")}`.trim();
-            if (ftsWords) db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", entry.id, ftsWords);
+            if (ftsWords) {
+              db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", entry.id, ftsWords);
+            }
+            if (hasTrigrams && entry.text.trim()) {
+              db.run(
+                "INSERT INTO memory_trigrams (id, words) VALUES (?, ?)",
+                entry.id,
+                entry.text.trim(),
+              );
+            }
           }
         });
       }
@@ -187,10 +399,11 @@ export class Recall {
 
   private async questionVector(
     query: string,
+    pool: readonly Memory[],
     patienceMs: number | undefined,
   ): Promise<Float32Array | undefined> {
     const work = (async (): Promise<Float32Array | undefined> => {
-      await this.refresh(this.passages, this.store.all(), searchableText, "passage", "passage");
+      await this.refresh(this.passages, pool, searchableText, "passage", "passage");
       return (await this.embedder.embed([query], "query"))[0];
     })();
     try {
@@ -208,40 +421,293 @@ export class Recall {
     }
   }
 
-  /**
-   * The memories most relevant to `query`, best first. Empty when nothing clears the bar,
-   * and also when the meaning model is not ready in time: a wrong note is worse than none.
-   */
-  async relevant(query: string, options: RelevantOptions = {}): Promise<Recalled[]> {
-    const limit = options.limit ?? 4;
-    const skip = new Set<MemoryKind>(options.skipKinds ?? []);
-    const wordMatches = this.store.scored(query).filter((entry) => !skip.has(entry.memory.kind));
-    const queryVector = await this.questionVector(query, options.patienceMs);
-    if (!queryVector) return [];
+  private collectSeedEntities(
+    query: string,
+    pool: readonly Memory[],
+    directHitIds: ReadonlySet<string>,
+    options: RelevantOptions,
+  ): string[] {
+    const seeds = new Set<string>();
+    const lowerQuery = query.toLowerCase();
+    for (const token of meaningfulTokens(query)) {
+      const norm = normalizeEntity(token);
+      if (norm) seeds.add(norm);
+    }
 
-    const sharesWord = new Set(wordMatches.map((entry) => entry.memory.id));
-    if (this.db && this.db.isOpen) {
-      const matchExpr = ftsQuery(meaningfulTokens(query));
-      if (matchExpr) {
-        const rows = this.db.all<{ id: string }>(
-          "SELECT id FROM memory_words WHERE memory_words MATCH ?",
-          matchExpr,
-        );
-        for (const row of rows) sharesWord.add(row.id);
+    // Match multi-word entity names already present in active (or asOf-valid) graph edges.
+    const validEdges = this.store.getEdges({
+      asOf: options.asOf,
+      namespace: options.namespace,
+      includeInvalidated: options.includeInvalidated,
+      includeQuarantined: options.includeQuarantined,
+      includeOutsideTainted: options.includeOutsideTainted,
+    });
+    for (const edge of validEdges) {
+      if (edge.sourceEntity.length >= 2 && lowerQuery.includes(edge.sourceEntity)) {
+        seeds.add(edge.sourceEntity);
+      }
+      if (edge.targetEntity.length >= 2 && lowerQuery.includes(edge.targetEntity)) {
+        seeds.add(edge.targetEntity);
       }
     }
-    const scored: Recalled[] = [];
-    for (const memory of this.store.all()) {
-      if (skip.has(memory.kind)) continue;
-      const stored = this.passages.get(memory.id);
-      if (!stored) continue;
-      const score =
-        dot(queryVector, stored.vector) + (sharesWord.has(memory.id) ? SHARED_WORD_BONUS : 0);
-      if (score >= MIN_SCORE) scored.push({ memory, score });
+
+    // Seed graph expansion with subjects & values of strongly matched direct hits.
+    for (const memory of pool) {
+      if (!directHitIds.has(memory.id)) continue;
+      if (memory.subject) seeds.add(normalizeEntity(memory.subject));
+      if (memory.value) seeds.add(normalizeEntity(memory.value));
     }
+    return [...seeds];
+  }
+
+  /**
+   * Full 4-channel hybrid retrieval with abstention telemetry, temporal validity filtering,
+   * FTS5 word + trigram scoring, and 1-to-2-hop entity-graph expansion.
+   */
+  async hybridSearch(query: string, options: RelevantOptions = {}): Promise<HybridRecallResult> {
+    const limit = options.limit ?? 4;
+    const skip = new Set<MemoryKind>(options.skipKinds ?? []);
+    const historyPool = this.store.allHistory(options.namespace);
+    const rawPool: readonly Memory[] = options.asOf
+      ? this.store.queryAtTime(options.asOf, {
+          namespace: options.namespace,
+          includeQuarantined: options.includeQuarantined,
+          includeOutsideTainted: options.includeOutsideTainted,
+        })
+      : this.store.all(options.namespace, {
+          includeInvalidated: options.includeInvalidated,
+          includeQuarantined: options.includeQuarantined,
+          includeOutsideTainted: options.includeOutsideTainted,
+        });
+    const pool = rawPool.filter((m) => !skip.has(m.kind));
+    const filteredOutCount = Math.max(0, historyPool.length - rawPool.length);
+    const poolIds = new Set(pool.map((m) => m.id));
+    const channelsUsed: string[] = ["temporal"];
+
+    // Quick pre-check for empty or chitchat queries before incurring embedding work.
+    const trimmedQuery = query.trim();
+    if (
+      !trimmedQuery ||
+      CHITCHAT_ONLY_RE.test(trimmedQuery) ||
+      meaningfulTokens(trimmedQuery).length === 0
+    ) {
+      return {
+        results: [],
+        abstained: true,
+        abstentionReason: "chitchat_or_empty_query",
+        channelsUsed,
+        filteredOutCount,
+      };
+    }
+
+    // Channel 1: dense semantic embeddings (`multilingual-e5-small`).
+    const queryVector = await this.questionVector(query, pool, options.patienceMs);
+    const semanticAvailable = queryVector !== undefined;
+    if (semanticAvailable) channelsUsed.push("embeddings");
+
+    if (!semanticAvailable && options.allowLexicalFallback !== true) {
+      return {
+        results: [],
+        abstained: true,
+        abstentionReason: "embedder_unavailable",
+        channelsUsed,
+        filteredOutCount,
+      };
+    }
+
+    // Channel 2: SQLite FTS5 lexical (`memory_words`) + trigram (`memory_trigrams`) + BM25 overlap.
+    const lexicalScores = new Map<string, number>();
+    const trigramScores = new Map<string, number>();
+    const queryTokens = meaningfulTokens(query);
+    const trigramTerms = extractTrigramTerms(query);
+
+    if (!options.asOf && !options.includeInvalidated) {
+      const wordMatches = this.store
+        .scored(query, options.namespace)
+        .filter((entry) => poolIds.has(entry.memory.id));
+      const maxWordScore = wordMatches[0]?.score ?? 0;
+      for (const entry of wordMatches) {
+        lexicalScores.set(
+          entry.memory.id,
+          maxWordScore > 0 ? Math.min(1, entry.score / Math.max(1, maxWordScore)) : 0.5,
+        );
+      }
+
+      if (this.db && this.db.isOpen) {
+        const matchExpr = ftsQuery(queryTokens);
+        if (matchExpr && this.db.hasTable("memory_words")) {
+          const rows = this.db.all<{ id: string }>(
+            "SELECT id FROM memory_words WHERE memory_words MATCH ?",
+            matchExpr,
+          );
+          for (const row of rows) {
+            if (!poolIds.has(row.id)) continue;
+            lexicalScores.set(row.id, Math.max(lexicalScores.get(row.id) ?? 0, 0.7));
+          }
+        }
+        const triExpr = ftsTrigramQuery(trigramTerms);
+        if (triExpr && this.db.hasTable("memory_trigrams")) {
+          const rows = this.db.all<{ id: string }>(
+            "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
+            triExpr,
+          );
+          for (const row of rows) {
+            if (!poolIds.has(row.id)) continue;
+            const mem = pool.find((m) => m.id === row.id);
+            const overlap = mem ? trigramOverlapScore(trigramTerms, searchableText(mem)) : 0.6;
+            trigramScores.set(row.id, Math.max(0.5, overlap));
+          }
+        }
+      }
+    } else {
+      // Historical point-in-time query (`asOf`): score lexical & trigram strictly over the
+      // temporally valid candidate pool so invalidated memories never need active FTS rows.
+      for (const memory of pool) {
+        const text = searchableText(memory);
+        const memTokens = new Set(tokenize(text));
+        const shared = queryTokens.filter((t) => memTokens.has(t)).length;
+        if (shared > 0) {
+          lexicalScores.set(memory.id, Math.min(1, shared / Math.max(1, queryTokens.length)));
+        }
+        const tri = trigramOverlapScore(trigramTerms, text);
+        if (tri > 0) trigramScores.set(memory.id, tri);
+      }
+    }
+
+    // Fallback trigram matching in memory when no SQLite DB is attached.
+    if (!this.db || !this.db.isOpen) {
+      for (const memory of pool) {
+        if (trigramScores.has(memory.id)) continue;
+        const tri = trigramOverlapScore(trigramTerms, searchableText(memory));
+        if (tri > 0) trigramScores.set(memory.id, tri);
+      }
+    }
+
+    if (lexicalScores.size > 0 || trigramScores.size > 0) channelsUsed.push("fts5_lexical_trigram");
+
+    // Pre-score semantic hits to seed 1-to-2-hop entity-graph expansion.
+    const semanticScores = new Map<string, number>();
+    const directSeeds = new Set<string>();
+    for (const memory of pool) {
+      if (queryVector) {
+        const stored = this.passages.get(memory.id);
+        if (stored) {
+          const sim = Math.max(0, dot(queryVector, stored.vector));
+          semanticScores.set(memory.id, sim);
+          if (sim >= 0.8) directSeeds.add(memory.id);
+        }
+      }
+      if ((lexicalScores.get(memory.id) ?? 0) > 0 || (trigramScores.get(memory.id) ?? 0) >= 0.5) {
+        directSeeds.add(memory.id);
+      }
+    }
+
+    // Channel 3: 1-to-2-hop entity-graph expansion over temporally valid, non-quarantined edges.
+    const seedEntities = this.collectSeedEntities(query, pool, directSeeds, options);
+    const expansion = this.store.expandEntityGraph(seedEntities, {
+      maxHops: options.maxHops ?? 2,
+      asOf: options.asOf,
+      namespace: options.namespace,
+    });
+    const graphByFact = new Map<string, { hops: 1 | 2; weight: number }>();
+    for (const hit of expansion.factHits) {
+      if (!poolIds.has(hit.factId)) continue;
+      graphByFact.set(hit.factId, { hops: hit.hops, weight: hit.weight });
+    }
+    if (graphByFact.size > 0) channelsUsed.push("entity_graph");
+
+    // Fuse all 4 channels.
+    const scored: Recalled[] = [];
+    for (const memory of pool) {
+      const sem = semanticScores.get(memory.id) ?? 0;
+      const lex = lexicalScores.get(memory.id) ?? 0;
+      const tri = trigramScores.get(memory.id) ?? 0;
+      const graphHit = graphByFact.get(memory.id);
+      const graphNorm = graphHit ? graphHit.weight : 0;
+      const temp = temporalValidityRank(memory, options.asOf);
+
+      let total: number;
+      if (semanticAvailable) {
+        if (!this.passages.has(memory.id)) continue;
+        // Preserve exact semantic scale while folding in lexical, trigram, 1-2 hop graph, and temporal rank.
+        const lexBonus = lex > 0 ? SHARED_WORD_BONUS : 0;
+        const triBonus = tri > 0 ? TRIGRAM_BONUS * tri : 0;
+        const graphBonus = graphNorm > 0 ? GRAPH_BONUS * graphNorm : 0;
+        // When a 1-to-2-hop entity-graph neighbor is reached via a verified bi-temporal edge
+        // from an explicit entity in the query, promote genuine graph neighbors even when
+        // their surface wording shares no words with the prompt.
+        const graphFloor = graphHit
+          ? Math.max(
+              sem + lexBonus + triBonus + graphBonus,
+              (options.minScore ?? MIN_SCORE) + 0.02 * graphNorm,
+            )
+          : sem + lexBonus + triBonus + graphBonus;
+        total = Number((graphFloor + temp).toFixed(5));
+      } else {
+        // Offline hybrid score combining FTS5 lexical + trigram + entity-graph + temporal validity.
+        const combined = 0.52 * lex + 0.28 * tri + 0.35 * graphNorm + temp;
+        if (lex === 0 && tri === 0 && graphNorm === 0) continue;
+        total = Number(combined.toFixed(5));
+      }
+
+      scored.push({
+        memory,
+        score: total,
+        channels: {
+          semantic: Number(sem.toFixed(5)),
+          lexical: Number(lex.toFixed(5)),
+          trigram: Number(tri.toFixed(5)),
+          graph: Number(graphNorm.toFixed(5)),
+          temporal: temp,
+        },
+        graphHops: graphHit ? graphHit.hops : 0,
+      });
+    }
+
     scored.sort((a, b) => b.score - a.score);
-    const best = scored[0]?.score ?? 0;
-    return scored.filter((entry) => entry.score >= best - NEAR_BEST).slice(0, limit);
+
+    const abstention = evaluateAbstentionGate({
+      query,
+      candidates: scored,
+      totalCorpusSize: pool.length,
+      semanticAvailable,
+      minScore: options.minScore,
+    });
+    if (abstention.abstain) {
+      return {
+        results: [],
+        abstained: true,
+        abstentionReason: abstention.reason,
+        channelsUsed,
+        filteredOutCount,
+      };
+    }
+
+    const minScore = options.minScore ?? (semanticAvailable ? MIN_SCORE : OFFLINE_HYBRID_MIN_SCORE);
+    const passing = scored.filter((entry) => entry.score >= minScore);
+    const best = passing[0]?.score ?? 0;
+    const windowSpread = semanticAvailable ? NEAR_BEST : 0.25;
+    const results = passing
+      .filter((entry) => entry.score >= best - windowSpread || (entry.graphHops ?? 0) > 0)
+      .slice(0, limit);
+
+    return {
+      results,
+      abstained: results.length === 0,
+      abstentionReason: results.length === 0 ? "below_confidence_threshold" : null,
+      channelsUsed,
+      filteredOutCount,
+    };
+  }
+
+  /**
+   * The memories most relevant to `query`, best first. Empty when nothing clears the
+   * abstention gate, and also when the meaning model is not ready in time (unless
+   * `allowLexicalFallback: true`): a wrong note is worse than none.
+   */
+  async relevant(query: string, options: RelevantOptions = {}): Promise<Recalled[]> {
+    const out = await this.hybridSearch(query, options);
+    return out.results;
   }
 
   /**
@@ -312,7 +778,8 @@ export async function onlyNew(
 }
 
 /** Writes recalled memories as the short block put after the user's message. */
-export function describeRecalled(recalled: readonly Recalled[]): string {
+export function describeRecalled(recalled: readonly Recalled[], userAddress?: string): string {
+  const forUser = replaceInternalCaptain("for Captain", userAddress);
   return recalled
     .map(({ memory }) => {
       const points = memory.points.slice(-POINTS_SHOWN).join("; ");
@@ -320,7 +787,7 @@ export function describeRecalled(recalled: readonly Recalled[]): string {
         case "topic":
           return `- You two have talked about "${memory.text}" before. Key points: ${points || "(none noted)"}`;
         case "skill":
-          return `- You have done "${memory.text}" for Captain ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"}`;
+          return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"}`;
         default:
           return `- (${memory.kind}) ${memory.text}`;
       }

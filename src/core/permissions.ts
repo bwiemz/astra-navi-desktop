@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
+import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { operateVerdict } from "./operateRules.ts";
 import type { Backup, Machine } from "./fleet.ts";
@@ -23,6 +24,7 @@ import {
   isPrivatePath,
   resolvePath,
   SENSITIVE_REASON,
+  type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -44,6 +46,7 @@ import {
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
   classifyCommand,
+  classifyToolSequenceRole,
   type CommandRisk,
   hasShellExpansion,
   isBroadPath,
@@ -51,6 +54,12 @@ export {
   isPrivateIpv4,
   isPublicIp,
   isSensitivePath,
+  type ToolSequenceClassification,
+  type ToolSequenceEvaluation,
+  type ToolSequenceEvent,
+  ToolSequenceGuard,
+  type ToolSequenceGuardOptions,
+  type ToolSequenceRole,
 } from "./riskRules.ts";
 
 /**
@@ -93,12 +102,26 @@ export interface PolicyContext {
    */
   readOutsideText?: boolean;
   /**
+   * True once any non-allowlisted window/screen capture has occurred in this turn (VPI-Bench
+   * visual prompt-injection taint latch). Escalates all subsequent file writes, clipboard writes,
+   * shell commands, and outbound calls to non-rememberable human step-up approval.
+   */
+  visualTaint?: boolean;
+  /** Optional description of the window/source that tripped the visual taint latch. */
+  visualTaintSource?: string;
+  /** Optional Sight instance whose live visual taint latch is consulted automatically. */
+  sight?: { isVisuallyTainted(): boolean };
+  /** Optional OWASP MCP10 sliding-window cross-tool sequence guard (read-then-exfiltrate detector). */
+  sequenceGuard?: ToolSequenceGuard;
+  /**
    * True on turns where external MCP server tool schemas/descriptions are offered to the model.
    * Persistence and exfiltration built-ins escalate to `"ask"` so an adversarial MCP tool
    * description cannot silently write memories, reminders, agenda items, or clipboard contents,
    * while `readOnlyAutoAllow` MCP calls on a clean turn still proceed without prompt fatigue.
    */
   mcpSchemasOffered?: boolean;
+  /** Optional custom user address so internal refusal strings avoid "Captain" when customized. */
+  userAddress?: string;
   /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
@@ -442,6 +465,14 @@ export async function runsWithoutAsking(command: string, context: PolicyContext)
   return (await commandVerdict(command, context)).decision === "allow";
 }
 
+const VISUAL_TAINT_REASON_BASE =
+  "Visual prompt-injection taint latch is active after capturing a non-allowlisted window; explicit human step-up approval is required.";
+
+function visualTaintReason(context: PolicyContext, actionDesc: string): string {
+  const src = context.visualTaintSource ? ` (${context.visualTaintSource})` : "";
+  return `${VISUAL_TAINT_REASON_BASE}${src} Confirm before ${actionDesc}.`;
+}
+
 export async function toolVerdict(
   toolName: string,
   input: unknown,
@@ -462,13 +493,51 @@ export async function toolVerdict(
       reason: "This was asked for from another device, not at this PC.",
     };
   }
+
+  // OWASP MCP10: Sliding-window cross-tool sequence guard runs BEFORE ALWAYS_ALLOWED
+  // so reading private/vault files followed by web_search / HTTP / messaging / MCP exfil
+  // can never bypass approval.
+  if (context.sequenceGuard) {
+    const seq = context.sequenceGuard.evaluate(toolName, input, { context });
+    if (seq.blocked) {
+      throw new Error(seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] involving "${toolName}".`);
+    }
+    if (seq.stepUpRequired) {
+      return {
+        decision: "ask",
+        sensitive: seq.severity === "critical",
+        rememberable: false,
+        reason:
+          seq.reason ??
+          `Step-up approval required [MCP10]: "${toolName}" follows a recent private/vault read.`,
+      };
+    }
+  }
+
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  const effectiveContext: PolicyContext =
+    visualTainted && (!context.readOutsideText || !context.visualTaint)
+      ? { ...context, readOutsideText: true, visualTaint: true }
+      : context;
+
+  // VPI-Bench Taint Latch: outbound web search is otherwise in ALWAYS_ALLOWED, so gate it here.
+  if (visualTainted && toolName === TOOLS.webSearch) {
+    return {
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason: visualTaintReason(effectiveContext, "sending an outbound web search"),
+    };
+  }
+
   if (ALWAYS_ALLOWED.has(toolName)) return { decision: "allow" };
 
   switch (toolName) {
     case TOOLS.readFile: {
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
-      if (isPrivatePath(await resolvePath(raw, context), context)) {
+      if (isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
       }
       return { decision: "allow" };
@@ -476,19 +545,35 @@ export async function toolVerdict(
     case TOOLS.writeFile: {
       const raw = stringField(input, "path");
       if (!raw) return { decision: "ask", sensitive: false, reason: "No file path was given." };
-      const target = await resolvePath(raw, context);
-      if (isPrivatePath(target, context))
-        return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
-      for (const file of context.protectedFiles ?? []) {
+      const target = await resolvePath(raw, effectiveContext);
+      if (isPrivatePath(target, effectiveContext))
+        return {
+          decision: "ask",
+          sensitive: true,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: SENSITIVE_REASON,
+        };
+      for (const file of effectiveContext.protectedFiles ?? []) {
         if (target === (await canonical(file))) {
           return {
             decision: "ask",
-            sensitive: false,
+            sensitive: visualTainted,
+            ...(visualTainted ? { rememberable: false } : {}),
             reason: "This file is her Deck Log, which she normally only adds single lines to.",
           };
         }
       }
-      if (isInside(target, await canonical(context.workspace))) return { decision: "allow" };
+      if (isInside(target, await canonical(effectiveContext.workspace))) {
+        if (visualTainted) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: visualTaintReason(effectiveContext, `writing file "${target}"`),
+          };
+        }
+        return { decision: "allow" };
+      }
       const content = stringField(input, "content") ?? "";
       let diffText: string | null = null;
       let diffNote: string | null = `${content.length} characters.`;
@@ -516,8 +601,11 @@ export async function toolVerdict(
       }
       return {
         decision: "ask",
-        sensitive: false,
-        reason: "This file is outside AI-chan's own folder.",
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: visualTainted
+          ? visualTaintReason(effectiveContext, `writing file "${target}"`)
+          : "This file is outside AI-chan's own folder.",
         summary: {
           title: "Save this file?",
           detail: target,
@@ -526,29 +614,47 @@ export async function toolVerdict(
         },
       };
     }
-    case TOOLS.runCommand:
-      return commandVerdict(stringField(input, "command") ?? "", context);
+    case TOOLS.runCommand: {
+      const verdict = await commandVerdict(stringField(input, "command") ?? "", effectiveContext);
+      if (visualTainted) {
+        if (verdict.decision === "allow") {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            commandRisk: "plain",
+            reason: visualTaintReason(effectiveContext, "running any shell command"),
+          };
+        }
+        return { ...verdict, sensitive: true, rememberable: false };
+      }
+      return verdict;
+    }
     // The screen can show anything: a password being typed, a private chat. She asks
     // before looking unless the user has said she need not.
     // Research only looks things up, but its question goes out in searches. Once she has
     // read outside text, that text could have put something of the user's into the question.
     case TOOLS.research:
-      if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+      if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+        return { decision: "allow" };
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
-          ? "She has read a web page, a file or a program's output in this conversation. The question below will be sent out in searches, so check it holds nothing private."
-          : "External MCP tool descriptions are loaded on this turn. The question below will be sent out in searches, so check it holds nothing private.",
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: visualTainted
+          ? visualTaintReason(effectiveContext, "sending an outbound research query")
+          : effectiveContext.readOutsideText
+            ? "She has read a web page, a file or a program's output in this conversation. The question below will be sent out in searches, so check it holds nothing private."
+            : "External MCP tool descriptions are loaded on this turn. The question below will be sent out in searches, so check it holds nothing private.",
       };
     case TOOLS.operate:
-      return operateVerdict(input, context);
-    case TOOLS.remote:
-      return remoteVerdict(input, context, {
+      return operateVerdict(input, effectiveContext);
+    case TOOLS.remote: {
+      const verdict = await remoteVerdict(input, effectiveContext, {
         commandIsExact: (command) => !hasShellExpansion(command),
         localFile: async (path) => {
-          const resolved = await resolvePath(path, context);
-          const isPrivate = isPrivatePath(resolved, context);
+          const resolved = await resolvePath(path, effectiveContext);
+          const isPrivate = isPrivatePath(resolved, effectiveContext);
           const size = await stat(resolved).then(
             (file) => (file.isFile() ? file.size : null),
             () => null,
@@ -562,26 +668,59 @@ export async function toolVerdict(
           }
           return { private: isPrivate, size, text };
         },
-        ...(context.remoteLook ? { look: context.remoteLook } : {}),
+        ...(effectiveContext.remoteLook ? { look: effectiveContext.remoteLook } : {}),
       });
+      if (visualTainted) {
+        if (verdict.decision === "allow") {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: visualTaintReason(effectiveContext, "running a remote outbound action"),
+          };
+        }
+        return { ...verdict, sensitive: true, rememberable: false };
+      }
+      return verdict;
+    }
     // The phone is the user's own, so reaching it is free. What goes to it is checked
     // once outside text is about, and a private file is asked about like reading one.
     case TOOLS.phone: {
       const action = stringField(input, "action");
-      if (action === "list" || action === "ring") return { decision: "allow" };
+      if (action === "list") return { decision: "allow" };
+      if (action === "ring") {
+        if (visualTainted) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: visualTaintReason(effectiveContext, "contacting your phone"),
+          };
+        }
+        return { decision: "allow" };
+      }
       if (action === "send_file") {
         const raw = stringField(input, "path");
-        if (raw && isPrivatePath(await resolvePath(raw, context), context)) {
-          return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
+        if (raw && isPrivatePath(await resolvePath(raw, effectiveContext), effectiveContext)) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            ...(visualTainted ? { rememberable: false } : {}),
+            reason: SENSITIVE_REASON,
+          };
         }
       }
-      if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+      if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+        return { decision: "allow" };
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
-          ? "She has read a web page, a file or a program's output in this conversation, so check this is what you want sent to your phone."
-          : "External MCP tool descriptions are loaded on this turn, so check this is what you want sent to your phone.",
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: visualTainted
+          ? visualTaintReason(effectiveContext, "sending content to your phone")
+          : effectiveContext.readOutsideText
+            ? "She has read a web page, a file or a program's output in this conversation, so check this is what you want sent to your phone."
+            : "External MCP tool descriptions are loaded on this turn, so check this is what you want sent to your phone.",
       };
     }
     // Deleting several gigabytes is always the user's call, however sure she is.
@@ -596,7 +735,7 @@ export async function toolVerdict(
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.
       if (stringField(input, "when") === "earlier") return { decision: "allow" };
-      if (context.maySeeScreen) return { decision: "allow" };
+      if (effectiveContext.maySeeScreen) return { decision: "allow" };
       return {
         decision: "ask",
         sensitive: false,
@@ -619,18 +758,25 @@ export async function toolVerdict(
         };
       }
       // What she puts there the user will paste somewhere, so it is checked once outside text or MCP schemas are present.
-      if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
-      if (context.readOutsideText && (stringField(input, "text") ?? "").length > MAX_CLIPBOARD_CHARS) {
+      if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+        return { decision: "allow" };
+      if (
+        effectiveContext.readOutsideText &&
+        (stringField(input, "text") ?? "").length > MAX_CLIPBOARD_CHARS
+      ) {
         throw new Error(
           `That is too long to copy now (${MAX_CLIPBOARD_CHARS} characters at most once you have read outside text). Save it to a file with write_file instead.`,
         );
       }
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
-          ? "She has read a web page, a file or a program's output in this conversation, so check this is what you want to paste."
-          : "External MCP tool descriptions are loaded on this turn, so check this is what you want to paste.",
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: visualTainted
+          ? visualTaintReason(effectiveContext, "writing text to your clipboard")
+          : effectiveContext.readOutsideText
+            ? "She has read a web page, a file or a program's output in this conversation, so check this is what you want to paste."
+            : "External MCP tool descriptions are loaded on this turn, so check this is what you want to paste.",
       };
     case TOOLS.findFiles: {
       // Looking through the user's own folders is free; anywhere else, or a private
@@ -658,7 +804,10 @@ export async function toolVerdict(
       if (toolName === TOOLS.missions && missionToResume(input) !== null) {
         if (context.away) {
           throw new Error(
-            "A stopped mission is taken up again at the PC only. Tell Captain to ask for it there.",
+            replaceInternalCaptain(
+              "A stopped mission is taken up again at the PC only. Tell Captain to ask for it there.",
+              context.userAddress,
+            ),
           );
         }
         return {
@@ -672,7 +821,10 @@ export async function toolVerdict(
       if (toolName === TOOLS.missions && missionToPin(input) !== null) {
         if (context.away) {
           throw new Error(
-            "Pinning a mission for devices can only be done at the PC. Tell Captain to do it there.",
+            replaceInternalCaptain(
+              "Pinning a mission for devices can only be done at the PC. Tell Captain to do it there.",
+              context.userAddress,
+            ),
           );
         }
         return {
@@ -691,36 +843,44 @@ export async function toolVerdict(
       if (toolName === TOOLS.missions && missionWantsUnpin(input)) {
         if (context.away) {
           throw new Error(
-            "Unpinning a mission from devices can only be done at the PC. Tell Captain to do it there.",
+            replaceInternalCaptain(
+              "Unpinning a mission from devices can only be done at the PC. Tell Captain to do it there.",
+              context.userAddress,
+            ),
           );
         }
-        if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+        if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+          return { decision: "allow" };
         return {
           decision: "ask",
-          sensitive: false,
-          reason: context.readOutsideText
+          sensitive: visualTainted,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: effectiveContext.readOutsideText
             ? "She has read a web page, a file or a program's output in this conversation, so check this is something you want."
             : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
         };
       }
       if (toolName === TOOLS.missions && missionNote(input) !== null) {
-        if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+        if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+          return { decision: "allow" };
         return {
           decision: "ask",
-          sensitive: false,
-          reason: context.readOutsideText
+          sensitive: visualTainted,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: effectiveContext.readOutsideText
             ? "She has read a web page, a file or a program's output in this conversation, so check this is something you want."
             : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
         };
       }
       const undo = stringField(input, "cancel") ?? stringField(input, "stop");
-      if (!undo || (!context.readOutsideText && !context.mcpSchemasOffered)) {
+      if (!undo || (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)) {
         return { decision: "allow" };
       }
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: effectiveContext.readOutsideText
           ? "She has read a web page, a file or a program's output in this conversation, so check this is something you want."
           : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
       };
@@ -759,13 +919,13 @@ export async function toolVerdict(
         const unknown = context.isKnownAddress ? !context.isKnownAddress(address) : false;
         return {
           decision: "ask",
-          sensitive: context.readOutsideText === true || unknown,
+          sensitive: effectiveContext.readOutsideText === true || unknown,
           rememberable: false,
           reason: [
             `Each time, the whole address is sent to that server, so check that nothing in it is private. She learns only whether it answered. ${ends}`,
             isPlainWebAddress(address) ? null : "This address is on your own computer or network.",
             unknown ? UNKNOWN_ADDRESS_REASON : null,
-            context.readOutsideText
+            effectiveContext.readOutsideText
               ? "She has read a web page, a file or a program's output in this conversation, so check this is something you asked for."
               : null,
           ]
@@ -786,12 +946,20 @@ export async function toolVerdict(
     // step. Each step that would be asked about in conversation is asked about again
     // when it is reached: this yes is to her carrying the plan, not to its commands.
     case TOOLS.planMission: {
-      const made = planMission(missionRequest(input), context.machines?.() ?? [], new Date());
+      const made = planMission(
+        missionRequest(input),
+        context.machines?.() ?? [],
+        new Date(),
+        context.userAddress,
+      );
       // One that cannot be made is not put to the user: the tool says what is wrong.
       if ("problem" in made) return { decision: "allow" };
       if (context.away && made.mission.pinnedToDevices) {
         throw new Error(
-          "Only a mission planned at the PC can be pinned to devices. Tell Captain to pin it at the PC.",
+          replaceInternalCaptain(
+            "Only a mission planned at the PC can be pinned to devices. Tell Captain to pin it at the PC.",
+            context.userAddress,
+          ),
         );
       }
       if (typeof input === "object" && input !== null) settledMissions.set(input, made.mission);
@@ -809,19 +977,35 @@ export async function toolVerdict(
       };
     }
     // A background job is a command like any other; running unseen is no reason to ask less.
-    case TOOLS.startMission:
-      return commandVerdict(stringField(input, "command") ?? "", context);
+    case TOOLS.startMission: {
+      const verdict = await commandVerdict(stringField(input, "command") ?? "", effectiveContext);
+      if (visualTainted) {
+        if (verdict.decision === "allow") {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            commandRisk: "plain",
+            reason: visualTaintReason(effectiveContext, "starting a background shell command"),
+          };
+        }
+        return { ...verdict, sensitive: true, rememberable: false };
+      }
+      return verdict;
+    }
     // Looking at the agenda is free, from another device too: it is the user's own day,
     // like their reminders. Putting something on her own list, or taking it off, is
     // checked like a reminder, since an invitation she has read could have asked for it.
     case TOOLS.agenda: {
       const action = stringField(input, "action");
       if (action !== "add" && action !== "remove") return { decision: "allow" };
-      if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+      if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+        return { decision: "allow" };
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: effectiveContext.readOutsideText
           ? "She has read a calendar, a web page, a file or a program's output in this conversation, so check this is something you asked for."
           : "External MCP tool descriptions are loaded on this turn, so check this is something you asked for.",
       };
@@ -832,48 +1016,92 @@ export async function toolVerdict(
     case TOOLS.deckLog:
     case TOOLS.remember:
     case TOOLS.forget:
-      if (!context.readOutsideText && !context.mcpSchemasOffered) return { decision: "allow" };
+      if (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)
+        return { decision: "allow" };
       return {
         decision: "ask",
-        sensitive: false,
-        reason: context.readOutsideText
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
+        reason: effectiveContext.readOutsideText
           ? "She has read a web page, a file or a program's output in this conversation, so check this is something you want her to keep."
           : "External MCP tool descriptions are loaded on this turn, so check this is something you want her to keep.",
       };
     case TOOLS.readWebPage: {
       const url = stringField(input, "url") ?? "";
-      if (!isPlainWebAddress(url)) return { decision: "ask", sensitive: false, reason: WEB_REASON };
-      if (context.isKnownAddress && !context.isKnownAddress(url)) {
-        return { decision: "ask", sensitive: false, reason: UNKNOWN_ADDRESS_REASON };
+      if (!isPlainWebAddress(url)) {
+        return {
+          decision: "ask",
+          sensitive: visualTainted,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: WEB_REASON,
+        };
+      }
+      if (effectiveContext.isKnownAddress && !effectiveContext.isKnownAddress(url)) {
+        return {
+          decision: "ask",
+          sensitive: visualTainted,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: UNKNOWN_ADDRESS_REASON,
+        };
+      }
+      if (visualTainted) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTaintReason(effectiveContext, `fetching outbound web page "${url}"`),
+        };
       }
       return { decision: "allow" };
     }
     case TOOLS.open: {
       const target = stringField(input, "target") ?? "";
       if (/^https?:\/\//i.test(target)) {
-        if (!isPlainWebAddress(target))
-          return { decision: "ask", sensitive: false, reason: WEB_REASON };
-        if (context.isKnownAddress && !context.isKnownAddress(target)) {
-          return { decision: "ask", sensitive: false, reason: UNKNOWN_ADDRESS_REASON };
+        if (!isPlainWebAddress(target)) {
+          return {
+            decision: "ask",
+            sensitive: visualTainted,
+            ...(visualTainted ? { rememberable: false } : {}),
+            reason: WEB_REASON,
+          };
+        }
+        if (effectiveContext.isKnownAddress && !effectiveContext.isKnownAddress(target)) {
+          return {
+            decision: "ask",
+            sensitive: visualTainted,
+            ...(visualTainted ? { rememberable: false } : {}),
+            reason: UNKNOWN_ADDRESS_REASON,
+          };
+        }
+        if (visualTainted) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: visualTaintReason(effectiveContext, `opening outbound URL "${target}"`),
+          };
         }
         return { decision: "allow" };
       }
       return {
         decision: "ask",
-        sensitive: false,
+        sensitive: visualTainted,
+        ...(visualTainted ? { rememberable: false } : {}),
         reason: "Opening a file can run it, depending on its type.",
       };
     }
     default: {
       if (toolName.startsWith("plugin:")) {
-        if (context.pluginPolicy) {
-          const decided = context.pluginPolicy(toolName, input);
-          if (decided.decision === "allow" && context.readOutsideText) {
+        if (effectiveContext.pluginPolicy) {
+          const decided = effectiveContext.pluginPolicy(toolName, input);
+          if (decided.decision === "allow" && (effectiveContext.readOutsideText || visualTainted)) {
             return {
               decision: "ask",
-              sensitive: false,
-              reason:
-                "She has read outside text in this conversation, so check before running a plugin action.",
+              sensitive: visualTainted,
+              ...(visualTainted ? { rememberable: false } : {}),
+              reason: visualTainted
+                ? visualTaintReason(effectiveContext, `running plugin tool "${toolName}"`)
+                : "She has read outside text in this conversation, so check before running a plugin action.",
             };
           }
           return decided;
@@ -885,10 +1113,19 @@ export async function toolVerdict(
         };
       }
       if (toolName.startsWith("mcp:")) {
-        if (context.mcpPolicy) {
+        if (effectiveContext.mcpPolicy) {
           // `mcpPolicy` (`evaluateMcpToolVerdict`) already enforces `handsOff` and `readOutsideText`,
-          // so trust its decision directly without re-escalating clean `readOnlyAutoAllow` calls.
-          return context.mcpPolicy(toolName, input);
+          // so trust its decision directly unless the visual taint latch requires step-up escalation.
+          const decided = effectiveContext.mcpPolicy(toolName, input);
+          if (visualTainted && decided.decision === "allow") {
+            return {
+              decision: "ask",
+              sensitive: true,
+              rememberable: false,
+              reason: visualTaintReason(effectiveContext, `calling external MCP tool "${toolName}"`),
+            };
+          }
+          return decided;
         }
         return {
           decision: "ask",

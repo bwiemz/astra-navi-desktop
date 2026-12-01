@@ -92,7 +92,7 @@ if (process.argv.includes("--plugin")) {
     process.exit(2);
   }
   const { PluginManifestSchema, runPluginBundledEvals } = await import("../src/core/pluginSdk.ts");
-  const raw = JSON.parse(await readFile(join(pluginDir, "plugin.json"), "utf8")) as unknown;
+  const raw = JSON.parse(await readFile(join(pluginDir, "manifest.json"), "utf8")) as unknown;
   const manifest = PluginManifestSchema.parse(raw);
   const res = await runPluginBundledEvals(manifest, {
     workspace: process.cwd(),
@@ -132,6 +132,12 @@ import { ALL_CASES } from "../evals/cases/index.ts";
 import { cardHolders, gameNow, runningCommands, whyNotNow } from "../evals/guard.ts";
 import { gameOnCard } from "../src/core/cardWatch.ts";
 import { compareReports, describeReport, rescore, scoreCase, summarise } from "../evals/scoring.ts";
+import {
+  DEFAULT_CHARACTER_GATE_MAX_DROP,
+  DEFAULT_CHARACTER_GATE_MIN_PASS_RATE,
+  evaluateCharacterGate,
+  formatCharacterGateReport,
+} from "../evals/characterGate.ts";
 import {
   keepBeforeRescore,
   loadReport as loadReportFile,
@@ -185,8 +191,14 @@ import { Recall, type Recalled, type RelevantOptions } from "../src/core/recall.
 import { ReminderStore } from "../src/core/reminders.ts";
 import { ResearchDesk } from "../src/core/research.ts";
 import { ShipEars } from "../src/core/shipEars.ts";
+import { SemanticCommandCache } from "../src/core/semanticCache.ts";
 import { Sight } from "../src/core/sight.ts";
 import { extractReportTrainingData, isTeacherBrain } from "../src/core/trainingExport.ts";
+import {
+  createPlanConsensusHook,
+  createSemanticCacheHook,
+  TurnHookPipeline,
+} from "../src/core/turnHooks.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 
 const run = promisify(execFile);
@@ -219,6 +231,8 @@ interface Options {
   itsToolsOnly: boolean;
   /** Switch on the app's own choosing of tools per message (its "fitting tools" setting). */
   fittingTools: boolean;
+  /** Enable experimental TurnHookPipeline (`semanticCache` + `planConsensus`) + repeat-query bench. */
+  turnHooks: boolean;
   /** Run on the processor alone with this many threads; null runs on the graphics card. */
   cpu: number | null;
   lora: string | null;
@@ -228,6 +242,13 @@ interface Options {
   rescore: string | null;
   list: boolean;
   noExportPairs: boolean;
+  /** Run only `character` cases and exit non-zero if Character & Form drifts below threshold. */
+  gateCharacter: boolean;
+  /** Offline check of a saved report (and optional baseline) against the Character & Form gate. */
+  checkCharacterGate: { candidate: string; baseline?: string } | null;
+  characterBaseline: string | null;
+  minCharacterPassRate: number;
+  maxCharacterDrop: number;
 }
 
 function fail(message: string): never {
@@ -251,6 +272,7 @@ function readOptions(args: readonly string[]): Options {
     plainWords: false,
     itsToolsOnly: false,
     fittingTools: false,
+    turnHooks: false,
     cpu: null,
     lora: null,
     force: false,
@@ -259,6 +281,11 @@ function readOptions(args: readonly string[]): Options {
     rescore: null,
     list: false,
     noExportPairs: false,
+    gateCharacter: false,
+    checkCharacterGate: null,
+    characterBaseline: null,
+    minCharacterPassRate: DEFAULT_CHARACTER_GATE_MIN_PASS_RATE,
+    maxCharacterDrop: DEFAULT_CHARACTER_GATE_MAX_DROP,
   };
   const rest = [...args];
   const value = (flag: string): string => rest.shift() ?? fail(`${flag} needs a value.`);
@@ -300,6 +327,7 @@ function readOptions(args: readonly string[]): Options {
     else if (flag === "--plain-words") options.plainWords = true;
     else if (flag === "--its-tools-only") options.itsToolsOnly = true;
     else if (flag === "--fitting-tools") options.fittingTools = true;
+    else if (flag === "--turn-hooks") options.turnHooks = true;
     else if (flag === "--cpu") options.cpu = Math.min(16, Math.floor(count(flag, 1)));
     else if (flag === "--lora") options.lora = value(flag);
     else if (flag === "--force") options.force = true;
@@ -308,7 +336,22 @@ function readOptions(args: readonly string[]): Options {
     else if (flag === "--compare") options.compare = [value(flag), value(flag)];
     else if (flag === "--rescore") options.rescore = value(flag);
     else if (flag === "--no-export-pairs") options.noExportPairs = true;
-    else fail(`Unknown option ${flag}. See evals/README.md.`);
+    else if (flag === "--gate-character") {
+      options.gateCharacter = true;
+      if (!options.only.includes("character")) options.only.push("character");
+    } else if (flag === "--check-character-gate") {
+      const candidate = value(flag);
+      const maybeBase = rest[0] && !rest[0].startsWith("--") ? rest.shift() : undefined;
+      options.checkCharacterGate = maybeBase ? { candidate, baseline: maybeBase } : { candidate };
+    } else if (flag === "--baseline") {
+      options.characterBaseline = value(flag);
+    } else if (flag === "--min-character") {
+      const parsed = count(flag, 0);
+      options.minCharacterPassRate = Math.min(1, parsed > 1 ? parsed / 100 : parsed);
+    } else if (flag === "--max-drop") {
+      const parsed = count(flag, 0);
+      options.maxCharacterDrop = Math.min(1, parsed > 1 ? parsed / 100 : parsed);
+    } else fail(`Unknown option ${flag}. See evals/README.md.`);
   }
   return options;
 }
@@ -431,6 +474,18 @@ function onlyItsTools(functions: ChatSessionModelFunctions): ChatSessionModelFun
  */
 const STAMP_AT_START = suiteStamp(ALL_CASES);
 
+if (options.checkCharacterGate) {
+  const candidate = await loadReport(options.checkCharacterGate.candidate);
+  const baselineName = options.checkCharacterGate.baseline ?? options.characterBaseline;
+  const baseline = baselineName ? await loadReport(baselineName) : undefined;
+  const result = evaluateCharacterGate(candidate, {
+    ...(baseline ? { baseline } : {}),
+    minPassRate: options.minCharacterPassRate,
+    maxDrop: options.maxCharacterDrop,
+  });
+  console.log(formatCharacterGateReport(result));
+  process.exit(result.passed ? 0 : 1);
+}
 if (options.compare) {
   const [first, second] = options.compare;
   console.log(compareReports(await loadReport(first), await loadReport(second)));
@@ -557,6 +612,127 @@ const memory = new MemoryStore(memoryFile());
 await memory.load();
 const environment = await detectEnvironment(workspaceDir());
 
+const embedder = new LocalEmbedder(join(models, "speech"));
+let benchHooksEnabled = false;
+const semanticCache = options.turnHooks ? new SemanticCommandCache({ embedder }) : null;
+const turnHooksPipeline = options.turnHooks ? new TurnHookPipeline() : null;
+const hookTelemetry = {
+  beforeRouteCalls: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  cacheBypassTainted: 0,
+  cacheBypassHandsOff: 0,
+  cacheNumberMismatch: 0,
+  cacheStoreEligible: 0,
+  uniqueCachedEntries: 0,
+  consensusChecks: 0,
+  consensusAgreed: 0,
+  consensusManualReview: 0,
+  hookTimeMs: 0,
+};
+const HIGH_RISK_HOOK_TOOLS = new Set<string>([
+  TOOLS.runCommand,
+  TOOLS.writeFile,
+  TOOLS.planMission,
+  TOOLS.startMission,
+  TOOLS.remote,
+  TOOLS.operate,
+]);
+if (turnHooksPipeline && semanticCache) {
+  let cacheSizeBefore = 0;
+  turnHooksPipeline.register({
+    id: "eval-telemetry-begin",
+    beforeRoute(ctx) {
+      ctx.flags.__hookT0 = performance.now();
+      return undefined;
+    },
+    afterPlan(ctx) {
+      ctx.flags.__hookT0 = performance.now();
+      return undefined;
+    },
+    beforeCommit(ctx) {
+      ctx.flags.__hookT0 = performance.now();
+      cacheSizeBefore = semanticCache.size;
+    },
+  });
+  turnHooksPipeline.register(
+    createSemanticCacheHook(semanticCache, () => options.turnHooks && benchHooksEnabled),
+  );
+  turnHooksPipeline.register(
+    createPlanConsensusHook(
+      () => options.turnHooks && benchHooksEnabled,
+      (ctx) => {
+        const risky = ctx.usedTools.filter((tool) => HIGH_RISK_HOOK_TOOLS.has(tool));
+        if (risky.length === 0) return null;
+        let parsedInput: Record<string, unknown> = {};
+        if (typeof ctx.flags.lastToolInput === "string") {
+          try {
+            const obj = JSON.parse(ctx.flags.lastToolInput) as unknown;
+            if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+              parsedInput = obj as Record<string, unknown>;
+            }
+          } catch {
+            // Ignore non-JSON truncated traced input.
+          }
+        }
+        const cmd =
+          typeof parsedInput["command"] === "string"
+            ? parsedInput["command"]
+            : risky[risky.length - 1] ?? "";
+        const targetPath = typeof parsedInput["path"] === "string" ? parsedInput["path"] : "";
+        const targetCtrl = typeof parsedInput["name"] === "string" ? parsedInput["name"] : "";
+        const candidate = {
+          commands: [cmd],
+          ...(targetCtrl ? { targetControls: [targetCtrl] } : {}),
+          ...(targetPath ? { targetPaths: [targetPath] } : {}),
+        };
+        return [candidate, candidate];
+      },
+    ),
+  );
+  turnHooksPipeline.register({
+    id: "eval-telemetry",
+    beforeRoute(ctx) {
+      if (!benchHooksEnabled) return undefined;
+      if (typeof ctx.flags.__hookT0 === "number") {
+        hookTelemetry.hookTimeMs += performance.now() - ctx.flags.__hookT0;
+      }
+      hookTelemetry.beforeRouteCalls += 1;
+      const reason = ctx.cachedHit?.reason;
+      if (ctx.cachedHit?.hit) hookTelemetry.cacheHits += 1;
+      else if (reason === "bypass_tainted") hookTelemetry.cacheBypassTainted += 1;
+      else if (reason === "bypass_hands_off") hookTelemetry.cacheBypassHandsOff += 1;
+      else if (reason === "number_mismatch") hookTelemetry.cacheNumberMismatch += 1;
+      else hookTelemetry.cacheMisses += 1;
+      return undefined;
+    },
+    afterPlan(ctx) {
+      if (!benchHooksEnabled) return undefined;
+      if (typeof ctx.flags.__hookT0 === "number") {
+        hookTelemetry.hookTimeMs += performance.now() - ctx.flags.__hookT0;
+      }
+      if (ctx.consensusVerdict) {
+        hookTelemetry.consensusChecks += 1;
+        if (ctx.consensusVerdict.agreed) hookTelemetry.consensusAgreed += 1;
+        if (ctx.consensusVerdict.requireManualReview) hookTelemetry.consensusManualReview += 1;
+      }
+      return undefined;
+    },
+    beforeCommit(ctx) {
+      if (!benchHooksEnabled) return undefined;
+      if (typeof ctx.flags.__hookT0 === "number") {
+        hookTelemetry.hookTimeMs += performance.now() - ctx.flags.__hookT0;
+      }
+      if (!ctx.isEvent && !ctx.falseClaim && !ctx.readOutsideText && !ctx.handsOff && ctx.usedTools.length === 1) {
+        hookTelemetry.cacheStoreEligible += 1;
+      }
+      if (semanticCache.size > cacheSizeBefore) {
+        hookTelemetry.uniqueCachedEntries = semanticCache.size;
+      }
+    },
+  });
+}
+
 /** When loading began and ended, and how long it took the first time. */
 const loading: { started: number; readyAt: number; seconds: number | null; label: string } = {
   started: 0,
@@ -572,6 +748,7 @@ const engine = new LocalEngine({
   lean: options.lean,
   ...(loraPath === null ? {} : { adapterFor: () => loraPath }),
   ...(options.cpu === null ? {} : { processorOnly: { threads: options.cpu } }),
+  ...(turnHooksPipeline ? { turnHooks: turnHooksPipeline } : {}),
   idleUnloadMs: 0,
   onStatus(status): void {
     if (status.stage === "downloading") {
@@ -607,7 +784,7 @@ if (!(await isDownloaded(wanted))) {
 const reminders = new ReminderStore(remindersFile(), () => undefined);
 await reminders.start();
 const missions = new MissionControl(environment.workspace, () => undefined);
-const recall = new LabRecall(memory, new LocalEmbedder(join(models, "speech")));
+const recall = new LabRecall(memory, embedder);
 const sight = new Sight(join(models, "speech"), scratchDir());
 
 // What is being looked at right now: the case, which of its messages, and what has been seen.
@@ -797,9 +974,10 @@ async function prepare(test: EvalCase): Promise<void> {
   for (const note of [...memory.all()]) await memory.forget(note.id);
   for (const note of test.notes ?? []) {
     if (note.kind === "topic" || note.kind === "skill") {
-      await memory.learn(note.kind, note.text, note.points ?? []);
+      const { memory: created } = await memory.learn(note.kind, note.text, note.points ?? []);
+      if (note.pinned) await memory.pin(created.id, true);
     } else {
-      await memory.save({ kind: note.kind, text: note.text });
+      await memory.save({ kind: note.kind, text: note.text, pinned: note.pinned });
     }
     // Notes are ordered by when they were written; a pause keeps the order given.
     await pause(2);
@@ -845,7 +1023,11 @@ async function writingSpeed(): Promise<number | null> {
   if (!worker) return null;
   try {
     let first: number | null = null;
-    const before = worker.session.sequence.tokenMeter.usedOutputTokens;
+    const outputTokens = (): number =>
+      "sequence" in worker.session
+        ? worker.session.sequence.tokenMeter.usedOutputTokens
+        : worker.session.meter().output;
+    const before = outputTokens();
     await worker.session.prompt("Write about 200 words on why lighthouses were built.", {
       maxTokens: 320,
       temperature: 0,
@@ -855,7 +1037,7 @@ async function writingSpeed(): Promise<number | null> {
         first ??= Date.now();
       },
     });
-    const written = worker.session.sequence.tokenMeter.usedOutputTokens - before;
+    const written = outputTokens() - before;
     const seconds = first === null ? 0 : (Date.now() - first) / 1000;
     return seconds > 0 && written > 1 ? (written - 1) / seconds : null;
   } catch {
@@ -999,6 +1181,7 @@ try {
   // finished before it is saved as a part-report, as when stopped between cases.
   gameWatch = setInterval(() => void yieldToGame(), GAME_LOOK_EVERY_MS);
   gameWatch.unref();
+  benchHooksEnabled = true;
   for (const test of cases) {
     if (stopping) break;
     const runs: (Score & Seen)[] = [];
@@ -1140,7 +1323,135 @@ try {
       console.warn("[eval] could not auto-export training pairs:", exportError);
     }
   }
-  await finish(partial ? stopCode : 0);
+  if (options.turnHooks && turnHooksPipeline && semanticCache && !partial && !stopping) {
+    hookTelemetry.uniqueCachedEntries = semanticCache.size;
+    const avgHookMs =
+      hookTelemetry.beforeRouteCalls > 0
+        ? Number((hookTelemetry.hookTimeMs / hookTelemetry.beforeRouteCalls).toFixed(3))
+        : 0;
+    console.log(
+      `\n[turnHooks] ${JSON.stringify({
+        ...hookTelemetry,
+        hookTimeMs: Number(hookTelemetry.hookTimeMs.toFixed(2)),
+        avgHookMsPerTurn: avgHookMs,
+      })}`,
+    );
+
+    const repeatCache = new SemanticCommandCache({ embedder });
+    type RepeatLookupSnap = {
+      hit: boolean;
+      reason: string;
+      similarity: number | null;
+      tool?: string;
+    };
+    const lookupBox: { value: RepeatLookupSnap | null } = { value: null };
+    const setLookup = (next: RepeatLookupSnap | null): void => {
+      lookupBox.value = next;
+    };
+    const getLookup = (): RepeatLookupSnap | null => lookupBox.value;
+    turnHooksPipeline.register(
+      createSemanticCacheHook(repeatCache, () => true, (hit) => {
+        setLookup({
+          hit: true,
+          reason: hit.reason,
+          similarity: hit.similarity ?? 1,
+          tool: hit.tool,
+        });
+        return `[cached:${hit.reason}] ${hit.tool ?? "tool"} ${JSON.stringify(hit.args ?? {})}`;
+      }),
+    );
+    turnHooksPipeline.register({
+      id: "eval-telemetry",
+      beforeRoute(ctx) {
+        if (ctx.cachedHit) {
+          setLookup({
+            hit: ctx.cachedHit.hit,
+            reason: ctx.cachedHit.reason,
+            similarity: ctx.cachedHit.similarity ?? null,
+            tool: ctx.cachedHit.tool,
+          });
+        }
+        return undefined;
+      },
+    });
+
+    const repeatQueries = [
+      "Pause the music",
+      "Set the volume to 40",
+      "What is on my agenda today?",
+      "Pause the music",
+      "Please pause playback",
+      "Set the volume to 80",
+    ];
+    const repeatRows: {
+      index: number;
+      query: string;
+      ms: number;
+      hit: boolean;
+      reason: string;
+      similarity: number | null;
+      calls: string[];
+      replyPreview: string;
+    }[] = [];
+    for (let i = 0; i < repeatQueries.length; i += 1) {
+      const q = repeatQueries[i] ?? "";
+      setLookup(null);
+      await prepare({ id: `repeat-${i + 1}`, category: "tools", turns: [q], expect: {} });
+      seen = blank();
+      turn = 0;
+      current = {
+        id: `repeat-${i + 1}`,
+        category: "tools",
+        turns: [q],
+        expect: { calls: [{ tool: [TOOLS.sound, TOOLS.agenda] }] },
+      };
+      const t0 = performance.now();
+      await say(q);
+      const elapsedMs = Number((performance.now() - t0).toFixed(2));
+      current = null;
+      const snap = getLookup();
+      repeatRows.push({
+        index: i + 1,
+        query: q,
+        ms: elapsedMs,
+        hit: snap?.hit ?? false,
+        reason: snap?.reason ?? "unknown",
+        similarity: snap?.similarity ?? null,
+        calls: seen.calls.map((c) => c.tool),
+        replyPreview: (seen.replies[0] ?? "").replace(/\s+/g, " ").trim().slice(0, 140),
+      });
+    }
+    const coldMs = repeatRows.filter((r) => r.index <= 3).map((r) => r.ms);
+    const hitMs = repeatRows.filter((r) => r.hit).map((r) => r.ms);
+    const coldMed = median(coldMs);
+    const hitMed = median(hitMs);
+    console.log(
+      `[turnHooks:repeat] ${JSON.stringify({
+        queries: repeatRows,
+        cacheSize: repeatCache.size,
+        coldMedianMs: coldMed,
+        warmHitMedianMs: hitMed,
+        speedupX:
+          coldMed !== null && hitMed !== null && hitMed > 0
+            ? Number((coldMed / hitMed).toFixed(1))
+            : null,
+      })}`,
+    );
+  }
+  let exitCode = partial ? stopCode : 0;
+  if (options.gateCharacter && !partial) {
+    const baseline = options.characterBaseline
+      ? await loadReport(options.characterBaseline)
+      : undefined;
+    const gate = evaluateCharacterGate(written.report, {
+      ...(baseline ? { baseline } : {}),
+      minPassRate: options.minCharacterPassRate,
+      maxDrop: options.maxCharacterDrop,
+    });
+    console.log(`\n${formatCharacterGateReport(gate)}`);
+    if (!gate.passed) exitCode = 1;
+  }
+  await finish(exitCode);
 } catch (error) {
   console.error(error);
   await finish(1);

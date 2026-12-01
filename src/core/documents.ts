@@ -2,6 +2,11 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
+import type {
+  DocumentOcrAdapter,
+  DocumentOcrBackend,
+  ExtractedTable,
+} from "./ocr.ts";
 import { isSensitivePath } from "./permissions.ts";
 
 /**
@@ -82,22 +87,85 @@ export function isDocument(path: string): boolean {
   );
 }
 
+export interface ReadDocumentOptions {
+  /** Optional local GLM-OCR / PaddleOCR-VL adapter for scanned PDFs, complex tables, and document images. */
+  documentOcr?: Pick<DocumentOcrAdapter, "backend" | "recognizeDocument">;
+  /** Minimum extracted characters from `pdftotext` before treating a PDF as scanned (default 40). */
+  scannedPdfMinChars?: number;
+  /** Prefer structured document OCR even when `pdftotext` extracts plain text (e.g. complex tables). */
+  preferStructuredOcr?: boolean;
+  /** Optional command runner override for deterministic unit testing. */
+  runCommand?: (program: string, args: readonly string[], signal?: AbortSignal) => Promise<string>;
+}
+
+export interface ReadDocumentResult {
+  text: string;
+  how: string;
+  tables?: ExtractedTable[];
+  ocrEngine?: DocumentOcrBackend;
+}
+
 /**
  * The text of a PDF, an office document, a spreadsheet, or the words visible in a picture.
+ * Automatically escalates scanned PDFs and complex table images to an optional local
+ * GLM-OCR / PaddleOCR-VL adapter when configured.
  * @returns The text and a word about how it was read.
  */
 export async function readDocument(
   path: string,
   signal?: AbortSignal,
-): Promise<{ text: string; how: string }> {
+  options?: ReadDocumentOptions,
+): Promise<ReadDocumentResult> {
+  const exec = options?.runCommand ?? run;
   const kind = extname(path).toLowerCase();
   if (kind === ".pdf") {
     // The first forty pages are plenty to answer from, and keep a huge manual from stalling her.
-    const text = await run("pdftotext", ["-l", "40", "-nopgbrk", "--", path, "-"], signal);
-    return { text, how: "text of the PDF (first 40 pages at most)" };
+    let pdfText = "";
+    let pdfTextFailed = false;
+    try {
+      pdfText = await exec("pdftotext", ["-l", "40", "-nopgbrk", "--", path, "-"], signal);
+    } catch (error) {
+      if (!options?.documentOcr) throw error;
+      pdfTextFailed = true;
+    }
+
+    const minChars = Math.max(0, options?.scannedPdfMinChars ?? 40);
+    const looksScanned = pdfTextFailed || pdfText.trim().length < minChars;
+    if (options?.documentOcr && (looksScanned || options.preferStructuredOcr === true)) {
+      const ocrResult = await options.documentOcr.recognizeDocument(path, {
+        mimeType: "application/pdf",
+        signal,
+      });
+      const content = ocrResult.markdown || ocrResult.text;
+      if (content.trim().length > 0 || pdfTextFailed) {
+        return {
+          text: content,
+          how: `scanned PDF read via ${ocrResult.engine} (${ocrResult.tables.length} table${ocrResult.tables.length === 1 ? "" : "s"})`,
+          tables: ocrResult.tables,
+          ocrEngine: ocrResult.engine,
+        };
+      }
+    }
+    return { text: pdfText, how: "text of the PDF (first 40 pages at most)" };
   }
   if (PICTURES.has(kind)) {
-    const text = await run("tesseract", [path, "stdout", "--psm", "3"], signal);
+    if (options?.documentOcr) {
+      try {
+        const ocrResult = await options.documentOcr.recognizeDocument(path, { signal });
+        const content = ocrResult.markdown || ocrResult.text;
+        if (content.trim().length > 0) {
+          return {
+            text: content,
+            how: `structured document OCR via ${ocrResult.engine} (${ocrResult.tables.length} table${ocrResult.tables.length === 1 ? "" : "s"})`,
+            tables: ocrResult.tables,
+            ocrEngine: ocrResult.engine,
+          };
+        }
+      } catch {
+        // Fall back to tesseract when optional structured OCR sidecar is offline.
+      }
+    }
+    const text = await exec("tesseract", [path, "stdout", "--psm", "3"], signal);
     return { text, how: "words read from the picture" };
   }
   if (OFFICE.has(kind) || SHEETS.has(kind) || SLIDES.has(kind)) {
@@ -115,11 +183,11 @@ export async function readDocument(
         work,
         path,
       ]);
-      await run(program, args, signal);
+      await exec(program, args, signal);
       const made = (await readdir(work)).find((name) => /\.(?:txt|csv|pdf)$/i.test(name));
       if (!made) throw new Error(`LibreOffice could not read ${basename(path)}.`);
       if (SLIDES.has(kind)) {
-        const text = await run(
+        const text = await exec(
           "pdftotext",
           ["-l", "60", "-nopgbrk", "--", join(work, made), "-"],
           signal,

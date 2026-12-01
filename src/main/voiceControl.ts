@@ -6,6 +6,7 @@ import type { ConfigStore } from "../core/config.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import type { VoiceBackend } from "../core/voice/backend.ts";
+import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { Listener } from "../core/voice/listener.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
@@ -25,18 +26,31 @@ const CONVERSATION_WINDOW_MS = 25_000;
  */
 const NAMELESS_FOLLOW_UPS_MS = 90_000;
 
-/** What she says when only her name is called. */
-const WAKE_REPLIES: Record<LanguageCode, string> = {
-  en: "Yes, Captain?",
-  ja: "はい、艦長？",
-  zh: "在呢，舰长？",
-};
+/** What she says when only her name is called, adapting to the configured user address. */
+export function wakeReplyFor(language: LanguageCode, userAddress: string): string {
+  const addr = userAddress.trim();
+  if (language === "ja") return addr ? `はい、${addr === "Captain" ? "艦長" : addr}？` : "はい？";
+  if (language === "zh") return addr ? `在呢，${addr === "Captain" ? "舰长" : addr}？` : "在呢？";
+  return addr ? `Yes, ${addr}?` : "Yes?";
+}
 
-const VOICE_SAMPLES: Record<LanguageCode, string> = {
-  en: "Captain! This is how Astra sounds now. What do you think?",
-  ja: "艦長！アストラの声はこんな感じだよ。どうかな？",
-  zh: "舰长！阿斯特拉现在的声音是这样的。你觉得怎么样？",
-};
+export function voiceSampleFor(language: LanguageCode, userAddress: string, displayName: string): string {
+  const addr = userAddress.trim();
+  const shortName = displayName.trim() || "Astra";
+  if (language === "ja") {
+    const prefix = addr ? `${addr === "Captain" ? "艦長" : addr}！` : "";
+    const who = shortName === "Astra" || shortName === "Astra Navi" ? "アストラ" : shortName;
+    return `${prefix}${who}の声はこんな感じだよ。どうかな？`;
+  }
+  if (language === "zh") {
+    const prefix = addr ? `${addr === "Captain" ? "舰长" : addr}！` : "";
+    const who = shortName === "Astra" || shortName === "Astra Navi" ? "阿斯特拉" : shortName;
+    return `${prefix}${who}现在的声音是这样的。你觉得怎么样？`;
+  }
+  const prefix = addr ? `${addr}! ` : "";
+  const who = shortName === "Astra Navi" ? "Astra" : shortName;
+  return `${prefix}This is how ${who} sounds now. What do you think?`;
+}
 
 export function toSamples(value: unknown): Float32Array | null {
   if (value instanceof Float32Array) return value;
@@ -76,6 +90,9 @@ export interface VoiceController {
   designedVoices(): string[];
   fullVoiceReady(): boolean;
   beginShutdown(): void;
+  releaseIdleMemory(): Promise<void>;
+  yieldForGame(game: string): Promise<void>;
+  resumeAfterGame(): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -136,6 +153,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       listener.reset();
       stopSpeaking();
       sendVoice({ type: "state", state: "off" });
+      if (deps.config.value.voice.speak === "never") {
+        void OnnxVoice.disposeSharedEngines().catch(() => undefined);
+      }
       return;
     }
     sendVoice({ type: "state", state: "starting" });
@@ -192,9 +212,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       fullVoiceReady &&
       voice.engine === "full" &&
       process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1";
+    const qwenTtsUrl = process.env["ASTRA_NAVI_QWEN3_TTS_URL"]?.trim();
     voiceBackend = useLegacyPython
       ? new FullVoice(full)
-      : new OnnxVoice({ cacheDir, voice: voice.design || voice.name, speed: voice.speed });
+      : qwenTtsUrl && voice.engine === "full"
+        ? new Qwen3StreamingTtsBackend({
+            endpointUrl: qwenTtsUrl,
+            speaker: voice.design || voice.name,
+            yieldFallbackBackend: new OnnxVoice({
+              cacheDir,
+              voice: voice.design || voice.name,
+              speed: voice.speed,
+            }),
+          })
+        : new OnnxVoice({ cacheDir, voice: voice.design || voice.name, speed: voice.speed });
 
     speaker = new Speaker({
       backend: voiceBackend,
@@ -226,7 +257,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
         let said = text;
         if (nameRequired()) {
-          const rest = afterWakeName(text, deps.config.value.voice.otherNames);
+          const rest = afterWakeName(
+            text,
+            deps.config.value.voice.otherNames,
+            deps.config.value.character.displayName,
+          );
           // Not addressed to her, and not a follow-up to what she just said: not for her.
           if (rest === null && !conversationOpen()) return;
           if (rest !== null) {
@@ -238,7 +273,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             if (rest.length === 0) {
               // Just her name. Answer at once, without waiting on a whole reply, and listen.
               sendVoice({ type: "heard", text, noReply: true });
-              if (speaker?.canSpeak) speaker.say(WAKE_REPLIES[deps.config.value.language]);
+              if (speaker?.canSpeak) {
+                speaker.say(
+                  wakeReplyFor(deps.config.value.language, deps.config.value.character.userAddress),
+                );
+              }
               return;
             }
             said = rest;
@@ -254,12 +293,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   async function rebuildVoice(): Promise<void> {
     const wasListening = listening;
+    const prevWasOnnx = voiceBackend instanceof OnnxVoice;
     if (wasListening) setListening(false);
     stopSpeaking();
     rebuildingVoice = true;
     try {
       await voiceBackend?.dispose();
       await buildVoice();
+      if ((prevWasOnnx && !(voiceBackend instanceof OnnxVoice)) || deps.config.value.voice.speak === "never") {
+        await OnnxVoice.disposeSharedEngines();
+      }
     } finally {
       rebuildingVoice = false;
     }
@@ -278,7 +321,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       await createVoice();
       deps.rebuildTrayMenu();
       // Let the new voice introduce itself, so it can be judged by ear straight away.
-      if (speaker?.canSpeak) speaker.say(VOICE_SAMPLES[deps.config.value.language]);
+      if (speaker?.canSpeak) {
+        speaker.say(
+          voiceSampleFor(
+            deps.config.value.language,
+            deps.config.value.character.userAddress,
+            deps.config.value.character.displayName,
+          ),
+        );
+      }
     })().catch((error: unknown) => console.error(error));
   }
 
@@ -337,9 +388,35 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listening = false;
   }
 
+  async function releaseIdleMemory(): Promise<void> {
+    if (speaker && !speaker.quiet) return;
+    await speaker?.restIfQuiet().catch(() => undefined);
+    if (voiceBackend instanceof OnnxVoice) {
+      await OnnxVoice.disposeSharedEngines();
+    } else if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
+      await voiceBackend.yieldGpu();
+    }
+  }
+
+  async function yieldForGame(): Promise<void> {
+    stopSpeaking();
+    if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
+      await voiceBackend.yieldGpu();
+    } else if (voiceBackend instanceof FullVoice) {
+      await voiceBackend.rest().catch(() => undefined);
+    }
+  }
+
+  async function resumeAfterGame(): Promise<void> {
+    if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
+      voiceBackend.resumeGpu();
+    }
+  }
+
   async function dispose(): Promise<void> {
     await voiceRebuild.catch(() => undefined);
     await voiceBackend?.dispose();
+    await OnnxVoice.disposeSharedEngines();
   }
 
   return {
@@ -359,6 +436,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     designedVoices: () => designedVoices,
     fullVoiceReady: () => fullVoiceReady,
     beginShutdown,
+    releaseIdleMemory,
+    yieldForGame,
+    resumeAfterGame,
     dispose,
   };
 }

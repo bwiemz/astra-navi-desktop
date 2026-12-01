@@ -1,5 +1,6 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import type { Embedder } from "./embedder.ts";
+export { SemanticCommandCache, type SemanticCacheLookupResult } from "./semanticCache.ts";
 import {
   canonicalizeArgs,
   compileJsonSchemaToGbnf,
@@ -162,10 +163,11 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   [TOOLS.lookAtScreen]: {
     words:
-      /\b(?:screen|on screen|looking at|this error|this window|what am i|see this|read this|earlier)\b|画面|スクリーン|屏幕|画面上/i,
+      /\b(?:look_at_screen|screen|on screen|looking at|look at (?:the|this|that|my)|this error|this window|what am i|see this|read this|earlier)\b|画面|スクリーン|屏幕|画面上/i,
     sayings: [
       "what's on my screen",
       "look at this error",
+      "look at the window to see its menu bar",
       "what does this dialog say",
       "what was I doing earlier",
       "画面を見て",
@@ -378,6 +380,7 @@ function rankWithinMatchedServer(
   if (!wantsMutation && readOnlyMcpTools?.has(fullName)) {
     bonus += 2.5;
   }
+  // Small extra bump when the raw message literally contains a read verb + tool starts with get/list/search/read.
   if (
     !wantsMutation &&
     /\b(?:list|show|get|find|search|read|view|check)\b/i.test(rawTextLower) &&

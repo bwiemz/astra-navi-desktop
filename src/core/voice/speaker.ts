@@ -1,16 +1,36 @@
 import type { LanguageCode } from "../languages.ts";
 import type { VoiceBackend } from "./backend.ts";
-import { SentenceSplitter } from "./speechText.ts";
+import {
+  DualLanguageSegmenter,
+  SentenceSplitter,
+  type DualLanguageConfig,
+  type DualLanguageSubtitlePair,
+} from "./speechText.ts";
 import { estimateSpokenOffset, textToVisemes, type VisemeFrame } from "./visemes.ts";
+
+export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
+  /** Called with each paired spoken + user-language subtitle segment right before/as audio plays. */
+  onSubtitle?(pair: DualLanguageSubtitlePair): void;
+  /** Optional translator invoked when an untagged fallback utterance needs spoken-language conversion. */
+  translateToSpoken?(text: string, from: LanguageCode, to: LanguageCode): Promise<string>;
+}
 
 export interface SpeakerOptions {
   backend: VoiceBackend;
   language: LanguageCode;
-  /** Receives finished audio, one sentence at a time, in speaking order, with optional visemes. */
+  /** Optional Dual-Language Voice Mode: speak in `spokenLanguage` while showing `subtitleLanguage` subtitles. */
+  dualLanguage?: DualLanguageSpeakerOptions;
+  /** Receives finished audio, one sentence at a time, in speaking order, with optional visemes & subtitles. */
   onAudio(
     samples: Float32Array,
     sampleRate: number,
-    meta?: { text: string; visemes: VisemeFrame[] },
+    meta?: {
+      text: string;
+      visemes: VisemeFrame[];
+      spokenLanguage?: LanguageCode;
+      subtitleText?: string;
+      subtitleLanguage?: LanguageCode;
+    },
   ): void;
   /** Called when speech is interrupted via barge-in with the heard text and word offset. */
   onBargeIn?(event: {
@@ -24,6 +44,15 @@ export interface SpeakerOptions {
   onError(message: string): void;
 }
 
+interface QueuedSpeechItem {
+  spokenText: string;
+  spokenLanguage: LanguageCode;
+  subtitleText?: string;
+  subtitleLanguage?: LanguageCode;
+  pairIndex?: number;
+  needsTranslation?: boolean;
+}
+
 /**
  * The assistant's voice. Reply text is streamed in; it is spoken sentence by sentence,
  * so she starts talking while the rest of the reply is still being written.
@@ -31,7 +60,8 @@ export interface SpeakerOptions {
 export class Speaker {
   private readonly options: SpeakerOptions;
   private splitter = new SentenceSplitter();
-  private queue: string[] = [];
+  private dualSegmenter: DualLanguageSegmenter | null;
+  private queue: QueuedSpeechItem[] = [];
   private working = false;
   /** Bumped on stop, so audio from an interrupted reply is thrown away. */
   private generation = 0;
@@ -39,11 +69,25 @@ export class Speaker {
 
   constructor(options: SpeakerOptions) {
     this.options = options;
+    this.dualSegmenter = options.dualLanguage?.enabled
+      ? new DualLanguageSegmenter(options.dualLanguage)
+      : null;
+  }
+
+  private get effectiveSpokenLanguage(): LanguageCode {
+    return this.options.dualLanguage?.enabled
+      ? this.options.dualLanguage.spokenLanguage
+      : this.options.language;
   }
 
   /** Whether this voice can speak the language she is set to. */
   get canSpeak(): boolean {
-    return this.options.backend.supports(this.options.language);
+    return this.options.backend.supports(this.effectiveSpokenLanguage);
+  }
+
+  /** True when nothing is currently speaking or queued to be spoken. */
+  get quiet(): boolean {
+    return !this.working && this.queue.length === 0;
   }
 
   warm(): Promise<void> {
@@ -52,11 +96,23 @@ export class Speaker {
 
   /** Adds streamed reply text. */
   push(delta: string): void {
+    if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
+      const pairs = this.dualSegmenter.push(delta);
+      this.enqueueDualPairs(pairs, false);
+      return;
+    }
     this.enqueue(this.splitter.push(delta));
   }
 
   /** The reply is complete: speak whatever is left. */
   end(): void {
+    if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
+      const pairs = this.dualSegmenter.flush();
+      const untaggedFallback = !this.dualSegmenter.hasStructuredPairs;
+      this.enqueueDualPairs(pairs, untaggedFallback);
+      this.dualSegmenter.reset();
+      return;
+    }
     this.enqueue(this.splitter.flush());
   }
 
@@ -72,6 +128,7 @@ export class Speaker {
     this.generation += 1;
     this.queue = [];
     this.splitter = new SentenceSplitter();
+    this.dualSegmenter?.reset();
     this.activeUtterance = null;
   }
 
@@ -111,7 +168,28 @@ export class Speaker {
 
   private enqueue(sentences: string[]): void {
     if (sentences.length === 0 || !this.canSpeak) return;
-    this.queue.push(...sentences);
+    const lang = this.options.language;
+    for (const sentence of sentences) {
+      this.queue.push({ spokenText: sentence, spokenLanguage: lang });
+    }
+    if (!this.working) void this.work();
+  }
+
+  private enqueueDualPairs(pairs: DualLanguageSubtitlePair[], untaggedFallback: boolean): void {
+    if (pairs.length === 0 || !this.canSpeak) return;
+    for (const pair of pairs) {
+      this.queue.push({
+        spokenText: pair.spokenText,
+        spokenLanguage: pair.spokenLanguage,
+        subtitleText: pair.subtitleText,
+        subtitleLanguage: pair.subtitleLanguage,
+        pairIndex: pair.index,
+        needsTranslation:
+          untaggedFallback &&
+          pair.spokenLanguage !== pair.subtitleLanguage &&
+          pair.spokenText === pair.subtitleText,
+      });
+    }
     if (!this.working) void this.work();
   }
 
@@ -120,18 +198,55 @@ export class Speaker {
     let generation = this.generation;
     try {
       for (;;) {
-        const sentence = this.queue.shift();
-        if (sentence === undefined) return;
+        const item = this.queue.shift();
+        if (item === undefined) return;
         generation = this.generation;
+        let spokenText = item.spokenText;
+        if (
+          item.needsTranslation &&
+          this.options.dualLanguage?.translateToSpoken &&
+          item.subtitleLanguage
+        ) {
+          const translated = await this.options.dualLanguage.translateToSpoken(
+            spokenText,
+            item.subtitleLanguage,
+            item.spokenLanguage,
+          );
+          if (generation !== this.generation) continue;
+          if (translated.trim()) spokenText = translated.trim();
+        }
         const began = Date.now();
-        const audio = await this.options.backend.synthesize(sentence, this.options.language);
+        const audio = await this.options.backend.synthesize(spokenText, item.spokenLanguage);
         const ms = Date.now() - began;
         if (generation !== this.generation) continue;
         this.options.onSynthesized?.(ms);
         const durationMs = (audio.samples.length / Math.max(1, audio.sampleRate)) * 1000;
-        const visemes = textToVisemes(sentence, durationMs, this.options.language);
-        this.activeUtterance = { text: sentence, startedAtMs: Date.now(), durationMs };
-        this.options.onAudio(audio.samples, audio.sampleRate, { text: sentence, visemes });
+        const visemes = textToVisemes(spokenText, durationMs, item.spokenLanguage);
+        this.activeUtterance = { text: spokenText, startedAtMs: Date.now(), durationMs };
+        if (
+          this.options.dualLanguage?.enabled &&
+          item.subtitleText !== undefined &&
+          item.subtitleLanguage !== undefined
+        ) {
+          this.options.dualLanguage.onSubtitle?.({
+            index: item.pairIndex ?? 0,
+            spokenText,
+            spokenLanguage: item.spokenLanguage,
+            subtitleText: item.subtitleText,
+            subtitleLanguage: item.subtitleLanguage,
+          });
+        }
+        this.options.onAudio(audio.samples, audio.sampleRate, {
+          text: spokenText,
+          visemes,
+          ...(item.subtitleText !== undefined
+            ? {
+                spokenLanguage: item.spokenLanguage,
+                subtitleText: item.subtitleText,
+                subtitleLanguage: item.subtitleLanguage,
+              }
+            : {}),
+        });
       }
     } catch (error) {
       // A failure while being stopped or swapped out is expected, not something to show.

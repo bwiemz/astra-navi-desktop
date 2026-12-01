@@ -11,17 +11,33 @@ import {
 } from "../core/bootstrap.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { daysAboard } from "../core/clock.ts";
+import {
+  characterFromImportedCard,
+  defaultCharacterConfig,
+} from "../core/characterLayer.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
-import type { MemoryStore } from "../core/memory.ts";
+import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
-import { dataDir, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
+import { dataDir, memoryFile, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
+import {
+  classifyInferenceEndpoint,
+  describeInferenceLocality,
+  probeOpenAiModels,
+  type OpenAiProbeResult,
+} from "../core/openaiBackend.ts";
+import { importPersonaCardFile, sanitizePersonaText } from "../core/personaCard.ts";
+import {
+  validateLoopbackVisionUrl,
+  type LlamaVisionSidecar,
+} from "../core/visionSidecar.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
@@ -42,6 +58,7 @@ import {
 } from "../core/supportBundle.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
+import { wakeAliasWarnings } from "../core/wakeName.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import {
   detectDistributionChannel,
@@ -84,6 +101,7 @@ export interface SettingsIpcDeps {
   reach(): Reach | null;
   recall?(): Recall | null;
   mcpHub?(): McpHub | null;
+  visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
   searchBudget(): SearchBudget | null;
   designedVoices(): string[];
@@ -109,9 +127,66 @@ export interface SettingsIpcDeps {
   relaunchAfterRestore?(): void;
   showAvatarWindow?(): void;
   importModel?(): Promise<void>;
+  loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
+  onCharacterChanged?(): void;
+  /** Lightweight instruction refresh after memory edits (must NOT interrupt or unload VRAM). */
+  onMemoryChanged?(): void;
+  onCharacterReset?(): Promise<void>;
+  onInferenceChanged?(): Promise<void>;
+  /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
+  probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
   sendToWindow(channel: string, payload?: unknown): void;
   rebuildTrayMenu(): void;
+}
+
+/**
+ * Resolves the API key to send for `settings:test-inference`: uses the typed key if given,
+ * and ONLY reuses the saved key when the probed URL shares the exact same `origin`
+ * (`scheme + host + port`) as the saved inference server URL.
+ */
+export function resolveProbeApiKey(
+  targetBaseUrl: string,
+  typedKey: string,
+  savedBaseUrl: string,
+  savedApiKey: string,
+): string {
+  const cleanTyped = typedKey.trim();
+  if (cleanTyped) return cleanTyped;
+  if (!savedApiKey.trim()) return "";
+  try {
+    const targetOrigin = new URL(targetBaseUrl.trim()).origin;
+    const savedOrigin = new URL(savedBaseUrl.trim()).origin;
+    return targetOrigin === savedOrigin ? savedApiKey : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Resolves the persisted API key when saving inference settings: if the server URL
+ * changes to a different origin (or is cleared) without an explicit new API key in the
+ * same save, clears the old provider's saved key so real chat traffic never sends it
+ * to the new host.
+ */
+export function resolveSavedInferenceApiKey(
+  prevBaseUrl: string,
+  prevApiKey: string,
+  nextBaseUrl: string,
+  patchApiKey: string | undefined,
+): string {
+  if (patchApiKey !== undefined) return patchApiKey.trim();
+  const prevTrimmed = prevBaseUrl.trim();
+  const nextTrimmed = nextBaseUrl.trim();
+  if (!nextTrimmed) return "";
+  if (!prevTrimmed) return prevApiKey;
+  try {
+    const prevOrigin = new URL(prevTrimmed).origin;
+    const nextOrigin = new URL(nextTrimmed).origin;
+    return prevOrigin === nextOrigin ? prevApiKey : "";
+  } catch {
+    return prevTrimmed === nextTrimmed ? prevApiKey : "";
+  }
 }
 
 export interface SettingsController {
@@ -121,6 +196,7 @@ export interface SettingsController {
   openSettings(): void;
   registerSettingsIpc(): void;
   exportSupportBundle(): Promise<SupportBundleResultView>;
+  stationUsername(): string | null;
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   setWatching(on: boolean): Promise<void>;
   setHearingPc(on: boolean): Promise<void>;
@@ -331,6 +407,58 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       machines: config.value.fleet.machines.map((machine) => ({ ...machine })),
       mcpServers: buildMcpServerViews(config.value.mcp.servers, deps.mcpHub?.() ?? null),
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
+      wakeAliasWarnings: wakeAliasWarnings(
+        config.value.voice.otherNames,
+        config.value.character.displayName,
+      ),
+      character: {
+        userAddress: config.value.character.userAddress,
+        displayName: config.value.character.displayName,
+        greetingStyle: config.value.character.greetingStyle,
+        traits: [...config.value.character.traits],
+        speakInThirdPerson: config.value.character.speakInThirdPerson,
+        bio: config.value.character.bio,
+        source: config.value.character.source,
+        sourceName: config.value.character.sourceName,
+        characterBundle: config.value.characterBundle,
+      },
+      vision: (() => {
+        const st = deps.visionSidecar?.()?.status();
+        const ready = Boolean(st?.modelReady && st?.mmprojReady);
+        return {
+          nativeVision: config.value.sight.nativeVision,
+          llamaServerPath: config.value.sight.llamaServerPath,
+          visionEndpoint: config.value.sight.visionEndpoint,
+          available: st?.available ?? false,
+          mode: st?.mode ?? "unavailable",
+          mmprojReady: ready,
+          mmprojFileName:
+            st?.modelSource === "dedicated"
+              ? st.modelLabel
+              : (st?.mmprojDownload?.fileName ?? null),
+          mmprojSizeBytes: st?.downloadTotalBytes ?? st?.mmprojDownload?.sizeBytes ?? null,
+          upgradeAvailable: st?.upgradeAvailable ?? false,
+          upgradeLabel: st?.upgradeLabel ?? null,
+          upgradeBytes: st?.upgradeBytes ?? null,
+          binaryFound: st?.binaryPath !== null && st?.binaryPath !== undefined,
+          reason: st?.reason ?? "Local vision sidecar status unavailable.",
+        };
+      })(),
+      inference: (() => {
+        const inf = config.value.inference;
+        const loc = describeInferenceLocality(inf);
+        return {
+          provider: inf.provider,
+          preset: inf.preset,
+          baseUrl: inf.baseUrl,
+          model: inf.model,
+          hasApiKey: inf.apiKey.trim().length > 0,
+          scope: loc.scope,
+          host: loc.host,
+          leavesMachine: loc.leavesMachine,
+          label: loc.label,
+        };
+      })(),
       canAskPassword,
       onboardingComplete: config.value.onboardingComplete,
       advancedSettings: config.value.advancedSettings,
@@ -432,6 +560,48 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       }
     }
 
+    if (patch.visionEndpoint !== undefined && patch.visionEndpoint.trim() !== "") {
+      const check = validateLoopbackVisionUrl(patch.visionEndpoint);
+      if (!check.ok) throw new Error(check.reason);
+    }
+
+    const prevInference = config.value.inference;
+    const nextInference = patch.inference
+      ? (() => {
+          const nextBaseUrl =
+            patch.inference.baseUrl !== undefined
+              ? patch.inference.baseUrl.trim()
+              : config.value.inference.baseUrl;
+          const nextApiKey = resolveSavedInferenceApiKey(
+            config.value.inference.baseUrl,
+            config.value.inference.apiKey,
+            nextBaseUrl,
+            patch.inference.apiKey,
+          );
+          return {
+            ...config.value.inference,
+            ...(patch.inference.provider !== undefined ? { provider: patch.inference.provider } : {}),
+            ...(patch.inference.preset !== undefined ? { preset: patch.inference.preset } : {}),
+            baseUrl: nextBaseUrl,
+            ...(patch.inference.model !== undefined ? { model: patch.inference.model.trim() } : {}),
+            apiKey: nextApiKey,
+          };
+        })()
+      : undefined;
+    if (nextInference && nextInference.baseUrl !== "") {
+      const checked = classifyInferenceEndpoint(nextInference.baseUrl);
+      if (!checked.ok) throw new Error(checked.reason);
+    }
+    // Only restart/switch the active inference backend (and cancel running research jobs) when the
+    // active provider or live OpenAI connection target actually changed—never on unrelated preset/URL edits while local.
+    const inferenceActuallyChanged =
+      nextInference !== undefined &&
+      (nextInference.provider !== prevInference.provider ||
+        (nextInference.provider === "openai-compatible" &&
+          (nextInference.baseUrl !== prevInference.baseUrl ||
+            nextInference.model !== prevInference.model ||
+            nextInference.apiKey !== prevInference.apiKey)));
+
     const leanWas = config.value.leanMemory;
     // Plain values first, in one write.
     const voice = { ...config.value.voice };
@@ -442,11 +612,54 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.otherNames !== undefined) {
       voice.otherNames = patch.otherNames
         .map((name) => name.trim())
-        .filter((name) => name.length >= 2);
+        .filter(
+          (name) =>
+            name.length >= 2 ||
+            (name.length === 1 && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(name)),
+        );
     }
+    const sightChanged =
+      patch.lookWithoutAsking !== undefined ||
+      patch.watchSkip !== undefined ||
+      patch.nativeVision !== undefined ||
+      patch.llamaServerPath !== undefined ||
+      patch.visionEndpoint !== undefined;
+    const nextCharacter = patch.character
+      ? {
+          ...config.value.character,
+          ...(patch.character.userAddress !== undefined
+            ? { userAddress: sanitizePersonaText(patch.character.userAddress, 40) }
+            : {}),
+          ...(patch.character.displayName !== undefined
+            ? { displayName: sanitizePersonaText(patch.character.displayName, 40) }
+            : {}),
+          ...(patch.character.greetingStyle !== undefined
+            ? { greetingStyle: sanitizePersonaText(patch.character.greetingStyle, 160) }
+            : {}),
+          ...(patch.character.traits !== undefined
+            ? {
+                traits: patch.character.traits
+                  .map((t) => sanitizePersonaText(t, 160))
+                  .filter(Boolean)
+                  .slice(0, 8),
+              }
+            : {}),
+          ...(patch.character.speakInThirdPerson !== undefined
+            ? { speakInThirdPerson: patch.character.speakInThirdPerson }
+            : {}),
+          ...(patch.character.bio !== undefined
+            ? { bio: sanitizePersonaText(patch.character.bio, 800) }
+            : {}),
+          source:
+            config.value.character.source === "default"
+              ? ("custom" as const)
+              : config.value.character.source,
+        }
+      : undefined;
+
     await config.update({
       voice,
-      ...(patch.lookWithoutAsking !== undefined || patch.watchSkip !== undefined
+      ...(sightChanged
         ? {
             sight: {
               ...config.value.sight,
@@ -460,9 +673,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
                       .filter((name) => name.length >= 2),
                   }
                 : {}),
+              ...(patch.nativeVision !== undefined ? { nativeVision: patch.nativeVision } : {}),
+              ...(patch.llamaServerPath !== undefined
+                ? { llamaServerPath: patch.llamaServerPath.trim() }
+                : {}),
+              ...(patch.visionEndpoint !== undefined
+                ? { visionEndpoint: patch.visionEndpoint.trim() }
+                : {}),
             },
           }
         : {}),
+      ...(nextCharacter !== undefined ? { character: nextCharacter } : {}),
+      ...(nextInference !== undefined ? { inference: nextInference } : {}),
       ...(patch.pingPhone !== undefined
         ? { devices: { ...config.value.devices, pingPhone: patch.pingPhone } }
         : {}),
@@ -593,6 +815,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.language !== undefined && patch.language !== config.value.language) {
       deps.chooseLanguage(patch.language);
     }
+    if (patch.character !== undefined) {
+      deps.onCharacterChanged?.();
+    }
+    if (inferenceActuallyChanged) {
+      await deps.onInferenceChanged?.();
+    }
+    if (
+      patch.nativeVision !== undefined ||
+      patch.llamaServerPath !== undefined ||
+      patch.visionEndpoint !== undefined
+    ) {
+      deps.visionSidecar?.()?.resetBackoff();
+      void deps.visionSidecar?.()?.dispose().catch(() => undefined);
+    }
     if (patch.voice !== undefined) {
       const designedVoices = deps.designedVoices();
       const design =
@@ -666,16 +902,17 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       checkBootstrapStatus(),
     ]);
 
-    const mcpLists = collectMcpRedactionLists(config.value.mcp.servers);
+    const mcpRedaction = collectMcpRedactionLists(config.value.mcp.servers);
     const credentialLiterals: string[] = [
       config.value.search.braveApiKey,
-      ...mcpLists.credentials,
+      config.value.inference.apiKey,
+      ...mcpRedaction.credentials,
     ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-    const extraSecrets: string[] = [
+    const identifierLiterals: string[] = [
       config.value.search.searxngUrl,
       stationAccount()?.username,
       ...config.value.fleet.machines.flatMap((m) => [m.name, m.host, m.user]),
-      ...mcpLists.identifiers,
+      ...mcpRedaction.identifiers,
     ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
 
     const enabledTier10Flags = Object.entries(config.value.tier10)
@@ -710,7 +947,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         enabledTier10Flags,
       },
       credentialLiterals,
-      extraSecretLiterals: extraSecrets,
+      extraSecretLiterals: identifierLiterals,
     });
 
     const json = formatSupportBundleJson(bundle);
@@ -1029,6 +1266,244 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await deps.clearSafeMode?.();
       return settingsView();
     });
+    ipcMain.handle(
+      "settings:import-persona-card",
+      async (
+        event,
+      ): Promise<
+        { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const openOptions: Electron.OpenDialogOptions = {
+          title: "Import Persona Card (.json or .png)",
+          properties: ["openFile"],
+          filters: [
+            { name: "Persona Card (.json, .png)", extensions: ["json", "png"] },
+          ],
+        };
+        const picked = owner
+          ? await dialog.showOpenDialog(owner, openOptions)
+          : await dialog.showOpenDialog(openOptions);
+        const filePath = picked.filePaths[0];
+        if (picked.canceled || !filePath) return { ok: false, canceled: true };
+        try {
+          const card = await importPersonaCardFile(filePath);
+          const next = characterFromImportedCard(card, config.value.character.userAddress);
+          await config.update({ character: next });
+          deps.onCharacterChanged?.();
+          return { ok: true, canceled: false, view: settingsView(), name: card.displayName };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:load-character-bundle",
+      async (
+        event,
+      ): Promise<
+        { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!deps.loadCharacterBundle) {
+          return { ok: false, canceled: false, error: "Character bundle loader is not available." };
+        }
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const openOptions: Electron.OpenDialogOptions = {
+          title: "Load Character Bundle (.bundle)",
+          properties: ["openFile"],
+          filters: [{ name: "Astra Character Bundle (.bundle)", extensions: ["bundle"] }],
+        };
+        const picked = owner
+          ? await dialog.showOpenDialog(owner, openOptions)
+          : await dialog.showOpenDialog(openOptions);
+        const filePath = picked.filePaths[0];
+        if (picked.canceled || !filePath) return { ok: false, canceled: true };
+        try {
+          const loaded = await deps.loadCharacterBundle(filePath);
+          return { ok: true, canceled: false, view: settingsView(), name: loaded.name };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle("settings:reset-character", async (event): Promise<SettingsView> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      const hadBundle = Boolean(config.value.characterBundle);
+      await config.update({
+        character: defaultCharacterConfig(),
+        characterBundle: null,
+      });
+      if (hadBundle) await deps.onCharacterReset?.();
+      deps.onCharacterChanged?.();
+      return settingsView();
+    });
+    ipcMain.handle(
+      "settings:download-mmproj",
+      async (
+        event,
+      ): Promise<
+        { ok: true; view: SettingsView; path: string } | { ok: false; view: SettingsView; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const sidecar = deps.visionSidecar?.();
+        if (!sidecar) {
+          return { ok: false, view: settingsView(), error: "Vision sidecar is not initialized." };
+        }
+        try {
+          const res = await sidecar.ensureMmprojDownloaded();
+          if (!res.ok) {
+            return { ok: false, view: settingsView(), error: res.reason };
+          }
+          return { ok: true, view: settingsView(), path: res.path };
+        } catch (error) {
+          return {
+            ok: false,
+            view: settingsView(),
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    const memorySnapshotNow = (): MemoryManagerSnapshot =>
+      buildMemoryManagerSnapshot(deps.memoryStore()?.all() ?? [], memoryFile());
+    const validKind = (value: unknown): value is MemoryKind =>
+      typeof value === "string" && (MEMORY_KINDS as readonly string[]).includes(value);
+
+    ipcMain.handle("settings:memory-list", (event): MemoryManagerSnapshot => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      return memorySnapshotNow();
+    });
+    ipcMain.handle(
+      "settings:memory-add",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const kind = validKind(rec["kind"]) ? rec["kind"] : "fact";
+        const text = typeof rec["text"] === "string" ? rec["text"].trim() : "";
+        const pinned = rec["pinned"] === true;
+        if (!text) return { ok: false, error: "Type a note before adding it." };
+        try {
+          await store.save({
+            kind,
+            text,
+            pinned,
+            source: "user-edited",
+            reason: "Added directly by you in Settings → Memory.",
+          });
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:memory-update",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        const text = typeof rec["text"] === "string" ? rec["text"].trim() : "";
+        const kind = validKind(rec["kind"]) ? rec["kind"] : undefined;
+        const points = Array.isArray(rec["points"])
+          ? rec["points"].filter((item): item is string => typeof item === "string")
+          : undefined;
+        if (!id || !text) return { ok: false, error: "Memory ID and corrected text are required." };
+        try {
+          const updated = await store.update(id, text, { kind, points });
+          if (!updated) return { ok: false, error: `No memory found with ID "${id}".` };
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:memory-pin",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        const pinned = rec["pinned"] === true;
+        if (!id) return { ok: false, error: "Memory ID is required." };
+        const updated = await store.pin(id, pinned);
+        if (!updated) return { ok: false, error: `No memory found with ID "${id}".` };
+        deps.onMemoryChanged?.();
+        return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+      },
+    );
+    ipcMain.handle(
+      "settings:memory-forget",
+      async (
+        event,
+        id: unknown,
+      ): Promise<
+        { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        if (typeof id !== "string" || !id.trim()) return { ok: false, error: "Memory ID is required." };
+        const removed = await store.forget(id.trim());
+        if (!removed) return { ok: false, error: `No memory found with ID "${id}".` };
+        deps.onMemoryChanged?.();
+        return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+      },
+    );
+    ipcMain.handle(
+      "settings:test-inference",
+      async (event, raw: unknown): Promise<OpenAiProbeResult> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const baseUrl =
+          typeof rec["baseUrl"] === "string"
+            ? rec["baseUrl"].trim()
+            : config.value.inference.baseUrl;
+        const typedKey = typeof rec["apiKey"] === "string" ? rec["apiKey"].trim() : "";
+        const apiKey = resolveProbeApiKey(
+          baseUrl,
+          typedKey,
+          config.value.inference.baseUrl,
+          config.value.inference.apiKey,
+        );
+        return probeOpenAiModels(
+          { baseUrl, apiKey },
+          deps.probeFetch ? { fetchImpl: deps.probeFetch } : {},
+        );
+      },
+    );
     ipcMain.handle("settings:export-profile", async (event): Promise<ProfileBackupActionResult> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
       const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
@@ -1109,6 +1584,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     openSettings,
     registerSettingsIpc,
     exportSupportBundle: exportSupportBundleNow,
+    stationUsername: () => stationAccount()?.username ?? null,
     sendDownloadProgress,
     setWatching,
     setHearingPc,

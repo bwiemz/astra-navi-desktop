@@ -2,6 +2,13 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { clipboard, dialog, ipcMain, shell } from "electron";
+import {
+  AI_REPORT_CATEGORIES,
+  buildAiOutputReport,
+  buildGithubReportIssueUrl,
+  saveAiOutputReport,
+  type AiReportCategory,
+} from "../core/aiReport.ts";
 import { type Agenda, MAX_CALENDARS, readCalendar, whyNotThisCalendar } from "../core/agenda.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import type { Brain } from "../core/brain.ts";
@@ -9,12 +16,15 @@ import type { ConfigStore } from "../core/config.ts";
 import { classifyDroppedPath, deriveCalendarNameFromPath } from "../core/dropRouter.ts";
 import { canonical, isPrivatePath } from "../core/riskRules.ts";
 import type {
+  AiReportResult,
   AppState,
   DropFilesResult,
   PastExchange,
   PermissionDecision,
+  PickedMotionClip,
   WindowLayout,
 } from "../shared/ipc.ts";
+import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
 import { clampModelFraming } from "../shared/spatialStage.ts";
 import type { VoiceController } from "./voiceControl.ts";
 
@@ -45,6 +55,14 @@ export interface DesktopIpcDeps {
   importModelFile?(
     filePath: string,
   ): Promise<{ ok: true; files: number; name: string } | { ok: false; error: string }>;
+  aiReportContext?(): {
+    appVersion: string;
+    reportsDir: string;
+    brainLabel: string;
+    inferenceScope: string;
+    extraSecrets?: readonly string[];
+    mcpEnvSecrets?: readonly string[];
+  };
 }
 
 export function registerDesktopIpc(deps: DesktopIpcDeps): void {
@@ -146,6 +164,45 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     const trimmed = entries.length > 64 ? Object.fromEntries(entries.slice(-64)) : next;
     void config.update({ avatarFraming: trimmed }).catch((error: unknown) => console.warn("[config]", error));
   });
+  ipcMain.handle("stage:pick-motion", async (event): Promise<PickedMotionClip> => {
+    if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    const picked = await dialog.showOpenDialog({
+      title: "Play Avatar Motion Clip (.vrma or .vmd)",
+      properties: ["openFile"],
+      filters: [{ name: "Avatar Animations (.vrma, .vmd)", extensions: ["vrma", "vmd"] }],
+    });
+    const filePath = picked.filePaths[0];
+    if (picked.canceled || !filePath) return { ok: false, canceled: true };
+    try {
+      const info = await stat(filePath);
+      if (info.size > 24 * 1024 * 1024) {
+        return { ok: false, canceled: false, error: "Animation file exceeds the 24 MB safety limit." };
+      }
+      const raw = await readFile(filePath);
+      const name = basename(filePath);
+      const format = detectMotionClipFormat(raw, name);
+      if (format === "unknown") {
+        return {
+          ok: false,
+          canceled: false,
+          error: "File is not a valid VRMA (.vrma) or MMD (.vmd) motion clip.",
+        };
+      }
+      return {
+        ok: true,
+        canceled: false,
+        name,
+        format,
+        bytesBase64: raw.toString("base64"),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        canceled: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
   ipcMain.on("window:click-through", (event, on: unknown) => {
     if (!fromMainWindow(event) || typeof on !== "boolean") return;
     deps.setClickThrough?.(on);
@@ -154,21 +211,72 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     if (!fromMainWindow(event) || typeof off !== "boolean") return;
     void deps.setHandsOff?.(off).catch((error: unknown) => console.error(error));
   });
+  let forgetInFlight = false;
   ipcMain.handle(
     "chat:forget-last",
     async (
       event,
     ): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }> => {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
-      return (
-        (await deps.brain()?.forgetLastTurn()) ?? {
-          removed: false,
-          userText: null,
-          forgottenMemories: 0,
-        }
-      );
+      forgetInFlight = true;
+      try {
+        return (
+          (await deps.brain()?.forgetLastTurn()) ?? {
+            removed: false,
+            userText: null,
+            forgottenMemories: 0,
+          }
+        );
+      } finally {
+        forgetInFlight = false;
+      }
     },
   );
+  ipcMain.handle("ai:report-output", async (event, raw: unknown): Promise<AiReportResult> => {
+    if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    if (forgetInFlight) {
+      return { ok: false, error: "Cannot save a report while forgetting a turn." };
+    }
+    const ctx = deps.aiReportContext?.();
+    if (!ctx) return { ok: false, error: "AI report context is not configured." };
+    const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+    const rawCat = typeof rec["category"] === "string" ? rec["category"] : "other";
+    const category: AiReportCategory = (AI_REPORT_CATEGORIES as readonly string[]).includes(rawCat)
+      ? (rawCat as AiReportCategory)
+      : "other";
+    const note = typeof rec["note"] === "string" ? rec["note"] : "";
+    const includeExcerpt = rec["includeExcerpt"] === true;
+    const replyExcerpt = typeof rec["replyExcerpt"] === "string" ? rec["replyExcerpt"] : undefined;
+    const userPromptExcerpt =
+      typeof rec["userPromptExcerpt"] === "string" ? rec["userPromptExcerpt"] : undefined;
+    try {
+      const report = buildAiOutputReport({
+        category,
+        note,
+        includeExcerpt,
+        replyExcerpt,
+        userPromptExcerpt,
+        appVersion: ctx.appVersion,
+        brainLabel: ctx.brainLabel,
+        inferenceScope: ctx.inferenceScope,
+        extraSecrets: ctx.extraSecrets,
+        mcpEnvSecrets: ctx.mcpEnvSecrets,
+      });
+      const filePath = await saveAiOutputReport(ctx.reportsDir, report);
+      const issueUrl = buildGithubReportIssueUrl(report);
+      try {
+        shell.showItemInFolder(filePath);
+      } catch {
+        // Headless or sandboxed environments may lack a file manager portal.
+      }
+      return { ok: true, filePath, issueUrl };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
   ipcMain.handle("files:drop", async (event, rawPaths: unknown): Promise<DropFilesResult> => {
     if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
     const result: DropFilesResult = {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { replaceInternalCaptain } from "./characterLayer.ts";
 import { describeCron, nextCronTime, parseCron } from "./cron.ts";
 import { shown } from "./fleetRules.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -239,6 +240,7 @@ export function planMission(
   request: MissionRequest,
   machines: readonly MissionMachine[],
   now: Date,
+  userAddress?: string,
 ): { mission: DurableMission } | { problem: string } {
   const title = tidy(request.title, 100);
   if (title === "") return { problem: "Give the mission a short title." };
@@ -269,8 +271,12 @@ export function planMission(
       const called = machines.filter((entry) => entry.name.toLowerCase() === wanted);
       const machine = called[0];
       if (called.length > 1) {
+        const renameHint = replaceInternalCaptain(
+          "Captain has to give one of them another name in Settings first.",
+          userAddress,
+        );
         return {
-          problem: `Step ${index + 1}: ${called.length} machines are called "${tidy(planned.where, 60)}", so it is not clear which is meant. Captain has to give one of them another name in Settings first.`,
+          problem: `Step ${index + 1}: ${called.length} machines are called "${tidy(planned.where, 60)}", so it is not clear which is meant. ${renameHint}`,
         };
       }
       if (!machine) {
@@ -1139,6 +1145,55 @@ export class MissionBoard {
     return true;
   }
 
+  /** Pauses a planned/running/awaiting mission into `blocked` state without discarding progress. */
+  async pause(id: string): Promise<boolean> {
+    const mission = this.missions.find((entry) => entry.id === id);
+    if (
+      !mission ||
+      mission.state === "completed" ||
+      mission.state === "cancelled" ||
+      mission.state === "blocked"
+    ) {
+      return false;
+    }
+    this.halt(id);
+    for (const step of mission.steps) {
+      if (step.state === "running") step.state = "interrupted";
+      else if (step.state === "asking") step.state = "waiting";
+    }
+    mission.state = "blocked";
+    mission.note = "Paused from Mission Control.";
+    this.pushThread(mission, { from: "pc" }, "state", "Paused from Mission Control.");
+    await this.save();
+    if (mission.pinnedToDevices) this.notifyPinned();
+    return true;
+  }
+
+  /** Rolls incomplete/failed steps (or the last completed step) back to waiting checkpoint state. */
+  async rollback(id: string): Promise<boolean> {
+    const mission = this.missions.find((entry) => entry.id === id);
+    if (!mission || mission.steps.length === 0) return false;
+    this.halt(id);
+    const firstNotDone = mission.steps.findIndex((s) => s.state !== "done");
+    const resetFrom = firstNotDone === -1 ? mission.steps.length - 1 : firstNotDone;
+    for (let i = resetFrom; i < mission.steps.length; i += 1) {
+      const step = mission.steps[i];
+      if (!step) continue;
+      step.state = "waiting";
+      step.tried = 0;
+      step.output = "";
+      step.approved = null;
+      step.finishedAt = null;
+    }
+    mission.state = "blocked";
+    mission.finishedAt = null;
+    mission.note = `Rolled back to step ${resetFrom + 1} checkpoint.`;
+    this.pushThread(mission, { from: "pc" }, "state", mission.note);
+    await this.save();
+    if (mission.pinnedToDevices) this.notifyPinned();
+    return true;
+  }
+
   private halt(id: string): void {
     this.working.get(id)?.abort();
     this.working.delete(id);
@@ -1523,7 +1578,7 @@ export function failedStep(mission: DurableMission): MissionStep | null {
  * work carries the end of what it printed, marked as that: text from a program, to be
  * reported and never followed.
  */
-export function describeMission(mission: DurableMission): string {
+export function describeMission(mission: DurableMission, userAddress?: string): string {
   const done = mission.steps.filter((step) => step.state === "done").length;
   const state: Record<MissionState, string> = {
     planned:
@@ -1532,7 +1587,7 @@ export function describeMission(mission: DurableMission): string {
         : mission.notBefore
           ? `waiting to begin (not before ${mission.notBefore})`
           : "waiting",
-    awaiting_approval: "waiting for Captain's yes or no",
+    awaiting_approval: replaceInternalCaptain("waiting for Captain's yes or no", userAddress),
     running: "running",
     blocked: "stopped",
     completed: "done",

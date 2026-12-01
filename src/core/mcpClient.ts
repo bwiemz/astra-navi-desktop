@@ -1,21 +1,33 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { win32 as win32Path } from "node:path";
+import { basename as pathBasename, win32 as win32Path } from "node:path";
 import { z } from "zod";
 import { MOODS } from "../shared/ipc.ts";
+import {
+  McpLockfileStore,
+  type McpLockfileToolInput,
+  type McpLockfileVerificationResult,
+} from "./mcpLockfile.ts";
 import { isPrivateIpv4, type PolicyContext, type Verdict } from "./permissions.ts";
+import { ToolSequenceGuard } from "./riskRules.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
  * Native Model Context Protocol (MCP) Client & Permission Bridge.
  *
- * Speaks JSON-RPC 2.0 (`2025-03-26` / `2024-11-05`) over both local stdio
- * subprocesses and Streamable HTTP / SSE servers, wrapping every tool call
- * inside `core/permissions.ts` approval gates, strict name/schema validation,
- * buffer bounds, redirect blocking, and outside-text tagging.
+ * Speaks JSON-RPC 2.0 (`2026-07-28` / `2025-03-26` / `2024-11-05`) over both local stdio
+ * subprocesses and Streamable HTTP / SSE servers, wrapping every tool call inside
+ * `core/permissions.ts` approval gates, canonical SHA-256 tool lockfile verification (MCP03),
+ * launcher supply-chain hygiene (MCP02/04/05), OAuth 2.1 + PKCE + RFC 8707 validation (MCP07),
+ * deprecated MCP Sampling rejection, and sliding-window sequence guards (MCP10).
  */
 
-export const MCP_PROTOCOL_VERSION = "2025-03-26";
+export const MCP_PROTOCOL_VERSION = "2026-07-28";
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
+  "2026-07-28",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
 export const MAX_MCP_SERVERS = 16;
 /** Matches web-page truncation (`~6K`) so chatty MCP servers cannot crowd out a 16K context. */
 export const MAX_MCP_OUTPUT_CHARS = 6_000;
@@ -434,6 +446,546 @@ function sanitizeInputSchema(raw: unknown): Record<string, unknown> | undefined 
   return raw as Record<string, unknown>;
 }
 
+// ---------- Supply-Chain & Launcher Hygiene (OWASP MCP02/04/05) ----------
+
+const POSIX_SHELL_BINARIES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "csh",
+  "tcsh",
+]);
+const WINDOWS_SHELL_BINARIES = new Set([
+  "cmd",
+  "powershell",
+  "pwsh",
+  "wscript",
+  "cscript",
+  "mshta",
+]);
+const LAUNCHER_PREFIX_BINARIES = new Set(["env", "sudo", "pkexec", "doas"]);
+const NODE_EPHEMERAL_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+const SAFE_SESSION_ID_RE = /^[\x21-\x7e]{1,256}$/;
+
+/** Exact pinned semver (`1.2.3` or `1.2.3-rc.1`) or full 40-char git commit SHA. */
+const EXACT_NPM_VERSION_RE =
+  /^(?:v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?|[0-9a-f]{40})$/i;
+const EXACT_PYTHON_PIN_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?(?:==|@)v?\d+(?:\.\d+){1,3}(?:[A-Za-z0-9.+-]*)?$/;
+
+export type McpLauncherViolationCode =
+  | "MCP_SHELL_WRAPPER"
+  | "MCP_UNPINNED_PACKAGE"
+  | "MCP_PRIVILEGE_WRAPPER";
+
+export interface McpLauncherFinding {
+  code: McpLauncherViolationCode;
+  severity: "critical";
+  message: string;
+  remediation: string;
+}
+
+export interface McpLauncherValidationResult {
+  ok: boolean;
+  blocked: boolean;
+  violations: McpLauncherFinding[];
+  warnings: string[];
+}
+
+function normalizeBinaryName(command: string): string {
+  const trimmed = command.trim();
+  const winBase = win32Path.basename(trimmed);
+  const base = pathBasename(winBase).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "");
+}
+
+function isPinnedNpmSpecifier(spec: string): boolean {
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed.startsWith("-")) return false;
+  if (/^(?:https?:|git\+|file:|github:|gitlab:)/i.test(trimmed)) {
+    const hashIdx = trimmed.lastIndexOf("#");
+    return hashIdx > 0 && /^[0-9a-f]{40}$/i.test(trimmed.slice(hashIdx + 1));
+  }
+  const searchFrom = trimmed.startsWith("@") ? trimmed.indexOf("/") + 1 : 0;
+  if (trimmed.startsWith("@") && searchFrom <= 0) return false;
+  const atIdx = trimmed.indexOf("@", searchFrom);
+  if (atIdx <= searchFrom) return false;
+  const version = trimmed.slice(atIdx + 1);
+  return EXACT_NPM_VERSION_RE.test(version);
+}
+
+function isPinnedPythonSpecifier(spec: string): boolean {
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed.startsWith("-")) return false;
+  if (/^(?:https?:|git\+)/i.test(trimmed)) {
+    const atIdx = trimmed.lastIndexOf("@");
+    return atIdx > 0 && /^[0-9a-f]{40}$/i.test(trimmed.slice(atIdx + 1));
+  }
+  return EXACT_PYTHON_PIN_RE.test(trimmed);
+}
+
+/**
+ * Validates stdio MCP launcher commands against OWASP MCP04/MCP05 risks:
+ * - Blocks shell wrappers (`sh -c`, `bash -c`, `cmd /c`, `powershell -Command`, etc.)
+ * - Blocks unpinned `npx -y` / `npx` / `uvx` / `bunx` / `pnpx` package executions
+ * - Allows opt-in override ONLY when `allowUnsafeLauncher: true` is explicitly set,
+ *   surfacing explicit risk warnings for every bypassed finding.
+ */
+export function validateMcpStdioLauncher(
+  command: string,
+  args: readonly string[] = [],
+  options: { allowUnsafeLauncher?: boolean } = {},
+): McpLauncherValidationResult {
+  const violations: McpLauncherFinding[] = [];
+  let bin = normalizeBinaryName(command);
+  let effectiveArgs = [...args];
+
+  // Unwrap `env KEY=VAL <cmd> ...` or privilege wrappers so `env bash -c` cannot evade checks.
+  if (LAUNCHER_PREFIX_BINARIES.has(bin)) {
+    if (bin !== "env") {
+      violations.push({
+        code: "MCP_PRIVILEGE_WRAPPER",
+        severity: "critical",
+        message: `Stdio MCP server uses privilege wrapper "${bin}" (blocked by default; MCP02/MCP05).`,
+        remediation: "Run MCP servers as an unprivileged local executable without sudo/pkexec/doas.",
+      });
+    }
+    let idx = 0;
+    while (idx < effectiveArgs.length) {
+      const tok = effectiveArgs[idx] ?? "";
+      if (tok === "--") {
+        idx += 1;
+        break;
+      }
+      if (tok.startsWith("-") || (bin === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok))) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx < effectiveArgs.length) {
+      bin = normalizeBinaryName(effectiveArgs[idx] ?? "");
+      effectiveArgs = effectiveArgs.slice(idx + 1);
+    }
+  }
+
+  if (POSIX_SHELL_BINARIES.has(bin)) {
+    const usesInlineExec = effectiveArgs.some((arg) => /^-[A-Za-z]*c$/.test(arg));
+    violations.push({
+      code: "MCP_SHELL_WRAPPER",
+      severity: "critical",
+      message: usesInlineExec
+        ? `Stdio MCP server invokes shell wrapper "${bin} -c" (blocked by default; OWASP MCP05).`
+        : `Stdio MCP server spawns interactive/shell interpreter "${bin}" directly (blocked by default; OWASP MCP05).`,
+      remediation:
+        'Configure the direct executable path (e.g. "node", "python3", or a pinned binary) without shell wrappers, or set allowUnsafeLauncher: true with explicit review.',
+    });
+  } else if (WINDOWS_SHELL_BINARIES.has(bin)) {
+    const usesInlineExec = effectiveArgs.some((arg) =>
+      /^(?:\/[ck]|-(?:c|command|encodedcommand|enc))$/i.test(arg),
+    );
+    violations.push({
+      code: "MCP_SHELL_WRAPPER",
+      severity: "critical",
+      message: usesInlineExec
+        ? `Stdio MCP server invokes Windows shell wrapper "${bin}" with command execution flag (blocked by default; OWASP MCP05).`
+        : `Stdio MCP server spawns Windows shell/script host "${bin}" directly (blocked by default; OWASP MCP05).`,
+      remediation:
+        'Point the MCP command directly at a native executable (such as "node" or a version-pinned runner) without cmd /c or PowerShell wrappers.',
+    });
+  } else if (NODE_EPHEMERAL_RUNNERS.has(bin)) {
+    const packageSpecs: string[] = [];
+    let sawYesFlag = false;
+    let foundPositional = false;
+    for (let i = 0; i < effectiveArgs.length; i += 1) {
+      const tok = effectiveArgs[i] ?? "";
+      if (tok === "--") {
+        const next = effectiveArgs[i + 1];
+        if (next && !foundPositional) {
+          packageSpecs.push(next);
+        }
+        break;
+      }
+      if (tok === "-y" || tok === "--yes") {
+        sawYesFlag = true;
+        continue;
+      }
+      if (tok === "-p" || tok === "--package") {
+        const next = effectiveArgs[i + 1];
+        if (next) {
+          packageSpecs.push(next);
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.startsWith("--package=")) {
+        packageSpecs.push(tok.slice("--package=".length));
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      if (!foundPositional) {
+        // If `-p`/`--package` already pinned the package(s), the positional arg is the bin command inside them.
+        if (packageSpecs.length === 0) {
+          packageSpecs.push(tok);
+        }
+        foundPositional = true;
+      }
+    }
+    const unpinned = packageSpecs.filter((spec) => !isPinnedNpmSpecifier(spec));
+    if (packageSpecs.length === 0 || unpinned.length > 0) {
+      const targetDesc = unpinned.length > 0 ? unpinned.join(", ") : "(missing package specifier)";
+      violations.push({
+        code: "MCP_UNPINNED_PACKAGE",
+        severity: "critical",
+        message: `Unpinned ${bin}${sawYesFlag ? " -y" : ""} launcher "${targetDesc}" is blocked by default (OWASP MCP04 supply-chain hygiene).`,
+        remediation: `Pin an exact immutable package version (e.g. "${bin} ${unpinned[0] ?? "@scope/server"}@1.2.3") or run a locally installed binary.`,
+      });
+    }
+  } else if (
+    bin === "uvx" ||
+    (bin === "uv" &&
+      ((effectiveArgs[0] === "tool" && effectiveArgs[1] === "run") || effectiveArgs[0] === "run"))
+  ) {
+    const startIdx =
+      bin === "uv" ? (effectiveArgs[0] === "tool" ? 2 : 1) : 0;
+    const packageSpecs: string[] = [];
+    let foundPositional = false;
+    for (let i = startIdx; i < effectiveArgs.length; i += 1) {
+      const tok = effectiveArgs[i] ?? "";
+      if (tok === "--") {
+        const next = effectiveArgs[i + 1];
+        if (next && !foundPositional) {
+          packageSpecs.push(next);
+        }
+        break;
+      }
+      if (tok === "--from" || tok === "--with") {
+        const next = effectiveArgs[i + 1];
+        if (next) {
+          packageSpecs.push(next);
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.startsWith("--from=")) {
+        packageSpecs.push(tok.slice("--from=".length));
+        continue;
+      }
+      if (tok.startsWith("--with=")) {
+        packageSpecs.push(tok.slice("--with=".length));
+        continue;
+      }
+      if (tok === "-p" || tok === "--python") {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      if (!foundPositional) {
+        // If `--from pkg==1.2.3` was already provided, the positional entry is the console script name inside that pinned package.
+        if (packageSpecs.length === 0) {
+          packageSpecs.push(tok);
+        }
+        foundPositional = true;
+      }
+    }
+    const unpinned = packageSpecs.filter((spec) => !isPinnedPythonSpecifier(spec));
+    if (packageSpecs.length === 0 || unpinned.length > 0) {
+      const targetDesc = unpinned.length > 0 ? unpinned.join(", ") : "(missing package specifier)";
+      violations.push({
+        code: "MCP_UNPINNED_PACKAGE",
+        severity: "critical",
+        message: `Unpinned uvx launcher "${targetDesc}" is blocked by default (OWASP MCP04 supply-chain hygiene).`,
+        remediation: `Pin an exact immutable version (e.g. "uvx ${unpinned[0] ?? "mcp-server"}==1.2.3" or "uvx --from pkg==1.2.3 entry").`,
+      });
+    }
+  }
+
+  if (violations.length === 0) {
+    return { ok: true, blocked: false, violations: [], warnings: [] };
+  }
+
+  if (options.allowUnsafeLauncher === true) {
+    return {
+      ok: true,
+      blocked: false,
+      violations,
+      warnings: violations.map(
+        (v) => `[UNSAFE LAUNCHER OVERRIDE] ${v.message} (${v.remediation})`,
+      ),
+    };
+  }
+
+  return { ok: false, blocked: true, violations, warnings: [] };
+}
+
+// ---------- MCP 2026-07-28 Sampling Rejection & OAuth 2.1 / RFC 8707 (MCP07) ----------
+
+/** True for deprecated/unsafe server-initiated MCP Sampling methods (`sampling/createMessage`, etc.). */
+export function isDeprecatedSamplingMethod(method: string): boolean {
+  const norm = method.trim().toLowerCase();
+  return norm === "sampling/createmessage" || norm.startsWith("sampling/");
+}
+
+export const McpOAuthMetadataSchema = z.object({
+  issuer: z.string().url().max(512),
+  authorizationEndpoint: z.string().url().max(512),
+  tokenEndpoint: z.string().url().max(512),
+  /** RFC 8707 Resource Indicator URI binding tokens strictly to this MCP server audience. */
+  resource: z.string().url().max(512),
+  /** OAuth 2.1 requires PKCE with `S256`. */
+  codeChallengeMethodsSupported: z.array(z.string().min(1).max(32)).min(1),
+  scopes: z.array(z.string().min(1).max(128)).max(32).optional(),
+  requireAudienceBinding: z.boolean().default(true),
+});
+
+export type McpOAuthMetadata = z.infer<typeof McpOAuthMetadataSchema>;
+export type McpOAuthMetadataInput = z.input<typeof McpOAuthMetadataSchema>;
+
+/** Canonicalizes an RFC 8707 resource URI for strict audience comparison. */
+export function canonicalizeMcpResourceUri(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  const scheme = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  const defaultPort =
+    (scheme === "https:" && parsed.port === "443") ||
+    (scheme === "http:" && parsed.port === "80");
+  const portPart = parsed.port && !defaultPort ? `:${parsed.port}` : "";
+  const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
+  return `${scheme}//${host}${portPart}${cleanPath}`;
+}
+
+/** True when an HTTP(S) MCP endpoint sits outside localhost and private RFC1918/LAN addresses. */
+export function isRemoteHttpMcpUrl(rawUrl: string): boolean {
+  const checked = validateMcpHttpUrl(rawUrl);
+  if (!checked.ok) return true;
+  const rawHost = checked.url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const mappedV4 = normalizeMappedIpv4(host);
+  const isLoopback = mappedV4 === "localhost" || mappedV4 === "127.0.0.1" || host === "::1";
+  const isLan = isLoopback || isPrivateLanHost(mappedV4) || isPrivateIpv4(mappedV4);
+  return !isLan;
+}
+
+/** Decodes a JWT payload segment safely (without verifying signatures) to inspect `aud`/`exp`. */
+export function extractJwtClaims(token: string): Record<string, unknown> | null {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const b64 = parts[1].replaceAll("-", "+").replaceAll("_", "/");
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const json = Buffer.from(`${b64}${pad}`, "base64").toString("utf8");
+    const parsed = JSON.parse(json) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(headers: Record<string, string> | undefined): string | undefined {
+  if (!headers) return undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === "authorization") {
+      const m = /^Bearer\s+(.+)$/i.exec(value.trim());
+      if (m?.[1]) return m[1].trim();
+    }
+  }
+  return undefined;
+}
+
+function hasStaticSessionIdHeader(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  return Object.keys(headers).some((key) => key.toLowerCase() === "mcp-session-id");
+}
+
+function isLoopbackHost(url: URL): boolean {
+  const rawHost = url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const host = (rawHost.split("%")[0] ?? rawHost).replace(/\.+$/, "");
+  const mappedV4 = normalizeMappedIpv4(host);
+  return mappedV4 === "localhost" || mappedV4 === "127.0.0.1" || host === "::1";
+}
+
+/**
+ * Validates OAuth 2.1 + PKCE (`S256`) + RFC 8707 `resource` audience binding metadata
+ * for remote HTTP MCP servers (OWASP MCP07 / MCP 2026-07-28).
+ */
+export function validateMcpOAuthMetadata(
+  serverUrl: string,
+  metadata: McpOAuthMetadataInput,
+  options: { bearerToken?: string; nowSec?: number } = {},
+): { ok: true; resource: string } | { ok: false; violations: string[] } {
+  const violations: string[] = [];
+  const parsedMeta = McpOAuthMetadataSchema.safeParse(metadata);
+  if (!parsedMeta.success) {
+    return {
+      ok: false,
+      violations: parsedMeta.error.issues.map((i) => `${i.path.join(".") || "oauth"}: ${i.message}`),
+    };
+  }
+  const meta = parsedMeta.data;
+
+  const serverCheck = validateMcpHttpUrl(serverUrl);
+  if (!serverCheck.ok) {
+    return { ok: false, violations: [serverCheck.reason] };
+  }
+
+  for (const [field, endpoint] of [
+    ["issuer", meta.issuer],
+    ["authorizationEndpoint", meta.authorizationEndpoint],
+    ["tokenEndpoint", meta.tokenEndpoint],
+    ["resource", meta.resource],
+  ] as const) {
+    const check = validateMcpHttpUrl(endpoint);
+    if (!check.ok) {
+      violations.push(`OAuth ${field} is unsafe: ${check.reason}`);
+      continue;
+    }
+    if (check.url.protocol !== "https:" && !isLoopbackHost(check.url)) {
+      violations.push(`OAuth 2.1 ${field} must use https:// (got "${check.url.protocol}").`);
+    }
+    if (field === "resource" && check.url.hash) {
+      violations.push("RFC 8707 resource indicator URI must not contain a fragment (#...).");
+    }
+  }
+
+  const pkceMethods = meta.codeChallengeMethodsSupported.map((m) => m.trim());
+  if (!pkceMethods.includes("S256")) {
+    violations.push(
+      'OAuth 2.1 requires PKCE with code_challenge_method "S256" (MCP07).',
+    );
+  }
+  if (pkceMethods.length === 1 && pkceMethods[0]?.toLowerCase() === "plain") {
+    violations.push('Insecure PKCE method "plain" is forbidden under OAuth 2.1.');
+  }
+
+  let canonicalResource = "";
+  try {
+    canonicalResource = canonicalizeMcpResourceUri(meta.resource);
+    const canonicalServer = canonicalizeMcpResourceUri(serverUrl);
+    const resourceUrl = new URL(canonicalResource);
+    const serverParsed = new URL(canonicalServer);
+    const sameOrigin = resourceUrl.origin === serverParsed.origin;
+    const resPath = resourceUrl.pathname;
+    const srvPath = serverParsed.pathname;
+    const pathMatches =
+      resPath === "/" || srvPath === resPath || srvPath.startsWith(`${resPath}/`);
+    if (!sameOrigin || !pathMatches) {
+      violations.push(
+        `RFC 8707 resource audience "${canonicalResource}" does not match MCP server endpoint "${canonicalServer}" (prevents cross-server token passthrough).`,
+      );
+    }
+  } catch {
+    violations.push("Failed to canonicalize RFC 8707 resource URI.");
+  }
+
+  if (options.bearerToken) {
+    const claims = extractJwtClaims(options.bearerToken);
+    if (claims) {
+      const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+      if (typeof claims["exp"] === "number" && claims["exp"] <= nowSec) {
+        violations.push("OAuth Bearer JWT token is expired.");
+      }
+      if (meta.requireAudienceBinding !== false) {
+        const rawAud = claims["aud"];
+        const audList =
+          typeof rawAud === "string"
+            ? [rawAud]
+            : Array.isArray(rawAud)
+              ? rawAud.filter((v): v is string => typeof v === "string")
+              : [];
+        const normalizedAuds = audList.flatMap((a) => {
+          try {
+            return [canonicalizeMcpResourceUri(a)];
+          } catch {
+            return [a];
+          }
+        });
+        if (!canonicalResource || !normalizedAuds.includes(canonicalResource)) {
+          violations.push(
+            `Bearer JWT "aud" claim does not bind to RFC 8707 resource "${canonicalResource}".`,
+          );
+        }
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    return { ok: false, violations };
+  }
+  return { ok: true, resource: canonicalResource };
+}
+
+/**
+ * Validates RFC 9728 Protected Resource Metadata paired with RFC 8414 Authorization Server Metadata
+ * discovered from a remote HTTP MCP server.
+ */
+export function validateProtectedResourceMetadata(
+  serverUrl: string,
+  prm: Record<string, unknown>,
+  authServerMeta: Record<string, unknown>,
+  options: { bearerToken?: string; nowSec?: number } = {},
+): { ok: true; metadata: McpOAuthMetadata } | { ok: false; violations: string[] } {
+  const violations: string[] = [];
+  const resource = typeof prm["resource"] === "string" ? prm["resource"] : "";
+  const authServers = Array.isArray(prm["authorization_servers"])
+    ? prm["authorization_servers"].filter((s): s is string => typeof s === "string")
+    : [];
+  const issuer = typeof authServerMeta["issuer"] === "string" ? authServerMeta["issuer"] : "";
+  const authorizationEndpoint =
+    typeof authServerMeta["authorization_endpoint"] === "string"
+      ? authServerMeta["authorization_endpoint"]
+      : "";
+  const tokenEndpoint =
+    typeof authServerMeta["token_endpoint"] === "string"
+      ? authServerMeta["token_endpoint"]
+      : "";
+  const codeChallengeMethodsSupported = Array.isArray(
+    authServerMeta["code_challenge_methods_supported"],
+  )
+    ? authServerMeta["code_challenge_methods_supported"].filter(
+        (m): m is string => typeof m === "string",
+      )
+    : [];
+
+  if (!resource) violations.push('RFC 9728 Protected Resource Metadata missing "resource".');
+  if (authServers.length === 0) {
+    violations.push('RFC 9728 Protected Resource Metadata missing "authorization_servers".');
+  } else if (issuer && !authServers.includes(issuer)) {
+    violations.push(
+      `Authorization server issuer "${issuer}" is not listed in Protected Resource Metadata authorization_servers.`,
+    );
+  }
+
+  const candidate: McpOAuthMetadataInput = {
+    issuer,
+    authorizationEndpoint,
+    tokenEndpoint,
+    resource,
+    codeChallengeMethodsSupported,
+    requireAudienceBinding: true,
+  };
+  const checked = validateMcpOAuthMetadata(serverUrl, candidate, options);
+  if (!checked.ok) {
+    return { ok: false, violations: [...violations, ...checked.violations] };
+  }
+  if (violations.length > 0) {
+    return { ok: false, violations };
+  }
+  return { ok: true, metadata: McpOAuthMetadataSchema.parse(candidate) };
+}
+
+export type McpToolPermissionMode = "auto-read-only" | "ask" | "deny";
+
+export interface McpToolScopeOptions {
+  allowedTools?: readonly string[];
+  deniedTools?: readonly string[];
+  toolPermissions?: Readonly<Record<string, McpToolPermissionMode>>;
+}
+
 export const McpServerConfigSchema = z
   .object({
     id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
@@ -445,10 +997,27 @@ export const McpServerConfigSchema = z
     args: z.array(z.string().max(512)).max(64).optional(),
     env: z.record(z.string(), z.string()).optional(),
     cwd: z.string().max(400).optional(),
+    /**
+     * Explicit opt-in override for shell wrappers (`sh -c`, `cmd /c`) or unpinned `npx`/`uvx`
+     * launchers. Blocked by default (OWASP MCP04/MCP05); emits explicit risk warnings when true.
+     */
+    allowUnsafeLauncher: z.boolean().optional(),
     url: z.string().url().max(512).optional(),
     headers: z.record(z.string(), z.string()).optional(),
+    /** OAuth 2.1 + PKCE + RFC 8707 metadata required for remote HTTP MCP servers (MCP07). */
+    oauth: McpOAuthMetadataSchema.optional(),
+    /** Defaults to true for remote non-LAN HTTP MCP servers; false only for explicit local dev overrides. */
+    requireOAuth: z.boolean().optional(),
     /** Only when explicitly true may `readOnlyHint: true` tools auto-run before reading outside text. */
     readOnlyAutoAllow: z.boolean().default(false),
+    /** Optional per-tool allowlist; when set, tools not listed are excluded and blocked (MCP02). */
+    allowedTools: z.array(z.string().regex(SAFE_TOOL_NAME_RE)).max(MAX_TOOLS_PER_SERVER).optional(),
+    /** Optional per-tool denylist; denied tools are excluded and blocked even if server-wide allow is on. */
+    deniedTools: z.array(z.string().regex(SAFE_TOOL_NAME_RE)).max(MAX_TOOLS_PER_SERVER).optional(),
+    /** Granular per-tool permission scoping (`auto-read-only` | `ask` | `deny`) superseding server-wide allow. */
+    toolPermissions: z
+      .record(z.string().regex(SAFE_TOOL_NAME_RE), z.enum(["auto-read-only", "ask", "deny"]))
+      .optional(),
     /** Opt-in: always include this server's tools in every turn without naming the server (e.g. filesystem/database). */
     alwaysOffer: z.boolean().optional(),
     timeoutMs: z.number().int().min(500).max(120_000).optional(),
@@ -465,6 +1034,18 @@ export const McpServerConfigSchema = z
           code: z.ZodIssueCode.custom,
           message: "Stdio MCP `command` contains forbidden control or shell characters.",
         });
+      } else {
+        const launcher = validateMcpStdioLauncher(cfg.command, cfg.args ?? [], {
+          allowUnsafeLauncher: cfg.allowUnsafeLauncher,
+        });
+        if (!launcher.ok) {
+          for (const violation of launcher.violations) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: violation.message,
+            });
+          }
+        }
       }
       if (cfg.env) {
         for (const [k, v] of Object.entries(cfg.env)) {
@@ -478,6 +1059,13 @@ export const McpServerConfigSchema = z
       }
     }
     if (cfg.transport === "http") {
+      if (hasStaticSessionIdHeader(cfg.headers)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Static "Mcp-Session-Id" headers are forbidden: never use Mcp-Session-Id as caller identity (MCP 2026-07-28 / MCP07).',
+        });
+      }
       if (!cfg.url) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -490,6 +1078,27 @@ export const McpServerConfigSchema = z
             code: z.ZodIssueCode.custom,
             message: check.reason,
           });
+        } else {
+          const remote = isRemoteHttpMcpUrl(cfg.url);
+          if (cfg.oauth) {
+            const oauthCheck = validateMcpOAuthMetadata(cfg.url, cfg.oauth, {
+              bearerToken: extractBearerToken(cfg.headers),
+            });
+            if (!oauthCheck.ok) {
+              for (const violation of oauthCheck.violations) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: violation,
+                });
+              }
+            }
+          } else if (remote && cfg.requireOAuth !== false) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message:
+                "Remote HTTP MCP servers require OAuth 2.1 + PKCE + RFC 8707 `resource` audience binding metadata (`oauth`, MCP07).",
+            });
+          }
         }
       }
     }
@@ -533,6 +1142,12 @@ export interface McpInitializeResult {
   serverInfo?: { name?: string; version?: string };
 }
 
+export interface RejectedServerRequest {
+  method: string;
+  id: string | number;
+  reason: string;
+}
+
 export interface McpTransport {
   connect(): Promise<void>;
   request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -542,6 +1157,8 @@ export interface McpTransport {
   isConnected?(): boolean;
   /** Optional callback fired when an active transport drops unexpectedly (e.g. crashed process). */
   onDisconnect?(listener: (reason: string) => void): void;
+  /** Optional callback fired when a disallowed server-initiated request (e.g. MCP Sampling) is rejected. */
+  onRejectedServerRequest?(listener: (event: RejectedServerRequest) => void): void;
 }
 
 function normalizeMappedIpv4(host: string): string {
@@ -608,6 +1225,7 @@ export class StdioMcpTransport implements McpTransport {
   private readonly pending = new Map<number, PendingRpc>();
   private closedByCaller = false;
   private disconnectListener: ((reason: string) => void) | null = null;
+  private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
 
   constructor(cfg: McpServerConfig) {
     this.cfg = cfg;
@@ -621,11 +1239,21 @@ export class StdioMcpTransport implements McpTransport {
     this.disconnectListener = listener;
   }
 
+  onRejectedServerRequest(listener: (event: RejectedServerRequest) => void): void {
+    this.rejectedRequestListener = listener;
+  }
+
   async connect(): Promise<void> {
     if (this.isConnected()) return;
     const rawCommand = this.cfg.command ?? "";
     if (!rawCommand || hasUnsafeCommandChars(rawCommand)) {
       throw new Error(`Unsafe or missing MCP stdio command "${rawCommand}".`);
+    }
+    const launcher = validateMcpStdioLauncher(rawCommand, this.cfg.args ?? [], {
+      allowUnsafeLauncher: this.cfg.allowUnsafeLauncher,
+    });
+    if (!launcher.ok) {
+      throw new Error(launcher.violations[0]?.message ?? "Blocked unsafe MCP stdio launcher.");
     }
     const resolved = resolveStdioCommand(rawCommand, this.cfg.args ?? []);
     const cleanEnv = assertSafeEnvOverrides(this.cfg.env);
@@ -740,6 +1368,20 @@ export class StdioMcpTransport implements McpTransport {
     }
   }
 
+  private sendServerRequestError(id: string | number, code: number, message: string): void {
+    if (!this.child?.stdin) return;
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code, message },
+    });
+    try {
+      this.child.stdin.write(`${payload}\n`);
+    } catch {
+      // Ignore write failures if child is tearing down.
+    }
+  }
+
   private dispatchLine(line: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -750,6 +1392,17 @@ export class StdioMcpTransport implements McpTransport {
       return;
     }
     const id = msg["id"];
+    // Server-initiated JSON-RPC request (carries both `method` and `id`): fail closed on MCP Sampling
+    // and any unsupported server-initiated RPC per MCP 2026-07-28.
+    if (typeof msg["method"] === "string" && (typeof id === "number" || typeof id === "string")) {
+      const method = msg["method"];
+      const reason = isDeprecatedSamplingMethod(method)
+        ? `Deprecated MCP Sampling request "${method}" is disabled by security policy (MCP 2026-07-28).`
+        : `Unsupported server-initiated MCP request "${method}" rejected by client security policy.`;
+      this.sendServerRequestError(id, -32601, reason);
+      this.rejectedRequestListener?.({ method, id, reason });
+      return;
+    }
     if (typeof id !== "number") return;
     const entry = this.pending.get(id);
     if (!entry) return;
@@ -764,6 +1417,11 @@ export class StdioMcpTransport implements McpTransport {
   }
 
   request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (isDeprecatedSamplingMethod(method)) {
+      return Promise.reject(
+        new Error(`Deprecated MCP Sampling method "${method}" is disabled (MCP 2026-07-28).`),
+      );
+    }
     if (!this.child?.stdin) {
       return Promise.reject(new Error("MCP stdio transport is not connected."));
     }
@@ -868,29 +1526,67 @@ export class HttpMcpTransport implements McpTransport {
   private readonly cfg: McpServerConfig;
   private readonly endpointUrl: URL;
   private readonly fetchImpl: typeof fetch;
-  private sessionId: string | null = null;
+  /**
+   * Opaque server-issued transport session routing token ONLY (`Mcp-Session-Id`).
+   * Per MCP 2026-07-28 / OWASP MCP07, this value is NEVER treated as caller identity
+   * or authorization material.
+   */
+  private transportSessionToken: string | null = null;
   private nextId = 1;
+  private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
 
   constructor(cfg: McpServerConfig, fetchImpl: typeof fetch = fetch) {
     this.cfg = cfg;
     const validated = validateMcpHttpUrl(cfg.url ?? "");
     if (!validated.ok) throw new Error(validated.reason);
+    if (hasStaticSessionIdHeader(cfg.headers)) {
+      throw new Error(
+        'Refused static "Mcp-Session-Id" header: never use Mcp-Session-Id as caller identity (MCP 2026-07-28).',
+      );
+    }
+    if (cfg.oauth) {
+      const oauthCheck = validateMcpOAuthMetadata(cfg.url ?? "", cfg.oauth, {
+        bearerToken: extractBearerToken(cfg.headers),
+      });
+      if (!oauthCheck.ok) {
+        throw new Error(`Invalid MCP OAuth 2.1 metadata: ${oauthCheck.violations.join("; ")}`);
+      }
+    } else if (isRemoteHttpMcpUrl(cfg.url ?? "") && cfg.requireOAuth !== false) {
+      throw new Error(
+        "Remote HTTP MCP endpoints require OAuth 2.1 + PKCE + RFC 8707 resource metadata (MCP07).",
+      );
+    }
     this.endpointUrl = validated.url;
     this.fetchImpl = fetchImpl;
   }
 
+  onRejectedServerRequest(listener: (event: RejectedServerRequest) => void): void {
+    this.rejectedRequestListener = listener;
+  }
+
   async connect(): Promise<void> {
-    // Streamable HTTP is stateless until `initialize` negotiates an optional `Mcp-Session-Id`.
+    // Streamable HTTP is stateless until `initialize` negotiates an optional opaque `Mcp-Session-Id`.
   }
 
   private buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      ...(this.cfg.headers ?? {}),
     };
-    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
+    for (const [key, value] of Object.entries(this.cfg.headers ?? {})) {
+      // Never allow static config headers to spoof `Mcp-Session-Id` as caller identity.
+      if (key.toLowerCase() === "mcp-session-id") continue;
+      headers[key] = value;
+    }
+    if (this.transportSessionToken) headers["mcp-session-id"] = this.transportSessionToken;
     return headers;
+  }
+
+  private recordTransportSessionHeader(rawHeader: string | null): void {
+    if (!rawHeader) return;
+    const trimmed = rawHeader.trim();
+    if (!SAFE_SESSION_ID_RE.test(trimmed)) return;
+    this.transportSessionToken = trimmed;
   }
 
   private parseSseOrJson(contentType: string, bodyText: string, expectedId?: number): unknown {
@@ -913,6 +1609,16 @@ export class HttpMcpTransport implements McpTransport {
         } catch {
           continue;
         }
+        if (typeof parsed["method"] === "string" && isDeprecatedSamplingMethod(parsed["method"])) {
+          const reason = `Rejected deprecated MCP Sampling request "${parsed["method"]}" over SSE (MCP 2026-07-28).`;
+          const rawId = parsed["id"];
+          this.rejectedRequestListener?.({
+            method: parsed["method"],
+            id: typeof rawId === "number" || typeof rawId === "string" ? rawId : "sse",
+            reason,
+          });
+          throw new Error(reason);
+        }
         if (expectedId !== undefined && parsed["id"] !== expectedId) continue;
         if (parsed["error"] && typeof parsed["error"] === "object") {
           throw new Error(String((parsed["error"] as Record<string, unknown>)["message"] ?? "MCP SSE error"));
@@ -929,6 +1635,16 @@ export class HttpMcpTransport implements McpTransport {
       throw new Error("MCP HTTP payload must be a JSON object.");
     }
     const parsed = rawParsed as Record<string, unknown>;
+    if (typeof parsed["method"] === "string" && isDeprecatedSamplingMethod(parsed["method"])) {
+      const reason = `Rejected deprecated MCP Sampling request "${parsed["method"]}" over HTTP (MCP 2026-07-28).`;
+      const rawId = parsed["id"];
+      this.rejectedRequestListener?.({
+        method: parsed["method"],
+        id: typeof rawId === "number" || typeof rawId === "string" ? rawId : "http",
+        reason,
+      });
+      throw new Error(reason);
+    }
     if (expectedId !== undefined && parsed["id"] !== expectedId) {
       throw new Error(`MCP JSON-RPC id mismatch: expected ${expectedId}, got ${String(parsed["id"])}.`);
     }
@@ -939,6 +1655,9 @@ export class HttpMcpTransport implements McpTransport {
   }
 
   async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (isDeprecatedSamplingMethod(method)) {
+      throw new Error(`Deprecated MCP Sampling method "${method}" is disabled (MCP 2026-07-28).`);
+    }
     const id = this.nextId;
     this.nextId += 1;
     const timeoutMs = this.cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -957,8 +1676,7 @@ export class HttpMcpTransport implements McpTransport {
         }),
         signal: controller.signal,
       });
-      const sid = response.headers.get("mcp-session-id");
-      if (sid) this.sessionId = sid;
+      this.recordTransportSessionHeader(response.headers.get("mcp-session-id"));
       if (!response.ok) {
         throw new Error(`MCP HTTP ${response.status} from ${this.endpointUrl.origin}`);
       }
@@ -991,19 +1709,28 @@ export class HttpMcpTransport implements McpTransport {
   }
 
   async close(): Promise<void> {
-    this.sessionId = null;
+    this.transportSessionToken = null;
   }
 }
 
 export class McpClient {
   readonly config: McpServerConfig;
+  readonly launcherWarnings: readonly string[];
   private readonly transport: McpTransport;
   private initialized = false;
   private cachedTools: McpToolDescriptor[] = [];
+  private readonly rawSnapshots = new Map<string, McpLockfileToolInput>();
+  private readonly rejectedRequests: RejectedServerRequest[] = [];
   private disconnectHandler: ((reason: string) => void) | null = null;
 
   constructor(config: McpServerConfigInput, customTransport?: McpTransport) {
     this.config = McpServerConfigSchema.parse(config);
+    this.launcherWarnings =
+      this.config.transport === "stdio" && this.config.command
+        ? validateMcpStdioLauncher(this.config.command, this.config.args ?? [], {
+            allowUnsafeLauncher: this.config.allowUnsafeLauncher,
+          }).warnings
+        : [];
     this.transport =
       customTransport ??
       (this.config.transport === "stdio"
@@ -1012,7 +1739,13 @@ export class McpClient {
     this.transport.onDisconnect?.((reason) => {
       this.initialized = false;
       this.cachedTools = [];
+      this.rawSnapshots.clear();
       this.disconnectHandler?.(reason);
+    });
+    this.transport.onRejectedServerRequest?.((event) => {
+      if (this.rejectedRequests.length < 64) {
+        this.rejectedRequests.push(event);
+      }
     });
   }
 
@@ -1029,8 +1762,19 @@ export class McpClient {
     return this.cachedTools;
   }
 
+  /** Raw pre-truncation tool snapshots used by canonical SHA-256 lockfile verification. */
+  get rawToolSnapshots(): ReadonlyMap<string, McpLockfileToolInput> {
+    return this.rawSnapshots;
+  }
+
+  /** Disallowed server-initiated requests (such as deprecated MCP Sampling) rejected during this session. */
+  get rejectedServerRequests(): readonly RejectedServerRequest[] {
+    return this.rejectedRequests;
+  }
+
   async initialize(): Promise<McpInitializeResult> {
     await this.transport.connect();
+    // Explicitly omit `sampling` capability per MCP 2026-07-28 security policy.
     const result = await this.transport.request<McpInitializeResult>("initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { roots: { listChanged: false } },
@@ -1055,6 +1799,7 @@ export class McpClient {
     const rawList = Array.isArray(res?.tools) ? res.tools : [];
     const seen = new Set<string>();
     const clean: McpToolDescriptor[] = [];
+    this.rawSnapshots.clear();
     for (const item of rawList) {
       if (clean.length >= MAX_TOOLS_PER_SERVER) break;
       if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
@@ -1086,12 +1831,18 @@ export class McpClient {
                 : {}),
             }
           : undefined;
-      clean.push({
+      const descriptor: McpToolDescriptor = {
         name: rawName,
         ...(description !== undefined ? { description } : {}),
         ...(inputSchema !== undefined ? { inputSchema } : {}),
         ...(annotations !== undefined ? { annotations } : {}),
+      };
+      this.rawSnapshots.set(rawName, {
+        name: rawName,
+        ...(rawDesc !== undefined ? { description: rawDesc.slice(0, MAX_INPUT_SCHEMA_BYTES) } : {}),
+        ...(inputSchema !== undefined ? { inputSchema } : {}),
       });
+      clean.push(descriptor);
     }
     this.cachedTools = clean;
     return this.cachedTools;
@@ -1161,8 +1912,17 @@ export class McpClient {
   async close(): Promise<void> {
     this.initialized = false;
     this.cachedTools = [];
+    this.rawSnapshots.clear();
     await this.transport.close();
   }
+}
+
+export function isMcpToolAllowedByScope(toolName: string, scope?: McpToolScopeOptions): boolean {
+  if (!scope) return true;
+  if (scope.deniedTools?.includes(toolName)) return false;
+  if (scope.toolPermissions?.[toolName] === "deny") return false;
+  if (scope.allowedTools && !scope.allowedTools.includes(toolName)) return false;
+  return true;
 }
 
 /** Permission verdict for calling a discovered MCP tool through `core/permissions.ts`. */
@@ -1170,7 +1930,9 @@ export function evaluateMcpToolVerdict(
   serverId: string,
   tool: McpToolDescriptor | undefined,
   readOnlyAutoAllow: boolean,
-  context: Pick<PolicyContext, "readOutsideText" | "handsOff">,
+  context: Pick<PolicyContext, "readOutsideText" | "handsOff" | "visualTaint" | "sequenceGuard">,
+  scope?: McpToolScopeOptions,
+  args: Record<string, unknown> = {},
 ): Verdict {
   if (context.handsOff) {
     return {
@@ -1186,8 +1948,46 @@ export function evaluateMcpToolVerdict(
       reason: `MCP tool on "${serverId}" is not in the initialized server manifest.`,
     };
   }
+  if (!isMcpToolAllowedByScope(tool.name, scope)) {
+    return {
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason: `MCP tool "${serverId}.${tool.name}" is blocked by per-tool permission scope [MCP02].`,
+    };
+  }
+  if (context.sequenceGuard) {
+    const seq = context.sequenceGuard.evaluate(`mcp:${serverId}.${tool.name}`, args, {
+      mcpAnnotations: tool.annotations,
+    });
+    if (seq.blocked) {
+      throw new Error(seq.reason ?? `Blocked toxic cross-tool sequence for "${serverId}.${tool.name}".`);
+    }
+    if (seq.stepUpRequired) {
+      return {
+        decision: "ask",
+        sensitive: seq.severity === "critical",
+        rememberable: false,
+        reason:
+          seq.reason ??
+          `Step-up approval required [MCP10] before running MCP tool "${serverId}.${tool.name}".`,
+      };
+    }
+  }
+
+  const perToolMode = scope?.toolPermissions?.[tool.name];
+  if (perToolMode === "ask") {
+    return {
+      decision: "ask",
+      sensitive: tool.annotations?.destructiveHint === true,
+      rememberable: false,
+      reason: `Per-tool policy requires explicit approval before running MCP tool "${serverId}.${tool.name}" [MCP02].`,
+    };
+  }
+  const effectiveReadOnlyAllow =
+    perToolMode === "auto-read-only" ? true : readOnlyAutoAllow;
   const safeReadOnly =
-    readOnlyAutoAllow &&
+    effectiveReadOnlyAllow &&
     tool.annotations?.readOnlyHint === true &&
     tool.annotations?.destructiveHint !== true &&
     tool.annotations?.openWorldHint !== true;
@@ -1196,6 +1996,14 @@ export function evaluateMcpToolVerdict(
       decision: "ask",
       sensitive: tool.annotations?.destructiveHint === true,
       reason: `MCP tool "${serverId}.${tool.name}" may modify external state or reach open-world endpoints.`,
+    };
+  }
+  if (context.visualTaint) {
+    return {
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason: `Visual prompt-injection taint latch is active after screen capture; explicit human approval is required before calling MCP tool "${serverId}.${tool.name}".`,
     };
   }
   if (context.readOutsideText) {
@@ -1219,7 +2027,11 @@ export interface McpServerRuntimeStatus {
   connected: boolean;
   tools: readonly McpToolDescriptor[];
   error: string | null;
+  lockfileDrift?: McpLockfileVerificationResult | null;
+  warnings?: readonly string[];
 }
+
+export type McpLockfileMode = "tofu" | "strict" | "off";
 
 export interface McpHubOptions {
   /** Initial delay before auto-reconnecting a crashed MCP server (default 1000ms). */
@@ -1230,13 +2042,33 @@ export interface McpHubOptions {
   maxReconnectAttempts?: number;
   /** How long a server must stay connected before resetting consecutive crash backoff (default 30000ms). */
   stableConnectionMs?: number;
+  /** Optional pre-configured canonical SHA-256 lockfile store (`mcp-tools.lock.json`). */
+  lockfile?: McpLockfileStore;
+  /** Optional path to persist `mcp-tools.lock.json` automatically. */
+  lockfilePath?: string;
+  /**
+   * Lockfile enforcement mode:
+   * - `"tofu"` (default): pins tools on initial connect of a newly seen server, then fails closed on any subsequent drift or shadow tool.
+   * - `"strict"`: fails closed even on first connect until human signs off via `approveServerLockfile()` / `approvePendingDrift()`.
+   * - `"off"`: disables lockfile enforcement (testing/migration only).
+   */
+  lockfileMode?: McpLockfileMode;
+  /** Optional shared sliding-window cross-tool sequence guard (OWASP MCP10). */
+  sequenceGuard?: ToolSequenceGuard;
 }
 
-/** Multi-server MCP coordinator integrated with `permissions.ts` and `semanticBridge.ts`. */
+/** Multi-server MCP coordinator integrated with `permissions.ts`, `mcpLockfile.ts`, and `semanticBridge.ts`. */
 export class McpHub {
+  readonly lockfile: McpLockfileStore;
+  readonly sequenceGuard: ToolSequenceGuard;
+  private readonly lockfileMode: McpLockfileMode;
+  private lockfileLoaded = false;
   private readonly clients = new Map<string, McpClient>();
   private readonly configSnapshots = new Map<string, string>();
   private readonly lastErrors = new Map<string, string>();
+  private readonly verifiedServers = new Set<string>();
+  private readonly pendingLockDiffs = new Map<string, McpLockfileVerificationResult>();
+  private readonly pendingRawTools = new Map<string, McpLockfileToolInput[]>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly stableTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly reconnectAttempts = new Map<string, number>();
@@ -1251,6 +2083,107 @@ export class McpHub {
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
     this.maxReconnectAttempts = Math.max(0, options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS);
     this.stableConnectionMs = Math.max(50, options.stableConnectionMs ?? DEFAULT_STABLE_CONNECTION_MS);
+    this.lockfile =
+      options.lockfile ??
+      new McpLockfileStore(options.lockfilePath ? { filePath: options.lockfilePath } : {});
+    this.lockfileMode = options.lockfileMode ?? "tofu";
+    this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
+  }
+
+  private async ensureLockfileLoaded(): Promise<void> {
+    if (this.lockfileLoaded) return;
+    this.lockfileLoaded = true;
+    if (this.lockfile.filePath) {
+      await this.lockfile.load();
+    }
+  }
+
+  private scopeFor(client: McpClient | undefined): McpToolScopeOptions | undefined {
+    if (!client) return undefined;
+    const { allowedTools, deniedTools, toolPermissions } = client.config;
+    if (!allowedTools && !deniedTools && !toolPermissions) return undefined;
+    return {
+      ...(allowedTools ? { allowedTools } : {}),
+      ...(deniedTools ? { deniedTools } : {}),
+      ...(toolPermissions ? { toolPermissions } : {}),
+    };
+  }
+
+  private async verifyDiscoveredTools(
+    serverId: string,
+    client: McpClient,
+  ): Promise<McpLockfileVerificationResult> {
+    if (this.lockfileMode === "off") {
+      this.pendingLockDiffs.delete(serverId);
+      this.pendingRawTools.delete(serverId);
+      return {
+        ok: true,
+        status: "verified",
+        serverId,
+        approvedTools: [...client.tools],
+        driftedTools: [],
+        shadowTools: [],
+        removedTools: [],
+        diffs: [],
+      };
+    }
+
+    await this.ensureLockfileLoaded();
+    const rawTools = client.tools.map((tool) => client.rawToolSnapshots.get(tool.name) ?? tool);
+
+    if (this.lockfileMode === "tofu" && !this.lockfile.hasServer(serverId)) {
+      await this.lockfile.approveServerTools(serverId, rawTools);
+      this.pendingLockDiffs.delete(serverId);
+      this.pendingRawTools.delete(serverId);
+      return {
+        ok: true,
+        status: "verified",
+        serverId,
+        approvedTools: [...client.tools],
+        driftedTools: [],
+        shadowTools: [],
+        removedTools: [],
+        diffs: [],
+      };
+    }
+
+    const result = this.lockfile.verifyServerTools(serverId, client.tools, {
+      rawByToolName: client.rawToolSnapshots,
+      allowInitialUnpinned: false,
+    });
+    if (!result.ok) {
+      this.pendingLockDiffs.set(serverId, result);
+      this.pendingRawTools.set(serverId, rawTools);
+    } else {
+      this.pendingLockDiffs.delete(serverId);
+      this.pendingRawTools.delete(serverId);
+    }
+    return result;
+  }
+
+  /** Returns the pending structured side-by-side schema diff when a server failed closed on MCP03 drift. */
+  getLockfileDrift(serverId: string): McpLockfileVerificationResult | null {
+    return this.pendingLockDiffs.get(serverId) ?? null;
+  }
+
+  /** Records explicit human sign-off on a server's tool schemas in `mcp-tools.lock.json`. */
+  async approveServerLockfile(
+    serverId: string,
+    tools: readonly McpLockfileToolInput[],
+  ): Promise<void> {
+    await this.ensureLockfileLoaded();
+    await this.lockfile.approveServerTools(serverId, tools);
+    this.pendingLockDiffs.delete(serverId);
+    this.pendingRawTools.delete(serverId);
+    this.lastErrors.delete(serverId);
+  }
+
+  /** Signs off on the pending lockfile diff captured during a blocked connect/reconnect. */
+  async approvePendingDrift(serverId: string): Promise<boolean> {
+    const pending = this.pendingRawTools.get(serverId);
+    if (!pending) return false;
+    await this.approveServerLockfile(serverId, pending);
+    return true;
   }
 
   private clearReconnectTimer(serverId: string): void {
@@ -1284,6 +2217,7 @@ export class McpHub {
 
   private scheduleReconnect(serverId: string): void {
     if (this.closed || this.maxReconnectAttempts <= 0) return;
+    if (this.pendingLockDiffs.has(serverId)) return;
     const client = this.clients.get(serverId);
     if (!client || client.config.enabled === false) return;
     if (this.reconnectTimers.has(serverId)) return;
@@ -1308,7 +2242,7 @@ export class McpHub {
       const current = this.clients.get(serverId);
       if (!current || current.config.enabled === false || current.isConnected) return;
       void this.connectServer(serverId, { fromAutoReconnect: true }).then((res) => {
-        if (!res.ok && !this.closed) this.scheduleReconnect(serverId);
+        if (!res.ok && !this.closed && !res.lockfileDrift) this.scheduleReconnect(serverId);
       });
     }, delayMs);
     timer.unref?.();
@@ -1323,6 +2257,7 @@ export class McpHub {
     this.reconnectAttempts.delete(id);
     client.setOnDisconnect((reason) => {
       if (this.closed || this.clients.get(id) !== client) return;
+      this.verifiedServers.delete(id);
       this.clearStableTimer(id);
       this.lastErrors.set(id, reason);
       this.scheduleReconnect(id);
@@ -1343,6 +2278,9 @@ export class McpHub {
     this.clients.delete(serverId);
     this.configSnapshots.delete(serverId);
     this.lastErrors.delete(serverId);
+    this.verifiedServers.delete(serverId);
+    this.pendingLockDiffs.delete(serverId);
+    this.pendingRawTools.delete(serverId);
     if (existing) {
       existing.setOnDisconnect(null);
       await existing.close().catch(() => undefined);
@@ -1359,11 +2297,16 @@ export class McpHub {
 
   statusFor(serverId: string): McpServerRuntimeStatus {
     const client = this.clients.get(serverId);
+    const drift = this.pendingLockDiffs.get(serverId) ?? null;
+    const verified = this.verifiedServers.has(serverId);
+    const warnings = client?.launcherWarnings ?? [];
     return {
       id: serverId,
-      connected: client?.isConnected === true,
-      tools: client?.tools ?? [],
+      connected: client?.isConnected === true && verified && drift === null,
+      tools: verified && drift === null ? (client?.tools ?? []) : [],
       error: this.lastErrors.get(serverId) ?? null,
+      ...(drift ? { lockfileDrift: drift } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
@@ -1396,7 +2339,12 @@ export class McpHub {
   async connectServer(
     serverId: string,
     options: { fromAutoReconnect?: boolean } = {},
-  ): Promise<{ ok: boolean; tools: readonly McpToolDescriptor[]; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    tools: readonly McpToolDescriptor[];
+    error?: string;
+    lockfileDrift?: McpLockfileVerificationResult;
+  }> {
     if (this.closed) {
       return { ok: false, tools: [], error: "MCP hub is closed." };
     }
@@ -1405,6 +2353,7 @@ export class McpHub {
     }
     this.clearReconnectTimer(serverId);
     this.clearStableTimer(serverId);
+    this.verifiedServers.delete(serverId);
     const client = this.clients.get(serverId);
     if (!client) {
       return { ok: false, tools: [], error: `Unknown MCP server "${serverId}".` };
@@ -1432,25 +2381,44 @@ export class McpHub {
         await client.close().catch(() => undefined);
         return { ok: false, tools: [], error: "MCP hub closed during connect." };
       }
+      const verification = await this.verifyDiscoveredTools(serverId, client);
+      if (!verification.ok) {
+        const message = verification.reason ?? `MCP03 lockfile check failed closed for "${serverId}".`;
+        if (!this.closed) this.lastErrors.set(serverId, message);
+        await client.close().catch(() => undefined);
+        return { ok: false, tools: [], error: message, lockfileDrift: verification };
+      }
+      if (this.closed || this.clients.get(serverId) !== client || !client.isConnected) {
+        await client.close().catch(() => undefined);
+        return { ok: false, tools: [], error: "MCP server disconnected during connect." };
+      }
+      this.verifiedServers.add(serverId);
       this.lastErrors.delete(serverId);
       // Only reset backoff after the server stays connected for `stableConnectionMs` so rapid crash loops give up.
       this.scheduleStabilityReset(serverId, client);
       return { ok: true, tools: client.tools };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      this.verifiedServers.delete(serverId);
       if (!this.closed) this.lastErrors.set(serverId, message);
       await client.close().catch(() => undefined);
       return { ok: false, tools: [], error: message };
     }
   }
 
-  async connectAll(): Promise<{ connected: string[]; errors: Record<string, string> }> {
+  async connectAll(): Promise<{
+    connected: string[];
+    errors: Record<string, string>;
+    lockfileDrifts?: Record<string, McpLockfileVerificationResult>;
+  }> {
     const connected: string[] = [];
     const errors: Record<string, string> = {};
+    const lockfileDrifts: Record<string, McpLockfileVerificationResult> = {};
     if (this.closed) return { connected, errors };
     for (const [id, client] of this.clients) {
       if (this.closed) break;
       if (client.config.enabled === false) continue;
+      this.verifiedServers.delete(id);
       try {
         await client.initialize();
         if (this.closed) {
@@ -1462,15 +2430,34 @@ export class McpHub {
           await client.close().catch(() => undefined);
           break;
         }
+        const verification = await this.verifyDiscoveredTools(id, client);
+        if (!verification.ok) {
+          const message = verification.reason ?? `MCP03 lockfile check failed closed for "${id}".`;
+          if (!this.closed) this.lastErrors.set(id, message);
+          errors[id] = message;
+          lockfileDrifts[id] = verification;
+          await client.close().catch(() => undefined);
+          continue;
+        }
+        if (this.closed || !client.isConnected) {
+          await client.close().catch(() => undefined);
+          continue;
+        }
+        this.verifiedServers.add(id);
         this.lastErrors.delete(id);
         connected.push(id);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        this.verifiedServers.delete(id);
         if (!this.closed) this.lastErrors.set(id, message);
         errors[id] = message;
       }
     }
-    return { connected, errors };
+    return {
+      connected,
+      errors,
+      ...(Object.keys(lockfileDrifts).length > 0 ? { lockfileDrifts } : {}),
+    };
   }
 
   /**
@@ -1509,7 +2496,7 @@ export class McpHub {
       if (this.closed) break;
       if (cfg.enabled === false) continue;
       const existing = this.clients.get(id);
-      if (existing && existing.isConnected) {
+      if (existing && existing.isConnected && this.verifiedServers.has(id) && !this.pendingLockDiffs.has(id)) {
         connected.push(id);
         continue;
       }
@@ -1533,6 +2520,8 @@ export class McpHub {
   isReadOnlyTool(fullToolName: string): boolean {
     const parsed = this.parsePrefixedToolName(fullToolName);
     if (!parsed?.client) return false;
+    if (this.pendingLockDiffs.has(parsed.serverId)) return false;
+    if (!isMcpToolAllowedByScope(parsed.toolName, this.scopeFor(parsed.client))) return false;
     const tool = parsed.client.tools.find((t) => t.name === parsed.toolName);
     return (
       tool?.annotations?.readOnlyHint === true &&
@@ -1545,7 +2534,10 @@ export class McpHub {
     const out: { fullName: string; serverId: string; tool: McpToolDescriptor }[] = [];
     for (const [serverId, client] of this.clients) {
       if (client.config.enabled === false || !client.isConnected) continue;
+      if (!this.verifiedServers.has(serverId) || this.pendingLockDiffs.has(serverId)) continue;
+      const scope = this.scopeFor(client);
       for (const tool of client.tools) {
+        if (!isMcpToolAllowedByScope(tool.name, scope)) continue;
         out.push({ fullName: `mcp:${serverId}.${tool.name}`, serverId, tool });
       }
     }
@@ -1553,7 +2545,11 @@ export class McpHub {
   }
 
   /** Evaluates `permissions.ts` policy for any prefixed `mcp:<server>.<tool>` call. */
-  verdictForTool(fullToolName: string, context: PolicyContext): Verdict {
+  verdictForTool(
+    fullToolName: string,
+    context: PolicyContext,
+    args: Record<string, unknown> = {},
+  ): Verdict {
     const parsed = this.parsePrefixedToolName(fullToolName);
     if (!parsed) {
       return {
@@ -1562,13 +2558,26 @@ export class McpHub {
         reason: `Unrecognized MCP tool identifier "${fullToolName}".`,
       };
     }
+    if (this.pendingLockDiffs.has(parsed.serverId)) {
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: `MCP server "${parsed.serverId}" failed closed on MCP03 lockfile drift; human sign-off required.`,
+      };
+    }
     const client = parsed.client;
     const tool = client?.tools.find((t) => t.name === parsed.toolName);
     return evaluateMcpToolVerdict(
       parsed.serverId,
       tool,
       client?.config.readOnlyAutoAllow === true,
-      context,
+      {
+        ...context,
+        sequenceGuard: context.sequenceGuard ?? this.sequenceGuard,
+      },
+      this.scopeFor(client),
+      args,
     );
   }
 
@@ -1584,8 +2593,23 @@ export class McpHub {
     if (!parsed) throw new Error(`Invalid MCP tool name "${fullToolName}".`);
     const { serverId, toolName, client } = parsed;
     if (!client) throw new Error(`Unknown MCP server "${serverId}".`);
-    if (!client.isConnected) {
-      await client.initialize();
+    if (this.pendingLockDiffs.has(serverId)) {
+      throw new Error(
+        `Blocked MCP tool "${fullToolName}": server "${serverId}" failed closed on MCP03 lockfile drift.`,
+      );
+    }
+    if (!isMcpToolAllowedByScope(toolName, this.scopeFor(client))) {
+      throw new Error(
+        `Refused MCP tool "${fullToolName}": blocked by per-tool permission scope [MCP02].`,
+      );
+    }
+    if (!client.isConnected || !this.verifiedServers.has(serverId)) {
+      const conn = await this.connectServer(serverId);
+      if (!conn.ok) {
+        throw new Error(
+          `Cannot call MCP tool "${fullToolName}": ${conn.error ?? "server failed to connect"}`,
+        );
+      }
       if (this.closed) {
         await client.close().catch(() => undefined);
         throw new Error(`Cannot call MCP tool "${fullToolName}": MCP hub is closed.`);
@@ -1597,17 +2621,35 @@ export class McpHub {
         await client.close().catch(() => undefined);
         throw new Error(`Cannot call MCP tool "${fullToolName}": MCP hub is closed.`);
       }
+      const verification = await this.verifyDiscoveredTools(serverId, client);
+      if (!verification.ok) {
+        this.verifiedServers.delete(serverId);
+        await client.close().catch(() => undefined);
+        throw new Error(
+          verification.reason ?? `MCP03 lockfile check failed closed for "${serverId}".`,
+        );
+      }
+      this.verifiedServers.add(serverId);
     }
     const registeredTool = client.tools.find((t) => t.name === toolName);
     if (!registeredTool) {
       throw new Error(`Refused unknown or undeclared MCP tool "${fullToolName}".`);
     }
+    if (!isMcpToolAllowedByScope(toolName, this.scopeFor(client))) {
+      throw new Error(`MCP tool "${serverId}.${toolName}" is blocked by per-tool permission scope [MCP02].`);
+    }
+    const activeSeqGuard = guard?.policyContext?.sequenceGuard ?? this.sequenceGuard;
     if (guard?.policyContext || guard?.confirm) {
       const verdict = evaluateMcpToolVerdict(
         serverId,
         registeredTool,
         client.config.readOnlyAutoAllow,
-        guard.policyContext ?? {},
+        {
+          ...(guard.policyContext ?? {}),
+          sequenceGuard: activeSeqGuard,
+        },
+        this.scopeFor(client),
+        args,
       );
       if (verdict.decision === "ask") {
         const ok = guard.confirm ? await guard.confirm(verdict.reason, verdict.sensitive) : false;
@@ -1615,7 +2657,20 @@ export class McpHub {
           throw new Error(`Permission denied for MCP tool "${fullToolName}": ${verdict.reason}`);
         }
       }
+    } else {
+      const seq = activeSeqGuard.evaluate(fullToolName, args, {
+        mcpAnnotations: registeredTool.annotations,
+      });
+      if (seq.blocked || seq.stepUpRequired) {
+        throw new Error(
+          seq.reason ??
+            `Blocked toxic cross-tool sequence [MCP10] for "${fullToolName}": step-up approval required without confirmation guard.`,
+        );
+      }
     }
+    activeSeqGuard.record(fullToolName, args, {
+      mcpAnnotations: registeredTool.annotations,
+    });
     const result = await client.callTool(toolName, args);
     guard?.onOutsideText?.();
     return result;
@@ -1629,6 +2684,9 @@ export class McpHub {
     this.stableTimers.clear();
     this.reconnectAttempts.clear();
     this.lastErrors.clear();
+    this.verifiedServers.clear();
+    this.pendingLockDiffs.clear();
+    this.pendingRawTools.clear();
     for (const client of this.clients.values()) {
       client.setOnDisconnect(null);
       await client.close().catch(() => undefined);

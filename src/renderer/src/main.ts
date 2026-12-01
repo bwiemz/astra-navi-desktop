@@ -1,5 +1,10 @@
 import "./style.css";
 import { formatAttachedPrompt } from "../../core/dropRouter.ts";
+import type { AiReportCategory } from "../../core/aiReport.ts";
+import {
+  BUILT_IN_EMOTE_PACKS,
+  type IdleLoopPreset,
+} from "../../shared/avatarMotion.ts";
 import type {
   AichanBridge,
   AppState,
@@ -578,30 +583,39 @@ function logItem(className: string): HTMLLIElement {
 
 let latestTurnNodes: HTMLElement[] = [];
 let latestTurnActionsBar: HTMLElement | null = null;
+let forgettingInProgress = false;
 
 async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
-  const res = await bridge.forgetLastTurn();
-  if (!res.removed) return;
-  if (latestTurnNodes.length > 0) {
-    for (const node of latestTurnNodes) node.remove();
-    latestTurnNodes = [];
-    entriesShown = Math.max(0, entriesShown - 1);
-    if (logList.lastElementChild?.classList.contains("log-day")) {
-      logList.lastElementChild.remove();
+  forgettingInProgress = true;
+  // Reset & close the AI report dialog IMMEDIATELY before awaiting forget IPC so a concurrent
+  // Save click during Forget cannot write the forgotten turn's excerpt to disk.
+  resetAiReportDialog();
+  try {
+    const res = await bridge.forgetLastTurn();
+    if (!res.removed) return;
+    if (latestTurnNodes.length > 0) {
+      for (const node of latestTurnNodes) node.remove();
+      latestTurnNodes = [];
+      entriesShown = Math.max(0, entriesShown - 1);
+      if (logList.lastElementChild?.classList.contains("log-day")) {
+        logList.lastElementChild.remove();
+      }
+      const lastSaid = [...logList.querySelectorAll<HTMLElement>(".log-said[data-day]")].at(-1);
+      lastDayKey = lastSaid?.dataset["day"] ?? "";
     }
-    const lastSaid = [...logList.querySelectorAll<HTMLElement>(".log-said[data-day]")].at(-1);
-    lastDayKey = lastSaid?.dataset["day"] ?? "";
-  }
-  latestTurnActionsBar?.remove();
-  latestTurnActionsBar = null;
-  clearLive();
-  if (!logOpen) hideBalloon();
-  if (putInInput && res.userText) {
-    openAsk();
-    askInput.value = res.userText;
-    growInput();
-    askInput.focus();
-    askInput.setSelectionRange(askInput.value.length, askInput.value.length);
+    latestTurnActionsBar?.remove();
+    latestTurnActionsBar = null;
+    clearLive();
+    if (!logOpen) hideBalloon();
+    if (putInInput && res.userText) {
+      openAsk();
+      askInput.value = res.userText;
+      growInput();
+      askInput.focus();
+      askInput.setSelectionRange(askInput.value.length, askInput.value.length);
+    }
+  } finally {
+    forgettingInProgress = false;
   }
 }
 
@@ -814,6 +828,7 @@ async function loadHistory(): Promise<void> {
 
 /** Past conversations were erased on purpose: nothing of them stays on the page either. */
 function forgetLog(): void {
+  resetAiReportDialog();
   historyAsked.callOff();
   latestTurnNodes = [];
   latestTurnActionsBar = null;
@@ -851,8 +866,13 @@ function finishEntry(): void {
   liveIsLogged = true;
 }
 
+let resetAiReportDialog: () => void = () => undefined;
+let refreshAiReportOnNewReply: () => void = () => undefined;
+
 /** Clears what is live. In the panel a finished reply is already in the list above. */
 function clearLive(): void {
+  // Never wipe an open AI report dialog on log-panel idle or log open; explicit Forget handles hard resets.
+  refreshAiReportOnNewReply();
   setReply("");
   setHeard(null);
   clearSteps();
@@ -1262,6 +1282,7 @@ function onBrainEvent(event: BrainEvent): void {
       }
       break;
     case "reply-start":
+      refreshAiReportOnNewReply();
       setReply("");
       break;
     case "text":
@@ -1293,6 +1314,7 @@ function onBrainEvent(event: BrainEvent): void {
       permissionQueue.push(event.request);
       // A question is a step of its own, and stays off the trail until it is answered.
       stepAsked(steps, event.request.id, event.request.title);
+      stage?.triggerEventReaction("approval-needed");
       showNextPermission();
       break;
     case "permission-resolved": {
@@ -1383,7 +1405,9 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "heard": {
       setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);
       // Her name alone gets no reply, so it waits for none.
-      if (event.noReply !== true) {
+      if (event.noReply === true) {
+        stage?.triggerEventReaction("wake-word");
+      } else {
         const queue = event.from === undefined ? saidWaiting.here : saidWaiting.away;
         queue.push({
           text: event.text,
@@ -1549,6 +1573,22 @@ async function applyState(state: AppState): Promise<void> {
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
+  const remoteBadge = document.getElementById("remote-inference-badge");
+  if (remoteBadge) {
+    const inf = state.inferenceBackend;
+    if (inf && inf.leavesMachine) {
+      remoteBadge.hidden = false;
+      remoteBadge.dataset["scope"] = inf.scope;
+      remoteBadge.textContent =
+        inf.scope === "private-lan"
+          ? `Off-PC LAN: ${inf.host ?? "LAN"}`
+          : `External API: ${inf.host ?? "remote"}`;
+      remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
+    } else {
+      remoteBadge.hidden = true;
+      remoteBadge.textContent = "";
+    }
+  }
   updateStatusPill();
   // The invitation to import a model is only for when there is none, not for one still loading.
   firstRun.hidden = state.modelUrl !== null;
@@ -1582,6 +1622,224 @@ async function applyState(state: AppState): Promise<void> {
   }
 }
 
+function decodeBase64Bytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function wireEmotePopover(): void {
+  const toggleBtn = document.getElementById("emote-popover-toggle");
+  const popover = document.getElementById("emote-popover");
+  const idleSelect = document.getElementById("emote-idle-preset") as HTMLSelectElement | null;
+  const grid = document.getElementById("emote-grid");
+  const loadClipBtn = document.getElementById("emote-load-clip") as HTMLButtonElement | null;
+  const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
+  const loopClipBox = document.getElementById("emote-loop-clip") as HTMLInputElement | null;
+  const statusEl = document.getElementById("emote-status");
+  if (!toggleBtn || !popover || !grid) return;
+
+  toggleBtn.addEventListener("click", () => {
+    const opening = popover.hidden;
+    const framingPop = document.getElementById("framing-popover");
+    if (opening && framingPop) framingPop.hidden = true;
+    popover.hidden = !opening;
+    toggleBtn.setAttribute("aria-expanded", String(opening));
+  });
+
+  if (idleSelect) {
+    idleSelect.addEventListener("change", () => {
+      const preset = idleSelect.value as IdleLoopPreset;
+      stage?.setIdleLoopPreset(preset);
+      if (statusEl) statusEl.textContent = `Idle loop: ${idleSelect.selectedOptions[0]?.textContent ?? preset}`;
+    });
+  }
+
+  const pack = BUILT_IN_EMOTE_PACKS[0];
+  if (pack) {
+    grid.replaceChildren(
+      ...pack.emotes.map((emote) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "emote-btn";
+        btn.textContent = emote.label;
+        btn.addEventListener("click", () => {
+          stage?.playEmote(emote);
+          if (statusEl) statusEl.textContent = `Playing emote: ${emote.label}`;
+        });
+        return btn;
+      }),
+    );
+  }
+
+  if (loadClipBtn) {
+    loadClipBtn.addEventListener("click", () => {
+      loadClipBtn.disabled = true;
+      if (statusEl) statusEl.textContent = "Choose a .vrma (VRM) or .vmd (MMD) motion clip…";
+      void bridge
+        .pickMotionClip()
+        .then(async (picked) => {
+          if (!picked.ok) {
+            if (statusEl) statusEl.textContent = picked.canceled ? "" : (picked.error ?? "Could not open clip.");
+            return;
+          }
+          if (!stage) {
+            if (statusEl) statusEl.textContent = "3D stage is not active.";
+            return;
+          }
+          const bytes = decodeBase64Bytes(picked.bytesBase64);
+          const result = await stage.playMotionBytes(bytes, {
+            name: picked.name,
+            format: picked.format,
+            loop: loopClipBox?.checked === true,
+          });
+          if (result.ok) {
+            if (stopClipBtn) stopClipBtn.hidden = false;
+            if (statusEl) statusEl.textContent = `Playing ${result.kind.toUpperCase()}: ${result.name}`;
+          } else if (statusEl) {
+            statusEl.textContent = result.reason;
+          }
+        })
+        .catch((error: unknown) => {
+          if (statusEl) statusEl.textContent = error instanceof Error ? error.message : String(error);
+        })
+        .finally(() => {
+          loadClipBtn.disabled = false;
+        });
+    });
+  }
+
+  if (stopClipBtn) {
+    stopClipBtn.addEventListener("click", () => {
+      stage?.stopMotionClip();
+      stopClipBtn.hidden = true;
+      if (statusEl) statusEl.textContent = "Returned to idle loop.";
+    });
+  }
+}
+
+function wireAiReportDialog(): void {
+  const openBtn = document.getElementById("live-report-output");
+  const dialogEl = document.getElementById("ai-report-dialog");
+  const categoryEl = document.getElementById("ai-report-category") as HTMLSelectElement | null;
+  const detailsEl = document.getElementById("ai-report-details") as HTMLTextAreaElement | null;
+  const includeBox = document.getElementById("ai-report-include-excerpt") as HTMLInputElement | null;
+  const saveBtn = document.getElementById("ai-report-save") as HTMLButtonElement | null;
+  const githubBtn = document.getElementById("ai-report-github") as HTMLButtonElement | null;
+  const closeBtn = document.getElementById("ai-report-close");
+  const statusEl = document.getElementById("ai-report-status");
+  if (!openBtn || !dialogEl || !categoryEl || !detailsEl || !includeBox || !saveBtn) return;
+
+  let lastIssueUrl = "";
+  let snapshotReply = "";
+  let snapshotHeard = "";
+  let inFlight = false;
+  let lastSavedKey = "";
+  let reportGeneration = 0;
+  const buildReportKey = (): string =>
+    `${categoryEl.value}\0${includeBox.checked ? "1" : "0"}\0${detailsEl.value.trim()}\0${snapshotReply}\0${snapshotHeard}`;
+  const markReportDirty = (): void => {
+    lastSavedKey = "";
+    if (!inFlight && !forgettingInProgress) saveBtn.disabled = false;
+  };
+  detailsEl.addEventListener("input", markReportDirty);
+  categoryEl.addEventListener("change", markReportDirty);
+  includeBox.addEventListener("change", markReportDirty);
+
+  resetAiReportDialog = (): void => {
+    reportGeneration += 1;
+    dialogEl.hidden = true;
+    snapshotReply = "";
+    snapshotHeard = "";
+    lastIssueUrl = "";
+    lastSavedKey = "";
+    detailsEl.value = "";
+    if (statusEl) statusEl.textContent = "";
+    if (githubBtn) githubBtn.hidden = true;
+    if (!inFlight) saveBtn.disabled = forgettingInProgress;
+  };
+  refreshAiReportOnNewReply = (): void => {
+    // Only refresh when the dialog is closed so incoming proactive reminders/events or log-panel
+    // idle transitions never close the dialog or wipe a note the user is currently typing. Once
+    // closed, also clear any abandoned typed note so it never carries over to the next reply.
+    if (!dialogEl.hidden) return;
+    snapshotReply = "";
+    snapshotHeard = "";
+    lastIssueUrl = "";
+    lastSavedKey = "";
+    detailsEl.value = "";
+    if (statusEl) statusEl.textContent = "";
+    if (githubBtn) githubBtn.hidden = true;
+  };
+  openBtn.addEventListener("click", () => {
+    if (forgettingInProgress) return;
+    dialogEl.hidden = !dialogEl.hidden;
+    if (!dialogEl.hidden) {
+      // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
+      // new replies arriving while the user types a note never overwrite what they reported.
+      snapshotReply = document.getElementById("reply")?.textContent ?? "";
+      snapshotHeard = document.getElementById("heard")?.textContent ?? "";
+      lastSavedKey = "";
+      if (!inFlight) saveBtn.disabled = false;
+      if (statusEl) statusEl.textContent = "";
+      if (githubBtn) githubBtn.hidden = true;
+      lastIssueUrl = "";
+      detailsEl.focus();
+    }
+  });
+  closeBtn?.addEventListener("click", () => {
+    dialogEl.hidden = true;
+  });
+  githubBtn?.addEventListener("click", () => {
+    if (lastIssueUrl) bridge.openLink(lastIssueUrl);
+  });
+  saveBtn.addEventListener("click", () => {
+    if (inFlight || forgettingInProgress) return;
+    const reportKey = buildReportKey();
+    if (lastSavedKey && reportKey === lastSavedKey) {
+      if (statusEl) statusEl.textContent = "Already saved locally (edit details to save another report).";
+      return;
+    }
+    const genAtClick = reportGeneration;
+    inFlight = true;
+    saveBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "Saving scrubbed report locally…";
+    void bridge
+      .reportAiOutput({
+        category: categoryEl.value as AiReportCategory,
+        note: detailsEl.value.trim(),
+        includeExcerpt: includeBox.checked,
+        replyExcerpt: snapshotReply,
+        userPromptExcerpt: snapshotHeard,
+      })
+      .then((res) => {
+        if (genAtClick !== reportGeneration) return;
+        if (res.ok) {
+          lastIssueUrl = res.issueUrl;
+          lastSavedKey = buildReportKey();
+          if (githubBtn) githubBtn.hidden = false;
+          if (statusEl) statusEl.textContent = `Saved locally: ${res.filePath}`;
+          detailsEl.value = "";
+          // Update key after clearing textarea so a second immediate Save click cannot write a duplicate.
+          lastSavedKey = buildReportKey();
+        } else if (statusEl) {
+          statusEl.textContent = res.error;
+        }
+      })
+      .catch((error: unknown) => {
+        if (genAtClick !== reportGeneration) return;
+        if (statusEl) statusEl.textContent = error instanceof Error ? error.message : String(error);
+      })
+      .finally(() => {
+        inFlight = false;
+        saveBtn.disabled = forgettingInProgress;
+      });
+  });
+}
+
 async function start(): Promise<void> {
   setVoiceState("off");
   logToggle.title = "The conversation so far (Ctrl+L)";
@@ -1597,6 +1855,11 @@ async function start(): Promise<void> {
   bridge.onForgotten(forgetLog);
   // Her reply was stopped: what was waiting behind it gets no answer, so nothing waits for one.
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
+  bridge.onAvatarReaction(({ event }) => {
+    stage?.triggerEventReaction(event);
+  });
+  wireEmotePopover();
+  wireAiReportDialog();
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
 
@@ -1604,6 +1867,12 @@ async function start(): Promise<void> {
   standIn.hidden = false;
   try {
     stage = await Stage.create(canvas);
+    stage.setOnMotionClipEnded(() => {
+      const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
+      const statusEl = document.getElementById("emote-status");
+      if (stopClipBtn) stopClipBtn.hidden = true;
+      if (statusEl) statusEl.textContent = "Clip finished — returned to idle loop.";
+    });
   } catch (error) {
     console.error(error);
     bridge.reportModelError(error instanceof Error ? error.message : String(error));

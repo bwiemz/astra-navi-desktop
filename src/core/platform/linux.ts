@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { promisify } from "node:util";
 import sharp from "sharp";
-import { gameOnCard } from "../cardWatch.ts";
+import { gameOnCard, readLinuxGpuVram } from "../cardWatch.ts";
 import {
   actOnWindow,
   controlMedia,
@@ -184,25 +184,14 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   readonly gameDetector: PlatformAdapter["gameDetector"] = {
     activeFullscreenGame: () => gameOnCard(),
     gpuVramStatus: async () => {
-      try {
-        const { stdout } = await execFileAsync(
-          "nvidia-smi",
-          ["--query-gpu=memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
-          { timeout: 3_000, encoding: "utf8" },
-        );
-        const line = stdout.trim().split(/\r?\n/)[0] ?? "";
-        const [totalMb, freeMb, utilPct] = line.split(",").map((s) => Number(s.trim()));
-        if (totalMb === undefined || !Number.isFinite(totalMb) || totalMb <= 0) return null;
-        const MIB = 1024 * 1024;
-        return {
-          totalBytes: Math.round(totalMb * MIB),
-          freeBytes: Math.round((Number.isFinite(freeMb) ? (freeMb ?? 0) : 0) * MIB),
-          ...(utilPct !== undefined && Number.isFinite(utilPct) ? { utilizationPercent: utilPct } : {}),
-          source: "nvml",
-        };
-      } catch {
-        return null;
-      }
+      const snap = await readLinuxGpuVram();
+      if (!snap || snap.totalVramBytes <= 0) return null;
+      return {
+        totalBytes: snap.totalVramBytes,
+        freeBytes: snap.freeVramBytes,
+        ...(snap.utilizationPercent !== null ? { utilizationPercent: snap.utilizationPercent } : {}),
+        source: snap.source,
+      };
     },
   };
 }

@@ -8,6 +8,7 @@ import type { Reach } from "../core/reach.ts";
 import type { VoiceBackend } from "../core/voice/backend.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import { LightVoice } from "../core/voice/lightVoice.ts";
+import type { WorkbenchTab } from "../shared/workbench.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 
 /**
@@ -58,6 +59,7 @@ export interface TrayDeps {
   nameRequired(): boolean;
   showWindow(focusInput: boolean): void;
   openSettings(): void;
+  openWorkbench?: (tab?: WorkbenchTab) => void;
   sendToWindow(channel: string, payload?: unknown): void;
   chooseBrain(choice: string): void;
   chooseLanguage(language: LanguageCode): void;
@@ -113,6 +115,9 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
       Menu.buildFromTemplate([
         { label: "Talk to Astra Navi", click: () => deps.showWindow(true) },
         { label: "Settings…", click: deps.openSettings },
+        ...(deps.openWorkbench
+          ? [{ label: "Workbench…", click: () => deps.openWorkbench?.("missions") }]
+          : []),
         {
           label: "Show or hide",
           click: () =>

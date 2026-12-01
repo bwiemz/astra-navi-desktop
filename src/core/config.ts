@@ -5,6 +5,7 @@ import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./age
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
+import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
 const CalendarSchema = z.object({
   name: z
@@ -67,6 +68,19 @@ const ConfigSchema = z.object({
   keepTraces: z.boolean().default(false),
   /** The language she speaks and listens in. */
   language: z.enum(LANGUAGE_CODES).default("en"),
+  /**
+   * Optional OpenAI-compatible inference backend (Ollama, LM Studio, llama-server,
+   * or another workstation on the local network). Built-in local GGUF remains the default.
+   */
+  inference: z
+    .object({
+      provider: z.enum(["local", "openai-compatible"]).default("local"),
+      preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).default("ollama"),
+      baseUrl: z.string().max(300).default(""),
+      model: z.string().max(200).default(""),
+      apiKey: z.string().max(400).default(""),
+    })
+    .prefault({}),
   voice: z
     .object({
       /**
@@ -113,6 +127,12 @@ const ConfigSchema = z.object({
       watch: z.boolean().default(false),
       /** Programs she never reads while watching, besides the built-in list (password managers and the like). */
       watchSkip: z.array(z.string().max(60)).max(30).default([]),
+      /** Prefer local `llama-server` + `mmproj` native multimodal vision over Florence-2 when installed. */
+      nativeVision: z.boolean().default(true),
+      /** Optional explicit path to `llama-server` executable (empty = auto-detect on PATH). */
+      llamaServerPath: z.string().max(300).default(""),
+      /** Optional user-run loopback multimodal server (http://127.0.0.1:<port>) instead of managed spawn. */
+      visionEndpoint: z.string().max(240).default(""),
     })
     .prefault({}),
   hands: z
@@ -233,6 +253,29 @@ const ConfigSchema = z.object({
   noticeShown: z.boolean().default(false),
   /** Optional selected custom character bundle directory name or path. */
   characterBundle: z.string().max(300).nullable().default(null),
+  /** Active character/persona layer (user address, companion identity, traits, imported card or bundle). */
+  character: z
+    .object({
+      /** How the companion addresses the user ("Captain" by default, custom name, or "" for no fixed title). */
+      userAddress: z.string().max(40).default("Captain"),
+      /** Companion display name (empty = default "Astra Navi"). */
+      displayName: z.string().max(40).default(""),
+      /** Optional short greeting style note. */
+      greetingStyle: z.string().max(160).default(""),
+      /** Extra personality traits layered into the persona prompt. */
+      traits: z.array(z.string().max(160)).max(8).default([]),
+      /** True for Astra's classic third-person style ("Astra thinks…"); false for natural first-person ("I"). */
+      speakInThirdPerson: z.boolean().default(true),
+      /** Optional short backstory/bio from an imported persona card or character bundle. */
+      bio: z.string().max(800).default(""),
+      /** Where the active character settings came from. */
+      source: z.enum(["default", "custom", "bundle", "card"]).default("default"),
+      /** Name of the active imported persona card or character bundle. */
+      sourceName: z.string().max(80).default(""),
+      /** One-time migration marker so existing multi-word custom names preserve first-word wake alias once. */
+      wakeAliasMigrated: z.boolean().optional(),
+    })
+    .prefault({}),
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
@@ -305,6 +348,25 @@ const ConfigSchema = z.object({
       stationFederation: z.boolean().default(false),
     })
     .prefault({}),
+  /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
+  wave2: z
+    .object({
+      vaultRoots: z.array(z.string().max(400)).max(16).default([]),
+      lanPeers: z
+        .array(
+          z.object({
+            id: z.string().regex(/^[a-zA-Z0-9._-]{2,64}$/),
+            label: z.string().min(1).max(80),
+            endpoint: z.string().max(240),
+            publicKeyPem: z.string().max(2048),
+            pairedAt: z.string(),
+          }),
+        )
+        .max(24)
+        .default([]),
+      enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/)).max(32).default([]),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -326,12 +388,50 @@ export class ConfigStore {
       // A file written by an older version may be readable by other accounts.
       await chmod(this.file, 0o600).catch(() => undefined);
       const parsed = ConfigSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) this.current = parsed.data;
-      else console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
+      if (parsed.success) {
+        this.current = parsed.data;
+        // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
+        // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
+        // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
+        // `wakeAliasMigrated: true`. Once migrated, user-configured aliases are NEVER rewritten on load.
+        if (this.current.character.wakeAliasMigrated !== true) {
+          const cleanedExisting = sanitizeLegacyWakeAliases(this.current.voice.otherNames);
+          const aliasesCleaned =
+            cleanedExisting.length !== this.current.voice.otherNames.length ||
+            cleanedExisting.some((v, idx) => v !== this.current.voice.otherNames[idx]);
+          const legacyFirst = extractSafeLegacyFirstWordAlias(this.current.character.displayName);
+          const hasAlready =
+            legacyFirst !== null &&
+            cleanedExisting.some((name) => name.trim().toLowerCase() === legacyFirst.toLowerCase());
+          const nextOtherNames =
+            legacyFirst !== null && !hasAlready && cleanedExisting.length < 5
+              ? [...cleanedExisting, legacyFirst]
+              : cleanedExisting;
+          const voiceChanged =
+            aliasesCleaned || nextOtherNames.length !== cleanedExisting.length;
+          await this.update({
+            ...(voiceChanged
+              ? { voice: { ...this.current.voice, otherNames: nextOtherNames } }
+              : {}),
+            character: { ...this.current.character, wakeAliasMigrated: true },
+          });
+        }
+      } else {
+        console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
+        this.current = {
+          ...this.current,
+          character: { ...this.current.character, wakeAliasMigrated: true },
+        };
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn(`[config] could not read ${this.file}:`, error);
       }
+      // Fresh install or unreadable config: mark migration complete in memory so it never spuriously re-runs.
+      this.current = {
+        ...this.current,
+        character: { ...this.current.character, wakeAliasMigrated: true },
+      };
     }
     return this.current;
   }
