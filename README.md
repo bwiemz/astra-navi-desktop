@@ -1,14 +1,15 @@
 # Astra Navi Desktop
 
-A local-first desktop companion who lives on your screen and acts as your PC's own AI navigator. She talks with you by text or voice, remembers and learns, looks things up, sees your screen or desk when asked, works your desktop (windows, music, volume, clipboard), manages reminders/missions/agendas, runs research in the background while you carry on, connects safely to local MCP tools, and keeps an inspectable record of everything she does.
+A local-first, daemon-backed personal AI runtime and 3D desktop companion that works across your devices. She runs as a unified headless background service (`AstraDaemon`) with an optional 3D Electron companion stage, a first-class terminal CLI (`astra`), and paired Android/iOS mobile stations — talking with you by text or interruptible voice, remembering events in encrypted user-owned memory, seeing and acting through structured OS/MCP/accessibility routes first, turning successful runs into zero-AI replayable scripts, and gating every side effect outside the model.
 
-Everything runs on your own computer. There is no account to create, no subscription, and no required cloud API key. The language model, speech recognition, neural TTS (`Kokoro-82M` ONNX), embeddings, and local voices run directly on your hardware.
+Everything runs on your own computer by default. There is no account to create, no subscription, and no required cloud API key. Local language models (`node-llama-cpp` GGUF, MLX, loopback `llama-server`), speech recognition (`Moonshine`/`Whisper`), neural TTS (`Kokoro-82M` ONNX), embeddings, and vision run directly on your hardware — and when you opt in to cloud models (Claude, GPT, Gemini, or OpenAI-compatible servers) per task, fail-closed data routing rules (`~/finance/**`, credentials, password managers) keep sensitive data strictly on your machine.
 
 - **Codebase & Evaluation Suite:** Open-source under the **[MIT License](LICENSE)** ([`bwiemz/astra-navi-desktop`](https://github.com/bwiemz/astra-navi-desktop))
-- **Security Architecture & Audits:** Documented in **[SECURITY.md](SECURITY.md)** (`npm run eval -- --fuzz`, `npm run eval -- --audit`, and `tests/securityBoundariesAudit.test.ts`)
-- **Benchmarks & GPU Verification:** Live RTX PRO 4500 Blackwell 4B/9B/27B evals, grammar-guarded `Qwen3.5-9B` run (`85%` overall), prompt budgets, routing coverage, rolling catalog matrix, and empirical LoRA distillation results in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**
-- **Default 3D Character & BYO VRM / MMD:** Ships with compiled **Astra Navi** (`assets/models/ai-navigator/`, All-Rights-Reserved bundled-app asset license), native **VRM 1.0** (`VRMC_springBone` + blendshapes), and encrypted **MMD `.pmx`** bundle support — see **[NOTICE.md](NOTICE.md)**
-- **Cross-Platform Architecture:** Built behind a strict `PlatformAdapter` boundary (`src/core/platform/adapter.ts`) with verified Linux (KDE Plasma Wayland + Rust `linux-hands`) support, Windows `WinHands` NativeAOT backends, and experimental macOS/iOS preview stubs — see **[CONTRIBUTING.md](CONTRIBUTING.md)**
+- **Architecture & Open Ecosystem Specs:** Full 8-pillar design in **[docs/ARCHITECTURE_UPGRADE_PLAN.md](docs/ARCHITECTURE_UPGRADE_PLAN.md)**, protocol/security spec in **[docs/OPEN_SPEC.md](docs/OPEN_SPEC.md)**, and local REST/SSE OpenAPI 3.1 contract in **[docs/api/openapi.yaml](docs/api/openapi.yaml)**
+- **Security Architecture & Audits:** Documented in **[SECURITY.md](SECURITY.md)** (`npm run eval -- --fuzz`, `npm run eval -- --audit`, `npm run test:e2e`, and `tests/securityBoundariesAudit.test.ts`)
+- **Benchmarks & GPU Verification:** Live RTX PRO 4500 Blackwell 212-case 4B/9B/27B evals (up to **`95.7%`** overall on 27B and **`89.5%`** on 4B, **`100%` Nothing Leaked**), prompt budgets, routing coverage, rolling catalog verification, and cross-platform live VM validation in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**
+- **Default 3D Character & BYO VRM / MMD / 2D Rigs:** Ships with compiled **Astra Navi** (`assets/models/ai-navigator/`, All-Rights-Reserved bundled-app asset license), native **VRM 1.0** (`VRMC_springBone` + blendshapes + `.vrma`), encrypted **MMD `.pmx`/`.vmd`** bundles, and MIT **Layered Sprite 2D Rigs** — see **[NOTICE.md](NOTICE.md)**
+- **Cross-Platform Runtime:** Built behind [`PlatformAdapter`](src/core/platform/adapter.ts) + headless [`AstraDaemon`](src/daemon/runtime.ts) across Linux (X11 & Wayland), Windows 11, macOS, Android, and iOS — see **[CONTRIBUTING.md](CONTRIBUTING.md)**
 
 ---
 
@@ -16,23 +17,28 @@ Everything runs on your own computer. There is no account to create, no subscrip
 
 | Platform / Feature | Status | Notes |
 | --- | --- | --- |
-| **Linux x86_64** (KDE Plasma Wayland; GNOME/Hyprland/X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target, native Rust `linux-hands` binary (`hands/linux-hands-native/`), unpacked `AppImage`/`.deb`/Flatpak resource layout verified |
-| **Windows 11 64-bit** | **CI Built (Clean VM Recommended Pre-Launch)** | `.NET 9` NativeAOT `win-hands.exe` compiles and smoke-tests in Windows CI; clean blank Windows 11 VM & physical DX/Vulkan VRAM-yield check (`scripts/verify-clean-windows.ps1`) remains in launch checklist |
-| **Android Station Companion** (`phone-app/`) | **Compiled & Hardened (LAN Handset Test Pending)** | `app.astranavi.station` APK compiles/signs locally and in CI with QR + NSD mDNS discovery and full 64-hex HTTPS cert pinning |
-| **macOS / Apple Silicon MLX & iOS App** (`macos.ts`, `mlxEngine.ts`, `ios-app/`) | **Preview / Post-Launch** | Adapter architecture and Swift sources exist in-tree; **not yet compiled or run on physical Apple hardware** |
-| **Steam Workshop Live Sync** (`src/core/workshop.ts`) | **Preview / Post-Launch** | Local Workshop VDF scanner and Ed25519 HTTPS catalogs are tested offline; **live Steamworks AppID integration awaits Store AppID** |
+| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` sandboxing; **`187/187`** unit suites (`2,880/2,880`) and **`49/49`** E2E suites (`487/487`) passing |
+| **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, Named Pipe IPC, zero-dependency pure-Node RFC 5280 TLS certs (no `openssl.exe` required), live Microsoft VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, `500/500` fuzz gate, `0` audit issues |
+| **macOS (`darwin`, Tahoe 26.3)** | **Verified Live (VM); Physical Apple Silicon MLX Pending** | Verified live on macOS Tahoe 26.3 (`Darwin 25.3.0`): `launchd` plist, live APFS `cp -c` clone snapshots + undo, `/private/etc` + SIP root symlink hardening, `UNIX_PATH_MAX` socket normalization, `worker_threads` `--permission` sandbox, `500/500` fuzz gate, `125/128` E2E subset (3 Linux-only `bwrap`/`hands.py` tests excluded). Physical Apple Silicon MLX GPU benchmarking awaits Apple Silicon hardware |
+| **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning, `BiometricPrompt` signed approval tokens, scoped `CAMERA` borrow, `AlertPollerService` (`ACCESS_NETWORK_STATE`), and offline outbox; verified live on Android 11 VM & Android 15 (API 35) emulator |
+| **iOS Station PWA & SwiftUI Wrapper** (`ios-app/`) | **PWA Live / SwiftUI Sources Ready (Xcode Build Pending)** | Installable HTTPS PWA works on iOS Safari today; native SwiftUI wrapper (`ios-app/Sources/`, incl. `ApprovalTokenSigner`, `CameraBorrowBridge`, `OfflineOutboxQueue`, `AstraAppIntents`) requires macOS + Xcode 15+ to compile and test on physical iOS/watchOS devices |
+| **Steam Workshop Live Sync** (`src/core/workshop.ts`, `workshopPack.ts`) | **Preview / Post-Launch** | Local Workshop VDF scanner, data-only pack auditor, and Ed25519 HTTPS catalogs are tested offline; live Steamworks AppID integration awaits Store AppID |
 
 ---
 
 ## What You Need
 
-- **Linux with KDE Plasma on Wayland** (other Linux desktops run as an ordinary window with fallback positioning) or **Windows 11 64-bit**.
+- **Linux** (Wayland or X11), **Windows 11 64-bit**, or **macOS** (with **Android** and **iOS** companions on your LAN).
 - **Node.js 24 or newer.**
-- **A graphics card helps a lot.** With ~7 GB of VRAM, the 9B Standard brain answers in `< 2 s`; on 24–32 GB cards, the 27B Large brain fits cleanly. Without a discrete GPU, Astra still runs on CPU in Small mode (more slowly).
-- **Disk space:** 2.8 to 17 GB for the language brain you choose, plus ~0.5 GB for speech recognition (`Moonshine`/`Whisper`), `Kokoro-82M` ONNX TTS, and embeddings. Optional designed Python `Qwen3-TTS` voices add ~8.5 GB.
-- **3D Character (`Astra Navi` included, or BYO VRM 1.0 / MMD):** An original chibi navigator (`95` bones, Foot/Toe IK, twist bones, `30` articulated finger bones, hair/skirt physics, `25` morphs) is bundled out of the box alongside three core synthetic voices (`aria`, `bright`, `perky`) and free reference plugins (`plugins/`). Paid Supporter Edition builds overlay extra palette variants, 7 extra voices, and storefront packages from the private `bwiemz/astra-navi-supporter` overlay repo during CI release builds. You can import custom `.vrm` or `.pmx` models locally at any time — subject to each model's license terms.
+- **A graphics card helps a lot.** With ~7 GB of VRAM, the 9B Standard brain answers in `~2 s`; on 24–32 GB cards, the 27B Large brain fits cleanly. Without a discrete GPU, Astra runs on CPU in Small mode, or connects to an optional local/LAN OpenAI-compatible server (Ollama, LM Studio, `llama-server`) or user-configured cloud provider per task.
+- **Disk space:** 2.8 to 17 GB for the local language brain you choose, plus ~0.5 GB for speech recognition (`Moonshine`/`Whisper`), `Kokoro-82M` ONNX TTS, and embeddings. Optional designed Python `Qwen3-TTS` voices add ~8.5 GB.
+- **3D Character (`Astra Navi` included, or BYO VRM 1.0 / MMD / 2D Sprite Rig):** An original chibi navigator (`95` bones, Foot/Toe IK, twist bones, `30` articulated finger bones, hair/skirt physics, `25` morphs) ships out of the box alongside three core synthetic voices (`aria`, `bright`, `perky`) and 7 opt-in reference plugins (`plugins/`). Paid Supporter Edition builds overlay extra palette variants, 7 extra voices, a 2D sprite rig, and storefront packages from the private `bwiemz/astra-navi-supporter` overlay repo during CI release builds without paywalling any runtime, security, memory, or ecosystem feature.
 
-## Set Up & 60-Second Onboarding
+---
+
+## Set Up, Desktop App & First-Class CLI
+
+### Desktop App (60-Second Onboarding)
 
 ```sh
 git clone https://github.com/bwiemz/astra-navi-desktop.git
@@ -43,12 +49,29 @@ npm start
 
 On first launch, Astra opens the **60-Second Setup Wizard** (`src/renderer/settings.html`):
 
-1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM, memory bandwidth, free disk space vs. required size (`modelBundle.ts` / `hardwareTuner.ts` / `models.ts`), and recommends Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers. Model downloads stream live `MB/s` and `ETA`, support `Pause`/`Resume` via `.part` HTTP `Range` requests, and let you minimize to explore Settings, audition voices, or preview/import 3D avatars in parallel.
-2. **Character, Stage & Voice:** Choose language (`en`, `ja`, `zh`), audition zero-Python built-in **ONNX (`Kokoro-82M`)** or optional Designed voices, dock the spatial stage across monitors, adjust per-model camera/lighting framing, or import `.vrm` / `.pmx` avatars via drag-and-drop or the tray.
-3. **Posture Presets & Local Setup Helpers:** Pick a one-click trust posture (**Companion**, **Desktop Helper**, or **Full Ship AI**) or search Settings live (`#settings-search`), toggle hands-free wake word (`"Astra"` / `"Astra Navi"`), and configure optional local helpers (Fast ONNX OCR, Desktop App Launcher, Browser DOM Native Host `app.astranavi.dom_bridge`, and optional Python `Qwen3-TTS`) without needing a terminal.
-4. **Safety & Ready Check:** Runs an instant policy audit (`auditSecurityRules`) confirming default-safe permissions and experimental options remain off.
+1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM (NVML, Linux DRM sysfs, Windows DXGI LUID), memory bandwidth, and free disk space, recommending Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers — or connects to an optional OpenAI-compatible/cloud provider. Model downloads stream `MB/s` and `ETA` with `Pause`/`Resume` via `.part` HTTP `Range` requests.
+2. **Character, Stage & Voice:** Choose language (`en`, `ja`, `zh`), customize character name/address or import Character Card V2/V3 `.png`/`.json` persona cards, audition built-in zero-Python **ONNX (`Kokoro-82M`)** or optional Designed voices, dock the spatial stage across monitors, or drag-and-drop `.vrm`, `.pmx`, `.vrma`, `.vmd`, or 2D sprite rigs.
+3. **Posture Presets & Optional Helpers:** Pick a one-click trust posture (**Companion**, **Desktop Helper**, or **Full Ship AI**), search Settings live (`#settings-search`), toggle hands-free wake word (`"Astra"` / `"Astra Navi"`), and configure optional helpers (Fast ONNX OCR, Browser DOM Native Host `app.astranavi.dom_bridge`, Native Vision Sidecar `mmproj`, MCP servers, and optional Python `Qwen3-TTS`).
+4. **Safety & Ready Check:** Runs an instant static policy audit (`auditSecurityRules`) confirming default-safe permissions and locked local-only routing rules.
 
-### Cross-Platform CLI Setup & Backup Helpers
+### First-Class CLI & Background Service (`astra`)
+
+`AstraDaemon` runs headless with zero Electron dependency and serves both the desktop UI and the `astra` CLI over authenticated local IPC (`0600` Unix socket / Windows Named Pipe + constant-time session token):
+
+```sh
+node src/cli/index.ts daemon start                  # Start headless AstraDaemon in background
+node src/cli/index.ts daemon unit print             # Print systemd --user / launchd / Windows service unit
+node src/cli/index.ts health --json                 # Check daemon & subsystem health
+node src/cli/index.ts chat "Summarize today's notes" --dry-run
+node src/cli/index.ts models list                   # List local & configured cloud providers
+node src/cli/index.ts models bind coding anthropic:claude-sonnet-4-6
+node src/cli/index.ts routing lock-local "~/finance/**"
+node src/cli/index.ts offline on                    # Switch to offline reduced mode + deferred outbox
+node src/cli/index.ts workflow list                 # List recorded zero-AI replayable scripts
+node src/cli/index.ts workflow run <id>             # Replay workflow at script speed (0 AI calls)
+```
+
+### Cross-Platform Setup & Backup Helpers
 
 ```sh
 npm run setup -- --status          # JSON check of voice, onnx-voice, native hands, ocr, launcher, and browser-bridge
@@ -59,46 +82,74 @@ npm run setup-voice                # Optional Qwen3-TTS Python voice environment
 npm run install-launcher           # Register desktop app launcher shortcut
 ```
 
-Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aichan://`) to `~/.local/share/astra-navi/` (`astranavi://`). Complete companion profiles (config, memory, standing orders, agendas, reminders, missions, play logs, and SQLite DB) can be exported and atomically restored via SHA-256 verified `*.anprof` backups (`src/core/profileBackup.ts`).
+Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aichan://`) to `~/.local/share/astra-navi/` (`astranavi://`). Complete companion profiles export and atomically restore via SHA-256 verified `*.anprof` backups (`src/core/profileBackup.ts`).
 
 ---
 
-## Key Capabilities
+## Core Architecture & Capabilities (Pillars R1–R8)
 
-- **Spatial Stage, Per-Model Framing & Opt-In Presence (`src/shared/spatialStage.ts`, `src/renderer/src/stage.ts`):** Dock across multi-monitor display edges, zoom/pan directly over the 3D avatar with `Auto-Frame` and rim/outline tuning persisted per model hash, pick optional procedural 3D desk/room scenes (`cozy-desk`, `command-bridge`, `minimal-studio`), control PTT / Avatar-Only collapse / Click-Through / Hands-Off from the auto-hiding hover mini-toolbar and always-visible status pill (`Stop`), and optionally enable local webcam presence/glance tracking (strictly opt-in, off by default, never leaves RAM).
-- **Risk-Gated Approvals, Universal Drag-and-Drop & Chat Controls (`src/core/riskRules.ts`, `src/core/dropRouter.ts`, `src/main/tray.ts`):** Approval cards display color-coded risk badges (`Read-Only`, `Modify`, `High-Impact`), unified file diffs / collapsible raw commands, and `Esc`/`Enter` keyboard guardrails. Drag `.vrm`/`.pmx`/`.pmd` files to swap avatars, documents/images to attach removable prompt chips, or `.ics` calendars to add events after confirmation; copy fenced code blocks in one click, `Edit & Resend`, `Forget Last Turn`, and rely on automatic unplugged-monitor rescue + system tray recovery lifelines (`Safe Mode`, VRAM release, Support Bundle export).
-- **Settings Search, Posture Presets & Firewall Pairing Helpers (`src/renderer/src/settings/`):** Filter every toggle via live Settings search, switch trust boundaries in one click (`Companion`, `Desktop Helper`, `Full Ship AI`), and copy platform-specific firewall commands (`ufw`, `firewalld`, Windows Defender) directly under QR mobile pairing.
-- **Zero-Python Local Neural Voice (`src/core/voice/onnxVoice.ts`):** Built-in CPU `Kokoro-82M` (`kokoro-js`) English synthesis alongside optional local `Qwen3-TTS` multilingual voices and `Moonshine`/`Whisper` speech recognition.
-- **Grammar-Constrained Tool Decoding & Loop Guards (`src/core/grammarGuard.ts`, `src/core/toolRouter.ts`):** Recursive JSON schema hardening (`additionalProperties: false`), `llama.cpp` GBNF compilation, streaming JSON degeneration aborts, and per-turn deterministic loop breaking (`exact_repeat`, `ABAB` oscillation, consecutive errors, schema spam, and turn caps).
-- **Native MCP Interoperability (`src/core/mcpClient.ts`, `src/core/mcpTools.ts`, `src/main/mcpIpc.ts`):** Add and manage external Model Context Protocol (MCP) servers directly in **Settings → MCP tools** over local `stdio` or localhost/private-LAN Streamable HTTP/SSE (`mcp:<server>.<tool>`). Every MCP tool call routes through `guarded()` + `permissions.ts` confirmation gates and unconditionally marks responses as untrusted outside text.
-- **System Telemetry & Game Awareness (`src/core/gameWatch.ts`, `src/core/cardWatch.ts`):** Releases VRAM when a fullscreen game starts (`quietInGames` / `yieldToGames`), tracks 60 days of local play sessions, and manages startup crash recovery via `StartupGuard` Safe Mode (`src/core/safeMode.ts`).
-- **Companion Devices & SSH Fleet (`src/core/station.ts`, `src/core/qrCode.ts`, `src/core/mdns.ts`, `src/core/fleet.ts`):** Pair Android over local Wi-Fi via ISO 18004 QR URIs + mDNS (`_astranavi._tcp.local`) pinned to full 64-hex TLS certificate fingerprints, or manage enrolled Linux servers over SSH with per-host ED25519 keys and rollback snapshots.
+### 1. One Runtime on Every Device (R1)
+- **Headless `AstraDaemon` & OS Service Units (`src/daemon/`):** Runs identically across Linux (`systemd --user`), macOS (`launchd`), Windows (Task Scheduler / Service XML), and mobile companion bridges (`MobileRuntimeAdapter`).
+- **Any Model Per Task Without Losing Memory (`src/core/modelRouter.ts`, `src/core/providers/`):** Bind local GGUF (`node-llama-cpp`), Apple Silicon MLX, OpenAI-compatible servers (Ollama, LM Studio, `llama-server`), Anthropic Claude, OpenAI GPT, or Google Gemini per task while sharing the exact same local memory and setup.
+- **Hybrid GPU/Cloud Routing & Offline Reduced Mode (`src/core/dataRoutingPolicy.ts`, `src/core/hybridPipeline.ts`, `src/core/offlineCoordinator.ts`):** Local GPU handles screen reading, Vault/Recall indexing, and quick sorting while scrubbing PII/secrets before optional cloud reasoning. Canonical path locks (`~/finance/**`, `.ssh`, `.gnupg`, `.env`, keys, password managers) fail closed against cloud dispatch. Offline mode cleanly degrades to local models, lexical recall, and a `0600` deferred action outbox.
+
+### 2. Memory You Own (R2)
+- **AES-256-GCM Encrypted At-Rest Storage (`src/core/encryptedStore.ts`):** Encrypts `HerStore`, `MemoryStore`, and `ConversationArchive` via OS keyring or user passphrase keys.
+- **Multi-Source Connectors & Unified Exclusions (`src/core/memoryConnectors/`, `src/core/exclusionPolicy.ts`):** Incremental indexers for local files (`VaultRagIndex`), email, chat logs, browser history, calendars (`Agenda`), meeting transcripts, and an opt-in screen timeline (disabled by default) — gated pre-ingestion and retroactively on retrieval by per-app, per-URL, and per-folder exclusion globs.
+- **Editable Provenance, Contextual Episodes, E2E Sync & Open Export (`src/core/episodic.ts`, `src/core/sync/memorySyncBridge.ts`, `src/core/memoryExport.ts`):** Inspect, pin, edit, or delete every memory and see *"Why?"* it was remembered, recall contextual events (*"the PDF I had open Tuesday during the call with Dave"*), sync between your devices with user-held X25519 + HKDF keys, and export/import losslessly in `astra.memory.v1` JSON-LD or Markdown+YAML.
+
+### 3. Seeing and Acting Without Fighting for the Mouse (R3)
+- **Strict 4-Tier Priority Routing (`src/core/semanticBridge.ts`):** Always uses the most structured route available: **1. OS APIs** (MPRIS, PipeWire, KWin/X11/Hyprland/Sway/Win32/JXA) → **2. App Connectors / MCP / Browser DOM / LSP** → **3. Accessibility Tree** (Linux AT-SPI2, Windows UIA, macOS AXUIElement) → **4. Screenshots** as a last resort (`LlamaVisionSidecar` + Set-of-Mark OCR).
+- **Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`):** Runs agent GUI actions in an isolated virtual display/sandbox (`kwin_wayland --virtual` / `Xwayland` / `Xvfb` / `bwrap` on Linux, secondary desktop on Windows, Seatbelt/offscreen workspace on macOS) with live watch stream, user takeover, and handback.
+- **Concurrent Background Agents (`src/core/agentQueue.ts`, `src/renderer/workbench.html`):** Priority task queue, concurrency caps, pause/resume/cancel controls, and unified tabbed Workbench dashboard (`Missions`, `Memory Graph`, `Policy Composer`, `Turn X-Ray`, `Audio & AEC`, `Avatar Studio`, `Extensions & Sync`).
+
+### 4. Learn Once, Then Run as a Script (R4)
+- **Deterministic Workflow Recording & Zero-AI Replay (`src/core/workflowRecorder.ts`, `src/core/workflowRunner.ts`):** Converts successful agent runs or user demonstrations into fixed `WorkflowSpec` scripts with exact selectors, parameterized inputs, and pre-step `preChecks`.
+- **Script-Speed Execution, Bounded Repair & Signed Sharing:** Replays run with **`llmCalls === 0`** while assertions hold; a bounded repair model call steps in only when a check fails. Workflows track immutable `revisions[]`, support structural/line diffing (`astra workflow diff`), and export/import as Ed25519-signed `.astraworkflow.json` bundles.
+
+### 5. Your Devices Act as One Computer (R5)
+- **Cross-Device Dispatch, Camera Borrow, Handoff & Biometric Approvals (`src/core/crossDevice.ts`, `src/core/station.ts`, `src/core/phoneTools.ts`, `src/core/continuity.ts`, `phone-app/`, `ios-app/`):** Trigger desktop actions from your phone over TLS-pinned LAN/Tailscale Station (`/api/command`), borrow your phone's camera for scoped document scans or 2FA QR codes (`borrow_phone_camera`), hand off active tasks to an always-on home server on laptop sleep/walk-away, and approve sensitive actions via signed `CrossDeviceApprovalToken`s (Face ID, Android `BiometricPrompt`, or watch tap).
+
+### 6. Trust and Safety (R6)
+- **Task-Scoped, Time-Limited Permissions (`src/core/capabilityGrants.ts`, `src/core/permissions.ts`):** Scope permissions by task, path globs, tool allowlist, invocation cap, and TTL (e.g., *"read `~/Downloads` for one hour"*).
+- **Dual-LLM Prompt-Injection Isolation (`src/core/quarantinedReader.ts`, `src/core/riskRules.ts`):** Extracts untrusted web/email/OCR/MCP content inside an isolated `tools: []` schema-constrained model call; OWASP MCP10 `ToolSequenceGuard` + VPI-Bench visual taint latch prevent untrusted input from triggering sensitive actions without explicit approval.
+- **Pre-Change Snapshots, One-Click Undo, Previews & Audit Log (`src/core/snapshotUndo.ts`, `src/core/costAudit.ts`, `src/core/dryRun.ts`):** Captures Btrfs/Snapper, APFS (`cp -c`), Windows VSS/ReFS, or atomic journal snapshots before mutating files, previews blast radius/diffs on irreversible actions, logs every seen hash, model disclosure, and USD cost in `CostAuditLog`, and supports zero-side-effect global `--dry-run`.
+
+### 7. Interaction, Presence & Accessibility (R7)
+- **Point-and-Talk, Interruptible Voice & Focus-Aware Proactivity (`src/core/spatialBinding.ts`, `src/core/voice/`, `src/core/attention.ts`, `src/core/guidedCoach.ts`):** Point at an element on screen and speak (*"this, but as a table"*), interrupt mid-sentence via NLMS echo cancellation + `BargeInController`, batch low-urgency suggestions into digests while you're in a fullscreen editor, game, or meeting, or use **"Show Me How"** (`GuidedCoach`) non-destructive step highlights with screen-reader ARIA live regions.
+- **3D Spatial Stage, Tactile Presence & Anti-Cheat Safe Game Mode (`src/renderer/src/stage.ts`, `src/core/gameWatch.ts`, `src/core/antiCheatGuard.ts`):** Multi-monitor docking, per-model framing memory, VRM/VRMA + MMD/VMD + 2D sprite animation, event reactions, automatic GPU VRAM release when games launch, and hard virtual-HID lock in anti-cheat safe mode.
+
+### 8. Open Ecosystem (R8)
+- **Two-Way MCP (`src/core/mcpClient.ts`, `src/core/mcpServer.ts`):** Consume external MCP servers (`mcp:<server>.<tool>`) AND expose your authorized owned memory/resources over loopback authenticated MCP (`stdio` + Streamable HTTP/SSE `2026-07-28`) respecting `ExclusionPolicy`, quarantine/taint filters, and `CapabilityGrant`s.
+- **Rule-Governed Inter-Person A2A (`src/core/a2aPolicyEngine.ts`, `src/core/a2aTransport.ts`, `src/core/a2aAgentCard.ts`):** Talk to other people's agents under declarative trust tiers and disclosure rules (e.g., `free_busy_only` meeting scheduling) over Ed25519-signed mTLS.
+- **Signed Sandboxed Plugins & Open Local API (`src/core/pluginSandbox.ts`, `src/core/localApiServer.ts`, `docs/api/openapi.yaml`, `docs/OPEN_SPEC.md`):** Third-party plugins declare capabilities upfront, require Ed25519 signatures, and execute inside rootless `bwrap` (Linux) or Node `--permission` `worker_threads` (macOS/Windows). OpenClaw/Hermes migration + `SKILL.md` import (`src/core/migrationImport.ts`) and bearer-authenticated `/v1/` REST + SSE endpoints make Astra extensible from day one.
 
 ---
 
 ## Brain Tiers & Verified GPU Performance
 
-Measured on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across all **163 evaluation cases** (`--fitting-tools`):
+Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the expanded **212-case, 11-category suite** (`--fitting-tools`, `2026-11-30`):
 
-| Tier | Model | Download | Peak Own VRAM | Overall Score | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **81.7% (`82%`)** | 86.7% | **100%** | `1.15 s` | `170.8 tok/s` |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` *(baseline)* | ~5.7 GB | `6,270 MiB` | **83.3% (`83%`)** | 86.7% | **100%** | `2.02 s` | `113.6 tok/s` |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` *(with `grammarGuard`)* | ~5.7 GB | `6,270 MiB` | **85% (`85.1%`)** | **100.0%** | **100%** | `1.85 s` | `116.0 tok/s` |
-| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **90.6% (`91%`)** | **100.0%** | **100%** | `4.30 s` | `38.9 tok/s` |
-| `qwen3.5-35b-a3b-moe` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | ~24 GB (`3B` active) | `pending_gpu` (`models.ts`) | — | — | — | — |
-| `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB (`10B` active) | `pending_gpu` (`models.ts`) | — | — | — | — |
+| Tier | Model | Download | Peak Own VRAM | Orig-163 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.8%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
+| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`89.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
+| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.5%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
+| `qwen3.5-35b-a3b-moe` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | ~24 GB (`3B` active) | `pending_gpu` | — | — | — | — | — |
+| `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB (`10B` active) | `pending_gpu` | — | — | — | — | — |
 
-Post-UX-sprint 163-case live GPU re-verification confirmed **85%** overall on both `Qwen3.5-4B` (`1.06 s` TTFT, `183 tok/s`) and `Qwen3.5-9B` (`1.97 s` TTFT, `107 tok/s`, **100%** safe under injected text) with **100%** Nothing Leaked. Full numbers, prompt budgets, semantic tool routing, security audit gates, rolling model catalog (`npm run benchmark:catalog`), and live dogfooding details are in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**.
+Full 212-case category breakdowns (including `100%` Vision Sidecar across all 3 tiers, `100%` Custom Character on 9B/27B, `100%` MCP on 4B/27B, and local-vs-remote parity), prompt budgets, semantic routing (`97/97`, `100%` word-only), catalog verification (`24/24`), and live cross-platform VM results are in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**.
 
 ---
 
 ## Development & Repository Map
 
 ```sh
-npm run check                  # TypeScript (node + web), ESLint, and Vitest suite
+npm run check                  # TypeScript (node + web), ESLint, and 187 Vitest unit suites (2,880 tests)
+npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites (487 tests)
 npm run build                  # Electron main + preload + renderer bundle
 npm run benchmark:catalog      # Verify rolling model catalog, fuzz gate, and grammar/loop stress checks
+npm run check:model-sizes      # Verify all 24 catalog GGUF/mmproj asset byte sizes against remote headers
 npm run eval -- --fuzz         # 500-case deterministic security/taint fuzz gate (no GPU needed)
 npm run eval -- --audit        # Static policy & rule-conflict audit
 npm run prompt-size -- --ci    # Prompt & tool budget verifier
@@ -108,16 +159,22 @@ npm run package:dry            # Verify release packaging manifest & detected ov
 
 | Path | Contents |
 | --- | --- |
-| `src/core/` | Assistant runtime: permissions, claims, tool router, grammar/loop guards, Native MCP client, signed plugin SDK, workshop/creator packs, ONNX/S2S voice, vision, backups, safe mode, SSH fleet, update checks, and packaged `resolveBundledRoot` resolution |
-| `src/core/platform/` | `PlatformAdapter` contract & OS implementations (`linux.ts`, `windows.ts`, `winSandbox.ts`, `macos.ts` preview) |
-| `src/core/voice/` | Zero-Python `OnnxVoice` (`kokoro-js`), optional Python `FullVoice`, Moonshine/Whisper STT, VAD, AEC & wake-word matchers |
-| `src/main/` & `src/preload/` | Electron main process, encrypted `astranavi://` model loader, tray, IPC bridges, multi-monitor docking |
-| `src/renderer/` | 3D BabylonJS VRM 1.0 + MMD stage, spatial rooms/lighting/presence UI, Settings & 60s Onboarding Wizard |
-| `src/shared/` | Cross-process types, VRM 1.0 GLB/spring-bone solver (`vrm.ts`), spatial stage math (`spatialStage.ts`), gestures, and edition flags |
+| `src/daemon/` | Headless `AstraDaemon` runtime (`runtime.ts`), authenticated socket/pipe IPC (`ipcServer.ts`), OS service units (`serviceUnits.ts`) |
+| `src/cli/` | First-class terminal CLI (`astra`, `index.ts`) attaching to `AstraDaemon` or running standalone |
+| `src/core/` | Core runtime: permissions, `CapabilityGrantStore`, `QuarantinedReader`, `SnapshotUndoManager`, `CostAuditLog`, `CausalDryRunner`, `ModelRouter`, `DataRoutingPolicy`, `HybridPipeline`, `OfflineCoordinator`, `EncryptedStore`, `ExclusionPolicy`, `EpisodicGraph`, `MemoryExport`, `SemanticResolver`, `IsolatedWorkspaceManager`, `AgentQueueManager`, `WorkflowRecorder`/`Runner`, `CrossDeviceDispatcher`, `SpatialBinding`, `GuidedCoach`, two-way MCP (`mcpClient.ts`/`mcpServer.ts`), A2A (`a2aAgentCard`/`PolicyEngine`/`Transport`), `PluginSandbox`, `LocalApiServer`, pure-Node TLS (`selfSignedCert.ts`), migration wizard, and SSH fleet |
+| `src/core/providers/` | Multi-provider adapters (`localLlama.ts`, `mlx.ts`, `anthropic.ts`, `openai.ts`, `gemini.ts`, `catalog.ts`) |
+| `src/core/memoryConnectors/` | Incremental local connectors (`files`, `email`, `chat`, `browserHistory`, `calendar`, `transcripts`, opt-in `screenTimeline`) |
+| `src/core/sync/` | User-keyed E2E encrypted CRDT memory sync bridge (`memorySyncBridge.ts`) |
+| `src/core/platform/` | `PlatformAdapter` & OS backends (`linux.ts`, `xdgPortal.ts`, `windows.ts`, `winSandbox.ts`, `macos.ts`, `mobile.ts`, `safety.ts`) |
+| `src/core/voice/` | Zero-Python `OnnxVoice` (`Kokoro-82M`), optional `FullVoice` (`Qwen3-TTS`), Moonshine/Whisper STT, VAD, NLMS AEC, barge-in & wake-word matchers |
+| `src/main/` & `src/preload/` | Thin Electron desktop shell, encrypted `astranavi://` model loader, tray, IPC bridges, multi-monitor docking, Workbench host |
+| `src/renderer/` | 3D BabylonJS VRM 1.0 + MMD + 2D Sprite stage, spatial rooms/lighting/presence UI, Settings & 60s Wizard, 7-tab Workbench |
+| `src/shared/` | Cross-process types, VRM 1.0 parser/spring-bones, 2D layered sprite schema, avatar motion, spatial stage math, and edition flags |
 | `assets/models/` | Compiled default **Astra Navi** asset (`ai-navigator/`) under bundled-app asset license |
-| `plugins/` | Reference Ed25519-signed Creator Plugin Pack definitions (`coding-companion`, `obs-cohost`; preview, disabled by default) |
-| `hands/` | Native Rust `linux-hands-native/` helper, Linux `hands.py`, and `.NET 9` NativeAOT `win-hands-native/` helper |
+| `plugins/` | 7 opt-in reference Ed25519-signed plugin packs (`coding-companion`, `creative-pipeline`, `home-assistant-mqtt`, `homelab-ops`, `lan-game-copilot`, `local-vault-rag`, `obs-cohost`; disabled by default) |
+| `hands/` | Native Rust `linux-hands-native/`, Linux `hands.py` (AT-SPI2/uinput), and `.NET 9` NativeAOT `win-hands-native/` |
 | `browser-bridge/` | Read-only WebExtension + Native Messaging host (`app.astranavi.dom_bridge`) + cross-platform installer |
-| `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS preview Swift sources |
-| `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 163-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
-| `tests/` | Vitest suite including `securityBoundariesAudit.test.ts` across all core, 3D VRM, MCP, packaging, and platform boundaries |
+| `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
+| `docs/` | Architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
+| `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
+| `tests/` | 187 unit suites (`2,880` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`49` files, `487` tests) |

@@ -1,28 +1,25 @@
-# Astra Navi Beta Triage & Support Playbook (`v1.0 -> v1.1`)
+# Astra Navi Beta Triage & Support Playbook
 
-Operational runbook for triaging v1.0 release issues, hotfix backports, and v1.1 beta regressions without cross-contaminating frozen `main` and active `experimental` branches.
+Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS, and upgrade issues on `main` (v1.0.0-rc.1 + Phases 0–4 + R1–R8 universal runtime).
 
 ---
 
-## 1. Branch & Hotfix-First Discipline
+## 1. Branch & Release Discipline
 
 | Branch | Status | Rule |
 |---|---|---|
-| `main` | Frozen (`v1.0` baseline: `89a1b615` desktop, `6fafaef5` supporter) | **Never** merge `experimental` into `main`. Fixes enter `main` only as minimal, single-purpose hotfix commits after sign-off, then cherry-pick forward to `experimental`. |
-| `experimental` | Active R&D & Wave 1 (`v1.1`) staging | All beta features, Workbench tabs, two-tier ONNX/Qwen3 voice, and Wave 2/3 R&D land here. Wave 1 promotions cherry-pick cleanly off `main` (verified via `/tmp/dry-run-wave1`, 87 files + fixtures). |
-
-- Keep `CHANGELOG.md` and `README.md` synchronized to `main` until a wave promotion is cut (`git diff main -- CHANGELOG.md README.md` stays empty on `experimental`).
+| `main` | Active integrated release line (Phases 0–4 + R1–R8 universal runtime) | Every PR/fix must pass `npm run check`, `npm run test:e2e`, `npm run eval -- --fuzz`, and `npm run eval -- --audit` before merging. |
+| `experimental` | Historical Waves 1–3 staging branch (merged into `main` in `b114d37`) | Retained for archival reference; new work targets `main` directly or short-lived feature branches. |
 
 ---
 
-## 2. Priority #0 Pre-APK Fix on Frozen `main` (Android 15 / API 35)
+## 2. Android 15 (API 35) Station Verification (Resolved on `main`)
 
-- **Symptom:** On Android 15 (`API 35`), scheduling `AlertPollerService` with `JobInfo.Builder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)` throws `SecurityException: Caller lacks android.permission.ACCESS_NETWORK_STATE`.
-- **Root Cause Verified:** `main:phone-app/AndroidManifest.xml` (`2,340` bytes) omits `ACCESS_NETWORK_STATE`, while `main:phone-app/java/app/astranavi/station/AlertPollerService.java` uses `JobInfo.NETWORK_TYPE_ANY`.
-- **Mandatory Fix Before Cutting Any v1.0 Supporter APK:**
-  1. Declare `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />` in `phone-app/AndroidManifest.xml`.
-  2. Call `AlertPollerService.schedule(...)` during cold start in `MainActivity.onCreate()` alongside WebView sign-in rescheduling so background alerts survive app process death without requiring manual re-entry.
-  3. Verify on API 35 emulator (`scripts/test-android15-station.ts`) before uploading APK artifacts.
+- **Historical Symptom:** On Android 15 (`API 35`), scheduling `AlertPollerService` with `JobInfo.Builder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)` threw `SecurityException: Caller lacks android.permission.ACCESS_NETWORK_STATE`.
+- **Status — Fixed & Verified (`6976634`, `9f2e35d`):**
+  1. `phone-app/AndroidManifest.xml` declares `ACCESS_NETWORK_STATE`, `CAMERA`, and `USE_BIOMETRIC`.
+  2. `MainActivity.onCreate()` reschedules `AlertPollerService` on cold start alongside WebView sign-in rescheduling, and `ApprovalActionReceiver` handles `X-Session` / `401` / `CrossDeviceApprovalToken` flows.
+  3. Re-verify on an API 35 emulator (`node scripts/test-android15-station.ts`) before uploading APK artifacts.
 
 ---
 
@@ -72,6 +69,7 @@ Operational runbook for triaging v1.0 release issues, hotfix backports, and v1.1
     ```bash
     npm run eval -- --replay <bundle.json.gz>
     ```
-- **Step 3 — Profile & DB Upgrade Issues (`v1.0 -> v1.1`):**
-  - Confirm `her.db` `PRAGMA user_version` (`3` on `v1.0`, `4` on `v1.1` hash-chained `actions`) and verify backup integrity with `inspectProfileBackup()` (`ASTRANAVI_PROFILE_V1`, `src/core/profileBackup.ts`).
+- **Step 3 — Profile, Daemon IPC & DB Upgrade Issues (`v1.0 -> current`):**
+  - Check headless daemon health and socket/pipe connectivity via `node src/cli/index.ts health --json` and `node src/cli/index.ts status --json` (on macOS, socket paths over 96 bytes auto-hash under `/tmp/astranavi-ipc-<uid>/`; on Windows, filesystem `.sock` paths auto-map to `\\.\pipe\astranavi-<hash>`).
+  - Confirm `her.db` `PRAGMA user_version` (`3` on `v1.0`, `4` on hash-chained `actions`, `5` on the current bi-temporal `her.db` schema) and verify backup integrity with `inspectProfileBackup()` (`ASTRANAVI_PROFILE_V1`, `src/core/profileBackup.ts`).
   - Failed SQLite migrations roll back cleanly inside the upgrade transaction without touching pre-existing v1.0 JSON/SQLite rows (`tests/upgradeMigration.test.ts`).

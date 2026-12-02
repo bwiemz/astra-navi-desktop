@@ -20,11 +20,11 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
   4. Users can report unexpected or problematic AI output directly in-app (**Report AI Output**).
 
 ### Steam Workshop Policy (Data-Only Launch — Scaffolded, Pending Workshop Integration)
-- **Launch strictly with Data-Only Packs** (`avatar`, `voice`, `persona`, `emote-pack`), validated by the scaffolded `src/core/workshopPack.ts` (`auditWorkshopPackDirectory()`) once Steam Workshop loading is wired into runtime (not yet connected while Workshop is not live):
+- **Launch strictly with Data-Only Packs** (`avatar`, `voice`, `persona`, `emote-pack`), validated by `src/core/workshopPack.ts` (`auditWorkshopPackDirectory()`) once Steam Workshop loading is wired into runtime (not yet connected while Workshop is not live):
   - Requires `manifest.json` with `schemaVersion: 1` and `dataOnly: true`.
   - Allowlists only passive media/metadata assets (`.json`, `.vrm`, `.glb`, `.pmx`, `.pmd`, `.vrma`, `.vmd`, image & audio formats, `.txt`/`.md`).
   - Explicitly blocks symlinks, path traversal, HTML/SVG, and all script/executable binaries (`.js`, `.ts`, `.py`, `.sh`, `.ps1`, `.bat`, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.node`, etc.).
-- **Delay executable code plugins** until full signature verification and sandboxed out-of-process execution are audited — avoiding the VPet Workshop malware re-upload attack class.
+- **Executable code plugins stay outside Steam Workshop:** Opt-in local code plugins are supported outside Workshop via Ed25519-signed manifests and process/worker sandboxing (`src/core/pluginSandbox.ts` — rootless `bwrap` on Linux, Node `--permission` `worker_threads` on macOS/Windows), keeping Steam Workshop strictly data-only to avoid Workshop malware re-upload attacks.
 
 ---
 
@@ -51,6 +51,7 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-clean-windows.ps1 -Requi
 - `Astra Navi Desktop.exe` presence, Authenticode validity, and RFC 3161 timestamp (`-RequireSigned`).
 - Bundled resources (`assets`, `browser-bridge`, `voice-server`) and native `win-hands.exe` presence + live JSON probes (`ping`, `version`, `volume-get`, `gpu-vram`, `windows`).
 - Browser native messaging manifests & HKCU registry keys, Start Menu shortcut, optional OCR & Python voice venv import health (`fastapi`, `uvicorn`), and a 5-second launch smoke check.
+- Note: `Station` no longer requires `openssl.exe` on `PATH` on fresh Windows 11 machines — `src/core/selfSignedCert.ts` automatically generates RFC 5280 ECDSA P-256 certificates in pure Node.js whenever `openssl` is unavailable.
 
 ---
 
@@ -72,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-clean-windows.ps1 -Requi
   - Keep SSH Fleet (`#sec-machines`) and custom Search under **Advanced** settings and out of top-level consumer marketing copy.
   - Keep unwired Tier 10 R&D toggles hidden from Settings UI and isolated on `experimental`.
   - **Skip full-duplex speech-to-speech (S2S) for now:** Current open duplex models trade away tool-calling and instruction-following reliability; the local STT -> LLM -> streaming TTS pipeline remains the right architecture.
-  - **Distillation / LoRA status:** `src/core/trainingExport.ts` on `experimental` already aligns `formatQwenSft` with `QwenChatWrapper({ variation: "3.5" })` (`<parameter=params>`), and LoRA v4 reached `83%` (below the `>= 88%` runtime gate). Leave runtime LoRA adapters unshipped until DPO/ORPO or `<think>`-preserving distillation clears the gate.
+  - **Distillation / LoRA status:** `src/core/trainingExport.ts` aligns `formatQwenSft` with `QwenChatWrapper({ variation: "3.5" })` (`<parameter=params>`), and LoRA v4 reached `83%` (below the `>= 88%` runtime gate). Leave runtime LoRA adapters unshipped until DPO/ORPO or `<think>`-preserving distillation clears the gate.
 
 ---
 

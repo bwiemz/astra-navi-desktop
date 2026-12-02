@@ -6,12 +6,16 @@ Two ways to use Astra Station from an iPhone or iPad on your home network:
    - Open the paired Astra Station HTTPS URL in iOS Safari (`Add to Home Screen`).
    - Served with `/manifest.webmanifest`, `/apple-touch-icon.png`, iOS standalone meta tags, safe-area inset styling, and a pass-through Service Worker (`/sw.js`) that never caches credentials or API responses.
 
-2. **Thin Native SwiftUI Wrapper (`ios-app/`):**
-   - Mirrors the security posture of `phone-app/` (Android):
-     - Local LAN discovery via `Network.NWBrowser` (`_astranavi._tcp.`)
-     - Strict SHA-256 TLS leaf certificate pinning (`PinnedSessionDelegate.swift`)
-     - `LAContext` Face ID / Touch ID unlock gate before opening the paired station (`AstraStationApp.swift`)
-     - Non-persistent `WKWebsiteDataStore.nonPersistent()` web view (`StationWebView.swift`)
+2. **Thin Native SwiftUI Wrapper (`ios-app/Sources/`):**
+   - Mirrors the security posture and R5 cross-device capabilities of `phone-app/` (Android):
+     - `AstraStationApp.swift` — App entry point with `LAContext` Face ID / Touch ID unlock gate before opening the paired station.
+     - `StationDiscovery.swift` — Local LAN discovery via `Network.NWBrowser` (`_astranavi._tcp.`) with private-network host guards.
+     - `PinnedSessionDelegate.swift` — Strict 64-hex SHA-256 TLS leaf certificate pinning on every HTTPS request.
+     - `StationWebView.swift` — Non-persistent `WKWebsiteDataStore.nonPersistent()` web view.
+     - `ApprovalTokenSigner.swift` — Cryptographic `CrossDeviceApprovalToken` signing bound to `actionDigest`, `deviceId`, TTL, and biometric/watch-tap attestation.
+     - `CameraBorrowBridge.swift` — Scoped, user-confirmed `AVCaptureSession` bridge for desktop `borrow_phone_camera` document scans and 2FA QR codes (`/api/camera/*`).
+     - `OfflineOutboxQueue.swift` — Bounded offline action queue (`0..25` cap) replayed automatically when LAN connectivity returns.
+     - `AstraAppIntents.swift` — Siri / Shortcuts / Action Button / Apple Watch AppIntents hooks.
 
 ## Building on macOS
 

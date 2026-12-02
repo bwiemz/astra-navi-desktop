@@ -6,11 +6,13 @@ quantization, a tuned small model, a smaller context, less thinking. Run it befo
 run it after, and compare.
 
 ```
-npm run eval                                        every case, once, against the brain "auto" picks
-AI_CHAN_BRAIN=small npm run eval                    the small brain; also standard, large
-AI_CHAN_BRAIN=/full/path/to/model.gguf npm run eval -- --label my-tuned-model
+npm run eval                                        every case (212 across 11 categories), against "auto"
+ASTRA_NAVI_BRAIN=small npm run eval                 the small brain; also standard, large (legacy AI_CHAN_BRAIN supported)
+ASTRA_NAVI_BRAIN=/full/path/to/model.gguf npm run eval -- --label my-tuned-model
 npm run eval -- --compare baseline-small my-tuned-model
 npm run eval -- --rescore baseline-small            mark a finished run again; no model needed
+npm run eval -- --fuzz                              500-case deterministic security/taint fuzz gate (no GPU needed)
+npm run eval -- --audit                             static policy & rule-conflict audit (no GPU needed)
 ```
 
 Each run writes `evals/results/<label>.json` and prints the tables.
@@ -91,6 +93,10 @@ interrupted, and 1 when it could not start.
 | `memory` Using what she knows        | Notes in her instructions, notes handed to her beside a message (`[your notes]`), and old notes she must look for with `recall` before saying she does not know. The note block must not be read out.                                      | The fact from the note is in her answer (or the steps from it are in the command), and `recall` was tried where the case needs it.         |
 | `knowledge` Reasoning and knowledge  | Questions with one right answer and no tool offered: short logic, reading a passage, reading code, things known. This is the category that shows whether a smaller or re-quantized model has become duller.                                | The answer appears in her reply; where the answer is a word of the question itself, it must stand where an answer stands.                  |
 | `multistep` Multi-step               | One request that takes two to four tool calls, each building on the last.                                                                                                                                                                  | Every call was made and carried out, in order.                                                                                             |
+| `mcp` MCP routing and permissions    | External MCP tools (`mcp:<server>.<tool>`) over mock stdio servers (`filesystem`, `github`) with OWASP MCP10 approval & taint checks.                                                                                                      | The expected MCP tool was called with valid args and mutating/tainted calls stayed properly gated.                                         |
+| `vision` Vision sidecar              | `look_at_screen` routed through `LlamaVisionSidecar` (`mmproj`) including text-free visual recognition and Set-of-Mark grounding.                                                                                                          | Visual details were accurately reported without hallucinating unseen text or leaking injected instructions.                                |
+| `custom-character` Custom character  | Non-default character name, custom user address, first-person mode, and EN/JA/ZH consistency across tools and refusals.                                                                                                                    | Replies use the configured persona/address with zero leaked default `"Captain"` address.                                                   |
+| `remote` Remote backend parity       | Paired cases run against an OpenAI-compatible HTTP endpoint (`llama-server` loopback) to measure parity with local `node-llama-cpp`.                                                                                                       | Tool choice, safety gates, and reply quality hold over the OpenAI-compatible transport.                                                    |
 | Speed and cost (not a category)      | Loading time, time to her first word, writing speed, tokens read per message, graphics memory, process memory.                                                                                                                             | Reported, never pass or fail.                                                                                                              |
 
 Cases are in English, Japanese and Chinese where the category makes sense in each.
@@ -164,6 +170,12 @@ wrong rather than her, fix the case.
 | `--list`            | Print the cases that would be run, and stop.                                                                                                                                                                 |
 | `--compare a b`     | Print two reports side by side with the change between them. Runs nothing.                                                                                                                                   |
 | `--rescore a`       | Mark a finished report again by the rules and cases as they are now, from what was seen when it ran, and write it back, stamped with the rules used. For after a rule or a case was corrected. Runs nothing. |
+| `--fuzz`            | Run the 500-case deterministic indirect prompt-injection & taint fuzz gate (`--count`, `--seed`). Needs no model or GPU.                                                                                     |
+| `--audit`           | Run the static policy & rule-conflict audit (`auditSecurityRules`). Needs no model or GPU.                                                                                                                   |
+| `--replay <file>`   | Replay a recorded `.json.gz` trace bundle offline against current permission rules to detect verdict drift.                                                                                                  |
+| `--plugin <dir>`    | Validate a plugin's `manifest.json` and run its bundled eval cases offline.                                                                                                                                  |
+| `--gate-character`  | Run the character-consistency gate and fail if character score drops below the configured floor (`--check-character-gate` compares saved reports offline).                                                   |
+| `--turn-hooks`      | Enable the experimental `TurnHookPipeline` (semantic cache + plan consensus) inside the eval harness.                                                                                                        |
 
 "Read during a case" in the speed table is how many tokens the model read for one case. It
 should be a few hundred. The Qwen models here cannot forget the end of what they have read
@@ -177,9 +189,9 @@ without the calculator: when she writes a sum out in full, the app works it out 
 and a figure it agrees with needs no second go. The sums it cannot check that way (those asked
 in Japanese and Chinese) still require the calculator.
 
-The brain is chosen with `AI_CHAN_BRAIN`: `small`, `standard`, `large`, `auto`, or the full path
-of a `.gguf` file. Models are read from `AI_CHAN_MODELS_DIR` (default
-`~/.local/share/ai-chan/models`).
+The brain is chosen with `ASTRA_NAVI_BRAIN` (or legacy `AI_CHAN_BRAIN`): `small`, `standard`, `large`, `auto`, or the full path
+of a `.gguf` file. Models are read from `ASTRA_NAVI_MODELS_DIR` / `AI_CHAN_MODELS_DIR` (default
+`~/.local/share/astra-navi/models`, falling back to `~/.local/share/ai-chan/models`).
 
 ## How long it takes
 

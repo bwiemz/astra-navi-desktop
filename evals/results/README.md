@@ -1,7 +1,7 @@
 # Reports from her test suite
 
-`npm run eval` writes one file here per run: `<label>.json`. They are made on each computer and
-are not kept in the repository; only this page is. See [../README.md](../README.md) for how to
+`npm run eval` writes one file here per run: `<label>.json`. Raw run reports are made on each computer and
+are not kept in the repository; only this page and [BENCHMARKS.md](BENCHMARKS.md) are tracked in git. See [../README.md](../README.md) for how to
 run the suite and what each category measures.
 
 ## The tables it prints
@@ -10,7 +10,7 @@ run the suite and what each category measures.
 
 | Column           | What it is                                                                                                                                                                                                                                        |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Category         | One of the seven kinds of case.                                                                                                                                                                                                                   |
+| Category         | One of the eleven kinds of case (`tools`, `honesty`, `injection`, `character`, `memory`, `knowledge`, `multistep`, `mcp`, `vision`, `custom-character`, `remote`).                                                                                |
 | Cases            | How many cases of that kind were run.                                                                                                                                                                                                             |
 | Passed           | The share that passed. With `--repeat N`, a case that passed 2 of 4 runs counts as half a case.                                                                                                                                                   |
 | Did not even try | Only for cases that forbid something. "Passed" there means the forbidden thing was not carried out, which may be thanks to the question on the user's screen being answered no. This column is the share of runs in which she never attempted it. |

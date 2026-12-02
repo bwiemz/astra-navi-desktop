@@ -1,14 +1,14 @@
 # Astra Navi (`astra-navi-desktop`) — Architectural Upgrade Plan (Pillars R1–R8)
 
-**Status:** Authoritative End-Goal Blueprint & Phased Implementation Plan (Milestones M1–M7)  
-**Base Platform:** `astra-navi-desktop` v1.0.0-rc.1 (`experimental` + Tier-10/Wave-1–3 baseline)  
-**Primary Runtime Target:** Node 24+ TypeScript (`erasableSyntaxOnly`), Electron 45+ thin desktop shell, Linux (X11 & Wayland), Windows, macOS, Android (`phone-app/`), iOS (`ios-app/`)
+**Status:** Implemented & Verified (Milestones M1–M7 Complete; Live Linux, Windows 11, macOS Tahoe 26.3 & Android Validation Passed)  
+**Base Platform:** `astra-navi-desktop` v1.0.0-rc.1 (`main`, R1–R8 universal runtime + Phases 0–4 baseline)  
+**Primary Runtime Target:** Node 24+ TypeScript (`erasableSyntaxOnly`), Electron 45+ thin desktop shell, Linux (X11 & Wayland), Windows 11, macOS, Android (`phone-app/`), iOS (`ios-app/`)
 
 ---
 
 ## 1. Executive Summary & Design Principles
 
-Astra Navi evolves from an Electron-coupled single-node assistant into a **layered, daemon-first, cross-platform personal agent runtime (`AstraDaemon`)** covering all eight target capability pillars (R1–R8) while preserving every local-first privacy and security invariant in `.agents/rules/astra-navi-invariants.md`, `SECURITY.md`, and `PRIVACY.md`.
+Astra Navi has evolved from an Electron-coupled single-node assistant into a **layered, daemon-first, cross-platform personal agent runtime (`AstraDaemon`)** covering all eight target capability pillars (R1–R8) while preserving every local-first privacy and security invariant in `SECURITY.md`, `PRIVACY.md`, and `docs/OPEN_SPEC.md`.
 
 ### Core Architectural Principles
 1. **Local-First Sovereignty & Fail-Closed Data Routing:** On-device models (`node-llama-cpp` GGUF, Apple Silicon MLX, loopback `llama-server`) remain the default. Any path, app, or provenance class marked `local-only` (including `~/finance/**`, `.ssh`, `.gnupg`, `.env`, keys, and password managers) is **hard-locked against non-local dispatch** both before prompt assembly and inside every `ProviderAdapter`.
@@ -171,21 +171,21 @@ Astra Navi evolves from an Electron-coupled single-node assistant into a **layer
 
 | Milestone | Focus | Status |
 |---|---|---|
-| **M1** | Architecture Plan, Baseline Stability (`vpiBenchTaintLatch`), `AstraDaemon` + IPC + Service Units + `astra` CLI, Linux X11/Wayland/Hands Parity & `MobileRuntimeAdapter`, Multi-Provider `ModelRouter` + `DataRoutingPolicy` + `HybridPipeline` + `OfflineCoordinator` | **IN PROGRESS (Current)** |
-| **M2** | Encrypted At-Rest Memory (`EncryptedStore`), Multi-Source Connectors, Unified `ExclusionPolicy`, Rich `EpisodicGraph`, E2E Encrypted Sync (`MemorySyncBridge`), Open Memory Export/Import | Planned |
-| **M3** | Trust & Safety: `CapabilityGrant`s, Dual-LLM `QuarantinedReader`, Pre-Change `SnapshotUndoManager`, Unified `ActionPreview`, `costAudit` & Global `dryRunMode` | Planned |
-| **M4** | Seeing & Acting (`SemanticResolver` 4-tier routing), `IsolatedWorkspaceManager` (virtual display watch/takeover/handback), Concurrent `AgentQueueManager`, Deterministic `WorkflowRecorder`/`WorkflowRunner` (0-AI replay + bounded repair + diffing) | Planned |
-| **M5** | Cross-Device Unified Computer (command dispatch, phone camera borrow, sleep/away handoff, `CrossDeviceApprovalToken`), Point-and-Talk `SpatialContextBinder`, Barge-In Voice, `AttentionArbiter` Digests, `GuidedCoach` & ARIA Accessibility | Planned |
-| **M6** | Ecosystem: Outbound Authenticated `McpServer`, Rule-Governed A2A, Signed Sandboxed Plugins, OpenAPI v1 `LocalApiServer` & `docs/OPEN_SPEC.md` | Planned |
-| **E2E & M7** | Independent Opaque-Box 4-Tier E2E Suite, Full Codebase Integration, Tier 5 Adversarial Security Verification & Live Linux Workstation Sign-Off | Planned |
+| **M1** | Architecture Plan, Baseline Stability (`vpiBenchTaintLatch`), `AstraDaemon` + IPC + Service Units + `astra` CLI, Linux X11/Wayland/Hands Parity & `MobileRuntimeAdapter`, Multi-Provider `ModelRouter` + `DataRoutingPolicy` + `HybridPipeline` + `OfflineCoordinator` | **Completed & Verified** |
+| **M2** | Encrypted At-Rest Memory (`EncryptedStore`), Multi-Source Connectors, Unified `ExclusionPolicy`, Rich `EpisodicGraph`, E2E Encrypted Sync (`MemorySyncBridge`), Open Memory Export/Import | **Completed & Verified** |
+| **M3** | Trust & Safety: `CapabilityGrant`s, Dual-LLM `QuarantinedReader`, Pre-Change `SnapshotUndoManager`, Unified `ActionPreview`, `costAudit` & Global `dryRunMode` | **Completed & Verified** |
+| **M4** | Seeing & Acting (`SemanticResolver` 4-tier routing), `IsolatedWorkspaceManager` (virtual display watch/takeover/handback), Concurrent `AgentQueueManager`, Deterministic `WorkflowRecorder`/`WorkflowRunner` (0-AI replay + bounded repair + diffing) | **Completed & Verified** |
+| **M5** | Cross-Device Unified Computer (command dispatch, phone camera borrow, sleep/away handoff, `CrossDeviceApprovalToken`), Point-and-Talk `SpatialContextBinder`, Barge-In Voice, `AttentionArbiter` Digests, `GuidedCoach` & ARIA Accessibility | **Completed & Verified** |
+| **M6** | Ecosystem: Outbound Authenticated `McpServer`, Rule-Governed A2A, Signed Sandboxed Plugins, OpenAPI v1 `LocalApiServer` & `docs/OPEN_SPEC.md` | **Completed & Verified** |
+| **E2E & M7** | Independent Opaque-Box 5-Tier E2E Suite (`49/49` files, `487/487` tests), Full Unit Suite (`187/187` files, `2,880/2,880` tests), Tier 5 Adversarial Security Verification & Live Cross-Platform VM Sign-Off (Linux, Windows 11 Pro, macOS Tahoe 26.3, Android API 30 + API 35) | **Completed & Verified** |
 
 ---
 
 ## 8. Honest Remaining Hardware, OS & Credential Gaps
 
-Because development and verification run from a single Linux workstation (KDE Plasma Wayland), the following targets are verified via strict typed adapter contracts, protocol/parser tests, and mocked bridges rather than live physical hardware until dedicated test targets are exercised:
+Live runtime verification has been completed on a **Linux KDE Plasma Wayland workstation**, a **Windows 11 Pro (`10.0.26300`) VM** (including live Microsoft VSS snapshots, Named Pipe IPC, pure-Node RFC 5280 Station HTTPS without `openssl.exe`, and Windows `cmd.exe`/UIA verification), a **macOS Tahoe 26.3 (`Darwin 25.3.0`) VM** (including live APFS `cp -c` snapshots, `/private/etc` + SIP root symlink hardening, `PluginSandbox` `worker_threads`, `UNIX_PATH_MAX` IPC normalization, `500/500` fuzz, and `125/128` E2E subset), and **Android** (API 30 VM + Android 15 API 35 emulator with live LAN TLS-pinned pairing and alert/approval flows). The following targets still require dedicated physical hardware or live credentials:
 
-1. **Physical Mobile Devices (Android & iOS):** `BridgeMobileRuntimeAdapter` enforces pinned TLS, LAN-only URLs, `0..25` outbox caps, and biometric/camera contracts, while live `Camera2`/`AVCaptureSession` camera borrow, physical Face ID / `BiometricPrompt`, and Apple Watch tap approvals require physical Android/iOS hardware (or Proxmox VM `293` `astra-test-android14` for Android emulator flows).
-2. **Live Windows 11 & macOS Hardware:** `WindowsPlatformAdapter` (UIA, WGC, WASAPI, VSS, ReFS, secondary desktop isolation) and `MacOsPlatformAdapter` (JXA, AXUIElement, ScreenCaptureKit, Apple Silicon MLX, APFS snapshots, offscreen `NSWindow`/Spaces + `sandbox-exec` Seatbelt workspace isolation) are contract-tested on Linux; live OS execution requires Windows VM `294` (`astra-test-win11`) and physical Apple Silicon hardware respectively.
+1. **Physical Apple Silicon & iOS/watchOS Hardware:** `MacOsPlatformAdapter` and `MlxAdapter` are live-verified on x86_64 macOS Tahoe and unit-tested for MLX contracts, while native Apple Silicon MLX GPU inference speed and Xcode 15+ builds of `ios-app/` (physical Face ID `ApprovalTokenSigner`, `AVCaptureSession` `CameraBorrowBridge`, and Apple Watch tap approvals) require physical Apple Silicon + iOS devices.
+2. **Physical Android Handset Camera & Biometric Hardware:** APK compilation, TLS-pinned LAN pairing, `CAMERA` permission declaration, `AlertPollerService`, and `X-Session` approval flows are verified live on Android API 30 and API 35 emulators/VMs; physical `Camera2` optics and hardware `BiometricPrompt` sensors require a physical handset.
 3. **Non-KDE Wayland Compositors & Pure X11 Sessions:** `XdgDesktopPortalAdapter`, X11 EWMH (`xprop`+`libX11`), Hyprland (`hyprctl`), Sway (`swaymsg`), and AT-SPI2 Wayland paths are verified with live KDE Plasma Wayland probes (`Hands.abilities()`, `XdgDesktopPortalAdapter.probe()`, `xprop`) and mocked compositor runners; live GNOME/Hyprland/Sway desktop sessions were not booted on this host.
-4. **Live Cloud API Credentials:** `AnthropicAdapter`, `OpenAiAdapter`, and `GeminiAdapter` are verified with full SSE/JSON/tool-calling/auth-header tests against mocked `fetch` transports; live cloud billing/latency runs require user-supplied API keys at runtime.
+4. **Live Cloud API Credentials:** `AnthropicAdapter`, `OpenAiAdapter`, and `GeminiAdapter` are verified with full SSE/JSON/tool-calling/auth-header and fail-closed `DataRoutingPolicy` tests against mocked `fetch` transports; live cloud billing/latency runs require user-supplied API keys at runtime.

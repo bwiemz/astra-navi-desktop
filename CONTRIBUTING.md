@@ -1,6 +1,6 @@
 # Contributing to Astra Navi Desktop
 
-Contributions are warmly welcome — especially **Windows and macOS backends** via `PlatformAdapter`, evaluation cases (`evals/`), security hardening (`tests/`, `src/core/ruleAudit.ts`), browser extension companion enhancements (`browser-bridge/`), UI improvements, and original character tooling.
+Contributions are warmly welcome — especially **physical Apple Silicon (MLX/CoreAudio/AX) & iOS/Xcode testing**, **non-KDE Linux Wayland compositor verification** (GNOME, Hyprland, Sway, pure X11), **Windows UIA/WGC refinements**, evaluation cases (`evals/`), security hardening (`tests/`, `tests/e2e/tier5/`, `src/core/ruleAudit.ts`), browser extension companion enhancements (`browser-bridge/`), UI/accessibility improvements, and open 2D/VRM character tooling.
 
 ## Quick Development Setup
 
@@ -8,14 +8,26 @@ Requirements:
 - **Node.js 24 or newer** (`package.json` uses native TypeScript execution for CLI scripts)
 - **npm**
 
-Install and run the full check suite:
+Install and run the full check & verification suite:
 
 ```sh
 npm install
-npm run check                  # TypeScript typecheck, ESLint, and Vitest unit tests
+npm run check                  # TypeScript typecheck (node + web), ESLint, and 187 Vitest unit suites
+npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites
 npm run build                  # Electron main + preload + renderer build
 npm run eval -- --fuzz         # 500-case deterministic security/taint fuzz gate
 npm run eval -- --audit        # Static policy & rule-conflict audit
+npm run route-check -- --words-only  # Deterministic tool-router check
+npm run prompt-size -- --ci    # Prompt & tool token budget check
+npm run check:model-sizes      # Verify catalog GGUF/mmproj byte sizes against remote headers
+```
+
+### Running the Headless Daemon & CLI Locally
+
+```sh
+node src/cli/index.ts daemon start --foreground
+node src/cli/index.ts health --json
+node src/cli/index.ts chat "hello" --dry-run
 ```
 
 ### Running the Full LLM Eval Suite
@@ -23,52 +35,44 @@ npm run eval -- --audit        # Static policy & rule-conflict audit
 If you have a local GGUF model configured or downloaded:
 
 ```sh
-npm run eval                                           # Full suite using auto-selected model
-ASTRA_NAVI_BRAIN=small npm run eval -- --label dev     # Explicit brain tier
+npm run eval                                           # Full 212-case suite using auto-selected model
+ASTRA_NAVI_BRAIN=small npm run eval -- --label dev     # Explicit brain tier (small | standard | large)
 npm run eval -- --cpu 4 --cases tools/timer            # Run subset on CPU
 ```
 
-See [evals/README.md](evals/README.md) for case authoring, scoring rules, and trace replay (`--replay`).
+See [evals/README.md](evals/README.md) for case authoring, all 11 categories, scoring rules, character drift gates (`--gate-character`), and trace replay (`--replay`).
 
 ## Coding Conventions
 
-- Strict TypeScript across both `tsconfig.node.json` and `tsconfig.web.json`: no `any`, explicit `type` imports (`import type ...`), and `.ts` extensions on relative imports in Node/core modules.
-- **Keep `src/core/` Electron-free and OS-agnostic:** never import Electron or platform-specific binaries directly outside dedicated platform adapters or `src/main/`.
+- Strict TypeScript across both `tsconfig.node.json` and `tsconfig.web.json` (`erasableSyntaxOnly`): no `any`, explicit `type` imports (`import type ...`), and `.ts` extensions on relative imports in Node/core modules.
+- **Keep `src/core/`, `src/daemon/`, and `src/cli/` Electron-free and OS-agnostic:** never import `"electron"` directly outside `src/main/`, and route OS-specific integrations through dedicated platform adapters (`src/core/platform/`).
 - Keep `src/renderer/` free of Node built-ins (`node:*`).
-- Run `npm run check` before opening a pull request.
+- Preserve security invariants documented in [SECURITY.md](SECURITY.md) and [docs/OPEN_SPEC.md](docs/OPEN_SPEC.md): single-pass literal slot substitution in `persona.ts`, default system prompt byte-identity, MCP10 `ToolSequenceGuard` dual-gate, pre-transmit TLS pinning, Base64 UTF-8 PowerShell path encoding in `winSandbox.ts`, and symlink/path containment.
+- Run `npm run check` (and `npm run test:e2e` for daemon/runtime/security changes) before opening a pull request.
 
-## Adding or Extending OS Backends (`PlatformAdapter`)
+## Cross-Platform OS Backends (`PlatformAdapter`)
 
 Operating-system integration lives behind [`PlatformAdapter`](src/core/platform/adapter.ts), keeping security invariants (full-name accessibility control matching, foreground-window re-verification before clicks, terminal typing protections, and hands-off enforcement) uniform across platforms:
 
 | File | Scope |
 | ---- | ----- |
-| `src/core/platform/adapter.ts` | `PlatformAdapter` contract & capability interfaces |
-| `src/core/platform/linux.ts` | `LinuxPlatformAdapter` (KDE KWin, AT-SPI, PipeWire, Spectacle) |
-| `src/core/platform/windows.ts` | `WindowsPlatformAdapter` (Win32 / UIA / WGC / WASAPI / DXGI starter backend) |
-| `src/core/platform/winSandbox.ts` | Windows execution & sandbox helpers |
+| `src/core/platform/adapter.ts` | `PlatformAdapter` & `MobileRuntimeAdapter` capability contracts |
+| `src/core/platform/linux.ts` | `LinuxPlatformAdapter` (KDE KWin, Hyprland, Sway, X11 EWMH, AT-SPI2, PipeWire, Spectacle/Grim, Btrfs) |
+| `src/core/platform/xdgPortal.ts` | Linux Wayland XDG Desktop Portal (`ScreenCast`, `GlobalShortcuts`, `RemoteDesktop`) |
+| `src/core/platform/windows.ts` | `WindowsPlatformAdapter` (Win32 / UIA `win-hands.exe` / WGC / WASAPI / DXGI LUID / VSS) |
+| `src/core/platform/winSandbox.ts` | Windows secondary desktop, Windows Sandbox `.wsb`, ReFS CoW & VSS Base64-encoded PowerShell contracts |
+| `src/core/platform/macos.ts` | `MacOsPlatformAdapter` (JXA, `AXUIElement`, `ScreenCaptureKit`/`screencapture`, CoreAudio, APFS `cp -c`, Seatbelt) |
+| `src/core/platform/mobile.ts` | `BridgeMobileRuntimeAdapter` (Android `phone-app/` & iOS `ios-app/` parity contract) |
 | `src/core/platform/safety.ts` | Cross-platform desktop safety guards |
 
-### How to Contribute Windows Hardening or a `macOS` (`darwin`) Backend
+### High-Value Cross-Platform Contributor Areas
 
-1. **Windows testers & contributors:** Expand `WindowsPlatformAdapter` in `src/core/platform/windows.ts` and `src/core/platform/winSandbox.ts`, add real Windows smoke verification notes, and ensure fallback safety invariants pass unit tests (`tests/`).
-2. **macOS (`darwin`) contributors:**
-   - Extend `PlatformAdapter["platform"]` cleanly (for example `"linux" | "win32" | "darwin"`) in `src/core/platform/adapter.ts`.
-   - Implement `MacOSPlatformAdapter` in `src/core/platform/macos.ts` covering `windowManager` (CGWindowList / AppleScript / AX), `accessibilityTree` (macOS NSAccessibility), `inputInjector`, `screenCapture` (`screencapture` / ScreenCaptureKit), `audioLoopback`, `media` (`nowplaying` / AppleScript), and `systemNotices`.
-   - Wire platform selection cleanly without weakening `src/core/platform/safety.ts` or `src/core/permissions.ts`.
-   - Include mock/unit tests under `tests/` verifying fallback behavior when permissions (Screen Recording / Accessibility) are not granted.
+1. **Physical Apple Silicon (`darwin`) & iOS (`ios-app/`) testers:** While macOS Tahoe 26.3 (`x86_64` VM) passes the runtime, APFS snapshot, `PluginSandbox`, IPC, and security gates, physical Apple Silicon verification of `MlxAdapter` (`src/core/providers/mlx.ts`), `ScreenCaptureKit` permissions, and Xcode 15+ builds of `ios-app/` (Face ID `ApprovalTokenSigner` + `CameraBorrowBridge`) is warmly welcomed.
+2. **Non-KDE Wayland & pure X11 Linux desktops:** Live verification reports and fixes on GNOME Mutter, Hyprland, Sway, and pure X11 sessions for `XdgDesktopPortalAdapter` and `LinuxPlatformAdapter`.
+3. **Windows physical GPU & Store MSIX packaging:** Live physical DirectX/Vulkan VRAM-yield runs (`scripts/verify-clean-windows.ps1`) and Authenticode/MSIX packaging refinements.
 
-## Character Assets & Rebuilding Astra Navi
+## Character Assets & Intellectual Property Policy
 
-The default character **Astra Navi** (`assets/models/ai-navigator/`) is 100% original (CC-BY-4.0 / MIT) and procedurally generated with Blender 5.3:
-
-```sh
-blender --background --python-exit-code 1 --python scripts/blender/build_navigator_mmd.py -- \
-  --out-dir assets/models/ai-navigator
-npx vitest run tests/customModel.test.ts
-```
-
-### Intellectual Property Policy
-
-- **Never commit third-party, fan-art, game-ripped, or proprietary MMD models** (`.pmx`, `.pmd`, `.vrm`, `.fbx`, `.aichan`, `.astranavi`) into this repository. `.gitignore` explicitly blocks character binaries outside the whitelisted original asset `assets/models/ai-navigator/ai-navigator.pmx`.
-- Users who own or hold fan-use rights to other MMD models can import them locally via **Import character model…** or `npm run import-model`.
+- The compiled default character **Astra Navi** (`assets/models/ai-navigator/`) is an original asset bundled under an All-Rights-Reserved bundled-app asset license (see [NOTICE.md](NOTICE.md)). Master Blender source rigs and Supporter palette variants live in the separate private Supporter overlay repository.
+- **Never commit third-party, fan-art, game-ripped, or proprietary character models** (`.pmx`, `.pmd`, `.vrm`, `.fbx`, `.blend`, `.aichan`, `.astranavi`) into this repository. `.gitignore` explicitly blocks character binaries outside the whitelisted default `assets/models/ai-navigator/ai-navigator.pmx`.
+- Users who own or hold rights to `.vrm`, `.pmx`, or MIT Layered Sprite 2D rigs (`src/shared/avatar2d.ts`) can import them locally via drag-and-drop, **Import character model…**, or `npm run import-model`.

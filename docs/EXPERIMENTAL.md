@@ -1,6 +1,6 @@
-# Astra Navi Desktop — Experimental Branch Roadmap & Inventory
+# Astra Navi Desktop — Historical Experimental Promotion Ledger (Waves 1–3)
 
-> **Branch Policy:** All items listed here live exclusively on the `experimental` branch (`main` remains frozen at `89a1b61541851720ee4edb3aa0264180ed41ced7` in `astra-navi-desktop` and `6fafaef58ad389afc47f082ae65c2448ba0979cc` in `astra-navi-supporter` for v1.0 release stability). `git diff main -- CHANGELOG.md README.md` is intentionally empty (`CHANGELOG.md` and `README.md` match `main`).
+> **Status (2026-12-02 — Promoted to `main`):** The Waves 1–3 and Phases 0–4 experimental work documented below has been merged into `main` (`b114d37`), followed by the complete R1–R8 universal runtime upgrade (`9f2e35d`). This file is retained as an archival engineering ledger of the experimental promotion waves and shootouts. For the current architecture, capabilities, and release notes, see [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [docs/ARCHITECTURE_UPGRADE_PLAN.md](ARCHITECTURE_UPGRADE_PLAN.md).
 
 ---
 
