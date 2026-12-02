@@ -215,6 +215,9 @@ export async function checkCatalogSizes(
 }
 
 async function main(): Promise<void> {
+  const allowOffline =
+    process.argv.includes("--allow-offline") ||
+    process.env["ASTRA_NAVI_ALLOW_OFFLINE_MODEL_CHECK"] === "1";
   const assets = listCatalogDownloadAssets();
   console.log(`Checking ${assets.length} model catalog asset sizes against remote headers…`);
   const { ok, results } = await checkCatalogSizes(assets);
@@ -228,8 +231,16 @@ async function main(): Promise<void> {
     }
   }
   if (!ok) {
-    const failed = results.filter((r) => !r.ok).length;
-    console.error(`\nCatalog size check failed: ${failed} of ${results.length} assets mismatched.`);
+    const failed = results.filter((r) => !r.ok);
+    const allNetworkErrors =
+      failed.length > 0 && failed.every((r) => r.status === null && r.actualBytes === null);
+    if (allowOffline && allNetworkErrors) {
+      console.log(
+        `\nSKIP: Offline or unreachable Hugging Face (${failed[0]?.error ?? "network error"}) — skipping remote catalog size check.`,
+      );
+      return;
+    }
+    console.error(`\nCatalog size check failed: ${failed.length} of ${results.length} assets mismatched.`);
     process.exit(1);
   }
   console.log(`\nAll ${results.length} catalog asset sizes verified.`);

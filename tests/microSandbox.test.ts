@@ -8,6 +8,7 @@ import {
   MAX_CPU_SECONDS,
   MAX_MEMORY_MB,
   MAX_SCRIPT_BYTES,
+  probeBwrapAvailable,
   runMicroSandbox,
 } from "../src/core/microSandbox.ts";
 
@@ -160,17 +161,42 @@ describe("Ephemeral Rootless Micro-Sandboxes (Tier 10 §5.3)", () => {
     expect(leftover).toEqual([]);
   });
 
-  it("smoke-tests real bubblewrap execution when host user namespaces allow it", async () => {
+  it("smoke-tests real bubblewrap execution when host user namespaces allow it", async ({ skip }) => {
+    const canRealBwrap =
+      (await probeBwrapAvailable()) &&
+      (await new Promise<boolean>((resolve) => {
+        execFile(
+          "bwrap",
+          [
+            "--unshare-all",
+            "--unshare-net",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--",
+            "python3",
+            "-I",
+            "-c",
+            "print(42)",
+          ],
+          { timeout: 3000 },
+          (err, stdout) => resolve(!err && stdout.trim() === "42"),
+        );
+      }));
+    if (!canRealBwrap) {
+      skip("Rootless bwrap user namespaces unavailable in this environment");
+      return;
+    }
     const ws = await makeTempDir();
-    const canRealBwrap = await new Promise<boolean>((resolve) => {
-      execFile(
-        "bwrap",
-        ["--unshare-net", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64", "--", "python3", "-I", "-c", "print(42)"],
-        { timeout: 3000 },
-        (err, stdout) => resolve(!err && stdout.trim() === "42"),
-      );
-    });
-    if (!canRealBwrap) return;
 
     const live = await runMicroSandbox({
       enabled: true,

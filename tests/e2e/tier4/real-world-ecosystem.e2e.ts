@@ -1810,20 +1810,8 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
     expect(delivered.some((d) => d.includes("After your meeting:"))).toBe(true);
   });
 
-  it("T4-E07: Rootless bwrap MicroSandbox analytics (Python + Node usePrlimit:false) -> QuarantinedReader -> ActionLog & CostAudit chains", async () => {
-    const sb = await makeSandbox("t4-e07");
-    const caps = await probeCapabilities();
-    expect(caps.hasBwrap).toBe(true);
-    expect(caps.hasPython3).toBe(true);
-
-    const qrMod = await probeContractTarget<QuarantinedReaderModuleLike>("quarantinedReader");
-    const providersMod = await probeContractTarget<ProvidersModuleLike>("providersIndex");
-    const auditMod = await probeTargetModule<CostAuditModuleLike>(
-      "src/core/costAudit.ts",
-      "CostAudit",
-      ["CostAuditLog"],
-    );
-
+  it("T4-E07a: MicroSandbox blocks privateDirs input mounts before invoking bwrap", async () => {
+    const sb = await makeSandbox("t4-e07-private");
     const financeDir = join(sb.homeDir, "finance");
     await mkdir(financeDir, { recursive: true });
     const privateCsv = join(financeDir, "secret.csv");
@@ -1843,6 +1831,23 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       }),
     );
     expect(blockedRes.blocked).toBe(true);
+  });
+
+  it("T4-E07b: Rootless bwrap MicroSandbox analytics (Python + Node usePrlimit:false) -> QuarantinedReader -> ActionLog & CostAudit chains", async ({ skip }) => {
+    const caps = await probeCapabilities();
+    if (!caps.hasBwrap || !caps.hasPython3) {
+      skip("Rootless bwrap or python3 unavailable in this environment");
+      return;
+    }
+    const sb = await makeSandbox("t4-e07");
+
+    const qrMod = await probeContractTarget<QuarantinedReaderModuleLike>("quarantinedReader");
+    const providersMod = await probeContractTarget<ProvidersModuleLike>("providersIndex");
+    const auditMod = await probeTargetModule<CostAuditModuleLike>(
+      "src/core/costAudit.ts",
+      "CostAudit",
+      ["CostAuditLog"],
+    );
 
     const metricsCsv = join(sb.workspaceDir, "metrics.csv");
     await writeFile(metricsCsv, "rows,42\nerrors,0\n", "utf8");

@@ -670,11 +670,8 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     await hub.closeAll();
   });
 
-  it("drives live HerStore (0o600), MemoryStore taint gate, ActionLog hash chain, CausalDryRunner, and rootless bwrap MicroSandbox", async () => {
+  it("drives live HerStore (0o600), MemoryStore taint gate, ActionLog hash chain, CausalDryRunner, and secret scrubbing", async () => {
     const sb = await makeSandbox("core-live");
-    const caps = await probeCapabilities();
-    expect(caps.hasBwrap).toBe(true);
-    expect(caps.hasPython3).toBe(true);
 
     const store = await openTestStore(sb);
     expect(store.isOpen).toBe(true);
@@ -743,6 +740,15 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     );
     expect(scrubbed).not.toContain("sk-live-secret-token-1234567890");
     assertNoSecretsInOutput(scrubbed);
+  });
+
+  it("drives live rootless bwrap MicroSandbox and blocks private input mounts", async ({ skip }) => {
+    const caps = await probeCapabilities();
+    if (!caps.hasBwrap || !caps.hasPython3) {
+      skip("Rootless bwrap or python3 unavailable in this environment");
+      return;
+    }
+    const sb = await makeSandbox("core-live-bwrap");
 
     const bwrapRes = await runTestMicroSandbox({
       enabled: true,

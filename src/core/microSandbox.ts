@@ -225,8 +225,25 @@ export function runBwrapCommand(
 }
 
 function defaultProbeBwrap(): Promise<boolean> {
+  if (process.platform !== "linux") return Promise.resolve(false);
+  const roDirs = DEFAULT_SYSTEM_RO_DIRS.filter((dir) => existsSync(dir));
+  const args = [
+    "--unshare-all",
+    "--unshare-net",
+    "--die-with-parent",
+    "--new-session",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    ...roDirs.flatMap((dir) => ["--ro-bind", dir, dir]),
+    "--",
+    "true",
+  ];
   return new Promise((resolveProbe) => {
-    execFile("bwrap", ["--version"], { timeout: 2500 }, (error) => {
+    execFile("bwrap", args, { timeout: 2500 }, (error) => {
       resolveProbe(!error);
     });
   });
