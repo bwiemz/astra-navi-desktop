@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
@@ -512,10 +513,16 @@ export class ConfigStore {
       .catch(() => undefined)
       .then(async () => {
         await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        // It can hold a search key, so only the user may read it.
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.file);
+        const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          // It can hold a search key, so only the user may read it.
+          await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
+          await chmod(tmp, 0o600).catch(() => undefined);
+          await rename(tmp, this.file);
+        } catch (err) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw err;
+        }
       });
     return this.writeChain;
   }
