@@ -889,19 +889,32 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
     for (const badGlob of [
       "*",
       "**",
+      "?*",
       "/**",
       "/**/**",
       "/**/*",
       "/*/**",
+      "/**/?*",
+      "/**/**?",
+      "/*/*/**",
+      "/?*",
+      "/**?",
       "/Users/*/**",
+      "/Users/*/*/**",
       "/home/*/**",
+      "/home/*/*/**",
       "~/**",
       "~/*",
       "~/**/**",
       "~/*/**",
+      "~/*/*/**",
+      "~/**/?*",
       "C:/**/**",
       "C:\\**\\**",
       "C:/*/**",
+      "C:/**/?*",
+      "C:/*/*/**",
+      "C:/Users/*/*/**",
       "~/Downloads/../**",
     ]) {
       expect(
@@ -912,6 +925,20 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
         () => store.issue({ taskId: "t1", tools: [TOOLS.findFiles], pathGlobs: [badGlob] }),
         badGlob,
       ).toThrow(/wildcard/i);
+    }
+
+    // Positive controls: scoped directory globs remain allowed
+    for (const okGlob of ["/etc/**", "/tmp/ws/**", "~/Downloads/**", "./src/**"]) {
+      expect(
+        () =>
+          store.issue({
+            taskId: "t-ok-glob",
+            tools: [TOOLS.readFile, TOOLS.findFiles],
+            pathGlobs: [okGlob],
+            workspace,
+          }),
+        okGlob,
+      ).not.toThrow();
     }
 
     // 4. Enforce authenticated principal binding

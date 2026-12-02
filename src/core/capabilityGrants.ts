@@ -527,6 +527,14 @@ export function matchNormalizedGlob(
   return compiled.test(target);
 }
 
+function isPureWildcardSegment(segment: string): boolean {
+  return segment.length > 0 && /^[*?]+$/.test(segment);
+}
+
+function areAllPureWildcardSegments(segments: readonly string[]): boolean {
+  return segments.every((segment) => isPureWildcardSegment(segment));
+}
+
 function collapseGlobWildcardSegments(pattern: string): string {
   const decoded = decodeFileUriInput(safePercentDecode(pattern)).trim().replace(/\\/g, "/");
   if (!decoded) return "";
@@ -567,9 +575,7 @@ function collapseGlobWildcardSegments(pattern: string): string {
     }
     const part = /^\*{2,}$/.test(rawPart) ? "**" : rawPart;
     const prev = collapsed[collapsed.length - 1];
-    if (part === "**" && prev === "**") continue;
-    if (part === "*" && prev === "**") continue;
-    if (part === "**" && prev === "*") {
+    if (isPureWildcardSegment(part) && prev !== undefined && isPureWildcardSegment(prev)) {
       collapsed[collapsed.length - 1] = "**";
       continue;
     }
@@ -588,21 +594,35 @@ function collapseGlobWildcardSegments(pattern: string): string {
 function isBlanketWildcardPattern(pattern: string): boolean {
   const collapsed = collapseGlobWildcardSegments(pattern);
   if (!collapsed) return false;
-  return (
-    collapsed === "*" ||
-    collapsed === "**" ||
+  if (
     collapsed === "*.*" ||
     collapsed === "mcp:*" ||
     collapsed === "plugin:*" ||
     collapsed === "/" ||
-    collapsed === "/**" ||
-    collapsed === "/*" ||
-    collapsed === "~" ||
-    collapsed === "~/**" ||
-    collapsed === "~/*" ||
-    /^(?:[a-zA-Z]:)?\/(?:Users|home)\/\*\*?$/i.test(collapsed) ||
-    /^[a-zA-Z]:(?:\/\*\*?|\/\*|\/|\*\*?)?$/.test(collapsed)
-  );
+    collapsed === "~"
+  ) {
+    return true;
+  }
+  let rest = collapsed;
+  if (/^[a-zA-Z]:/.test(rest)) {
+    rest = rest.slice(2);
+    if (!rest || rest === "/") return true;
+  } else if (rest.startsWith("~/")) {
+    rest = rest.slice(2);
+  }
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length === 0 || areAllPureWildcardSegments(parts)) {
+    return true;
+  }
+  const first = parts[0]?.toLowerCase();
+  if (
+    (collapsed.startsWith("/") || /^[a-zA-Z]:\//.test(collapsed)) &&
+    (first === "users" || first === "home") &&
+    areAllPureWildcardSegments(parts.slice(1))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, home?: string): boolean {
@@ -612,13 +632,15 @@ function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, ho
     /\/+$/,
     "",
   );
-  if (
-    homeNorm &&
-    (collapsedNorm === homeNorm ||
-      collapsedNorm === `${homeNorm}/**` ||
-      collapsedNorm === `${homeNorm}/*`)
-  ) {
-    return true;
+  if (homeNorm) {
+    if (collapsedNorm === homeNorm) return true;
+    const prefix = `${homeNorm}/`;
+    const cmpCollapsed = process.platform === "win32" ? collapsedNorm.toLowerCase() : collapsedNorm;
+    const cmpPrefix = process.platform === "win32" ? prefix.toLowerCase() : prefix;
+    if (cmpCollapsed.startsWith(cmpPrefix)) {
+      const tailParts = collapsedNorm.slice(prefix.length).split("/").filter(Boolean);
+      if (areAllPureWildcardSegments(tailParts)) return true;
+    }
   }
   return false;
 }
