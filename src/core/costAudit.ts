@@ -737,6 +737,9 @@ export function registerSafetySubsystem(
       },
       "safety.revoke": (params, ctx) => {
         const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.revoke requires an authenticated client principal.");
+        }
         const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
           string,
           unknown

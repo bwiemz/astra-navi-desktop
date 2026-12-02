@@ -22,7 +22,7 @@ import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { HerStore } from "../src/core/store.ts";
-import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 let root: string;
@@ -395,6 +395,17 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
       expect(revoked).toEqual({ ok: true, revoked: true });
       expect(handle.grantStore.listActive("rpc-task")).toHaveLength(0);
 
+      // Brain principal matches DaemonIpcServer.getPrincipal() and resolveLocalIpcPrincipal()
+      expect(daemon.getBrain()?.getPrincipal()).toBe(daemon.getIpcServer()?.getPrincipal());
+      expect(daemon.getBrain()?.getPrincipal()).toBe(resolveLocalIpcPrincipal());
+
+      // safety.revoke fails closed when ctx.principal is missing
+      const revokeHandler = daemon.getRegisteredRpcHandler("safety.revoke");
+      expect(revokeHandler).toBeDefined();
+      expect(() =>
+        revokeHandler?.({ grantId: granted.grant.grantId }, { emitEvent: () => undefined }),
+      ).toThrow(/principal/i);
+
       // 2. DryRun toggle
       const dryOn = await client.call<{ ok: boolean; dryRun: boolean }>("safety.setDryRun", {
         enabled: true,
@@ -475,6 +486,54 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
         by: "her",
       });
       expect(actionLog.query({ limit: Number.NaN })).toHaveLength(1);
+    } finally {
+      await client.close();
+      await daemon.stop();
+    }
+  });
+
+  it("aligns AstraDaemon Brain and DaemonIpcServer principals for Windows SID principals", async () => {
+    const dataDir = join(root, "daemon-win-principal");
+    await mkdir(dataDir, { recursive: true });
+    process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+    const sockPath = join(dataDir, "win-principal.sock");
+    const tokenFile = join(dataDir, "win-principal.token");
+    const winSidPrincipal = resolveLocalIpcPrincipal({
+      platform: "win32",
+      winUserSid: "S-1-5-21-123456789-987654321-111111-1001",
+    });
+    expect(winSidPrincipal).toBe("ipc:sid:S-1-5-21-123456789-987654321-111111-1001");
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      socketPath: sockPath,
+      tokenFile,
+      principal: winSidPrincipal,
+      skipBackgroundTimers: true,
+    });
+    const handle = registerSafetySubsystem(daemon);
+    await daemon.start();
+    const client = new DaemonIpcClient({ socketPath: sockPath, tokenFile });
+    try {
+      expect(daemon.getBrain()?.getPrincipal()).toBe(winSidPrincipal);
+      expect(daemon.getIpcServer()?.getPrincipal()).toBe(winSidPrincipal);
+      const granted = await client.call<{
+        ok: boolean;
+        grant: { grantId: string; principal?: string };
+      }>("safety.grant", {
+        taskId: "win-sid-task",
+        tools: [TOOLS.writeFile],
+        pathGlobs: [join(daemon.getWorkspaceDir(), "**")],
+      });
+      expect(granted.grant.principal).toBe(winSidPrincipal);
+      const matched = handle.grantStore.match({
+        taskId: "win-sid-task",
+        principal: daemon.getBrain()?.getPrincipal(),
+        toolName: TOOLS.writeFile,
+        paths: [join(daemon.getWorkspaceDir(), "note.txt")],
+        workspace: daemon.getWorkspaceDir(),
+      });
+      expect(matched?.grantId).toBe(granted.grant.grantId);
     } finally {
       await client.close();
       await daemon.stop();

@@ -130,6 +130,7 @@ import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
   resolveDaemonTokenFile,
+  resolveLocalIpcPrincipal,
   type DaemonRpcContext,
   type DaemonRpcHandler,
 } from "./ipcServer.ts";
@@ -245,6 +246,7 @@ export interface AstraDaemonOptions {
   workspaceDirOverride?: string;
   socketPath?: string;
   tokenFile?: string;
+  principal?: string;
   startIpcServer?: boolean;
   skipBackgroundTimers?: boolean;
   companionOverlay?: PlatformCompanionOverlay;
@@ -1010,6 +1012,8 @@ export class AstraDaemon {
       noticeWatch: this.noticeWatch,
     });
 
+    const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+
     this.brain = new Brain({
       config: this.config,
       memory,
@@ -1017,6 +1021,7 @@ export class AstraDaemon {
       learner: this.learner,
       archive: this.archive,
       actions: this.actions,
+      principal: localPrincipal,
       privateDirs: [this.dataPath],
       desktop: {
         sight: this.sight,
@@ -1101,6 +1106,7 @@ export class AstraDaemon {
       this.ipcServer = new DaemonIpcServer({
         socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
         tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        principal: localPrincipal,
         handlers: this.buildCoreRpcHandlers(),
         fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
       });

@@ -886,9 +886,30 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
     ]) {
       expect(() => store.issue({ taskId: "t1", tools: [pathTool] }), pathTool).toThrow(/pathGlobs/i);
     }
-    for (const badGlob of ["*", "**", "/**", "~/**", "~/*"]) {
+    for (const badGlob of [
+      "*",
+      "**",
+      "/**",
+      "/**/**",
+      "/**/*",
+      "/*/**",
+      "/Users/*/**",
+      "/home/*/**",
+      "~/**",
+      "~/*",
+      "~/**/**",
+      "~/*/**",
+      "C:/**/**",
+      "C:\\**\\**",
+      "C:/*/**",
+      "~/Downloads/../**",
+    ]) {
       expect(
         () => store.issue({ taskId: "t1", tools: [TOOLS.readFile], pathGlobs: [badGlob] }),
+        badGlob,
+      ).toThrow(/wildcard/i);
+      expect(
+        () => store.issue({ taskId: "t1", tools: [TOOLS.findFiles], pathGlobs: [badGlob] }),
         badGlob,
       ).toThrow(/wildcard/i);
     }
@@ -928,5 +949,80 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
         paths: [join(home, "Downloads", "a.txt")],
       })?.grantId,
     ).toBe(pGrant.grantId);
+  });
+
+  it("F04: Brain.revokeGrant / revokeTaskGrants / newConversation scope revocations to Brain's own principal", async () => {
+    const dataDir = join(root, "brain-principal-revoke");
+    await mkdir(dataDir, { recursive: true });
+    const config = new ConfigStore(join(dataDir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dataDir, "memories.json"));
+    await memory.load();
+    const sharedStore = new CapabilityGrantStore({ home });
+    const mockEngine = {
+      getHistory: () => [],
+      setHistory: () => undefined,
+      renew: () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      meter: () => null,
+      countTokens: () => 10,
+      brainInfo: async () => ({ label: "test-model" }),
+      session: async () => ({
+        prompt: async () => "",
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      anchor: async () => undefined,
+      wordBias: () => null,
+      refresh: () => undefined,
+      restingNow: () => undefined,
+      hooks: () => null,
+    } as unknown as LocalEngine;
+
+    const brain = new Brain({
+      config,
+      memory,
+      principal: "ipc:sid:S-1-5-21-100-200-300-1001",
+      environment: {
+        userName: "test",
+        home,
+        workspace,
+        osName: "Windows",
+        desktop: "none",
+        commands: new Set(),
+      },
+      engine: mockEngine,
+      historyFile: join(dataDir, "history.json"),
+      capabilityGrants: sharedStore,
+      emit: () => undefined,
+    });
+
+    const foreignGrant = sharedStore.issue({
+      taskId: "default",
+      principal: "mcp:token:other",
+      tools: [TOOLS.writeFile],
+      pathGlobs: [`${workspace}/**`],
+    });
+    const ownGrant = brain.grantCapability({
+      tools: [TOOLS.writeFile],
+      pathGlobs: [`${workspace}/**`],
+    });
+
+    expect(brain.getPrincipal()).toBe("ipc:sid:S-1-5-21-100-200-300-1001");
+    // Brain cannot revoke another principal's grant by ID or by taskId
+    expect(brain.revokeGrant(foreignGrant.grantId)).toBe(false);
+    expect(sharedStore.get(foreignGrant.grantId)?.revoked).toBe(false);
+    expect(brain.revokeTaskGrants("default")).toBe(1);
+    expect(sharedStore.get(ownGrant.grantId)?.revoked).toBe(true);
+    expect(sharedStore.get(foreignGrant.grantId)?.revoked).toBe(false);
+
+    const ownGrant2 = brain.grantCapability({
+      tools: [TOOLS.writeFile],
+      pathGlobs: [`${workspace}/**`],
+    });
+    await brain.newConversation({ keepLoaded: true });
+    expect(sharedStore.get(ownGrant2.grantId)?.revoked).toBe(true);
+    expect(sharedStore.get(foreignGrant.grantId)?.revoked).toBe(false);
+    await brain.dispose();
   });
 });

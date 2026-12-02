@@ -527,31 +527,96 @@ export function matchNormalizedGlob(
   return compiled.test(target);
 }
 
+function collapseGlobWildcardSegments(pattern: string): string {
+  const decoded = decodeFileUriInput(safePercentDecode(pattern)).trim().replace(/\\/g, "/");
+  if (!decoded) return "";
+  if (
+    decoded === "*" ||
+    decoded === "**" ||
+    decoded === "*.*" ||
+    decoded === "mcp:*" ||
+    decoded === "plugin:*"
+  ) {
+    return decoded;
+  }
+  let prefix = "";
+  let rest = decoded;
+  const driveMatch = /^([a-zA-Z]:)(.*)$/.exec(rest);
+  if (driveMatch) {
+    prefix = driveMatch[1] ?? "";
+    rest = driveMatch[2] ?? "";
+    if (!rest) return prefix;
+  } else if (rest.startsWith("~/")) {
+    prefix = "~";
+    rest = rest.slice(1);
+  } else if (rest === "~") {
+    return "~";
+  }
+  const hasLeadingSlash = rest.startsWith("/");
+  const rawParts = rest.split("/").filter((part) => part.length > 0 && part !== ".");
+  const collapsed: string[] = [];
+  for (const rawPart of rawParts) {
+    if (
+      rawPart === ".." &&
+      collapsed.length > 0 &&
+      collapsed[collapsed.length - 1] !== ".." &&
+      !/[*?[\]{}]/.test(collapsed[collapsed.length - 1] ?? "")
+    ) {
+      collapsed.pop();
+      continue;
+    }
+    const part = /^\*{2,}$/.test(rawPart) ? "**" : rawPart;
+    const prev = collapsed[collapsed.length - 1];
+    if (part === "**" && prev === "**") continue;
+    if (part === "*" && prev === "**") continue;
+    if (part === "**" && prev === "*") {
+      collapsed[collapsed.length - 1] = "**";
+      continue;
+    }
+    collapsed.push(part);
+  }
+  const joined = collapsed.join("/");
+  if (prefix === "~") {
+    return joined ? `~/${joined}` : "~";
+  }
+  if (prefix) {
+    return hasLeadingSlash ? `${prefix}/${joined}` : `${prefix}${joined}`;
+  }
+  return hasLeadingSlash ? `/${joined}` : joined;
+}
+
 function isBlanketWildcardPattern(pattern: string): boolean {
-  const trimmed = pattern.trim();
+  const collapsed = collapseGlobWildcardSegments(pattern);
+  if (!collapsed) return false;
   return (
-    trimmed === "*" ||
-    trimmed === "**" ||
-    trimmed === "*.*" ||
-    trimmed === "mcp:*" ||
-    trimmed === "plugin:*" ||
-    trimmed === "/**" ||
-    trimmed === "/*" ||
-    trimmed === "~/**" ||
-    trimmed === "~/*" ||
-    /^[a-zA-Z]:[/\\]\*\*?$/.test(trimmed)
+    collapsed === "*" ||
+    collapsed === "**" ||
+    collapsed === "*.*" ||
+    collapsed === "mcp:*" ||
+    collapsed === "plugin:*" ||
+    collapsed === "/" ||
+    collapsed === "/**" ||
+    collapsed === "/*" ||
+    collapsed === "~" ||
+    collapsed === "~/**" ||
+    collapsed === "~/*" ||
+    /^(?:[a-zA-Z]:)?\/(?:Users|home)\/\*\*?$/i.test(collapsed) ||
+    /^[a-zA-Z]:(?:\/\*\*?|\/\*|\/|\*\*?)?$/.test(collapsed)
   );
 }
 
 function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, home?: string): boolean {
   if (isBlanketWildcardPattern(rawGlob) || isBlanketWildcardPattern(normalizedGlob)) return true;
+  const collapsedNorm = collapseGlobWildcardSegments(normalizedGlob);
   const homeNorm = (home ? canonicalizeAbsPathSync(home) : canonicalizeAbsPathSync(homedir())).replace(
     /\/+$/,
     "",
   );
   if (
     homeNorm &&
-    (normalizedGlob === `${homeNorm}/**` || normalizedGlob === `${homeNorm}/*`)
+    (collapsedNorm === homeNorm ||
+      collapsedNorm === `${homeNorm}/**` ||
+      collapsedNorm === `${homeNorm}/*`)
   ) {
     return true;
   }

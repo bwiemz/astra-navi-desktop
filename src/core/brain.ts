@@ -532,6 +532,10 @@ export class Brain {
     return this.dryRunMode;
   }
 
+  getPrincipal(): string {
+    return this.principal;
+  }
+
   getSafetyServices(): {
     dryRunner: CausalDryRunner | null;
     costAudit: CostAuditLog | null;
@@ -561,7 +565,7 @@ export class Brain {
     if (this.capabilityGrants) {
       this.sessionTaskIds.add(this.activeTaskId);
       for (const tid of this.sessionTaskIds) {
-        this.capabilityGrants.revokeTask(tid);
+        this.capabilityGrants.revokeTask(tid, this.principal);
       }
     }
     this.sessionTaskIds.clear();
@@ -570,11 +574,11 @@ export class Brain {
   }
 
   revokeGrant(grantId: string): boolean {
-    return this.capabilityGrants?.revokeGrant(grantId) ?? false;
+    return this.capabilityGrants?.revokeGrant(grantId, this.principal) ?? false;
   }
 
   revokeTaskGrants(taskId?: string): number {
-    return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId) ?? 0;
+    return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId, this.principal) ?? 0;
   }
 
   completeTask(taskId?: string): number {
