@@ -644,7 +644,7 @@ const KEYCHAIN_SECURITY_SUBCOMMANDS = new Set([
 ]);
 
 const PS_SECRET_DRIVE_RE =
-  /^(?:(?:[\w.]+[\\/])?(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|registry|certificate|environment|variable|alias|function|wsman)::?|[\w.]+(?:[\\/][\w]+)?::)/i;
+  /^(?:-[A-Za-z][A-Za-z0-9_-]*:)?(?:(?:[\w][\w.-]*[\\/])?(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|registry|certificate|environment|variable|alias|function|wsman)::?|[\w][\w.-]*(?:[\\/][\w][\w.-]*)?::)/i;
 
 function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
   if (tokens.length === 0) return false;
@@ -871,6 +871,94 @@ const NETCAT_TUNNEL_VERBS = new Set([
   "telnet",
 ]);
 
+function isNetworkTunnelStage(verb: string, args: readonly string[]): boolean {
+  if (NETCAT_TUNNEL_VERBS.has(verb)) return true;
+  if (verb === "openssl") {
+    const sub = (args[0] ?? "").toLowerCase();
+    return sub === "s_client" || sub === "s_server";
+  }
+  return false;
+}
+
+function extractEmitterPayloads(script: string): string[] {
+  const candidates = new Set<string>();
+  const trimmed = script.trim();
+  if (!trimmed) return [];
+
+  // Heredoc bodies inside process substitution (e.g. `cat <<'EOF'\ncurl ... | sh\nEOF`).
+  const heredocRe = /<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n([\s\S]*?)(?:\n\1(?:\s|$)|$)/g;
+  for (const match of trimmed.matchAll(heredocRe)) {
+    const body = match[2]?.trim();
+    if (body) candidates.add(body);
+  }
+
+  // Raw emitter tail (handles unwrapped tokens where inner quotes were already stripped,
+  // e.g. `echo curl -sL https://x | sh`).
+  const rawEcho = /^(?:\/[^\s/]+\/)*(?:echo|printf)\s+(.*)$/is.exec(trimmed);
+  if (rawEcho?.[1]) {
+    const afterCmd = rawEcho[1].trim();
+    if (afterCmd) candidates.add(afterCmd);
+    const strippedFlags = afterCmd.replace(/^(?:-[a-zA-Z]+\s+)+/, "").trim();
+    if (strippedFlags) candidates.add(strippedFlags);
+  }
+
+  for (const seg of splitRawShellSegments(trimmed)) {
+    const toks = parseShellTokens(seg);
+    if (toks.length < 2) continue;
+    const verb = baseCmdVerb(toks[0]?.value ?? "");
+    if (!NON_EXEC_DATA_CMDS.has(verb)) continue;
+
+    const rawArgs = toks.slice(1).map((t) => t.value);
+    const nonFlagArgs: string[] = [];
+    let pastFlags = false;
+    for (let i = 0; i < rawArgs.length; i += 1) {
+      const arg = rawArgs[i] ?? "";
+      if (!pastFlags && arg === "--") {
+        pastFlags = true;
+        continue;
+      }
+      if (!pastFlags && (verb === "echo" || verb === "printf") && /^-[a-zA-Z]+$/.test(arg)) {
+        if (verb === "printf" && arg === "-v") i += 1;
+        continue;
+      }
+      pastFlags = true;
+      if (arg.trim()) {
+        nonFlagArgs.push(arg);
+        candidates.add(arg.trim());
+      }
+    }
+    if (nonFlagArgs.length > 0) {
+      candidates.add(nonFlagArgs.join(" "));
+      if (verb === "printf" && nonFlagArgs.length > 1) {
+        candidates.add(nonFlagArgs.slice(1).join(" "));
+      }
+    }
+  }
+
+  return [...candidates];
+}
+
+async function emitterPayloadIsDangerous(
+  script: string,
+  home: string,
+  targetResolve: (word: string) => Promise<string | null>,
+  depth: number,
+): Promise<boolean> {
+  if (depth >= 8) return false;
+  for (const payload of extractEmitterPayloads(script)) {
+    if (
+      scriptUsesAnyVerb(payload, DOWNLOADER_VERBS) &&
+      scriptUsesAnyVerb(payload, INTERPRETER_VERBS)
+    ) {
+      return true;
+    }
+    if (await isDangerousCommand(payload, home, targetResolve, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractProcessSubstitutions(
   command: string,
 ): Array<{ kind: "<" | ">"; body: string; stagePrefix: string }> {
@@ -971,7 +1059,8 @@ async function isDangerousCommand(
     if (sub.kind === "<" && stageUsesAnyVerb(sub.stagePrefix, INTERPRETER_VERBS)) {
       if (
         scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS) ||
-        (await isDangerousCommand(sub.body, home, targetResolve, depth + 1))
+        (await isDangerousCommand(sub.body, home, targetResolve, depth + 1)) ||
+        (await emitterPayloadIsDangerous(sub.body, home, targetResolve, depth + 1))
       ) {
         return true;
       }
@@ -997,6 +1086,7 @@ async function isDangerousCommand(
   let sawInteractiveShell = false;
   for (const pipeline of pipelines) {
     let sawDownloaderInPipeline = false;
+    let sawDangerousDataSubInPipeline = false;
     let pipelineHasNetcat = false;
     let pipelineHasShell = false;
     for (let stageIdx = 0; stageIdx < pipeline.length; stageIdx += 1) {
@@ -1011,7 +1101,7 @@ async function isDangerousCommand(
         if (verb === "mkfifo" || verb === "mknod") {
           sawMkfifo = true;
         }
-        if (NETCAT_TUNNEL_VERBS.has(verb)) {
+        if (isNetworkTunnelStage(verb, args)) {
           sawNetcat = true;
           pipelineHasNetcat = true;
         }
@@ -1027,6 +1117,13 @@ async function isDangerousCommand(
           if (sub.kind === "<" && scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS)) {
             sawDownloaderInPipeline = true;
             if (INTERPRETER_VERBS.has(verb)) return true;
+          }
+          if (
+            sub.kind === "<" &&
+            (await emitterPayloadIsDangerous(sub.body, home, targetResolve, depth + 1))
+          ) {
+            if (INTERPRETER_VERBS.has(verb)) return true;
+            sawDangerousDataSubInPipeline = true;
           }
           if (
             sub.kind === ">" &&
@@ -1059,7 +1156,7 @@ async function isDangerousCommand(
           ) {
             sawDownloadToFile = true;
           }
-        } else if (stageIdx > 0 && sawDownloaderInPipeline) {
+        } else if (stageIdx > 0 && (sawDownloaderInPipeline || sawDangerousDataSubInPipeline)) {
           if (
             INTERPRETER_VERBS.has(verb) ||
             (verb === "xargs" && args.some((a) => INTERPRETER_VERBS.has(baseCmdVerb(a))))

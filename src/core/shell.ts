@@ -292,7 +292,7 @@ const noAddresses: Rule = (args) => args.every((arg) => !arg.includes("://"));
 const PACKAGE_WORDS = [/^--(?:quiet|color=\w+|noconfirm)$/, "-q"] as const;
 
 const PS_NON_FILE_PROVIDER_RE =
-  /^(?:[A-Za-z][A-Za-z0-9_.-]+:|(?:[\w.]+[\\/])?[\w]+::)/i;
+  /^(?:-[A-Za-z][A-Za-z0-9_-]*:)?(?:[A-Za-z][A-Za-z0-9_.-]+:|(?:[\w][\w.-]*[\\/])?[\w][\w.-]*::)/i;
 
 const GIT_SAFE_GLOBAL_FLAGS = new Set([
   "--no-pager",
@@ -517,7 +517,52 @@ const getChildItemRule: Rule = (args) => {
   return true;
 };
 
-const dirRule: Rule = (args) => args.every((arg) => !PS_NON_FILE_PROVIDER_RE.test(arg));
+const GNU_DIR_BOOL_FLAGS = new Set([
+  "-a", "-A", "--all", "--almost-all",
+  "-b", "--escape",
+  "-c",
+  "-d", "--directory",
+  "-f",
+  "-F", "--classify",
+  "-g",
+  "-G", "--no-group",
+  "-h", "--human-readable",
+  "--si",
+  "-i", "--inode",
+  "-k", "--kibibytes",
+  "-l",
+  "-L", "--dereference",
+  "-m",
+  "-n", "--numeric-uid-gid",
+  "-N", "--literal",
+  "-o",
+  "-p",
+  "-q", "--hide-control-chars",
+  "-Q", "--quote-name",
+  "-r", "--reverse",
+  "-R", "--recursive",
+  "-s", "--size",
+  "-S",
+  "-t",
+  "-u",
+  "-U",
+  "-v",
+  "-x",
+  "-X",
+  "-1",
+  "--full-time",
+]);
+
+const GNU_DIR_SHORT_BUNDLED_RE = /^-[aAlh1RtSrFd]+$/;
+
+const dirRule: Rule = (args) => {
+  if (getChildItemRule(args)) return true;
+  return args.every(
+    (arg) =>
+      !PS_NON_FILE_PROVIDER_RE.test(arg) &&
+      (!isOption(arg) || GNU_DIR_BOOL_FLAGS.has(arg) || GNU_DIR_SHORT_BUNDLED_RE.test(arg)),
+  );
+};
 
 const CASE_INSENSITIVE_READ_ONLY_RULES: Record<string, Rule> = {
   "get-childitem": getChildItemRule,
