@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import type { DataRoutingRule, RoutingMode } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
-import { DaemonIpcClient } from "../daemon/ipcServer.ts";
+import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -457,7 +457,12 @@ export async function runCli(
           (d) => {
             const handler = d.getRegisteredRpcHandler(method);
             if (!handler) throw new Error(`Workflow handler "${method}" unavailable.`);
-            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+            return Promise.resolve(
+              handler(rpcParams, {
+                emitEvent: () => undefined,
+                principal: resolveLocalIpcPrincipal(),
+              }),
+            );
           },
         );
         return result;

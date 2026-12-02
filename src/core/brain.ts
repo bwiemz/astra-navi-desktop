@@ -108,6 +108,8 @@ export interface BrainDeps {
   notices?: () => NoticeWatch | null;
   /** Task-scoped, time-limited capability grants (F6.1). */
   capabilityGrants?: CapabilityGrantStore;
+  /** Authenticated principal identity for capability grants issued or evaluated by Brain. */
+  principal?: string;
   /** Zero-tool quarantined reader isolating untrusted web/external content (F6.2). */
   quarantinedReader?: QuarantinedReader;
   /** Pre-mutation filesystem snapshot & undo manager (F6.3). */
@@ -442,6 +444,7 @@ export class Brain {
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
   private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
   private capabilityGrants: CapabilityGrantStore | null;
+  private readonly principal: string;
   private quarantinedReader: QuarantinedReader | null;
   private snapshotUndo: SnapshotUndoManager | null;
   private costAudit: CostAuditLog | null;
@@ -454,6 +457,9 @@ export class Brain {
   constructor(deps: BrainDeps) {
     this.deps = deps;
     this.capabilityGrants = deps.capabilityGrants ?? null;
+    this.principal =
+      deps.principal?.trim() ||
+      (typeof process.getuid === "function" ? `ipc:uid:${process.getuid()}` : "brain:local");
     this.quarantinedReader = deps.quarantinedReader ?? null;
     this.snapshotUndo = deps.snapshotUndo ?? null;
     this.costAudit = deps.costAudit ?? null;
@@ -545,6 +551,7 @@ export class Brain {
     return this.capabilityGrants.issue({
       home: this.deps.environment.home,
       workspace: this.deps.environment.workspace,
+      principal: this.principal,
       ...input,
       taskId,
     });
@@ -1695,6 +1702,7 @@ export class Brain {
           : {}),
         machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
         taskId: this.activeTaskId,
+        principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(mcp
           ? {

@@ -684,17 +684,29 @@ export function registerSafetySubsystem(
       detail: `activeGrants=${grantStore.listActive().length}, dryRun=${attachedBrain?.isDryRunMode() ?? false}`,
     }),
     rpcHandlers: {
-      "safety.grant": (params) => {
+      "safety.grant": (params, ctx) => {
+        const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.grant requires an authenticated client principal.");
+        }
         const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
           string,
           unknown
         >;
+        if (
+          typeof rec["principal"] === "string" &&
+          rec["principal"].trim() &&
+          rec["principal"].trim() !== principal
+        ) {
+          throw new Error("safety.grant cannot bind a grant to a different principal.");
+        }
         const taskId = typeof rec["taskId"] === "string" ? rec["taskId"] : "";
         const tools = Array.isArray(rec["tools"])
           ? rec["tools"].filter((t): t is string => typeof t === "string")
           : [];
         const input: IssueCapabilityGrantInput = {
           taskId,
+          principal,
           tools,
           ...(Array.isArray(rec["pathGlobs"])
             ? {
@@ -723,16 +735,17 @@ export function registerSafetySubsystem(
         const grant = grantStore.issue(input);
         return { ok: true, grant };
       },
-      "safety.revoke": (params) => {
+      "safety.revoke": (params, ctx) => {
+        const principal = ctx.principal?.trim();
         const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
           string,
           unknown
         >;
         if (typeof rec["grantId"] === "string" && rec["grantId"].trim()) {
-          return { ok: true, revoked: grantStore.revokeGrant(rec["grantId"]) };
+          return { ok: true, revoked: grantStore.revokeGrant(rec["grantId"], principal) };
         }
         if (typeof rec["taskId"] === "string" && rec["taskId"].trim()) {
-          return { ok: true, revokedCount: grantStore.revokeTask(rec["taskId"]) };
+          return { ok: true, revokedCount: grantStore.revokeTask(rec["taskId"], principal) };
         }
         throw new Error("safety.revoke requires grantId or taskId.");
       },

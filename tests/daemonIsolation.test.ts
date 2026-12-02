@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
@@ -31,9 +31,12 @@ import {
 } from "../src/core/paths.ts";
 import {
   DaemonIpcClient,
+  DaemonIpcServer,
+  formatWindowsDaemonPipePath,
   normalizeIpcSocketPath,
   resolveDaemonSocketPath,
   resolveDaemonTokenFile,
+  verifyWindowsPipeServerOwner,
 } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -319,5 +322,103 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     expect(overrideEntries).toContain("cost-audit.jsonl");
     expect(overrideEntries).toContain("daemon.token");
     expect(overrideEntries).toContain("scratch");
+  });
+
+  it("F04: enforces POSIX lstat socket/dir mode & symlink checks before sending token, and scopes Windows named pipes by SID + owner check", async () => {
+    if (process.platform !== "win32") {
+      // 1. Reject symlinked socket directory on both server.start() and client.connect()
+      const base = await makeTempDir("astra-ipc-sec-");
+      const realDir = join(base, "real-dir");
+      const symDir = join(base, "sym-dir");
+      await mkdir(realDir, { mode: 0o700 });
+      await symlink(realDir, symDir);
+      const tokenFile = join(base, "daemon.token");
+      await writeFile(tokenFile, "secret-token\n", { mode: 0o600 });
+
+      const symSrv = new DaemonIpcServer({
+        socketPath: join(symDir, "daemon.sock"),
+        tokenFile,
+        handlers: {},
+      });
+      await expect(symSrv.start()).rejects.toThrow(/symlink/i);
+
+      const symClient = new DaemonIpcClient({
+        socketPath: join(symDir, "daemon.sock"),
+        tokenFile,
+      });
+      await expect(symClient.connect()).rejects.toThrow(/symlink/i);
+
+      // 2. Reject world-writable /tmp/astranavi-ipc-* parent dir & non-0600 socket before token send
+      const ipcTmpDir = join(base, "astranavi-ipc-999999");
+      await mkdir(ipcTmpDir, { mode: 0o755 });
+      await chmod(ipcTmpDir, 0o755);
+      const badDirSrv = new DaemonIpcServer({
+        socketPath: join(ipcTmpDir, "s-test.sock"),
+        tokenFile,
+        handlers: {},
+      });
+      await expect(badDirSrv.start()).rejects.toThrow(/0700|permissions/i);
+
+      // Valid server socket whose permissions are weakened to 0644 must be refused by client BEFORE sending token
+      const safeDir = join(base, "safe-ipc");
+      await mkdir(safeDir, { mode: 0o700 });
+      const sockPath = join(safeDir, "daemon.sock");
+      let sawTokenOnWire = false;
+      const validSrv = new DaemonIpcServer({
+        socketPath: sockPath,
+        tokenFile,
+        handlers: {
+          ping: () => {
+            sawTokenOnWire = true;
+            return { ok: true };
+          },
+        },
+      });
+      await validSrv.start();
+      try {
+        await chmod(sockPath, 0o644);
+        const unsafeClient = new DaemonIpcClient({ socketPath: sockPath, tokenFile });
+        await expect(unsafeClient.call("ping")).rejects.toThrow(/0600|permissions/i);
+        expect(sawTokenOnWire).toBe(false);
+      } finally {
+        await validSrv.stop();
+      }
+    }
+
+    // 3. Windows SID-scoped pipe naming & server owner SID verification
+    expect(formatWindowsDaemonPipePath("S-1-5-21-1000-2000-3000-1001")).toBe(
+      "\\\\.\\pipe\\astranavi-daemon-S-1-5-21-1000-2000-3000-1001",
+    );
+    delete process.env["ASTRA_NAVI_DAEMON_SOCKET"];
+    delete process.env["ASTRA_NAVI_DATA_DIR"];
+    delete process.env["AI_CHAN_DATA_DIR"];
+    expect(
+      resolveDaemonSocketPath(undefined, {
+        platform: "win32",
+        winUserSid: "S-1-5-21-111-222-333-1001",
+      }),
+    ).toBe("\\\\.\\pipe\\astranavi-daemon-S-1-5-21-111-222-333-1001");
+    expect(
+      resolveDaemonSocketPath("C:\\Users\\Alice\\AppData\\Local\\astra-navi", {
+        platform: "win32",
+        winUserSid: "S-1-5-21-111-222-333-1001",
+      }),
+    ).toMatch(/^\\\\\.\\pipe\\astranavi-daemon-[0-9a-f]{12}-S-1-5-21-111-222-333-1001$/);
+
+    await expect(
+      verifyWindowsPipeServerOwner(
+        "\\\\.\\pipe\\astranavi-daemon-S-1-5-21-1001",
+        "S-1-5-21-1001",
+        { queryOwnerSid: async () => "S-1-5-21-9999" },
+      ),
+    ).rejects.toThrow(/owner SID/i);
+
+    await expect(
+      verifyWindowsPipeServerOwner(
+        "\\\\.\\pipe\\astranavi-daemon-S-1-5-21-1001",
+        "S-1-5-21-1001",
+        { queryOwnerSid: async () => "S-1-5-21-1001" },
+      ),
+    ).resolves.toBeUndefined();
   });
 });

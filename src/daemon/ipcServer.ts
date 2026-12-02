@@ -1,13 +1,217 @@
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import { lstatSync, type Stats } from "node:fs";
 import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { dataDir } from "../core/paths.ts";
 
+const execFileAsync = promisify(execFile);
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB NDJSON line cap
 const WINDOWS_PIPE_RE = /^(?:\\\\\.\\pipe\\|\/\/\.\/pipe\/)/i;
+const WINDOWS_SID_RE = /^S-1-[0-9-]+$/i;
+let cachedWinUserSid: string | null = null;
+
+export function resolveCurrentWindowsUserSid(options?: {
+  env?: NodeJS.ProcessEnv;
+  execSyncFn?: (file: string, args: string[]) => string;
+}): string {
+  if (!options && cachedWinUserSid) return cachedWinUserSid;
+  const runExec =
+    options?.execSyncFn ??
+    ((file: string, args: string[]) =>
+      execFileSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 5000 }));
+  try {
+    const out = runExec("whoami", ["/user", "/fo", "csv", "/nh"]);
+    const sidMatch = /"(S-1-[0-9-]+)"/i.exec(out) ?? /(S-1-[0-9-]+)/i.exec(out);
+    if (sidMatch?.[1] && WINDOWS_SID_RE.test(sidMatch[1])) {
+      if (!options) cachedWinUserSid = sidMatch[1];
+      return sidMatch[1];
+    }
+  } catch {
+    // Fall back to WindowsIdentity lookup below.
+  }
+  try {
+    const out = runExec("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    ]).trim();
+    if (WINDOWS_SID_RE.test(out)) {
+      if (!options) cachedWinUserSid = out;
+      return out;
+    }
+  } catch {
+    // Fall back to deterministic user tag below.
+  }
+  const env = options?.env ?? process.env;
+  let fallbackUser = `${env["USERDOMAIN"] ?? ""}\\${env["USERNAME"] ?? ""}`;
+  if (fallbackUser === "\\") {
+    try {
+      fallbackUser = userInfo().username;
+    } catch {
+      fallbackUser = "unknown";
+    }
+  }
+  const fallback = `u-${createHash("sha256").update(fallbackUser.toLowerCase()).digest("hex").slice(0, 16)}`;
+  if (!options) cachedWinUserSid = fallback;
+  return fallback;
+}
+
+export function formatWindowsDaemonPipePath(userSid: string, suffix?: string): string {
+  const cleanSid = userSid.trim().replace(/[^A-Za-z0-9-]/g, "");
+  if (!cleanSid) {
+    throw new Error("Windows daemon pipe path requires a non-empty user SID.");
+  }
+  return suffix
+    ? `\\\\.\\pipe\\astranavi-daemon-${suffix}-${cleanSid}`
+    : `\\\\.\\pipe\\astranavi-daemon-${cleanSid}`;
+}
+
+export function resolveLocalIpcPrincipal(options?: {
+  platform?: NodeJS.Platform;
+  uid?: number;
+  winUserSid?: string;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") {
+    const sid = options?.winUserSid ?? resolveCurrentWindowsUserSid();
+    return `ipc:sid:${sid}`;
+  }
+  const uid = options?.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+  return `ipc:uid:${uid}`;
+}
+
+export function assertSafePosixSocketParent(dir: string, expectedUid?: number): void {
+  const uid = expectedUid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+  let st: Stats;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    throw new Error(
+      `IPC socket directory missing or inaccessible (${dir}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked IPC socket directory: ${dir}`);
+  }
+  if (!st.isDirectory()) {
+    throw new Error(`IPC socket parent is not a directory: ${dir}`);
+  }
+  if (st.uid !== uid) {
+    throw new Error(`IPC socket directory ${dir} owned by uid ${st.uid} (expected ${uid})`);
+  }
+  if (basename(dir).startsWith("astranavi-ipc-") && (st.mode & 0o077) !== 0) {
+    throw new Error(
+      `Unsafe permissions on IPC directory ${dir}: expected 0700, got 0${(st.mode & 0o777).toString(8)}`,
+    );
+  }
+  if ((st.mode & 0o022) !== 0) {
+    throw new Error(
+      `Unsafe group/world-writable permissions on IPC directory ${dir}: got 0${(st.mode & 0o777).toString(8)}`,
+    );
+  }
+}
+
+export function assertSafePosixSocket(socketPath: string, expectedUid?: number): void {
+  const uid = expectedUid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+  let st: Stats;
+  try {
+    st = lstatSync(socketPath);
+  } catch (err) {
+    throw new Error(
+      `IPC socket missing or inaccessible (${socketPath}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked IPC socket: ${socketPath}`);
+  }
+  if (!st.isSocket()) {
+    throw new Error(`IPC socket path is not a Unix domain socket: ${socketPath}`);
+  }
+  if (st.uid !== uid) {
+    throw new Error(`IPC socket ${socketPath} owned by uid ${st.uid} (expected ${uid})`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error(
+      `Unsafe permissions on IPC socket ${socketPath}: expected 0600, got 0${(st.mode & 0o777).toString(8)}`,
+    );
+  }
+}
+
+export async function verifyWindowsPipeServerOwner(
+  pipePath: string,
+  expectedSid: string,
+  options?: {
+    queryOwnerSid?: (pipePath: string) => Promise<string>;
+  },
+): Promise<void> {
+  const cleanExpected = expectedSid.trim();
+  if (!cleanExpected) {
+    throw new Error("Expected Windows user SID is required to verify pipe owner.");
+  }
+  const actualSid = options?.queryOwnerSid
+    ? await options.queryOwnerSid(pipePath)
+    : await queryWindowsPipeServerOwnerSid(pipePath);
+  if (!actualSid || actualSid.trim().toUpperCase() !== cleanExpected.toUpperCase()) {
+    throw new Error(
+      `Refused Windows IPC named pipe ${pipePath}: server owner SID "${actualSid || "unknown"}" does not match current user "${cleanExpected}".`,
+    );
+  }
+}
+
+async function queryWindowsPipeServerOwnerSid(pipePath: string): Promise<string> {
+  const pipeB64 = Buffer.from(pipePath, "utf8").toString("base64");
+  const script = `
+$pipePath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pipeB64}'))
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+public static class AstraPipeOwner {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetNamedPipeServerProcessId(SafeFileHandle Pipe, out uint ServerProcessId);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+  public static string GetOwnerSid(string path) {
+    using (var hPipe = CreateFile(path, 0x00000080, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+      if (hPipe.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      uint pid;
+      if (!GetNamedPipeServerProcessId(hPipe, out pid)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      IntPtr hProc = OpenProcess(0x1000, false, pid);
+      if (hProc == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      try {
+        IntPtr hTok;
+        if (!OpenProcessToken(hProc, 0x0008, out hTok)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try {
+          using (var id = new WindowsIdentity(hTok)) { return id.User != null ? id.User.Value : ""; }
+        } finally { CloseHandle(hTok); }
+      } finally { CloseHandle(hProc); }
+    }
+  }
+}
+"@
+[AstraPipeOwner]::GetOwnerSid($pipePath)
+`;
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { encoding: "utf8", windowsHide: true, timeout: 5000 },
+  );
+  return stdout.trim();
+}
 
 /**
  * Normalizes a daemon IPC endpoint so it is valid on every OS:
@@ -37,26 +241,33 @@ export function normalizeIpcSocketPath(
   return `/tmp/astranavi-ipc-${uid}/s-${hash}.sock`;
 }
 
-export function resolveDaemonSocketPath(customDataDir?: string): string {
+export function resolveDaemonSocketPath(
+  customDataDir?: string,
+  options?: { platform?: NodeJS.Platform; winUserSid?: string },
+): string {
   const override = process.env["ASTRA_NAVI_DAEMON_SOCKET"];
-  if (override && override.trim().length > 0) return normalizeIpcSocketPath(override.trim());
+  const platform = options?.platform ?? process.platform;
+  if (override && override.trim().length > 0) {
+    return normalizeIpcSocketPath(override.trim(), platform);
+  }
 
   const resolvedDataDir = customDataDir ?? dataDir();
   const hasCustomDir =
     Boolean(customDataDir) ||
     Boolean(process.env["ASTRA_NAVI_DATA_DIR"]) ||
     Boolean(process.env["AI_CHAN_DATA_DIR"]);
-  if (process.platform === "win32") {
-    if (!hasCustomDir) return "\\\\.\\pipe\\astranavi-daemon";
+  if (platform === "win32") {
+    const userSid = options?.winUserSid ?? resolveCurrentWindowsUserSid();
+    if (!hasCustomDir) return formatWindowsDaemonPipePath(userSid);
     const suffix = createHash("sha256").update(resolvedDataDir).digest("hex").slice(0, 12);
-    return `\\\\.\\pipe\\astranavi-daemon-${suffix}`;
+    return formatWindowsDaemonPipePath(userSid, suffix);
   }
 
   if (hasCustomDir) {
-    return normalizeIpcSocketPath(join(resolvedDataDir, "daemon.sock"));
+    return normalizeIpcSocketPath(join(resolvedDataDir, "daemon.sock"), platform);
   }
 
-  const maxBytes = process.platform === "darwin" ? 96 : 100;
+  const maxBytes = platform === "darwin" ? 96 : 100;
   const runtimeDir = process.env["XDG_RUNTIME_DIR"];
   if (runtimeDir && runtimeDir.trim().length > 0) {
     const candidate = join(runtimeDir.trim(), "astranavi", "daemon.sock");
@@ -67,7 +278,7 @@ export function resolveDaemonSocketPath(customDataDir?: string): string {
   if (Buffer.byteLength(dataCandidate, "utf8") <= maxBytes) return dataCandidate;
 
   const homeCandidate = join(homedir(), ".astranavi", "daemon.sock");
-  return normalizeIpcSocketPath(homeCandidate);
+  return normalizeIpcSocketPath(homeCandidate, platform);
 }
 
 export function resolveDaemonTokenFile(customDataDir?: string): string {
@@ -76,6 +287,7 @@ export function resolveDaemonTokenFile(customDataDir?: string): string {
 
 export type DaemonRpcContext = {
   emitEvent: (event: string, params: unknown) => void;
+  principal?: string;
 };
 
 export type DaemonRpcHandler = (
@@ -87,6 +299,7 @@ export interface DaemonIpcServerOptions {
   socketPath?: string;
   tokenFile?: string;
   token?: string;
+  principal?: string;
   handlers: Record<string, DaemonRpcHandler>;
   fallbackHandler?: (method: string) => DaemonRpcHandler | undefined;
 }
@@ -117,6 +330,7 @@ export class DaemonIpcServer {
   readonly socketPath: string;
   readonly tokenFile: string;
   private readonly token: string;
+  private readonly principal: string;
   private readonly handlers: Record<string, DaemonRpcHandler>;
   private readonly fallbackHandler?: (method: string) => DaemonRpcHandler | undefined;
   private server: Server | null = null;
@@ -127,12 +341,17 @@ export class DaemonIpcServer {
     this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
     this.tokenFile = options.tokenFile ?? resolveDaemonTokenFile();
     this.token = options.token ?? randomBytes(32).toString("hex");
+    this.principal = options.principal ?? resolveLocalIpcPrincipal();
     this.handlers = options.handlers;
     this.fallbackHandler = options.fallbackHandler;
   }
 
   getToken(): string {
     return this.token;
+  }
+
+  getPrincipal(): string {
+    return this.principal;
   }
 
   broadcastEvent(event: string, params: unknown): void {
@@ -148,13 +367,47 @@ export class DaemonIpcServer {
     if (this.server) return;
 
     if (process.platform !== "win32") {
-      await mkdir(dirname(this.socketPath), { recursive: true, mode: 0o700 });
-      if (existsSync(this.socketPath)) {
+      const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
+      const parentDir = dirname(this.socketPath);
+      let parentExists: boolean;
+      try {
+        lstatSync(parentDir);
+        parentExists = true;
+      } catch {
+        parentExists = false;
+      }
+      if (parentExists) {
+        assertSafePosixSocketParent(parentDir, expectedUid);
+      } else {
+        await mkdir(parentDir, { recursive: true, mode: 0o700 });
+        assertSafePosixSocketParent(parentDir, expectedUid);
+      }
+
+      let existingSock: Stats | null;
+      try {
+        existingSock = lstatSync(this.socketPath);
+      } catch {
+        existingSock = null;
+      }
+      if (existingSock) {
+        if (existingSock.isSymbolicLink()) {
+          throw new Error(`Refusing symlinked IPC socket path at ${this.socketPath}`);
+        }
+        if (existingSock.uid !== expectedUid) {
+          throw new Error(
+            `IPC socket path ${this.socketPath} is owned by uid ${existingSock.uid} (expected ${expectedUid})`,
+          );
+        }
         const alive = await probeSocketActive(this.socketPath);
         if (alive) {
           throw new Error(`AstraDaemon IPC socket already active at ${this.socketPath}`);
         }
         await unlink(this.socketPath).catch(() => undefined);
+      }
+    } else {
+      const alive = await probeSocketActive(this.socketPath);
+      if (alive) {
+        throw new Error(`AstraDaemon IPC pipe already active at ${this.socketPath}`);
       }
     }
 
@@ -177,7 +430,9 @@ export class DaemonIpcServer {
     this.server = server;
 
     if (process.platform !== "win32") {
-      await chmod(this.socketPath, 0o600).catch(() => undefined);
+      const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
+      await chmod(this.socketPath, 0o600);
+      assertSafePosixSocket(this.socketPath, expectedUid);
     }
 
     await mkdir(dirname(this.tokenFile), { recursive: true, mode: 0o700 });
@@ -289,6 +544,7 @@ export class DaemonIpcServer {
           socket.write(`${JSON.stringify({ event, requestId: id, params: evParams })}\n`);
         }
       },
+      principal: this.principal,
     };
 
     try {
@@ -334,6 +590,8 @@ export interface DaemonIpcClientOptions {
   tokenFile?: string;
   token?: string;
   timeoutMs?: number;
+  expectedWinSid?: string;
+  verifyWindowsPipeOwner?: (pipePath: string, expectedSid: string) => Promise<void>;
 }
 
 export class DaemonIpcClient {
@@ -341,6 +599,8 @@ export class DaemonIpcClient {
   private readonly tokenFile: string;
   private tokenOverride?: string;
   private readonly timeoutMs: number;
+  private readonly expectedWinSid?: string;
+  private readonly verifyWindowsPipeOwnerFn?: (pipePath: string, expectedSid: string) => Promise<void>;
   private socket: Socket | null = null;
   private token = "";
   private nextId = 1;
@@ -360,10 +620,21 @@ export class DaemonIpcClient {
     this.tokenFile = options.tokenFile ?? resolveDaemonTokenFile();
     this.tokenOverride = options.token;
     this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.expectedWinSid = options.expectedWinSid;
+    this.verifyWindowsPipeOwnerFn = options.verifyWindowsPipeOwner;
   }
 
   async connect(): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
+    if (process.platform !== "win32") {
+      const expectedUid = typeof process.getuid === "function" ? process.getuid() : 0;
+      assertSafePosixSocketParent(dirname(this.socketPath), expectedUid);
+      assertSafePosixSocket(this.socketPath, expectedUid);
+    } else {
+      const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
+      const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
+      await verifier(this.socketPath, expectedSid);
+    }
     this.token =
       this.tokenOverride ?? (await readFile(this.tokenFile, "utf8")).trim();
 

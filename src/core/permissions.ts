@@ -180,6 +180,8 @@ export interface PolicyContext {
   mcpPolicy?(toolName: string, input: unknown): Verdict;
   /** Active task identifier used to evaluate task-scoped CapabilityGrants (F6.1). */
   taskId?: string;
+  /** Authenticated client identity used to enforce CapabilityGrant principal binding (F04). */
+  principal?: string;
   /** Optional CapabilityGrantStore evaluated strictly after hard blocks and taint latches (F6.1). */
   capabilityGrants?: CapabilityGrantStore;
 }
@@ -813,6 +815,7 @@ export async function toolVerdict(
     if (!pathInfo.unresolvable) {
       const matched = context.capabilityGrants.match({
         taskId: context.taskId,
+        ...(context.principal ? { principal: context.principal } : {}),
         toolName,
         paths: pathInfo.paths,
         requiresPathMatch: pathInfo.requiresPathMatch,

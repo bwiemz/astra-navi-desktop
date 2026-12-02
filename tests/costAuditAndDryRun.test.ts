@@ -363,19 +363,31 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
 
     const client = new DaemonIpcClient({ socketPath: sockPath, tokenFile });
     try {
-      // 1. Grant + revoke
-      const granted = await client.call<{ ok: boolean; grant: { grantId: string; taskId: string } }>(
-        "safety.grant",
-        {
+      // 1. Grant + revoke (bound to authenticated IPC principal; spoofing params.principal is rejected)
+      await expect(
+        client.call("safety.grant", {
           taskId: "rpc-task",
+          principal: "forged-other-principal",
           tools: [TOOLS.writeFile],
           pathGlobs: [join(workspace, "**")],
-          ttlMs: 60_000,
-          maxInvocations: 3,
-        },
-      );
+        }),
+      ).rejects.toThrow(/principal/i);
+
+      const granted = await client.call<{
+        ok: boolean;
+        grant: { grantId: string; taskId: string; principal?: string };
+      }>("safety.grant", {
+        taskId: "rpc-task",
+        tools: [TOOLS.writeFile],
+        pathGlobs: [join(workspace, "**")],
+        ttlMs: 60_000,
+        maxInvocations: 3,
+      });
       expect(granted.ok).toBe(true);
+      expect(granted.grant.principal).toMatch(/^ipc:(?:uid|sid):/);
       expect(handle.grantStore.listActive("rpc-task")).toHaveLength(1);
+      // Different principal cannot revoke this IPC grant
+      expect(handle.grantStore.revokeGrant(granted.grant.grantId, "mcp:other")).toBe(false);
 
       const revoked = await client.call<{ ok: boolean; revoked: boolean }>("safety.revoke", {
         grantId: granted.grant.grantId,
