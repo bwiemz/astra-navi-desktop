@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { assertAntiCheatBoundary, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 
 /**
@@ -23,6 +24,8 @@ export type LinuxWindowBackend = "kwin" | "hyprland" | "sway" | "x11" | "wayland
 export interface DesktopQueryOptions {
   env?: NodeJS.ProcessEnv;
   runner?: DesktopRunner;
+  antiCheatGuard?: AntiCheatBoundaryGuard;
+  targetWindow?: { app?: string; title?: string };
 }
 
 const X11_ID_RE = /^0x[0-9a-fA-F]+$/;
@@ -1026,6 +1029,10 @@ export async function actOnWindow(
   action: WindowAction,
   options: DesktopQueryOptions = {},
 ): Promise<boolean> {
+  assertAntiCheatBoundary(`window:${action}`, {
+    guard: options.antiCheatGuard,
+    targets: [options.targetWindow?.app, options.targetWindow?.title, id],
+  });
   if (rehearsing()) return true;
   const env = options.env ?? process.env;
   const runner = options.runner ?? run;
@@ -1227,9 +1234,14 @@ export function resolveActOnWindow(
   id: string,
   action: WindowAction,
   adapter?: PlatformAdapter,
+  options?: Pick<DesktopQueryOptions, "antiCheatGuard" | "targetWindow">,
 ): Promise<boolean> {
+  assertAntiCheatBoundary(`window:${action}`, {
+    guard: options?.antiCheatGuard,
+    targets: [options?.targetWindow?.app, options?.targetWindow?.title, id],
+  });
   if (rehearsing()) return Promise.resolve(true);
-  return adapter ? adapter.windowManager.act(id, action) : actOnWindow(scriptDir, id, action);
+  return adapter ? adapter.windowManager.act(id, action) : actOnWindow(scriptDir, id, action, options);
 }
 
 /** Resolves hit-test under screen coordinates via `PlatformAdapter` when present. */
@@ -1463,7 +1475,20 @@ export async function readClipboard(runner: DesktopRunner = run): Promise<string
   );
 }
 
-export async function writeClipboard(text: string, runner: DesktopRunner = run): Promise<void> {
+export async function writeClipboard(
+  text: string,
+  runner: DesktopRunner = run,
+  options?: {
+    antiCheatGuard?: AntiCheatBoundaryGuard;
+    activeWindow?: { app?: string; title?: string } | null;
+  },
+): Promise<void> {
+  if (options?.antiCheatGuard?.isVirtualHidLocked() || options?.activeWindow) {
+    assertAntiCheatBoundary("clipboard:write", {
+      guard: options?.antiCheatGuard,
+      targets: [options?.activeWindow?.app, options?.activeWindow?.title],
+    });
+  }
   if (rehearsing()) return;
   try {
     // The "--" matters: without it, text starting with a dash is read as an option.

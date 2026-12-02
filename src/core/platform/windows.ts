@@ -1,6 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  assertAntiCheatBoundary,
+  findProtectedGameTarget,
+  type AntiCheatBoundaryGuard,
+} from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
 import type { Control, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
@@ -494,6 +499,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   private readonly fallbackWorker: PersistentWinWorker | null;
   private readonly workerKind: "native" | "powershell" | "custom";
   private readonly hasFallbackScript: boolean;
+  private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
 
   constructor(options: {
     scriptPath: string;
@@ -501,8 +507,10 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     requestTimeoutMs?: number;
     spawnProcess?: PersistentWinWorkerOptions["spawnProcess"];
     runScript?: (verb: string, payload: unknown) => Promise<string>;
+    antiCheatGuard?: AntiCheatBoundaryGuard;
   }) {
     this.scriptPath = options.scriptPath;
+    this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.hasFallbackScript = Boolean(options.spawnProcess) || existsSync(this.scriptPath);
     if (options.runScript) {
       this.primaryWorker = null;
@@ -609,6 +617,10 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
     };
   }
 
+  private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
+    assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
+  }
+
   dispose(): void {
     this.primaryWorker?.dispose();
     this.fallbackWorker?.dispose();
@@ -624,6 +636,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
         : null;
     },
     act: async (windowId: string, action: WindowAction) => {
+      this.assertHidAllowed(`window:${action}`, windowId);
       const raw = await this.runScript("act", { id: windowId, action });
       return raw.trim() === "true";
     },
@@ -634,11 +647,18 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
     controls: async (target, words = "") => {
+      if (
+        this.antiCheatGuard?.isVirtualHidLocked() ||
+        findProtectedGameTarget(target.app, target.title)
+      ) {
+        this.assertHidAllowed("controls", target.app, target.title);
+      }
       const raw = await this.runScript("controls", { ...target, words });
       const controls = parseUiaControlsJson(raw);
       return { window: target.title, controls, more: 0, text: [] };
     },
     press: async (target, control) => {
+      this.assertHidAllowed("press", target.app, target.title);
       const raw = await this.runScript("press", { ...target, ...control });
       const ans = JSON.parse(raw) as Record<string, unknown>;
       return {
@@ -648,6 +668,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       };
     },
     fill: async (target, control, text) => {
+      this.assertHidAllowed("fill", target.app, target.title);
       const raw = await this.runScript("fill", { ...target, ...control, text });
       const ans = JSON.parse(raw) as Record<string, unknown>;
       return {
@@ -659,15 +680,19 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
     pointer: async (x, y, click) => {
+      this.assertHidAllowed("pointer");
       await this.runScript("pointer", { x, y, ...(click ?? {}) });
     },
     keys: async (combo, times = 1) => {
+      this.assertHidAllowed("keys");
       await this.runScript("keys", { keys: combo, times });
     },
     type: async (text) => {
+      this.assertHidAllowed("type");
       await this.runScript("type", { text });
     },
     scroll: async (notches) => {
+      this.assertHidAllowed("scroll");
       await this.runScript("scroll", { notches });
     },
   };
@@ -684,6 +709,9 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   readonly clipboard: NonNullable<PlatformAdapter["clipboard"]> = {
     read: () => this.runScript("clipboard-read", {}),
     write: async (text: string) => {
+      if (this.antiCheatGuard?.isVirtualHidLocked()) {
+        this.assertHidAllowed("clipboard:write");
+      }
       await this.runScript("clipboard-write", { text });
     },
   };

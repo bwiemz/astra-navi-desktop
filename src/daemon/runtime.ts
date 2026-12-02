@@ -7,6 +7,7 @@ import { ActionLog } from "../core/actionLog.ts";
 import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
+import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain } from "../core/brain.ts";
@@ -316,6 +317,7 @@ export class AstraDaemon {
   private store: HerStore | null = null;
   private episodicGraph: EpisodicGraph | null = null;
   private compiledSkills: CompiledSkillStore | null = null;
+  private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
   private platformAdapter: PlatformAdapter | null = null;
   private portal: XdgDesktopPortalAdapter | null = null;
   private dataRoutingPolicy: DataRoutingPolicy | null = null;
@@ -445,6 +447,9 @@ export class AstraDaemon {
   }
   getGameWatch(): GameWatch | null {
     return this.gameWatch;
+  }
+  getAntiCheatGuard(): AntiCheatBoundaryGuard | null {
+    return this.antiCheatGuard;
   }
   getAgenda(): Agenda | null {
     return this.agenda;
@@ -677,12 +682,14 @@ export class AstraDaemon {
     this.environment = await detectEnvironment(this.workspacePath);
 
     this.portal = new XdgDesktopPortalAdapter();
+    this.antiCheatGuard = new AntiCheatBoundaryGuard();
     this.platformAdapter = createPlatformAdapter({
       scriptDir: scratchDir(this.dataPath),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       winScriptPath: join(this.bundledRoot, "hands", "win_hands.ps1"),
       portal: this.portal,
       companionOverlay: this.uiBridge ? this.options.companionOverlay : undefined,
+      antiCheatGuard: this.antiCheatGuard,
     });
 
     this.dataRoutingPolicy = new DataRoutingPolicy({
@@ -842,6 +849,7 @@ export class AstraDaemon {
       modelsCacheDir: join(modelsDir(this.dataPath), "speech"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
+      antiCheatGuard: this.antiCheatGuard ?? undefined,
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       stationDir: stationDir(this.dataPath),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
@@ -1014,6 +1022,7 @@ export class AstraDaemon {
         sight: this.sight,
         hands: this.reach.hands,
         adapter: this.platformAdapter ?? undefined,
+        antiCheatGuard: this.antiCheatGuard ?? undefined,
         ownApps: [this.appName],
         scriptDir: scratchDir(this.dataPath),
         ...this.reach.desktopExtras,
@@ -1278,6 +1287,7 @@ export class AstraDaemon {
       file: playLogFile(this.dataPath),
       store: this.store ?? undefined,
       adapter: this.platformAdapter ?? undefined,
+      antiCheatGuard: this.antiCheatGuard ?? undefined,
       onStarted: (game) => {
         this.uiBridge.onStageReaction?.("game-started", game);
         this.uiBridge.onFullscreenGameStarted?.(game);

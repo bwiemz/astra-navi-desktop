@@ -3,6 +3,11 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import sharp from "sharp";
+import {
+  assertAntiCheatBoundary,
+  findProtectedGameTarget,
+  type AntiCheatBoundaryGuard,
+} from "../antiCheatGuard.ts";
 import { gameOnCard, readLinuxGpuVram } from "../cardWatch.ts";
 import {
   actOnWindow,
@@ -81,6 +86,7 @@ export interface LinuxPlatformAdapterOptions {
   handsScript?: string;
   portal?: XdgDesktopPortalAdapter;
   companionOverlay?: PlatformCompanionOverlay;
+  antiCheatGuard?: AntiCheatBoundaryGuard;
   runner?: LinuxCommandRunner;
   env?: NodeJS.ProcessEnv;
 }
@@ -93,12 +99,14 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly portal: XdgDesktopPortalAdapter;
   private readonly runner: LinuxCommandRunner;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
   readonly windowManager: PlatformAdapter["windowManager"];
 
   constructor(options: LinuxPlatformAdapterOptions) {
     this.scriptDir = options.scriptDir;
     this.env = options.env ?? process.env;
     this.runner = options.runner ?? defaultRunner;
+    this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.portal = options.portal ?? new XdgDesktopPortalAdapter({ env: this.env });
 
     if (options.hands) {
@@ -107,23 +115,38 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       if (wrappedAdapter) {
         throw new Error("Circular Hands/LinuxPlatformAdapter reference is not allowed.");
       }
+      if (this.antiCheatGuard && !options.hands.hasAntiCheatGuard()) {
+        options.hands.setAntiCheatGuard(this.antiCheatGuard);
+      }
       this.hands = options.hands;
       this.ownsHands = false;
     } else {
       const scriptPath =
         options.handsScript ?? join(resolveBundledRoot(process.cwd()), "hands", "hands.py");
-      this.hands = new Hands({ script: scriptPath });
+      this.hands = new Hands({
+        script: scriptPath,
+        ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+      });
       this.ownsHands = true;
     }
 
     this.windowManager = {
       layout: (): Promise<DesktopLayout> => desktopLayout(this.scriptDir, { env: this.env }),
       windowAt: (x: number, y: number) => windowAt(this.scriptDir, x, y, { env: this.env }),
-      act: (windowId: string, action: WindowAction) =>
-        actOnWindow(this.scriptDir, windowId, action, { env: this.env }),
+      act: async (windowId: string, action: WindowAction) => {
+        this.assertHidAllowed(`window:${action}`, windowId);
+        return actOnWindow(this.scriptDir, windowId, action, {
+          env: this.env,
+          ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+        });
+      },
       lockScreen: () => lockScreen(),
       ...(options.companionOverlay ? { companionOverlay: options.companionOverlay } : {}),
     };
+  }
+
+  private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
+    assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
 
   private requireHands(): Hands {
@@ -166,30 +189,67 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
-    controls: (target, words): Promise<ControlList> => this.requireHands().controls(target, words),
-    press: (target, control) => this.requireHands().press(target, control),
-    fill: (target, control, text) => this.requireHands().fill(target, control, text),
+    controls: async (target, words): Promise<ControlList> => {
+      if (
+        this.antiCheatGuard?.isVirtualHidLocked() ||
+        findProtectedGameTarget(target.app, target.title)
+      ) {
+        this.assertHidAllowed("controls", target.app, target.title);
+      }
+      return this.requireHands().controls(target, words);
+    },
+    press: async (target, control) => {
+      this.assertHidAllowed("press", target.app, target.title);
+      return this.requireHands().press(target, control);
+    },
+    fill: async (target, control, text) => {
+      this.assertHidAllowed("fill", target.app, target.title);
+      return this.requireHands().fill(target, control, text);
+    },
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
-    pointer: (x, y, click) => this.requireHands().pointer(x, y, click),
-    keys: (combo, times) => this.requireHands().keys(combo, times),
-    scroll: (notches) => this.requireHands().scroll(notches),
+    pointer: async (x, y, click) => {
+      this.assertHidAllowed("pointer");
+      return this.requireHands().pointer(x, y, click);
+    },
+    keys: async (combo, times) => {
+      this.assertHidAllowed("keys");
+      return this.requireHands().keys(combo, times);
+    },
+    scroll: async (notches) => {
+      this.assertHidAllowed("scroll");
+      return this.requireHands().scroll(notches);
+    },
     type: async (text: string) => {
+      this.assertHidAllowed("type");
       const hands = this.requireHands();
       const before = await readClipboard().catch(() => null);
-      await writeClipboard(text);
+      await writeClipboard(text, undefined, {
+        ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+      });
       try {
         if (!rehearsing()) await hands.keys(["ctrl", "v"], 1);
       } finally {
-        if (before !== null) await writeClipboard(before).catch(() => undefined);
+        if (before !== null) {
+          await writeClipboard(before, undefined, {
+            ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+          }).catch(() => undefined);
+        }
       }
     },
   };
 
   readonly clipboard: NonNullable<PlatformAdapter["clipboard"]> = {
     read: () => readClipboard(),
-    write: (text: string) => writeClipboard(text),
+    write: async (text: string) => {
+      if (this.antiCheatGuard?.isVirtualHidLocked()) {
+        this.assertHidAllowed("clipboard:write");
+      }
+      return writeClipboard(text, undefined, {
+        ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+      });
+    },
   };
 
   readonly media: NonNullable<PlatformAdapter["media"]> = {

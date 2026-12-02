@@ -1,5 +1,10 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  assertAntiCheatBoundary,
+  findProtectedGameTarget,
+  type AntiCheatBoundaryGuard,
+} from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
 import type { Control, ControlList } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
@@ -15,6 +20,7 @@ export type MacOsCommandRunner = (
 export interface MacOsAdapterOptions {
   runCommand?: MacOsCommandRunner;
   spawnCommand?: (command: string, args: readonly string[]) => ChildProcess;
+  antiCheatGuard?: AntiCheatBoundaryGuard;
 }
 
 const KNOWN_MAC_GAME_APPS = [
@@ -203,13 +209,19 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
   readonly platform = "darwin" as const;
   private readonly runCommand: MacOsCommandRunner;
   private readonly spawnCommand: (command: string, args: readonly string[]) => ChildProcess;
+  private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
 
   constructor(options: MacOsAdapterOptions = {}) {
     this.runCommand = options.runCommand ?? defaultRun;
+    this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.spawnCommand =
       options.spawnCommand ??
       ((command, args) =>
         spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
+  }
+
+  private assertHidAllowed(action: string, ...targets: (string | undefined)[]): void {
+    assertAntiCheatBoundary(action, { guard: this.antiCheatGuard, targets });
   }
 
   private async jxa<T>(script: string): Promise<T | null> {
@@ -267,6 +279,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     act: async (windowId: string, action: WindowAction): Promise<boolean> => {
+      this.assertHidAllowed(`window:${action}`, windowId);
       const pid = Number(windowId.split(":")[0]);
       if (!Number.isInteger(pid) || pid <= 0) return false;
       const script = `
@@ -287,6 +300,9 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     lockScreen: async (): Promise<void> => {
+      if (this.antiCheatGuard?.isVirtualHidLocked()) {
+        this.assertHidAllowed("lock_screen");
+      }
       await this.runCommand("osascript", [
         "-e",
         'tell application "System Events" to keystroke "q" using {command down, control down}',
@@ -296,6 +312,12 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
     controls: async (target, words): Promise<ControlList> => {
+      if (
+        this.antiCheatGuard?.isVirtualHidLocked() ||
+        findProtectedGameTarget(target.app, target.title)
+      ) {
+        this.assertHidAllowed("controls", target.app, target.title);
+      }
       const script = `
         const se = Application("System Events");
         const proc = se.applicationProcesses.whose({ unixId: ${target.pid} })[0];
@@ -328,6 +350,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     press: async (target, control) => {
+      this.assertHidAllowed("press", target.app, target.title);
       const list = await this.accessibilityTree.controls(target, control.name);
       const picked =
         control.which !== undefined
@@ -347,6 +370,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     fill: async (target, control, text) => {
+      this.assertHidAllowed("fill", target.app, target.title);
       const list = await this.accessibilityTree.controls(target, control.name);
       const picked =
         control.which !== undefined
@@ -368,6 +392,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
     pointer: async (x, y, click): Promise<void> => {
+      this.assertHidAllowed("pointer");
       const script = `
         ObjC.import("ApplicationServices");
         const pt = { x: ${Math.round(x)}, y: ${Math.round(y)} };
@@ -389,6 +414,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     keys: async (combo, times = 1): Promise<void> => {
+      this.assertHidAllowed("keys");
       const modifiers: string[] = [];
       let mainKey = combo[combo.length - 1] ?? "";
       for (const part of combo.slice(0, -1)) {
@@ -408,6 +434,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     type: async (text): Promise<void> => {
+      this.assertHidAllowed("type");
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",
@@ -417,6 +444,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
     },
 
     scroll: async (notches): Promise<void> => {
+      this.assertHidAllowed("scroll");
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",
@@ -432,6 +460,9 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       return stdout;
     },
     write: async (text) => {
+      if (this.antiCheatGuard?.isVirtualHidLocked()) {
+        this.assertHidAllowed("clipboard:write");
+      }
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",

@@ -1,3 +1,4 @@
+import { findProtectedGameTarget, type AntiCheatBoundaryGuard } from "../antiCheatGuard.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import type { Control } from "../hands.ts";
 import { forbidden, type OperateAction } from "../operateRules.ts";
@@ -82,6 +83,7 @@ export interface SafeDispatchRequest {
   actualForeground: { id: string; app: string; title: string } | null;
   ownApps?: readonly string[];
   userAddress?: string;
+  antiCheatGuard?: AntiCheatBoundaryGuard;
 }
 
 export interface SafeDispatchDecision {
@@ -91,12 +93,34 @@ export interface SafeDispatchDecision {
 
 /**
  * Shared cross-platform pre-dispatch safety gate executed identically on Linux and Windows:
- * 1. Master hands-off switch check.
- * 2. Forbidden / password-manager / system-auth / own-window isolation.
- * 3. Terminal typing / key injection block (both Linux + Windows terminals).
- * 4. Immediate foreground-window re-verification before clicking or sending keys.
+ * 1. Anti-Cheat Safe Game Mode virtual-HID lock & synchronous protected-game signature check.
+ * 2. Master hands-off switch check.
+ * 3. Forbidden / password-manager / system-auth / own-window isolation.
+ * 4. Terminal typing / key injection block (both Linux + Windows terminals).
+ * 5. Immediate foreground-window re-verification before clicking or sending keys.
  */
 export function assertSafeDesktopDispatch(req: SafeDispatchRequest): SafeDispatchDecision {
+  if (req.antiCheatGuard?.isVirtualHidLocked()) {
+    const activeGame = req.antiCheatGuard.activeGame()?.game ?? "a protected game";
+    return {
+      allowed: false,
+      reason: `Anti-Cheat Safe Game Mode virtual-HID lock active for "${activeGame}": blocked "${req.action}".`,
+    };
+  }
+
+  const protectedHit = findProtectedGameTarget(
+    req.targetWindow.app,
+    req.targetWindow.title,
+    req.actualForeground?.app,
+    req.actualForeground?.title,
+  );
+  if (protectedHit) {
+    return {
+      allowed: false,
+      reason: `Anti-Cheat Safe Game Mode refused virtual-HID "${req.action}" targeting protected game "${protectedHit.target}" (${protectedHit.antiCheat}).`,
+    };
+  }
+
   if (req.handsOff) {
     return {
       allowed: false,

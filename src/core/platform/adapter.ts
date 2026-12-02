@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { AntiCheatBoundaryGuard } from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
 import type { ControlList, Hands, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
@@ -48,13 +49,16 @@ export interface PlatformAdapter {
     companionOverlay?: PlatformCompanionOverlay;
   };
   readonly accessibilityTree: {
-    controls(target: { pid: number; title: string }, words?: string): Promise<ControlList>;
+    controls(
+      target: { pid: number; title: string; app?: string },
+      words?: string,
+    ): Promise<ControlList>;
     press(
-      target: { pid: number; title: string },
+      target: { pid: number; title: string; app?: string },
       control: { name?: string; which?: number },
     ): Promise<{ kind: string; name: string; on?: boolean }>;
     fill(
-      target: { pid: number; title: string },
+      target: { pid: number; title: string; app?: string },
       control: { name?: string; which?: number },
       text: string,
     ): Promise<{ field: string; now: string }>;
@@ -110,6 +114,7 @@ export interface PlatformAdapterOptions {
   winScriptPath?: string;
   portal?: XdgDesktopPortalAdapter;
   companionOverlay?: PlatformCompanionOverlay;
+  antiCheatGuard?: AntiCheatBoundaryGuard;
 }
 
 export function createPlatformAdapter(options: PlatformAdapterOptions): PlatformAdapter {
@@ -118,10 +123,13 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
     return new WindowsPlatformAdapter({
       scriptPath:
         options.winScriptPath ?? join(resolveBundledRoot(process.cwd()), "hands", "win_hands.ps1"),
+      ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
     });
   }
   if (target === "darwin") {
-    return new MacOsPlatformAdapter();
+    return new MacOsPlatformAdapter({
+      ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
+    });
   }
   return new LinuxPlatformAdapter({
     scriptDir: options.scriptDir,
@@ -129,6 +137,7 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
     handsScript: options.handsScript,
     portal: options.portal,
     companionOverlay: options.companionOverlay,
+    ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
   });
 }
 
