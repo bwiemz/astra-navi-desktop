@@ -23,6 +23,7 @@ import {
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
+  DANGEROUS_REASON,
   hasShellExpansion,
   isInside,
   isPlainWebAddress,
@@ -57,6 +58,7 @@ export {
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
+  DANGEROUS_REASON,
   hasShellExpansion,
   isBroadPath,
   isPlainWebAddress,
@@ -452,9 +454,23 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
   const commandRisk = await classifyCommand(command, context);
   switch (commandRisk) {
     case "sensitive":
-      return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON, commandRisk };
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: SENSITIVE_REASON,
+        commandRisk,
+      };
     case "broad":
       return { decision: "ask", sensitive: true, reason: BROAD_REASON, commandRisk };
+    case "dangerous":
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: DANGEROUS_REASON,
+        commandRisk,
+      };
     case "opaque":
       return {
         decision: "ask",
@@ -785,6 +801,7 @@ export async function toolVerdict(
     context.handsOff === true ||
     verdict.commandRisk === "sensitive" ||
     verdict.commandRisk === "broad" ||
+    verdict.commandRisk === "dangerous" ||
     verdict.commandRisk === "opaque" ||
     verdict.reason === DECK_LOG_PROTECTED_REASON ||
     verdict.reason === AWAY_DEVICE_REASON ||

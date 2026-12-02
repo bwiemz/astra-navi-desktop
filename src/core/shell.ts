@@ -291,6 +291,238 @@ const FILE_TESTS = new Set(["-e", "-f", "-d", "-s", "-r", "-L", "-h"]);
 const noAddresses: Rule = (args) => args.every((arg) => !arg.includes("://"));
 const PACKAGE_WORDS = [/^--(?:quiet|color=\w+|noconfirm)$/, "-q"] as const;
 
+const PS_NON_FILE_PROVIDER_RE = /^[A-Za-z][A-Za-z0-9_-]+:/;
+
+const GIT_SAFE_GLOBAL_FLAGS = new Set([
+  "--no-pager",
+  "-P",
+  "--paginate",
+  "--no-optional-locks",
+  "--literal-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+  "--no-replace-objects",
+]);
+
+const GIT_STATUS_FLAGS: readonly (string | RegExp)[] = [
+  "-s",
+  "--short",
+  "-b",
+  "--branch",
+  "-u",
+  "--untracked-files",
+  /^--untracked-files=(?:no|normal|all)$/,
+  "--porcelain",
+  /^--porcelain=(?:v1|v2)$/,
+  "--ignored",
+  /^--ignored=(?:traditional|no|matching)$/,
+  "-z",
+  "--column",
+  "--no-column",
+  "--show-stash",
+  "--ahead-behind",
+  "--no-ahead-behind",
+  "--renames",
+  "--no-renames",
+  "--find-renames",
+  "-v",
+  "--verbose",
+  "--long",
+];
+
+const GIT_LOG_DIFF_VALUE_FLAGS = new Set([
+  "-n",
+  "--max-count",
+  "--skip",
+  "--since",
+  "--after",
+  "--until",
+  "--before",
+  "--author",
+  "--committer",
+  "--grep",
+  "--date",
+  "--format",
+  "--pretty",
+  "-S",
+  "-G",
+  "-L",
+  "-U",
+]);
+
+const GIT_LOG_DIFF_SINGLE_FLAGS: readonly (string | RegExp)[] = [
+  "--oneline",
+  "-p",
+  "--patch",
+  "-s",
+  "--no-patch",
+  /^-U\d+$/,
+  /^--unified=\d+$/,
+  "-w",
+  "--ignore-all-space",
+  "--ignore-space-change",
+  "--ignore-space-at-eol",
+  "--ignore-blank-lines",
+  "--stat",
+  /^--stat=[\d,]+$/,
+  "--numstat",
+  "--shortstat",
+  "--summary",
+  "--name-only",
+  "--name-status",
+  "--word-diff",
+  /^--word-diff=(?:color|plain|porcelain|none)$/,
+  "--check",
+  "--dirstat",
+  /^--dirstat=[\w,]+$/,
+  "--compact-summary",
+  "--graph",
+  "--decorate",
+  /^--decorate=(?:short|full|auto|no)$/,
+  "--no-decorate",
+  "--all",
+  "--branches",
+  "--tags",
+  "--remotes",
+  "--follow",
+  "--first-parent",
+  "--merges",
+  "--no-merges",
+  "--reverse",
+  "--abbrev-commit",
+  "--no-abbrev-commit",
+  /^--abbrev=\d+$/,
+  "--color",
+  /^--color=(?:always|never|auto)$/,
+  "--no-color",
+  "--cached",
+  "--staged",
+  "--full-index",
+  "--binary",
+  "--relative",
+  /^--relative=[^\n]+$/,
+  /^-n\d+$/,
+  /^-\d+$/,
+  /^--max-count=\d+$/,
+  /^--skip=\d+$/,
+  /^--(?:since|after|until|before|author|committer|grep|date|format|pretty)=[^\n]+$/,
+  "-M",
+  /^-M\d*%?$/,
+  "-C",
+  /^-C\d*%?$/,
+  "--find-renames",
+  "--find-copies",
+  /^--diff-filter=[ACDMRTUXB*]+$/i,
+  "--topo-order",
+  "--date-order",
+  "--author-date-order",
+  "--no-renames",
+  "--patience",
+  "--histogram",
+  "--minimal",
+];
+
+const gitRule: Rule = (args) => {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i] ?? "";
+    if (GIT_SAFE_GLOBAL_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg === "-C") {
+      const dir = args[i + 1];
+      if (!dir || dir.startsWith("-")) return false;
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    break;
+  }
+  const sub = args[i];
+  if (sub !== "status" && sub !== "log" && sub !== "diff") return false;
+  const rest = args.slice(i + 1);
+  let afterDoubleDash = false;
+  for (let j = 0; j < rest.length; j += 1) {
+    const arg = rest[j] ?? "";
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (afterDoubleDash) continue;
+    if (sub === "status") {
+      if (isOption(arg)) {
+        const ok = GIT_STATUS_FLAGS.some((entry) =>
+          typeof entry === "string" ? entry === arg : entry.test(arg),
+        );
+        if (!ok) return false;
+      }
+      continue;
+    }
+    if (GIT_LOG_DIFF_VALUE_FLAGS.has(arg)) {
+      if (j + 1 >= rest.length) return false;
+      j += 1;
+      continue;
+    }
+    if (isOption(arg)) {
+      const ok = GIT_LOG_DIFF_SINGLE_FLAGS.some((entry) =>
+        typeof entry === "string" ? entry === arg : entry.test(arg),
+      );
+      if (!ok) return false;
+    }
+  }
+  return true;
+};
+
+const PS_GCI_VALUE_FLAGS = new Set([
+  "-path",
+  "-literalpath",
+  "-filter",
+  "-include",
+  "-exclude",
+  "-depth",
+  "-attributes",
+  "-erroraction",
+  "-warningaction",
+]);
+
+const PS_GCI_BOOL_FLAGS = new Set([
+  "-recurse",
+  "-force",
+  "-name",
+  "-directory",
+  "-file",
+  "-hidden",
+  "-readonly",
+  "-system",
+  "-followsymlink",
+]);
+
+const getChildItemRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (PS_NON_FILE_PROVIDER_RE.test(arg)) return false;
+    if (isOption(arg)) {
+      const lower = arg.toLowerCase();
+      if (PS_GCI_VALUE_FLAGS.has(lower)) {
+        const next = args[i + 1];
+        if (!next || PS_NON_FILE_PROVIDER_RE.test(next)) return false;
+        i += 1;
+        continue;
+      }
+      if (PS_GCI_BOOL_FLAGS.has(lower)) continue;
+      return false;
+    }
+  }
+  return true;
+};
+
+const dirRule: Rule = (args) => args.every((arg) => !PS_NON_FILE_PROVIDER_RE.test(arg));
+
+const CASE_INSENSITIVE_READ_ONLY_RULES: Record<string, Rule> = {
+  "get-childitem": getChildItemRule,
+};
+
 /** Every command the assistant may run unasked, with what it may be given. */
 const READ_ONLY_RULES: Record<string, Rule> = {
   ls: anyArguments,
@@ -375,6 +607,28 @@ const READ_ONLY_RULES: Record<string, Rule> = {
     "--user", "--no-pager", "--all", "-l", /^--(?:type|state)=[\w,-]+$/,
   ]), // prettier-ignore
   "xdg-mime": subCommand(/^query$/),
+  git: gitRule,
+  dir: dirRule,
+  brew: subCommand(/^(?:list|ls|info|search|deps|outdated|leaves)$/, [
+    "--formula",
+    "--formulae",
+    "--cask",
+    "--casks",
+    "--versions",
+    "--full-name",
+    "--multiple",
+    "--pinned",
+    "--built-from-source",
+    "--installed-on-request",
+    "--installed-as-dependency",
+    "--poured-from-bottle",
+    "--json",
+    /^--json=v\d+$/,
+    "-1",
+    "-l",
+    "-r",
+    "-t",
+  ]),
 };
 
 function isReadOnlyWords(words: string[]): boolean {
@@ -382,7 +636,11 @@ function isReadOnlyWords(words: string[]): boolean {
   if (name === undefined) return false;
   // No listed command needs a web address, and several programs quietly fetch one.
   if (words.some((word) => word.includes("://"))) return false;
-  const rule = Object.hasOwn(READ_ONLY_RULES, name) ? READ_ONLY_RULES[name] : undefined;
+  const rule = Object.hasOwn(READ_ONLY_RULES, name)
+    ? READ_ONLY_RULES[name]
+    : Object.hasOwn(CASE_INSENSITIVE_READ_ONLY_RULES, name.toLowerCase())
+      ? CASE_INSENSITIVE_READ_ONLY_RULES[name.toLowerCase()]
+      : undefined;
   if (rule) return rule(args);
   // Asking an installed program for its version or help text. Bare names only, so this
   // cannot be pointed at a file planted somewhere.
