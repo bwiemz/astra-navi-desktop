@@ -644,16 +644,20 @@ const KEYCHAIN_SECURITY_SUBCOMMANDS = new Set([
 ]);
 
 const PS_SECRET_DRIVE_RE =
-  /^(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|variable|alias|function|wsman):/i;
+  /^(?:(?:[\w.]+[\\/])?(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|registry|certificate|environment|variable|alias|function|wsman)::?|[\w.]+(?:[\\/][\w]+)?::)/i;
 
 function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
   if (tokens.length === 0) return false;
   const verb = (tokens[0]?.value ?? "").replace(/^.*[/\\]/, "").toLowerCase();
   const base = verb.replace(/\.exe$/i, "");
   if (base === "security") {
-    const sub = tokens[1]?.value.toLowerCase() ?? "";
-    if (KEYCHAIN_SECURITY_SUBCOMMANDS.has(sub)) return true;
-    return tokens.slice(1).some((t) => /^-(?:w|wa)$/i.test(t.value));
+    return tokens.slice(1).some((t) => {
+      const val = t.value.toLowerCase();
+      if (!val.startsWith("-")) {
+        return KEYCHAIN_SECURITY_SUBCOMMANDS.has(val);
+      }
+      return /^-(?:w|wa)$/i.test(val);
+    });
   }
   if (base === "secret-tool") {
     return tokens.length > 1;
@@ -666,6 +670,8 @@ function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
     base === "gci" ||
     base === "get-item" ||
     base === "gi" ||
+    base === "get-itemproperty" ||
+    base === "gp" ||
     base === "get-content" ||
     base === "gc" ||
     base === "ls" ||
@@ -855,15 +861,144 @@ function isDangerousPipelineStage(
   })();
 }
 
+const NETCAT_TUNNEL_VERBS = new Set([
+  "nc",
+  "ncat",
+  "netcat",
+  "nc.traditional",
+  "nc.openbsd",
+  "socat",
+  "telnet",
+]);
+
+function extractProcessSubstitutions(
+  command: string,
+): Array<{ kind: "<" | ">"; body: string; stagePrefix: string }> {
+  const out: Array<{ kind: "<" | ">"; body: string; stagePrefix: string }> = [];
+  let quote: "'" | '"' | null = null;
+  let stageStart = 0;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? "";
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    const prev = i > 0 ? (command[i - 1] ?? "") : "";
+    const next = i + 1 < command.length ? (command[i + 1] ?? "") : "";
+    if (ch === ";" || ch === "\n" || ch === "|" || (ch === "&" && prev !== ">" && next !== ">")) {
+      stageStart = i + 1;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && next === "(" && prev !== ch) {
+      const stagePrefix = command.slice(stageStart, i).trim();
+      let depth = 1;
+      let innerQuote: "'" | '"' | null = null;
+      let j = i + 2;
+      while (j < command.length && depth > 0) {
+        const ic = command[j] ?? "";
+        if (innerQuote === "'") {
+          if (ic === "'") innerQuote = null;
+        } else if (ic === "\\" && j + 1 < command.length) {
+          j += 1;
+        } else if (innerQuote === '"') {
+          if (ic === '"') innerQuote = null;
+        } else if (ic === "'" || ic === '"') {
+          innerQuote = ic;
+        } else if (ic === "(") {
+          depth += 1;
+        } else if (ic === ")") {
+          depth -= 1;
+        }
+        j += 1;
+      }
+      if (depth === 0) {
+        const body = command.slice(i + 2, j - 1).trim();
+        out.push({ kind: ch, body, stagePrefix });
+        i = j - 1;
+      }
+    }
+  }
+  return out;
+}
+
+function stageUsesAnyVerb(stageText: string, verbSet: ReadonlySet<string>): boolean {
+  const tokens = parseShellTokens(stageText);
+  if (tokens.length === 0) return false;
+  const unwrapped = unwrapShellTokens(tokens, 0);
+  return unwrapped.allTokenLists.some(
+    (tl) => tl.length > 0 && verbSet.has(baseCmdVerb(tl[0]?.value ?? "")),
+  );
+}
+
+function scriptUsesAnyVerb(script: string, verbSet: ReadonlySet<string>): boolean {
+  const pipelines = extractUnwrappedPipelines(script);
+  for (const pipeline of pipelines) {
+    for (const stageVariants of pipeline) {
+      for (const tokens of stageVariants) {
+        if (tokens.length > 0 && verbSet.has(baseCmdVerb(tokens[0]?.value ?? ""))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 async function isDangerousCommand(
   rawCommand: string,
   home: string,
   targetResolve: (word: string) => Promise<string | null>,
+  depth = 0,
 ): Promise<boolean> {
+  if (depth >= 8) return false;
+
+  for (const sub of extractProcessSubstitutions(rawCommand)) {
+    if (!sub.body) continue;
+    const prefixTokens = parseShellTokens(sub.stagePrefix);
+    const prefixVerb = baseCmdVerb(prefixTokens[0]?.value ?? "");
+    if (sub.kind === "<" && stageUsesAnyVerb(sub.stagePrefix, INTERPRETER_VERBS)) {
+      if (
+        scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS) ||
+        (await isDangerousCommand(sub.body, home, targetResolve, depth + 1))
+      ) {
+        return true;
+      }
+    }
+    if (
+      sub.kind === ">" &&
+      scriptUsesAnyVerb(sub.body, INTERPRETER_VERBS) &&
+      stageUsesAnyVerb(sub.stagePrefix, DOWNLOADER_VERBS)
+    ) {
+      return true;
+    }
+    if (!NON_EXEC_DATA_CMDS.has(prefixVerb)) {
+      if (await isDangerousCommand(sub.body, home, targetResolve, depth + 1)) {
+        return true;
+      }
+    }
+  }
+
   const pipelines = extractUnwrappedPipelines(rawCommand);
   let sawDownloadToFile = false;
+  let sawMkfifo = false;
+  let sawNetcat = false;
+  let sawInteractiveShell = false;
   for (const pipeline of pipelines) {
     let sawDownloaderInPipeline = false;
+    let pipelineHasNetcat = false;
+    let pipelineHasShell = false;
     for (let stageIdx = 0; stageIdx < pipeline.length; stageIdx += 1) {
       const stageVariants = pipeline[stageIdx] ?? [];
       for (const tokens of stageVariants) {
@@ -873,6 +1008,40 @@ async function isDangerousCommand(
         }
         const verb = baseCmdVerb(tokens[0]?.value ?? "");
         const args = tokens.slice(1).map((t) => t.value);
+        if (verb === "mkfifo" || verb === "mknod") {
+          sawMkfifo = true;
+        }
+        if (NETCAT_TUNNEL_VERBS.has(verb)) {
+          sawNetcat = true;
+          pipelineHasNetcat = true;
+        }
+        if (SHELL_INTERPRETER_CMDS.has(verb)) {
+          pipelineHasShell = true;
+          if (args.some((a) => a === "-i" || a === "--interactive" || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(a))) {
+            sawInteractiveShell = true;
+          }
+        }
+        const joinedStage = tokens.map((t) => t.value).join(" ");
+        for (const sub of extractProcessSubstitutions(joinedStage)) {
+          if (!sub.body) continue;
+          if (sub.kind === "<" && scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS)) {
+            sawDownloaderInPipeline = true;
+            if (INTERPRETER_VERBS.has(verb)) return true;
+          }
+          if (
+            sub.kind === ">" &&
+            scriptUsesAnyVerb(sub.body, INTERPRETER_VERBS) &&
+            (DOWNLOADER_VERBS.has(verb) || sawDownloaderInPipeline)
+          ) {
+            return true;
+          }
+          if (
+            (!NON_EXEC_DATA_CMDS.has(verb) || INTERPRETER_VERBS.has(verb)) &&
+            (await isDangerousCommand(sub.body, home, targetResolve, depth + 1))
+          ) {
+            return true;
+          }
+        }
         if (DOWNLOADER_VERBS.has(verb)) {
           sawDownloaderInPipeline = true;
           if (
@@ -902,6 +1071,12 @@ async function isDangerousCommand(
         }
       }
     }
+    if (pipelineHasNetcat && pipelineHasShell) {
+      return true;
+    }
+  }
+  if (sawMkfifo && (sawNetcat || sawInteractiveShell)) {
+    return true;
   }
   return false;
 }

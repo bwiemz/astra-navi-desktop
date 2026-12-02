@@ -291,7 +291,8 @@ const FILE_TESTS = new Set(["-e", "-f", "-d", "-s", "-r", "-L", "-h"]);
 const noAddresses: Rule = (args) => args.every((arg) => !arg.includes("://"));
 const PACKAGE_WORDS = [/^--(?:quiet|color=\w+|noconfirm)$/, "-q"] as const;
 
-const PS_NON_FILE_PROVIDER_RE = /^[A-Za-z][A-Za-z0-9_-]+:/;
+const PS_NON_FILE_PROVIDER_RE =
+  /^(?:[A-Za-z][A-Za-z0-9_.-]+:|(?:[\w.]+[\\/])?[\w]+::)/i;
 
 const GIT_SAFE_GLOBAL_FLAGS = new Set([
   "--no-pager",
@@ -330,10 +331,10 @@ const GIT_STATUS_FLAGS: readonly (string | RegExp)[] = [
   "--long",
 ];
 
+const GIT_LOG_DIFF_NUMERIC_VALUE_FLAGS = new Set(["-n", "--max-count", "--skip"]);
+
 const GIT_LOG_DIFF_VALUE_FLAGS = new Set([
-  "-n",
-  "--max-count",
-  "--skip",
+  ...GIT_LOG_DIFF_NUMERIC_VALUE_FLAGS,
   "--since",
   "--after",
   "--until",
@@ -342,12 +343,9 @@ const GIT_LOG_DIFF_VALUE_FLAGS = new Set([
   "--committer",
   "--grep",
   "--date",
-  "--format",
-  "--pretty",
   "-S",
   "-G",
   "-L",
-  "-U",
 ]);
 
 const GIT_LOG_DIFF_SINGLE_FLAGS: readonly (string | RegExp)[] = [
@@ -460,7 +458,9 @@ const gitRule: Rule = (args) => {
       continue;
     }
     if (GIT_LOG_DIFF_VALUE_FLAGS.has(arg)) {
-      if (j + 1 >= rest.length) return false;
+      const next = rest[j + 1];
+      if (!next || next.startsWith("-")) return false;
+      if (GIT_LOG_DIFF_NUMERIC_VALUE_FLAGS.has(arg) && !/^\d+$/.test(next)) return false;
       j += 1;
       continue;
     }
@@ -506,7 +506,7 @@ const getChildItemRule: Rule = (args) => {
       const lower = arg.toLowerCase();
       if (PS_GCI_VALUE_FLAGS.has(lower)) {
         const next = args[i + 1];
-        if (!next || PS_NON_FILE_PROVIDER_RE.test(next)) return false;
+        if (!next || next.startsWith("-") || PS_NON_FILE_PROVIDER_RE.test(next)) return false;
         i += 1;
         continue;
       }
