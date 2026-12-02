@@ -306,6 +306,8 @@ describe("what she keeps of the notifications", () => {
   it("writes nothing to disk", async () => {
     const dir = await mkdtemp(join(tmpdir(), "aichan-notices-"));
     const before = process.env["AI_CHAN_DATA_DIR"];
+    const beforeAstra = process.env["ASTRA_NAVI_DATA_DIR"];
+    delete process.env["ASTRA_NAVI_DATA_DIR"];
     process.env["AI_CHAN_DATA_DIR"] = dir;
     try {
       const notices = watch();
@@ -316,6 +318,8 @@ describe("what she keeps of the notifications", () => {
     } finally {
       if (before === undefined) delete process.env["AI_CHAN_DATA_DIR"];
       else process.env["AI_CHAN_DATA_DIR"] = before;
+      if (beforeAstra === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = beforeAstra;
       await rm(dir, { recursive: true, force: true });
     }
   });

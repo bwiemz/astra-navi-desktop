@@ -3,13 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
+let prevDataDir: string | undefined;
 
 async function makeTempDir(prefix = "astranavi-cli-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -29,8 +30,13 @@ function captureStream(): { stream: { write(s: string): void }; text(): string }
   };
 }
 
+beforeEach(() => {
+  prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+});
+
 afterEach(async () => {
-  delete process.env["ASTRA_NAVI_DATA_DIR"];
+  if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+  else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });

@@ -27,15 +27,18 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 let root: string;
 let workspace: string;
+let prevDataDir: string | undefined;
 
 beforeEach(async () => {
+  prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
   root = await mkdtemp(join(tmpdir(), "aichan-audit-dry-"));
   workspace = join(root, "workspace");
   await mkdir(workspace, { recursive: true });
 });
 
 afterEach(async () => {
-  delete process.env["ASTRA_NAVI_DATA_DIR"];
+  if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+  else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
   delete process.env["ASTRA_NAVI_DAEMON_SOCKET"];
   await rm(root, { recursive: true, force: true });
 });

@@ -85,18 +85,28 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     const pathsMod = await loadPathsModule();
     const semanticMod = await loadSemanticBridgeModule();
 
-    await sb.scopedProcessEnv(() => {
-      expect(pathsMod.dataDir()).toBe(sb.dataDir);
-      expect(pathsMod.workspaceDir()).toBe(sb.workspaceDir);
-      expect(pathsMod.modelsDir()).toBe(sb.modelsDir);
-      expect(pathsMod.storeFile()).toBe(join(sb.dataDir, "her.db"));
-      expect(semanticMod.defaultDomBridgeSocketPath("linux")).toBe(
-        join(sb.runtimeDir, "dom-bridge.sock"),
-      );
-    });
+    const savedBeforeDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+    Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
+    try {
+      await sb.scopedProcessEnv(() => {
+        expect(pathsMod.dataDir()).toBe(sb.dataDir);
+        expect(pathsMod.workspaceDir()).toBe(sb.workspaceDir);
+        expect(pathsMod.modelsDir()).toBe(sb.modelsDir);
+        expect(pathsMod.storeFile()).toBe(join(sb.dataDir, "her.db"));
+        expect(semanticMod.defaultDomBridgeSocketPath("linux")).toBe(
+          join(sb.runtimeDir, "dom-bridge.sock"),
+        );
+      });
 
-    expect(process.env["HOME"]).toBe(savedBeforeHome);
-    expect(Object.hasOwn(process.env, "ASTRA_NAVI_DATA_DIR")).toBe(false);
+      expect(process.env["HOME"]).toBe(savedBeforeHome);
+      expect(Object.hasOwn(process.env, "ASTRA_NAVI_DATA_DIR")).toBe(false);
+    } finally {
+      if (savedBeforeDataDir === undefined) {
+        Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
+      } else {
+        process.env["ASTRA_NAVI_DATA_DIR"] = savedBeforeDataDir;
+      }
+    }
 
     const certBundle = await sb.ensureTlsCert();
     await assertFileMode(certBundle.keyPemPath, 0o600);
