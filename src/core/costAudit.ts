@@ -624,7 +624,12 @@ export function registerSafetySubsystem(
   deps: SafetySubsystemDeps = {},
 ): SafetySubsystemHandle {
   const grantStore = deps.grantStore ?? new CapabilityGrantStore();
-  const dryRunner = deps.dryRunner ?? new CausalDryRunner();
+  const dryRunner =
+    deps.dryRunner ??
+    new CausalDryRunner({
+      home: daemon.getEnvironment()?.home,
+      privateDirs: [daemon.getDataDir()],
+    });
   let snapshotUndo: SnapshotUndoManager | null = deps.snapshotUndo ?? null;
   let costAudit: CostAuditLog | null = deps.costAudit ?? null;
   let quarantinedReader: QuarantinedReader | null = deps.quarantinedReader ?? null;
@@ -638,6 +643,8 @@ export function registerSafetySubsystem(
       snapshotUndo = new SnapshotUndoManager({
         snapshotRoot: join(ctx.dataDir, "snapshots"),
         actionLog: actionLog ?? undefined,
+        home: ctx.daemon.getEnvironment()?.home,
+        privateDirs: [ctx.dataDir],
       });
     } else if (actionLog) {
       snapshotUndo.attachActionLog(actionLog);
@@ -710,7 +717,7 @@ export function registerSafetySubsystem(
           ...(rec["allowUnderReadOutsideText"] === true
             ? { allowUnderReadOutsideText: true }
             : {}),
-          home: homedir(),
+          home: daemon.getEnvironment()?.home ?? homedir(),
           ...(workspaceDir ? { workspace: workspaceDir } : {}),
         };
         const grant = grantStore.issue(input);

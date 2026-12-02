@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
-import { dataDir as resolveDefaultDataDir } from "./paths.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeContext, type EpisodeKind, type EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -694,7 +693,7 @@ export function registerMemorySubsystem(
     if (!store || !memory) {
       throw new Error("Memory subsystem core stores are not initialized.");
     }
-    return { store, memory, dataDir: ctxRef?.dataDir ?? resolveDefaultDataDir() };
+    return { store, memory, dataDir: ctxRef?.dataDir ?? daemon.getDataDir() };
   };
 
   daemon.registerSubsystem("memory", {

@@ -42,14 +42,18 @@ export function resolveDaemonSocketPath(customDataDir?: string): string {
   if (override && override.trim().length > 0) return normalizeIpcSocketPath(override.trim());
 
   const resolvedDataDir = customDataDir ?? dataDir();
+  const hasCustomDir =
+    Boolean(customDataDir) ||
+    Boolean(process.env["ASTRA_NAVI_DATA_DIR"]) ||
+    Boolean(process.env["AI_CHAN_DATA_DIR"]);
   if (process.platform === "win32") {
-    const hasCustomDir =
-      Boolean(customDataDir) ||
-      Boolean(process.env["ASTRA_NAVI_DATA_DIR"]) ||
-      Boolean(process.env["AI_CHAN_DATA_DIR"]);
     if (!hasCustomDir) return "\\\\.\\pipe\\astranavi-daemon";
     const suffix = createHash("sha256").update(resolvedDataDir).digest("hex").slice(0, 12);
     return `\\\\.\\pipe\\astranavi-daemon-${suffix}`;
+  }
+
+  if (hasCustomDir) {
+    return normalizeIpcSocketPath(join(resolvedDataDir, "daemon.sock"));
   }
 
   const maxBytes = process.platform === "darwin" ? 96 : 100;

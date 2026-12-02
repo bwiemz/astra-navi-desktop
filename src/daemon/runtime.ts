@@ -241,6 +241,7 @@ export interface AstraDaemonOptions {
   bundledRoot?: string;
   config?: ConfigStore;
   dataDirOverride?: string;
+  workspaceDirOverride?: string;
   socketPath?: string;
   tokenFile?: string;
   startIpcServer?: boolean;
@@ -293,6 +294,7 @@ export class AstraDaemon {
   private readonly bundledRoot: string;
   private readonly appName: string;
   private readonly dataPath: string;
+  private readonly workspacePath: string;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -358,19 +360,26 @@ export class AstraDaemon {
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
     this.dataPath = options.dataDirOverride ?? dataDir();
+    this.workspacePath = options.workspaceDirOverride ?? workspaceDir();
     this.bundledRoot =
       options.bundledRoot ?? resolveBundledRoot(options.appRoot ?? process.cwd());
     this.appName = options.appName ?? "Astra Navi";
-    this.config = options.config ?? new ConfigStore(configFile());
+    this.config = options.config ?? new ConfigStore(configFile(this.dataPath));
     this.uiBridge = options.uiBridge ?? {};
-    this.traceFile = new TraceFile(tracesFile());
+    this.traceFile = new TraceFile(tracesFile(this.dataPath));
     this.trainingSink = new TrainingSink({
-      pairsFile: trainingPairsFile(),
-      sftFile: distilledSftFile(),
+      pairsFile: trainingPairsFile(this.dataPath),
+      sftFile: distilledSftFile(this.dataPath),
       systemPrompt: () => this.brain?.instructions() ?? "",
     });
   }
 
+  getDataDir(): string {
+    return this.dataPath;
+  }
+  getWorkspaceDir(): string {
+    return this.environment?.workspace ?? this.workspacePath;
+  }
   getConfigStore(): ConfigStore {
     return this.config;
   }
@@ -538,7 +547,7 @@ export class AstraDaemon {
       reach: this.reach,
       mcpHub: this.mcpHub,
       dataDir: this.dataPath,
-      workspaceDir: this.environment?.workspace ?? workspaceDir(),
+      workspaceDir: this.getWorkspaceDir(),
     };
   }
 
@@ -654,22 +663,22 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const memory = new MemoryStore(memoryFile());
+    const memory = new MemoryStore(memoryFile(this.dataPath));
     await memory.load();
     this.memoryStore = memory;
 
-    const store = new HerStore(storeFile());
+    const store = new HerStore(storeFile(this.dataPath));
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
 
-    this.environment = await detectEnvironment(workspaceDir());
+    this.environment = await detectEnvironment(this.workspacePath);
 
     this.portal = new XdgDesktopPortalAdapter();
     this.platformAdapter = createPlatformAdapter({
-      scriptDir: scratchDir(),
+      scriptDir: scratchDir(this.dataPath),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       winScriptPath: join(this.bundledRoot, "hands", "win_hands.ps1"),
       portal: this.portal,
@@ -712,7 +721,7 @@ export class AstraDaemon {
         : cardGameOnCard();
 
     this.engine = new LocalEngine({
-      modelsDir: modelsDir(),
+      modelsDir: modelsDir(this.dataPath),
       choice:
         process.env["ASTRA_NAVI_BRAIN"] ??
         process.env["AI_CHAN_BRAIN"] ??
@@ -748,24 +757,29 @@ export class AstraDaemon {
     this.startShipServices(this.environment.workspace);
 
     const thinker = this.engine;
-    this.routines = new RoutineWatch(routinesFile());
+    this.routines = new RoutineWatch(routinesFile(this.dataPath));
     await this.routines.load();
-    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(), "speech")), store);
+    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
     this.learner = new Learner({
       memory,
       recall: this.recall,
       ask: (instructions, text, signal) => thinker.sideQuestion(instructions, text, signal),
-      journalFile: journalFile(),
+      journalFile: journalFile(this.dataPath),
       quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
       userAddress: () => this.config.value.character.userAddress,
       onLearned: (learned) => void this.noticeRoutines(learned),
     });
     await this.learner.load();
-    this.archive = new ConversationArchive(archiveFile(), this.recall.embedder, undefined, store);
+    this.archive = new ConversationArchive(
+      archiveFile(this.dataPath),
+      this.recall.embedder,
+      undefined,
+      store,
+    );
     await this.archive.load();
-    this.actions = new ActionLog(actionsFile(), undefined, store);
+    this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
-    await rm(scratchDir(), { recursive: true, force: true }).catch(() => undefined);
+    await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
 
     let cachedTotalVramBytes: number | null = null;
     try {
@@ -781,7 +795,7 @@ export class AstraDaemon {
     }
 
     this.visionSidecar = new LlamaVisionSidecar({
-      modelsDir: modelsDir(),
+      modelsDir: modelsDir(this.dataPath),
       brainChoice: () => this.config.value.brain,
       totalVramBytes: () => this.engine?.knownTotalVramBytes() ?? cachedTotalVramBytes,
       enabled: () => this.config.value.sight.nativeVision,
@@ -798,7 +812,7 @@ export class AstraDaemon {
       },
     });
 
-    this.sight = new Sight(join(modelsDir(), "speech"), scratchDir(), {
+    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), scratchDir(this.dataPath), {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
@@ -824,12 +838,12 @@ export class AstraDaemon {
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
-      scriptDir: scratchDir(),
-      modelsCacheDir: join(modelsDir(), "speech"),
+      scriptDir: scratchDir(this.dataPath),
+      modelsCacheDir: join(modelsDir(this.dataPath), "speech"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
       adapter: this.platformAdapter ?? undefined,
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
-      stationDir: stationDir(),
+      stationDir: stationDir(this.dataPath),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
       semanticResolver: this.semanticResolver,
       onNotice: (text) =>
@@ -879,7 +893,7 @@ export class AstraDaemon {
     });
 
     this.searchBudget = new SearchBudget(
-      searchCountFile(),
+      searchCountFile(this.dataPath),
       () => this.config.value.search.braveMonthlyLimit,
     );
     await this.searchBudget.load();
@@ -888,7 +902,7 @@ export class AstraDaemon {
     this.uiBridge.setPhoneLink?.(hasPhoneLink);
 
     this.fleet = new Fleet({
-      dir: fleetDir(),
+      dir: fleetDir(this.dataPath),
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
@@ -1001,7 +1015,7 @@ export class AstraDaemon {
         hands: this.reach.hands,
         adapter: this.platformAdapter ?? undefined,
         ownApps: [this.appName],
-        scriptDir: scratchDir(),
+        scriptDir: scratchDir(this.dataPath),
         ...this.reach.desktopExtras,
       },
       hands: this.reach.handsServices,
@@ -1017,7 +1031,7 @@ export class AstraDaemon {
             : null,
       environment: this.environment,
       engine: this.engine,
-      historyFile: historyFile(),
+      historyFile: historyFile(this.dataPath),
       compiledSkills: this.compiledSkills ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
       onTrace: (trace) => {
@@ -1039,7 +1053,7 @@ export class AstraDaemon {
               reminders: this.reminders,
               missions: this.missions,
               board: this.board ?? undefined,
-              deckLogFile: deckLogFile(),
+              deckLogFile: deckLogFile(this.environment.workspace),
               research: this.research,
               selfCheck: () =>
                 this.uiBridge.onRunSelfCheck
@@ -1245,7 +1259,7 @@ export class AstraDaemon {
       },
     });
 
-    this.reminders = new ReminderStore(remindersFile(), (reminder, lateByMs) => {
+    this.reminders = new ReminderStore(remindersFile(this.dataPath), (reminder, lateByMs) => {
       const late =
         lateByMs > 5 * 60_000
           ? ` (it was due ${Math.round(lateByMs / 60_000)} minutes ago, while the app was closed)`
@@ -1261,7 +1275,7 @@ export class AstraDaemon {
     });
 
     this.gameWatch = new GameWatch({
-      file: playLogFile(),
+      file: playLogFile(this.dataPath),
       store: this.store ?? undefined,
       adapter: this.platformAdapter ?? undefined,
       onStarted: (game) => {
@@ -1284,7 +1298,7 @@ export class AstraDaemon {
     });
 
     this.agenda = new Agenda({
-      file: agendaFile(),
+      file: agendaFile(this.dataPath),
       sources: () =>
         this.options.agendaConfig
           ? this.options.agendaConfig.sources()
@@ -1300,12 +1314,16 @@ export class AstraDaemon {
       raise: (event) => void this.initiative?.raise(event),
     });
 
-    this.orders = new StandingOrders(ordersFile(), {
+    this.orders = new StandingOrders(ordersFile(this.dataPath), {
       store: this.store ?? undefined,
       userAddress: () => this.config.value.character.userAddress,
       read: (check, signal) =>
         orderReader({ workspace, fleet: this.fleet ?? undefined })(check, signal),
-      mayLook: orderGuard({ workspace, home: homedir(), privateDirs: [this.dataPath] }),
+      mayLook: orderGuard({
+        workspace,
+        home: this.environment?.home ?? homedir(),
+        privateDirs: [this.dataPath],
+      }),
       onNews: ({ order, text, outside, plain, reason }) => {
         if (reason === "matched") {
           void this.board?.wakeForOrder(order.id, plain);
@@ -1372,7 +1390,7 @@ export class AstraDaemon {
 
     const desk = this.approvalDesk;
     this.board = new MissionBoard({
-      file: missionsFile(),
+      file: missionsFile(this.dataPath),
       judge: (step) =>
         this.brain
           ? judgeStep(step, this.brain.standingPolicy())
@@ -1484,7 +1502,7 @@ export class AstraDaemon {
     const [status, updates, log, onToday] = await Promise.all([
       readShipStatus(),
       pendingUpdates(),
-      readFile(deckLogFile(), "utf8").catch(() => ""),
+      readFile(deckLogFile(this.getWorkspaceDir()), "utf8").catch(() => ""),
       this.agenda
         ? this.agenda
             .between(
@@ -1601,7 +1619,7 @@ export class AstraDaemon {
         (this.research?.busy ? 1 : 0) +
         (this.board?.list().filter((m) => m.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
-      workspaceDir: this.environment?.workspace ?? workspaceDir(),
+      workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
     };
@@ -1703,7 +1721,7 @@ export class AstraDaemon {
               privateDirs: [this.dataPath],
             });
           const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
-          const ws = this.environment?.workspace ?? workspaceDir();
+          const ws = this.getWorkspaceDir();
           const preview = buildActionPreview(
             "run_command",
             { command: effectiveText },

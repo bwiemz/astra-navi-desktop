@@ -1773,8 +1773,8 @@ export function registerWorkspaceWorkflowSubsystem(
   let runner = deps.runner ?? null;
 
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
-    const dataDir = ctx?.dataDir ?? process.cwd();
-    const workspaceDir = ctx?.workspaceDir ?? process.cwd();
+    const dataDir = ctx?.dataDir ?? daemon.getDataDir();
+    const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
       if (!workspaces) {
       workspaces = new IsolatedWorkspaceManager({
         runtimeDir: join(dataDir, "workspaces"),
