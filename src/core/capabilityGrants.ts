@@ -3,7 +3,12 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
-import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
+import {
+  decodeFileUriInput,
+  globOverlapsStartupPersistence,
+  isStartupPersistencePath,
+  safePercentDecode,
+} from "./riskRules.ts";
 
 export interface CapabilityGrant {
   grantId: string;
@@ -62,6 +67,31 @@ export interface CapabilityGrantStoreOptions {
 
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_INVOCATIONS = 50;
+
+const READ_ONLY_GRANT_TOOLS: ReadonlySet<string> = new Set([
+  "read_file",
+  "web_search",
+  "read_web_page",
+  "recall",
+  "find_apps",
+  "ship_status",
+  "calculate",
+  "weather",
+  "find_files",
+  "look_at_screen",
+  "self_check",
+  "listen_to_pc",
+  "notifications",
+  "memory_read",
+  "memory_search",
+  "memory_get",
+  "episodic_search",
+  "files_read",
+]);
+
+function isWriteCapableGrantTool(toolName: string): boolean {
+  return !READ_ONLY_GRANT_TOOLS.has(toolName.trim());
+}
 
 function expandHomePath(raw: string, home: string): string {
   let norm = raw.replace(/\\/g, "/").replace(/^\/+(?=~(?:\/|$))/, "");
@@ -560,10 +590,35 @@ export class CapabilityGrantStore {
         : DEFAULT_MAX_INVOCATIONS;
 
     const home = input.home ?? this.defaultHome;
-    const pathGlobs = input.pathGlobs
-      ?.map((g) => g.trim())
-      .filter(Boolean)
-      .map((g) => normalizeGlobPattern(g, { home, workspace: input.workspace }));
+    const rawGlobs = input.pathGlobs?.map((g) => g.trim()).filter(Boolean);
+    const hasWriteTool = tools.some(isWriteCapableGrantTool);
+    if (hasWriteTool && rawGlobs) {
+      for (const rawGlob of rawGlobs) {
+        if (
+          isStartupPersistencePath(rawGlob) ||
+          globOverlapsStartupPersistence(rawGlob, { home, workspace: input.workspace })
+        ) {
+          throw new Error(
+            "CapabilityGrant cannot authorize write access targeting startup or autostart folders.",
+          );
+        }
+      }
+    }
+    const pathGlobs = rawGlobs?.map((g) =>
+      normalizeGlobPattern(g, { home, workspace: input.workspace }),
+    );
+    if (hasWriteTool && pathGlobs) {
+      for (const normGlob of pathGlobs) {
+        if (
+          isStartupPersistencePath(normGlob) ||
+          globOverlapsStartupPersistence(normGlob, { home, workspace: input.workspace })
+        ) {
+          throw new Error(
+            "CapabilityGrant cannot authorize write access targeting startup or autostart folders.",
+          );
+        }
+      }
+    }
 
     const mcpTools = input.mcpTools?.map((m) => m.trim()).filter(Boolean);
 
@@ -602,6 +657,22 @@ export class CapabilityGrantStore {
     const taskId = query.taskId.trim();
     if (!taskId) return null;
     const home = query.home ?? this.defaultHome;
+    if (isWriteCapableGrantTool(query.toolName) && query.paths && query.paths.length > 0) {
+      const touchesStartup = (target: string): boolean => {
+        if (isStartupPersistencePath(target)) return true;
+        const canonicalTarget = canonicalizeGrantPathSync(target, {
+          home,
+          workspace: query.workspace,
+        });
+        return isStartupPersistencePath(canonicalTarget);
+      };
+      for (const raw of query.paths) {
+        if (touchesStartup(raw)) return null;
+        for (const chainTarget of extractCompositePathChainTargets(raw)) {
+          if (touchesStartup(chainTarget)) return null;
+        }
+      }
+    }
 
     for (const grant of this.grants.values()) {
       if (grant.taskId !== taskId) continue;

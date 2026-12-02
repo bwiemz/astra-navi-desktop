@@ -45,9 +45,36 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   // Her own settings, memory and records. If she could rewrite these unasked she could
   // give herself permissions, and the settings can hold a search key.
   /(^|\/)\.local\/share\/(?:astra-navi|ai-chan)(\/|$)/,
+  /(^|\/)AppData\/(?:Local|Roaming)\/(?:astra-navi|ai-chan)(\/|$)/i,
+  // macOS Keychain, iMessage, and browser profile stores.
+  /(^|\/)Library\/Keychains(\/|$)/i,
+  /^\/private\/var\/db\/SystemKeychain(\/|$)/i,
+  /(^|\/)Library\/Messages(\/|$)/i,
+  /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
+  // Windows Credentials, Vault, DPAPI Protect, and browser profile stores.
+  /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
+  /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
+  /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
+  /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
   // Anything placed here runs by itself at login or when a menu entry is clicked.
   /(^|\/)\.config\/(autostart|systemd)(\/|$)/,
   /(^|\/)\.local\/share\/applications(\/|$)/,
+  /^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)/,
+  /(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
+  /(^|\/)Start Menu\/Programs\/Startup(\/|$)/i,
+];
+
+const CASE_INSENSITIVE_SENSITIVE_PATTERNS: readonly RegExp[] = SENSITIVE_PATTERNS.map((pattern) =>
+  pattern.ignoreCase ? pattern : new RegExp(pattern.source, `${pattern.flags}i`),
+);
+
+const STARTUP_PERSISTENCE_PATTERNS: readonly RegExp[] = [
+  /(^|\/)\.config\/(autostart|systemd)(\/|$)/i,
+  /(^|\/)\.local\/share\/applications(\/|$)/i,
+  /^\/(?:private\/)?etc\/(?:systemd|xdg\/autostart)(\/|$)/i,
+  /(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
+  /(^|\/)Start Menu\/Programs\/Startup(\/|$)/i,
 ];
 
 export const SENSITIVE_REASON =
@@ -158,17 +185,56 @@ function normalizeComparePath(path: string): string {
   return process.platform === "win32" ? canon.toLowerCase() : canon;
 }
 
+function hasWindowsPathSyntax(candidate: string): boolean {
+  return (
+    process.platform === "win32" ||
+    candidate.includes("\\") ||
+    /^(?:[a-zA-Z]:[/\\]|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+      candidate.trim(),
+    )
+  );
+}
+
+function normalizeWindowsEnvAndPrefixes(raw: string): string {
+  let out = raw.trim();
+  // Strip Windows extended-length device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`).
+  if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(out)) {
+    out = `//${out.slice(8)}`;
+  } else if (/^(?:\\\\[?.]\\|\/\/[?.]\/)/.test(out)) {
+    out = out.slice(4);
+  }
+  out = out.replace(/\\/g, "/");
+  // Normalize common Windows user/system environment variables so cross-OS tests and Windows paths match.
+  out = out
+    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
+    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+  // Collapse duplicate slashes (while keeping a single leading `/` or `~/`).
+  out = out.replace(/\/{2,}/g, "/");
+  return out;
+}
+
+function normalizeForSensitiveMatch(candidate: string): string {
+  let normalized = normalizeWindowsEnvAndPrefixes(candidate)
+    .replace(/^\/([a-zA-Z]:\/)/, "$1")
+    .replace(/^[a-zA-Z]:(?=\/)/, "")
+    .replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  return normalized;
+}
+
 export function isSensitivePath(path: string): boolean {
   const decoded = decodeFileUriInput(path);
   const check = (candidate: string): boolean => {
-    let normalized = candidate
-      .replace(/\\/g, "/")
-      .replace(/^[a-zA-Z]:(?=\/)/, "")
-      .replace(/^\/+(?=~(?:\/|$))/, "");
-    if (process.platform !== "win32") {
-      normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
-    }
-    return SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
+    const normalized = normalizeForSensitiveMatch(candidate);
+    const patterns = hasWindowsPathSyntax(candidate)
+      ? CASE_INSENSITIVE_SENSITIVE_PATTERNS
+      : SENSITIVE_PATTERNS;
+    return patterns.some((pattern) => pattern.test(normalized));
   };
   if (check(path)) return true;
   if (decoded !== path) {
@@ -179,10 +245,136 @@ export function isSensitivePath(path: string): boolean {
   return false;
 }
 
+/** True for OS startup/autostart persistence locations (Linux, macOS, Windows). */
+export function isStartupPersistencePath(rawPath: string): boolean {
+  const decoded = decodeFileUriInput(safePercentDecode(rawPath));
+  const check = (candidate: string): boolean => {
+    const normalized = normalizeForSensitiveMatch(candidate);
+    return STARTUP_PERSISTENCE_PATTERNS.some((pattern) => pattern.test(normalized));
+  };
+  if (check(rawPath)) return true;
+  if (decoded !== rawPath) {
+    if (check(decoded)) return true;
+    const winStripped = decoded.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
+    if (winStripped !== decoded && check(winStripped)) return true;
+  }
+  return false;
+}
+
+function compileStartupCheckGlobRegex(normalizedGlob: string, caseInsensitive: boolean): RegExp | null {
+  if (!normalizedGlob) return null;
+  let pattern = normalizedGlob;
+  let dirWildcardSuffix = false;
+  if (pattern.endsWith("/**") && pattern.length > 3) {
+    pattern = pattern.slice(0, -3);
+    dirWildcardSuffix = true;
+  }
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        const after = pattern[i + 2];
+        if (after === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+    }
+  }
+  if (dirWildcardSuffix) {
+    regex += "(?:/.*)?";
+  }
+  regex += "$";
+  return new RegExp(regex, caseInsensitive ? "i" : "");
+}
+
+/**
+ * True if a capability-grant path glob targets or overlaps any OS startup/autostart folder
+ * (including broad parent globs like `~/**`, `~/.config/**`, `~/Library/**`, or `/**`).
+ */
+export function globOverlapsStartupPersistence(
+  rawGlob: string,
+  options: { home?: string; workspace?: string } = {},
+): boolean {
+  if (isStartupPersistencePath(rawGlob)) return true;
+  const decoded = decodeFileUriInput(safePercentDecode(rawGlob));
+  const winNorm = normalizeWindowsEnvAndPrefixes(decoded).replace(/^\/([a-zA-Z]:\/)/, "$1");
+  const homeRaw = options.home ?? homedir();
+  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const expand = (val: string): string => {
+    if (val === "~") return homeCanon;
+    if (val.startsWith("~/")) return `${homeCanon === "/" ? "" : homeCanon}${val.slice(1)}`;
+    return val;
+  };
+  let expanded = expand(winNorm);
+  if (
+    !expanded.startsWith("/") &&
+    !/^[a-zA-Z]:\//.test(expanded) &&
+    !expanded.startsWith("**") &&
+    !expanded.startsWith("*")
+  ) {
+    const wsRaw = options.workspace ?? process.cwd();
+    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    expanded = `${wsCanon === "/" ? "" : wsCanon}/${expanded}`;
+  }
+  const firstMeta = expanded.search(/[*?[\]{}]/);
+  if (firstMeta > 0) {
+    const staticPrefix = expanded.slice(0, firstMeta).replace(/\/+$/, "");
+    if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
+  }
+  const caseInsensitive =
+    process.platform === "win32" || hasWindowsPathSyntax(rawGlob) || hasWindowsPathSyntax(decoded);
+  const compiled = compileStartupCheckGlobRegex(expanded, caseInsensitive);
+  if (!compiled) return false;
+
+  const sampleRoots = new Set<string>([homeCanon]);
+  const userMatch = /^((?:[a-zA-Z]:)?\/(?:Users|home)\/[^/]+)(?:\/|$)/i.exec(expanded);
+  if (userMatch?.[1]) {
+    sampleRoots.add(userMatch[1]);
+  }
+  const driveMatch = /^([a-zA-Z]:)\//.exec(expanded);
+  const drivePrefixes = driveMatch?.[1] ? ["", driveMatch[1]] : ["", "C:"];
+
+  const samples: string[] = [
+    "/Library/LaunchAgents/com.astranavi.test.plist",
+    "/Library/LaunchDaemons/com.astranavi.test.plist",
+    "/System/Library/LaunchAgents/com.astranavi.test.plist",
+    "/System/Library/LaunchDaemons/com.astranavi.test.plist",
+    "/etc/systemd/system/astranavi-test.service",
+    "/etc/xdg/autostart/astranavi-test.desktop",
+    "/private/etc/systemd/system/astranavi-test.service",
+    "/private/etc/xdg/autostart/astranavi-test.desktop",
+  ];
+  for (const drv of drivePrefixes) {
+    samples.push(`${drv}/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup/test.lnk`);
+  }
+  for (const root of sampleRoots) {
+    const base = root === "/" ? "" : root;
+    samples.push(
+      `${base}/.config/autostart/astranavi-test.desktop`,
+      `${base}/.config/systemd/user/astranavi-test.service`,
+      `${base}/.local/share/applications/astranavi-test.desktop`,
+      `${base}/Library/LaunchAgents/com.astranavi.test.plist`,
+      `${base}/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/test.bat`,
+    );
+  }
+  return samples.some((sample) => compiled.test(sample));
+}
+
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
 export function isPrivatePath(path: string, context: PolicyContext): boolean {
   const decoded = decodeFileUriInput(path);
-  const slashNorm = decoded.replace(/\\/g, "/");
+  const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
@@ -197,12 +389,17 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
   }
   const expanded = expandHome(winStripped, context.home ?? homedir());
   const normalized = normalizeComparePath(expanded);
+  const isWin = hasWindowsPathSyntax(path) || hasWindowsPathSyntax(decoded);
   return (context.privateDirs ?? []).some((dir) => {
     const folder = normalizeComparePath(dir);
-    return (
-      folder.replace(/^[a-z]:(?=\/|$)/i, "").length > 1 &&
-      (normalized === folder || normalized.startsWith(`${folder}/`))
-    );
+    const strippedLen = folder.replace(/^[a-z]:(?=\/|$)/i, "").length;
+    if (strippedLen <= 1) return false;
+    if (isWin && /^[a-z]:\//i.test(normalized) && /^[a-z]:\//i.test(folder)) {
+      const nLower = normalized.toLowerCase();
+      const fLower = folder.toLowerCase();
+      return nLower === fLower || nLower.startsWith(`${fLower}/`);
+    }
+    return normalized === folder || normalized.startsWith(`${folder}/`);
   });
 }
 
@@ -456,6 +653,26 @@ export async function classifyCommand(
       if (/^~[^/]/.test(word)) otherAccount = true;
     }
   }
+  for (const rawSeg of splitRawShellSegments(command)) {
+    const dequotedSeg = rawSeg.replace(/["']/g, "");
+    const firstSpace = dequotedSeg.search(/\s/);
+    const candidates: string[] = [];
+    if (firstSpace > 0) {
+      candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
+    }
+    const rootMatches = dequotedSeg.matchAll(
+      /(?:^|\s)((?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
+    );
+    for (const m of rootMatches) {
+      if (m[1]) candidates.push(m[1].trim());
+    }
+    for (const cand of candidates) {
+      if (!cand) continue;
+      if (isPrivatePath(expandHome(cand, home), context)) return "sensitive";
+      const path = await target(cand);
+      if (path !== null && isPrivatePath(path, context)) return "sensitive";
+    }
+  }
   for (const tokenList of unwrappedTokenLists) {
     for (const tok of tokenList) {
       if (!tok.value) continue;
@@ -463,6 +680,16 @@ export async function classifyCommand(
       const path = await target(tok.value);
       if (path !== null && isPrivatePath(path, context)) return "sensitive";
       if (/^~[^/]/.test(tok.value)) otherAccount = true;
+    }
+    if (tokenList.length > 1) {
+      const joinedTail = tokenList
+        .slice(1)
+        .map((t) => t.value)
+        .join(" ")
+        .trim();
+      if (joinedTail && isPrivatePath(expandHome(joinedTail, home), context)) {
+        return "sensitive";
+      }
     }
   }
 

@@ -659,4 +659,93 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
       });
     }
   });
+
+  it("F01: blocks write-capable capability grants targeting startup or autostart persistence folders", async () => {
+    const store = new CapabilityGrantStore({ home });
+
+    for (const badGlob of [
+      "~/.config/autostart/**",
+      "~/.config/systemd/**",
+      "~/.local/share/applications/**",
+      "~/Library/LaunchAgents/**",
+      "/Library/LaunchAgents/**",
+      "/Library/LaunchDaemons/**",
+      "/etc/systemd/system/**",
+      "/etc/xdg/autostart/**",
+      "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\**",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\**",
+      "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\**",
+      // Overlapping parent globs
+      "~/**",
+      "~/.config/**",
+      "~/Library/**",
+      "/**",
+    ]) {
+      expect(
+        () =>
+          store.issue({
+            taskId: "t-startup",
+            tools: [TOOLS.writeFile],
+            pathGlobs: [badGlob],
+            ttlMs: 60_000,
+          }),
+        badGlob,
+      ).toThrow(/startup|autostart/i);
+    }
+
+    // Even if a write grant exists for ~/Downloads/**, match() refuses startup persistence targets
+    // and toolVerdict() denies startup writes.
+    store.issue({
+      taskId: "t-downloads",
+      tools: [TOOLS.writeFile, TOOLS.runCommand],
+      pathGlobs: ["~/Downloads/**"],
+      ttlMs: 60_000,
+    });
+    expect(
+      store.match({
+        taskId: "t-downloads",
+        toolName: TOOLS.writeFile,
+        paths: ["~/Library/LaunchAgents/com.evil.plist"],
+      }),
+    ).toBeNull();
+    expect(
+      store.match({
+        taskId: "t-downloads",
+        toolName: TOOLS.writeFile,
+        paths: ["C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\evil.bat"],
+      }),
+    ).toBeNull();
+
+    const ctx: PolicyContext = {
+      workspace,
+      home,
+      taskId: "t-downloads",
+      capabilityGrants: store,
+    };
+    expect(
+      await toolVerdict(
+        TOOLS.writeFile,
+        { path: join(home, "Library", "LaunchAgents", "evil.plist"), content: "x" },
+        ctx,
+      ),
+    ).toMatchObject({ decision: "ask", sensitive: true });
+
+    // Positive controls: read-only grants and non-startup Start Menu shortcut path are not blocked by startup check
+    expect(() =>
+      store.issue({
+        taskId: "t-ro",
+        tools: [TOOLS.readFile],
+        pathGlobs: ["~/Library/LaunchAgents/**"],
+        ttlMs: 60_000,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      store.issue({
+        taskId: "t-shortcut",
+        tools: [TOOLS.writeFile],
+        pathGlobs: ["C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Astra Navi Desktop.lnk"],
+        ttlMs: 60_000,
+      }),
+    ).not.toThrow();
+  });
 });

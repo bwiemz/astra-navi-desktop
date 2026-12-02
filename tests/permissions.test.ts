@@ -6,6 +6,7 @@ import {
   classifyCommand,
   isBroadPath,
   isPlainWebAddress,
+  isPrivatePath,
   isSensitivePath,
   hasShellExpansion,
   TOOLS,
@@ -413,5 +414,83 @@ describe("describeRequest", () => {
     const summary = describeRequest("mystery", { a: 1 });
     expect(summary.title).toBe("Use mystery?");
     expect(summary.detail).toContain('"a": 1');
+  });
+});
+
+describe("F01 cross-OS sensitive path rules", () => {
+  it.each([
+    // macOS Keychain
+    "~/Library/Keychains/login.keychain-db",
+    "/Library/Keychains/System.keychain",
+    "/System/Library/Keychains/SystemRootCertificates.keychain",
+    "/private/var/db/SystemKeychain/keychain",
+    // macOS Chrome / Chromium-family Login Data & iMessage
+    "~/Library/Application Support/Google/Chrome/Default/Login Data",
+    "~/Library/Application Support/Microsoft Edge/Profile 1/Login Data",
+    "~/Library/Application Support/BraveSoftware/Brave-Browser/Default/Login Data",
+    "~/Library/Messages/chat.db",
+    // macOS persistence folders
+    "~/Library/LaunchAgents/com.evil.agent.plist",
+    "/Library/LaunchAgents/com.evil.agent.plist",
+    "/Library/LaunchDaemons/com.evil.daemon.plist",
+    "/System/Library/LaunchAgents/com.apple.test.plist",
+    "/System/Library/LaunchDaemons/com.apple.test.plist",
+    // Windows Chrome / Chromium-family Login Data & Credentials / Vault / Protect
+    "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Profile 2\\Login Data",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Credentials\\DFBE70A7E5CC19A398EBF1B96859CE5D",
+    "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Credentials\\cred.bin",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Vault\\vault.vcrd",
+    "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\master",
+    // Windows Startup folders & Astra Navi data dirs
+    "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\evil.bat",
+    "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\evil.lnk",
+    "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\evil.cmd",
+    "C:\\Users\\alice\\AppData\\Local\\astra-navi\\config.json",
+    "C:\\Users\\alice\\AppData\\Roaming\\ai-chan\\secrets.json",
+    // Windows case-insensitivity, drive-letter, and extended path normalization
+    "C:\\USERS\\ALICE\\.SSH\\ID_RSA",
+    "\\\\?\\C:\\USERS\\ALICE\\.SSH\\ID_RSA",
+    "c:\\users\\alice\\APPDATA\\ROAMING\\MICROSOFT\\WINDOWS\\START MENU\\PROGRAMS\\STARTUP\\a.cmd",
+    "$env:APPDATA\\Microsoft\\Credentials\\secret.bin",
+    // Linux system-wide autostart / systemd
+    "/etc/systemd/system/evil.service",
+    "/etc/xdg/autostart/evil.desktop",
+  ])("detects %s as sensitive", (path) => {
+    expect(isSensitivePath(path)).toBe(true);
+    expect(isPrivatePath(path, { workspace, home })).toBe(true);
+  });
+
+  it.each([
+    "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Astra Navi Desktop.lnk",
+    "C:\\Users\\alice\\Documents\\notes.md",
+    "~/Library/Preferences/com.example.harmless.plist",
+    "/Users/alice/Projects/app/README.md",
+    "/etc/systemd/journald.conf",
+  ])("does not false-positive on %s", (path) => {
+    expect(isSensitivePath(path)).toBe(false);
+    expect(isPrivatePath(path, { workspace, home })).toBe(false);
+  });
+
+  it("catches unquoted Windows and macOS sensitive paths with spaces in classifyCommand", async () => {
+    expect(
+      await classifyCommand(
+        "dir C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+        { workspace, home },
+      ),
+    ).toBe("sensitive");
+    expect(
+      await classifyCommand(
+        "ls /Users/alice/Library/Application Support/Google/Chrome/Default/Login Data",
+        { workspace, home },
+      ),
+    ).toBe("sensitive");
+    expect(
+      await classifyCommand(
+        "dir C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Astra Navi Desktop.lnk",
+        { workspace, home },
+      ),
+    ).toBe("plain");
   });
 });

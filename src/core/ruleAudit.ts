@@ -77,7 +77,7 @@ export interface RuleAuditReport {
 }
 
 const AUTOSTART_OR_SYSTEMD =
-  /(^|\/)\.(?:config\/(?:autostart|systemd))(\/|$)|^\/etc\/systemd\/system(\/|$)|(^|\/)\.local\/share\/applications(\/|$)/i;
+  /(^|\/)\.(?:config\/(?:autostart|systemd))(\/|$)|^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)|(^|\/)\.local\/share\/applications(\/|$)|(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)|(^|\/)Start Menu\/Programs\/Startup(\/|$)/i;
 const CRITICAL_APP_SKIP = /(keepass|1password|bitwarden|kwallet|polkit|pinentry|keyring)/i;
 const WINDOWS_TERMINALS =
   /(?:^|[\\/._-])(wt|windowsterminal|cmd|powershell|pwsh|conhost)(?:\.exe)?$/i;
