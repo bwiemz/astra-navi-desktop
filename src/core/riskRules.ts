@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
@@ -189,7 +189,7 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   return (
     process.platform === "win32" ||
     candidate.includes("\\") ||
-    /^(?:[a-zA-Z]:[/\\]|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
       candidate.trim(),
     )
   );
@@ -220,9 +220,21 @@ function normalizeForSensitiveMatch(candidate: string): string {
   let normalized = normalizeWindowsEnvAndPrefixes(candidate)
     .replace(/^\/([a-zA-Z]:\/)/, "$1")
     .replace(/^[a-zA-Z]:(?=\/)/, "")
+    .replace(/^[a-zA-Z]:(?=[^/~])/, "")
     .replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (normalized === "~") return "~";
+  if (normalized.startsWith("~/")) {
+    const rest = posix.normalize(normalized.slice(2));
+    return rest === "." ? "~" : `~/${rest}`;
+  }
+  if (normalized.startsWith("//")) {
+    return `/${posix.normalize(normalized.slice(1))}`;
+  }
+  if (normalized) {
+    return posix.normalize(normalized);
   }
   return normalized;
 }
@@ -943,7 +955,7 @@ export async function classifyCommand(
       candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
     }
     const rootMatches = dequotedSeg.matchAll(
-      /(?:^|\s)((?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
+      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
     );
     for (const m of rootMatches) {
       if (m[1]) candidates.push(m[1].trim());

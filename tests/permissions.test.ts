@@ -468,6 +468,11 @@ describe("F01 cross-OS sensitive path rules", () => {
     "\\\\?\\C:\\USERS\\ALICE\\.SSH\\ID_RSA",
     "c:\\users\\alice\\APPDATA\\ROAMING\\MICROSOFT\\WINDOWS\\START MENU\\PROGRAMS\\STARTUP\\a.cmd",
     "$env:APPDATA\\Microsoft\\Credentials\\secret.bin",
+    // Dot-segment traversal normalization & drive-relative Windows paths
+    "~/Library/Application Support/../Keychains/login.keychain-db",
+    "~/Library/Preferences/../LaunchAgents/evil.plist",
+    "C:AppData\\Local\\Microsoft\\Credentials\\secret",
+    "C:AppData/Local/Microsoft/Credentials/secret",
     // Linux system-wide autostart / systemd
     "/etc/systemd/system/evil.service",
     "/etc/xdg/autostart/evil.desktop",
@@ -497,6 +502,12 @@ describe("F01 cross-OS sensitive path rules", () => {
     expect(
       await classifyCommand(
         "ls /Users/alice/Library/Application Support/Google/Chrome/Default/Login Data",
+        { workspace, home },
+      ),
+    ).toBe("sensitive");
+    expect(
+      await classifyCommand(
+        "cat C:AppData\\Local\\Microsoft\\Credentials\\secret",
         { workspace, home },
       ),
     ).toBe("sensitive");
