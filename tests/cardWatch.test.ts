@@ -16,7 +16,7 @@ describe("telling a game from the other programs on the graphics card", () => {
     ["/usr/bin/gamescope-wl", "gamescope-wl"],
     ["/opt/Emberfall/Emberfall-Linux-Shipping", "Emberfall-Linux-Shipping"],
   ])("takes %s for a game", (holder, name) => {
-    expect(gameAmongHolders(["/usr/bin/kwin_wayland", holder])).toBe(name);
+    expect(gameAmongHolders(["/usr/bin/kwin_wayland", holder], "linux")).toBe(name);
   });
 
   it("does not take the desktop, a browser, an editor or her own process for one", () => {
@@ -39,7 +39,7 @@ describe("telling a game from the other programs on the graphics card", () => {
     expect(await cardHolders("/nonexistent/nvidia-smi")).toBeNull();
     expect(await gameOnCard(() => Promise.resolve(null))).toBeNull();
     expect(
-      await gameOnCard(() => Promise.resolve([{ pid: null, name: "C:\\Game\\game.exe" }])),
+      await gameOnCard(() => Promise.resolve([{ pid: null, name: "C:\\Game\\game.exe" }]), undefined, "linux"),
     ).toBe("game.exe");
   });
 });
@@ -126,7 +126,7 @@ describe("a native game the card names only by how it was started", () => {
     expect(await gameOnCard(() => Promise.resolve([honkai]), look)).toBe("HonkaiImpact3rd");
     // With nothing but the layer to go by, the layer is still not the name.
     const bare: Holder = { pid: 9, name: "Z:\\game\\Play.exe" };
-    expect(await gameOnCard(() => Promise.resolve([bare]), look)).toBe("Play.exe");
+    expect(await gameOnCard(() => Promise.resolve([bare]), look, "linux")).toBe("Play.exe");
   });
 
   it("is not found, and nothing breaks, when the program cannot be looked into", async () => {

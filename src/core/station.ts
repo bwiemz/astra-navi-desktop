@@ -14,16 +14,31 @@ import { createServer as createDoor, isIP, type Server as Door, type Socket } fr
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
-import type {
-  FederationEnvelope,
-  FederationPayload,
-  StationFederation,
+import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
+import {
+  CrossDeviceDispatcher,
+  CrossDevicePolicyError,
+  CrossDeviceValidationError,
+  sanitizeOutboundPayload,
+} from "./crossDevice.ts";
+import {
+  sanitizeFederationPayload,
+  type FederationEnvelope,
+  type FederationPayload,
+  type StationFederation,
 } from "./federation.ts";
 import type { HouseholdIsolationManager, HouseholdRole } from "./household.ts";
+import {
+  hashApprovalCommand,
+  verifyCrossDeviceApprovalToken,
+  type ApprovalCard,
+} from "./missionApproval.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
-import type { ApprovalCard } from "./missionApproval.ts";
+import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
+import { withoutSecrets } from "./secrets.ts";
+import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { StationAccount } from "./stationAccount.ts";
 import { stationPage } from "./stationPage.ts";
 import type { ShownTrace } from "./trace.ts";
@@ -90,7 +105,30 @@ export type StationEvent =
   /** The one mission thread explicitly pinned at the PC for paired devices. */
   | { type: "pinned-mission"; mission: PinnedMissionView | null }
   /** A triggered standing-order alert safe to show on paired phones. */
-  | { type: "alert"; alert: StationAlert };
+  | { type: "alert"; alert: StationAlert }
+  /** Progress update for a cross-device command dispatched via POST /api/command. */
+  | {
+      type: "command-progress";
+      commandId: string;
+      command: string;
+      status: "accepted" | "running" | "completed" | "failed";
+      detail?: string;
+    }
+  /** Desktop requested a bounded single-use camera frame from paired mobile devices. */
+  | {
+      type: "camera-request";
+      requestId: string;
+      purpose: CameraBorrowPurpose;
+      facing?: "back" | "front";
+      expiresAt: number;
+    }
+  /** A borrowed camera upload completed and was validated (without leaking image bytes). */
+  | {
+      type: "camera-ready";
+      requestId: string;
+      mimeType: "image/jpeg" | "image/png";
+      bytes: number;
+    };
 
 export interface StationDeps {
   /** A private folder for the certificate, its key and the list of paired devices. */
@@ -145,6 +183,27 @@ export interface StationDeps {
     payload: FederationPayload,
     senderId: string,
   ): Promise<FederationPayload | undefined> | FederationPayload | undefined;
+  /** Optional cross-device typed command dispatcher (`POST /api/command`). */
+  crossDevice?: CrossDeviceDispatcher;
+  /** Optional cross-device command handler override (`POST /api/command`). */
+  onCommand?(req: {
+    command: string;
+    args: Record<string, unknown>;
+    device: PairedDevice;
+  }):
+    | Promise<{ ok: boolean; commandId?: string; result?: unknown; error?: string }>
+    | { ok: boolean; commandId?: string; result?: unknown; error?: string };
+  /** Optional callback receiving validated borrowed phone camera frames (`POST /api/camera/upload`). */
+  onCameraUpload?(upload: {
+    requestId: string;
+    mimeType: "image/jpeg" | "image/png";
+    data: Buffer;
+    device: PairedDevice;
+  }): Promise<void> | void;
+  /** Optional session continuity manager (`POST /api/handoff`). */
+  continuity?: SessionContinuityManager;
+  /** Optional HMAC secret for verifying `CrossDeviceApprovalToken` submissions on `POST /approve`. */
+  approvalTokenSecret?: string | Buffer;
   /**
    * Whoever holds a paired device asked for the sign-in password to be reset. Nothing
    * has been changed: the person at the PC is to be told, and may set a new one there.
@@ -187,6 +246,15 @@ const KEY_FILE = "key.pem";
 const DEVICES_FILE = "devices.json";
 
 const MAX_BODY_BYTES = 8 * 1024;
+const MAX_CAMERA_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_CAMERA_JSON_BYTES = Math.ceil(MAX_CAMERA_UPLOAD_BYTES * 1.4) + 16 * 1024;
+const MAX_PENDING_CAMERA_REQUESTS = 8;
+const CAMERA_PURPOSES: ReadonlySet<string> = new Set([
+  "document_scan",
+  "two_factor_qr",
+  "snapshot",
+]);
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const MAX_SAY_CHARS = 2000;
 export const MAX_DEVICES = 6;
 const MAX_NAME_CHARS = 40;
@@ -339,11 +407,12 @@ function privateAddresses(): string[] {
   return found;
 }
 
-/** Makes the certificate and its key with openssl. Nothing is left behind when it fails. */
+/** Makes the certificate and its key with openssl, falling back to pure Node crypto when openssl is absent. */
 async function makeWithOpenssl(dir: string, addresses: string[]): Promise<void> {
   const names = [...new Set([...addresses, "127.0.0.1"])].filter((entry) => isIP(entry) !== 0);
   const cert = join(dir, `${CERT_FILE}.new`);
   const key = join(dir, `${KEY_FILE}.new`);
+  let missingOpenssl = false;
   try {
     await new Promise<void>((resolve, reject) => {
       execFile(
@@ -370,17 +439,26 @@ async function makeWithOpenssl(dir: string, addresses: string[]): Promise<void> 
         { timeout: 30_000 },
         (error) => {
           if (!error) return resolve();
-          const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            missingOpenssl = true;
+            return resolve();
+          }
           reject(
             new Error(
-              missing
-                ? 'Other devices need an encrypted connection, and making one needs "openssl", which is not installed.'
-                : `The certificate for other devices could not be made: ${error.message.split("\n")[0] ?? "openssl failed"}`,
+              `The certificate for other devices could not be made: ${error.message.split("\n")[0] ?? "openssl failed"}`,
             ),
           );
         },
       );
     });
+    if (missingOpenssl) {
+      await writeSelfSignedCertFiles(join(dir, KEY_FILE), join(dir, CERT_FILE), {
+        commonName: "Astra Navi station",
+        ipAddresses: names,
+        days: 3650,
+      });
+      return;
+    }
     await chmod(key, 0o600);
     await rename(key, join(dir, KEY_FILE));
     await rename(cert, join(dir, CERT_FILE));
@@ -465,13 +543,13 @@ function sendJson(response: ServerResponse, status: number, body: unknown, close
   response.end(JSON.stringify(body));
 }
 
-/** Reads a small JSON body. Anything larger than the cap, or not JSON, is refused. */
-function readJson(request: IncomingMessage): Promise<unknown> {
+/** Reads a small JSON body up to `maxBytes`. Anything larger than the cap, or not JSON, is refused. */
+function readJsonWithLimit(request: IncomingMessage, maxBytes: number): Promise<unknown> {
   const kind = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
   if (kind !== "application/json") {
     return Promise.reject(new Refusal(415, "Send this as JSON."));
   }
-  if (Number(request.headers["content-length"] ?? 0) > MAX_BODY_BYTES) {
+  if (Number(request.headers["content-length"] ?? 0) > maxBytes) {
     return Promise.reject(new Refusal(413, "That is too long."));
   }
   return new Promise((resolve, reject) => {
@@ -486,7 +564,7 @@ function readJson(request: IncomingMessage): Promise<unknown> {
     request.on("data", (chunk: Buffer) => {
       if (settled) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         request.pause();
         fail(new Refusal(413, "That is too long."));
         return;
@@ -505,6 +583,10 @@ function readJson(request: IncomingMessage): Promise<unknown> {
     request.on("error", () => fail(new Refusal(400, "The message did not arrive whole.")));
     request.on("close", () => fail(new Refusal(400, "The message did not arrive whole.")));
   });
+}
+
+function readJson(request: IncomingMessage): Promise<unknown> {
+  return readJsonWithLimit(request, MAX_BODY_BYTES);
 }
 
 /** Reads a raw binary upload up to `maxBytes`. Refuses larger payloads with 413. */
@@ -581,6 +663,31 @@ export class Station {
   private lastStatus: "idle" | "thinking" = "idle";
   private replySoFar: string | null = null;
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
+  private readonly defaultCrossDevice: CrossDeviceDispatcher;
+  private readonly defaultContinuity: SessionContinuityManager;
+  private readonly pendingCameraRequests = new Map<
+    string,
+    {
+      requestId: string;
+      deviceId: string;
+      purpose: CameraBorrowPurpose;
+      facing?: "back" | "front";
+      expiresAt: number;
+    }
+  >();
+  private readonly cameraWaiters = new Map<
+    string,
+    {
+      resolve: (res: {
+        requestId: string;
+        mimeType: "image/jpeg" | "image/png";
+        data: Buffer;
+      }) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private readonly consumedApprovalTokens = new Map<string, number>();
 
   constructor(deps: StationDeps) {
     this.deps = deps;
@@ -588,6 +695,14 @@ export class Station {
       dir: deps.dir,
       now: () => this.now(),
       cost: deps.passwordCost,
+    });
+    this.defaultCrossDevice = new CrossDeviceDispatcher({
+      household: deps.household,
+      now: () => this.now(),
+    });
+    this.defaultContinuity = new SessionContinuityManager({
+      enabled: true,
+      now: () => this.now(),
     });
   }
 
@@ -767,6 +882,13 @@ export class Station {
     this.appPasses.clear();
     this.handovers.clear();
     this.takeovers.clear();
+    this.pendingCameraRequests.clear();
+    for (const waiter of this.cameraWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("Station stopped."));
+    }
+    this.cameraWaiters.clear();
+    this.consumedApprovalTokens.clear();
     this.account.signEveryoneOut();
     for (const stream of [...this.streams]) this.closeStream(stream);
     await new Promise<void>((resolve) => {
@@ -985,6 +1107,26 @@ export class Station {
       this.requireSession(request, device);
       return this.approve(request, response, device);
     }
+    if (route === "POST /api/command") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCommand(request, response, device);
+    }
+    if (route === "POST /api/camera/request") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCameraRequest(request, response, device);
+    }
+    if (route === "POST /api/camera/upload") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleCameraUpload(request, response, device);
+    }
+    if (route === "POST /api/handoff") {
+      const device = this.authenticate(request, address);
+      this.requireSession(request, device);
+      return this.handleHandoff(request, response, device);
+    }
     if (route === "GET /mission") {
       const device = this.authenticate(request, address);
       this.requireSession(request, device, false);
@@ -1102,10 +1244,403 @@ export class Station {
     if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || typeof allow !== "boolean") {
       throw new Refusal(400, "That is not an answer to a question.");
     }
+    const approvalToken = field(body, "approvalToken");
+    if (approvalToken !== undefined) {
+      const now = this.now();
+      const matchingCard = this.deps.approvals?.cards().find((card) => card.id === id);
+      const valid = verifyCrossDeviceApprovalToken(approvalToken, {
+        expectedApprovalId: id,
+        expectedDeviceId: device.id,
+        ...(matchingCard ? { expectedActionDigest: hashApprovalCommand(matchingCard.command) } : {}),
+        ...(this.deps.approvalTokenSecret !== undefined
+          ? { secret: this.deps.approvalTokenSecret }
+          : {}),
+        now,
+      });
+      if (!valid) {
+        throw new Refusal(403, "Invalid or expired cross-device approval token.");
+      }
+      const tokenObj = approvalToken as Record<string, unknown>;
+      const tokenId = String(tokenObj["tokenId"] ?? "").trim();
+      const expiresAt = Number(tokenObj["expiresAt"] ?? now + 60_000);
+      for (const [seenId, exp] of this.consumedApprovalTokens) {
+        if (exp <= now) this.consumedApprovalTokens.delete(seenId);
+      }
+      if (this.consumedApprovalTokens.has(tokenId)) {
+        throw new Refusal(409, "Cross-device approval token has already been used.");
+      }
+      this.consumedApprovalTokens.set(tokenId, expiresAt);
+    }
     if (!this.deps.approvals?.answer(id, allow, publicView(device))) {
       throw new Refusal(409, "That question has been answered already, or is no longer asked.");
     }
     sendJson(response, 200, { ok: true });
+  }
+
+  private async handleCommand(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const now = this.now();
+    if (this.says.over(device.id, now)) {
+      throw new Refusal(429, "That is a lot of commands. Give her a minute.");
+    }
+    this.says.add(device.id, now);
+
+    const body = await readJson(request);
+    const rawCommand = field(body, "command");
+    const command = typeof rawCommand === "string" ? rawCommand.trim() : "";
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(command)) {
+      throw new Refusal(400, "Give a valid cross-device command name.");
+    }
+    const rawArgs = field(body, "args") ?? field(body, "params");
+    if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+      throw new Refusal(400, "Command args must be a plain object.");
+    }
+    const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
+
+    if (this.deps.onCommand) {
+      const outcome = await this.deps.onCommand({
+        command,
+        args,
+        device: publicView(device),
+      });
+      if (!outcome.ok) {
+        throw new Refusal(
+          400,
+          withoutSecrets(redactDataImageUris(outcome.error ?? "Command failed.")),
+        );
+      }
+      const commandId = outcome.commandId ?? randomUUID();
+      this.broadcast({
+        type: "command-progress",
+        commandId,
+        command,
+        status: "completed",
+      });
+      const sanitizedResult =
+        outcome.result !== undefined ? sanitizeOutboundPayload(outcome.result) : undefined;
+      sendJson(response, 202, {
+        ok: true,
+        commandId,
+        command,
+        status: "completed",
+        ...(sanitizedResult !== undefined ? { result: sanitizedResult } : {}),
+      });
+      return;
+    }
+
+    const dispatcher = this.deps.crossDevice ?? this.defaultCrossDevice;
+    try {
+      const receipt = await dispatcher.dispatchCommand({
+        command,
+        params: args,
+        deviceId: device.id,
+        role: device.role ?? "owner",
+        userId: device.userId,
+        authSource: "paired_device",
+      });
+      this.broadcast({
+        type: "command-progress",
+        commandId: receipt.commandId,
+        command: receipt.command,
+        status: "completed",
+      });
+      sendJson(response, 202, {
+        ok: true,
+        commandId: receipt.commandId,
+        command: receipt.command,
+        status: receipt.status,
+        ...(receipt.result !== undefined ? { result: receipt.result } : {}),
+      });
+    } catch (error) {
+      if (error instanceof CrossDevicePolicyError) {
+        throw new Refusal(403, error.message);
+      }
+      if (error instanceof CrossDeviceValidationError) {
+        throw new Refusal(400, error.message);
+      }
+      throw new Refusal(
+        400,
+        withoutSecrets(redactDataImageUris(error instanceof Error ? error.message : String(error))),
+      );
+    }
+  }
+
+  /** Creates a single-use, bounded-TTL camera borrow request and broadcasts it over SSE. */
+  createCameraRequest(input: {
+    purpose: CameraBorrowPurpose;
+    facing?: "back" | "front";
+    timeoutMs?: number;
+    deviceId?: string;
+  }): { requestId: string; purpose: CameraBorrowPurpose; facing?: "back" | "front"; expiresAt: number } {
+    const now = this.now();
+    for (const [id, entry] of this.pendingCameraRequests) {
+      if (entry.expiresAt <= now) this.pendingCameraRequests.delete(id);
+    }
+    while (this.pendingCameraRequests.size >= MAX_PENDING_CAMERA_REQUESTS) {
+      const oldest = this.pendingCameraRequests.keys().next().value;
+      if (oldest) this.pendingCameraRequests.delete(oldest);
+      else break;
+    }
+    const timeoutMs =
+      input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs)
+        ? Math.max(5_000, Math.min(120_000, Math.trunc(input.timeoutMs)))
+        : 60_000;
+    const requestId = randomBytes(16).toString("base64url");
+    const expiresAt = now + timeoutMs;
+    const entry = {
+      requestId,
+      deviceId: input.deviceId ?? "local",
+      purpose: input.purpose,
+      ...(input.facing ? { facing: input.facing } : {}),
+      expiresAt,
+    };
+    this.pendingCameraRequests.set(requestId, entry);
+    this.broadcast({
+      type: "camera-request",
+      requestId,
+      purpose: entry.purpose,
+      ...(entry.facing ? { facing: entry.facing } : {}),
+      expiresAt,
+    });
+    return {
+      requestId,
+      purpose: entry.purpose,
+      ...(entry.facing ? { facing: entry.facing } : {}),
+      expiresAt,
+    };
+  }
+
+  /** Awaits an uploaded camera frame for `requestId` up to `timeoutMs`. */
+  waitForCameraUpload(
+    requestId: string,
+    timeoutMs = 30_000,
+  ): Promise<{ requestId: string; mimeType: "image/jpeg" | "image/png"; data: Buffer }> {
+    return new Promise((resolve, reject) => {
+      const clamped = Math.max(1000, Math.min(120_000, Math.trunc(timeoutMs)));
+      const timer = setTimeout(() => {
+        this.cameraWaiters.delete(requestId);
+        this.pendingCameraRequests.delete(requestId);
+        reject(new Error(`Timed out waiting for phone camera upload (${requestId}).`));
+      }, clamped);
+      timer.unref();
+      this.cameraWaiters.set(requestId, { resolve, reject, timer });
+    });
+  }
+
+  private async handleCameraRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const purpose = String(field(body, "purpose") ?? "").trim();
+    if (!CAMERA_PURPOSES.has(purpose)) {
+      throw new Refusal(400, "Camera request purpose must be document_scan, two_factor_qr, or snapshot.");
+    }
+    const rawFacing = field(body, "facing");
+    if (rawFacing !== undefined && rawFacing !== "back" && rawFacing !== "front") {
+      throw new Refusal(400, "Camera facing must be back or front.");
+    }
+    const rawTimeout = field(body, "timeoutMs");
+    const created = this.createCameraRequest({
+      purpose: purpose as CameraBorrowPurpose,
+      ...(rawFacing ? { facing: rawFacing } : {}),
+      ...(typeof rawTimeout === "number" ? { timeoutMs: rawTimeout } : {}),
+      deviceId: device.id,
+    });
+    sendJson(response, 202, {
+      ok: true,
+      requestId: created.requestId,
+      purpose: created.purpose,
+      expiresAt: created.expiresAt,
+    });
+  }
+
+  private async handleCameraUpload(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const contentType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    let requestId: string;
+    let mimeType: string;
+    let imageBytes: Buffer;
+
+    if (contentType === "application/json") {
+      const body = await readJsonWithLimit(request, MAX_CAMERA_JSON_BYTES);
+      requestId = String(field(body, "requestId") ?? "").trim();
+      mimeType = String(field(body, "mimeType") ?? "").trim().toLowerCase();
+      if (mimeType !== "image/jpeg" && mimeType !== "image/png") {
+        throw new Refusal(415, "Only image/jpeg and image/png camera uploads are allowed.");
+      }
+      const rawB64 = field(body, "dataBase64");
+      if (typeof rawB64 !== "string" || !rawB64.trim()) {
+        throw new Refusal(400, "Missing camera image dataBase64 payload.");
+      }
+      const cleanedB64 = rawB64.replace(/\s+/g, "");
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanedB64) || cleanedB64.length % 4 === 1) {
+        throw new Refusal(400, "Malformed base64 camera payload.");
+      }
+      imageBytes = Buffer.from(cleanedB64, "base64");
+    } else if (contentType === "image/jpeg" || contentType === "image/png") {
+      const headerId = request.headers["x-camera-request-id"];
+      requestId = typeof headerId === "string" ? headerId.trim() : "";
+      mimeType = contentType;
+      imageBytes = await readBinary(request, MAX_CAMERA_UPLOAD_BYTES);
+    } else {
+      throw new Refusal(415, "Camera upload requires application/json, image/jpeg, or image/png.");
+    }
+
+    if (imageBytes.length === 0) {
+      throw new Refusal(400, "Camera upload payload is empty.");
+    }
+    if (imageBytes.length > MAX_CAMERA_UPLOAD_BYTES) {
+      throw new Refusal(413, "Camera image exceeds the 4 MiB upload limit.");
+    }
+
+    const isJpeg =
+      mimeType === "image/jpeg" &&
+      imageBytes.length >= 3 &&
+      imageBytes[0] === 0xff &&
+      imageBytes[1] === 0xd8 &&
+      imageBytes[2] === 0xff;
+    const isPng =
+      mimeType === "image/png" &&
+      imageBytes.length >= 8 &&
+      imageBytes.subarray(0, 8).equals(PNG_MAGIC);
+    if (!isJpeg && !isPng) {
+      throw new Refusal(415, "Uploaded camera bytes do not match image/jpeg or image/png.");
+    }
+
+    const now = this.now();
+    const pending = requestId ? this.pendingCameraRequests.get(requestId) : undefined;
+    if (
+      !pending ||
+      pending.expiresAt <= now ||
+      (pending.deviceId !== device.id && pending.deviceId !== "local")
+    ) {
+      if (pending && pending.expiresAt <= now) {
+        this.pendingCameraRequests.delete(requestId);
+      }
+      throw new Refusal(400, "Unknown, expired, or already-used camera requestId.");
+    }
+
+    // Consume single-use request atomically before dispatching to listeners.
+    this.pendingCameraRequests.delete(requestId);
+    const typedMime = mimeType as "image/jpeg" | "image/png";
+
+    const waiter = this.cameraWaiters.get(requestId);
+    if (waiter) {
+      this.cameraWaiters.delete(requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve({ requestId, mimeType: typedMime, data: imageBytes });
+    }
+
+    await this.deps.onCameraUpload?.({
+      requestId,
+      mimeType: typedMime,
+      data: imageBytes,
+      device: publicView(device),
+    });
+
+    this.broadcast({
+      type: "camera-ready",
+      requestId,
+      mimeType: typedMime,
+      bytes: imageBytes.length,
+    });
+
+    sendJson(response, 200, {
+      ok: true,
+      requestId,
+      mimeType: typedMime,
+      bytes: imageBytes.length,
+    });
+  }
+
+  private async handleHandoff(
+    request: IncomingMessage,
+    response: ServerResponse,
+    device: StoredDevice,
+  ): Promise<void> {
+    this.requireOwnerRole(device);
+    const body = await readJson(request);
+    const continuity = this.deps.continuity ?? this.defaultContinuity;
+    const action = field(body, "action");
+
+    if (action === "create") {
+      const rawFrom = field(body, "from");
+      const rawTo = field(body, "to");
+      const from = rawFrom === "mobile" ? "mobile" : "desktop";
+      const to = rawTo === "desktop" ? "desktop" : "mobile";
+      const summary = withoutSecrets(redactDataImageUris(String(field(body, "summary") ?? ""))).trim();
+      const rawMission = field(body, "missionId");
+      const missionId =
+        typeof rawMission === "string"
+          ? withoutSecrets(redactDataImageUris(rawMission)).trim()
+          : undefined;
+      if (!summary) {
+        throw new Refusal(400, "Handoff summary is required.");
+      }
+      try {
+        const ticket = continuity.createHandoff({
+          from,
+          to,
+          summary,
+          ...(missionId ? { missionId } : {}),
+        });
+        const safeTicket = {
+          ...ticket,
+          summary: withoutSecrets(redactDataImageUris(ticket.summary)),
+          ...(ticket.missionId
+            ? { missionId: withoutSecrets(redactDataImageUris(ticket.missionId)) }
+            : {}),
+        };
+        sendJson(response, 201, {
+          ok: true,
+          ticket: safeTicket,
+          ticketId: safeTicket.id,
+        });
+        return;
+      } catch (error) {
+        throw new Refusal(
+          400,
+          withoutSecrets(redactDataImageUris(error instanceof Error ? error.message : String(error))),
+        );
+      }
+    }
+
+    if (action === "claim") {
+      const ticketId = typeof field(body, "ticketId") === "string" ? String(field(body, "ticketId")).trim() : "";
+      const endpoint = field(body, "endpoint");
+      if (!ticketId || (endpoint !== "desktop" && endpoint !== "mobile")) {
+        throw new Refusal(400, "Give a valid ticketId and claiming endpoint (desktop or mobile).");
+      }
+      const ticket = continuity.claimHandoff(ticketId, endpoint);
+      if (!ticket) {
+        throw new Refusal(409, "Handoff ticket is missing, expired, or already claimed.");
+      }
+      const safeTicket = {
+        ...ticket,
+        summary: withoutSecrets(redactDataImageUris(ticket.summary)),
+        ...(ticket.missionId
+          ? { missionId: withoutSecrets(redactDataImageUris(ticket.missionId)) }
+          : {}),
+      };
+      sendJson(response, 200, {
+        ok: true,
+        ticket: safeTicket,
+      });
+      return;
+    }
+
+    throw new Refusal(400, 'Handoff action must be "create" or "claim".');
   }
 
   private async steerMission(
@@ -1615,13 +2150,19 @@ export class Station {
     const envelope = body as FederationEnvelope;
     const verdict = this.deps.federation.receiveIncoming(envelope, this.now());
     if (!verdict.accepted || !verdict.payload) {
-      throw new Refusal(403, verdict.reason ?? "Rejected federation envelope.");
+      throw new Refusal(
+        403,
+        withoutSecrets(redactDataImageUris(verdict.reason ?? "Rejected federation envelope.")),
+      );
     }
     const reply = await this.deps.onFederationPayload?.(verdict.payload, envelope.senderId);
+    const safeReply = reply
+      ? (sanitizeFederationPayload(reply as unknown as Record<string, unknown>) ?? undefined)
+      : undefined;
     sendJson(response, 200, {
       ok: true,
       accepted: verdict.payload.kind,
-      ...(reply ? { reply } : {}),
+      ...(safeReply ? { reply: safeReply } : {}),
     });
   }
 

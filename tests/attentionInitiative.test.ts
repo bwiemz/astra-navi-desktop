@@ -1,0 +1,424 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  AttentionArbiter,
+  deriveAttentionState,
+  detectFocusContext,
+  parsePipeWireInputStreams,
+} from "../src/core/attention.ts";
+import { registerContinuityAndUxSubsystem } from "../src/core/crossDevice.ts";
+import { Initiative } from "../src/core/initiative.ts";
+import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
+  it("classifies inMeeting, fullscreenEditor, and PipeWire Stream/Input/Audio streams as deep_focus", async () => {
+    expect(
+      deriveAttentionState({
+        gameActive: false,
+        voiceActive: false,
+        screenLocked: false,
+        idleSeconds: 0,
+        phoneOnLan: false,
+        activeApp: "zoom",
+        inMeeting: true,
+      }),
+    ).toBe("deep_focus");
+
+    expect(
+      deriveAttentionState({
+        gameActive: false,
+        voiceActive: false,
+        screenLocked: false,
+        idleSeconds: 0,
+        phoneOnLan: false,
+        activeApp: "alacritty",
+        fullscreenEditor: true,
+      }),
+    ).toBe("deep_focus");
+
+    const pwJson = JSON.stringify([
+      {
+        id: 42,
+        info: {
+          state: "running",
+          props: {
+            "media.class": "Stream/Input/Audio",
+            "application.name": "Discord",
+            "media.name": "Voice Call",
+          },
+        },
+      },
+      {
+        id: 43,
+        info: {
+          state: "suspended",
+          props: {
+            "media.class": "Stream/Input/Audio",
+            "application.name": "Firefox",
+          },
+        },
+      },
+    ]);
+    const inputStreams = parsePipeWireInputStreams(pwJson);
+    expect(inputStreams).toHaveLength(1);
+    expect(inputStreams[0]?.app).toBe("Discord");
+
+    const mockAdapter = {
+      windowManager: {
+        layout: async () => ({
+          width: 1920,
+          height: 1080,
+          windows: [
+            {
+              id: "1",
+              app: "nvim",
+              title: "main.ts",
+              pid: 100,
+              active: true,
+              minimized: false,
+              fullScreen: true,
+              dialog: false,
+              x: 0,
+              y: 0,
+              width: 1920,
+              height: 1080,
+            },
+          ],
+        }),
+      },
+      gameDetector: { activeFullscreenGame: async () => null },
+      audioLoopback: { listStreams: async () => [] },
+    } as unknown as PlatformAdapter;
+
+    const probed = await detectFocusContext({
+      adapter: mockAdapter,
+      listPipeWireNodes: async () => pwJson,
+    });
+    expect(probed.inMeeting).toBe(true);
+    expect(probed.fullscreenEditor).toBe(true);
+    expect(deriveAttentionState(probed)).toBe("deep_focus");
+  });
+
+  it("enforces sliding-window interruption budget and rolls excess timely alerts into digest while keeping critical unblocked", () => {
+    let nowMs = 100_000;
+    const arbiter = new AttentionArbiter({
+      now: () => new Date(nowMs),
+      maxInterruptionsPerHour: 2,
+      budgetWindowMs: 60 * 60_000,
+    });
+
+    const idle = {
+      gameActive: false,
+      voiceActive: false,
+      screenLocked: false,
+      idleSeconds: 5,
+      phoneOnLan: false,
+      activeApp: "firefox",
+    };
+
+    const actions: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      nowMs += 1_000;
+      actions.push(
+        arbiter.route({ id: `t${i}`, kind: "alert", urgency: "timely", text: `Ping ${i}` }, idle)
+          .action,
+      );
+    }
+    expect(actions).toEqual([
+      "deliver_desktop",
+      "deliver_desktop",
+      "queue_digest",
+      "queue_digest",
+    ]);
+    expect(arbiter.queuedCount).toBe(2);
+
+    // Critical alert still passes immediately
+    const crit = arbiter.route(
+      { id: "c1", kind: "alert", urgency: "critical", text: "Battery critical" },
+      idle,
+    );
+    expect(crit.action).toBe("deliver_desktop");
+
+    // Advance past 1h window -> budget resets
+    nowMs += 61 * 60_000;
+    const afterWindow = arbiter.route(
+      { id: "t5", kind: "alert", urgency: "timely", text: "Ping 5" },
+      idle,
+    );
+    expect(afterWindow.action).toBe("deliver_desktop");
+  });
+
+  it("wires AttentionArbiter into Initiative via attachAttentionArbiter and flushes digest cleanly", async () => {
+    const deliveries: { text: string; outsideText: boolean; plain: string }[] = [];
+    let inMeeting = true;
+
+    const arbiter = new AttentionArbiter({ maxInterruptionsPerHour: 2 });
+    const initiative = new Initiative({
+      deliver: (text, opts) => deliveries.push({ text, ...opts }),
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+    });
+
+    initiative.attachAttentionArbiter(arbiter, () => ({
+      gameActive: false,
+      voiceActive: false,
+      screenLocked: false,
+      idleSeconds: 0,
+      phoneOnLan: false,
+      inMeeting,
+    }));
+
+    expect(
+      initiative.raise({
+        kind: "alert",
+        text: "Build finished",
+        requested: false,
+        key: "build-1",
+      }),
+    ).toBe(true);
+    expect(
+      initiative.raise({
+        kind: "briefing",
+        text: "Calendar reminder",
+        requested: false,
+        key: "cal-1",
+      }),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deliveries).toHaveLength(0);
+    expect(arbiter.queuedCount).toBe(2);
+
+    inMeeting = false;
+    const flushed = initiative.flushAttentionDigest("After your meeting:");
+    expect(flushed.count).toBe(2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]?.text).toContain("Build finished");
+    expect(deliveries[0]?.text).toContain("Calendar reminder");
+  });
+
+  it("does not double-count synchronous AttentionArbiter budget across raise() and drain()", async () => {
+    const deliveries: { text: string; outsideText: boolean; plain: string }[] = [];
+    const raisedKeys: string[] = [];
+    const arbiter = new AttentionArbiter({
+      interruptionBudget: 1,
+      budgetWindowMs: 60_000,
+    });
+    const initiative = new Initiative({
+      deliver: (text, opts) => deliveries.push({ text, ...opts }),
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      onRaised: (key) => raisedKeys.push(key),
+      attentionArbiter: arbiter,
+      attentionSignals: () => ({
+        gameActive: false,
+        voiceActive: false,
+        screenLocked: false,
+        idleSeconds: 0,
+        phoneOnLan: false,
+      }),
+    });
+
+    expect(
+      initiative.raise({
+        kind: "alert",
+        text: "First timely alert",
+        requested: false,
+        key: "timely-1",
+      }),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]?.text).toBe("First timely alert");
+    expect(arbiter.queuedCount).toBe(0);
+    expect(raisedKeys).toEqual(["timely-1"]);
+
+    expect(
+      initiative.raise({
+        kind: "alert",
+        text: "Second timely alert",
+        requested: false,
+        key: "timely-2",
+      }),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(deliveries).toHaveLength(1);
+    expect(arbiter.queuedCount).toBe(1);
+    expect(raisedKeys).toEqual(["timely-1"]);
+  });
+
+  it("calls onRaised / told once when route_mobile or overlay_non_intrusive delivers a keyed event", async () => {
+    const syncRaised: string[] = [];
+    const mobileItems: string[] = [];
+    const overlayItems: string[] = [];
+    let screenLocked = true;
+    let gameActive = false;
+
+    const syncInit = new Initiative({
+      deliver: () => undefined,
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      onRaised: (key) => syncRaised.push(key),
+      attentionArbiter: new AttentionArbiter({ interruptionBudget: 5 }),
+      attentionSignals: () => ({
+        gameActive,
+        voiceActive: false,
+        screenLocked,
+        idleSeconds: 0,
+        phoneOnLan: true,
+      }),
+      onRouteMobile: (item) => mobileItems.push(item.text),
+      onOverlayNotice: (item) => overlayItems.push(item.text),
+    });
+
+    syncInit.raise({ kind: "alert", text: "Mobile ping", requested: false, key: "k-mob" });
+    expect(mobileItems).toEqual(["Mobile ping"]);
+    expect(syncRaised).toEqual(["k-mob"]);
+
+    screenLocked = false;
+    gameActive = true;
+    syncInit.raise({
+      kind: "alert",
+      urgency: "critical",
+      text: "Critical overlay",
+      requested: false,
+      key: "k-ovl",
+    });
+    expect(overlayItems).toEqual(["Critical overlay"]);
+    expect(syncRaised).toEqual(["k-mob", "k-ovl"]);
+
+    // Async signal path via drain()
+    const asyncRaised: string[] = [];
+    const asyncMobile: string[] = [];
+    const asyncOverlay: string[] = [];
+    let asyncLocked = true;
+    let asyncGame = false;
+    const asyncInit = new Initiative({
+      deliver: () => undefined,
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      onRaised: (key) => asyncRaised.push(key),
+      attentionArbiter: new AttentionArbiter({ interruptionBudget: 5 }),
+      attentionSignals: async () => ({
+        gameActive: asyncGame,
+        voiceActive: false,
+        screenLocked: asyncLocked,
+        idleSeconds: 0,
+        phoneOnLan: true,
+      }),
+      onRouteMobile: (item) => asyncMobile.push(item.text),
+      onOverlayNotice: (item) => asyncOverlay.push(item.text),
+    });
+
+    asyncInit.raise({ kind: "alert", text: "Async mobile", requested: false, key: "k-amob" });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(asyncMobile).toEqual(["Async mobile"]);
+    expect(asyncRaised).toEqual(["k-amob"]);
+
+    asyncLocked = false;
+    asyncGame = true;
+    asyncInit.raise({
+      kind: "alert",
+      urgency: "critical",
+      text: "Async overlay",
+      requested: false,
+      key: "k-aovl",
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(asyncOverlay).toEqual(["Async overlay"]);
+    expect(asyncRaised).toEqual(["k-amob", "k-aovl"]);
+  });
+
+  it("never leaks unhandledRejection or crashes on async rejecting or sync throwing attentionSignals", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const deliveries: string[] = [];
+      let asyncCalls = 0;
+      const asyncRejectInit = new Initiative({
+        deliver: (text) => deliveries.push(text),
+        whenFree: async () => undefined,
+        doNotDisturb: () => false,
+        attentionArbiter: new AttentionArbiter({ interruptionBudget: 2 }),
+        attentionSignals: async () => {
+          asyncCalls += 1;
+          throw new Error("Transient PipeWire/DBus probe error");
+        },
+      });
+
+      expect(
+        asyncRejectInit.raise({
+          kind: "alert",
+          text: "Fallback after async reject",
+          requested: false,
+          key: "rej-1",
+        }),
+      ).toBe(true);
+      await new Promise((r) => setTimeout(r, 35));
+      expect(deliveries).toEqual(["Fallback after async reject"]);
+      expect(asyncCalls).toBe(1);
+
+      const syncDeliveries: string[] = [];
+      const syncThrowInit = new Initiative({
+        deliver: (text) => syncDeliveries.push(text),
+        whenFree: async () => undefined,
+        doNotDisturb: () => false,
+        attentionArbiter: new AttentionArbiter({ interruptionBudget: 2 }),
+        attentionSignals: () => {
+          throw new Error("Synchronous probe crash");
+        },
+      });
+
+      expect(
+        syncThrowInit.raise({
+          kind: "alert",
+          text: "Fallback after sync throw",
+          requested: false,
+          key: "sync-throw-1",
+        }),
+      ).toBe(true);
+      await new Promise((r) => setTimeout(r, 35));
+      expect(syncDeliveries).toEqual(["Fallback after sync throw"]);
+
+      const dir = mkdtempSync(join(tmpdir(), "astra-init-rej-"));
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      registerContinuityAndUxSubsystem(daemon, {
+        getSignals: async () => {
+          throw new Error("Transient daemon probe error");
+        },
+      });
+      await daemon.start();
+      try {
+        const daemonInitiative = daemon.getInitiative();
+        expect(daemonInitiative).not.toBeNull();
+        expect(
+          daemonInitiative?.raise({
+            kind: "alert",
+            text: "Daemon subsystem probe fallback",
+            requested: false,
+          }),
+        ).toBe(true);
+        await new Promise((r) => setTimeout(r, 50));
+      } finally {
+        await daemon.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});

@@ -6,6 +6,10 @@
  * page itself is playing, so her own voice is removed from what the microphone hears.
  */
 
+import { sliceBargeInFrames } from "../../core/voice/aec.ts";
+
+export { sliceBargeInFrames };
+
 const MIC_RATE = 16_000;
 
 export interface VoiceCallbacks {
@@ -36,6 +40,10 @@ export class VoiceIO {
     return this.micStream !== null;
   }
 
+  get isSpeaking(): boolean {
+    return this.speaking;
+  }
+
   /** Opens the microphone. Rejects when there is none or access is refused. */
   async startMic(): Promise<void> {
     if (this.micStream) return;
@@ -51,8 +59,11 @@ export class VoiceIO {
       const context = new AudioContext({ sampleRate: MIC_RATE });
       await context.audioWorklet.addModule("./mic-worklet.js");
       const capture = new AudioWorkletNode(context, "mic-capture", { numberOfOutputs: 0 });
-      capture.port.onmessage = (event: MessageEvent<Float32Array>) =>
-        this.callbacks.onMicAudio(event.data);
+      capture.port.onmessage = (event: MessageEvent<Float32Array>) => {
+        for (const frame of sliceBargeInFrames(event.data)) {
+          this.callbacks.onMicAudio(frame);
+        }
+      };
       context.createMediaStreamSource(stream).connect(capture);
       this.micStream = stream;
       this.micContext = context;
@@ -98,17 +109,24 @@ export class VoiceIO {
     this.setSpeaking(true);
   }
 
-  /** Stops her mid-word and drops anything queued. */
+  /** Stops her mid-word and drops anything queued. Safe and idempotent when idle. */
   stopPlayback(): void {
-    for (const source of [...this.playing]) {
-      source.onended = null;
-      try {
-        source.stop();
-      } catch {
-        // not started yet, or already finished
+    if (this.playing.size > 0) {
+      for (const source of [...this.playing]) {
+        source.onended = null;
+        try {
+          source.stop();
+        } catch {
+          // not started yet, or already finished
+        }
+        try {
+          source.disconnect();
+        } catch {
+          // ignore disconnect errors on closed nodes
+        }
       }
+      this.playing.clear();
     }
-    this.playing.clear();
     this.nextStartAt = 0;
     this.setSpeaking(false);
   }

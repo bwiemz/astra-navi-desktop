@@ -3,8 +3,24 @@ import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
+import {
+  dispatchVoiceCommand,
+  type GuidedCoach,
+  type VoiceCommandHandlers,
+} from "../core/guidedCoach.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
+import {
+  isDeicticUtterance,
+  SpatialContextBinder,
+  type SpatialContext,
+  type SpatialCoordinates,
+} from "../core/spatialBinding.ts";
+import {
+  BargeInController,
+  NlmsEchoCanceller,
+  type BargeInEvent,
+} from "../core/voice/aec.ts";
 import type { VoiceBackend } from "../core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
@@ -25,6 +41,76 @@ const CONVERSATION_WINDOW_MS = 25_000;
  * limit, a television talking after one exchange would keep being answered for ever.
  */
 const NAMELESS_FOLLOW_UPS_MS = 90_000;
+const SPATIAL_CAPTURE_FRESH_MS = 10_000;
+const BARGE_IN_FRESH_MS = 60_000;
+const REF_SAMPLE_RATE = 16_000;
+const MAX_REF_SAMPLES = REF_SAMPLE_RATE * 4;
+
+/** Bounded 16 kHz mono playback reference ring buffer for NLMS acoustic echo cancellation. */
+export class PlaybackReferenceRing {
+  private buffer = new Float32Array(0);
+
+  push(samples: Float32Array, sampleRate: number): void {
+    if (samples.length === 0 || sampleRate <= 0) return;
+    let resampled: Float32Array;
+    if (sampleRate === REF_SAMPLE_RATE) {
+      resampled = samples;
+    } else {
+      const targetLen = Math.max(1, Math.round((samples.length * REF_SAMPLE_RATE) / sampleRate));
+      resampled = new Float32Array(targetLen);
+      const ratio = samples.length / targetLen;
+      for (let i = 0; i < targetLen; i += 1) {
+        const idx = Math.min(samples.length - 1, Math.floor(i * ratio));
+        resampled[i] = samples[idx] ?? 0;
+      }
+    }
+    const combined = new Float32Array(this.buffer.length + resampled.length);
+    combined.set(this.buffer);
+    combined.set(resampled, this.buffer.length);
+    this.buffer =
+      combined.length > MAX_REF_SAMPLES
+        ? combined.slice(combined.length - MAX_REF_SAMPLES)
+        : combined;
+  }
+
+  pull(sampleCount: number): Float32Array | null {
+    if (sampleCount <= 0 || this.buffer.length === 0) return null;
+    const take = Math.min(sampleCount, this.buffer.length);
+    const out = new Float32Array(sampleCount);
+    out.set(this.buffer.subarray(0, take));
+    this.buffer = this.buffer.slice(take);
+    return out;
+  }
+
+  clear(): void {
+    this.buffer = new Float32Array(0);
+  }
+}
+
+async function readElectronCursorPosition(): Promise<SpatialCoordinates | null> {
+  try {
+    const mod = (await import("electron")) as {
+      screen?: { getCursorScreenPoint?: () => { x: number; y: number } };
+    };
+    if (typeof mod.screen?.getCursorScreenPoint === "function") {
+      const pt = mod.screen.getCursorScreenPoint();
+      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        return { x: pt.x, y: pt.y };
+      }
+    }
+  } catch {
+    // Headless Vitest mocks or non-Electron hosts omit `screen`.
+  }
+  return null;
+}
+
+export interface BargeInSnapshot {
+  fullText: string;
+  heardText: string;
+  spokenWordOffset: number;
+  elapsedMs: number;
+  atMs: number;
+}
 
 /** What she says when only her name is called, adapting to the configured user address. */
 export function wakeReplyFor(language: LanguageCode, userAddress: string): string {
@@ -71,6 +157,20 @@ export interface VoiceControllerDeps {
   rebuildTrayMenu(): void;
   /** Records per-sentence TTS synthesis time for the active reply's turn trace. */
   onTtsMs?(ms: number): void;
+  /** Optional point-and-talk spatial context binder (lazy Electron screen fallback when omitted). */
+  spatialBinder?: SpatialContextBinder | (() => SpatialContextBinder | null);
+  /** Optional cursor probe override for tests. */
+  getCursorPosition?: () => Promise<SpatialCoordinates | null>;
+  /** Optional guided coach for voice-controlled walkthrough commands. */
+  guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
+  /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
+  voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
+  /** Optional AEC instance override for tests. */
+  aec?: NlmsEchoCanceller;
+  /** Optional BargeInController override for tests. */
+  bargeInController?: BargeInController;
+  /** Optional voice backend factory override for deterministic unit testing. */
+  createBackendOverride?: () => VoiceBackend;
 }
 
 export interface VoiceController {
@@ -86,9 +186,12 @@ export interface VoiceController {
   listening(): boolean;
   audioBlocks(): number;
   speaker(): Speaker | null;
+  listener(): Listener | null;
   voiceBackend(): VoiceBackend | null;
   designedVoices(): string[];
   fullVoiceReady(): boolean;
+  lastBargeIn(): BargeInSnapshot | null;
+  captureSpatialForTurn(): Promise<SpatialContext | null>;
   beginShutdown(): void;
   releaseIdleMemory(): Promise<void>;
   yieldForGame(game: string): Promise<void>;
@@ -111,6 +214,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let lastNamedAt = 0;
   let replyWasInitiated = false;
   let debugAudioBlocks = 0;
+  let lastBargeInSnapshot: BargeInSnapshot | null = null;
+  let interruptedForCurrentSpeech = false;
+  let pendingSpatialContext: SpatialContext | null = null;
+  let pendingSpatialPromise: Promise<SpatialContext | null> | null = null;
+  const aec = deps.aec ?? new NlmsEchoCanceller();
+  const bargeIn = deps.bargeInController ?? new BargeInController();
+  const refRing = new PlaybackReferenceRing();
+  const fallbackSpatialBinder = new SpatialContextBinder({
+    getCursorPosition: deps.getCursorPosition ?? readElectronCursorPosition,
+  });
+  const resolveSpatialBinder = (): SpatialContextBinder =>
+    (typeof deps.spatialBinder === "function" ? deps.spatialBinder() : deps.spatialBinder) ??
+    fallbackSpatialBinder;
+  const resolveGuidedCoach = (): GuidedCoach | undefined =>
+    (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
   /** Rebuilds of the voice wait their turn here, so two never overlap and leave a server behind. */
   let voiceRebuild: Promise<void> = Promise.resolve();
 
@@ -138,7 +256,130 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speakThisReply = false;
     trackTts = false;
     speaker?.stop();
+    bargeIn.endSpeaking();
+    aec.reset();
+    refRing.clear();
     sendVoice({ type: "stop" });
+  }
+
+  function captureSpatialForTurn(): Promise<SpatialContext | null> {
+    const captureTask = resolveSpatialBinder()
+      .capture()
+      .then((ctx) => {
+        pendingSpatialContext = ctx;
+        return ctx;
+      })
+      .catch(() => null);
+    pendingSpatialPromise = captureTask;
+    return captureTask;
+  }
+
+  function triggerSpeechInterruption(bargeEvent?: BargeInEvent): void {
+    if (interruptedForCurrentSpeech) return;
+    if (!speakerPlaying && !bargeIn.speaking) return;
+    if (nameRequired() && !conversationOpen()) return;
+    interruptedForCurrentSpeech = true;
+    const report = speaker?.interrupt();
+    const chosen = report ?? bargeEvent;
+    if (chosen) {
+      lastBargeInSnapshot = {
+        fullText: chosen.fullText,
+        heardText: chosen.heardText,
+        spokenWordOffset: chosen.spokenWordOffset,
+        elapsedMs: chosen.elapsedMs,
+        atMs: Date.now(),
+      };
+    }
+    deps.interruptBrain();
+    stopSpeaking();
+  }
+
+  async function handleUtterance(text: string, sttMs?: number): Promise<void> {
+    if (!listening) return;
+    if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
+    let said = text;
+    if (nameRequired()) {
+      const rest = afterWakeName(
+        text,
+        deps.config.value.voice.otherNames,
+        deps.config.value.character.displayName,
+      );
+      // Not addressed to her, and not a follow-up to what she just said: not for her.
+      if (rest === null && !conversationOpen()) return;
+      if (rest !== null) {
+        // Her name was said: come forward, wherever she was.
+        const window = deps.mainWindow();
+        if (window && !window.isVisible()) window.showInactive();
+        lastNamedAt = Date.now();
+        conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
+        if (rest.length === 0) {
+          // Just her name. Answer at once, without waiting on a whole reply, and listen.
+          sendVoice({ type: "heard", text, noReply: true });
+          if (speaker?.canSpeak) {
+            speaker.say(
+              wakeReplyFor(deps.config.value.language, deps.config.value.character.userAddress),
+            );
+          }
+          return;
+        }
+        said = rest;
+      }
+    }
+    conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
+
+    const activeCoach = resolveGuidedCoach();
+    const commandHandlers: VoiceCommandHandlers = {
+      ...(activeCoach
+        ? {
+            coachStart: (task) => activeCoach.start(task),
+            coachNext: () => activeCoach.nextStep(),
+            coachPrev: () => activeCoach.prevStep(),
+            coachRepeat: () => activeCoach.repeatStep(),
+            coachStop: () => activeCoach.stop(),
+          }
+        : {}),
+      stopListening: () => setListening(false),
+      setHandsOff: (enabled) => deps.config.update({ handsOff: enabled }),
+      ...deps.voiceCommandHandlers,
+    };
+    const cmdResult = await dispatchVoiceCommand(said, commandHandlers);
+    if (cmdResult.handled) {
+      sendVoice({ type: "heard", text: said, noReply: true });
+      return;
+    }
+
+    if (pendingSpatialPromise) {
+      await Promise.race([
+        pendingSpatialPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
+      ]);
+      pendingSpatialPromise = null;
+    }
+    const spatial = pendingSpatialContext;
+    pendingSpatialContext = null;
+
+    const now = Date.now();
+    const barge = lastBargeInSnapshot;
+    lastBargeInSnapshot = null;
+
+    let promptText = said;
+    if (barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
+      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${barge.heardText}"]\n${promptText}`;
+    }
+    if (
+      spatial &&
+      !spatial.stale &&
+      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS &&
+      (isDeicticUtterance(said) || spatial.element !== null)
+    ) {
+      const formatted = resolveSpatialBinder().formatForPrompt(spatial);
+      if (formatted) {
+        promptText = `${promptText}\n${formatted}`;
+      }
+    }
+
+    sendVoice({ type: "heard", text: said });
+    deps.brain()?.send(promptText, { spoken: true, ...(sttMs === undefined ? {} : { sttMs }) });
   }
 
   function setListening(on: boolean): void {
@@ -213,24 +454,39 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       voice.engine === "full" &&
       process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1";
     const qwenTtsUrl = process.env["ASTRA_NAVI_QWEN3_TTS_URL"]?.trim();
-    voiceBackend = useLegacyPython
-      ? new FullVoice(full)
-      : qwenTtsUrl && voice.engine === "full"
-        ? new Qwen3StreamingTtsBackend({
-            endpointUrl: qwenTtsUrl,
-            speaker: voice.design || voice.name,
-            yieldFallbackBackend: new OnnxVoice({
-              cacheDir,
-              voice: voice.design || voice.name,
-              speed: voice.speed,
-            }),
-          })
-        : new OnnxVoice({ cacheDir, voice: voice.design || voice.name, speed: voice.speed });
+    voiceBackend = deps.createBackendOverride
+      ? deps.createBackendOverride()
+      : useLegacyPython
+        ? new FullVoice(full)
+        : qwenTtsUrl && voice.engine === "full"
+          ? new Qwen3StreamingTtsBackend({
+              endpointUrl: qwenTtsUrl,
+              speaker: voice.design || voice.name,
+              yieldFallbackBackend: new OnnxVoice({
+                cacheDir,
+                voice: voice.design || voice.name,
+                speed: voice.speed,
+              }),
+            })
+          : new OnnxVoice({ cacheDir, voice: voice.design || voice.name, speed: voice.speed });
 
     speaker = new Speaker({
       backend: voiceBackend,
       language,
-      onAudio: (samples, sampleRate) => sendVoice({ type: "audio", samples, sampleRate }),
+      onAudio: (samples, sampleRate, meta) => {
+        const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
+        refRing.push(samples, sampleRate);
+        if (meta?.text) {
+          bargeIn.beginSpeaking(meta.text, durationMs);
+        }
+        sendVoice({ type: "audio", samples, sampleRate });
+      },
+      onBargeIn: (report) => {
+        lastBargeInSnapshot = {
+          ...report,
+          atMs: Date.now(),
+        };
+      },
       onSynthesized: (ms) => {
         if (trackTts) deps.onTtsMs?.(ms);
       },
@@ -239,53 +495,26 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listener = new Listener({
       cacheDir,
       language: LANGUAGES[language].recognise,
+      aec,
+      getRefFrame: (sampleCount) => refRing.pull(sampleCount),
+      bargeIn,
+      onBargeIn: (event) => {
+        if (!listening) return;
+        void captureSpatialForTurn();
+        triggerSpeechInterruption(event);
+      },
       onState: (state) => {
         if (listening) sendVoice({ type: "state", state });
       },
       onSpeechStart: () => {
+        void captureSpatialForTurn();
         // Talking over her while she is speaking interrupts her, the way it would with a
         // person. While she is silently working, speech is just the next thing to answer:
         // a noise in the room must not cancel a running task or an approval question.
-        if (!speakerPlaying) return;
-        // Waiting for her name: a voice from the television must not be able to cut her off.
-        if (nameRequired() && !conversationOpen()) return;
-        deps.interruptBrain();
-        stopSpeaking();
+        triggerSpeechInterruption();
       },
       onUtterance: (text, sttMs) => {
-        if (!listening) return;
-        if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
-        let said = text;
-        if (nameRequired()) {
-          const rest = afterWakeName(
-            text,
-            deps.config.value.voice.otherNames,
-            deps.config.value.character.displayName,
-          );
-          // Not addressed to her, and not a follow-up to what she just said: not for her.
-          if (rest === null && !conversationOpen()) return;
-          if (rest !== null) {
-            // Her name was said: come forward, wherever she was.
-            const window = deps.mainWindow();
-            if (window && !window.isVisible()) window.showInactive();
-            lastNamedAt = Date.now();
-            conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
-            if (rest.length === 0) {
-              // Just her name. Answer at once, without waiting on a whole reply, and listen.
-              sendVoice({ type: "heard", text, noReply: true });
-              if (speaker?.canSpeak) {
-                speaker.say(
-                  wakeReplyFor(deps.config.value.language, deps.config.value.character.userAddress),
-                );
-              }
-              return;
-            }
-            said = rest;
-          }
-        }
-        conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
-        sendVoice({ type: "heard", text: said });
-        deps.brain()?.send(said, { spoken: true, ...(sttMs === undefined ? {} : { sttMs }) });
+        void handleUtterance(text, sttMs);
       },
       onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
     });
@@ -344,6 +573,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function setSpeakerPlaying(speaking: boolean): void {
     speakerPlaying = speaking;
     listener?.setGuarded(speaking);
+    if (speaking) {
+      interruptedForCurrentSpeech = false;
+    } else {
+      interruptedForCurrentSpeech = false;
+      speaker?.clearPlaybackState();
+      bargeIn.endSpeaking();
+      aec.reset();
+      refRing.clear();
+    }
     // The follow-up window starts when she stops talking, not when she started.
     if (!speaking && !replyWasInitiated) {
       conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
@@ -354,6 +592,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     switch (event.type) {
       case "status":
         if (event.state === "thinking") {
+          interruptedForCurrentSpeech = false;
           stopSpeaking(); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
           // When she speaks first, she says it aloud if a voice conversation is going on.
@@ -432,9 +671,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     listening: () => listening,
     audioBlocks: () => debugAudioBlocks,
     speaker: () => speaker,
+    listener: () => listener,
     voiceBackend: () => voiceBackend,
     designedVoices: () => designedVoices,
     fullVoiceReady: () => fullVoiceReady,
+    lastBargeIn: () => lastBargeInSnapshot,
+    captureSpatialForTurn,
     beginShutdown,
     releaseIdleMemory,
     yieldForGame,

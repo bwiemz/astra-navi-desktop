@@ -1,12 +1,11 @@
-import { execFile } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import {
   createHomeAssistantMqttPlugin,
   encodeWyomingEvent,
@@ -39,7 +38,6 @@ import {
   startPairMtlsServer,
 } from "../src/core/lanOffload.ts";
 
-const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -49,32 +47,14 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function generateSelfSignedCert(
-  dir: string,
+  _dir: string,
   cn: string,
 ): Promise<{ certPem: string; keyPem: string; sha256: string }> {
-  const keyPath = join(dir, `${cn}.key.pem`);
-  const certPath = join(dir, `${cn}.cert.pem`);
-  await execFileAsync("openssl", [
-    "req",
-    "-x509",
-    "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:prime256v1",
-    "-nodes",
-    "-keyout",
-    keyPath,
-    "-out",
-    certPath,
-    "-days",
-    "2",
-    "-subj",
-    `/CN=${cn}`,
-  ]);
-  const [certPem, keyPem] = await Promise.all([
-    readFile(certPath, "utf8"),
-    readFile(keyPath, "utf8"),
-  ]);
+  const { certPem, keyPem } = generateSelfSignedCertPem({
+    commonName: cn,
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
   const x509 = new X509Certificate(certPem);
   return { certPem, keyPem, sha256: certDerSha256(x509.raw) };
 }

@@ -15,32 +15,88 @@
           <strong>Astra Workbench</strong>
           <span>Consolidated Tools</span>
         </div>
-        <nav class="wb-nav" role="tablist" aria-orientation="vertical">
-          <button type="button" class="wb-nav-btn active" data-tab="missions" role="tab" aria-selected="true">
+        <nav class="wb-nav" role="tablist" aria-orientation="vertical" aria-label="Workbench tabs">
+          <button
+            id="tab-missions"
+            type="button"
+            class="wb-nav-btn active"
+            data-tab="missions"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-missions"
+          >
             <span class="wb-nav-title">Missions</span>
             <span class="wb-nav-desc">DAGs &amp; checkpoints</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="memory" role="tab" aria-selected="false">
+          <button
+            id="tab-memory"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="memory"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-memory"
+          >
             <span class="wb-nav-title">Memory Graph</span>
             <span class="wb-nav-desc">Semantic &amp; episodic notes</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="policy" role="tab" aria-selected="false">
+          <button
+            id="tab-policy"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="policy"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-policy"
+          >
             <span class="wb-nav-title">Policy Composer</span>
             <span class="wb-nav-desc">Orders, audit &amp; replay</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="xray" role="tab" aria-selected="false">
+          <button
+            id="tab-xray"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="xray"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-xray"
+          >
             <span class="wb-nav-title">Turn X-Ray</span>
             <span class="wb-nav-desc">Latency, tokens &amp; conflicts</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="audio" role="tab" aria-selected="false">
+          <button
+            id="tab-audio"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="audio"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-audio"
+          >
             <span class="wb-nav-title">Audio &amp; AEC</span>
             <span class="wb-nav-desc">Room echo, barge-in &amp; wake gate</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="avatar" role="tab" aria-selected="false">
+          <button
+            id="tab-avatar"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="avatar"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-avatar"
+          >
             <span class="wb-nav-title">Avatar Studio</span>
             <span class="wb-nav-desc">Framing, lighting &amp; props</span>
           </button>
-          <button type="button" class="wb-nav-btn" data-tab="extensions" role="tab" aria-selected="false">
+          <button
+            id="tab-extensions"
+            type="button"
+            class="wb-nav-btn"
+            data-tab="extensions"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-extensions"
+          >
             <span class="wb-nav-title">Extensions &amp; Sync</span>
             <span class="wb-nav-desc">Preview only · not wired to chat</span>
           </button>
@@ -54,19 +110,20 @@
             <p id="wb-subtitle" class="wb-subtitle">Loading workbench state…</p>
           </div>
           <div class="wb-actions">
+            <span id="wb-coach-status" class="wb-status" role="status" aria-live="polite">Coach idle</span>
             <span id="wb-status" class="wb-status" role="status" aria-live="polite">Ready</span>
-            <button id="wb-refresh" type="button" class="btn-primary">Refresh</button>
+            <button id="wb-refresh" type="button" class="btn-primary" aria-label="Refresh workbench data">Refresh</button>
           </div>
         </header>
 
-        <main class="wb-main">
-          <section id="panel-missions" class="wb-panel" role="tabpanel"></section>
-          <section id="panel-memory" class="wb-panel" role="tabpanel" hidden></section>
-          <section id="panel-policy" class="wb-panel" role="tabpanel" hidden></section>
-          <section id="panel-xray" class="wb-panel" role="tabpanel" hidden></section>
-          <section id="panel-audio" class="wb-panel" role="tabpanel" hidden></section>
-          <section id="panel-avatar" class="wb-panel" role="tabpanel" hidden></section>
-          <section id="panel-extensions" class="wb-panel" role="tabpanel" hidden></section>
+        <main class="wb-main" aria-label="Workbench Content">
+          <section id="panel-missions" class="wb-panel" role="tabpanel" aria-labelledby="tab-missions" tabindex="0"></section>
+          <section id="panel-memory" class="wb-panel" role="tabpanel" aria-labelledby="tab-memory" tabindex="0" hidden></section>
+          <section id="panel-policy" class="wb-panel" role="tabpanel" aria-labelledby="tab-policy" tabindex="0" hidden></section>
+          <section id="panel-xray" class="wb-panel" role="tabpanel" aria-labelledby="tab-xray" tabindex="0" hidden></section>
+          <section id="panel-audio" class="wb-panel" role="tabpanel" aria-labelledby="tab-audio" tabindex="0" hidden></section>
+          <section id="panel-avatar" class="wb-panel" role="tabpanel" aria-labelledby="tab-avatar" tabindex="0" hidden></section>
+          <section id="panel-extensions" class="wb-panel" role="tabpanel" aria-labelledby="tab-extensions" tabindex="0" hidden></section>
         </main>
       </div>
     </div>

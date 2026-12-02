@@ -1,6 +1,8 @@
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { randomBytes } from "node:crypto";
+import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 
@@ -80,20 +82,45 @@ function scoreTurn(
  *
  * Kept in the SQLite store when one is handed in, or in a plain file otherwise.
  */
+export interface ConversationArchiveOptions {
+  encryptedStore?: EncryptedStore;
+}
+
 export class ConversationArchive {
   private readonly file: string;
   private readonly embedder: Embedder;
   private readonly limit: number;
   private readonly store: HerStore | null;
+  private readonly encryptedStore: EncryptedStore | null;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private sinceTidy = 0;
 
-  constructor(file: string, embedder: Embedder, limit = 4000, store?: HerStore) {
+  constructor(
+    file: string,
+    embedder: Embedder,
+    limit = 4000,
+    store?: HerStore,
+    options: ConversationArchiveOptions = {},
+  ) {
     this.file = file;
     this.embedder = embedder;
     this.limit = limit;
     this.store = store ?? null;
+    this.encryptedStore = options.encryptedStore ?? store?.getEncryptedStore() ?? null;
+  }
+
+  private encryptedEntryName(): string {
+    const base = basename(this.file);
+    return base.endsWith(".enc") ? base : `${base.replace(/\.jsonl$/i, "")}.enc`;
+  }
+
+  private decodeStoredText(value: string, context: string): string {
+    const enc = this.encryptedStore;
+    if (enc && enc.isSealedField(value)) {
+      return enc.unsealField(value, context);
+    }
+    return value;
   }
 
   get count(): number {
@@ -132,15 +159,23 @@ export class ConversationArchive {
   }
 
   private insertTurnInStore(store: HerStore, turn: Stored): void {
+    const enc = this.encryptedStore;
+    const storedSaid = enc ? enc.sealField(turn.said, "turn:said") : turn.said;
+    const storedReply = enc ? enc.sealField(turn.reply, "turn:reply") : turn.reply;
     const id = store.run(
       "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
       turn.at,
-      turn.said,
-      turn.reply,
+      storedSaid,
+      storedReply,
       turn.outside ? 1 : 0,
       turn.vector ? packVector(turn.vector) : null,
     );
-    const ftsWords = `${turn.said} ${turn.reply} ${tokenize(`${turn.said} ${turn.reply}`).join(" ")}`.trim();
+    const ftsWords = enc
+      ? tokenize(`${turn.said} ${turn.reply}`)
+          .map((t) => enc.blindToken(t))
+          .filter(Boolean)
+          .join(" ")
+      : `${turn.said} ${turn.reply} ${tokenize(`${turn.said} ${turn.reply}`).join(" ")}`.trim();
     if (ftsWords) {
       store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", id, ftsWords);
     }
@@ -164,6 +199,42 @@ export class ConversationArchive {
         for (const turn of imported) this.insertTurnInStore(store, turn);
         store.noteBroughtOver("conversations.jsonl", new Date());
       });
+      if (raw && this.encryptedStore) {
+        await rm(this.file, { force: true }).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (this.encryptedStore) {
+      const encName = this.encryptedEntryName();
+      try {
+        const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
+        const turns = this.parseLegacy(rawEnc);
+        this.turns = turns.slice(-this.limit);
+        if (turns.length > this.limit) await this.rewrite();
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn("[archive] could not read encrypted conversations:", error);
+          return;
+        }
+      }
+      // Migrate legacy plaintext conversations.jsonl to encrypted conversations.enc
+      let legacyRaw: string;
+      try {
+        legacyRaw = await readFile(this.file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn("[archive] could not read past conversations:", error);
+        }
+        return;
+      }
+      const turns = this.parseLegacy(legacyRaw);
+      this.turns = turns.slice(-this.limit);
+      await this.rewrite();
+      if (encName !== basename(this.file)) {
+        await rm(this.file, { force: true }).catch(() => undefined);
+      }
       return;
     }
 
@@ -217,6 +288,11 @@ export class ConversationArchive {
     }
 
     this.turns.push(kept);
+    if (this.encryptedStore) {
+      if (this.turns.length > this.limit) this.turns = this.turns.slice(-this.limit);
+      await this.rewrite();
+      return;
+    }
     this.sinceTidy += 1;
     if (this.turns.length > this.limit + SLACK || this.sinceTidy > 5000) {
       this.turns = this.turns.slice(-this.limit);
@@ -244,8 +320,8 @@ export class ConversationArchive {
       );
       return rows.reverse().map((row) => ({
         at: row.at,
-        said: row.said,
-        reply: row.reply,
+        said: this.decodeStoredText(row.said, "turn:said"),
+        reply: this.decodeStoredText(row.reply, "turn:reply"),
         outside: row.outside === 1,
       }));
     }
@@ -267,7 +343,10 @@ export class ConversationArchive {
     if (this.store) {
       if (!this.store.isOpen) return [];
       const ftsHits = new Set<number>();
-      const matchExpr = ftsQuery(tokens);
+      const ftsTokens = this.encryptedStore
+        ? tokens.map((t) => this.encryptedStore?.blindToken(t) ?? "").filter(Boolean)
+        : tokens;
+      const matchExpr = ftsQuery(ftsTokens);
       if (matchExpr) {
         const matched = this.store.all<{ rowid: number }>(
           "SELECT rowid FROM turn_words WHERE turn_words MATCH ? ORDER BY bm25(turn_words) LIMIT 80",
@@ -293,8 +372,8 @@ export class ConversationArchive {
       for (const row of rows) {
         const turn: ArchivedTurn = {
           at: row.at,
-          said: row.said,
-          reply: row.reply,
+          said: this.decodeStoredText(row.said, "turn:said"),
+          reply: this.decodeStoredText(row.reply, "turn:reply"),
           outside: row.outside === 1,
         };
         const score = scoreTurn(turn, unpackVector(row.vector), vector, words, ftsHits.has(row.id));
@@ -332,8 +411,8 @@ export class ConversationArchive {
       store.settle();
       return {
         at: latest.at,
-        said: latest.said,
-        reply: latest.reply,
+        said: this.decodeStoredText(latest.said, "turn:said"),
+        reply: this.decodeStoredText(latest.reply, "turn:reply"),
         outside: latest.outside === 1,
       };
     }
@@ -361,11 +440,19 @@ export class ConversationArchive {
         store.settle();
       }
       await rm(this.file, { force: true });
+      if (this.encryptedStore) {
+        await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
+      }
       return;
     }
     this.turns = [];
     this.writeChain = this.writeChain
-      .then(() => rm(this.file, { force: true }))
+      .then(async () => {
+        await rm(this.file, { force: true });
+        if (this.encryptedStore) {
+          await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
+        }
+      })
       .catch(() => undefined);
     await this.writeChain;
   }
@@ -395,12 +482,24 @@ export class ConversationArchive {
   private rewrite(): Promise<void> {
     this.sinceTidy = 0;
     const body = this.turns.map((turn) => JSON.stringify(this.pack(turn))).join("\n");
+    const enc = this.encryptedStore;
+    const encName = this.encryptedEntryName();
     this.writeChain = this.writeChain
       .then(async () => {
-        await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        await writeFile(tmp, body ? `${body}\n` : "", { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.file);
+        if (enc) {
+          await enc.writeEncrypted(encName, body ? `${body}\n` : "");
+          return;
+        }
+        await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+        const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          await writeFile(tmp, body ? `${body}\n` : "", { encoding: "utf8", mode: 0o600 });
+          await chmod(tmp, 0o600).catch(() => undefined);
+          await rename(tmp, this.file);
+        } catch (error) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw error;
+        }
       })
       .catch((error: unknown) =>
         console.warn("[archive] could not tidy past conversations:", error),

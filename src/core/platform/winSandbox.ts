@@ -39,6 +39,13 @@ export interface RefsCloneHelperContract {
   args: string[];
 }
 
+export interface VssShadowContract {
+  volumePath: string;
+  program: string;
+  args: string[];
+  script: string;
+}
+
 export interface RefsStagingResult {
   ok: boolean;
   method: "refs-block-clone" | "standard-copy";
@@ -301,6 +308,32 @@ export function buildRefsCloneContract(
     volume,
     program: "powershell.exe",
     args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+  };
+}
+
+/**
+ * Builds a fixed-arg Windows Volume Shadow Copy (VSS) creation contract using UTF-8
+ * Base64-encoded volume paths and `-EncodedCommand` UTF-16LE so arbitrary paths/quotes
+ * never enter PowerShell syntax.
+ */
+export function buildVssShadowCreateContract(targetPath: string): VssShadowContract {
+  const drive = extractWindowsDriveLetter(targetPath) ?? "C";
+  const volumePath = `${drive}:\\`;
+  const volB64 = Buffer.from(volumePath, "utf8").toString("base64");
+  const script = [
+    "Set-StrictMode -Version Latest",
+    '$ErrorActionPreference = "Stop"',
+    `$vol = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${volB64}'))`,
+    '$res = ([WMIClass]"root\\cimv2:Win32_ShadowCopy").Create($vol, "ClientAccessible")',
+    "if ($res.ReturnValue -ne 0) { throw ('VSS Create failed with code ' + $res.ReturnValue) }",
+    "Write-Output $res.ShadowID",
+  ].join("\n");
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return {
+    volumePath,
+    program: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    script,
   };
 }
 

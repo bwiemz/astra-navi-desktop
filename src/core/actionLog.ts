@@ -28,6 +28,10 @@ export interface ActionEntry {
   entryHash?: string;
   /** Optional detached approval/device attestation signature attached at ask-approval time. */
   approvalSig?: string;
+  /** Optional pre-change SnapshotUndoManager snapshot ID linked to this action (F6.3). */
+  snapshotId?: string;
+  /** True when the action was simulated under global dry-run mode (F6.5). */
+  dryRun?: boolean;
 }
 
 export interface ActionQuery {
@@ -67,6 +71,8 @@ interface ActionRow {
   prev_hash: string | null;
   entry_hash: string | null;
   approval_sig: string | null;
+  snapshot_id?: string | null;
+  dry_run?: number | null;
 }
 
 export const GENESIS_HASH = "0".repeat(64);
@@ -97,12 +103,17 @@ function rowToEntry(row: ActionRow): ActionEntry {
     ...(typeof row.prev_hash === "string" ? { prevHash: row.prev_hash } : {}),
     ...(typeof row.entry_hash === "string" ? { entryHash: row.entry_hash } : {}),
     ...(typeof row.approval_sig === "string" ? { approvalSig: row.approval_sig } : {}),
+    ...(typeof row.snapshot_id === "string" && row.snapshot_id ? { snapshotId: row.snapshot_id } : {}),
+    ...(row.dry_run === 1 ? { dryRun: true } : {}),
   };
 }
 
 /** Computes canonical SHA-256 hex digest for a hash-chained ActionEntry. */
 export function computeActionEntryHash(
-  entry: Pick<ActionEntry, "at" | "tool" | "detail" | "outcome" | "asked" | "by" | "approvalSig"> & {
+  entry: Pick<
+    ActionEntry,
+    "at" | "tool" | "detail" | "outcome" | "asked" | "by" | "approvalSig" | "snapshotId" | "dryRun"
+  > & {
     seq: number;
     prevHash: string;
   },
@@ -117,6 +128,8 @@ export function computeActionEntryHash(
     asked: entry.asked,
     by: entry.by,
     approvalSig: entry.approvalSig ?? null,
+    ...(entry.snapshotId ? { snapshotId: entry.snapshotId } : {}),
+    ...(entry.dryRun === true ? { dryRun: true } : {}),
   });
   return createHash("sha256").update(payload, "utf8").digest("hex");
 }
@@ -199,6 +212,8 @@ export function verifyActionChain(entries: readonly ActionEntry[]): ActionChainV
       asked: entry.asked,
       by: entry.by,
       ...(entry.approvalSig !== undefined ? { approvalSig: entry.approvalSig } : {}),
+      ...(entry.snapshotId ? { snapshotId: entry.snapshotId } : {}),
+      ...(entry.dryRun === true ? { dryRun: true } : {}),
     });
     if (expected !== entry.entryHash) {
       return {
@@ -231,10 +246,22 @@ export class ActionLog {
   private readonly snapshots: ReplaySnapshot[] = [];
   private writeChain: Promise<void> = Promise.resolve();
 
+  private snapshotTableReady = false;
+
   constructor(file: string, limit = 3000, store?: HerStore) {
     this.file = file;
     this.limit = limit;
     this.store = store ?? null;
+  }
+
+  private ensureSnapshotTable(): boolean {
+    if (!this.store || !this.store.isOpen) return false;
+    if (this.snapshotTableReady) return true;
+    this.store.run(
+      "CREATE TABLE IF NOT EXISTS action_snapshots (seq INTEGER PRIMARY KEY, snapshot_id TEXT, dry_run INTEGER NOT NULL DEFAULT 0)",
+    );
+    this.snapshotTableReady = true;
+    return true;
   }
 
   private syncChainHead(entries: readonly ActionEntry[]): void {
@@ -270,6 +297,10 @@ export class ActionLog {
             ...(typeof entry.prevHash === "string" ? { prevHash: entry.prevHash } : {}),
             ...(typeof entry.entryHash === "string" ? { entryHash: entry.entryHash } : {}),
             ...(typeof entry.approvalSig === "string" ? { approvalSig: entry.approvalSig } : {}),
+            ...(typeof entry.snapshotId === "string" && entry.snapshotId
+              ? { snapshotId: entry.snapshotId }
+              : {}),
+            ...(entry.dryRun === true ? { dryRun: true } : {}),
           });
         }
       } catch {
@@ -352,12 +383,17 @@ export class ActionLog {
       asked: entry.asked,
       by: entry.by,
       ...(entry.approvalSig !== undefined ? { approvalSig: entry.approvalSig } : {}),
+      ...(entry.snapshotId ? { snapshotId: entry.snapshotId } : {}),
+      ...(entry.dryRun === true ? { dryRun: true } : {}),
     });
     this.chainSeq = seq;
     this.chainHeadHash = entryHash;
 
+    const { dryRun: rawDryRun, snapshotId: rawSnapshotId, ...restEntry } = entry;
     const kept: ActionEntry = {
-      ...entry,
+      ...restEntry,
+      ...(rawSnapshotId ? { snapshotId: rawSnapshotId } : {}),
+      ...(rawDryRun === true ? { dryRun: true } : {}),
       detail: cleanDetail,
       seq,
       prevHash,
@@ -367,6 +403,7 @@ export class ActionLog {
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return;
+      this.ensureSnapshotTable();
       store.together(() => {
         store.run(
           "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -381,9 +418,20 @@ export class ActionLog {
           entryHash,
           kept.approvalSig ?? null,
         );
+        if (kept.snapshotId !== undefined || kept.dryRun !== undefined) {
+          store.run(
+            "INSERT OR REPLACE INTO action_snapshots (seq, snapshot_id, dry_run) VALUES (?, ?, ?)",
+            seq,
+            kept.snapshotId ?? null,
+            kept.dryRun ? 1 : 0,
+          );
+        }
         store.run(
           "DELETE FROM actions WHERE id NOT IN (SELECT id FROM actions ORDER BY id DESC LIMIT ?)",
           this.limit,
+        );
+        store.run(
+          "DELETE FROM action_snapshots WHERE seq NOT IN (SELECT seq FROM actions WHERE seq IS NOT NULL)",
         );
       });
       return;
@@ -413,8 +461,9 @@ export class ActionLog {
   private chronologicalEntries(): ActionEntry[] {
     if (this.store) {
       if (!this.store.isOpen) return [];
+      this.ensureSnapshotTable();
       const rows = this.store.all<ActionRow>(
-        "SELECT at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig FROM actions ORDER BY id ASC",
+        "SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
       );
       return rows.map(rowToEntry);
     }
@@ -441,59 +490,66 @@ export class ActionLog {
 
   /** The latest entries, newest first. */
   recent(count = 200): ActionEntry[] {
-    if (count <= 0) return [];
+    const safeCount =
+      typeof count === "number" && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 200;
+    if (safeCount <= 0) return [];
     if (this.store) {
       if (!this.store.isOpen) return [];
+      this.ensureSnapshotTable();
       const rows = this.store.all<ActionRow>(
-        "SELECT at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig FROM actions ORDER BY id DESC LIMIT ?",
-        Math.floor(count),
+        "SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id DESC LIMIT ?",
+        safeCount,
       );
       return rows.map(rowToEntry);
     }
-    return this.entries.slice(-count).reverse();
+    return this.entries.slice(-safeCount).reverse();
   }
 
   /** Structured lookup over recorded actions, newest first. */
   query(filter: ActionQuery = {}): ActionEntry[] {
-    const limit = Math.max(0, Math.floor(filter.limit ?? 200));
+    const limit =
+      typeof filter.limit === "number" && Number.isFinite(filter.limit)
+        ? Math.max(0, Math.floor(filter.limit))
+        : 200;
     if (limit === 0) return [];
     if (this.store) {
       if (!this.store.isOpen) return [];
+      this.ensureSnapshotTable();
       const clauses: string[] = [];
       const values: SQLInputValue[] = [];
       if (filter.tool !== undefined) {
-        clauses.push("tool = ?");
+        clauses.push("actions.tool = ?");
         values.push(filter.tool);
       }
       if (filter.toolPrefix !== undefined) {
-        clauses.push("tool LIKE ? ESCAPE '\\'");
+        clauses.push("actions.tool LIKE ? ESCAPE '\\'");
         values.push(`${escapeLike(filter.toolPrefix)}%`);
       }
       if (filter.outcome !== undefined) {
-        clauses.push("outcome = ?");
+        clauses.push("actions.outcome = ?");
         values.push(filter.outcome);
       }
       if (filter.by !== undefined) {
-        clauses.push("by = ?");
+        clauses.push("actions.by = ?");
         values.push(filter.by);
       }
       if (filter.host !== undefined && filter.host !== "") {
-        clauses.push("LOWER(detail) LIKE ? ESCAPE '\\'");
+        clauses.push("LOWER(actions.detail) LIKE ? ESCAPE '\\'");
         values.push(`%${escapeLike(filter.host.toLowerCase())}%`);
       }
       if (filter.since !== undefined) {
-        clauses.push("at >= ?");
+        clauses.push("actions.at >= ?");
         values.push(filter.since);
       }
       if (filter.until !== undefined) {
-        clauses.push("at <= ?");
+        clauses.push("actions.at <= ?");
         values.push(filter.until);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       values.push(limit);
       return this.store
         .all<ActionRow>(
-          `SELECT at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig FROM actions ${where} ORDER BY id DESC LIMIT ?`,
+          `SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ${where} ORDER BY actions.id DESC LIMIT ?`,
           ...values,
         )
         .map(rowToEntry);

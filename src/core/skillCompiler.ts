@@ -11,6 +11,7 @@ import {
 } from "./memory.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
 import { hasUnseen } from "./unseen.ts";
 
 /**
@@ -76,6 +77,17 @@ export const DryRunValidationReportSchema = z.object({
 });
 export type DryRunValidationReport = z.infer<typeof DryRunValidationReportSchema>;
 
+export const SkillRevisionSchema = z.object({
+  version: z.number().int().min(1),
+  createdAt: z.string(),
+  digest: z.string(),
+  reason: z.string().min(1).max(240),
+  steps: z.array(SkillStepSchema).min(1),
+  requiredCapabilities: z.array(z.string()),
+  preChecks: z.array(z.record(z.string(), z.unknown())).optional(),
+});
+export type SkillRevision = z.infer<typeof SkillRevisionSchema>;
+
 export const CompiledSkillSchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
@@ -96,6 +108,8 @@ export const CompiledSkillSchema = z.object({
   sourceTurnId: z.string().max(120).nullable().optional(),
   dryRunValidation: DryRunValidationReportSchema.nullable().optional(),
   version: z.number().int().min(1).optional(),
+  preChecks: z.array(z.record(z.string(), z.unknown())).optional(),
+  revisions: z.array(SkillRevisionSchema).optional(),
 });
 export type CompiledSkill = z.infer<typeof CompiledSkillSchema>;
 
@@ -467,6 +481,14 @@ export function synthesizeSkillFromTrajectories(
   const provenanceClass: ProvenanceClass = allOwnerDirect ? "owner_direct" : "agent_inferred";
   const lastTurnId = [...trajectories].reverse().find((t) => t.sourceTurnId)?.sourceTurnId ?? null;
 
+  const requiredCapabilities = [...capabilitySet].sort((a, b) => a.localeCompare(b));
+  const initialSkillCore = {
+    params,
+    steps: compiledSteps,
+    requiredCapabilities,
+  };
+  const initialDigest = computeSkillDigest(initialSkillCore);
+
   return {
     ok: true,
     skill: {
@@ -476,7 +498,7 @@ export function synthesizeSkillFromTrajectories(
       description: `Compiled workflow for ${first.title.trim()} (${compiledSteps.length} steps).`,
       params,
       steps: compiledSteps,
-      requiredCapabilities: [...capabilitySet].sort((a, b) => a.localeCompare(b)),
+      requiredCapabilities,
       status: "proposed",
       verifiedRuns: trajectories.length,
       createdAt: nowIso,
@@ -488,6 +510,16 @@ export function synthesizeSkillFromTrajectories(
       sourceTurnId: lastTurnId,
       dryRunValidation: null,
       version: 1,
+      revisions: [
+        {
+          version: 1,
+          createdAt: nowIso,
+          digest: initialDigest,
+          reason: "Initial synthesis from verified trajectories.",
+          steps: structuredClone(compiledSteps),
+          requiredCapabilities: [...requiredCapabilities],
+        },
+      ],
     },
   };
 }
@@ -781,6 +813,19 @@ export class CompiledSkillStore {
     if (context?.sourceTurnId && !stored.sourceTurnId) {
       stored.sourceTurnId = context.sourceTurnId;
     }
+    if (!stored.revisions || stored.revisions.length === 0) {
+      stored.revisions = [
+        {
+          version: stored.version ?? 1,
+          createdAt: stored.createdAt,
+          digest: computeSkillDigest(stored),
+          reason: "Initial proposed revision.",
+          steps: structuredClone(stored.steps),
+          requiredCapabilities: [...stored.requiredCapabilities],
+          ...(stored.preChecks ? { preChecks: structuredClone(stored.preChecks) } : {}),
+        },
+      ];
+    }
     this.skills.push(stored);
     await this.persist();
     return structuredClone(stored);
@@ -894,10 +939,32 @@ export class CompiledSkillStore {
     }
 
     const nowIso = report.validatedAt;
+    if (!skill.revisions || skill.revisions.length === 0) {
+      skill.revisions = [
+        {
+          version: skill.version ?? 1,
+          createdAt: skill.createdAt,
+          digest: computeSkillDigest(skill),
+          reason: "Pre-evolution baseline revision.",
+          steps: structuredClone(skill.steps),
+          requiredCapabilities: [...skill.requiredCapabilities],
+          ...(skill.preChecks ? { preChecks: structuredClone(skill.preChecks) } : {}),
+        },
+      ];
+    }
     skill.steps = validatedSteps;
     skill.requiredCapabilities = candidate.requiredCapabilities;
     skill.dryRunValidation = report;
     skill.version = (skill.version ?? 1) + 1;
+    skill.revisions.push({
+      version: skill.version,
+      createdAt: nowIso,
+      digest: report.skillDigest,
+      reason: "Evolved macro steps validated via dry-run harness.",
+      steps: structuredClone(validatedSteps),
+      requiredCapabilities: [...candidate.requiredCapabilities],
+      ...(skill.preChecks ? { preChecks: structuredClone(skill.preChecks) } : {}),
+    });
     skill.driftReason = null;
     skill.updatedAt = nowIso;
     if (context?.ownerConfirmed === true) {
@@ -971,10 +1038,33 @@ export class CompiledSkillStore {
       }
     }
     const nowIso = this.now().toISOString();
+    if (!skill.revisions || skill.revisions.length === 0) {
+      skill.revisions = [
+        {
+          version: skill.version ?? 1,
+          createdAt: skill.createdAt,
+          digest: computeSkillDigest(skill),
+          reason: "Pre-recalibration baseline revision.",
+          steps: structuredClone(skill.steps),
+          requiredCapabilities: [...skill.requiredCapabilities],
+          ...(skill.preChecks ? { preChecks: structuredClone(skill.preChecks) } : {}),
+        },
+      ];
+    }
     skill.steps = validatedSteps;
     skill.requiredCapabilities = [...new Set(validatedSteps.map((s) => s.capability))].sort(
       (a, b) => a.localeCompare(b),
     );
+    skill.version = (skill.version ?? 1) + 1;
+    skill.revisions.push({
+      version: skill.version,
+      createdAt: nowIso,
+      digest: computeSkillDigest(skill),
+      reason: "Recalibrated skill steps.",
+      steps: structuredClone(validatedSteps),
+      requiredCapabilities: [...skill.requiredCapabilities],
+      ...(skill.preChecks ? { preChecks: structuredClone(skill.preChecks) } : {}),
+    });
     skill.status = "proposed";
     skill.ratifiedAt = null;
     skill.driftReason = null;
@@ -982,6 +1072,24 @@ export class CompiledSkillStore {
     skill.updatedAt = nowIso;
     await this.persist();
     return structuredClone(skill);
+  }
+
+  getRevisions(id: string): readonly SkillRevision[] {
+    const skill = this.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    return structuredClone(skill.revisions ?? []);
+  }
+
+  diffRevisions(id: string, versionA: number, versionB: number): WorkflowDiffResult {
+    const revisions = this.getRevisions(id);
+    const revA = revisions.find((r) => r.version === versionA);
+    const revB = revisions.find((r) => r.version === versionB);
+    if (!revA || !revB) {
+      throw new Error(
+        `Missing revision(s) for skill "${id}" (requested v${versionA} vs v${versionB}).`,
+      );
+    }
+    return diffWorkflows(revA, revB);
   }
 
   /**

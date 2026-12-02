@@ -1,6 +1,7 @@
 import { createHash, randomBytes, sign, timingSafeEqual, verify } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import type { TLSSocket } from "node:tls";
+import { redactDataImageUris } from "./continuity.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
@@ -50,9 +51,7 @@ export interface FederationEnvelope {
 
 function cleanText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  return withoutSecrets(
-    raw.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[redacted-image]"),
-  )
+  return withoutSecrets(redactDataImageUris(raw))
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);

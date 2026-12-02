@@ -27,10 +27,19 @@ public final class StationDiscovery: ObservableObject {
                 for result in results {
                     if case let .service(name, type, domain, _) = result.endpoint {
                         let safeHost = "\(name).\(type)\(domain)".trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        let defaultPort = 47821
+                        var resolvedPort = defaultPort
+                        if case let .txtRecord(txt) = result.metadata,
+                           let portEntry = txt.dictionary["port"],
+                           let parsedPort = Int(portEntry),
+                           (1 ... 65535).contains(parsedPort)
+                        {
+                            resolvedPort = parsedPort
+                        }
                         found.append(DiscoveredStation(
                             id: safeHost,
                             name: name,
-                            urlString: "https://\(name).local:7474/"
+                            urlString: "https://\(name).local:\(resolvedPort)/"
                         ))
                     }
                 }

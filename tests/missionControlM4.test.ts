@@ -1,0 +1,458 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentQueueManager } from "../src/core/agentQueue.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
+import { TraceKeeper } from "../src/core/trace.ts";
+import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
+
+const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+
+vi.mock("electron", () => ({
+  ipcMain: {
+    handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+      ipcHandlers.set(channel, fn);
+    },
+  },
+}));
+
+const tempDirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+class FakeElement {
+  readonly tagName: string;
+  className = "";
+  textContent = "";
+  dataset: Record<string, string> = {};
+  children: FakeElement[] = [];
+  listeners = new Map<string, ((ev: unknown) => void)[]>();
+  attributes = new Map<string, string>();
+  src = "";
+  alt = "";
+  width = 0;
+  tabIndex = -1;
+  type = "";
+  value = "";
+  placeholder = "";
+  min = "";
+  max = "";
+  disabled = false;
+  hidden = false;
+  style: Record<string, string> = {};
+
+  constructor(tagName: string) {
+    this.tagName = tagName.toLowerCase();
+  }
+
+  get childElementCount(): number {
+    return this.children.length;
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    this.children.push(child);
+    return child;
+  }
+
+  append(...nodes: FakeElement[]): void {
+    this.children.push(...nodes);
+  }
+
+  replaceChildren(...nodes: FakeElement[]): void {
+    this.children = [...nodes];
+  }
+
+  setAttribute(name: string, val: string): void {
+    this.attributes.set(name, val);
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
+    return { left: 0, top: 0, width: 640, height: 360 };
+  }
+
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    if (predicate(this)) out.push(this);
+    for (const child of this.children) {
+      out.push(...child.findAll(predicate));
+    }
+    return out;
+  }
+}
+
+afterEach(async () => {
+  ipcHandlers.clear();
+  delete (globalThis as Record<string, unknown>)["document"];
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Mission Control M4 IPC & Dashboard Panels", () => {
+  it("extends snapshot with agentQueue/workspaces/workflows and authorizes dedicated + multiplexed IPC handlers", async () => {
+    const dir = await makeTempDir("astra-mc-m4-");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+
+    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
+    const recorder = new WorkflowRecorder({ dataDir: dir });
+    const runner = new WorkflowRunner({ dataDir: dir, workspaceDir: dir, recorder });
+
+    await recorder.startRecording({ name: "MC Workflow" });
+    await recorder.recordStep({ tier: "os_api", selector: "btn:Go", preCheck: { kind: "always_pass" } });
+    const spec = await recorder.stopRecording();
+    await recorder.save(spec);
+
+    const ws = await workspaces.create({ name: "mc-ws" });
+    const job = await agentQueue.enqueue({ title: "MC Agent", workspaceId: ws.id, priority: 3 });
+
+    const {
+      attachMissionControlRuntime,
+      createMissionControlIpc,
+    } = await import("../src/main/missionControlIpc.ts");
+
+    attachMissionControlRuntime({
+      workspaces,
+      agentQueue,
+      workflows: {
+        list: async () =>
+          (await recorder.list()).map((w) => ({
+            id: w.id,
+            slug: w.slug,
+            name: w.name,
+            version: w.version,
+            status: w.status,
+            mode: w.mode,
+            stepCount: w.steps.length,
+            updatedAt: w.updatedAt,
+          })),
+        run: (id, p) => runner.execute(id, p),
+        diff: (id, a, b) => runner.diff(id, a, b),
+        exportWorkflow: (id) => runner.exportWorkflow(id),
+        importWorkflow: (raw) => runner.importWorkflow(raw),
+      },
+    });
+    cleanups.push(async () => {
+      attachMissionControlRuntime(null);
+      await agentQueue.dispose();
+      await workspaces.dispose();
+    });
+
+    const allowedSender = { id: 77 };
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: cfg,
+      dataDir: () => dir,
+      workspaceDir: dir,
+      board: () => null,
+      approvalDesk: () => null,
+      memoryStore: () => null,
+      episodic: () => null,
+      orders: () => null,
+      skills: () => null,
+      traces: new TraceKeeper(5),
+      recall: () => null,
+      brain: () => null,
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 77,
+    });
+    ctrl.registerIpc();
+
+    const snapFn = ipcHandlers.get("mc:snapshot");
+    if (!snapFn) throw new Error("Expected mc:snapshot handler");
+    const authEv = { sender: allowedSender };
+    const badEv = { sender: { id: 999 } };
+
+    expect(() => snapFn(badEv)).toThrow(/Unauthorized/i);
+    // Synchronous call right away (even without waiting for async refresh) hydrates workflows
+    const snap = snapFn(authEv) as MissionControlM4Snapshot;
+    expect(snap.workspaces).toHaveLength(1);
+    expect(snap.agentQueue).toHaveLength(1);
+    expect(snap.workflows).toHaveLength(1);
+
+    // Multiplexed mc:mission-action works via existing preload bridge
+    const missionActionFn = ipcHandlers.get("mc:mission-action");
+    if (!missionActionFn) throw new Error("Expected mc:mission-action handler");
+    const takeRes = (await missionActionFn(authEv, ws.id, "workspace:takeover")) as { ok: boolean };
+    expect(takeRes.ok).toBe(true);
+    expect((await agentQueue.get(job.id))?.state).toBe("takeover");
+
+    // Frame & input handlers
+    const frameFn = ipcHandlers.get("mc:workspace-frame");
+    if (!frameFn) throw new Error("Expected mc:workspace-frame handler");
+    const frameRes = (await frameFn(authEv, ws.id)) as { ok: boolean; frame?: { base64: string } };
+    expect(frameRes.ok).toBe(true);
+    expect(frameRes.frame?.base64.length).toBeGreaterThan(10);
+
+    const inputFn = ipcHandlers.get("mc:workspace-input");
+    if (!inputFn) throw new Error("Expected mc:workspace-input handler");
+    expect(await inputFn(authEv, ws.id, null)).toMatchObject({ ok: false });
+    expect(await inputFn(authEv, ws.id, {})).toMatchObject({ ok: false });
+    expect(await inputFn(authEv, ws.id, { kind: "invalid" })).toMatchObject({ ok: false });
+    expect(await inputFn(authEv, ws.id, { kind: "pointer_click", x: 10, y: 20, source: "agent" })).toMatchObject({
+      ok: false,
+    });
+    const inputRes = (await inputFn(authEv, ws.id, { kind: "pointer_click", x: 10, y: 20 })) as {
+      ok: boolean;
+    };
+    expect(inputRes.ok).toBe(true);
+
+    const handbackRes = (await missionActionFn(authEv, ws.id, "workspace:handback")) as { ok: boolean };
+    expect(handbackRes.ok).toBe(true);
+    expect((await agentQueue.get(job.id))?.state).toBe("running");
+
+    // Dedicated queue/workflow IPC channels reject unauthorized callers and execute authorized ones
+    const wfActionFn = ipcHandlers.get("mc:workflow-action");
+    if (!wfActionFn) throw new Error("Expected mc:workflow-action handler");
+    const badWf = (await wfActionFn(badEv, { action: "run", id: spec.id })) as { ok: boolean };
+    expect(badWf.ok).toBe(false);
+    const runWf = (await wfActionFn(authEv, { action: "run", id: spec.id })) as {
+      ok: boolean;
+      result?: { ok: boolean; llmCalls: number };
+    };
+    expect(runWf.ok).toBe(true);
+    expect(runWf.result?.llmCalls).toBe(0);
+  });
+
+  it("renders Agent Queue, Virtual Workspaces (with PNG preview & takeover input), and Workflows DOM panels", async () => {
+    (globalThis as Record<string, unknown>)["document"] = {
+      createElement: (tag: string) => new FakeElement(tag),
+    };
+
+    const queueModPath = "../src/renderer/src/mission-control/agentQueue.ts";
+    const wsModPath = "../src/renderer/src/mission-control/workspaces.ts";
+    const wfModPath = "../src/renderer/src/mission-control/workflows.ts";
+    const { renderAgentQueuePanel } = (await import(queueModPath)) as {
+      renderAgentQueuePanel: (container: FakeElement, jobs: unknown[], handlers: unknown) => void;
+    };
+    const { renderWorkspacesPanel } = (await import(wsModPath)) as {
+      renderWorkspacesPanel: (
+        container: FakeElement,
+        workspaces: unknown[],
+        handlers: unknown,
+        frames?: Record<string, unknown>,
+      ) => void;
+    };
+    const { renderWorkflowsPanel } = (await import(wfModPath)) as {
+      renderWorkflowsPanel: (container: FakeElement, workflows: unknown[], handlers: unknown) => void;
+    };
+
+    const queueRoot = new FakeElement("div");
+    const pausedIds: string[] = [];
+    renderAgentQueuePanel(
+      queueRoot,
+      [
+        {
+          id: "q1",
+          title: "Index Repo",
+          task: "Index Repo",
+          priority: 5,
+          state: "running",
+          status: "running",
+          createdAt: "2026-12-01T00:00:00Z",
+          startedAt: "2026-12-01T00:00:01Z",
+          finishedAt: null,
+        },
+      ],
+      {
+        onPause: async (id: string) => {
+          pausedIds.push(id);
+        },
+        onResume: async () => undefined,
+        onCancel: async () => undefined,
+      },
+    );
+    const pauseBtn = queueRoot.findAll(
+      (el) => el.tagName === "button" && el.textContent === "Pause",
+    )[0];
+    expect(pauseBtn).toBeDefined();
+    pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    expect(pausedIds).toEqual(["q1"]);
+
+    const wsRoot = new FakeElement("div");
+    const sentInputs: unknown[] = [];
+    renderWorkspacesPanel(
+      wsRoot,
+      [
+        {
+          id: "ws-1",
+          name: "Agent Desktop",
+          backend: "kwin-xwayland",
+          status: "running",
+          state: "user_takeover",
+          control: "user_control",
+          display: ":72",
+          width: 800,
+          height: 600,
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+      {
+        onWatch: async () => undefined,
+        onTakeover: async () => undefined,
+        onHandback: async () => undefined,
+        onStop: async () => undefined,
+        onSendInput: async (_id: string, ev: unknown) => {
+          sentInputs.push(ev);
+        },
+      },
+      {
+        "ws-1": {
+          mimeType: "image/png",
+          base64: "iVBORw0KGgo=",
+          width: 800,
+          height: 600,
+          capturedAt: "2026-12-01T00:00:00Z",
+        },
+      },
+    );
+    const imgEl = wsRoot.findAll((el) => el.tagName === "img")[0];
+    expect(imgEl?.src).toBe("data:image/png;base64,iVBORw0KGgo=");
+    imgEl?.listeners.get("click")?.forEach((fn) => fn({ clientX: 320, clientY: 180 }));
+    expect(sentInputs).toHaveLength(1);
+
+    const wfRoot = new FakeElement("div");
+    const runIds: string[] = [];
+    renderWorkflowsPanel(
+      wfRoot,
+      [
+        {
+          id: "wf-1",
+          slug: "export-pdf",
+          name: "Export PDF",
+          version: 2,
+          status: "active",
+          mode: "demonstration",
+          stepCount: 3,
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+      {
+        onRun: async (id: string) => {
+          runIds.push(id);
+        },
+        onDiff: async () => "@@ -1 +1 @@\n-old\n+new",
+        onExport: async () => undefined,
+      },
+    );
+    const runBtn = wfRoot.findAll(
+      (el) => el.tagName === "button" && el.textContent === "Run Script",
+    )[0];
+    runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    expect(runIds).toEqual(["wf-1"]);
+  });
+
+  it("hydrates M4 panels from window.workbench.missionControl and dispatches multiplexed actions once without double-dispatch", async () => {
+    (globalThis as Record<string, unknown>)["document"] = {
+      createElement: (tag: string) => new FakeElement(tag),
+      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+    };
+
+    const actMissionSpy = vi.fn(async () => ({ ok: true, message: "ok" }));
+    const onActionCalls: { id: string; action: string }[] = [];
+    (globalThis as Record<string, unknown>)["window"] = {
+      workbench: {
+        missionControl: {
+          getSnapshot: async () => ({
+            agentQueue: [
+              {
+                id: "q-wb",
+                title: "Workbench Job",
+                task: "Workbench Job",
+                priority: 1,
+                state: "running",
+                status: "running",
+                createdAt: "2026-12-01T00:00:00Z",
+                startedAt: "2026-12-01T00:00:01Z",
+                finishedAt: null,
+              },
+            ],
+            workspaces: [
+              {
+                id: "ws-wb",
+                name: "Workbench WS",
+                backend: "virtual",
+                status: "ready",
+                state: "running_isolated",
+                control: "agent_control",
+                width: 800,
+                height: 600,
+                updatedAt: "2026-12-01T00:00:00Z",
+              },
+            ],
+            workflows: [
+              {
+                id: "wf-wb",
+                slug: "wb-flow",
+                name: "Workbench Flow",
+                version: 1,
+                status: "active",
+                mode: "agent_run",
+                stepCount: 1,
+                updatedAt: "2026-12-01T00:00:00Z",
+              },
+            ],
+          }),
+          actMission: actMissionSpy,
+        },
+      },
+    };
+    cleanups.push(async () => {
+      delete (globalThis as Record<string, unknown>)["window"];
+    });
+
+    const missionsModPath = "../src/renderer/src/mission-control/missions.ts";
+    const { renderMissionsPanel } = (await import(missionsModPath)) as {
+      renderMissionsPanel: (
+        container: FakeElement,
+        missions: unknown[],
+        onAction: (id: string, action: string) => Promise<void>,
+      ) => void;
+    };
+    const root = new FakeElement("div");
+    renderMissionsPanel(
+      root,
+      [],
+      async (id, action) => {
+        onActionCalls.push({ id, action });
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    const pauseBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Pause")[0];
+    const runBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Run Script")[0];
+    expect(pauseBtn).toBeDefined();
+    expect(runBtn).toBeDefined();
+
+    pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(onActionCalls).toEqual([
+      { id: "q-wb", action: "queue:pause" },
+      { id: "wf-wb", action: "workflow:run" },
+    ]);
+    // Must not double-dispatch to actMission when onAction callback is supplied
+    expect(actMissionSpy).not.toHaveBeenCalled();
+  });
+});

@@ -213,7 +213,9 @@ export function isOwnNetworkHost(hostname: string): boolean {
  */
 function placeOf(source: string): { file: string } | { feed: URL } | null {
   const where = source.trim();
-  if (where.startsWith("/")) return { file: where };
+  if (where.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(where) || where.startsWith("\\\\")) {
+    return { file: where };
+  }
   let url: URL;
   try {
     url = new URL(where.replace(/^webcals?:\/\//i, "https://"));

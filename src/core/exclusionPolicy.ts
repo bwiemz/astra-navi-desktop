@@ -1,0 +1,1548 @@
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
+import { z } from "zod";
+import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
+
+export interface ExclusionRule {
+  id: string;
+  apps: string[];
+  urls: string[];
+  paths: string[];
+  reason?: string;
+  locked: boolean;
+  createdAt: string;
+}
+
+export interface ExclusionRuleInput {
+  id?: string;
+  apps?: readonly string[];
+  urls?: readonly string[];
+  paths?: readonly string[];
+  reason?: string;
+}
+
+export interface ExclusionTarget {
+  app?: string;
+  url?: string;
+  path?: string;
+}
+
+export interface ExclusionPolicyOptions {
+  apps?: readonly string[];
+  urls?: readonly string[];
+  paths?: readonly string[];
+  rules?: readonly ExclusionRuleInput[];
+  home?: string;
+  workspace?: string;
+  dataDir?: string;
+  caseInsensitivePaths?: boolean;
+}
+
+const PersistedRuleSchema = z.object({
+  id: z.string().min(1).max(120),
+  apps: z.array(z.string()).default([]),
+  urls: z.array(z.string()).default([]),
+  paths: z.array(z.string()).default([]),
+  reason: z.string().max(240).optional(),
+  createdAt: z.string(),
+});
+
+const PersistedExclusionsSchema = z.object({
+  version: z.literal(1),
+  rules: z.array(PersistedRuleSchema),
+});
+
+export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
+  {
+    id: "locked-default-secret-dirs",
+    apps: [],
+    urls: [],
+    paths: [
+      "**/.ssh/**",
+      "**/.gnupg/**",
+      "**/.aws/**",
+      "**/.kube/**",
+      "**/.password-store/**",
+    ],
+    reason: "OS and user credential directories are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-secret-files",
+    apps: [],
+    urls: [],
+    paths: [
+      "**/.env",
+      "**/.env.*",
+      "**/*.pem",
+      "**/*.key",
+      "**/*.p12",
+      "**/*.pfx",
+      "**/*.kdbx",
+      "**/*.age",
+      "**/id_rsa",
+      "**/id_rsa.*",
+      "**/id_ed25519",
+      "**/id_ed25519.*",
+      "**/id_ecdsa",
+      "**/id_ecdsa.*",
+    ],
+    reason: "Private keys, certificates, keychains, and .env files are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-password-managers",
+    apps: [
+      "1password",
+      "bitwarden",
+      "keepass",
+      "keepassxc",
+      "kwallet",
+      "seahorse",
+      "lastpass",
+      "dashlane",
+      "nordpass",
+      "protonpass",
+      "proton-pass",
+      "pinentry",
+      "ksshaskpass",
+      "polkit",
+    ],
+    urls: [],
+    paths: [],
+    reason: "Password managers and system secret prompts are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+];
+
+const LOCKED_RULE_IDS = new Set(LOCKED_DEFAULT_EXCLUSION_RULES.map((r) => r.id));
+
+const CATCH_ALL_PATH_PATTERNS = new Set([
+  "*",
+  "**",
+  "**/*",
+  "/",
+  "/**",
+  "/*",
+  "~",
+  "~/",
+  "~/*",
+  "~/**",
+]);
+
+const CATCH_ALL_URL_PATTERNS = new Set([
+  "*",
+  "**",
+  "*://*",
+  "*://*/*",
+  "http://",
+  "https://",
+  "http://*",
+  "https://*",
+  "http://*/*",
+  "https://*/*",
+]);
+
+function validateAppPattern(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("ExclusionPolicy app pattern cannot be empty.");
+  }
+  if (trimmed === "*" || trimmed === "**" || trimmed === "*.*") {
+    throw new Error(`Refused catch-all app exclusion pattern "${raw}".`);
+  }
+  return trimmed;
+}
+
+function collapseTrailingGlobs(p: string): string {
+  let prev = p;
+  for (;;) {
+    const next = prev
+      .replace(/(?:\/\*\*){2,}$/, "/**")
+      .replace(/(?:\/\*){2,}$/, "/*")
+      .replace(/\/\*\/\*\*$/, "/**")
+      .replace(/\/\*\*\/\*$/, "/**");
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+const FILE_URI_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+function decodeFileUrlInput(raw: string): string {
+  const trimmed = raw.trim();
+  const uriDecoded = decodeFileUriInput(trimmed);
+  let decoded = safePercentDecode(uriDecoded);
+  const reDecoded = decodeFileUriInput(decoded);
+  if (reDecoded !== decoded) {
+    decoded = safePercentDecode(reDecoded);
+  }
+  if (uriDecoded !== trimmed || reDecoded !== decoded || FILE_URI_PREFIX_RE.test(decoded)) {
+    const slashNorm = decoded.replace(/\\/g, "/");
+    if (/^\/+~(?:\/|$)/.test(slashNorm)) {
+      decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
+    } else if (/^~(?:\/|$)/.test(slashNorm)) {
+      decoded = slashNorm;
+    } else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) {
+      decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
+    }
+  }
+  return decoded;
+}
+
+function validatePathPattern(raw: string, home: string, workspace = home): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("ExclusionPolicy path pattern cannot be empty.");
+  }
+  if (/^file:\/\//i.test(trimmed) && !/^file:\/\/(?:\/|localhost\/|~(?:[\\/]|$))/i.test(trimmed)) {
+    throw new Error(`Refused invalid file:// exclusion pattern "${raw}".`);
+  }
+  const decoded = decodeFileUrlInput(trimmed).trim();
+  if (!decoded) {
+    throw new Error("ExclusionPolicy path pattern cannot be empty.");
+  }
+  const rawSlashes = decoded.replace(/\\/g, "/").replace(/\/+/g, "/");
+  let slashNorm = posix.normalize(rawSlashes).replace(/\/+$/, "") || "/";
+  if (rawSlashes.startsWith("**/")) {
+    const restNorm = posix
+      .normalize(rawSlashes.slice(3))
+      .replace(/^(\.\.\/)+/, "")
+      .replace(/\/+$/, "");
+    slashNorm = restNorm && restNorm !== "." && restNorm !== ".." ? `**/${restNorm}` : "**";
+  }
+  const collapsedGlob = collapseTrailingGlobs(slashNorm);
+  const wildcardOnlyAfterPrefix =
+    /^[*/]+$/.test(slashNorm) || /^~\/[*/]+$/.test(slashNorm) || /^\/[*/]+$/.test(slashNorm);
+  if (
+    CATCH_ALL_PATH_PATTERNS.has(trimmed) ||
+    CATCH_ALL_PATH_PATTERNS.has(slashNorm) ||
+    CATCH_ALL_PATH_PATTERNS.has(collapsedGlob) ||
+    wildcardOnlyAfterPrefix
+  ) {
+    throw new Error(`Refused catch-all or root path exclusion pattern "${raw}".`);
+  }
+  const normHome = posix.normalize(home.replace(/\\/g, "/").replace(/\/+/g, "/")).replace(/\/+$/, "");
+  const normWorkspace = posix
+    .normalize(workspace.replace(/\\/g, "/").replace(/\/+/g, "/"))
+    .replace(/\/+$/, "");
+  const homeCandidates = [slashNorm];
+  if (normHome && (rawSlashes === "~" || rawSlashes.startsWith("~/"))) {
+    const sub = rawSlashes === "~" ? "" : rawSlashes.slice(2);
+    const expanded = posix.normalize(`${normHome}/${sub}`).replace(/\/+$/, "") || "/";
+    homeCandidates.push(expanded);
+  } else if (
+    normWorkspace &&
+    !rawSlashes.startsWith("/") &&
+    !rawSlashes.startsWith("**/") &&
+    !/^[a-zA-Z]:\//.test(rawSlashes)
+  ) {
+    const expanded = posix.normalize(`${normWorkspace}/${rawSlashes}`).replace(/\/+$/, "") || "/";
+    homeCandidates.push(expanded);
+  }
+  for (const candidate of homeCandidates) {
+    const candidateCollapsed = collapseTrailingGlobs(candidate);
+    if (
+      CATCH_ALL_PATH_PATTERNS.has(candidate) ||
+      CATCH_ALL_PATH_PATTERNS.has(candidateCollapsed) ||
+      /^[*/]+$/.test(candidate) ||
+      /^\/[*/]+$/.test(candidate)
+    ) {
+      throw new Error(`Refused catch-all or root path exclusion pattern "${raw}".`);
+    }
+    const matchesWholeDir = (dir: string): boolean =>
+      Boolean(dir) &&
+      (candidateCollapsed === dir ||
+        candidateCollapsed === `${dir}/*` ||
+        candidateCollapsed === `${dir}/**` ||
+        (candidate.startsWith(`${dir}/`) && /^[*/]+$/.test(candidate.slice(dir.length + 1))) ||
+        (candidateCollapsed.endsWith("/**") &&
+          candidateCollapsed.length > 3 &&
+          dir.startsWith(`${candidateCollapsed.slice(0, -3)}/`)));
+    if (matchesWholeDir(normHome)) {
+      throw new Error(`Refused overly broad home exclusion pattern "${raw}".`);
+    }
+    if (matchesWholeDir(normWorkspace)) {
+      throw new Error(`Refused overly broad workspace exclusion pattern "${raw}".`);
+    }
+  }
+  return trimmed;
+}
+
+function validateUrlPattern(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("ExclusionPolicy URL pattern cannot be empty.");
+  }
+  const lower = trimmed.toLowerCase();
+  if (CATCH_ALL_URL_PATTERNS.has(lower)) {
+    throw new Error(`Refused catch-all URL exclusion pattern "${raw}".`);
+  }
+  return trimmed;
+}
+
+function decodeAndNormalizePathInput(rawPath: string, home: string): string {
+  const val = decodeFileUrlInput(rawPath);
+  let slashNorm = val
+    .replace(/\\/g, "/")
+    .replace(/^\/([a-zA-Z]:\/)/, "$1")
+    .replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    slashNorm = slashNorm.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (slashNorm === "~") return home;
+  if (slashNorm.startsWith("~/")) return join(home, slashNorm.slice(2));
+  return slashNorm;
+}
+
+function canonicalSync(rawPath: string, home: string, workspace: string): {
+  logical: string;
+  real: string;
+} {
+  const expanded = decodeAndNormalizePathInput(rawPath, home);
+  const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
+  let current = abs;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = join(realpathSync.native(current), ...tail);
+      return { logical: abs, real };
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return { logical: abs, real: abs };
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function normalizePosix(p: string, caseInsensitive: boolean): string {
+  const s = p.replace(/\\/g, "/").split(sep).join("/").replace(/\/+$/, "") || "/";
+  return caseInsensitive ? s.toLowerCase() : s;
+}
+
+function realizeGlobPrefix(rawGlob: string, home: string, workspace: string): string | null {
+  const expanded = decodeAndNormalizePathInput(rawGlob, home);
+  const slashNorm = expanded.replace(/\\/g, "/").split(sep).join("/");
+  if (slashNorm.startsWith("**/")) return null;
+  const wildcardIdx = slashNorm.search(/[*?[]/);
+  const staticPart = wildcardIdx === -1 ? slashNorm : slashNorm.slice(0, wildcardIdx);
+  const tailPart = wildcardIdx === -1 ? "" : slashNorm.slice(wildcardIdx);
+  const dirPrefix =
+    wildcardIdx === -1
+      ? staticPart
+      : staticPart.endsWith("/")
+        ? staticPart.slice(0, -1) || "/"
+        : staticPart.slice(0, staticPart.lastIndexOf("/"));
+  if (!dirPrefix) return null;
+  const { logical, real } = canonicalSync(dirPrefix, home, workspace);
+  const normLog = logical.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const normReal = real.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  if (normLog === normReal) return null;
+  const remainderAfterPrefix =
+    wildcardIdx === -1 ? "" : staticPart.slice(dirPrefix === "/" ? 0 : dirPrefix.length);
+  const joinedPrefix = normReal === "/" ? "" : normReal;
+  const suffix = `${remainderAfterPrefix}${tailPart}`;
+  if (!suffix) return normReal;
+  return suffix.startsWith("/") ? `${joinedPrefix}${suffix}` : `${joinedPrefix}/${suffix}`;
+}
+
+function globToRegExp(
+  rawGlob: string,
+  home: string,
+  workspace: string,
+  caseInsensitive: boolean,
+): RegExp {
+  const expanded = decodeAndNormalizePathInput(rawGlob, home);
+  let pattern = expanded.replace(/\\/g, "/").split(sep).join("/");
+  if (pattern.startsWith("**/")) {
+    const rest = posix
+      .normalize(pattern.slice(3))
+      .replace(/^(\.\.\/)+/, "")
+      .replace(/\/+$/, "");
+    pattern = rest && rest !== "." && rest !== ".." ? `**/${rest}` : "**";
+  } else {
+    if (!pattern.startsWith("/") && !/^[a-zA-Z]:\//.test(pattern)) {
+      const normWorkspace = posix
+        .normalize(workspace.replace(/\\/g, "/").split(sep).join("/"))
+        .replace(/\/+$/, "");
+      pattern = `${normWorkspace}/${pattern}`;
+    }
+    pattern = posix.normalize(pattern).replace(/\/+$/, "") || "/";
+  }
+  if (caseInsensitive) {
+    pattern = pattern.toLowerCase();
+  }
+  const trailingGlobStar = pattern.endsWith("/**");
+  const core = trailingGlobStar ? pattern.slice(0, -3) : pattern;
+
+  let regexStr = "^";
+  for (let i = 0; i < core.length; i += 1) {
+    const ch = core[i] ?? "";
+    const next = core[i + 1] ?? "";
+    const afterNext = core[i + 2] ?? "";
+    if (ch === "*" && next === "*") {
+      if (afterNext === "/") {
+        regexStr += "(?:.*/)?";
+        i += 2;
+      } else {
+        regexStr += ".*";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "*") {
+      regexStr += "[^/]*";
+      continue;
+    }
+    if (ch === "?") {
+      regexStr += "[^/]";
+      continue;
+    }
+    if (".+^${}()|[]\\".includes(ch)) {
+      regexStr += `\\${ch}`;
+      continue;
+    }
+    regexStr += ch;
+  }
+  if (trailingGlobStar) {
+    regexStr += "(?:/.*)?$";
+  } else {
+    regexStr += "$";
+  }
+  return new RegExp(regexStr);
+}
+
+function urlGlobToRegExp(rawGlob: string): RegExp {
+  const clean = rawGlob.trim().toLowerCase().replace(/\/+$/, "");
+  // Allow `https://host/*` to match `https://host`, `https://host/foo`, `https://host/foo/bar`.
+  const wildcardTail = clean.endsWith("/*");
+  const core = wildcardTail ? clean.slice(0, -2) : clean;
+  let regexStr = "^";
+  for (let i = 0; i < core.length; i += 1) {
+    const ch = core[i] ?? "";
+    if (ch === "*") {
+      regexStr += ".*";
+    } else if (ch === "?") {
+      regexStr += ".";
+    } else if (".+^${}()|[]\\".includes(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+  }
+  if (wildcardTail) {
+    regexStr += "(?:/.*)?$";
+  } else {
+    regexStr += "$";
+  }
+  return new RegExp(regexStr);
+}
+
+function cloneRule(rule: ExclusionRule): ExclusionRule {
+  return {
+    id: rule.id,
+    apps: [...rule.apps],
+    urls: [...rule.urls],
+    paths: [...rule.paths],
+    ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
+    locked: rule.locked,
+    createdAt: rule.createdAt,
+  };
+}
+
+function isFileOrUrlToken(token: string): "url" | "path" | null {
+  const t = token.trim();
+  if (!t) return null;
+  if (/^https?:\/\//i.test(t)) return "url";
+  if (
+    FILE_URI_PREFIX_RE.test(t) ||
+    FILE_URI_PREFIX_RE.test(safePercentDecode(t)) ||
+    t.startsWith("/") ||
+    t === "~" ||
+    t.startsWith("~/") ||
+    t.startsWith("~\\") ||
+    /^[a-zA-Z]:(?:[\\/]|~(?:[\\/]|$))/.test(t)
+  ) {
+    return "path";
+  }
+  return null;
+}
+
+const DOMAIN_CANDIDATE_RE =
+  /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:\/[^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@])/gi;
+
+function extractDomainCandidates(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    DOMAIN_CANDIDATE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = DOMAIN_CANDIDATE_RE.exec(line)) !== null) {
+      const candidate = (m[1] ?? "").trim();
+      if (!candidate) continue;
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+      // Step back 1 char so adjacent delimited tokens (e.g. `@host1,@host2`) are all scanned.
+      if (DOMAIN_CANDIDATE_RE.lastIndex > 0) {
+        DOMAIN_CANDIDATE_RE.lastIndex -= 1;
+      }
+    }
+  }
+  return out;
+}
+
+export interface MemoryRefTarget {
+  ref: string;
+  isUrlField: boolean;
+  skipPathGlobs?: boolean;
+}
+
+export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || /^[A-Za-z]:$/.test(trimmed)) return [];
+  const out = new Set<string>();
+  const decoded = decodeFileUrlInput(trimmed).trim();
+  for (const base of new Set([trimmed, decoded])) {
+    if (!base || /^https?:\/\//i.test(base) || /^[A-Za-z]:$/.test(base)) continue;
+    const prefixMatch = /^(file:(?:\/\/(?:localhost)?)?(?:\/?[A-Za-z]:)?|\/?[A-Za-z]:)/i.exec(base);
+    const schemeOrDrivePrefix = prefixMatch ? prefixMatch[0] : "";
+    const rest = base.slice(schemeOrDrivePrefix.length);
+    const strippedRest = rest
+      .replace(/[:=#$?&!][\s\S]*$/, "")
+      .replace(/(?<![/\\])[@+][\s\S]*$/, "")
+      .trim();
+    const candidate = `${schemeOrDrivePrefix}${strippedRest}`.trim();
+    if (
+      candidate &&
+      candidate !== base &&
+      !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(candidate)
+    ) {
+      out.add(candidate);
+      const punct = candidate
+        .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
+        .trim();
+      if (punct && punct !== candidate) {
+        out.add(punct);
+      }
+    }
+    for (const extracted of extractMemoryPathRefs({ sourceExcerpt: base })) {
+      if (extracted.isUrlField || extracted.skipPathGlobs) continue;
+      if (extracted.ref && extracted.ref !== base && extracted.ref !== trimmed) {
+        out.add(extracted.ref);
+      }
+    }
+  }
+  return [...out];
+}
+
+export function extractMemoryPathRefs(
+  memory: { tags?: readonly string[]; sourceExcerpt?: string },
+): MemoryRefTarget[] {
+  const refs: MemoryRefTarget[] = [];
+  const seen = new Map<string, MemoryRefTarget>();
+  const add = (rawRef: string, isUrlField: boolean, skipPathGlobs = false): void => {
+    const ref = rawRef.trim();
+    if (!ref) return;
+    const key = `${isUrlField ? "U" : "P"}:${ref}`;
+    const existing = seen.get(key);
+    if (existing) {
+      if (!skipPathGlobs && existing.skipPathGlobs) {
+        delete existing.skipPathGlobs;
+      }
+      return;
+    }
+    const entry: MemoryRefTarget = skipPathGlobs
+      ? { ref, isUrlField, skipPathGlobs: true }
+      : { ref, isUrlField };
+    seen.set(key, entry);
+    refs.push(entry);
+  };
+  const addPathVariant = (rawRef: string, skipPathGlobs = false): void => {
+    const ref = rawRef.trim();
+    if (!ref) return;
+    add(ref, false, skipPathGlobs);
+    if (/^https?:\/\//i.test(ref) || /^[A-Za-z]:$/.test(ref)) return;
+    const nulStripped = ref.replace(/\0[\s\S]*$/, "").trim();
+    if (nulStripped && nulStripped !== ref) {
+      add(nulStripped, false, skipPathGlobs);
+    }
+    const baseSet = new Set<string>([ref]);
+    if (nulStripped) baseSet.add(nulStripped);
+    for (const item of [...baseSet]) {
+      const punctStripped = item.replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "").trim();
+      if (punctStripped && punctStripped !== item) {
+        add(punctStripped, false, skipPathGlobs);
+        baseSet.add(punctStripped);
+      }
+    }
+    for (const base of baseSet) {
+      if (/^[A-Za-z]:$/.test(base)) continue;
+      const lastSep = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+      const dirPart = lastSep >= 0 ? base.slice(0, lastSep + 1) : "";
+      const tail = lastSep >= 0 ? base.slice(lastSep + 1) : base;
+      const tailStripped = tail.replace(/[:=#$?@!+&\0][^/\\]*$/, "").trim();
+      if (tailStripped && tailStripped !== tail) {
+        const candidate = `${dirPart}${tailStripped}`.trim();
+        if (candidate) {
+          add(candidate, false, skipPathGlobs);
+          const candidatePunct = candidate
+            .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
+            .trim();
+          if (candidatePunct && candidatePunct !== candidate) {
+            add(candidatePunct, false, skipPathGlobs);
+          }
+        }
+      }
+      const prefixMatch = /^(file:(?:\/\/(?:localhost)?)?(?:\/?[A-Za-z]:)?|\/?[A-Za-z]:)/i.exec(base);
+      const schemeOrDrivePrefix = prefixMatch ? prefixMatch[0] : "";
+      const rest = base.slice(schemeOrDrivePrefix.length);
+      const crossSlashRest = rest.replace(/[:=#$?&!][\s\S]*$/, "").trim();
+      const crossSlashCandidate = `${schemeOrDrivePrefix}${crossSlashRest}`.trim();
+      if (
+        crossSlashCandidate &&
+        crossSlashCandidate !== base &&
+        !/^(?:file:(?:\/\/(?:localhost)?)?|\/?[A-Za-z]:)$/i.test(crossSlashCandidate)
+      ) {
+        add(crossSlashCandidate, false, skipPathGlobs);
+        const crossPunct = crossSlashCandidate
+          .replace(/(?:[.?!|@&#+$*:=^]+|(?:path|uri|url):)+$/i, "")
+          .trim();
+        if (crossPunct && crossPunct !== crossSlashCandidate) {
+          add(crossPunct, false, skipPathGlobs);
+        }
+      }
+    }
+  };
+
+const CPP_SYSTEM_ROOT_SEGMENT_RE =
+  /^\/+(?:etc|proc|sys|dev|var|run|root|home|Users|tmp|private|mnt|opt|srv|usr)(?:\/|$)/i;
+const CPP_LEADING_SLASH_SPECIAL_TARGET_RE =
+  /^\/+(?:~(?:\/|$)|[A-Za-z]:(?:\/|$|~(?:\/|$))|file:)/i;
+
+function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
+  const leftNorm = leftRaw.replace(/\\/g, "/");
+  const rightNorm = rightRaw.replace(/\\/g, "/");
+  if (!/(?:^|\/|\s)[A-Za-z][A-Za-z0-9_-]*\+\+$/.test(leftNorm)) {
+    return false;
+  }
+  if (!rightNorm.startsWith("/")) return false;
+  if (
+    CPP_SYSTEM_ROOT_SEGMENT_RE.test(rightNorm) ||
+    CPP_LEADING_SLASH_SPECIAL_TARGET_RE.test(rightNorm)
+  ) {
+    return false;
+  }
+  const leftTop = /^\/([^/]+)\//.exec(leftNorm)?.[1]?.toLowerCase();
+  const rightTop = /^\/+([^/]+)(?:\/|$)/.exec(rightNorm)?.[1]?.toLowerCase();
+  const sharesRootSegment = Boolean(leftTop && rightTop && leftTop === rightTop);
+  return !sharesRootSegment;
+}
+
+  const extractRefsFromText = (text: string): void => {
+    for (const line of text.split(/\r?\n/)) {
+      if (!line) continue;
+      type LineMatch = {
+        ref: string;
+        start: number;
+        tokenEnd: number;
+        isUrl: boolean;
+        skipPathGlobs: boolean;
+      };
+      const matches: LineMatch[] = [];
+      const seenMatches = new Set<string>();
+
+      const pushMatch = (
+        ref: string,
+        start: number,
+        tokenEnd: number,
+        isUrl: boolean,
+        skipPathGlobs = false,
+      ): void => {
+        const mKey = `${isUrl ? "U" : "P"}:${start}:${tokenEnd}`;
+        if (seenMatches.has(mKey)) return;
+        seenMatches.add(mKey);
+        if (isUrl) {
+          add(ref, true);
+        }
+        matches.push({ ref, start, tokenEnd, isUrl, skipPathGlobs });
+      };
+
+      const collectInto = (
+        target: string,
+        offset: number,
+        re: RegExp,
+        isUrl: boolean,
+        skipPathGlobs = false,
+      ): void => {
+        for (const m of target.matchAll(re)) {
+          const ref = m[1];
+          if (!ref) continue;
+          const localStart = (m.index ?? 0) + (m[0].length - ref.length);
+          const start = offset + localStart;
+          const tokenEnd = start + ref.length;
+          if (
+            offset === 0 &&
+            !isUrl &&
+            localStart > 0 &&
+            target[localStart - 1] === "+" &&
+            isCppSegmentSplit(target.slice(0, localStart), ref)
+          ) {
+            addPathVariant(ref, true);
+            continue;
+          }
+          pushMatch(ref, start, tokenEnd, isUrl, skipPathGlobs);
+        }
+      };
+
+      const TEXT_REF_PATTERNS: ReadonlyArray<{ re: RegExp; isUrl: boolean }> = [
+        {
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=https?:\/\/)|url:|uri:)(https?:\/\/[^\s"'`()<>[\]{},;]+)/gi,
+          isUrl: true,
+        },
+        {
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
+          isUrl: false,
+        },
+        {
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=~[\\/])|path:|uri:)(~[\\/][^\s"'`()<>[\]{},;]+)/gi,
+          isUrl: false,
+        },
+        {
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=[A-Za-z]:[\\/])|path:|uri:)([A-Za-z]:[\\/][^\s"'`()<>[\]{},;]+)/gi,
+          isUrl: false,
+        },
+        {
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
+          isUrl: false,
+        },
+      ];
+
+      for (const { re, isUrl } of TEXT_REF_PATTERNS) {
+        collectInto(line, 0, re, isUrl);
+      }
+
+      const initialMatches = [...matches];
+      for (const m of initialMatches) {
+        if (m.isUrl) continue;
+        const token = line.slice(m.start, m.tokenEnd);
+        for (let k = 1; k < token.length; k += 1) {
+          const ch = token[k - 1] ?? "";
+          const isStdDelim = ":=|?#&!$^*".includes(ch);
+          const isAtPlusDelim =
+            (ch === "@" || ch === "+") &&
+            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
+              token.slice(k),
+            );
+          if (!isStdDelim && !isAtPlusDelim) continue;
+          if (ch === ":") {
+            if (token.slice(k, k + 2) === "//") continue;
+            if (
+              k >= 2 &&
+              /[A-Za-z]/.test(token[k - 2] ?? "") &&
+              (token[k] === "/" || token[k] === "\\") &&
+              (k === 2 ||
+                /(?:[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|^file:(?:\/\/(?:localhost)?|\/))$/i.test(
+                  token.slice(0, k - 2),
+                ))
+            ) {
+              continue;
+            }
+          }
+          const subOffset = m.start + k - 1;
+          const sub = token.slice(k - 1);
+          const shouldSkipPathGlobs =
+            isAtPlusDelim && ch === "+" && isCppSegmentSplit(token.slice(0, k), token.slice(k));
+          for (const { re, isUrl } of TEXT_REF_PATTERNS) {
+            collectInto(sub, subOffset, re, isUrl, shouldSkipPathGlobs);
+          }
+        }
+      }
+
+      const HARD_STOP_RE = /["'`()<>[\]{},;]/g;
+      const LABELED_REF_PREFIX_RE = /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-])(?:path|uri|url):$/i;
+      for (const m of matches) {
+        if (m.isUrl) continue;
+        let boundEnd = line.length;
+        for (const other of matches) {
+          if (other.start >= m.tokenEnd && other.start < boundEnd) {
+            let candidateEnd = other.start;
+            const beforeOther = line.slice(m.start, candidateEnd);
+            const labelMatch = /(?:path|uri|url):$/i.exec(beforeOther);
+            if (labelMatch && LABELED_REF_PREFIX_RE.test(beforeOther)) {
+              candidateEnd -= labelMatch[0].length;
+            }
+            if (candidateEnd < boundEnd) {
+              boundEnd = candidateEnd;
+            }
+          } else if (other.start > m.start && other.start < m.tokenEnd) {
+            let subEnd = other.start;
+            const beforeOther = line.slice(m.start, subEnd);
+            const labelMatch = /(?:path|uri|url):$/i.exec(beforeOther);
+            if (labelMatch && LABELED_REF_PREFIX_RE.test(beforeOther)) {
+              subEnd -= labelMatch[0].length;
+            }
+            const sub = line.slice(m.start, subEnd).trim();
+            if (sub && !/^file:(?:\/\/|\/)?$/i.test(sub)) {
+              addPathVariant(sub, Boolean(other.skipPathGlobs));
+            }
+          }
+        }
+        HARD_STOP_RE.lastIndex = m.start;
+        const stopMatch = HARD_STOP_RE.exec(line);
+        if (stopMatch && stopMatch.index < boundEnd) {
+          boundEnd = stopMatch.index;
+        }
+        if (boundEnd > m.tokenEnd) {
+          const span = line.slice(m.start, boundEnd).trim();
+          const stripped =
+            boundEnd < line.length
+              ? span
+                  .replace(
+                    /(?:\s+(?:and|or|to|from|into|onto|with|via|for|of|in|on|at|vs|->|=>|[-–—&|]+))+\s*$/i,
+                    "",
+                  )
+                  .trim()
+              : span;
+          const tokenSkipPathGlobs = m.skipPathGlobs || stripped.length > m.ref.length;
+          addPathVariant(m.ref, tokenSkipPathGlobs);
+          if (span) {
+            addPathVariant(span, m.skipPathGlobs);
+            if (stripped && stripped !== span) {
+              addPathVariant(stripped, m.skipPathGlobs);
+            }
+          }
+          for (let idx = boundEnd - 1; idx > m.tokenEnd; idx -= 1) {
+            if (/\s/.test(line[idx] ?? "") && !/\s/.test(line[idx - 1] ?? "")) {
+              const prefix = line.slice(m.start, idx).trim();
+              if (prefix && prefix.length > m.tokenEnd - m.start) {
+                const restAfterPrefix = line.slice(idx, boundEnd);
+                const prefixTruncatesDir = /[\\/]/.test(restAfterPrefix);
+                addPathVariant(prefix, m.skipPathGlobs || prefixTruncatesDir);
+              }
+            }
+          }
+        } else {
+          addPathVariant(m.ref, m.skipPathGlobs);
+        }
+      }
+    }
+  };
+
+  for (const rawTag of memory.tags ?? []) {
+    const trimmed = rawTag.trim();
+    if (!trimmed) continue;
+    const decoded = safePercentDecode(trimmed);
+    const tagVariants = decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+    for (const tag of tagVariants) {
+      const lower = tag.toLowerCase();
+      if (lower.startsWith("app:")) continue;
+      if (lower.startsWith("path:")) {
+        const payload = tag.slice(5);
+        addPathVariant(payload);
+        extractRefsFromText(payload);
+        continue;
+      }
+      if (lower.startsWith("uri:")) {
+        const payload = tag.slice(4).trim();
+        if (/^https?:\/\//i.test(payload)) {
+          add(payload, true);
+        } else {
+          addPathVariant(payload);
+        }
+        extractRefsFromText(payload);
+        continue;
+      }
+      if (lower.startsWith("url:")) {
+        const payload = tag.slice(4).trim();
+        add(payload, true);
+        extractRefsFromText(payload);
+        continue;
+      }
+      if (/^https?:\/\//i.test(tag)) {
+        add(tag, true);
+      } else if (FILE_URI_PREFIX_RE.test(tag)) {
+        addPathVariant(tag);
+      } else if (
+        tag.startsWith("/") ||
+        tag === "~" ||
+        tag.startsWith("~/") ||
+        tag.startsWith("~\\") ||
+        /^[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))/.test(tag)
+      ) {
+        addPathVariant(tag);
+      }
+      extractRefsFromText(tag);
+    }
+  }
+
+  const rawExcerpt = memory.sourceExcerpt?.trim();
+  if (rawExcerpt) {
+    const decodedExcerpt = safePercentDecode(rawExcerpt);
+    const excerptVariants =
+      decodedExcerpt !== rawExcerpt ? [rawExcerpt, decodedExcerpt] : [rawExcerpt];
+    for (const excerpt of excerptVariants) {
+      if (/^https?:\/\//i.test(excerpt)) {
+        add(excerpt, true);
+      } else if (
+        FILE_URI_PREFIX_RE.test(excerpt) ||
+        /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
+      ) {
+        addPathVariant(excerpt);
+      }
+      extractRefsFromText(excerpt);
+    }
+  }
+
+  return refs;
+}
+
+function urlPatternHasExplicitPort(pattern: string): boolean {
+  const afterScheme = pattern.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const authority = afterScheme.split("/", 1)[0] ?? "";
+  return /:\d+$|:\*$/.test(authority);
+}
+
+/**
+ * Unified declarative exclusion policy enforced pre-ingestion and retroactively at retrieval
+ * across `ScreenWatch`, `VaultRagIndex`, `MemoryStore`, `Recall`, and all `MemoryConnectors`.
+ */
+export class ExclusionPolicy {
+  private readonly home: string;
+  private readonly workspace: string;
+  private readonly dataDir: string | null;
+  private readonly caseInsensitivePaths: boolean;
+  private readonly customRules: ExclusionRule[] = [];
+  private readonly compiledPathRegexes = new Map<string, RegExp[]>();
+  private readonly compiledUrlRegexes = new Map<string, RegExp>();
+
+  constructor(options: ExclusionPolicyOptions = {}) {
+    this.home = options.home ?? homedir();
+    this.workspace = options.workspace ?? this.home;
+    this.dataDir = options.dataDir ? resolve(options.dataDir) : null;
+    this.caseInsensitivePaths =
+      options.caseInsensitivePaths ??
+      (process.platform === "win32" || process.platform === "darwin");
+
+    if (this.dataDir) {
+      this.loadPersisted();
+    }
+
+    const initialApps = (options.apps ?? []).map(validateAppPattern);
+    const initialUrls = (options.urls ?? []).map(validateUrlPattern);
+    const initialPaths = (options.paths ?? []).map((p) =>
+      validatePathPattern(p, this.home, this.workspace),
+    );
+    if (initialApps.length > 0 || initialUrls.length > 0 || initialPaths.length > 0) {
+      this.customRules.push({
+        id: "initial-policy",
+        apps: initialApps,
+        urls: initialUrls,
+        paths: initialPaths,
+        reason: "Configured exclusion policy rules.",
+        locked: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    for (const rule of options.rules ?? []) {
+      this.addRule(rule);
+    }
+
+    if (this.dataDir && this.customRules.length > 0 && !existsSync(join(this.dataDir, "exclusions.json"))) {
+      this.persist();
+    }
+  }
+
+  private get exclusionsFile(): string | null {
+    return this.dataDir ? join(this.dataDir, "exclusions.json") : null;
+  }
+
+  private loadPersisted(): void {
+    const file = this.exclusionsFile;
+    if (!file || !existsSync(file)) return;
+    const st = lstatSync(file);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlinked exclusions file "${file}".`);
+    }
+    const raw = readFileSync(file, "utf8");
+    const parsed = PersistedExclusionsSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) {
+      throw new Error(`Invalid exclusions file "${file}": ${parsed.error.message}`);
+    }
+    for (const rule of parsed.data.rules) {
+      if (LOCKED_RULE_IDS.has(rule.id)) continue;
+      this.customRules.push({
+        id: rule.id,
+        apps: rule.apps.map(validateAppPattern),
+        urls: rule.urls.map(validateUrlPattern),
+        paths: rule.paths.map((p) => validatePathPattern(p, this.home, this.workspace)),
+        ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
+        locked: false,
+        createdAt: rule.createdAt,
+      });
+    }
+  }
+
+  private persist(): void {
+    const file = this.exclusionsFile;
+    if (!file || !this.dataDir) return;
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        rules: this.customRules.map((r) => ({
+          id: r.id,
+          apps: r.apps,
+          urls: r.urls,
+          paths: r.paths,
+          ...(r.reason !== undefined ? { reason: r.reason } : {}),
+          createdAt: r.createdAt,
+        })),
+      },
+      null,
+      2,
+    );
+    const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, file);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
+  }
+
+  private pathRegExpsFor(glob: string): RegExp[] {
+    let regexes = this.compiledPathRegexes.get(glob);
+    if (!regexes) {
+      const primary = globToRegExp(glob, this.home, this.workspace, this.caseInsensitivePaths);
+      regexes = [primary];
+      const realized = realizeGlobPrefix(glob, this.home, this.workspace);
+      if (realized) {
+        const secondary = globToRegExp(realized, this.home, this.workspace, this.caseInsensitivePaths);
+        if (secondary.source !== primary.source) {
+          regexes.push(secondary);
+        }
+      }
+      this.compiledPathRegexes.set(glob, regexes);
+    }
+    return regexes;
+  }
+
+  private urlRegExpFor(glob: string): RegExp {
+    let re = this.compiledUrlRegexes.get(glob);
+    if (!re) {
+      re = urlGlobToRegExp(glob);
+      this.compiledUrlRegexes.set(glob, re);
+    }
+    return re;
+  }
+
+  listRules(): ExclusionRule[] {
+    return [
+      ...LOCKED_DEFAULT_EXCLUSION_RULES.map(cloneRule),
+      ...this.customRules.map(cloneRule),
+    ];
+  }
+
+  addRule(input: ExclusionRuleInput): ExclusionRule {
+    if (input.id && LOCKED_RULE_IDS.has(input.id)) {
+      throw new Error(`Cannot modify locked default exclusion rule "${input.id}".`);
+    }
+    const apps = (input.apps ?? []).map(validateAppPattern);
+    const urls = (input.urls ?? []).map(validateUrlPattern);
+    const paths = (input.paths ?? []).map((p) => validatePathPattern(p, this.home, this.workspace));
+    if (apps.length === 0 && urls.length === 0 && paths.length === 0) {
+      throw new Error("Exclusion rule must specify at least one app, url, or path pattern.");
+    }
+    const id = input.id?.trim() || `excl-${randomBytes(4).toString("hex")}`;
+    if (LOCKED_RULE_IDS.has(id)) {
+      throw new Error(`Cannot overwrite locked default exclusion rule "${id}".`);
+    }
+    const rule: ExclusionRule = {
+      id,
+      apps,
+      urls,
+      paths,
+      ...(input.reason?.trim() ? { reason: input.reason.trim().slice(0, 240) } : {}),
+      locked: false,
+      createdAt: new Date().toISOString(),
+    };
+    const existingIdx = this.customRules.findIndex((r) => r.id === id);
+    if (existingIdx >= 0) {
+      this.customRules[existingIdx] = rule;
+    } else {
+      this.customRules.push(rule);
+    }
+    this.persist();
+    return cloneRule(rule);
+  }
+
+  removeRule(id: string): boolean {
+    if (LOCKED_RULE_IDS.has(id)) {
+      throw new Error(`Cannot remove locked default exclusion rule "${id}".`);
+    }
+    const before = this.customRules.length;
+    const filtered = this.customRules.filter((r) => r.id !== id);
+    if (filtered.length === before) return false;
+    this.customRules.length = 0;
+    this.customRules.push(...filtered);
+    this.persist();
+    return true;
+  }
+
+  private matchesApp(app: string): boolean {
+    const lowerApp = app.trim().toLowerCase();
+    if (!lowerApp) return false;
+    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const pattern of rule.apps) {
+        const lowerPat = pattern.toLowerCase();
+        if (lowerApp === lowerPat || lowerApp.includes(lowerPat)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private matchesPath(rawPath: string): boolean {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return false;
+    const candidates = new Set<string>([trimmed]);
+    for (const v of getCrossSlashAtPlusVariants(trimmed)) {
+      candidates.add(v);
+    }
+    if (process.platform !== "win32") {
+      const decoded = decodeFileUrlInput(trimmed).trim().replace(/^\/([a-zA-Z]:[\\/])/, "$1");
+      for (const item of [...candidates, decoded]) {
+        if (/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/.test(item)) {
+          candidates.add(item.replace(/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/, ""));
+        }
+      }
+    }
+    for (const candidate of candidates) {
+      const expanded = decodeAndNormalizePathInput(candidate, this.home);
+      const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
+      const normLogical = normalizePosix(logical, this.caseInsensitivePaths);
+      const normReal = normalizePosix(real, this.caseInsensitivePaths);
+      const pathVariants = [normLogical, normReal];
+      if (process.platform === "win32" && expanded.startsWith("/")) {
+        const posixDirect = normalizePosix(posix.normalize(expanded), this.caseInsensitivePaths);
+        if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
+      }
+      for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+        for (const glob of rule.paths) {
+          for (const re of this.pathRegExpsFor(glob)) {
+            if (pathVariants.some((p) => re.test(p))) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private matchesUrl(rawUrl: string): boolean {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    const decodedTrimmed = safePercentDecode(trimmed);
+    if (FILE_URI_PREFIX_RE.test(trimmed) || FILE_URI_PREFIX_RE.test(decodedTrimmed)) {
+      return this.matchesPath(trimmed);
+    }
+
+    const hostCandidates = new Set<string>();
+    const withPortCandidates = new Set<string>();
+    const portlessCandidates = new Set<string>();
+
+    const collectUrlForms = (input: string): void => {
+      const fullLower = input.toLowerCase();
+      withPortCandidates.add(fullLower);
+      const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
+      try {
+        const parsed = new URL(hasScheme ? input : `https://${input}`);
+        const rawHostLower = parsed.hostname.toLowerCase();
+        const hostLower = rawHostLower.replace(/\.+$/, "");
+        if (hostLower) hostCandidates.add(hostLower);
+        const decodedHost = safePercentDecode(rawHostLower).toLowerCase().replace(/\.+$/, "");
+        if (decodedHost) hostCandidates.add(decodedHost);
+        const scheme = hasScheme ? parsed.protocol.toLowerCase() : "";
+        const rawAuthority = parsed.host.toLowerCase();
+        const afterSchemeInInput = (
+          hasScheme ? input.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") : input
+        ).split("/", 1)[0] ?? "";
+        const explicitPortMatch = /:(\d+)$/.exec(afterSchemeInInput.split("@").pop() ?? "");
+        const explicitPort = parsed.port || explicitPortMatch?.[1] || "";
+        const portSuffix = parsed.port ? `:${parsed.port}` : "";
+        const explicitPortSuffix = explicitPort ? `:${explicitPort}` : "";
+        const authorities = new Set(
+          [
+            hostLower ? `${hostLower}${portSuffix}` : "",
+            decodedHost ? `${decodedHost}${portSuffix}` : "",
+            hostLower && explicitPortSuffix ? `${hostLower}${explicitPortSuffix}` : "",
+            decodedHost && explicitPortSuffix ? `${decodedHost}${explicitPortSuffix}` : "",
+            rawAuthority,
+          ].filter(Boolean),
+        );
+        const hosts = new Set([hostLower, decodedHost].filter(Boolean));
+        const rawPath = parsed.pathname;
+        const decodedPath = safePercentDecode(rawPath);
+        const collapsedRaw = posix.normalize(
+          decodedPath.replace(/\\/g, "/").replace(/\/{2,}/g, "/"),
+        );
+        const collapsedPath = collapsedRaw.startsWith("/") ? collapsedRaw : `/${collapsedRaw}`;
+        const rawSearch = parsed.search;
+        const decodedSearch = safePercentDecode(rawSearch);
+
+        for (const [pVar, sVar] of [
+          [rawPath, rawSearch],
+          [decodedPath, decodedSearch],
+          [collapsedPath, decodedSearch],
+        ] as const) {
+          const pLower = pVar.toLowerCase();
+          const pClean = pLower.replace(/\/+$/, "") || "";
+          const sLower = sVar.toLowerCase();
+          if (hasScheme) {
+            for (const authority of authorities) {
+              withPortCandidates.add(`${scheme}//${authority}${pClean}`);
+              withPortCandidates.add(`${scheme}//${authority}${pLower}${sLower}`);
+            }
+            if (parsed.port) {
+              for (const h of hosts) {
+                portlessCandidates.add(`${scheme}//${h}${pClean}`);
+                portlessCandidates.add(`${scheme}//${h}${pLower}${sLower}`);
+              }
+            }
+          } else {
+            for (const authority of authorities) {
+              const oap = `${authority}${pClean}`;
+              const full = `${authority}${pLower}${sLower}`;
+              withPortCandidates.add(oap);
+              withPortCandidates.add(full);
+              withPortCandidates.add(`https://${oap}`);
+              withPortCandidates.add(`http://${oap}`);
+              withPortCandidates.add(`https://${full}`);
+              withPortCandidates.add(`http://${full}`);
+            }
+            if (parsed.port) {
+              for (const h of hosts) {
+                const pOap = `${h}${pClean}`;
+                const pFull = `${h}${pLower}${sLower}`;
+                portlessCandidates.add(pOap);
+                portlessCandidates.add(pFull);
+                portlessCandidates.add(`https://${pOap}`);
+                portlessCandidates.add(`http://${pOap}`);
+                portlessCandidates.add(`https://${pFull}`);
+                portlessCandidates.add(`http://${pFull}`);
+              }
+            }
+          }
+        }
+      } catch {
+        const originAndPathLower =
+          fullLower.split(/[?#]/, 1)[0]?.replace(/\/+$/, "") ?? fullLower;
+        withPortCandidates.add(originAndPathLower);
+        const schemePrefix = hasScheme ? `${fullLower.split("://", 1)[0]}://` : "";
+        const afterScheme = hasScheme
+          ? originAndPathLower.slice(schemePrefix.length)
+          : originAndPathLower;
+        const slashIdx = afterScheme.indexOf("/");
+        const rawAuth = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+        const restPath = slashIdx >= 0 ? afterScheme.slice(slashIdx) : "";
+        if (!/\s/.test(rawAuth)) {
+          const atIdx = rawAuth.lastIndexOf("@");
+          const hostPort = atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth;
+          const hostPortMatch = hostPort.startsWith("[")
+            ? /^(\[[^\]]+\])(?::(\d+)\.*)?$/.exec(hostPort)
+            : /^([^:]+?)(?::(\d+)\.*)?$/.exec(hostPort);
+          const cleanHost = (hostPortMatch?.[1] ?? hostPort).replace(/\.+$/, "");
+          const decodedCleanHost = safePercentDecode(cleanHost).toLowerCase().replace(/\.+$/, "");
+          const cleanPort = hostPortMatch?.[2] ?? "";
+          const cleanHosts = new Set([cleanHost, decodedCleanHost].filter(Boolean));
+          for (const h of cleanHosts) {
+            hostCandidates.add(h);
+          }
+          if (cleanHosts.size > 0) {
+            const decodedPath = safePercentDecode(restPath);
+            const collapsedRaw = posix.normalize(
+              (decodedPath || "/").replace(/\\/g, "/").replace(/\/{2,}/g, "/"),
+            );
+            const collapsedPath = collapsedRaw.startsWith("/") ? collapsedRaw : `/${collapsedRaw}`;
+            for (const pVar of [restPath, decodedPath, collapsedPath]) {
+              const pLower = pVar.toLowerCase();
+              const pClean = pLower.replace(/\/+$/, "") || "";
+              for (const h of cleanHosts) {
+                const normAuth = cleanPort ? `${h}:${cleanPort}` : h;
+                if (hasScheme) {
+                  withPortCandidates.add(`${schemePrefix}${normAuth}${pClean}`);
+                  withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}`);
+                  if (cleanPort) {
+                    portlessCandidates.add(`${schemePrefix}${h}${pClean}`);
+                    portlessCandidates.add(`${schemePrefix}${h}${pLower}`);
+                  }
+                } else {
+                  withPortCandidates.add(`${normAuth}${pClean}`);
+                  withPortCandidates.add(`https://${normAuth}${pClean}`);
+                  withPortCandidates.add(`http://${normAuth}${pClean}`);
+                  if (cleanPort) {
+                    portlessCandidates.add(`${h}${pClean}`);
+                    portlessCandidates.add(`https://${h}${pClean}`);
+                    portlessCandidates.add(`http://${h}${pClean}`);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    collectUrlForms(trimmed);
+    if (decodedTrimmed !== trimmed) {
+      withPortCandidates.add(decodedTrimmed.toLowerCase());
+      if (hostCandidates.size === 0) {
+        collectUrlForms(decodedTrimmed);
+      }
+    }
+
+    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const pat of rule.urls) {
+        const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
+        if (!cleanPat.includes("://") && !cleanPat.includes("/")) {
+          // Domain-level rule e.g. `bank.example.com` or `*.bank.example.com`
+          for (const hostLower of hostCandidates) {
+            if (cleanPat.startsWith("*.")) {
+              const suffix = cleanPat.slice(1);
+              if (hostLower === cleanPat.slice(2) || hostLower.endsWith(suffix)) return true;
+            } else if (hostLower === cleanPat || hostLower.endsWith(`.${cleanPat}`)) {
+              return true;
+            }
+          }
+          continue;
+        }
+        const re = this.urlRegExpFor(pat);
+        const allowPortless = !urlPatternHasExplicitPort(pat);
+        for (const c of withPortCandidates) {
+          if (re.test(c)) return true;
+        }
+        if (allowPortless) {
+          for (const c of portlessCandidates) {
+            if (re.test(c)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Evaluates whether an app, URL, or file path is excluded by locked or user rules. */
+  isExcluded(target: ExclusionTarget): boolean {
+    if (target.app !== undefined && this.matchesApp(target.app)) return true;
+    if (target.path !== undefined && this.matchesPath(target.path)) return true;
+    if (target.url !== undefined && this.matchesUrl(target.url)) return true;
+    return false;
+  }
+
+  private hasUrlRules(): boolean {
+    return (
+      this.customRules.some((r) => r.urls.length > 0) ||
+      LOCKED_DEFAULT_EXCLUSION_RULES.some((r) => r.urls.length > 0)
+    );
+  }
+
+  /** Evaluates whether a stored memory / connector record references an excluded app, URL, or path. */
+  isMemoryExcluded(memory: {
+    sourceUri?: string;
+    sourceExcerpt?: string;
+    tags?: readonly string[];
+    text?: string;
+    points?: readonly string[];
+    reason?: string;
+    value?: string;
+    subject?: string;
+    field?: string;
+  }): boolean {
+    const checkUrlRules = this.hasUrlRules();
+    if (memory.sourceUri) {
+      const kind = isFileOrUrlToken(memory.sourceUri);
+      if (kind === "url" && this.isExcluded({ url: memory.sourceUri })) return true;
+      if (kind === "path" && this.isExcluded({ path: memory.sourceUri })) return true;
+      if (kind === null && this.isExcluded({ path: memory.sourceUri, url: memory.sourceUri })) {
+        return true;
+      }
+    }
+    if (memory.sourceExcerpt) {
+      const kind = isFileOrUrlToken(memory.sourceExcerpt);
+      if (kind === "url" && this.isExcluded({ url: memory.sourceExcerpt })) return true;
+      if (kind === "path" && this.isExcluded({ path: memory.sourceExcerpt })) return true;
+      for (const { ref, isUrlField } of extractMemoryPathRefs({
+        sourceExcerpt: memory.sourceExcerpt,
+      })) {
+        if (isUrlField && this.isExcluded({ url: ref })) return true;
+        if (!isUrlField && this.isExcluded({ path: ref })) return true;
+      }
+    }
+    for (const rawTag of memory.tags ?? []) {
+      const trimmed = rawTag.trim();
+      if (!trimmed) continue;
+      const decoded = safePercentDecode(trimmed);
+      const tagVariants = decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+      for (const tag of tagVariants) {
+        const lower = tag.toLowerCase();
+        if (lower.startsWith("app:")) {
+          if (this.isExcluded({ app: tag.slice(4) })) return true;
+          continue;
+        }
+        if (lower.startsWith("url:")) {
+          if (this.isExcluded({ url: tag.slice(4) })) return true;
+          continue;
+        }
+        if (lower.startsWith("path:")) {
+          if (this.isExcluded({ path: tag.slice(5) })) return true;
+          continue;
+        }
+        if (lower.startsWith("uri:")) {
+          const payload = tag.slice(4);
+          const uriKind = isFileOrUrlToken(payload);
+          if (uriKind === "url" && this.isExcluded({ url: payload })) return true;
+          if (uriKind === "path" && this.isExcluded({ path: payload })) return true;
+          if (uriKind === null && this.isExcluded({ path: payload, url: payload })) return true;
+          continue;
+        }
+        const kind = isFileOrUrlToken(tag);
+        if (kind === "url" && this.isExcluded({ url: tag })) return true;
+        if (kind === "path" && this.isExcluded({ path: tag })) return true;
+        if (checkUrlRules) {
+          for (const domainCandidate of extractDomainCandidates(tag)) {
+            if (this.isExcluded({ url: domainCandidate })) return true;
+          }
+        }
+      }
+    }
+    for (const { ref, isUrlField } of extractMemoryPathRefs({ tags: memory.tags })) {
+      if (isUrlField && this.isExcluded({ url: ref })) return true;
+      if (!isUrlField && this.isExcluded({ path: ref })) return true;
+    }
+    for (const fieldText of [
+      memory.text,
+      ...(memory.points ?? []),
+      memory.reason,
+      memory.value,
+      memory.subject,
+      memory.field,
+      memory.sourceExcerpt,
+    ]) {
+      const trimmed = fieldText?.trim();
+      if (!trimmed) continue;
+      const decoded = safePercentDecode(trimmed);
+      for (const variant of decoded !== trimmed ? [trimmed, decoded] : [trimmed]) {
+        const kind = isFileOrUrlToken(variant);
+        if (kind === "url" && this.isExcluded({ url: variant })) return true;
+        if (kind === "path" && this.isExcluded({ path: variant })) return true;
+        if (checkUrlRules) {
+          for (const domainCandidate of extractDomainCandidates(variant)) {
+            if (this.isExcluded({ url: domainCandidate })) return true;
+          }
+        }
+      }
+      for (const { ref, isUrlField } of extractMemoryPathRefs({ sourceExcerpt: trimmed })) {
+        if (isUrlField && this.isExcluded({ url: ref })) return true;
+        if (!isUrlField && this.isExcluded({ path: ref })) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Evaluates whether an episodic record references an excluded app, URL, or path across metadata and text fields. */
+  isEpisodeExcluded(episode: {
+    activeApp?: string;
+    summary?: string;
+    context?: {
+      windowTitle?: string;
+      fileUri?: string;
+      calendarEvent?: string;
+      participants?: readonly string[];
+      transcriptExcerpt?: string;
+      url?: string;
+    };
+  }): boolean {
+    if (
+      this.isExcluded({
+        app: episode.activeApp,
+        url: episode.context?.url,
+        path: episode.context?.fileUri,
+      })
+    ) {
+      return true;
+    }
+    const ctx = episode.context;
+    const pathAndUrlTags: string[] = [];
+    if (episode.activeApp) pathAndUrlTags.push(`app:${episode.activeApp}`);
+    if (ctx?.url) pathAndUrlTags.push(`url:${ctx.url}`);
+    if (ctx?.fileUri) pathAndUrlTags.push(`path:${ctx.fileUri}`);
+    if (pathAndUrlTags.length > 0 && this.isMemoryExcluded({ tags: pathAndUrlTags })) {
+      return true;
+    }
+    for (const fieldText of [
+      episode.summary,
+      ctx?.windowTitle,
+      ctx?.fileUri,
+      ctx?.calendarEvent,
+      ctx?.transcriptExcerpt,
+      ctx?.url,
+      ...(ctx?.participants ?? []),
+    ]) {
+      const trimmed = fieldText?.trim();
+      if (!trimmed) continue;
+      if (this.isMemoryExcluded({ text: trimmed, sourceExcerpt: trimmed })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Merges all excluded app names into an existing `skip()` array for `ScreenWatch` / `NoticeWatch`. */
+  mergeSkipApps(baseSkip: readonly string[] = []): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const push = (val: string): void => {
+      const clean = val.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(clean);
+    };
+    for (const item of baseSkip) push(item);
+    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const app of rule.apps) push(app);
+    }
+    return out;
+  }
+
+  /** Filters notification records so excluded apps never reach memory or model context. */
+  filterNotices<T extends { app: string }>(notices: readonly T[]): T[] {
+    return notices.filter((notice) => !this.isExcluded({ app: notice.app }));
+  }
+}

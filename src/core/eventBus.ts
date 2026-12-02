@@ -1,7 +1,14 @@
 import { watch, type FSWatcher } from "node:fs";
 
 /** Push event sources replacing interval polling in standingOrders/watch (Spec §4.2). */
-export type PushEventSource = "inotify" | "ssh-journal" | "dbus" | "webhook" | "mqtt";
+export type PushEventSource =
+  | "inotify"
+  | "ssh-journal"
+  | "dbus"
+  | "webhook"
+  | "mqtt"
+  | "ecosystem"
+  | "api";
 
 export interface PushEvent {
   source: PushEventSource;
@@ -51,6 +58,10 @@ export class LocalEventBus {
     this.now = options?.now ?? (() => Date.now());
   }
 
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
   setEnabled(on: boolean): void {
     this.enabled = on;
     if (!on) {
@@ -66,6 +77,15 @@ export class LocalEventBus {
     this.unsubscribe(rule.id);
     this.rules.set(rule.id, { rule, timer: null, pending: null, hits: [] });
     return () => this.unsubscribe(rule.id);
+  }
+
+  subscribeAll(id: string, handler: (event: PushEvent) => void, maxPerMinute = 600): () => void {
+    return this.subscribe({
+      id,
+      topicPattern: "*",
+      maxPerMinute,
+      handler,
+    });
   }
 
   unsubscribe(id: string): void {

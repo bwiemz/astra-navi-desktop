@@ -9,6 +9,7 @@ const run = promisify(execFile);
 
 const PLUGIN_NAME = "astra-navi-desktop-helper";
 const LEGACY_PLUGIN_NAME = "ai-chan-desktop-helper";
+const COACH_HIGHLIGHT_PLUGIN = "astra-navi-coach-highlight";
 
 export interface LinuxDesktopEnvironment {
   desktop: string;
@@ -252,4 +253,83 @@ export function createLinuxCompanionOverlay(): PlatformCompanionOverlay {
   return {
     install: (options) => installKwinHelper(options),
   };
+}
+
+export interface KwinCoachBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Generates a read-only KWin script snippet for highlighting a "Show Me How" target region
+ * with `JSON.stringify`-escaped bounds and label text.
+ */
+export function buildKwinCoachHighlightScript(bounds: KwinCoachBounds, label: string): string {
+  const safeBounds = {
+    x: Number.isFinite(bounds.x) ? Math.round(bounds.x) : 0,
+    y: Number.isFinite(bounds.y) ? Math.round(bounds.y) : 0,
+    width: Number.isFinite(bounds.width) ? Math.max(16, Math.round(bounds.width)) : 240,
+    height: Number.isFinite(bounds.height) ? Math.max(16, Math.round(bounds.height)) : 40,
+  };
+  // eslint-disable-next-line no-control-regex
+  const safeLabel = label.replace(/[\r\n\u0000-\u001f\u007f]/g, " ").trim().slice(0, 160);
+  return `
+var COACH_BOUNDS = ${JSON.stringify(safeBounds)};
+var COACH_LABEL = ${JSON.stringify(safeLabel)};
+function findCoachTarget() {
+  var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+  for (var i = 0; i < list.length; i++) {
+    var w = list[i];
+    if (!w || w.minimized || w.deleted) continue;
+    var g = w.frameGeometry;
+    if (!g) continue;
+    if (COACH_BOUNDS.x >= g.x && COACH_BOUNDS.x <= g.x + g.width && COACH_BOUNDS.y >= g.y && COACH_BOUNDS.y <= g.y + g.height) {
+      return w;
+    }
+  }
+  return null;
+}
+var target = findCoachTarget();
+if (target && workspace.showOutline) {
+  workspace.showOutline(COACH_BOUNDS);
+}
+`;
+}
+
+/** Shows a "Show Me How" coach highlight on KDE Wayland or returns a fallback mode descriptor on X11/non-KDE Wayland. */
+export async function showKwinCoachHighlight(options: {
+  bounds: KwinCoachBounds;
+  label: string;
+  scriptPath?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<{ ok: boolean; mode: LinuxDesktopEnvironment["overlayMode"]; script: string }> {
+  const envInfo = detectLinuxDesktopEnvironment(options.env ?? process.env);
+  const script = buildKwinCoachHighlightScript(options.bounds, options.label);
+  if (!envInfo.isKdeWayland || !options.scriptPath) {
+    return { ok: true, mode: envInfo.overlayMode, script };
+  }
+  try {
+    await mkdir(dirname(options.scriptPath), { recursive: true });
+    await writeFile(options.scriptPath, script, "utf8");
+    await kwin("unloadScript", COACH_HIGHLIGHT_PLUGIN).catch(() => undefined);
+    const reply = await kwin("loadScript", options.scriptPath, COACH_HIGHLIGHT_PLUGIN);
+    const id = Number(/int32\s+(-?\d+)/.exec(reply)?.[1] ?? Number.NaN);
+    if (Number.isInteger(id) && id >= 0) {
+      await kwin("start");
+      return { ok: true, mode: "kwin-script", script };
+    }
+  } catch {
+    // Non-fatal fallback to renderer overlay
+  }
+  return { ok: false, mode: envInfo.overlayMode, script };
+}
+
+/** Clears any active KWin "Show Me How" highlight outline/script cleanly. */
+export async function clearKwinCoachHighlight(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  if (!isKdeWayland(env)) return;
+  await kwin("unloadScript", COACH_HIGHLIGHT_PLUGIN).catch(() => undefined);
 }

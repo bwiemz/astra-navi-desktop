@@ -1,10 +1,26 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { ipcMain } from "electron";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import {
+  getDefaultWorkspaceWorkflowRuntime,
+  type AgentJobState,
+  type AgentQueueManager,
+  type WorkspaceWorkflowRuntimeRef,
+} from "../core/agentQueue.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
+import {
+  WorkspaceInputEventSchema,
+  type IsolatedWorkspaceManager,
+  type WorkspaceControl,
+  type WorkspaceFrame,
+  type WorkspaceInputEvent,
+  type WorkspaceState,
+  type WorkspaceStatus,
+} from "../core/isolatedWorkspace.ts";
+import { WorkflowSpecSchema } from "../core/workflowRecorder.ts";
 import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
@@ -50,6 +66,124 @@ import {
  * Mission Control & Memory Inspector window (`mission-control.html`).
  */
 
+export interface AgentQueueItemView {
+  id: string;
+  title: string;
+  task: string;
+  priority: number;
+  state: AgentJobState;
+  status: AgentJobState;
+  workspaceId?: string;
+  workflowId?: string;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error?: string;
+}
+
+export interface WorkspaceView {
+  id: string;
+  name: string;
+  backend: string;
+  status: WorkspaceStatus;
+  state: WorkspaceState;
+  control: WorkspaceControl;
+  display?: string;
+  waylandDisplay?: string;
+  width: number;
+  height: number;
+  updatedAt: string;
+}
+
+export interface WorkflowView {
+  id: string;
+  slug: string;
+  name: string;
+  version: number;
+  status: string;
+  mode: string;
+  stepCount: number;
+  updatedAt: string;
+}
+
+export interface MissionControlM4Snapshot extends MissionControlSnapshot {
+  agentQueue: AgentQueueItemView[];
+  workspaces: WorkspaceView[];
+  workflows: WorkflowView[];
+}
+
+export interface MissionControlRuntimeBridge {
+  agentQueue?: AgentQueueManager | null;
+  workspaces?: IsolatedWorkspaceManager | null;
+  workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
+}
+
+let attachedRuntime: MissionControlRuntimeBridge | null = null;
+let cachedWorkflowViews: WorkflowView[] = [];
+
+function readWorkflowViewsSync(dataDir: string): WorkflowView[] {
+  const dir = join(dataDir, "workflows");
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const views: WorkflowView[] = [];
+  for (const file of entries) {
+    if (!file.endsWith(".json") || file.startsWith(".")) continue;
+    try {
+      const raw = readFileSync(join(dir, file), "utf8");
+      const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) {
+        const w = parsed.data;
+        views.push({
+          id: w.id,
+          slug: w.slug,
+          name: w.name,
+          version: w.version,
+          status: w.status,
+          mode: w.mode,
+          stepCount: w.steps.length,
+          updatedAt: w.updatedAt,
+        });
+      }
+    } catch {
+      // skip corrupted or non-workflow files
+    }
+  }
+  return views.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function attachMissionControlRuntime(
+  runtime: MissionControlRuntimeBridge | null,
+): void {
+  attachedRuntime = runtime;
+  if (!runtime) {
+    cachedWorkflowViews = [];
+    return;
+  }
+  if (runtime.workflows) {
+    if (runtime.workflows.listSync) {
+      try {
+        cachedWorkflowViews = runtime.workflows.listSync().map((w) => ({ ...w }));
+      } catch {
+        // fallback to async list below
+      }
+    }
+    void runtime.workflows
+      .list()
+      .then((listed) => {
+        cachedWorkflowViews = listed.map((w) => ({ ...w }));
+      })
+      .catch(() => undefined);
+  }
+}
+
+export function getAttachedMissionControlRuntime(): MissionControlRuntimeBridge | null {
+  return attachedRuntime;
+}
+
 export interface MissionControlSnapshotDeps {
   config: ConfigStore;
   board(): MissionBoard | null;
@@ -59,6 +193,9 @@ export interface MissionControlSnapshotDeps {
   orders(): StandingOrders | null;
   skills(): CompiledSkillStore | null;
   traces: TraceKeeper;
+  agentQueue?(): AgentQueueManager | null;
+  workspaces?(): IsolatedWorkspaceManager | null;
+  workflows?(): WorkspaceWorkflowRuntimeRef["workflows"] | null;
 }
 
 export interface MissionControlDeps extends MissionControlSnapshotDeps {
@@ -148,7 +285,8 @@ function buildStepDiffPreview(command: string, output: string, prevOutput: strin
 export function buildMissionControlSnapshot(
   deps: MissionControlSnapshotDeps,
   now = new Date(),
-): MissionControlSnapshot {
+  workflowViewsOverride?: readonly WorkflowView[],
+): MissionControlM4Snapshot {
   const pendingCards = deps.approvalDesk()?.allCards() ?? [];
   const cardByMissionId = new Map<string, string>();
   for (const card of pendingCards) {
@@ -291,6 +429,43 @@ export function buildMissionControlSnapshot(
     checks: trace.checks.length,
   }));
 
+  const defaultRt = getDefaultWorkspaceWorkflowRuntime();
+  const queueMgr = deps.agentQueue?.() ?? attachedRuntime?.agentQueue ?? defaultRt?.agentQueue ?? null;
+  const wsMgr = deps.workspaces?.() ?? attachedRuntime?.workspaces ?? defaultRt?.workspaces ?? null;
+
+  const agentQueue: AgentQueueItemView[] = (queueMgr?.listSync() ?? []).map((j) => ({
+    id: j.id,
+    title: j.title,
+    task: j.task,
+    priority: j.priority,
+    state: j.state,
+    status: j.status,
+    ...(j.workspaceId ? { workspaceId: j.workspaceId } : {}),
+    ...(j.workflowId ? { workflowId: j.workflowId } : {}),
+    createdAt: j.createdAt,
+    startedAt: j.startedAt,
+    finishedAt: j.finishedAt,
+    ...(j.error ? { error: j.error } : {}),
+  }));
+
+  const workspaces: WorkspaceView[] = (wsMgr?.listSync() ?? []).map((ws) => ({
+    id: ws.id,
+    name: ws.name,
+    backend: ws.backend,
+    status: ws.status,
+    state: ws.state,
+    control: ws.control,
+    ...(ws.display ? { display: ws.display } : {}),
+    ...(ws.waylandDisplay ? { waylandDisplay: ws.waylandDisplay } : {}),
+    width: ws.width,
+    height: ws.height,
+    updatedAt: ws.updatedAt,
+  }));
+
+  const workflows: WorkflowView[] = workflowViewsOverride
+    ? [...workflowViewsOverride]
+    : [...cachedWorkflowViews];
+
   return {
     generatedAt: now.toISOString(),
     missions,
@@ -301,6 +476,9 @@ export function buildMissionControlSnapshot(
     compiledSkills,
     policyGraph,
     recentTurns,
+    agentQueue,
+    workspaces,
+    workflows,
   };
 }
 
@@ -350,11 +528,51 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
     if (ipcRegistered) return;
     ipcRegistered = true;
 
-    ipcMain.handle("mc:snapshot", (event): MissionControlSnapshot => {
+    const resolveQueueMgr = (): AgentQueueManager | null =>
+      deps.agentQueue?.() ??
+      attachedRuntime?.agentQueue ??
+      getDefaultWorkspaceWorkflowRuntime()?.agentQueue ??
+      null;
+    const resolveWorkspaceMgr = (): IsolatedWorkspaceManager | null =>
+      deps.workspaces?.() ??
+      attachedRuntime?.workspaces ??
+      getDefaultWorkspaceWorkflowRuntime()?.workspaces ??
+      null;
+    const resolveWorkflowRt = (): WorkspaceWorkflowRuntimeRef["workflows"] | null =>
+      deps.workflows?.() ??
+      attachedRuntime?.workflows ??
+      getDefaultWorkspaceWorkflowRuntime()?.workflows ??
+      null;
+
+    ipcMain.handle("mc:snapshot", (event): MissionControlM4Snapshot => {
       if (!fromMissionControlWindow(event)) {
         throw new Error("Unauthorized IPC sender for Mission Control.");
       }
-      return buildMissionControlSnapshot(deps);
+      const wfRt = resolveWorkflowRt();
+      if (wfRt?.listSync) {
+        try {
+          cachedWorkflowViews = wfRt.listSync().map((w) => ({ ...w }));
+        } catch {
+          // fallback below
+        }
+      } else if (wfRt) {
+        const diskViews = readWorkflowViewsSync(deps.dataDir());
+        if (diskViews.length > 0) {
+          cachedWorkflowViews = diskViews;
+        }
+        void wfRt
+          .list()
+          .then((listed) => {
+            cachedWorkflowViews = listed.map((w) => ({ ...w }));
+          })
+          .catch(() => undefined);
+      } else if (cachedWorkflowViews.length === 0) {
+        const diskViews = readWorkflowViewsSync(deps.dataDir());
+        if (diskViews.length > 0) {
+          cachedWorkflowViews = diskViews;
+        }
+      }
+      return buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews);
     });
 
     ipcMain.handle(
@@ -362,13 +580,97 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (
         event,
         id: string,
-        action: MissionControlAction,
+        action: MissionControlAction | string,
       ): Promise<MissionControlActionResult> => {
         if (!fromMissionControlWindow(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
         if (typeof id !== "string" || !id.trim()) {
           return { ok: false, message: "Invalid mission ID." };
+        }
+        if (typeof action === "string" && action.startsWith("queue:")) {
+          const q = resolveQueueMgr();
+          if (!q) return { ok: false, message: "Agent queue unavailable." };
+          const sub = action.slice("queue:".length);
+          try {
+            if (sub === "pause") {
+              await q.pause(id);
+              return { ok: true, message: `Paused queue job ${id}.` };
+            }
+            if (sub === "resume") {
+              await q.resume(id);
+              return { ok: true, message: `Resumed queue job ${id}.` };
+            }
+            if (sub === "cancel") {
+              await q.cancel(id);
+              return { ok: true, message: `Cancelled queue job ${id}.` };
+            }
+            if (sub === "enqueue") {
+              const job = await q.enqueue({ title: id });
+              return { ok: true, message: `Enqueued job ${job.id}.` };
+            }
+            return { ok: false, message: `Unknown queue action "${sub}".` };
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : String(error) };
+          }
+        }
+        if (typeof action === "string" && action.startsWith("workspace:")) {
+          const ws = resolveWorkspaceMgr();
+          if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+          const sub = action.slice("workspace:".length);
+          try {
+            if (sub === "create") {
+              const created = await ws.create({ name: id });
+              return { ok: true, message: `Created workspace ${created.id}.` };
+            }
+            if (sub === "watch") {
+              await ws.watch(id);
+              return { ok: true, message: `Watching workspace ${id}.` };
+            }
+            if (sub === "takeover") {
+              await ws.takeover(id);
+              return { ok: true, message: `User takeover active on workspace ${id}.` };
+            }
+            if (sub === "handback") {
+              await ws.handback(id);
+              return { ok: true, message: `Handed back workspace ${id} to agent.` };
+            }
+            if (sub === "stop") {
+              await ws.stop(id);
+              return { ok: true, message: `Stopped workspace ${id}.` };
+            }
+            return { ok: false, message: `Unknown workspace action "${sub}".` };
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : String(error) };
+          }
+        }
+        if (typeof action === "string" && action.startsWith("workflow:")) {
+          const wf = resolveWorkflowRt();
+          if (!wf) return { ok: false, message: "Workflow runner unavailable." };
+          const sub = action.slice("workflow:".length);
+          try {
+            if (sub === "run") {
+              const res = (await wf.run(id, {})) as { ok?: boolean; llmCalls?: number; reason?: string };
+              try {
+                cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+              } catch {
+                // ignore refresh failure
+              }
+              return {
+                ok: Boolean(res?.ok),
+                message: res?.ok
+                  ? `Workflow ${id} completed (llmCalls=${String(res.llmCalls ?? 0)}).`
+                  : (res?.reason ?? `Workflow ${id} failed.`),
+              };
+            }
+            if (sub === "export") {
+              await wf.exportWorkflow(id);
+              return { ok: true, message: `Exported signed bundle for ${id}.` };
+            }
+            return { ok: false, message: `Unknown workflow action "${sub}".` };
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : String(error) };
+          }
         }
         const board = deps.board();
         if (!board) return { ok: false, message: "Mission board not initialized." };
@@ -550,6 +852,209 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             report: null,
             message: error instanceof Error ? error.message : String(error),
           };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:queue-action",
+      async (
+        event,
+        req: {
+          action: "enqueue" | "pause" | "resume" | "cancel";
+          id?: string;
+          title?: string;
+          priority?: number;
+          workspaceId?: string;
+        },
+      ): Promise<{ ok: boolean; message: string; job?: unknown }> => {
+        if (!fromMissionControlWindow(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        const q = resolveQueueMgr();
+        if (!q) return { ok: false, message: "Agent queue unavailable." };
+        try {
+          if (req.action === "enqueue") {
+            const job = await q.enqueue({
+              ...(req.id ? { id: req.id } : {}),
+              title: req.title ?? "",
+              ...(req.priority !== undefined ? { priority: req.priority } : {}),
+              ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
+            });
+            return { ok: true, message: `Enqueued ${job.id}.`, job };
+          }
+          if (!req.id) return { ok: false, message: "Missing job id." };
+          if (req.action === "pause") {
+            const job = await q.pause(req.id);
+            return { ok: true, message: `Paused ${job.id}.`, job };
+          }
+          if (req.action === "resume") {
+            const job = await q.resume(req.id);
+            return { ok: true, message: `Resumed ${job.id}.`, job };
+          }
+          if (req.action === "cancel") {
+            const job = await q.cancel(req.id);
+            return { ok: true, message: `Cancelled ${job.id}.`, job };
+          }
+          return { ok: false, message: "Unknown queue action." };
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:workspace-action",
+      async (
+        event,
+        req: {
+          action: "create" | "watch" | "takeover" | "handback" | "stop";
+          id?: string;
+          name?: string;
+          backend?: string;
+        },
+      ): Promise<{ ok: boolean; message: string; workspace?: unknown }> => {
+        if (!fromMissionControlWindow(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        const ws = resolveWorkspaceMgr();
+        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+        try {
+          if (req.action === "create") {
+            const workspace = await ws.create({
+              ...(req.id ? { id: req.id } : {}),
+              ...(req.name ? { name: req.name } : {}),
+              ...(req.backend ? { backend: req.backend } : {}),
+            });
+            return { ok: true, message: `Created workspace ${workspace.id}.`, workspace };
+          }
+          if (!req.id) return { ok: false, message: "Missing workspace id." };
+          if (req.action === "watch") {
+            const workspace = await ws.watch(req.id);
+            return { ok: true, message: `Watching ${workspace.id}.`, workspace };
+          }
+          if (req.action === "takeover") {
+            const workspace = await ws.takeover(req.id);
+            return { ok: true, message: `Takeover active on ${workspace.id}.`, workspace };
+          }
+          if (req.action === "handback") {
+            const workspace = await ws.handback(req.id);
+            return { ok: true, message: `Handed back ${workspace.id}.`, workspace };
+          }
+          if (req.action === "stop") {
+            const workspace = await ws.stop(req.id);
+            return { ok: true, message: `Stopped ${workspace.id}.`, workspace };
+          }
+          return { ok: false, message: "Unknown workspace action." };
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:workspace-frame",
+      async (
+        event,
+        id: string,
+      ): Promise<{ ok: boolean; frame?: WorkspaceFrame; message?: string }> => {
+        if (!fromMissionControlWindow(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        const ws = resolveWorkspaceMgr();
+        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+        try {
+          const frame = await ws.captureFrame(id);
+          return { ok: true, frame };
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:workspace-input",
+      async (
+        event,
+        id: string,
+        inputEvent: WorkspaceInputEvent,
+      ): Promise<{ ok: boolean; message: string }> => {
+        if (!fromMissionControlWindow(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (typeof id !== "string" || !id.trim()) {
+          return { ok: false, message: "Invalid workspace id." };
+        }
+        const parsedInput = WorkspaceInputEventSchema.safeParse(inputEvent);
+        if (!parsedInput.success) {
+          return { ok: false, message: "Invalid workspace input event." };
+        }
+        if (parsedInput.data.source === "agent") {
+          return { ok: false, message: 'Workspace input IPC does not allow source "agent".' };
+        }
+        const ws = resolveWorkspaceMgr();
+        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+        try {
+          await ws.sendInput(id, { ...parsedInput.data, source: "user" });
+          return { ok: true, message: "Forwarded user takeover input." };
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:workflow-action",
+      async (
+        event,
+        req: {
+          action: "run" | "diff" | "export" | "import";
+          id?: string;
+          params?: Record<string, unknown>;
+          fromVersion?: number;
+          toVersion?: number;
+          rawOrPath?: string;
+        },
+      ): Promise<{ ok: boolean; result?: unknown; message: string }> => {
+        if (!fromMissionControlWindow(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        const wf = resolveWorkflowRt();
+        if (!wf) return { ok: false, message: "Workflow runner unavailable." };
+        try {
+          if (req.action === "run") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            const result = await wf.run(req.id, req.params ?? {});
+            try {
+              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+            } catch {
+              // ignore refresh failure
+            }
+            return { ok: true, result, message: `Executed workflow ${req.id}.` };
+          }
+          if (req.action === "diff") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            const result = await wf.diff(req.id, req.fromVersion ?? 1, req.toVersion ?? 2);
+            return { ok: true, result, message: `Diffed workflow ${req.id}.` };
+          }
+          if (req.action === "export") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            const bundleJson = await wf.exportWorkflow(req.id);
+            return { ok: true, result: bundleJson, message: `Exported ${req.id}.` };
+          }
+          if (req.action === "import") {
+            if (!req.rawOrPath) return { ok: false, message: "Missing workflow bundle." };
+            const spec = await wf.importWorkflow(req.rawOrPath);
+            try {
+              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+            } catch {
+              // ignore refresh failure
+            }
+            return { ok: true, result: spec, message: "Imported workflow bundle." };
+          }
+          return { ok: false, message: "Unknown workflow action." };
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
       },
     );

@@ -367,6 +367,70 @@ const ConfigSchema = z.object({
       enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/)).max(32).default([]),
     })
     .prefault({}),
+  /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
+  routing: z
+    .object({
+      bindings: z
+        .record(
+          z.string().max(80),
+          z.object({
+            provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
+            modelId: z.string().max(200),
+            baseUrl: z.string().max(300).optional(),
+            preset: z.enum(["ollama", "lm-studio", "llama-server", "custom"]).optional(),
+          }),
+        )
+        .default({}),
+      rules: z
+        .array(
+          z.object({
+            id: z.string().max(80),
+            priority: z.number().int().min(0).max(10_000).default(100),
+            pathGlobs: z.array(z.string().max(300)).max(20).optional(),
+            appNames: z.array(z.string().max(80)).max(20).optional(),
+            dataKinds: z.array(z.string().max(80)).max(20).optional(),
+            mode: z.enum(["local-only", "local-or-lan", "cloud-redacted", "cloud-allowed"]),
+            reason: z.string().max(240).optional(),
+          }),
+        )
+        .max(64)
+        .default([]),
+      cascadeEnabled: z.boolean().default(false),
+    })
+    .prefault({}),
+  /** Optional cloud/remote model provider credentials and endpoints (write-only API keys). */
+  providers: z
+    .object({
+      openai: z
+        .object({
+          baseUrl: z.string().max(300).default("https://api.openai.com/v1"),
+          model: z.string().max(200).default("gpt-4.1"),
+          apiKey: z.string().max(400).default(""),
+        })
+        .prefault({}),
+      anthropic: z
+        .object({
+          baseUrl: z.string().max(300).default("https://api.anthropic.com"),
+          model: z.string().max(200).default("claude-sonnet-4-5"),
+          apiKey: z.string().max(400).default(""),
+        })
+        .prefault({}),
+      gemini: z
+        .object({
+          baseUrl: z.string().max(300).default("https://generativelanguage.googleapis.com"),
+          model: z.string().max(200).default("gemini-2.5-flash"),
+          apiKey: z.string().max(400).default(""),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
+  /** Offline reduced mode settings. */
+  offline: z
+    .object({
+      forced: z.boolean().default(false),
+      autoDetect: z.boolean().default(true),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

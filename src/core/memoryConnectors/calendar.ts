@@ -1,0 +1,128 @@
+import { basename } from "node:path";
+import { parseCalendar, type WallTime } from "../calendarFile.ts";
+import type { ExclusionPolicy } from "../exclusionPolicy.ts";
+import { withoutSecrets } from "../secrets.ts";
+import { withoutUnseen } from "../unseen.ts";
+import {
+  makeConnectorRecordId,
+  readBoundedSourceText,
+  sanitizeAndScreenConnectorText,
+  validateLocalSourcePath,
+  type ConnectorContext,
+  type ConnectorIngestResult,
+  type MemoryConnector,
+  type MemoryConnectorRecord,
+} from "./types.ts";
+
+export interface CalendarConnectorOptions {
+  sources: readonly string[];
+  exclusionPolicy?: ExclusionPolicy;
+}
+
+function wallTimeToIso(w: WallTime): string {
+  const d =
+    w.zone === "UTC"
+      ? new Date(Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second))
+      : new Date(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString();
+}
+
+export class CalendarConnector implements MemoryConnector {
+  readonly kind = "calendar" as const;
+  private readonly sources: readonly string[];
+  private readonly exclusionPolicy?: ExclusionPolicy;
+
+  constructor(options: CalendarConnectorOptions) {
+    this.sources = options.sources;
+    this.exclusionPolicy = options.exclusionPolicy;
+  }
+
+  async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    const policy = context.exclusionPolicy ?? this.exclusionPolicy;
+    const records: MemoryConnectorRecord[] = [];
+    const errors: string[] = [];
+    let skipped = 0;
+
+    for (const source of this.sources) {
+      const check = validateLocalSourcePath(source, { ...context, exclusionPolicy: policy });
+      if (!check.ok) {
+        skipped += 1;
+        errors.push(check.reason);
+        continue;
+      }
+      const raw = readBoundedSourceText(check.realPath);
+      if (!raw || !/^\s*BEGIN:VCALENDAR/i.test(raw.slice(0, 4096))) {
+        skipped += 1;
+        errors.push(`Invalid iCalendar payload in "${basename(source)}".`);
+        continue;
+      }
+
+      const events = parseCalendar(raw);
+      for (const ev of events) {
+        const startIso = wallTimeToIso(ev.start);
+        const composed = [
+          `Calendar event: ${ev.title}`,
+          ev.location ? `Location: ${ev.location}` : "",
+          `Start: ${startIso}`,
+        ]
+          .filter(Boolean)
+          .join(" — ");
+        const screened = sanitizeAndScreenConnectorText(composed);
+        if (!screened.ok) {
+          skipped += 1;
+          errors.push(screened.reason);
+          continue;
+        }
+        const cleanTitle = withoutSecrets(withoutUnseen(ev.title)).replace(/\s+/g, " ").trim();
+        const cleanLocation = ev.location
+          ? withoutSecrets(withoutUnseen(ev.location)).replace(/\s+/g, " ").trim()
+          : "";
+        const cleanUid = withoutSecrets(withoutUnseen(ev.uid)).replace(/\s+/g, " ").trim();
+        const tags = ["calendar", basename(check.realPath).toLowerCase()];
+        if (
+          policy?.isMemoryExcluded({
+            sourceUri: check.realPath,
+            sourceExcerpt: cleanTitle || ev.title || undefined,
+            tags,
+            text: composed,
+            points: [
+              ev.title,
+              ev.location ?? "",
+              ev.uid,
+              cleanTitle,
+              cleanLocation,
+              cleanUid,
+              screened.text,
+            ].filter(Boolean),
+          })
+        ) {
+          skipped += 1;
+          errors.push(`Skipped excluded calendar event in "${basename(source)}".`);
+          continue;
+        }
+        records.push({
+          id: makeConnectorRecordId("calendar", check.realPath, startIso, screened.text),
+          sourceKind: "calendar",
+          sourceUri: check.realPath,
+          title: cleanTitle || basename(check.realPath),
+          text: screened.text,
+          timestamp: startIso,
+          provenanceClass: "imported",
+          tags,
+          metadata: {
+            uid: cleanUid,
+            location: cleanLocation,
+            allDay: ev.start.dateOnly,
+          },
+        });
+      }
+    }
+
+    return {
+      ingested: records.length,
+      skipped,
+      errors,
+      records,
+    };
+  }
+}

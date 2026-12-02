@@ -1,0 +1,1982 @@
+import {
+  createHash,
+  generateKeyPairSync,
+  sign,
+  timingSafeEqual,
+  verify,
+} from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { z } from "zod";
+import type { AstraDaemon } from "../daemon/runtime.ts";
+import {
+  AgentQueueManager,
+  setDefaultWorkspaceWorkflowRuntime,
+} from "./agentQueue.ts";
+import {
+  arePathsAllowedByGlobs,
+  extractPolicyRequestPaths,
+} from "./capabilityGrants.ts";
+import {
+  IsolatedWorkspaceManager,
+  WorkspaceInputEventSchema,
+  WorkspaceMountSpecSchema,
+} from "./isolatedWorkspace.ts";
+import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
+import { OPERATE_ACTIONS } from "./operateRules.ts";
+import { TOOLS, toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
+import type { PlatformAdapter } from "./platform/adapter.ts";
+import { isDarwinRootSystemSymlink } from "./riskRules.ts";
+import { withoutSecrets } from "./secrets.ts";
+import {
+  SemanticResolver,
+  type EditorLspBridge,
+  type McpSemanticBridge,
+  type NativeBrowserDomClient,
+  type PipeWireAudioBridge,
+} from "./semanticBridge.ts";
+import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
+import { hasUnseen } from "./unseen.ts";
+import { sanitizeVisionOutput } from "./visionSidecar.ts";
+import {
+  compileSafeRegex,
+  computeWorkflowDigest,
+  FORBIDDEN_PARAM_NAMES,
+  screenWorkflowCheck,
+  WorkflowPreCheckSchema,
+  WorkflowRecorder,
+  WorkflowSpecSchema,
+  WorkflowStepSchema,
+  type RecordStepInput,
+  type StartRecordingOptions,
+  type WorkflowPreCheck,
+  type WorkflowSpec,
+  type WorkflowStep,
+} from "./workflowRecorder.ts";
+
+export interface WorkflowStepExecutionResult {
+  stepId: string;
+  index: number;
+  ok: boolean;
+  repaired: boolean;
+  output?: string;
+  reason?: string;
+}
+
+export interface WorkflowExecutionResult {
+  ok: boolean;
+  workflowId: string;
+  version: number;
+  llmCalls: number;
+  repaired: boolean;
+  stepResults: WorkflowStepExecutionResult[];
+  workflow?: WorkflowSpec;
+  reason?: string;
+}
+
+export interface RepairContext {
+  workflow: WorkflowSpec;
+  stepIndex: number;
+  step: WorkflowStep;
+  failureReason: string;
+  attempt: number;
+}
+
+export type RepairModelFn = (ctx: RepairContext) => Promise<Record<string, unknown> | string>;
+
+export type RepairApprovalFn = (ctx: {
+  workflow: WorkflowSpec;
+  originalStep: WorkflowStep;
+  patchedStep: WorkflowStep;
+  verdict: Verdict;
+}) => Promise<boolean> | boolean;
+
+export type WorkflowStepExecutor = (ctx: {
+  workflow: WorkflowSpec;
+  step: WorkflowStep;
+  renderedArgs: Record<string, string | number | boolean>;
+  params: Readonly<Record<string, unknown>>;
+  dryRun: boolean;
+}) => Promise<{ ok: boolean; output?: string; error?: string }>;
+
+export interface WorkflowWindowInfo {
+  id?: string;
+  title: string;
+  app?: string;
+  pid?: number;
+  active?: boolean;
+  minimized?: boolean;
+}
+
+export interface WorkflowCheckDeps {
+  semanticResolver?: SemanticResolver;
+  platformAdapter?: PlatformAdapter;
+  mcpBridge?: McpSemanticBridge;
+  editorLsp?: EditorLspBridge;
+  browserDom?: NativeBrowserDomClient;
+  pipeWire?: PipeWireAudioBridge;
+  getWindows?: () => Promise<readonly WorkflowWindowInfo[]>;
+  checkSelector?: (
+    check: Extract<WorkflowPreCheck, { kind: "selector_present" }>,
+    resolver?: SemanticResolver,
+  ) => Promise<boolean | { ok: boolean; reason?: string }>;
+  accessibilityControls?: (
+    target: { pid?: number; title?: string },
+    words?: string,
+  ) => Promise<{ controls: readonly { name?: string; kind?: string; role?: string; hidden?: boolean }[] }>;
+  screenshotInspect?: (
+    check: Extract<WorkflowPreCheck, { kind: "selector_present" }>,
+  ) => Promise<boolean | { ok: boolean; reason?: string }>;
+  evaluateCustomCheck?: (
+    check: Extract<WorkflowPreCheck, { kind: "custom" }>,
+  ) => Promise<boolean | { ok: boolean; reason?: string }>;
+}
+
+export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
+  dataDir?: string;
+  workspaceDir?: string;
+  recorder?: WorkflowRecorder;
+  policyContext?: () => PolicyContext;
+  stepExecutor?: WorkflowStepExecutor;
+  repairModel?: RepairModelFn;
+  approveRepair?: RepairApprovalFn;
+  endpointUrl?: string;
+  apiKey?: string;
+  model?: string;
+  maxRepairAttempts?: number;
+  trustedPublicKeysPem?: readonly string[];
+  signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+}
+
+export interface ExecuteWorkflowOptions {
+  repairModel?: RepairModelFn;
+  approveRepair?: RepairApprovalFn;
+  maxRepairAttempts?: number;
+  dryRun?: boolean;
+  callerApproved?: boolean;
+  enforcedPathGlobs?: readonly string[];
+  enforcedHome?: string;
+  enforcedWorkspace?: string;
+}
+
+export const AstraWorkflowBundleSchema = z.object({
+  schema: z.literal("astra.workflow.v1"),
+  exportedAt: z.string(),
+  workflow: z.record(z.string(), z.unknown()),
+  digestSha256: z.string().regex(/^(?:[0-9a-f]{64}|sha256:[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16})$/),
+  signerPublicKeyPem: z.string().min(1),
+  signature: z.string().min(1),
+});
+export type AstraWorkflowBundle = z.infer<typeof AstraWorkflowBundleSchema>;
+
+function formatSegmentedSha256(hex64: string): string {
+  return `sha256:${hex64.slice(0, 16)}-${hex64.slice(16, 32)}-${hex64.slice(32, 48)}-${hex64.slice(48, 64)}`;
+}
+
+function normalizeDigestHex(digest: string): string {
+  if (digest.startsWith("sha256:")) {
+    return digest.slice("sha256:".length).replace(/-/g, "");
+  }
+  return digest;
+}
+
+const OPERATE_ACTION_SET: ReadonlySet<string> = new Set(OPERATE_ACTIONS);
+
+const FORBIDDEN_SECRET_KEYS = new Set([
+  "token",
+  "apikey",
+  "api_key",
+  "password",
+  "passwd",
+  "secret",
+  "credentials",
+  "authorization",
+  "privatekey",
+  "private_key",
+  "access_token",
+  "refresh_token",
+]);
+
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonValue);
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(rec).sort((a, b) => a.localeCompare(b))) {
+      const entry = rec[key];
+      if (entry !== undefined) sorted[key] = sortJsonValue(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function canonicalBytes(value: unknown): Buffer {
+  return Buffer.from(JSON.stringify(sortJsonValue(value)), "utf8");
+}
+
+function sha256Hex(value: unknown): string {
+  return createHash("sha256").update(canonicalBytes(value)).digest("hex");
+}
+
+function scrubValueForExport(value: unknown, keyName?: string): unknown {
+  if (typeof value === "string") {
+    if (keyName === "digest" && /^[0-9a-f]{64}$/.test(value)) {
+      return formatSegmentedSha256(value);
+    }
+    if (value.startsWith("data:image/")) {
+      return "[redacted-image]";
+    }
+    return withoutSecrets(value);
+  }
+  if (Array.isArray(value)) return value.map((item) => scrubValueForExport(item));
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) continue;
+      if (v !== undefined) out[k] = scrubValueForExport(v, k);
+    }
+    return out;
+  }
+  return value;
+}
+
+function restoreImportedDigests(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(restoreImportedDigests);
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (
+        k === "digest" &&
+        typeof v === "string" &&
+        /^sha256:[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}$/.test(v)
+      ) {
+        out[k] = normalizeDigestHex(v);
+      } else {
+        out[k] = restoreImportedDigests(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function assertBundleClean(value: unknown, path = "workflow", keyName?: string): void {
+  if (typeof value === "string") {
+    if (
+      keyName === "digest" &&
+      (/^[0-9a-f]{64}$/.test(value) ||
+        /^sha256:[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}$/.test(value))
+    ) {
+      return;
+    }
+    if (hasUnseen(value)) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Imported workflow ${path} contains invisible control characters.`,
+      );
+    }
+    if (withoutSecrets(value) !== value) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Imported workflow ${path} contains embedded secrets or credentials.`,
+      );
+    }
+    const poison = detectMemoryPoisoning(value);
+    if (poison.poisoned) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Imported workflow ${path} failed poison screening (${poison.category}): ${poison.reasons[0] ?? "blocked"}`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertBundleClean(item, `${path}[${idx}]`));
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow contains forbidden secret field "${k}".`,
+        );
+      }
+      assertBundleClean(v, `${path}.${k}`, k);
+    }
+  }
+}
+
+function substituteTemplateString(
+  raw: string,
+  stepId: string,
+  params: Readonly<Record<string, unknown>>,
+): string {
+  return raw.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_m, name: string) => {
+    if (FORBIDDEN_PARAM_NAMES.has(name)) {
+      throw new Error(`Forbidden workflow parameter name "${name}".`);
+    }
+    const val = Object.hasOwn(params, name) ? params[name] : undefined;
+    if (val === undefined || val === null) {
+      throw new Error(`Missing workflow parameter "${name}" for step "${stepId}".`);
+    }
+    return String(val);
+  });
+}
+
+function validateAndSubstituteArgs(
+  step: WorkflowStep,
+  params: Readonly<Record<string, unknown>>,
+): Record<string, string | number | boolean> {
+  const rendered: Record<string, string | number | boolean> = {};
+  for (const [key, raw] of Object.entries(step.args)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key)) {
+      throw new Error(`Forbidden step argument key "${key}".`);
+    }
+    if (typeof raw !== "string") {
+      rendered[key] = raw;
+      continue;
+    }
+    rendered[key] = substituteTemplateString(raw, step.id, params);
+  }
+  return rendered;
+}
+
+function validateWorkflowParams(
+  workflow: WorkflowSpec,
+  params: Readonly<Record<string, unknown>>,
+): void {
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    throw new Error("Workflow parameters must be a plain object.");
+  }
+  for (const key of Object.keys(params)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key)) {
+      throw new Error(`Forbidden workflow parameter name "${key}".`);
+    }
+  }
+  for (const p of workflow.params) {
+    if (FORBIDDEN_PARAM_NAMES.has(p.name)) {
+      throw new Error(`Forbidden workflow parameter name "${p.name}".`);
+    }
+    const rawVal = Object.hasOwn(params, p.name) ? params[p.name] : undefined;
+    const val = rawVal !== undefined ? rawVal : p.defaultValue;
+    if (val === undefined) {
+      if (p.required) throw new Error(`Missing required workflow parameter "${p.name}".`);
+      continue;
+    }
+    if (p.type === "string") {
+      if (typeof val !== "string") {
+        throw new Error(`Workflow parameter "${p.name}" expected string.`);
+      }
+      if (hasUnseen(val)) {
+        throw new Error(`Workflow parameter "${p.name}" contains invisible characters.`);
+      }
+      if (p.pattern && !compileSafeRegex(p.pattern, `parameter "${p.name}"`).test(val)) {
+        throw new Error(`Workflow parameter "${p.name}" failed format validation.`);
+      }
+    } else if (p.type === "number") {
+      if (typeof val !== "number" || !Number.isFinite(val)) {
+        throw new Error(`Workflow parameter "${p.name}" expected finite number.`);
+      }
+    } else if (p.type === "boolean") {
+      if (typeof val !== "boolean") {
+        throw new Error(`Workflow parameter "${p.name}" expected boolean.`);
+      }
+    }
+  }
+
+  const schema = workflow.paramsSchema as {
+    required?: unknown;
+    properties?: Record<string, { type?: unknown; pattern?: unknown }>;
+  };
+  if (Array.isArray(schema?.required)) {
+    for (const reqKey of schema.required) {
+      if (typeof reqKey === "string") {
+        if (FORBIDDEN_PARAM_NAMES.has(reqKey)) {
+          throw new Error(`Forbidden workflow parameter name "${reqKey}".`);
+        }
+        if (!Object.hasOwn(params, reqKey) || params[reqKey] === undefined) {
+          throw new Error(`Missing required workflow parameter "${reqKey}".`);
+        }
+      }
+    }
+  }
+  if (schema?.properties && typeof schema.properties === "object") {
+    for (const [k, prop] of Object.entries(schema.properties)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new Error(`Forbidden workflow parameter name "${k}".`);
+      }
+      const val = Object.hasOwn(params, k) ? params[k] : undefined;
+      if (val === undefined) continue;
+      if (prop?.type === "string" && typeof val !== "string") {
+        throw new Error(`Workflow parameter "${k}" expected string.`);
+      }
+      if (prop?.type === "number" && (typeof val !== "number" || !Number.isFinite(val))) {
+        throw new Error(`Workflow parameter "${k}" expected finite number.`);
+      }
+      if (prop?.type === "boolean" && typeof val !== "boolean") {
+        throw new Error(`Workflow parameter "${k}" expected boolean.`);
+      }
+      if (typeof val === "string") {
+        if (hasUnseen(val)) {
+          throw new Error(`Workflow parameter "${k}" contains invisible characters.`);
+        }
+        if (
+          typeof prop?.pattern === "string" &&
+          !compileSafeRegex(prop.pattern, `parameter "${k}"`).test(val)
+        ) {
+          throw new Error(`Workflow parameter "${k}" failed format validation.`);
+        }
+      }
+    }
+  }
+}
+
+function normalizeCheckResult(
+  res: boolean | { ok: boolean; reason?: string },
+  fallbackReason: string,
+): { ok: boolean; reason?: string } {
+  if (typeof res === "boolean") {
+    return res ? { ok: true } : { ok: false, reason: fallbackReason };
+  }
+  return res.ok ? { ok: true } : { ok: false, reason: res.reason ?? fallbackReason };
+}
+
+async function resolveWindowList(
+  deps: WorkflowCheckDeps,
+): Promise<readonly WorkflowWindowInfo[] | null> {
+  if (deps.getWindows) {
+    return deps.getWindows();
+  }
+  if (deps.platformAdapter) {
+    const layout = await deps.platformAdapter.windowManager.layout();
+    return layout.windows;
+  }
+  return null;
+}
+
+async function evaluateCheck(
+  check: WorkflowPreCheck,
+  deps: WorkflowCheckDeps,
+): Promise<{ ok: boolean; reason?: string }> {
+  switch (check.kind) {
+    case "always_pass":
+      return { ok: true };
+    case "file_exists": {
+      let exists: boolean;
+      try {
+        await access(check.path);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists === check.expected) return { ok: true };
+      return {
+        ok: false,
+        reason: `PreCheck file_exists failed for "${check.path}" (expected=${String(check.expected)}, actual=${String(exists)}).`,
+      };
+    }
+    case "file_contains": {
+      try {
+        const content = await readFile(check.path, "utf8");
+        if (content.includes(check.pattern)) return { ok: true };
+        return {
+          ok: false,
+          reason: `PreCheck file_contains failed: "${check.path}" does not contain "${check.pattern}".`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `PreCheck file_contains failed for "${check.path}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    case "env_var": {
+      const actual = process.env[check.name];
+      if (actual === undefined) {
+        return { ok: false, reason: `PreCheck env_var "${check.name}" is unset.` };
+      }
+      if (check.expected !== undefined && actual !== check.expected) {
+        return { ok: false, reason: `PreCheck env_var "${check.name}" value mismatch.` };
+      }
+      return { ok: true };
+    }
+    case "selector_present": {
+      const selectorObj =
+        typeof check.selector === "object" && check.selector !== null
+          ? (check.selector as Record<string, unknown>)
+          : null;
+      const selectorStr =
+        typeof check.selector === "string" ? check.selector : JSON.stringify(check.selector);
+      const resolver = deps.semanticResolver ?? new SemanticResolver(true);
+      let failureReason: string | undefined;
+
+      const verifyWithHook = async (): Promise<{ ok: boolean } | null> => {
+        if (!deps.checkSelector) return null;
+        const norm = normalizeCheckResult(
+          await deps.checkSelector(check, resolver),
+          `PreCheck selector_present failed: "${selectorStr}" rejected on tier ${check.tier}.`,
+        );
+        if (!norm.ok) {
+          failureReason = norm.reason;
+          return null;
+        }
+        return { ok: true };
+      };
+
+      try {
+        const res = await resolver.resolveTarget<{ ok: boolean }>({
+          action: "inspect",
+          target: selectorStr,
+          allowedTiers: [check.tier],
+          ...(check.tier === "os_api"
+            ? {
+                osApi: async () => {
+                  if (deps.checkSelector) return verifyWithHook();
+                  if (deps.pipeWire && /\b(audio|pipewire|sink|node|volume)\b/i.test(selectorStr)) {
+                    const snap = await deps.pipeWire.snapshot();
+                    const needle = (
+                      typeof selectorObj?.["name"] === "string"
+                        ? selectorObj["name"]
+                        : typeof selectorObj?.["app"] === "string"
+                          ? selectorObj["app"]
+                          : selectorStr
+                    ).toLowerCase();
+                    const hit = snap.nodes.some(
+                      (n) =>
+                        n.name.toLowerCase().includes(needle) ||
+                        n.app.toLowerCase().includes(needle) ||
+                        String(n.id) === needle,
+                    );
+                    if (hit) return { ok: true };
+                    failureReason = `PreCheck selector_present failed: PipeWire node "${selectorStr}" not found.`;
+                    return null;
+                  }
+                  const windows = await resolveWindowList(deps);
+                  if (windows) {
+                    const winNeedle = (
+                      typeof selectorObj?.["window"] === "string"
+                        ? selectorObj["window"]
+                        : typeof selectorObj?.["app"] === "string"
+                          ? selectorObj["app"]
+                          : typeof selectorObj?.["title"] === "string"
+                            ? selectorObj["title"]
+                            : ""
+                    )
+                      .trim()
+                      .toLowerCase();
+                    if (winNeedle) {
+                      const hit = windows.some(
+                        (w) =>
+                          w.title.toLowerCase().includes(winNeedle) ||
+                          (w.app ?? "").toLowerCase().includes(winNeedle),
+                      );
+                      if (hit) return { ok: true };
+                      failureReason = `PreCheck selector_present failed: OS window "${winNeedle}" not found.`;
+                      return null;
+                    }
+                  }
+                  failureReason = `PreCheck selector_present failed: no os_api verifier or matching target for "${selectorStr}".`;
+                  return null;
+                },
+              }
+            : {}),
+          ...(check.tier === "connector_mcp"
+            ? {
+                connectorMcp: async () => {
+                  if (deps.checkSelector) return verifyWithHook();
+                  const mcpTarget =
+                    typeof selectorObj?.["tool"] === "string"
+                      ? selectorObj["tool"]
+                      : typeof selectorObj?.["app"] === "string"
+                        ? selectorObj["app"]
+                        : selectorStr;
+                  if (deps.mcpBridge?.supports(mcpTarget)) {
+                    return { ok: true };
+                  }
+                  if (deps.editorLsp?.supports(mcpTarget)) {
+                    return { ok: true };
+                  }
+                  if (deps.browserDom && typeof selectorObj?.["url"] === "string") {
+                    const page = await deps.browserDom.readPage(selectorObj["url"]).catch(() => null);
+                    if (page) return { ok: true };
+                  }
+                  failureReason = `PreCheck selector_present failed: connector_mcp target "${selectorStr}" unavailable.`;
+                  return null;
+                },
+              }
+            : {}),
+          ...(check.tier === "accessibility"
+            ? {
+                accessibility: async () => {
+                  if (deps.checkSelector) return verifyWithHook();
+                  const adapter = deps.platformAdapter;
+                  const controlsFn =
+                    deps.accessibilityControls ??
+                    (adapter
+                      ? (target: { pid?: number; title?: string }, words?: string) =>
+                          adapter.accessibilityTree.controls(
+                            { pid: target.pid ?? 0, title: target.title ?? "" },
+                            words,
+                          )
+                      : null);
+                  if (!controlsFn) {
+                    failureReason = `PreCheck selector_present failed: no accessibility provider configured for "${selectorStr}".`;
+                    return null;
+                  }
+                  const queryName = (
+                    typeof selectorObj?.["name"] === "string"
+                      ? selectorObj["name"]
+                      : typeof selectorObj?.["text"] === "string"
+                        ? selectorObj["text"]
+                        : typeof check.selector === "string"
+                          ? check.selector
+                          : ""
+                  ).trim();
+                  const roleFilter = (
+                    typeof selectorObj?.["role"] === "string"
+                      ? selectorObj["role"]
+                      : typeof selectorObj?.["kind"] === "string"
+                        ? selectorObj["kind"]
+                        : ""
+                  )
+                    .trim()
+                    .toLowerCase();
+                  const winFilter = (
+                    typeof selectorObj?.["window"] === "string"
+                      ? selectorObj["window"]
+                      : typeof selectorObj?.["app"] === "string"
+                        ? selectorObj["app"]
+                        : ""
+                  )
+                    .trim()
+                    .toLowerCase();
+
+                  const windows = await resolveWindowList(deps);
+                  let targetWin: { pid?: number; title?: string } = {};
+                  if (windows) {
+                    const chosen = winFilter
+                      ? windows.find(
+                          (w) =>
+                            w.title.toLowerCase().includes(winFilter) ||
+                            (w.app ?? "").toLowerCase().includes(winFilter),
+                        )
+                      : (windows.find((w) => w.active && !w.minimized) ??
+                        windows.find((w) => !w.minimized) ??
+                        windows[0]);
+                    if (!chosen) {
+                      failureReason = `PreCheck selector_present failed: target window "${winFilter || "active"}" not found.`;
+                      return null;
+                    }
+                    targetWin = {
+                      ...(chosen.pid !== undefined ? { pid: chosen.pid } : {}),
+                      title: chosen.title,
+                    };
+                  } else if (winFilter) {
+                    targetWin = { title: winFilter };
+                  }
+
+                  const list = await controlsFn(targetWin, queryName);
+                  const needle = queryName.toLowerCase();
+                  const matched = list.controls.some((c) => {
+                    if (c.hidden) return false;
+                    const cName = (c.name ?? "").trim().toLowerCase();
+                    const cRole = "role" in c && typeof c.role === "string" ? c.role : undefined;
+                    const cKind = (cRole ?? c.kind ?? "").trim().toLowerCase();
+                    const nameOk = !needle || cName === needle || cName.includes(needle);
+                    const roleOk = !roleFilter || cKind === roleFilter;
+                    return nameOk && roleOk;
+                  });
+                  if (matched) return { ok: true };
+                  failureReason = `PreCheck selector_present failed: accessibility control "${selectorStr}" not found.`;
+                  return null;
+                },
+              }
+            : {}),
+          ...(check.tier === "screenshot"
+            ? {
+                screenshot: async () => {
+                  if (deps.checkSelector) return verifyWithHook();
+                  if (!deps.screenshotInspect) {
+                    failureReason = `PreCheck selector_present failed: no screenshotInspect handler configured for "${selectorStr}".`;
+                    return null;
+                  }
+                  const norm = normalizeCheckResult(
+                    await deps.screenshotInspect(check),
+                    `PreCheck selector_present failed: "${selectorStr}" not visible on screenshot tier.`,
+                  );
+                  if (!norm.ok) {
+                    failureReason = norm.reason;
+                    return null;
+                  }
+                  return { ok: true };
+                },
+              }
+            : {}),
+        });
+        return res.ok
+          ? { ok: true }
+          : {
+              ok: false,
+              reason:
+                failureReason ??
+                res.reason ??
+                `PreCheck selector_present failed: "${selectorStr}" missing on tier ${check.tier}.`,
+            };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `PreCheck selector_present error for "${selectorStr}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    case "window_title": {
+      try {
+        const windows = await resolveWindowList(deps);
+        if (windows === null) {
+          return {
+            ok: false,
+            reason: `PreCheck window_title "${check.includes}" failed: no window manager or getWindows provider configured.`,
+          };
+        }
+        const needle = check.includes.toLowerCase();
+        const appNeedle = check.app?.trim().toLowerCase();
+        const matched = windows.some(
+          (w) =>
+            w.title.toLowerCase().includes(needle) &&
+            (!appNeedle || (w.app ?? "").toLowerCase().includes(appNeedle)),
+        );
+        if (matched) return { ok: true };
+        return {
+          ok: false,
+          reason: `PreCheck window_title failed: no open window matching "${check.includes}"${check.app ? ` (${check.app})` : ""}.`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `PreCheck window_title error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    case "custom": {
+      if (!deps.evaluateCustomCheck) {
+        return {
+          ok: false,
+          reason: `PreCheck custom "${check.id}" failed: no evaluateCustomCheck handler configured.`,
+        };
+      }
+      try {
+        return normalizeCheckResult(
+          await deps.evaluateCustomCheck(check),
+          `PreCheck custom "${check.id}" returned false.`,
+        );
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `PreCheck custom "${check.id}" error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+  }
+}
+
+export class WorkflowRunner {
+  private readonly dataDir?: string;
+  private readonly workspaceDir: string;
+  private readonly recorder: WorkflowRecorder;
+  private readonly checkDeps: WorkflowCheckDeps;
+  private readonly policyContext: () => PolicyContext;
+  private readonly stepExecutor: WorkflowStepExecutor;
+  private readonly repairModel?: RepairModelFn;
+  private readonly approveRepair?: RepairApprovalFn;
+  private readonly endpointUrl?: string;
+  private readonly apiKey?: string;
+  private readonly model: string;
+  private readonly maxRepairAttempts: number;
+  private readonly trustedPublicKeysPem?: readonly string[];
+  private signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => Date;
+
+  constructor(options: WorkflowRunnerOptions = {}) {
+    this.dataDir = options.dataDir;
+    this.workspaceDir = options.workspaceDir ?? process.cwd();
+    this.recorder = options.recorder ?? new WorkflowRecorder({ dataDir: options.dataDir, now: options.now });
+    this.checkDeps = {
+      ...(options.semanticResolver ? { semanticResolver: options.semanticResolver } : {}),
+      ...(options.platformAdapter ? { platformAdapter: options.platformAdapter } : {}),
+      ...(options.mcpBridge ? { mcpBridge: options.mcpBridge } : {}),
+      ...(options.editorLsp ? { editorLsp: options.editorLsp } : {}),
+      ...(options.browserDom ? { browserDom: options.browserDom } : {}),
+      ...(options.pipeWire ? { pipeWire: options.pipeWire } : {}),
+      ...(options.getWindows ? { getWindows: options.getWindows } : {}),
+      ...(options.checkSelector ? { checkSelector: options.checkSelector } : {}),
+      ...(options.accessibilityControls ? { accessibilityControls: options.accessibilityControls } : {}),
+      ...(options.screenshotInspect ? { screenshotInspect: options.screenshotInspect } : {}),
+      ...(options.evaluateCustomCheck ? { evaluateCustomCheck: options.evaluateCustomCheck } : {}),
+    };
+    this.policyContext =
+      options.policyContext ??
+      (() => ({
+        workspace: this.workspaceDir,
+        home: homedir(),
+        ...(this.dataDir ? { privateDirs: [this.dataDir] } : {}),
+        windows: async () => {
+          if (this.checkDeps.getWindows) {
+            const list = await this.checkDeps.getWindows();
+            return list.map((w, idx) => ({
+              id: w.id ?? `win-${idx}`,
+              app: w.app ?? "workflow",
+              title: w.title,
+              active: w.active ?? idx === 0,
+              minimized: w.minimized ?? false,
+              pid: w.pid ?? 0,
+              fullScreen: false,
+              dialog: false,
+              x: 0,
+              y: 0,
+              width: 800,
+              height: 600,
+            }));
+          }
+          if (this.checkDeps.platformAdapter) {
+            const layout = await this.checkDeps.platformAdapter.windowManager.layout();
+            return layout.windows;
+          }
+          return [
+            {
+              id: "workflow-default-window",
+              app: "workflow",
+              title: "Workflow Target",
+              active: true,
+              minimized: false,
+              pid: 0,
+              fullScreen: false,
+              dialog: false,
+              x: 0,
+              y: 0,
+              width: 800,
+              height: 600,
+            },
+          ];
+        },
+      }));
+    this.stepExecutor =
+      options.stepExecutor ??
+      (async ({ step, renderedArgs, dryRun }) => ({
+        ok: true,
+        output: JSON.stringify({
+          stepId: step.id,
+          tier: step.tier,
+          tool: step.tool ?? step.action ?? "step",
+          args: renderedArgs,
+          dryRun,
+        }),
+      }));
+    this.repairModel = options.repairModel;
+    this.approveRepair = options.approveRepair;
+    this.endpointUrl = options.endpointUrl;
+    this.apiKey = options.apiKey;
+    this.model = options.model ?? "qwen3.5-9b";
+    this.maxRepairAttempts = Math.min(3, Math.max(1, options.maxRepairAttempts ?? 2));
+    this.trustedPublicKeysPem = options.trustedPublicKeysPem;
+    this.signingKeyPair = options.signingKeyPair;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  private async ensureSigningKeyPair(): Promise<{ publicKeyPem: string; privateKeyPem: string }> {
+    if (this.signingKeyPair) return this.signingKeyPair;
+    if (this.dataDir) {
+      const keyPath = join(this.dataDir, "workflows", ".signing-key.json");
+      try {
+        const raw = JSON.parse(await readFile(keyPath, "utf8")) as {
+          publicKeyPem?: unknown;
+          privateKeyPem?: unknown;
+        };
+        if (typeof raw.publicKeyPem === "string" && typeof raw.privateKeyPem === "string") {
+          this.signingKeyPair = { publicKeyPem: raw.publicKeyPem, privateKeyPem: raw.privateKeyPem };
+          return this.signingKeyPair;
+        }
+      } catch {
+        // generate below
+      }
+      const pair = generateKeyPairSync("ed25519", {
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      this.signingKeyPair = { publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
+      await mkdir(join(this.dataDir, "workflows"), { recursive: true, mode: 0o700 });
+      const tmp = `${keyPath}.tmp`;
+      await writeFile(tmp, JSON.stringify(this.signingKeyPair, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      await rename(tmp, keyPath);
+      return this.signingKeyPair;
+    }
+    const pair = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    this.signingKeyPair = { publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
+    return this.signingKeyPair;
+  }
+
+  private async invokeRepairModel(
+    ctx: RepairContext,
+    overrideRepairModel?: RepairModelFn,
+  ): Promise<Record<string, unknown>> {
+    const fn = overrideRepairModel ?? this.repairModel;
+    let rawResponse: unknown;
+    if (fn) {
+      rawResponse = await fn(ctx);
+    } else if (this.endpointUrl) {
+      const url = new URL("/v1/chat/completions", this.endpointUrl);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (this.apiKey) headers["Authorization"] = `Bearer ${this.apiKey}`;
+      const baseBody = {
+        model: this.model,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You repair a failed deterministic workflow step. Return ONLY a JSON object patching selector, args, preCheck, postCheck, or command. Never escalate capabilities.",
+          },
+          {
+            role: "user",
+            content: JSON.stringify({
+              workflowName: ctx.workflow.name,
+              stepIndex: ctx.stepIndex,
+              step: ctx.step,
+              failureReason: ctx.failureReason,
+              allowedCapabilities: ctx.workflow.requiredCapabilities,
+            }),
+          },
+        ],
+        temperature: 0,
+        max_tokens: 512,
+        stream: false,
+      };
+      let res = await this.fetchImpl(url.toString(), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          ...baseBody,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok && (res.status === 400 || res.status === 422)) {
+        const errBody = await res.text().catch(() => "");
+        if (
+          /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i.test(
+            errBody,
+          )
+        ) {
+          res = await this.fetchImpl(url.toString(), {
+            method: "POST",
+            headers,
+            body: JSON.stringify(baseBody),
+            signal: AbortSignal.timeout(15_000),
+          });
+        }
+      }
+      if (!res.ok) {
+        throw new Error(`Repair endpoint returned HTTP ${res.status}.`);
+      }
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: unknown } }[];
+      };
+      rawResponse = data?.choices?.[0]?.message?.content ?? "";
+    } else {
+      throw new Error("No repair model or endpoint configured.");
+    }
+
+    if (typeof rawResponse === "object" && rawResponse !== null && !Array.isArray(rawResponse)) {
+      return rawResponse as Record<string, unknown>;
+    }
+    const cleaned = sanitizeVisionOutput(String(rawResponse ?? ""));
+    const jsonBlock = cleaned.match(/\{[\s\S]*\}/)?.[0] ?? cleaned;
+    const parsed: unknown = JSON.parse(jsonBlock);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Repair response was not a JSON object.");
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private applyValidatedRepairPatch(
+    workflow: WorkflowSpec,
+    step: WorkflowStep,
+    patch: Record<string, unknown>,
+  ): WorkflowStep {
+    for (const key of Object.keys(patch)) {
+      if (FORBIDDEN_PARAM_NAMES.has(key)) {
+        throw new Error(`Repair rejected: forbidden key "${key}".`);
+      }
+    }
+    if (typeof patch["capability"] === "string") {
+      if (!workflow.requiredCapabilities.includes(patch["capability"])) {
+        throw new Error(
+          `Repair rejected: capability "${patch["capability"]}" exceeds workflow ceiling [${workflow.requiredCapabilities.join(", ")}].`,
+        );
+      }
+    }
+    if (typeof patch["tool"] === "string" && step.tool && patch["tool"] !== step.tool) {
+      throw new Error(`Repair rejected: cannot switch tool from "${step.tool}" to "${patch["tool"]}".`);
+    }
+    if (typeof patch["expectedOutputPattern"] === "string") {
+      compileSafeRegex(patch["expectedOutputPattern"], "repairPatch.expectedOutputPattern");
+    }
+
+    assertBundleClean(patch, "repairPatch");
+
+    const nextPreCheck =
+      patch["preCheck"] !== undefined
+        ? WorkflowPreCheckSchema.parse(patch["preCheck"])
+        : step.preCheck;
+    const nextPostCheck =
+      patch["postCheck"] !== undefined
+        ? WorkflowPreCheckSchema.parse(patch["postCheck"])
+        : step.postCheck;
+    if (nextPreCheck) screenWorkflowCheck("preCheck", nextPreCheck);
+    if (nextPostCheck) screenWorkflowCheck("postCheck", nextPostCheck);
+
+    let mergedArgs = step.args;
+    let argsUpdated = false;
+    if (typeof patch["args"] === "object" && patch["args"] !== null && !Array.isArray(patch["args"])) {
+      const nextArgs: Record<string, string | number | boolean> = { ...step.args };
+      for (const [k, v] of Object.entries(patch["args"] as Record<string, unknown>)) {
+        if (FORBIDDEN_PARAM_NAMES.has(k)) {
+          throw new Error(`Repair rejected: forbidden argument key "${k}".`);
+        }
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+          nextArgs[k] = v;
+        }
+      }
+      mergedArgs = nextArgs;
+      argsUpdated = true;
+    }
+    if (typeof patch["command"] === "string") {
+      if (
+        typeof patch["args"] === "object" &&
+        patch["args"] !== null &&
+        !Array.isArray(patch["args"]) &&
+        typeof (patch["args"] as Record<string, unknown>)["command"] === "string" &&
+        (patch["args"] as Record<string, unknown>)["command"] !== patch["command"]
+      ) {
+        throw new Error("Repair rejected: patched command conflicts with patched args.command.");
+      }
+      if (
+        Object.hasOwn(mergedArgs, "command") ||
+        step.tool === TOOLS.runCommand ||
+        step.tool === TOOLS.startMission
+      ) {
+        mergedArgs = { ...mergedArgs, command: patch["command"] };
+        argsUpdated = true;
+      }
+    }
+
+    const merged = {
+      ...step,
+      ...(patch["selector"] !== undefined ? { selector: patch["selector"] } : {}),
+      ...(typeof patch["command"] === "string" ? { command: patch["command"] } : {}),
+      ...(typeof patch["action"] === "string" ? { action: patch["action"] } : {}),
+      ...(typeof patch["tier"] === "string" ? { tier: patch["tier"] } : {}),
+      ...(typeof patch["expectedOutputPattern"] === "string"
+        ? { expectedOutputPattern: patch["expectedOutputPattern"] }
+        : {}),
+      ...(typeof patch["capability"] === "string" ? { capability: patch["capability"] } : {}),
+      ...(argsUpdated ? { args: mergedArgs } : {}),
+      ...(nextPreCheck ? { preCheck: nextPreCheck } : {}),
+      ...(nextPostCheck ? { postCheck: nextPostCheck } : {}),
+    };
+    return WorkflowStepSchema.parse(merged);
+  }
+
+  private async runSingleStep(
+    workflow: WorkflowSpec,
+    step: WorkflowStep,
+    _index: number,
+    params: Readonly<Record<string, unknown>>,
+    options: ExecuteWorkflowOptions,
+    repairApprovalContext?: { originalStep: WorkflowStep },
+  ): Promise<{ ok: boolean; output?: string; reason?: string }> {
+    const renderedArgs = validateAndSubstituteArgs(step, params);
+    const renderedAction = step.action
+      ? substituteTemplateString(step.action, step.id, params)
+      : undefined;
+    const renderedCommand = step.command
+      ? substituteTemplateString(step.command, step.id, params)
+      : undefined;
+    const policy = this.policyContext();
+    if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
+      const stepPaths = extractPolicyRequestPaths([
+        renderedArgs,
+        renderedCommand ? { command: renderedCommand } : undefined,
+        renderedAction ? { action: renderedAction } : undefined,
+        step.selector !== undefined ? { selector: step.selector } : undefined,
+        step.preCheck,
+        step.postCheck,
+      ]);
+      if (
+        stepPaths.length > 0 &&
+        !arePathsAllowedByGlobs(stepPaths, options.enforcedPathGlobs, {
+          home: options.enforcedHome ?? policy.home,
+          workspace: options.enforcedWorkspace ?? policy.workspace ?? this.workspaceDir,
+        })
+      ) {
+        return {
+          ok: false,
+          reason: `Permission gate blocked step "${step.id}": CapabilityGrant pathGlobs do not permit step paths.`,
+        };
+      }
+    }
+    if (step.preCheck) {
+      const checkRes = await evaluateCheck(step.preCheck, this.checkDeps);
+      if (!checkRes.ok) {
+        return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
+      }
+    }
+
+    const verdictDenied = async (verdict: Verdict): Promise<string | null> => {
+      const decision: string = verdict.decision;
+      if (decision === "blocked") {
+        return "reason" in verdict ? verdict.reason : "blocked";
+      }
+      if (verdict.decision === "ask") {
+        if (repairApprovalContext) {
+          const approveFn = options.approveRepair ?? this.approveRepair;
+          if (!approveFn) {
+            return verdict.reason;
+          }
+          const approved = await approveFn({
+            workflow,
+            originalStep: repairApprovalContext.originalStep,
+            patchedStep: step,
+            verdict,
+          });
+          if (!approved) {
+            return verdict.reason;
+          }
+          return null;
+        }
+        if (!options.callerApproved) {
+          return verdict.reason;
+        }
+      }
+      return null;
+    };
+
+    const argAction =
+      typeof renderedArgs["action"] === "string" && renderedArgs["action"].length > 0
+        ? renderedArgs["action"]
+        : undefined;
+
+    if (step.tool) {
+      const isExtTool = step.tool.startsWith("mcp:") || step.tool.startsWith("plugin:");
+      if (!isExtTool && renderedAction !== undefined) {
+        if (!argAction) {
+          const verdict = await toolVerdict(
+            step.tool,
+            { ...renderedArgs, action: renderedAction },
+            policy,
+          );
+          const deniedReason = await verdictDenied(verdict);
+          if (deniedReason !== null) {
+            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+          }
+        } else {
+          const verdict = await toolVerdict(step.tool, renderedArgs, policy);
+          const deniedReason = await verdictDenied(verdict);
+          if (deniedReason !== null) {
+            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+          }
+          if (argAction !== renderedAction) {
+            const actionVerdict = await toolVerdict(
+              step.tool,
+              { ...renderedArgs, action: renderedAction },
+              policy,
+            );
+            const actionDenied = await verdictDenied(actionVerdict);
+            if (actionDenied !== null) {
+              return {
+                ok: false,
+                reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
+              };
+            }
+          }
+        }
+      } else {
+        const verdict = await toolVerdict(step.tool, renderedArgs, policy);
+        const deniedReason = await verdictDenied(verdict);
+        if (deniedReason !== null) {
+          return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+        }
+      }
+    }
+
+    if (step.tool !== TOOLS.operate) {
+      if (renderedAction && OPERATE_ACTION_SET.has(renderedAction)) {
+        const actionVerdict = await toolVerdict(
+          TOOLS.operate,
+          { ...renderedArgs, action: renderedAction },
+          policy,
+        );
+        const actionDenied = await verdictDenied(actionVerdict);
+        if (actionDenied !== null) {
+          return {
+            ok: false,
+            reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
+          };
+        }
+      }
+      if (!step.tool?.startsWith("mcp:") && !step.tool?.startsWith("plugin:")) {
+        if (argAction && argAction !== renderedAction && OPERATE_ACTION_SET.has(argAction)) {
+          const argVerdict = await toolVerdict(TOOLS.operate, renderedArgs, policy);
+          const argDenied = await verdictDenied(argVerdict);
+          if (argDenied !== null) {
+            return {
+              ok: false,
+              reason: `Permission gate blocked step "${step.id}": ${argDenied}`,
+            };
+          }
+        }
+      }
+    }
+
+    if (renderedCommand && renderedCommand.trim().length > 0) {
+      const cmdVerdict = await toolVerdict(
+        TOOLS.runCommand,
+        { command: renderedCommand },
+        policy,
+      );
+      const cmdDenied = await verdictDenied(cmdVerdict);
+      if (cmdDenied !== null) {
+        return { ok: false, reason: `Permission gate blocked step "${step.id}": ${cmdDenied}` };
+      }
+    }
+    const isCommandOrExtTool =
+      step.tool === TOOLS.runCommand ||
+      step.tool === TOOLS.startMission ||
+      (step.tool === TOOLS.remote && renderedArgs["action"] === "run") ||
+      Boolean(step.tool?.startsWith("mcp:")) ||
+      Boolean(step.tool?.startsWith("plugin:"));
+    if (!isCommandOrExtTool) {
+      const argCommand =
+        typeof renderedArgs["command"] === "string" && renderedArgs["command"].trim().length > 0
+          ? renderedArgs["command"]
+          : undefined;
+      if (argCommand && argCommand !== renderedCommand) {
+        const argCmdVerdict = await toolVerdict(
+          TOOLS.runCommand,
+          { command: argCommand },
+          policy,
+        );
+        const argCmdDenied = await verdictDenied(argCmdVerdict);
+        if (argCmdDenied !== null) {
+          return {
+            ok: false,
+            reason: `Permission gate blocked step "${step.id}": ${argCmdDenied}`,
+          };
+        }
+      }
+    }
+
+    const execRes = await (this.stepExecutor)({
+      workflow,
+      step,
+      renderedArgs,
+      params,
+      dryRun: Boolean(options.dryRun),
+    });
+    if (!execRes.ok) {
+      return { ok: false, reason: execRes.error ?? `Step "${step.id}" failed.` };
+    }
+
+    if (step.expectedOutputPattern) {
+      let re: RegExp;
+      try {
+        re = compileSafeRegex(step.expectedOutputPattern, `step "${step.id}" expectedOutputPattern`);
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (!re.test(execRes.output ?? "")) {
+        return {
+          ok: false,
+          reason: `Step "${step.id}" output did not match expectedOutputPattern "${step.expectedOutputPattern}".`,
+        };
+      }
+    }
+
+    if (step.postCheck) {
+      const postRes = await evaluateCheck(step.postCheck, this.checkDeps);
+      if (!postRes.ok) {
+        return { ok: false, reason: postRes.reason ?? "PostCheck failed." };
+      }
+    }
+
+    return { ok: true, output: execRes.output };
+  }
+
+  async getWorkflow(workflowId: string): Promise<WorkflowSpec | null> {
+    return this.recorder.load(workflowId);
+  }
+
+  async execute(
+    workflowOrId: WorkflowSpec | Record<string, unknown> | string,
+    params: Readonly<Record<string, unknown>> = {},
+    options: ExecuteWorkflowOptions = {},
+  ): Promise<WorkflowExecutionResult> {
+    let loaded: WorkflowSpec | null;
+    if (typeof workflowOrId === "string") {
+      loaded = await this.recorder.load(workflowOrId);
+      if (!loaded) {
+        return {
+          ok: false,
+          workflowId: workflowOrId,
+          version: 0,
+          llmCalls: 0,
+          repaired: false,
+          stepResults: [],
+          reason: `Workflow "${workflowOrId}" not found.`,
+        };
+      }
+    } else {
+      const rawStatus = (workflowOrId as { status?: unknown })?.status;
+      if (
+        rawStatus === "revoked" ||
+        rawStatus === "needs_recalibration" ||
+        rawStatus === "proposed"
+      ) {
+        throw new Error(`Workflow is in non-executable status "${String(rawStatus)}".`);
+      }
+      loaded = WorkflowSpecSchema.parse(workflowOrId);
+    }
+
+    if (loaded.status !== "active") {
+      throw new Error(`Workflow "${loaded.id}" is "${loaded.status}" and cannot execute.`);
+    }
+    validateWorkflowParams(loaded, params);
+
+    let activeWorkflow = structuredClone(loaded);
+    let llmCalls = 0;
+    let repairedAny = false;
+    const stepResults: WorkflowStepExecutionResult[] = [];
+    const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
+    const maxAttempts = Math.min(
+      3,
+      Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),
+    );
+
+    for (let idx = 0; idx < activeWorkflow.steps.length; idx += 1) {
+      const step = activeWorkflow.steps[idx];
+      if (!step) continue;
+
+      const firstTry = await this.runSingleStep(activeWorkflow, step, idx, params, options);
+      if (firstTry.ok) {
+        stepResults.push({
+          stepId: step.id,
+          index: idx,
+          ok: true,
+          repaired: false,
+          ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
+        });
+        continue;
+      }
+
+      if (!hasRepair) {
+        stepResults.push({
+          stepId: step.id,
+          index: idx,
+          ok: false,
+          repaired: false,
+          reason: firstTry.reason,
+        });
+        return {
+          ok: false,
+          workflowId: activeWorkflow.id,
+          version: activeWorkflow.version,
+          llmCalls,
+          repaired: repairedAny,
+          stepResults,
+          workflow: activeWorkflow,
+          reason: firstTry.reason,
+        };
+      }
+
+      let lastFailure = firstTry.reason ?? "Step check failed.";
+      let stepRepaired = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        llmCalls += 1;
+        try {
+          const patch = await this.invokeRepairModel(
+            {
+              workflow: activeWorkflow,
+              stepIndex: idx,
+              step,
+              failureReason: lastFailure,
+              attempt,
+            },
+            options.repairModel,
+          );
+          const patchedStep = this.applyValidatedRepairPatch(activeWorkflow, step, patch);
+          const recheck = await this.runSingleStep(
+            activeWorkflow,
+            patchedStep,
+            idx,
+            params,
+            { ...options, callerApproved: false },
+            { originalStep: step },
+          );
+          if (recheck.ok) {
+            const nowIso = this.now().toISOString();
+            const nextSteps = activeWorkflow.steps.map((s, sIdx) =>
+              sIdx === idx ? patchedStep : s,
+            );
+            const nextPreChecks = nextSteps
+              .map((s) => s.preCheck)
+              .filter((c): c is WorkflowPreCheck => c !== undefined);
+            const nextVersion = activeWorkflow.version + 1;
+            const digest = computeWorkflowDigest({
+              preChecks: nextPreChecks,
+              steps: nextSteps,
+              paramsSchema: activeWorkflow.paramsSchema,
+              requiredCapabilities: activeWorkflow.requiredCapabilities,
+            });
+            activeWorkflow = {
+              ...activeWorkflow,
+              version: nextVersion,
+              steps: nextSteps,
+              preChecks: nextPreChecks,
+              updatedAt: nowIso,
+              revisions: [
+                ...activeWorkflow.revisions,
+                {
+                  version: nextVersion,
+                  createdAt: nowIso,
+                  digest,
+                  reason: `Repaired step ${idx + 1} (${step.id}): ${lastFailure}`.slice(0, 240),
+                  createdBy: "repair",
+                  preChecks: structuredClone(nextPreChecks),
+                  steps: structuredClone(nextSteps),
+                  requiredCapabilities: [...activeWorkflow.requiredCapabilities],
+                },
+              ],
+            };
+            if (this.dataDir) {
+              await this.recorder.save(activeWorkflow);
+            }
+            repairedAny = true;
+            stepRepaired = true;
+            stepResults.push({
+              stepId: patchedStep.id,
+              index: idx,
+              ok: true,
+              repaired: true,
+              ...(recheck.output !== undefined ? { output: recheck.output } : {}),
+            });
+            break;
+          }
+          lastFailure = recheck.reason ?? "Patched step failed verification.";
+        } catch (err) {
+          lastFailure = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (!stepRepaired) {
+        stepResults.push({
+          stepId: step.id,
+          index: idx,
+          ok: false,
+          repaired: false,
+          reason: lastFailure,
+        });
+        return {
+          ok: false,
+          workflowId: activeWorkflow.id,
+          version: activeWorkflow.version,
+          llmCalls,
+          repaired: repairedAny,
+          stepResults,
+          workflow: activeWorkflow,
+          reason: lastFailure,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      workflowId: activeWorkflow.id,
+      version: activeWorkflow.version,
+      llmCalls,
+      repaired: repairedAny,
+      stepResults,
+      workflow: activeWorkflow,
+    };
+  }
+
+  async diff(
+    workflowId: string,
+    fromVersion: number,
+    toVersion: number,
+  ): Promise<WorkflowDiffResult> {
+    const workflow = await this.recorder.load(workflowId);
+    if (!workflow) {
+      throw new Error(`Unknown workflow "${workflowId}".`);
+    }
+    const revA = workflow.revisions.find((r) => r.version === fromVersion);
+    const revB = workflow.revisions.find((r) => r.version === toVersion);
+    if (!revA || !revB) {
+      throw new Error(
+        `Missing revision(s) for workflow "${workflowId}": requested v${fromVersion} -> v${toVersion}.`,
+      );
+    }
+    return diffWorkflows(revA, revB);
+  }
+
+  private async assertNoSymlinkPath(
+    targetPath: string,
+    rawLabel: string,
+    op: "export" | "import",
+  ): Promise<void> {
+    const leafStat = await lstat(targetPath).catch(() => null);
+    if (leafStat?.isSymbolicLink()) {
+      throw new Error(`Refused symlink workflow ${op} path "${rawLabel}".`);
+    }
+    const parentDir = dirname(targetPath);
+    const wsNorm = resolve(this.workspaceDir);
+    const relFromWs = relative(wsNorm, parentDir);
+    const insideWs =
+      relFromWs === "" || (!relFromWs.startsWith("..") && !isAbsolute(relFromWs));
+    let checkBase: string;
+    let checkRel: string;
+    if (insideWs) {
+      checkBase = wsNorm;
+      checkRel = relFromWs;
+    } else {
+      checkBase = parse(parentDir).root;
+      checkRel = relative(checkBase, parentDir);
+    }
+    if (checkRel && checkRel !== ".") {
+      let cur = checkBase;
+      for (const part of checkRel.split(/[/\\]/).filter(Boolean)) {
+        if (part === ".") continue;
+        cur = join(cur, part);
+        const partStat = await lstat(cur).catch(() => null);
+        if (partStat?.isSymbolicLink() && !(await isDarwinRootSystemSymlink(cur))) {
+          throw new Error(`Refused symlink ancestor in workflow ${op} path "${rawLabel}".`);
+        }
+      }
+    }
+  }
+
+  async exportWorkflow(workflowId: string, outputPath?: string): Promise<string> {
+    const workflow = await this.recorder.load(workflowId);
+    if (!workflow) {
+      throw new Error(`Unknown workflow "${workflowId}".`);
+    }
+    const cleanWorkflow = scrubValueForExport(workflow) as Record<string, unknown>;
+    const digestSha256 = formatSegmentedSha256(sha256Hex(cleanWorkflow));
+    const exportedAt = this.now().toISOString();
+    const { publicKeyPem, privateKeyPem } = await this.ensureSigningKeyPair();
+    const signedPayload = canonicalBytes({
+      schema: "astra.workflow.v1",
+      exportedAt,
+      workflow: cleanWorkflow,
+      digestSha256,
+    });
+    const signature = sign(null, signedPayload, privateKeyPem).toString("base64");
+    const bundle: AstraWorkflowBundle = {
+      schema: "astra.workflow.v1",
+      exportedAt,
+      workflow: cleanWorkflow,
+      digestSha256,
+      signerPublicKeyPem: publicKeyPem,
+      signature,
+    };
+    const json = JSON.stringify(bundle, null, 2);
+    if (outputPath) {
+      const targetPath = isAbsolute(outputPath)
+        ? resolve(outputPath)
+        : resolve(this.workspaceDir, outputPath);
+      await this.assertNoSymlinkPath(targetPath, outputPath, "export");
+      await mkdir(dirname(targetPath), { recursive: true });
+      const flags =
+        fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_TRUNC |
+        (fsConstants.O_NOFOLLOW ?? 0);
+      const fh = await open(targetPath, flags, 0o600);
+      try {
+        await fh.writeFile(json, { encoding: "utf8" });
+        await fh.chmod(0o600).catch(() => undefined);
+      } finally {
+        await fh.close();
+      }
+    }
+    return json;
+  }
+
+  async importWorkflow(rawOrPath: string): Promise<WorkflowSpec> {
+    const trimmed = rawOrPath.trim();
+    let rawJson: string;
+    if (trimmed.startsWith("{")) {
+      rawJson = trimmed;
+    } else {
+      const targetPath = isAbsolute(trimmed)
+        ? resolve(trimmed)
+        : resolve(this.workspaceDir, trimmed);
+      await this.assertNoSymlinkPath(targetPath, trimmed, "import");
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      const fh = await open(targetPath, flags);
+      try {
+        rawJson = await fh.readFile({ encoding: "utf8" });
+      } finally {
+        await fh.close();
+      }
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawJson);
+    } catch {
+      throw new Error("Corrupted JSON in .astraworkflow.json bundle.");
+    }
+
+    const bundle = AstraWorkflowBundleSchema.parse(parsedJson);
+    assertBundleClean(bundle.workflow, "workflow");
+
+    const actualDigest = sha256Hex(bundle.workflow);
+    const expectedBuf = Buffer.from(normalizeDigestHex(bundle.digestSha256), "hex");
+    const actualBuf = Buffer.from(actualDigest, "hex");
+    if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+      throw new Error("Workflow bundle SHA-256 digest mismatch.");
+    }
+
+    const signedPayload = canonicalBytes({
+      schema: bundle.schema,
+      exportedAt: bundle.exportedAt,
+      workflow: bundle.workflow,
+      digestSha256: bundle.digestSha256,
+    });
+    const sigBytes = Buffer.from(bundle.signature, "base64");
+    const candidateKeys =
+      this.trustedPublicKeysPem && this.trustedPublicKeysPem.length > 0
+        ? this.trustedPublicKeysPem
+        : [bundle.signerPublicKeyPem];
+    const sigOk = candidateKeys.some((pub) => {
+      try {
+        return verify(null, signedPayload, pub, sigBytes);
+      } catch {
+        return false;
+      }
+    });
+    if (!sigOk) {
+      throw new Error("Workflow bundle Ed25519 signature verification failed.");
+    }
+
+    const hasTrustedKeyRing = Boolean(
+      this.trustedPublicKeysPem && this.trustedPublicKeysPem.length > 0,
+    );
+    const restoredWorkflow = restoreImportedDigests(bundle.workflow) as Record<string, unknown>;
+    const importedStatus =
+      restoredWorkflow["status"] === "revoked"
+        ? "revoked"
+        : hasTrustedKeyRing
+          ? restoredWorkflow["status"]
+          : "proposed";
+    const validatedSpec = WorkflowSpecSchema.parse({
+      ...restoredWorkflow,
+      status: importedStatus,
+      imported: true,
+      provenanceClass: "imported",
+      signature: bundle.signature,
+    });
+    if (this.dataDir) {
+      await this.recorder.save(validatedSpec);
+    }
+    return validatedSpec;
+  }
+
+  async ratifyWorkflow(workflowId: string): Promise<WorkflowSpec> {
+    const existing = await this.recorder.load(workflowId);
+    if (!existing) {
+      throw new Error(`Unknown workflow "${workflowId}".`);
+    }
+    if (existing.status === "revoked") {
+      throw new Error(`Workflow "${workflowId}" is revoked and cannot be ratified.`);
+    }
+    assertBundleClean(existing, "workflow");
+    const updated: WorkflowSpec = {
+      ...existing,
+      status: "active",
+      updatedAt: this.now().toISOString(),
+    };
+    await this.recorder.save(updated);
+    return updated;
+  }
+}
+
+export interface WorkspaceWorkflowSubsystemDeps {
+  workspaces?: IsolatedWorkspaceManager;
+  agentQueue?: AgentQueueManager;
+  recorder?: WorkflowRecorder;
+  runner?: WorkflowRunner;
+}
+
+const IdParamSchema = z.object({ id: z.string().min(1) });
+const WorkflowIdParamSchema = z.object({
+  workflowId: z.string().min(1).optional(),
+  id: z.string().min(1).optional(),
+});
+const WorkspaceCreateParamsSchema = z.object({
+  id: z.string().min(1).optional(),
+  name: z.string().min(1).optional(),
+  backend: z.string().min(1).optional(),
+  width: z.number().finite().optional(),
+  height: z.number().finite().optional(),
+  mounts: z.array(z.union([z.string().min(1), WorkspaceMountSpecSchema])).optional(),
+  appCommand: z.string().min(1).optional(),
+  appArgs: z.array(z.string()).optional(),
+});
+
+function requireStringId(params: Record<string, unknown>): string {
+  const raw = params["id"] ?? params["workflowId"];
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("Missing required id parameter.");
+  }
+  return raw.trim();
+}
+
+/**
+ * Registers the headless M4 `"workspace-workflow"` subsystem on `AstraDaemon` via
+ * `daemon.registerSubsystem(...)`, exposing `workspace.*`, `queue.*`, and `workflow.*` RPCs.
+ */
+export function registerWorkspaceWorkflowSubsystem(
+  daemon: AstraDaemon,
+  deps: WorkspaceWorkflowSubsystemDeps = {},
+): void {
+  let workspaces = deps.workspaces ?? null;
+  let agentQueue = deps.agentQueue ?? null;
+  let recorder = deps.recorder ?? null;
+  let runner = deps.runner ?? null;
+
+  const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
+    const dataDir = ctx?.dataDir ?? process.cwd();
+    const workspaceDir = ctx?.workspaceDir ?? process.cwd();
+      if (!workspaces) {
+      workspaces = new IsolatedWorkspaceManager({
+        runtimeDir: join(dataDir, "workspaces"),
+        workspaceDir,
+        dataDir,
+      });
+    }
+    if (!agentQueue) {
+      agentQueue = new AgentQueueManager({
+        maxConcurrency: 3,
+        workspaceManager: workspaces,
+      });
+    }
+    if (!recorder) {
+      recorder = new WorkflowRecorder({ dataDir });
+    }
+    if (!runner) {
+      runner = new WorkflowRunner({ dataDir, workspaceDir, recorder });
+    }
+    return { workspaces, agentQueue, recorder, runner };
+  };
+
+  daemon.registerSubsystem("workspace-workflow", {
+    start: async (ctx) => {
+      const ready = ensureReady(ctx);
+      setDefaultWorkspaceWorkflowRuntime({
+        workspaces: ready.workspaces,
+        agentQueue: ready.agentQueue,
+        workflows: {
+          list: async () =>
+            (await ready.recorder.list()).map((w) => ({
+              id: w.id,
+              slug: w.slug,
+              name: w.name,
+              version: w.version,
+              status: w.status,
+              mode: w.mode,
+              stepCount: w.steps.length,
+              updatedAt: w.updatedAt,
+            })),
+          listSync: () =>
+            ready.recorder.listSync().map((w) => ({
+              id: w.id,
+              slug: w.slug,
+              name: w.name,
+              version: w.version,
+              status: w.status,
+              mode: w.mode,
+              stepCount: w.steps.length,
+              updatedAt: w.updatedAt,
+            })),
+          run: (workflowId, params) => ready.runner.execute(workflowId, params ?? {}),
+          diff: (workflowId, fromVersion, toVersion) =>
+            ready.runner.diff(workflowId, fromVersion, toVersion),
+          exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
+          importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
+        },
+      });
+    },
+    stop: async () => {
+      setDefaultWorkspaceWorkflowRuntime(null);
+      await agentQueue?.dispose();
+      await workspaces?.dispose();
+    },
+    health: async () => {
+      const wsCount = workspaces ? (await workspaces.list()).length : 0;
+      const jobs = agentQueue ? await agentQueue.list() : [];
+      return {
+        ok: true,
+        detail: `workspaces=${wsCount}, queue=${jobs.length}`,
+      };
+    },
+    rpcHandlers: {
+      "workspace.list": async () => {
+        const { workspaces: ws } = ensureReady();
+        return { workspaces: await ws.list() };
+      },
+      "workspace.create": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const parsed = WorkspaceCreateParamsSchema.parse(params ?? {});
+        return ws.create(parsed);
+      },
+      "workspace.watch": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return ws.watch(id);
+      },
+      "workspace.takeover": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return ws.takeover(id);
+      },
+      "workspace.handback": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return ws.handback(id);
+      },
+      "workspace.frame": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return ws.captureFrame(id);
+      },
+      "workspace.input": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const id = requireStringId(params);
+        const parsedEvent = WorkspaceInputEventSchema.parse(params["event"]);
+        if (parsedEvent.source === "agent") {
+          throw new Error('workspace.input RPC does not allow source "agent".');
+        }
+        await ws.sendInput(id, { ...parsedEvent, source: "user" });
+        return { ok: true };
+      },
+      "workspace.stop": async (params) => {
+        const { workspaces: ws } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return ws.stop(id);
+      },
+      "queue.list": async () => {
+        const { agentQueue: q } = ensureReady();
+        return { jobs: await q.list() };
+      },
+      "queue.enqueue": async (params) => {
+        const { agentQueue: q } = ensureReady();
+        return q.enqueue({
+          ...(typeof params["id"] === "string" ? { id: params["id"] } : {}),
+          title: String(params["title"] ?? ""),
+          ...(typeof params["task"] === "string" ? { task: params["task"] } : {}),
+          ...(typeof params["priority"] === "number" ? { priority: params["priority"] } : {}),
+          ...(typeof params["workspaceId"] === "string"
+            ? { workspaceId: params["workspaceId"] }
+            : {}),
+          ...(typeof params["workflowId"] === "string"
+            ? { workflowId: params["workflowId"] }
+            : {}),
+        });
+      },
+      "queue.pause": async (params) => {
+        const { agentQueue: q } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return q.pause(id);
+      },
+      "queue.resume": async (params) => {
+        const { agentQueue: q } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return q.resume(id);
+      },
+      "queue.cancel": async (params) => {
+        const { agentQueue: q } = ensureReady();
+        const { id } = IdParamSchema.parse(params);
+        return q.cancel(id);
+      },
+      "workflow.list": async () => {
+        const { recorder: rec } = ensureReady();
+        return { workflows: await rec.list() };
+      },
+      "workflow.recordStart": async (params) => {
+        const { recorder: rec } = ensureReady();
+        await rec.startRecording(params as StartRecordingOptions);
+        return { ok: true };
+      },
+      "workflow.recordStep": async (params) => {
+        const { recorder: rec } = ensureReady();
+        await rec.recordStep(params as RecordStepInput);
+        return { ok: true };
+      },
+      "workflow.recordStop": async () => {
+        const { recorder: rec } = ensureReady();
+        const spec = await rec.stopRecording();
+        await rec.save(spec);
+        return spec;
+      },
+      "workflow.run": async (params) => {
+        const { runner: r } = ensureReady();
+        const parsed = WorkflowIdParamSchema.parse(params);
+        const wfId = parsed.workflowId ?? parsed.id;
+        if (!wfId) throw new Error("Missing workflowId.");
+        const wfParams =
+          typeof params["params"] === "object" && params["params"] !== null
+            ? (params["params"] as Record<string, unknown>)
+            : {};
+        return r.execute(wfId, wfParams);
+      },
+      "workflow.diff": async (params) => {
+        const { runner: r } = ensureReady();
+        const wfId = requireStringId(params);
+        const fromVersion = Number(params["fromVersion"] ?? 1);
+        const toVersion = Number(params["toVersion"] ?? 2);
+        return r.diff(wfId, fromVersion, toVersion);
+      },
+      "workflow.export": async (params) => {
+        const { runner: r } = ensureReady();
+        const wfId = requireStringId(params);
+        const outPath = typeof params["outputPath"] === "string" ? params["outputPath"] : undefined;
+        const bundleJson = await r.exportWorkflow(wfId, outPath);
+        return { workflowId: wfId, bundleJson, bundle: JSON.parse(bundleJson) as unknown };
+      },
+      "workflow.import": async (params) => {
+        const { runner: r } = ensureReady();
+        const rawOrPath = String(params["rawOrPath"] ?? params["bundle"] ?? params["path"] ?? "");
+        if (!rawOrPath.trim()) throw new Error("Missing workflow bundle or path.");
+        return r.importWorkflow(rawOrPath);
+      },
+    },
+  });
+}

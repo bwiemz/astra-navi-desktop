@@ -3,7 +3,7 @@
 class MicCapture extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.block = new Float32Array(2048);
+    this.block = new Float32Array(512);
     this.filled = 0;
   }
 

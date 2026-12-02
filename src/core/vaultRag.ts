@@ -5,6 +5,7 @@ import { extname, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { inflateRawSync, inflateSync } from "node:zlib";
 import type { Embedder } from "./embedder.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { isInside, isPrivatePath } from "./riskRules.ts";
 
@@ -400,6 +401,7 @@ export class VaultRagIndex {
   private readonly policyContext: PolicyContext;
   private readonly embedder: Embedder | null;
   private readonly maxFileBytes: number;
+  private exclusionPolicy: ExclusionPolicy | null;
 
   private readonly fileHashes = new Map<string, string>();
   private readonly fileChunks = new Map<string, VaultChunk[]>();
@@ -409,6 +411,7 @@ export class VaultRagIndex {
     policyContext?: PolicyContext;
     embedder?: Embedder | null;
     maxFileBytes?: number;
+    exclusionPolicy?: ExclusionPolicy;
   }) {
     if (options.approvedRoots.length === 0) {
       throw new Error("VaultRagIndex requires at least one approved root directory.");
@@ -422,6 +425,11 @@ export class VaultRagIndex {
     this.policyContext = options.policyContext ?? { workspace: defaultRoot };
     this.embedder = options.embedder ?? null;
     this.maxFileBytes = options.maxFileBytes ?? 512 * 1024;
+    this.exclusionPolicy = options.exclusionPolicy ?? null;
+  }
+
+  setExclusionPolicy(policy: ExclusionPolicy | null): void {
+    this.exclusionPolicy = policy;
   }
 
   /** Returns true only when `candidatePath` sits inside an approved root and passes privacy/symlink gates. */
@@ -433,6 +441,9 @@ export class VaultRagIndex {
     }
     if (isPrivatePath(resolved, this.policyContext)) {
       return { ok: false, reason: `Refused private path "${candidatePath}".` };
+    }
+    if (this.exclusionPolicy?.isExcluded({ path: resolved })) {
+      return { ok: false, reason: `Path "${candidatePath}" is excluded by ExclusionPolicy.` };
     }
     const inLogicalRootIdx = this.approvedRoots.findIndex((r) => isInside(resolved, r));
     if (inLogicalRootIdx === -1) {
@@ -453,6 +464,9 @@ export class VaultRagIndex {
     }
     if (isPrivatePath(realTarget, this.policyContext)) {
       return { ok: false, reason: `Symlink target "${realTarget}" is private.` };
+    }
+    if (this.exclusionPolicy?.isExcluded({ path: realTarget })) {
+      return { ok: false, reason: `Symlink target "${realTarget}" is excluded by ExclusionPolicy.` };
     }
     const matchingRoot = this.realRoots.find((rr) => isInside(realTarget, rr));
     if (!matchingRoot) {
@@ -578,13 +592,15 @@ export class VaultRagIndex {
   }
 
   /** Hybrid BM25 + cosine search returning strictly untrusted (`outsideText: true`) passages. */
-  async search(query: string, limit = 5): Promise<VaultSearchHit[]> {
+  async search(query: string, limit = 5, exclusionOverride?: ExclusionPolicy): Promise<VaultSearchHit[]> {
     const cleanQuery = query.trim();
     if (!cleanQuery) return [];
     const safeLimit = Math.max(1, Math.min(20, Math.round(limit)));
     const qTokens = tokenizeBm25(cleanQuery);
+    const activeExclusion = exclusionOverride ?? this.exclusionPolicy;
     const allChunks: VaultChunk[] = [];
-    for (const list of this.fileChunks.values()) {
+    for (const [filePath, list] of this.fileChunks.entries()) {
+      if (activeExclusion?.isExcluded({ path: filePath })) continue;
       allChunks.push(...list);
     }
     if (allChunks.length === 0) return [];

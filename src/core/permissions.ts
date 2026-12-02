@@ -1,5 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import type { CapabilityGrantStore } from "./capabilityGrants.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { operateVerdict } from "./operateRules.ts";
@@ -14,9 +16,12 @@ import {
   type MissionWakeTrigger,
 } from "./missionPlan.ts";
 import {
+  type ActionPreview,
   BROAD_REASON,
+  buildActionPreview,
   canonical,
   classifyCommand,
+  classifyToolSequenceRole,
   type CommandRisk,
   hasShellExpansion,
   isInside,
@@ -27,7 +32,7 @@ import {
   type ToolSequenceGuard,
   WEB_REASON,
 } from "./riskRules.ts";
-import { isReadOnlyCommand } from "./shell.ts";
+import { isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
   type RuleAuditFinding,
@@ -45,6 +50,10 @@ import {
 
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
+  type ActionBlastRadius,
+  type ActionPreview,
+  type ActionPreviewType,
+  buildActionPreview,
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
@@ -52,6 +61,7 @@ export {
   isBroadPath,
   isPlainWebAddress,
   isPrivateIpv4,
+  isPrivatePath,
   isPublicIp,
   isSensitivePath,
   type ToolSequenceClassification,
@@ -73,7 +83,7 @@ export {
  * - "ask": the user is shown exactly what would happen and decides.
  */
 export type Verdict =
-  | { decision: "allow" }
+  | { decision: "allow"; matchedGrantId?: string }
   | {
       decision: "ask";
       sensitive: boolean;
@@ -84,6 +94,8 @@ export type Verdict =
       rememberable?: boolean;
       /** Command classification when originating from run_command / start_mission. */
       commandRisk?: CommandRisk;
+      /** Structured preview of reversibility, targets, and blast radius (F6.4). */
+      actionPreview?: ActionPreview;
     };
 
 export interface PolicyContext {
@@ -164,6 +176,10 @@ export interface PolicyContext {
   pluginPolicy?(toolName: string, input: unknown): Verdict;
   /** Optional policy hook evaluated for native MCP `mcp:<server>.<tool>` calls. */
   mcpPolicy?(toolName: string, input: unknown): Verdict;
+  /** Active task identifier used to evaluate task-scoped CapabilityGrants (F6.1). */
+  taskId?: string;
+  /** Optional CapabilityGrantStore evaluated strictly after hard blocks and taint latches (F6.1). */
+  capabilityGrants?: CapabilityGrantStore;
 }
 
 // ---------- the verdict ----------
@@ -180,6 +196,7 @@ export interface RequestSummary {
   note: string | null;
   diff?: string | null;
   rawCommand?: string | null;
+  actionPreview?: ActionPreview;
 }
 
 /** The most text she may put on the clipboard: all of it has to fit in the question the user is shown. */
@@ -219,6 +236,7 @@ export const TOOLS = {
   operate: "operate",
   listenToPc: "listen_to_pc",
   phone: "phone",
+  borrowPhoneCamera: "borrow_phone_camera",
   remote: "remote",
   keepWatch: "keep_watch",
   notifications: "notifications",
@@ -473,7 +491,333 @@ function visualTaintReason(context: PolicyContext, actionDesc: string): string {
   return `${VISUAL_TAINT_REASON_BASE}${src} Confirm before ${actionDesc}.`;
 }
 
+const DECK_LOG_PROTECTED_REASON =
+  "This file is her Deck Log, which she normally only adds single lines to.";
+const AWAY_DEVICE_REASON = "This was asked for from another device, not at this PC.";
+
+const PATH_BEARING_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.readFile,
+  TOOLS.writeFile,
+  TOOLS.findFiles,
+  TOOLS.runCommand,
+  TOOLS.startMission,
+  TOOLS.remote,
+]);
+
+const SAFE_GRANT_FILE_COMMANDS: ReadonlySet<string> = new Set([
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "mkdir",
+  "touch",
+  "cp",
+  "mv",
+  "rm",
+  "rmdir",
+  "ln",
+  "diff",
+  "sort",
+  "uniq",
+  "basename",
+  "dirname",
+  "realpath",
+  "readlink",
+  "md5sum",
+  "sha256sum",
+]);
+
+const INLINE_EXEC_FLAG_RE =
+  /^(?:-(?:c|e|r|m)|--(?:eval|exec|command|checkpoint-action(?:=.*)?|to-command(?:=.*)?)|-(?:exec|execdir|ok|okdir|delete)|\/[ck])$/i;
+
+const OUTBOUND_EXFIL_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.webSearch,
+  TOOLS.research,
+  TOOLS.readWebPage,
+  TOOLS.remote,
+  TOOLS.phone,
+  TOOLS.borrowPhoneCamera,
+  TOOLS.keepWatch,
+]);
+
+function isOutboundUnderTaint(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+  verdictReason?: string,
+): boolean {
+  if (OUTBOUND_EXFIL_TOOLS.has(toolName)) return true;
+  if (toolName === TOOLS.open) {
+    const target = stringField(input, "target") ?? "";
+    return /^https?:\/\//i.test(target);
+  }
+  if (toolName.startsWith("mcp:")) {
+    if (classifyToolSequenceRole(toolName, input, { context }).role === "exfil_egress") {
+      return true;
+    }
+    if (
+      verdictReason &&
+      /(?:modify external state or reach open-world endpoints|blocked by per-tool permission scope|lockfile drift)/i.test(
+        verdictReason,
+      )
+    ) {
+      return true;
+    }
+  }
+  if (toolName.startsWith("plugin:")) {
+    if (
+      !context.pluginPolicy ||
+      classifyToolSequenceRole(toolName, input, { context }).role === "exfil_egress"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveGrantPaths(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): Promise<{ paths: string[]; requiresPathMatch: boolean; unresolvable: boolean }> {
+  if (toolName === TOOLS.readFile || toolName === TOOLS.writeFile) {
+    const raw = stringField(input, "path");
+    if (!raw) return { paths: [], requiresPathMatch: true, unresolvable: true };
+    return { paths: [await resolvePath(raw, context)], requiresPathMatch: true, unresolvable: false };
+  }
+  if (toolName === TOOLS.findFiles) {
+    const raw = stringField(input, "folder")?.trim() || (context.home ?? homedir());
+    return { paths: [await resolvePath(raw, context)], requiresPathMatch: true, unresolvable: false };
+  }
+  if (toolName === TOOLS.open) {
+    const target = stringField(input, "target") ?? "";
+    if (/^https?:\/\//i.test(target)) {
+      return { paths: [], requiresPathMatch: false, unresolvable: false };
+    }
+    if (!target.trim()) return { paths: [], requiresPathMatch: true, unresolvable: true };
+    return {
+      paths: [await resolvePath(target, context)],
+      requiresPathMatch: true,
+      unresolvable: false,
+    };
+  }
+  if (toolName === TOOLS.phone && stringField(input, "action") === "send_file") {
+    const raw = stringField(input, "path");
+    if (!raw) return { paths: [], requiresPathMatch: true, unresolvable: true };
+    return { paths: [await resolvePath(raw, context)], requiresPathMatch: true, unresolvable: false };
+  }
+  if (toolName === TOOLS.runCommand || toolName === TOOLS.startMission) {
+    const cmd = stringField(input, "command") ?? "";
+    if (hasShellExpansion(cmd)) return { paths: [], requiresPathMatch: true, unresolvable: true };
+    const parsed = parseSimpleCommandLine(cmd);
+    if (!parsed) return { paths: [], requiresPathMatch: true, unresolvable: true };
+    const resolved: string[] = [];
+    for (const seg of parsed.commands) {
+      const rawBin = seg[0] ?? "";
+      if (
+        !rawBin ||
+        rawBin.includes("\\") ||
+        (rawBin.includes("/") && !rawBin.startsWith("/bin/") && !rawBin.startsWith("/usr/bin/"))
+      ) {
+        return { paths: [], requiresPathMatch: true, unresolvable: true };
+      }
+      const bin = basename(rawBin).toLowerCase();
+      if (!SAFE_GRANT_FILE_COMMANDS.has(bin)) {
+        return { paths: [], requiresPathMatch: true, unresolvable: true };
+      }
+      const hasUnsafeArgChars = (val: string): boolean =>
+        val.trim() === "" ||
+        /[\s\0;|&<>()`${}]/.test(val) ||
+        val === ";" ||
+        val.includes("://") ||
+        /^[A-Za-z]:(?![\\/])/.test(val);
+      let expectPathArg = false;
+      let afterDoubleDash = false;
+      for (const arg of seg.slice(1)) {
+        if (expectPathArg) {
+          expectPathArg = false;
+          if (hasUnsafeArgChars(arg)) {
+            return { paths: [], requiresPathMatch: true, unresolvable: true };
+          }
+          resolved.push(await resolvePath(arg, context));
+          continue;
+        }
+        if (!afterDoubleDash && arg === "--") {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && INLINE_EXEC_FLAG_RE.test(arg)) {
+          return { paths: [], requiresPathMatch: true, unresolvable: true };
+        }
+        if (!afterDoubleDash && arg.startsWith("--")) {
+          const eqIdx = arg.indexOf("=");
+          if (eqIdx >= 0) {
+            const flagName = arg.slice(0, eqIdx).toLowerCase();
+            const val = arg.slice(eqIdx + 1);
+            if (
+              flagName === "--target-directory" ||
+              flagName === "--output" ||
+              flagName === "--files0-from" ||
+              flagName === "--reference" ||
+              flagName === "--backup-dir"
+            ) {
+              if (hasUnsafeArgChars(val)) {
+                return { paths: [], requiresPathMatch: true, unresolvable: true };
+              }
+              resolved.push(await resolvePath(val, context));
+              continue;
+            }
+            return { paths: [], requiresPathMatch: true, unresolvable: true };
+          }
+          const flagLower = arg.toLowerCase();
+          if (
+            flagLower === "--target-directory" ||
+            flagLower === "--output" ||
+            flagLower === "--files0-from" ||
+            flagLower === "--reference" ||
+            flagLower === "--backup-dir"
+          ) {
+            expectPathArg = true;
+          }
+          continue;
+        }
+        if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+          const pathFlagChar =
+            bin === "cp" || bin === "mv" || bin === "ln"
+              ? "t"
+              : bin === "sort"
+                ? "o"
+                : null;
+          if (pathFlagChar) {
+            const flagMatch = /^-([A-Za-z]+)(.*)$/.exec(arg);
+            const leadingFlags = flagMatch?.[1] ?? "";
+            const flagIdx = leadingFlags.indexOf(pathFlagChar);
+            if (flagIdx >= 0) {
+              const attached = arg.slice(1 + flagIdx + 1);
+              if (attached.length > 0) {
+                if (hasUnsafeArgChars(attached)) {
+                  return { paths: [], requiresPathMatch: true, unresolvable: true };
+                }
+                resolved.push(await resolvePath(attached, context));
+              } else {
+                expectPathArg = true;
+              }
+              continue;
+            }
+          }
+          if (!/^-(?:[A-Za-z]+|\d+|[ncq]\d+)$/.test(arg)) {
+            return { paths: [], requiresPathMatch: true, unresolvable: true };
+          }
+          continue;
+        }
+        if (hasUnsafeArgChars(arg)) {
+          return { paths: [], requiresPathMatch: true, unresolvable: true };
+        }
+        resolved.push(await resolvePath(arg, context));
+      }
+      if (expectPathArg) {
+        return { paths: [], requiresPathMatch: true, unresolvable: true };
+      }
+    }
+    return {
+      paths: resolved,
+      requiresPathMatch: true,
+      unresolvable: resolved.length === 0,
+    };
+  }
+  if (toolName === TOOLS.remote) {
+    const action = stringField(input, "action");
+    if (action === "list") {
+      return { paths: [], requiresPathMatch: false, unresolvable: false };
+    }
+    if (action === "send_file") {
+      const local = stringField(input, "local");
+      if (!local?.trim()) return { paths: [], requiresPathMatch: true, unresolvable: true };
+      return { paths: [await resolvePath(local, context)], requiresPathMatch: true, unresolvable: false };
+    }
+    if (action === "fetch_file") {
+      const remotePath = stringField(input, "path") ?? "";
+      if (!remotePath.trim()) return { paths: [], requiresPathMatch: true, unresolvable: true };
+      const machineName = stringField(input, "machine") ?? "machine";
+      const folder =
+        machineName
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, "-")
+          .replace(/^-+|-+$/g, "") || "machine";
+      const name = basename(remotePath) || "file";
+      const localDest = await resolvePath(
+        join(context.workspace, `from-${folder}`, name),
+        context,
+      );
+      return { paths: [localDest], requiresPathMatch: true, unresolvable: false };
+    }
+    return { paths: [], requiresPathMatch: true, unresolvable: false };
+  }
+  return {
+    paths: [],
+    requiresPathMatch: PATH_BEARING_TOOLS.has(toolName),
+    unresolvable: false,
+  };
+}
+
 export async function toolVerdict(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): Promise<Verdict> {
+  const verdict = await evaluateCoreVerdict(toolName, input, context);
+  if (verdict.decision === "allow") {
+    return verdict;
+  }
+
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  const readOutsideText = context.readOutsideText === true || visualTainted;
+
+  // Hard blocks & step-up latches NEVER consult CapabilityGrants:
+  const grantBlocked =
+    verdict.sensitive ||
+    verdict.rememberable === false ||
+    visualTainted ||
+    context.handsOff === true ||
+    verdict.commandRisk === "sensitive" ||
+    verdict.commandRisk === "broad" ||
+    verdict.commandRisk === "opaque" ||
+    verdict.reason === DECK_LOG_PROTECTED_REASON ||
+    verdict.reason === AWAY_DEVICE_REASON ||
+    verdict.reason === WEB_REASON ||
+    (readOutsideText && isOutboundUnderTaint(toolName, input, context, verdict.reason));
+
+  if (!grantBlocked && context.capabilityGrants && context.taskId) {
+    const pathInfo = await resolveGrantPaths(toolName, input, context);
+    if (!pathInfo.unresolvable) {
+      const matched = context.capabilityGrants.match({
+        taskId: context.taskId,
+        toolName,
+        paths: pathInfo.paths,
+        requiresPathMatch: pathInfo.requiresPathMatch,
+        readOutsideText,
+        home: context.home ?? homedir(),
+        workspace: context.workspace,
+      });
+      if (matched) {
+        return { decision: "allow", matchedGrantId: matched.grantId };
+      }
+    }
+  }
+
+  const actionPreview = buildActionPreview(toolName, input, verdict, context);
+  return {
+    ...verdict,
+    actionPreview,
+    ...(verdict.summary ? { summary: { ...verdict.summary, actionPreview } } : {}),
+  };
+}
+
+async function evaluateCoreVerdict(
   toolName: string,
   input: unknown,
   context: PolicyContext,
@@ -490,7 +834,7 @@ export async function toolVerdict(
     return {
       decision: "ask",
       sensitive: false,
-      reason: "This was asked for from another device, not at this PC.",
+      reason: AWAY_DEVICE_REASON,
     };
   }
 
@@ -721,6 +1065,40 @@ export async function toolVerdict(
           : effectiveContext.readOutsideText
             ? "She has read a web page, a file or a program's output in this conversation, so check this is what you want sent to your phone."
             : "External MCP tool descriptions are loaded on this turn, so check this is what you want sent to your phone.",
+      };
+    }
+    case TOOLS.borrowPhoneCamera: {
+      if (effectiveContext.away) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: AWAY_DEVICE_REASON,
+        };
+      }
+      const purpose = stringField(input, "purpose") ?? "snapshot";
+      if (visualTainted) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTaintReason(
+            effectiveContext,
+            `borrowing your phone's camera (${purpose})`,
+          ),
+        };
+      }
+      const phone = stringField(input, "phone");
+      return {
+        decision: "ask",
+        sensitive: false,
+        rememberable: false,
+        reason: "Borrowing your phone's camera captures a single live frame from your paired phone.",
+        summary: {
+          title: "Borrow phone camera?",
+          detail: `Purpose: ${purpose}${phone ? ` (phone: ${phone})` : ""}`,
+          note: "Only a single bounded frame is requested; nothing is stored without your action.",
+        },
       };
     }
     // Deleting several gigabytes is always the user's call, however sure she is.
@@ -1082,6 +1460,15 @@ export async function toolVerdict(
           };
         }
         return { decision: "allow" };
+      }
+      const resolvedTarget = target.trim() ? await resolvePath(target, effectiveContext) : "";
+      if (resolvedTarget && isPrivatePath(resolvedTarget, effectiveContext)) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          ...(visualTainted ? { rememberable: false } : {}),
+          reason: SENSITIVE_REASON,
+        };
       }
       return {
         decision: "ask",

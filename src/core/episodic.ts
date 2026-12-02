@@ -1,4 +1,12 @@
-import { MemoryContractError, PROVENANCE_CLASSES, type ProvenanceClass } from "./memory.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  detectMemoryPoisoning,
+  meaningfulTokens,
+  MemoryContractError,
+  PROVENANCE_CLASSES,
+  tokenize,
+  type ProvenanceClass,
+} from "./memory.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -26,10 +34,20 @@ export type EpisodeKind =
   | "window_action"
   | "routine_offer"
   | "memory_mutation"
-  | "dream_consolidation";
+  | "dream_consolidation"
+  | "contextual_event";
 
 export type FeedbackSignal =
   "acted" | "followup" | "kept_intact" | "undo" | "quick_dismiss" | "cancelled" | "overridden";
+
+export interface EpisodeContext {
+  windowTitle?: string;
+  fileUri?: string;
+  calendarEvent?: string;
+  participants?: string[];
+  transcriptExcerpt?: string;
+  url?: string;
+}
 
 export interface EpisodeRecord {
   id: number;
@@ -46,6 +64,29 @@ export interface EpisodeRecord {
   validUntil?: string | null;
   ingestedAt?: string | null;
   invalidatedByEpisodeId?: number | null;
+  context?: EpisodeContext;
+}
+
+export interface EpisodeQueryFilter {
+  query?: string;
+  participant?: string;
+  filePattern?: string;
+  app?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  includeInvalidated?: boolean;
+  includeOutsideTainted?: boolean;
+  exclusionPolicy?: ExclusionPolicy;
+}
+
+export interface EpisodeUpdatePatch {
+  summary?: string;
+  activeApp?: string;
+  mode?: string;
+  context?: EpisodeContext;
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
 }
 
 export interface ContextThresholds {
@@ -184,6 +225,44 @@ export function classifyImplicitReaction(
   }
 }
 
+interface EpisodeContextRow {
+  episode_id: number;
+  window_title: string;
+  file_uri: string;
+  calendar_event: string;
+  participants_json: string;
+  transcript_excerpt: string;
+  url: string;
+}
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
+
+function weekdayToken(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  return WEEKDAYS[new Date(ms).getUTCDay()] ?? "";
+}
+
+function wildcardToRegex(pattern: string): RegExp {
+  let out = "";
+  for (const ch of pattern.trim().toLowerCase()) {
+    if (ch === "*") out += ".*";
+    else if (ch === "?") out += ".";
+    else if (".+^${}()|[]\\".includes(ch)) out += `\\${ch}`;
+    else out += ch;
+  }
+  return new RegExp(out, "i");
+}
+
+function parseParticipants(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 export class EpisodicGraph {
   private readonly store: HerStore;
   private readonly now: () => Date;
@@ -191,6 +270,116 @@ export class EpisodicGraph {
   constructor(store: HerStore, options: { now?: () => Date } = {}) {
     this.store = store;
     this.now = options.now ?? (() => new Date());
+    if (this.store.isOpen) {
+      this.store.ensureM2Tables();
+    }
+  }
+
+  private decodeField(val: string, context: string): string {
+    const enc = this.store.getEncryptedStore();
+    if (enc && enc.isSealedField(val)) {
+      return enc.unsealField(val, context);
+    }
+    return val;
+  }
+
+  private encodeField(val: string, context: string): string {
+    const enc = this.store.getEncryptedStore();
+    return enc ? enc.sealField(val, context) : val;
+  }
+
+  private hydrateContext(episode: EpisodeRecord): EpisodeRecord {
+    const decodedSummary = this.decodeField(episode.summary, `ep:${episode.id}:summary`);
+    if (!this.store.hasTable("episode_contexts")) {
+      return { ...episode, summary: decodedSummary };
+    }
+    const ctxRow = this.store.one<EpisodeContextRow>(
+      `SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url
+       FROM episode_contexts WHERE episode_id = ?`,
+      episode.id,
+    );
+    if (!ctxRow) {
+      return { ...episode, summary: decodedSummary };
+    }
+    const windowTitle = this.decodeField(ctxRow.window_title, `ep:${episode.id}:window_title`);
+    const fileUri = this.decodeField(ctxRow.file_uri, `ep:${episode.id}:file_uri`);
+    const calendarEvent = this.decodeField(ctxRow.calendar_event, `ep:${episode.id}:calendar_event`);
+    const transcriptExcerpt = this.decodeField(
+      ctxRow.transcript_excerpt,
+      `ep:${episode.id}:transcript`,
+    );
+    const url = this.decodeField(ctxRow.url, `ep:${episode.id}:url`);
+    const participants = parseParticipants(
+      this.decodeField(ctxRow.participants_json, `ep:${episode.id}:participants`),
+    );
+    const context: EpisodeContext = {
+      ...(windowTitle ? { windowTitle } : {}),
+      ...(fileUri ? { fileUri } : {}),
+      ...(calendarEvent ? { calendarEvent } : {}),
+      ...(participants.length > 0 ? { participants } : {}),
+      ...(transcriptExcerpt ? { transcriptExcerpt } : {}),
+      ...(url ? { url } : {}),
+    };
+    return {
+      ...episode,
+      summary: decodedSummary,
+      ...(Object.keys(context).length > 0 ? { context } : {}),
+    };
+  }
+
+  private indexEpisodeWords(
+    episodeId: number,
+    at: string,
+    activeApp: string,
+    summary: string,
+    context?: EpisodeContext,
+  ): void {
+    if (!this.store.hasTable("episode_words")) return;
+    this.store.run("DELETE FROM episode_words WHERE episode_id = ?", episodeId);
+    const rawText = [
+      summary,
+      activeApp,
+      weekdayToken(at),
+      context?.windowTitle ?? "",
+      context?.fileUri ?? "",
+      context?.calendarEvent ?? "",
+      ...(context?.participants ?? []),
+      context?.transcriptExcerpt ?? "",
+      context?.url ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const enc = this.store.getEncryptedStore();
+    const words = enc
+      ? tokenize(rawText)
+          .map((t) => enc.blindToken(t))
+          .filter(Boolean)
+          .join(" ")
+      : `${rawText} ${tokenize(rawText).join(" ")}`.trim();
+    if (words) {
+      this.store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", episodeId, words);
+    }
+  }
+
+  private saveContextRow(episodeId: number, context: EpisodeContext): void {
+    if (!this.store.hasTable("episode_contexts")) return;
+    const participants = (context.participants ?? []).map((p) => p.trim()).filter(Boolean);
+    this.store.run(
+      `INSERT OR REPLACE INTO episode_contexts (
+         episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      episodeId,
+      context.windowTitle ? this.encodeField(context.windowTitle, `ep:${episodeId}:window_title`) : "",
+      context.fileUri ? this.encodeField(context.fileUri, `ep:${episodeId}:file_uri`) : "",
+      context.calendarEvent
+        ? this.encodeField(context.calendarEvent, `ep:${episodeId}:calendar_event`)
+        : "",
+      this.encodeField(JSON.stringify(participants), `ep:${episodeId}:participants`),
+      context.transcriptExcerpt
+        ? this.encodeField(context.transcriptExcerpt, `ep:${episodeId}:transcript`)
+        : "",
+      context.url ? this.encodeField(context.url, `ep:${episodeId}:url`) : "",
+    );
   }
 
   recordEpisode(entry: {
@@ -207,6 +396,7 @@ export class EpisodicGraph {
     ingestedAt?: string;
     readOutsideText?: boolean;
     ownerConfirmed?: boolean;
+    context?: EpisodeContext;
   }): number {
     if (
       (entry.kind === "memory_mutation" || entry.kind === "dream_consolidation") &&
@@ -218,6 +408,7 @@ export class EpisodicGraph {
         `Blocked recording ${entry.kind} episode on a readOutsideText-tainted turn without explicit owner confirmation.`,
       );
     }
+    this.store.ensureM2Tables();
     const at = entry.at ?? this.now().toISOString();
     const ingestedAt = entry.ingestedAt ?? this.now().toISOString();
     const validFrom = entry.validFrom ?? at;
@@ -226,24 +417,37 @@ export class EpisodicGraph {
         ? "outside_tainted"
         : (entry.provenanceClass ?? "owner_direct");
 
-    return this.store.run(
-      `INSERT INTO episodes (
-         at, kind, context_bucket, active_app, mode, summary, action_key,
-         source_turn_id, provenance_class, valid_from, ingested_at
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      at,
-      entry.kind,
-      entry.contextBucket,
-      entry.activeApp,
-      entry.mode,
-      entry.summary.slice(0, 300),
-      entry.actionKey ?? null,
-      entry.sourceTurnId ?? null,
-      provenanceClass,
-      validFrom,
-      ingestedAt,
-    );
+    const plainSummary = entry.summary.slice(0, 300);
+    const hasEnc = Boolean(this.store.getEncryptedStore());
+    return this.store.together(() => {
+      const id = this.store.run(
+        `INSERT INTO episodes (
+           at, kind, context_bucket, active_app, mode, summary, action_key,
+           source_turn_id, provenance_class, valid_from, ingested_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        at,
+        entry.kind,
+        entry.contextBucket,
+        entry.activeApp,
+        entry.mode,
+        hasEnc ? "" : plainSummary,
+        entry.actionKey ?? null,
+        entry.sourceTurnId ?? null,
+        provenanceClass,
+        validFrom,
+        ingestedAt,
+      );
+      if (hasEnc) {
+        const sealed = this.encodeField(plainSummary, `ep:${id}:summary`);
+        this.store.run("UPDATE episodes SET summary = ? WHERE id = ?", sealed, id);
+      }
+      if (entry.context) {
+        this.saveContextRow(id, entry.context);
+      }
+      this.indexEpisodeWords(id, at, entry.activeApp, plainSummary, entry.context);
+      return id;
+    });
   }
 
   getEpisode(id: number): EpisodeRecord | undefined {
@@ -254,7 +458,146 @@ export class EpisodicGraph {
        FROM episodes WHERE id = ?`,
       id,
     );
-    return row ? rowToEpisode(row) : undefined;
+    return row ? this.hydrateContext(rowToEpisode(row)) : undefined;
+  }
+
+  /** User-authorized update of an episode's summary or contextual metadata, elevating provenance to `owner_direct`. */
+  updateEpisode(id: number, patch: EpisodeUpdatePatch): EpisodeRecord | null {
+    if (patch.readOutsideText === true && patch.ownerConfirmed !== true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Cannot update episode on a readOutsideText-tainted turn without explicit owner confirmation.",
+      );
+    }
+    const existing = this.getEpisode(id);
+    if (!existing) return null;
+
+    const nextSummary = patch.summary !== undefined ? patch.summary.trim().slice(0, 300) : existing.summary;
+    const nextApp = patch.activeApp !== undefined ? patch.activeApp.trim() : existing.activeApp;
+    const nextMode = patch.mode !== undefined ? patch.mode.trim() : existing.mode;
+    const nextContext: EpisodeContext | undefined = patch.context
+      ? { ...existing.context, ...patch.context }
+      : existing.context;
+
+    if (patch.ownerConfirmed !== true) {
+      const poison = detectMemoryPoisoning(nextSummary, [
+        nextContext?.windowTitle ?? "",
+        nextContext?.calendarEvent ?? "",
+        nextContext?.transcriptExcerpt ?? "",
+      ]);
+      if (poison.poisoned) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Blocked suspected poisoning in episode update (${poison.category}).`,
+        );
+      }
+    }
+
+    this.store.ensureM2Tables();
+    const storedSummary = this.encodeField(nextSummary, `ep:${id}:summary`);
+    this.store.together(() => {
+      this.store.run(
+        `UPDATE episodes
+         SET summary = ?, active_app = ?, mode = ?, provenance_class = 'owner_direct'
+         WHERE id = ?`,
+        storedSummary,
+        nextApp,
+        nextMode,
+        id,
+      );
+      if (nextContext) {
+        this.saveContextRow(id, nextContext);
+      }
+      this.indexEpisodeWords(id, existing.at, nextApp, nextSummary, nextContext);
+    });
+    return this.getEpisode(id) ?? null;
+  }
+
+  /** Queries contextual episodes by participant, file glob/pattern, app, time range, or natural-language query. */
+  queryEpisodes(filter: EpisodeQueryFilter = {}): EpisodeRecord[] {
+    this.store.ensureM2Tables();
+    const safeLimit = Math.max(1, Math.min(200, Math.round(filter.limit ?? 50)));
+    const rows = this.store.all<EpisodeRow>(
+      `SELECT id, at, kind, context_bucket, active_app, mode, summary, action_key,
+              source_turn_id, provenance_class, valid_from, valid_until, ingested_at,
+              invalidated_by_episode_id
+       FROM episodes
+       ORDER BY at DESC, id DESC LIMIT 500`,
+    );
+
+    const fromMs = filter.from ? Date.parse(filter.from) : NaN;
+    const toMs = filter.to ? Date.parse(filter.to) : NaN;
+    const participantLower = filter.participant?.trim().toLowerCase() ?? "";
+    const appLower = filter.app?.trim().toLowerCase() ?? "";
+    const fileRegex = filter.filePattern ? wildcardToRegex(filter.filePattern) : null;
+    const queryTokens = filter.query ? meaningfulTokens(filter.query) : [];
+
+    const matched: { episode: EpisodeRecord; score: number }[] = [];
+    for (const row of rows) {
+      const ep = this.hydrateContext(rowToEpisode(row));
+      if (!filter.includeInvalidated && ep.validUntil !== null && ep.validUntil !== undefined) {
+        continue;
+      }
+      if (!filter.includeOutsideTainted && ep.provenanceClass === "outside_tainted") {
+        continue;
+      }
+      if (filter.exclusionPolicy?.isEpisodeExcluded(ep)) {
+        continue;
+      }
+      const atMs = Date.parse(ep.at);
+      if (Number.isFinite(fromMs) && Number.isFinite(atMs) && atMs < fromMs) continue;
+      if (Number.isFinite(toMs) && Number.isFinite(atMs) && atMs > toMs) continue;
+      if (appLower && !ep.activeApp.toLowerCase().includes(appLower)) continue;
+
+      if (participantLower) {
+        const hay = [
+          ...(ep.context?.participants ?? []),
+          ep.context?.calendarEvent ?? "",
+          ep.context?.transcriptExcerpt ?? "",
+          ep.summary,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(participantLower)) continue;
+      }
+
+      if (fileRegex) {
+        const fileTarget = [ep.context?.fileUri ?? "", ep.context?.windowTitle ?? "", ep.summary]
+          .join(" ");
+        if (!fileRegex.test(fileTarget)) continue;
+      }
+
+      let score = 1;
+      if (queryTokens.length > 0) {
+        const corpus = [
+          ep.summary,
+          ep.activeApp,
+          weekdayToken(ep.at),
+          ep.context?.windowTitle ?? "",
+          ep.context?.fileUri ?? "",
+          ep.context?.calendarEvent ?? "",
+          ...(ep.context?.participants ?? []),
+          ep.context?.transcriptExcerpt ?? "",
+          ep.context?.url ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        const corpusTokens = new Set(tokenize(corpus));
+        let hits = 0;
+        for (const qt of queryTokens) {
+          if (corpusTokens.has(qt) || corpus.includes(qt)) hits += 1;
+        }
+        if (hits === 0) continue;
+        score = hits / queryTokens.length;
+      }
+
+      matched.push({ episode: ep, score });
+    }
+
+    return matched
+      .sort((a, b) => b.score - a.score || b.episode.at.localeCompare(a.episode.at))
+      .slice(0, safeLimit)
+      .map((item) => item.episode);
   }
 
   /** Bi-temporally invalidates an episode record while preserving full lineage. */
@@ -282,7 +625,7 @@ export class EpisodicGraph {
        FROM episodes WHERE source_turn_id = ? ORDER BY id ASC`,
       sourceTurnId,
     );
-    return rows.map(rowToEpisode);
+    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
   }
 
   /** Lists active (non-invalidated, non-outside_tainted) episodic records, newest first. */
@@ -297,7 +640,7 @@ export class EpisodicGraph {
        ORDER BY id DESC LIMIT ?`,
       safeLimit,
     );
-    return rows.map(rowToEpisode);
+    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
   }
 
   /**
@@ -409,7 +752,7 @@ export class EpisodicGraph {
        FROM episodes ORDER BY id DESC LIMIT ?`,
       safeLimit,
     );
-    return rows.map(rowToEpisode);
+    return rows.map((row) => this.hydrateContext(rowToEpisode(row)));
   }
 
   /** Lists calibrated per-context EMA reward thresholds sorted by sample volume. */
@@ -428,12 +771,18 @@ export class EpisodicGraph {
     }));
   }
 
-  /** Deletes an episodic event and its implicit feedback records by ID. */
+  /** Deletes an episodic event and its implicit feedback & context records by ID. */
   deleteEpisode(id: number): boolean {
     const existing = this.getEpisode(id);
     if (!existing) return false;
     this.store.together(() => {
       this.store.run(`DELETE FROM episode_feedback WHERE episode_id = ?`, id);
+      if (this.store.hasTable("episode_contexts")) {
+        this.store.run(`DELETE FROM episode_contexts WHERE episode_id = ?`, id);
+      }
+      if (this.store.hasTable("episode_words")) {
+        this.store.run(`DELETE FROM episode_words WHERE episode_id = ?`, id);
+      }
       this.store.run(`DELETE FROM episodes WHERE id = ?`, id);
     });
     return true;

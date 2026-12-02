@@ -29,27 +29,43 @@ afterEach(async () => {
 
 describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
   it("detects btrfs, zfs, and copy fallback cleanly and emits fixed-arg CoW commands", async () => {
-    const btrfsDetect = await detectCowBackend("/srv/data", async () => ({
-      stdout: "btrfs /dev/nvme0n1p2[/@data]\n",
-      stderr: "",
-    }));
+    const btrfsDetect = await detectCowBackend(
+      "/srv/data",
+      async () => ({
+        stdout: "btrfs /dev/nvme0n1p2[/@data]\n",
+        stderr: "",
+      }),
+      { platform: "linux" },
+    );
     expect(btrfsDetect).toEqual({ backend: "btrfs", source: "/dev/nvme0n1p2" });
 
-    const zfsDetect = await detectCowBackend("/tank/ws", async () => ({
-      stdout: "zfs tank/ws\n",
-      stderr: "",
-    }));
+    const zfsDetect = await detectCowBackend(
+      "/tank/ws",
+      async () => ({
+        stdout: "zfs tank/ws\n",
+        stderr: "",
+      }),
+      { platform: "linux" },
+    );
     expect(zfsDetect).toEqual({ backend: "zfs", source: "tank/ws" });
 
-    const ext4Detect = await detectCowBackend("/home/u/ws", async () => ({
-      stdout: "ext4 /dev/sda1\n",
-      stderr: "",
-    }));
+    const ext4Detect = await detectCowBackend(
+      "/home/u/ws",
+      async () => ({
+        stdout: "ext4 /dev/sda1\n",
+        stderr: "",
+      }),
+      { platform: "linux" },
+    );
     expect(ext4Detect).toEqual({ backend: "copy", source: "/dev/sda1" });
 
-    const errDetect = await detectCowBackend("/missing", async () => {
-      throw new Error("findmnt missing");
-    });
+    const errDetect = await detectCowBackend(
+      "/missing",
+      async () => {
+        throw new Error("findmnt missing");
+      },
+      { platform: "linux" },
+    );
     expect(errDetect).toEqual({ backend: "copy" });
 
     expect(buildCowCreateArgs("btrfs", "/src", "/tmp/clone")).toEqual([
@@ -83,8 +99,20 @@ describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
     const result = await runner.dryRunShellPipeline({
       targetDir: src,
       steps: [
-        { title: "Update config", command: "sed -i 's/mode=dev/mode=prod/' config.txt" },
-        { title: "Remove obsolete log & write marker", command: "rm obsolete.log && echo ready > health.txt" },
+        {
+          title: "Update config",
+          command:
+            process.platform === "win32"
+              ? `node --input-type=commonjs -e "const fs=require('fs');fs.writeFileSync('config.txt',fs.readFileSync('config.txt','utf8').replace('mode=dev','mode=prod'))"`
+              : "sed 's/mode=dev/mode=prod/' config.txt > config.txt.tmp && mv config.txt.tmp config.txt",
+        },
+        {
+          title: "Remove obsolete log & write marker",
+          command:
+            process.platform === "win32"
+              ? `node --input-type=commonjs -e "const fs=require('fs');fs.unlinkSync('obsolete.log');fs.writeFileSync('health.txt','ready\\n')"`
+              : "rm obsolete.log && echo ready > health.txt",
+        },
       ],
       postConditions: [
         { kind: "exit_zero" },

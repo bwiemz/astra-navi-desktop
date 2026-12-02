@@ -37,6 +37,12 @@ export interface SandboxInputMount {
   containerPath: string;
 }
 
+export interface SandboxExtraBind {
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}
+
 export interface MicroSandboxRequest {
   enabled: boolean;
   runtime: SandboxRuntime;
@@ -123,12 +129,15 @@ function safeMountName(raw: string, used: Set<string>): string {
   return unique;
 }
 
-/** Builds fixed-arg `bwrap` argv without shell invocation or network access. */
+/** Builds fixed-arg `bwrap` argv without shell invocation or network access by default. */
 export function buildBwrapArgs(options: {
   runtime: SandboxRuntime;
   scratchDir: string;
   scriptFilename: string;
   inputMounts: readonly SandboxInputMount[];
+  extraBinds?: readonly SandboxExtraBind[];
+  allowNetwork?: boolean;
+  nodeExecArgs?: readonly string[];
   cpuSeconds?: number;
   memoryMb?: number;
   usePrlimit?: boolean;
@@ -142,7 +151,7 @@ export function buildBwrapArgs(options: {
 
   const args: string[] = [
     "--unshare-all",
-    "--unshare-net",
+    options.allowNetwork === true ? "--share-net" : "--unshare-net",
     "--die-with-parent",
     "--new-session",
     "--proc",
@@ -160,6 +169,10 @@ export function buildBwrapArgs(options: {
   args.push("--dir", "/inputs");
   for (const mount of options.inputMounts) {
     args.push("--ro-bind", mount.hostPath, mount.containerPath);
+  }
+
+  for (const bind of options.extraBinds ?? []) {
+    args.push(bind.readOnly ? "--ro-bind" : "--bind", bind.hostPath, bind.containerPath);
   }
 
   args.push("--bind", options.scratchDir, "/work", "--chdir", "/work");
@@ -183,14 +196,32 @@ export function buildBwrapArgs(options: {
   }
   args.push("--");
   if (usePrlimit) {
-    args.push("prlimit", `--cpu=${cpuSeconds}`, `--as=${memBytes}`, "--");
+    if (options.runtime === "node") {
+      // Node v24 V8 CodeRange / pointer-compression sandbox reserves >1 GiB virtual address space on init.
+      const dataBytes = Math.max(memBytes, 1024 * 1024 * 1024);
+      const asBytes = Math.max(memBytes, 4 * 1024 * 1024 * 1024);
+      args.push("prlimit", `--cpu=${cpuSeconds}`, `--data=${dataBytes}`, `--as=${asBytes}`, "--");
+    } else {
+      args.push("prlimit", `--cpu=${cpuSeconds}`, `--as=${memBytes}`, "--");
+    }
   }
   if (options.runtime === "python") {
     args.push("python3", "-I", `/work/${options.scriptFilename}`);
   } else {
-    args.push("node", `/work/${options.scriptFilename}`);
+    args.push("node", ...(options.nodeExecArgs ?? []), `/work/${options.scriptFilename}`);
   }
   return args;
+}
+
+export function probeBwrapAvailable(): Promise<boolean> {
+  return defaultProbeBwrap();
+}
+
+export function runBwrapCommand(
+  args: readonly string[],
+  options: { scratchDir: string; wallMs: number; signal?: AbortSignal },
+): Promise<MicroSandboxExecResult> {
+  return defaultRunBwrap(args, options);
 }
 
 function defaultProbeBwrap(): Promise<boolean> {

@@ -1,0 +1,785 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { pathToFileURL } from "node:url";
+import type { DataRoutingRule, RoutingMode } from "../core/dataRoutingPolicy.ts";
+import type { ProviderKind } from "../core/providers/types.ts";
+import { DaemonIpcClient } from "../daemon/ipcServer.ts";
+import { AstraDaemon } from "../daemon/runtime.ts";
+import {
+  generateServiceUnit,
+  installServiceUnit,
+  uninstallServiceUnit,
+} from "../daemon/serviceUnits.ts";
+
+export interface CliOutputStream {
+  write(chunk: string): void;
+}
+
+export interface CliDeps {
+  stdout?: CliOutputStream;
+  stderr?: CliOutputStream;
+  stdin?: NodeJS.ReadableStream;
+  createClient?: () => DaemonIpcClient;
+  createDaemon?: () => AstraDaemon;
+  spawnDetachedDaemon?: (cliPath: string) => number | undefined;
+}
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+}
+
+function parseArgs(argv: readonly string[]): ParsedArgs {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    if (arg === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq !== -1) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (
+          next !== undefined &&
+          !next.startsWith("-") &&
+          key !== "json" &&
+          key !== "foreground" &&
+          key !== "standalone" &&
+          key !== "dry-run" &&
+          key !== "help"
+        ) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+      continue;
+    }
+    if (arg === "-h") {
+      flags["help"] = true;
+      continue;
+    }
+    positional.push(arg);
+  }
+  return { positional, flags };
+}
+
+function printHelp(out: CliOutputStream): void {
+  out.write(
+    [
+      "Astra Navi CLI (astra)",
+      "",
+      "Usage:",
+      "  astra health [--json]",
+      "  astra status [--json]",
+      "  astra chat [message] [--task <id>] [--model <provider:model>] [--dry-run] [--standalone] [--json]",
+      "  astra run <prompt> [--task <id>] [--model <provider:model>] [--auto-approve allow|deny] [--dry-run] [--json]",
+      "  astra models list [--json]",
+      "  astra models bind <taskId> <provider:modelId>",
+      "  astra models unbind <taskId>",
+      "  astra routing get [--json]",
+      "  astra routing lock-local <glob>",
+      "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
+      "  astra offline status [--json]",
+      "  astra offline on | off | replay [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> | import <path> [--json]",
+      "  astra daemon start [--foreground] | stop | status [--json]",
+      "  astra daemon unit print [--platform linux|darwin|win32]",
+      "  astra daemon unit install [--platform linux|darwin|win32]",
+      "  astra daemon unit uninstall [--platform linux|darwin|win32]",
+      "",
+    ].join("\n"),
+  );
+}
+
+async function withClientOrStandalone<T>(
+  deps: CliDeps,
+  standaloneOnly: boolean,
+  onClient: (client: DaemonIpcClient) => Promise<T>,
+  onDaemon: (daemon: AstraDaemon) => Promise<T>,
+): Promise<{ via: "daemon" | "standalone"; result: T }> {
+  if (!standaloneOnly) {
+    const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+    try {
+      await client.connect();
+      try {
+        const result = await onClient(client);
+        return { via: "daemon", result };
+      } finally {
+        await client.close();
+      }
+    } catch {
+      await client.close().catch(() => undefined);
+    }
+  }
+
+  const daemon = deps.createDaemon
+    ? deps.createDaemon()
+    : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
+  await daemon.start();
+  try {
+    const result = await onDaemon(daemon);
+    return { via: "standalone", result };
+  } finally {
+    await daemon.stop();
+  }
+}
+
+function parseProviderModelSpec(spec: string): { provider: ProviderKind; modelId: string } {
+  const colon = spec.indexOf(":");
+  if (colon <= 0) {
+    throw new Error(`Model spec must be <provider:modelId> (got "${spec}").`);
+  }
+  const provider = spec.slice(0, colon).trim() as ProviderKind;
+  const modelId = spec.slice(colon + 1).trim();
+  const valid: readonly ProviderKind[] = ["local-llama", "mlx", "openai", "anthropic", "gemini"];
+  if (!valid.includes(provider) || !modelId) {
+    throw new Error(`Invalid provider or model in "${spec}".`);
+  }
+  return { provider, modelId };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  deps: CliDeps = {},
+): Promise<number> {
+  const out = deps.stdout ?? process.stdout;
+  const err = deps.stderr ?? process.stderr;
+  const { positional, flags } = parseArgs(argv);
+  const asJson = flags["json"] === true;
+  const standalone = flags["standalone"] === true;
+
+  if (flags["help"] === true || positional.length === 0 || positional[0] === "help") {
+    printHelp(out);
+    return 0;
+  }
+
+  const cmd = positional[0];
+  const sub = positional[1];
+
+  try {
+    if (cmd === "health") {
+      const { via, result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        (c) => c.call("health"),
+        (d) => d.health(),
+      );
+      if (asJson) {
+        out.write(`${JSON.stringify({ via, ...(result as Record<string, unknown>) }, null, 2)}\n`);
+      } else {
+        const h = result as { ok: boolean; pid: number; safeMode: boolean; offline?: { mode: string } | null };
+        out.write(
+          `ok=${h.ok} via=${via} pid=${h.pid} safeMode=${h.safeMode} offline=${h.offline?.mode ?? "normal"}\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (cmd === "status") {
+      const { via, result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        (c) => c.call("status"),
+        (d) => d.status(),
+      );
+      if (asJson) {
+        out.write(`${JSON.stringify({ via, ...(result as Record<string, unknown>) }, null, 2)}\n`);
+      } else {
+        const s = result as {
+          brain?: { label?: string } | null;
+          activeTasks?: number;
+          memoryCount?: number;
+          workspaceDir?: string;
+        };
+        out.write(
+          `via=${via} brain="${s.brain?.label ?? "unknown"}" activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (cmd === "models") {
+      if (sub === "list" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("model.list"),
+          (d) => Promise.resolve(d.getModelRouter()?.listCatalog() ?? { cloud: [], registeredProviders: [], bindings: [] }),
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const catalog = result as {
+            registeredProviders: string[];
+            bindings: { taskId: string; provider: string; modelId: string }[];
+            cloud: { provider: string; modelId: string; label: string }[];
+          };
+          out.write(`Registered providers: ${catalog.registeredProviders.join(", ") || "none"}\n`);
+          out.write(`Task bindings:\n`);
+          for (const b of catalog.bindings) {
+            out.write(`  - ${b.taskId}: ${b.provider}:${b.modelId}\n`);
+          }
+          out.write(`Cloud catalog models:\n`);
+          for (const m of catalog.cloud) {
+            out.write(`  - ${m.provider}:${m.modelId} (${m.label})\n`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "bind") {
+        const taskId = positional[2] ?? "default";
+        const spec = positional[3] ?? "";
+        const { provider, modelId } = parseProviderModelSpec(spec);
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("model.bindTask", { taskId, provider, modelId }),
+          async (d) => {
+            const router = d.getModelRouter();
+            if (!router) throw new Error("ModelRouter unavailable.");
+            const binding = router.bindTask({ taskId, provider, modelId });
+            const cfg = d.getConfigStore();
+            await cfg.update({
+              routing: {
+                ...cfg.value.routing,
+                bindings: {
+                  ...cfg.value.routing.bindings,
+                  [taskId]: { provider, modelId },
+                },
+              },
+            });
+            return binding;
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Bound task "${taskId}" -> ${provider}:${modelId}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "unbind") {
+        const taskId = positional[2] ?? "";
+        if (!taskId) throw new Error("Usage: astra models unbind <taskId>");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("model.unbindTask", { taskId }),
+          async (d) => {
+            const removed = d.getModelRouter()?.unbindTask(taskId) ?? false;
+            const cfg = d.getConfigStore();
+            const copy = Object.fromEntries(
+              Object.entries(cfg.value.routing.bindings).filter(([k]) => k !== taskId),
+            );
+            await cfg.update({ routing: { ...cfg.value.routing, bindings: copy } });
+            return { removed };
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Unbound "${taskId}": ${(result as { removed: boolean }).removed}\n`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown models subcommand: ${sub}`);
+    }
+
+    if (cmd === "routing") {
+      if (sub === "get" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("routing.getPolicy"),
+          (d) => Promise.resolve({ rules: d.getDataRoutingPolicy()?.getRules() ?? [] }),
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const rules = (result as { rules: DataRoutingRule[] }).rules;
+          for (const r of rules) {
+            out.write(
+              `- [${r.mode}] ${r.id} (priority ${r.priority}): ${r.pathGlobs?.join(", ") ?? r.appNames?.join(", ") ?? r.dataKinds?.join(", ") ?? "rule"}\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "lock-local" || sub === "allow") {
+        const glob = positional[2] ?? "";
+        if (!glob) throw new Error(`Usage: astra routing ${sub} <glob>`);
+        const mode: RoutingMode =
+          sub === "lock-local" ? "local-only" : ((positional[3] ?? "cloud-redacted") as RoutingMode);
+        const validModes: readonly RoutingMode[] = [
+          "local-only",
+          "local-or-lan",
+          "cloud-redacted",
+          "cloud-allowed",
+        ];
+        if (!validModes.includes(mode)) {
+          throw new Error(`Invalid routing mode "${mode}".`);
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          async (c) => {
+            const cur = (await c.call("routing.getPolicy")) as { rules: DataRoutingRule[] };
+            const newRule: DataRoutingRule = {
+              id: `cli-${Date.now()}`,
+              priority: mode === "local-only" ? 1000 : 200,
+              pathGlobs: [glob],
+              mode,
+              reason: `Configured via CLI (${mode})`,
+            };
+            return c.call("routing.setPolicy", { rules: [...cur.rules, newRule] });
+          },
+          async (d) => {
+            const policy = d.getDataRoutingPolicy();
+            if (!policy) throw new Error("DataRoutingPolicy unavailable.");
+            const newRule: DataRoutingRule = {
+              id: `cli-${Date.now()}`,
+              priority: mode === "local-only" ? 1000 : 200,
+              pathGlobs: [glob],
+              mode,
+              reason: `Configured via CLI (${mode})`,
+            };
+            policy.addRule(newRule);
+            const cfg = d.getConfigStore();
+            await cfg.update({
+              routing: {
+                ...cfg.value.routing,
+                rules: policy.getRules().map((r) => ({
+                  id: r.id,
+                  priority: r.priority,
+                  ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
+                  ...(r.appNames ? { appNames: r.appNames } : {}),
+                  ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
+                  mode: r.mode,
+                  ...(r.reason ? { reason: r.reason } : {}),
+                })),
+              },
+            });
+            return { rules: policy.getRules() };
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Updated routing rule for "${glob}" -> ${mode}\n`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown routing subcommand: ${sub}`);
+    }
+
+    if (cmd === "offline") {
+      if (sub === "status" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.getState"),
+          (d) => Promise.resolve(d.getOfflineCoordinator()?.getState() ?? null),
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `mode=${(result as { mode?: string } | null)?.mode ?? "normal"} queued=${(result as { queuedJobs?: number } | null)?.queuedJobs ?? 0}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "on" || sub === "off") {
+        const forced = sub === "on";
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.setForced", { forced }),
+          async (d) => {
+            const state = d.getOfflineCoordinator()?.setForcedOffline(forced) ?? null;
+            const cfg = d.getConfigStore();
+            await cfg.update({ offline: { ...cfg.value.offline, forced } });
+            return state;
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Offline reduced mode: ${forced ? "ON" : "OFF"}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "replay") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.replayOutbox"),
+          async (d) =>
+            (await d.getOfflineCoordinator()?.replayOutbox()) ?? {
+              replayed: 0,
+              failed: 0,
+              remaining: 0,
+              skippedOffline: false,
+            },
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown offline subcommand: ${sub}`);
+    }
+
+    if (cmd === "workflow") {
+      const invokeWorkflow = async (
+        method: string,
+        rpcParams: Record<string, unknown>,
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Workflow handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (sub === "list" || sub === undefined) {
+        const result = (await invokeWorkflow("workflow.list", {})) as {
+          workflows?: { id: string; name: string; version?: number; status?: string }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          for (const wf of result.workflows ?? []) {
+            out.write(`- ${wf.id} v${wf.version ?? 1} [${wf.status ?? "active"}] ${wf.name}\n`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "diff") {
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow diff <workflowId> [vA] [vB]");
+        const fromVersion = Number(positional[3] ?? 1);
+        const toVersion = Number(positional[4] ?? 2);
+        const result = await invokeWorkflow("workflow.diff", {
+          workflowId,
+          fromVersion,
+          toVersion,
+        });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      if (sub === "export") {
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow export <workflowId> [outputPath]");
+        const outputPath = positional[3];
+        const result = (await invokeWorkflow("workflow.export", {
+          workflowId,
+          ...(outputPath ? { outputPath } : {}),
+        })) as { bundleJson?: string };
+        out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${result.bundleJson ?? ""}\n`);
+        return 0;
+      }
+
+      if (sub === "run") {
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow run <workflowId>");
+        const result = await invokeWorkflow("workflow.run", { workflowId });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      if (sub === "import") {
+        const pathArg = positional[2] ?? "";
+        if (!pathArg) throw new Error("Usage: astra workflow import <path>");
+        const result = await invokeWorkflow("workflow.import", { path: pathArg });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown workflow subcommand: ${sub}`);
+    }
+
+    if (cmd === "daemon") {
+      if (sub === "unit") {
+        const action = positional[2] ?? "print";
+        const platform = (
+          typeof flags["platform"] === "string" ? flags["platform"] : process.platform
+        ) as NodeJS.Platform;
+
+        if (action === "print") {
+          const unit = generateServiceUnit({ platform });
+          if (asJson) {
+            out.write(`${JSON.stringify(unit, null, 2)}\n`);
+          } else {
+            out.write(`# Target: ${unit.targetPath}\n${unit.content}`);
+          }
+          return 0;
+        }
+        if (action === "install") {
+          const res = await installServiceUnit({ platform, runSystemCommands: true });
+          out.write(
+            asJson
+              ? `${JSON.stringify(res, null, 2)}\n`
+              : `Installed ${res.unitName} at ${res.targetPath}\n`,
+          );
+          return 0;
+        }
+        if (action === "uninstall") {
+          const res = await uninstallServiceUnit({ platform, runSystemCommands: true });
+          out.write(
+            asJson
+              ? `${JSON.stringify(res, null, 2)}\n`
+              : `Uninstalled service unit at ${res.targetPath}\n`,
+          );
+          return 0;
+        }
+        throw new Error(`Unknown daemon unit action: ${action}`);
+      }
+
+      if (sub === "status") {
+        const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+        try {
+          await client.connect();
+          const health = await client.call("health");
+          await client.close();
+          out.write(
+            asJson
+              ? `${JSON.stringify({ running: true, health }, null, 2)}\n`
+              : `AstraDaemon is running (pid=${(health as { pid?: number }).pid ?? "?"})\n`,
+          );
+          return 0;
+        } catch {
+          await client.close().catch(() => undefined);
+          out.write(
+            asJson
+              ? `${JSON.stringify({ running: false }, null, 2)}\n`
+              : "AstraDaemon is not running.\n",
+          );
+          return 1;
+        }
+      }
+
+      if (sub === "stop") {
+        const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+        await client.connect();
+        await client.call("shutdown");
+        await client.close();
+        out.write("AstraDaemon shutdown requested.\n");
+        return 0;
+      }
+
+      if (sub === "start") {
+        if (flags["foreground"] === true) {
+          const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
+          await daemon.start();
+          out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
+          await new Promise<void>((resolveStop) => {
+            const onSig = (): void => {
+              process.off("SIGINT", onSig);
+              process.off("SIGTERM", onSig);
+              void daemon.stop().finally(resolveStop);
+            };
+            process.on("SIGINT", onSig);
+            process.on("SIGTERM", onSig);
+          });
+          return 0;
+        }
+
+        const cliPath = resolve(import.meta.dirname, "index.ts");
+        const pid = deps.spawnDetachedDaemon
+          ? deps.spawnDetachedDaemon(cliPath)
+          : (() => {
+              const child = spawn(
+                process.execPath,
+                [cliPath, "daemon", "start", "--foreground"],
+                { detached: true, stdio: "ignore" },
+              );
+              child.unref();
+              return child.pid;
+            })();
+        out.write(
+          asJson
+            ? `${JSON.stringify({ started: true, pid: pid ?? null }, null, 2)}\n`
+            : `Started AstraDaemon in background (pid=${pid ?? "unknown"}).\n`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown daemon subcommand: ${sub}`);
+    }
+
+    if (cmd === "chat" || cmd === "run") {
+      const taskId = typeof flags["task"] === "string" ? flags["task"] : "default";
+      const modelOverride = typeof flags["model"] === "string" ? flags["model"] : undefined;
+      const dryRun = flags["dry-run"] === true;
+      const messageText = positional.slice(1).join(" ").trim();
+
+      if (cmd === "run" && !messageText) {
+        throw new Error("Usage: astra run <prompt>");
+      }
+
+      if (messageText) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            c.call(
+              "chat.send",
+              {
+                taskId,
+                text: messageText,
+                ...(modelOverride ? { modelOverride } : {}),
+                ...(dryRun ? { dryRun: true } : {}),
+              },
+              (ev) => {
+                if (!asJson && ev.event === "brain:event") {
+                  const be = ev.params as { type?: string; delta?: string };
+                  if (be.type === "text" && typeof be.delta === "string") {
+                    out.write(be.delta);
+                  }
+                }
+              },
+            ),
+          async (d) => {
+            if (dryRun) {
+              return await d.sendChat(
+                {
+                  taskId,
+                  text: messageText,
+                  ...(modelOverride ? { modelOverride } : {}),
+                  dryRun: true,
+                },
+                (ev, evParams) => {
+                  if (!asJson && ev === "brain:event") {
+                    const be = evParams as { type?: string; delta?: string };
+                    if (be.type === "text" && typeof be.delta === "string") {
+                      out.write(be.delta);
+                    }
+                  }
+                },
+              );
+            }
+            const brain = d.getBrain();
+            if (!brain) throw new Error("Brain unavailable.");
+            if (modelOverride) {
+              const parsed = parseProviderModelSpec(modelOverride);
+              d.getModelRouter()?.bindTask({ taskId, ...parsed });
+            }
+            d.getEngine()?.setActiveTask(taskId);
+            brain.send(messageText);
+            await brain.whenIdle();
+            const history = d.getEngine()?.getHistory() ?? [];
+            const last = [...history].reverse().find((h) => h.type === "model");
+            const reply =
+              last && last.type === "model"
+                ? last.response.filter((p): p is string => typeof p === "string").join("")
+                : "";
+            if (!asJson && reply) out.write(reply);
+            return { ok: true, taskId, reply };
+          },
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          out.write("\n");
+        }
+        return 0;
+      }
+
+      // Interactive REPL mode for `astra chat` without positional prompt.
+      const rl = createInterface({
+        input: deps.stdin ?? process.stdin,
+        output: process.stdout,
+      });
+      try {
+        out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
+        for (;;) {
+          const line = (await rl.question("you> ")).trim();
+          if (!line) continue;
+          if (line === "/exit" || line === "/quit") break;
+          if (line === "/new") {
+            await withClientOrStandalone(
+              deps,
+              standalone,
+              (c) => c.call("chat.new"),
+              async (d) => {
+                await d.getBrain()?.newConversation();
+                return { ok: true };
+              },
+            );
+            out.write("[new conversation]\n");
+            continue;
+          }
+          await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) =>
+              c.call("chat.send", { taskId, text: line, ...(modelOverride ? { modelOverride } : {}) }, (ev) => {
+                if (ev.event === "brain:event") {
+                  const be = ev.params as { type?: string; delta?: string };
+                  if (be.type === "text" && typeof be.delta === "string") {
+                    out.write(be.delta);
+                  }
+                }
+              }),
+            async (d) => {
+              const brain = d.getBrain();
+              if (!brain) throw new Error("Brain unavailable.");
+              brain.send(line);
+              await brain.whenIdle();
+              return { ok: true };
+            },
+          );
+          out.write("\n");
+        }
+      } finally {
+        rl.close();
+      }
+      return 0;
+    }
+
+    throw new Error(`Unknown command: ${cmd}`);
+  } catch (error) {
+    err.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+function isExecutedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(new URL(import.meta.url).pathname);
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+}
+
+if (isExecutedDirectly()) {
+  void runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}

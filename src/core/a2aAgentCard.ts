@@ -7,6 +7,7 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import { z } from "zod";
+import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { scrubSecretsForSync } from "./peerSync.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
@@ -269,9 +270,11 @@ export type A2aTaskState = "submitted" | "working" | "completed" | "failed" | "c
 
 export interface A2aTaskRequest {
   id?: string;
+  peerId?: string;
   skillId: string;
   text: string;
   metadata?: Record<string, unknown>;
+  sourcePaths?: readonly string[];
   /** Tracks delegation hops; rejected if `> maxDelegationDepth` (default 1). */
   delegationDepth?: number;
 }
@@ -299,6 +302,7 @@ export interface A2aTaskBrokerOptions {
   enabled?: boolean;
   card: A2aAgentCard;
   handlers?: Record<string, A2aSkillHandler>;
+  policyEngine?: A2aPolicyEngine;
   maxPayloadBytes?: number;
   maxConcurrentTasks?: number;
   maxExecutionMs?: number;
@@ -365,12 +369,14 @@ export class A2aTaskBroker {
   private readonly maxExecutionMs: number;
   private readonly maxDelegationDepth: number;
   private readonly maxStoredTasks: number;
+  private readonly policyEngine?: A2aPolicyEngine;
   private activeCount = 0;
 
   constructor(options: A2aTaskBrokerOptions) {
     this.enabled = options.enabled ?? false;
     this.card = A2aAgentCardSchema.parse(options.card);
     this.allowedSkills = new Map(this.card.skills.map((s) => [s.id, s]));
+    this.policyEngine = options.policyEngine;
     this.maxPayloadBytes = Math.max(512, options.maxPayloadBytes ?? 64 * 1024);
     this.maxConcurrentTasks = Math.max(1, Math.min(16, options.maxConcurrentTasks ?? 4));
     this.maxExecutionMs = Math.max(500, Math.min(60_000, options.maxExecutionMs ?? 15_000));
@@ -460,6 +466,30 @@ export class A2aTaskBroker {
       return { ...rejected };
     }
 
+    let handlerMetadata = guarded.metadata;
+    if (this.policyEngine) {
+      const policyDecision = this.policyEngine.evaluate({
+        peerId: request.peerId ?? "anonymous",
+        direction: "inbound",
+        skillId: request.skillId,
+        payload: guarded.metadata,
+        sourcePaths: request.sourcePaths,
+      });
+      if (!policyDecision.allowed) {
+        const rejected: A2aTaskRecord = {
+          id,
+          skillId: request.skillId,
+          state: "rejected",
+          error: policyDecision.reason,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.rememberTask(rejected);
+        return { ...rejected };
+      }
+      handlerMetadata = policyDecision.filteredPayload ?? policyDecision.sanitizedPayload ?? {};
+    }
+
     if (this.activeCount >= this.maxConcurrentTasks) {
       const rejected: A2aTaskRecord = {
         id,
@@ -505,7 +535,7 @@ export class A2aTaskBroker {
       const result = await handler({
         taskId: id,
         text: guarded.sanitizedText,
-        metadata: guarded.metadata,
+        metadata: handlerMetadata,
         signal: controller.signal,
       });
 

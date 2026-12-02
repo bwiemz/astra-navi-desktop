@@ -61,6 +61,42 @@ export function shouldInvokeVisualGrounder(
   };
 }
 
+function matchesAccessibilityLabel(label: string, query: string): boolean {
+  if (label === query) return true;
+  if (query.length >= 4 && label.includes(query)) return true;
+  const words = label.split(/[\s/_|.,:;!?()[\]{}"'<>-]+/).filter(Boolean);
+  if (words.includes(query)) return true;
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(label);
+}
+
+/**
+ * Builds an `AccessibilityTreeContext` from OS accessibility controls and a target description
+ * so `shouldInvokeVisualGrounder` enforces the accessibility-first invariant consistently.
+ */
+export function buildAccessibilityTreeContext(
+  controls: readonly { name?: string; hidden?: boolean; kind?: string }[],
+  targetDescription: string,
+  options?: { widgetRole?: string },
+): AccessibilityTreeContext {
+  const visibleLabeled = controls.filter(
+    (c) => !c.hidden && typeof c.name === "string" && c.name.trim().length > 0,
+  );
+  const query = targetDescription.trim().toLowerCase();
+  const hasMatchingLabeledElement =
+    query.length > 0 &&
+    visibleLabeled.some((c) => {
+      const label = (c.name ?? "").trim().toLowerCase();
+      return matchesAccessibilityLabel(label, query);
+    });
+  return {
+    hasMatchingLabeledElement,
+    labeledInteractiveCount: visibleLabeled.length,
+    opaqueCanvasDetected: visibleLabeled.length === 0,
+    ...(options?.widgetRole ? { widgetRole: options.widgetRole } : {}),
+  };
+}
+
 export interface GroundedCoordinate {
   /** Pixel X coordinate clamped to `[0, width - 1]`. */
   x: number;
@@ -359,6 +395,7 @@ export class HybridVisualGrounder {
   private readonly fallback: { config: GrounderEndpointConfig; baseUrl: URL } | null;
   private readonly requestTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private supportsChatTemplateKwargs = true;
 
   constructor(options: HybridVisualGrounderOptions) {
     this.primary = {
@@ -391,23 +428,48 @@ export class HybridVisualGrounder {
     }
 
     const url = new URL("/v1/chat/completions", endpoint.baseUrl);
-    const res = await this.fetchImpl(url.toString(), {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: endpoint.config.apiModelName ?? endpoint.config.model,
-        messages: buildGroundingMessages(
-          imageBase64,
-          request.targetDescription,
-          endpoint.config.model,
-          request.windowTitle,
+    const basePayload = {
+      model: endpoint.config.apiModelName ?? endpoint.config.model,
+      messages: buildGroundingMessages(
+        imageBase64,
+        request.targetDescription,
+        endpoint.config.model,
+        request.windowTitle,
+      ),
+      temperature: 0,
+      max_tokens: 512,
+      stream: false,
+    };
+
+    const sendRequest = (withThinkingToggle: boolean): Promise<Response> =>
+      this.fetchImpl(url.toString(), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(
+          withThinkingToggle
+            ? { ...basePayload, chat_template_kwargs: { enable_thinking: false } }
+            : basePayload,
         ),
-        temperature: 0,
-        max_tokens: 128,
-        stream: false,
-      }),
-      signal,
-    });
+        signal,
+      });
+
+    const tryDisableThinking = this.supportsChatTemplateKwargs;
+    let res = await sendRequest(tryDisableThinking);
+    if (tryDisableThinking && (res.status === 400 || res.status === 422)) {
+      const errBody = await res.text().catch(() => "");
+      const rejectsThinkingField =
+        /chat_template_kwargs|enable_thinking|extra_body|unknown[\s_-]*field|unrecognized|additional[\s_-]*propert|extra_forbidden|unexpected[\s_-]*field/i.test(
+          errBody,
+        );
+      if (rejectsThinkingField) {
+        this.supportsChatTemplateKwargs = false;
+        res = await sendRequest(false);
+      } else {
+        throw new Error(
+          `Grounder ${endpoint.config.model} returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 180)}` : ""}`,
+        );
+      }
+    }
     if (!res.ok) {
       throw new Error(`Grounder ${endpoint.config.model} returned HTTP ${res.status}.`);
     }

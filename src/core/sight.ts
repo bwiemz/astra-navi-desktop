@@ -32,6 +32,11 @@ import {
 } from "./riskRules.ts";
 import { buildSomMarks, describeSomMarks, renderSomOverlay, type SomMark } from "./som.ts";
 import type { VisionDescriber, VisionDescribeOptions } from "./visionSidecar.ts";
+import {
+  buildAccessibilityTreeContext,
+  shouldInvokeVisualGrounder,
+  type HybridVisualGrounder,
+} from "./visualGrounder.ts";
 
 export {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
@@ -269,6 +274,8 @@ export interface SightOptions {
   onVideoChange?: (event: { frame: VideoFrameInput; changeScore: number }) => void;
   /** Optional local `llama-server` + `mmproj` multimodal describer preferred over Florence-2 when ready. */
   visionSidecar?: VisionDescriber;
+  /** Optional hybrid visual grounder (`UI-TARS-1.5-7B` -> `Qwen3.5-9B`) for opaque-canvas fallback only. */
+  visualGrounder?: HybridVisualGrounder;
   /**
    * Optional allowlist of exact window app names exempt from tripping the visual prompt-injection
    * taint latch. Empty by default so every captured window automatically trips taint.
@@ -278,11 +285,30 @@ export interface SightOptions {
   onOutsideText?: (event: VisualTaintEvent) => void;
 }
 
+export interface WindowVisualGroundResult {
+  grounded: boolean;
+  skippedScreenshot: boolean;
+  coordinate: {
+    x: number;
+    y: number;
+    normX: number;
+    normY: number;
+    windowX: number;
+    windowY: number;
+    confidence: number;
+  } | null;
+  modelUsed: string | null;
+  usedFallbackModel: boolean;
+  outsideTextTainted: boolean;
+  reason: string;
+}
+
 export class Sight {
   private readonly cacheDir: string;
   private readonly workDir: string;
   private readonly adapter?: PlatformAdapter;
   private readonly visionSidecar?: VisionDescriber;
+  private readonly visualGrounder?: HybridVisualGrounder;
   private readonly ocr: FastOcr;
   private readonly videoBuffer: VideoBufferWatch;
   private safeWindowAllowlist: string[];
@@ -309,6 +335,7 @@ export class Sight {
     this.workDir = workDir;
     this.adapter = options?.adapter;
     this.visionSidecar = options?.visionSidecar;
+    this.visualGrounder = options?.visualGrounder;
     this.safeWindowAllowlist = [...(options?.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
     this.onOutsideText = options?.onOutsideText;
     this.ocr = new FastOcr({ cacheDir, gpuBusy: options?.gpuBusy });
@@ -608,6 +635,150 @@ export class Sight {
         rm(screenFile, { force: true }),
         rm(annotatedFile, { force: true }),
       ]);
+    }
+  }
+
+  hasVisualGrounder(): boolean {
+    return this.visualGrounder !== undefined;
+  }
+
+  /**
+   * Last-resort opaque-canvas coordinate grounding inside a single window.
+   * Checks `shouldInvokeVisualGrounder(a11yCtx)` BEFORE capturing any screenshot.
+   */
+  async groundTargetInWindow(options: {
+    window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
+    desktop: { width: number; height: number };
+    controls: readonly Control[];
+    targetDescription: string;
+    visualGrounder?: HybridVisualGrounder;
+    signal?: AbortSignal;
+  }): Promise<WindowVisualGroundResult> {
+    const grounder = options.visualGrounder ?? this.visualGrounder;
+    const a11yCtx = buildAccessibilityTreeContext(options.controls, options.targetDescription);
+    const eligibility = shouldInvokeVisualGrounder(a11yCtx);
+    if (!eligibility.allow) {
+      return {
+        grounded: false,
+        skippedScreenshot: true,
+        coordinate: null,
+        modelUsed: null,
+        usedFallbackModel: false,
+        outsideTextTainted: false,
+        reason: eligibility.reason,
+      };
+    }
+    if (!grounder) {
+      return {
+        grounded: false,
+        skippedScreenshot: true,
+        coordinate: null,
+        modelUsed: null,
+        usedFallbackModel: false,
+        outsideTextTainted: false,
+        reason: "No visual grounder configured on Sight.",
+      };
+    }
+
+    await mkdir(this.workDir, { recursive: true, mode: 0o700 });
+    const tag = randomBytes(6).toString("hex");
+    const screenFile = join(this.workDir, `ground-screen-${tag}.png`);
+    try {
+      await this.captureWholeScreen(screenFile, options.signal);
+      const latch = this.noteVisualCapture({
+        source: "window_som",
+        ...(options.window.app ? { app: options.window.app } : {}),
+        ...(options.window.title ? { title: options.window.title } : {}),
+      });
+      const meta = await sharp(screenFile).metadata();
+      const screenW = meta.width ?? options.desktop.width;
+      const screenH = meta.height ?? options.desktop.height;
+      if (screenW <= 0 || screenH <= 0) {
+        return {
+          grounded: false,
+          skippedScreenshot: false,
+          coordinate: null,
+          modelUsed: null,
+          usedFallbackModel: false,
+          outsideTextTainted: latch.tainted,
+          reason: "Captured screenshot has invalid dimensions.",
+        };
+      }
+
+      const scaleX = options.desktop.width > 0 ? screenW / options.desktop.width : 1;
+      const scaleY = options.desktop.height > 0 ? screenH / options.desktop.height : 1;
+      const clamp = (value: number, most: number): number =>
+        Math.min(most, Math.max(0, Math.round(value)));
+      const left = clamp(options.window.x * scaleX, screenW - 2);
+      const top = clamp(options.window.y * scaleY, screenH - 2);
+      const right = clamp((options.window.x + options.window.width) * scaleX, screenW);
+      const bottom = clamp((options.window.y + options.window.height) * scaleY, screenH);
+      const cropW = right - left;
+      const cropH = bottom - top;
+      if (cropW < 8 || cropH < 8) {
+        return {
+          grounded: false,
+          skippedScreenshot: false,
+          coordinate: null,
+          modelUsed: null,
+          usedFallbackModel: false,
+          outsideTextTainted: latch.tainted,
+          reason: "Target window crop is smaller than 8x8 pixels.",
+        };
+      }
+
+      const cropBuf = await sharp(screenFile)
+        .extract({ left, top, width: cropW, height: cropH })
+        .png()
+        .toBuffer();
+
+      const grounded = await grounder.groundElement({
+        imagePng: cropBuf,
+        imageSize: { width: cropW, height: cropH },
+        targetDescription: options.targetDescription,
+        accessibility: a11yCtx,
+        ...(options.window.title ? { windowTitle: options.window.title } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
+      if (!grounded.grounded || !grounded.coordinate) {
+        return {
+          grounded: false,
+          skippedScreenshot: false,
+          coordinate: null,
+          modelUsed: grounded.modelUsed,
+          usedFallbackModel: grounded.usedFallbackModel,
+          outsideTextTainted: true,
+          reason: grounded.reason,
+        };
+      }
+
+      const absX = left + grounded.coordinate.x;
+      const absY = top + grounded.coordinate.y;
+      const normX = Math.max(0, Math.min(1, absX / screenW));
+      const normY = Math.max(0, Math.min(1, absY / screenH));
+      const desktopW = options.desktop.width > 0 ? options.desktop.width : screenW;
+      const desktopH = options.desktop.height > 0 ? options.desktop.height : screenH;
+
+      return {
+        grounded: true,
+        skippedScreenshot: false,
+        coordinate: {
+          x: Math.round(normX * desktopW),
+          y: Math.round(normY * desktopH),
+          normX: Number(normX.toFixed(4)),
+          normY: Number(normY.toFixed(4)),
+          windowX: grounded.coordinate.x,
+          windowY: grounded.coordinate.y,
+          confidence: grounded.coordinate.confidence,
+        },
+        modelUsed: grounded.modelUsed,
+        usedFallbackModel: grounded.usedFallbackModel,
+        outsideTextTainted: true,
+        reason: grounded.reason,
+      };
+    } finally {
+      await rm(screenFile, { force: true });
     }
   }
 

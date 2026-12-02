@@ -684,12 +684,17 @@ describe("Character Layer security: literal slot substitution & Brain integratio
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
     await cfg.update({ character: { ...defaultCharacterConfig(), userAddress: "Brandon", source: "custom" } });
+    const liveEnv: EnvironmentFacts = {
+      ...testEnv,
+      home: join(dir, "home"),
+      workspace: join(dir, "workspace"),
+    };
     let capturedToolSchemas = "";
     let hist: ChatHistoryItem[] = [];
     const brain = new Brain({
       config: cfg,
       memory: store,
-      environment: testEnv,
+      environment: liveEnv,
       engine: {
         getHistory: () => hist,
         setHistory: (items: ChatHistoryItem[]) => {

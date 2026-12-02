@@ -1,0 +1,2021 @@
+import { execFile } from "node:child_process";
+import { readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { ActionLog } from "../core/actionLog.ts";
+import { Agenda } from "../core/agenda.ts";
+import { briefingLines } from "../core/agendaTools.ts";
+import { AgendaWatch } from "../core/agendaWatch.ts";
+import { ConversationArchive } from "../core/archive.ts";
+import { takeAwayMessage } from "../core/awayMessage.ts";
+import { Brain } from "../core/brain.ts";
+import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
+import { ConfigStore, type Config } from "../core/config.ts";
+import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
+import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
+import {
+  DataRoutingPolicy,
+  isLockedDefaultRuleId,
+  type DataRoutingRule,
+  type RoutingMode,
+} from "../core/dataRoutingPolicy.ts";
+import { CausalDryRunner } from "../core/dryRun.ts";
+import { LocalEmbedder } from "../core/embedder.ts";
+import { LocalEngine, type EngineStatus } from "../core/engine.ts";
+import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
+import { EpisodicGraph } from "../core/episodic.ts";
+import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import { Fleet } from "../core/fleet.ts";
+import { GameWatch } from "../core/gameWatch.ts";
+import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
+import { HybridPipeline } from "../core/hybridPipeline.ts";
+import { Initiative } from "../core/initiative.ts";
+import { searchEverywhere } from "../core/knowledge.ts";
+import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
+import { registerEcosystemSubsystem } from "../core/localApiServer.ts";
+import { McpHub } from "../core/mcpClient.ts";
+import { MemoryStore } from "../core/memory.ts";
+import { registerMemorySubsystem } from "../core/memoryExport.ts";
+import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
+import {
+  describeFrom,
+  describeMission,
+  failedStep,
+  MissionBoard,
+  pinnedMissionView,
+  printedBy,
+} from "../core/missionPlan.ts";
+import { judgeStep, runStep, stepFingerprint } from "../core/missionRules.ts";
+import { MissionControl } from "../core/missions.ts";
+import { ModelRouter } from "../core/modelRouter.ts";
+import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
+import { NoticeWatch } from "../core/notices.ts";
+import { OfflineCoordinator } from "../core/offlineCoordinator.ts";
+import type { OpenAiServerPreset } from "../core/openaiBackend.ts";
+import { orderGuard, orderReader } from "../core/orderChecks.ts";
+import { buildActionPreview } from "../core/permissions.ts";
+import {
+  actionsFile,
+  agendaFile,
+  archiveFile,
+  configFile,
+  dataDir,
+  deckLogFile,
+  distilledSftFile,
+  fleetDir,
+  historyFile,
+  journalFile,
+  memoryFile,
+  missionsFile,
+  modelsDir,
+  ordersFile,
+  playLogFile,
+  remindersFile,
+  resolveBundledRoot,
+  routinesFile,
+  scratchDir,
+  searchCountFile,
+  stationDir,
+  storeFile,
+  tracesFile,
+  trainingPairsFile,
+  workspaceDir,
+} from "../core/paths.ts";
+import {
+  createPlatformAdapter,
+  type PlatformAdapter,
+  type PlatformCompanionOverlay,
+} from "../core/platform/adapter.ts";
+import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
+import {
+  AnthropicAdapter,
+  GeminiAdapter,
+  LocalLlamaAdapter,
+  MlxAdapter,
+  OpenAiAdapter,
+  validateProviderEndpointUrl,
+  type ProviderKind,
+} from "../core/providers/index.ts";
+import { Reach } from "../core/reach.ts";
+import { Recall } from "../core/recall.ts";
+import { ReminderStore } from "../core/reminders.ts";
+import { ResearchDesk, researchReport } from "../core/research.ts";
+import { describeRoutine, RoutineWatch } from "../core/routines.ts";
+import { StartupGuard, type BootStartStatus } from "../core/safeMode.ts";
+import { SearchBudget } from "../core/searchBudget.ts";
+import { SemanticResolver } from "../core/semanticBridge.ts";
+import { Sight } from "../core/sight.ts";
+import { CompiledSkillStore } from "../core/skillCompiler.ts";
+import {
+  formatRawPointerContext,
+  SpatialContextBinder,
+  type SpatialContext,
+} from "../core/spatialBinding.ts";
+import { excerpt, StandingOrders } from "../core/standingOrders.ts";
+import { tidyDeviceName } from "../core/station.ts";
+import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
+import { HerStore } from "../core/store.ts";
+import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
+import { TraceFile } from "../core/traceFile.ts";
+import { TrainingSink } from "../core/trainingExport.ts";
+import { VaultRagIndex } from "../core/vaultRag.ts";
+import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
+import { readWebPage, type SearchResult } from "../core/web.ts";
+import { registerWorkspaceWorkflowSubsystem } from "../core/workflowRunner.ts";
+import type { SelfCheckResult } from "../core/selfCheck.ts";
+import type { BrainEvent } from "../shared/ipc.ts";
+import {
+  DaemonIpcServer,
+  resolveDaemonSocketPath,
+  resolveDaemonTokenFile,
+  type DaemonRpcContext,
+  type DaemonRpcHandler,
+} from "./ipcServer.ts";
+import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
+
+const execFileAsync = promisify(execFile);
+const WATCH_EVERY_MS = 2 * 60 * 1000;
+const BUSY_GPU_PERCENT = 60;
+const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const VALID_PROVIDER_KINDS: readonly ProviderKind[] = [
+  "local-llama",
+  "mlx",
+  "openai",
+  "anthropic",
+  "gemini",
+];
+const VALID_ROUTING_MODES: readonly RoutingMode[] = [
+  "local-only",
+  "local-or-lan",
+  "cloud-redacted",
+  "cloud-allowed",
+];
+const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = [
+  "ollama",
+  "lm-studio",
+  "llama-server",
+  "custom",
+];
+
+function isValidProviderKind(value: string): value is ProviderKind {
+  return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
+}
+
+function isValidRoutingMode(value: string): value is RoutingMode {
+  return (VALID_ROUTING_MODES as readonly string[]).includes(value);
+}
+
+function isValidOpenAiPreset(value: string): value is OpenAiServerPreset {
+  return (VALID_OPENAI_PRESETS as readonly string[]).includes(value);
+}
+
+export interface DaemonSubsystemContext {
+  daemon: AstraDaemon;
+  config: ConfigStore;
+  store: HerStore;
+  memory: MemoryStore;
+  recall: Recall;
+  engine: LocalEngine;
+  modelRouter: ModelRouter;
+  dataRoutingPolicy: DataRoutingPolicy;
+  offlineCoordinator: OfflineCoordinator;
+  brain: Brain;
+  reach: Reach;
+  mcpHub: McpHub;
+  dataDir: string;
+  workspaceDir: string;
+}
+
+export interface SubsystemLifecycleHooks {
+  start?(ctx: DaemonSubsystemContext): Promise<void> | void;
+  stop?(ctx: DaemonSubsystemContext): Promise<void> | void;
+  health?(): Promise<{ ok: boolean; detail?: string }> | { ok: boolean; detail?: string };
+  rpcHandlers?: Record<string, (params: Record<string, unknown>, ctx: DaemonRpcContext) => Promise<unknown> | unknown>;
+}
+
+interface RegisteredSubsystem {
+  name: string;
+  hooks: SubsystemLifecycleHooks;
+  started: boolean;
+  lastError?: string;
+}
+
+export interface DaemonUiBridge {
+  onBrainEvent?: (event: BrainEvent) => void;
+  onEngineStatus?: (status: EngineStatus) => void;
+  onDownloadUpdate?: (state: ReturnType<LocalEngine["downloadState"]>) => void;
+  onShowNotice?: (text: string) => void;
+  onPresenceChanged?: () => void;
+  onStageReaction?: (event: string, detail?: string) => void;
+  onAskUserStep?: (card: ApprovalCard, sensitive: boolean, signal: AbortSignal) => Promise<boolean | null>;
+  onResetAsked?: (message: string) => void;
+  onError?: (source: string, error: unknown) => void;
+  onFullscreenGameStarted?: (game: string) => void;
+  onFullscreenGameEnded?: (game: string) => void;
+  onVoiceSpeak?: (text: string, fromDevice: string) => void;
+  onVoiceStopSpeaking?: () => void;
+  onAwayStop?: () => void;
+  onDeliverAlertFallback?: (options: { plain: string }) => void;
+  onGameEnded?: (game: string, minutes: number) => void;
+  onBrowserSearch?: (words: string, stop?: AbortSignal) => Promise<SearchResult[]>;
+  onBrowserRead?: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
+  onNeedsHuman?: (message: string) => void;
+  onRunSelfCheck?: () => Promise<SelfCheckResult>;
+  getTtsMsThisTurn?: () => number;
+  setTraceForTurn?: (trace: TurnTrace | null) => void;
+  stationUsername?: () => string | null;
+  noteResetAsked?: (device: { name: string; pairedAt: string }) => string;
+  setHandsAbilities?: (abilities: { controls: boolean; controlsProblem: string; input: boolean }) => void;
+  setPhoneLink?: (available: boolean) => void;
+  setCanAskPassword?: (available: boolean) => void;
+  rereadStationAccount?: () => Promise<void>;
+  detectFirewall?: () => Promise<void>;
+  onCoachStep?: (payload: CoachOverlayPayload | null) => void;
+  onReady?: () => Promise<void> | void;
+}
+
+export interface AstraDaemonOptions {
+  appRoot?: string;
+  appName?: string;
+  bundledRoot?: string;
+  config?: ConfigStore;
+  dataDirOverride?: string;
+  socketPath?: string;
+  tokenFile?: string;
+  startIpcServer?: boolean;
+  skipBackgroundTimers?: boolean;
+  companionOverlay?: PlatformCompanionOverlay;
+  fetchImpl?: typeof fetch;
+  engineOverrides?: {
+    lean: boolean;
+    gameOnCard?: () => Promise<string | null>;
+  };
+  noticeWatchConfig?: {
+    startManually?: boolean;
+  };
+  agendaConfig?: {
+    sources: () => ConfigStore["value"]["agenda"]["calendars"];
+    minutes: () => number;
+    startManually?: boolean;
+  };
+  initiativeOverrides?: {
+    inGame: () => string | null;
+    brainAwake: () => boolean;
+  };
+  brainOverrides?: {
+    notices?: () => NoticeWatch | null;
+    shipAgenda?: () => { agenda: Agenda | undefined };
+    onServicesReady?: (refs: {
+      agenda: Agenda | null;
+      agendaWatch: AgendaWatch | null;
+      gameWatch: GameWatch | null;
+      initiative: Initiative | null;
+      noticeWatch: NoticeWatch | null;
+    }) => void;
+  };
+  briefingDayEnd?: (now: Date) => number;
+  formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
+  uiBridge?: DaemonUiBridge;
+}
+
+async function pendingUpdates(): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
+    return stdout.split("\n").filter((line) => line.trim().length > 0).length;
+  } catch (error) {
+    return (error as { code?: number }).code === 2 ? 0 : null;
+  }
+}
+
+export class AstraDaemon {
+  private readonly options: AstraDaemonOptions;
+  private readonly bundledRoot: string;
+  private readonly appName: string;
+  private readonly dataPath: string;
+  private readonly config: ConfigStore;
+  private readonly uiBridge: DaemonUiBridge;
+  private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
+  private chatSendQueue: Promise<void> = Promise.resolve();
+  private readonly subsystems = new Map<string, RegisteredSubsystem>();
+  private readonly rpcTable = new Map<string, DaemonRpcHandler>();
+  private readonly timers: NodeJS.Timeout[] = [];
+  private watchTimer: NodeJS.Timeout | null = null;
+  private healthyTimer: NodeJS.Timeout | null = null;
+
+  private startedAtMs = 0;
+  private started = false;
+  private stopping = false;
+
+  private startupGuard: StartupGuard | null = null;
+  private safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
+  private environment: EnvironmentFacts | null = null;
+  private memoryStore: MemoryStore | null = null;
+  private store: HerStore | null = null;
+  private episodicGraph: EpisodicGraph | null = null;
+  private compiledSkills: CompiledSkillStore | null = null;
+  private platformAdapter: PlatformAdapter | null = null;
+  private portal: XdgDesktopPortalAdapter | null = null;
+  private dataRoutingPolicy: DataRoutingPolicy | null = null;
+  private offlineCoordinator: OfflineCoordinator | null = null;
+  private modelRouter: ModelRouter | null = null;
+  private hybridPipeline: HybridPipeline | null = null;
+  private engine: LocalEngine | null = null;
+  private routines: RoutineWatch | null = null;
+  private recall: Recall | null = null;
+  private learner: Learner | null = null;
+  private archive: ConversationArchive | null = null;
+  private actions: ActionLog | null = null;
+  private visionSidecar: LlamaVisionSidecar | null = null;
+  private sight: Sight | null = null;
+  private noticeWatch: NoticeWatch | null = null;
+  private reach: Reach | null = null;
+  private searchBudget: SearchBudget | null = null;
+  private fleet: Fleet | null = null;
+  private mcpHub: McpHub | null = null;
+  private research: ResearchDesk | null = null;
+  private brain: Brain | null = null;
+  private initiative: Initiative | null = null;
+  private reminders: ReminderStore | null = null;
+  private gameWatch: GameWatch | null = null;
+  private agenda: Agenda | null = null;
+  private agendaWatch: AgendaWatch | null = null;
+  private orders: StandingOrders | null = null;
+  private missions: MissionControl | null = null;
+  private approvalDesk: ApprovalDesk | null = null;
+  private board: MissionBoard | null = null;
+  private semanticResolver: SemanticResolver | null = null;
+  private guidedCoach: GuidedCoach | null = null;
+  private spatialBinder: SpatialContextBinder | null = null;
+  private safetyHandle: SafetySubsystemHandle | null = null;
+  private ipcServer: DaemonIpcServer | null = null;
+
+  readonly traces = new TraceKeeper(40);
+  readonly awayTraces = new TraceKeeper(20);
+  private readonly traceFile: TraceFile;
+  private readonly trainingSink: TrainingSink;
+
+  constructor(options: AstraDaemonOptions = {}) {
+    this.options = options;
+    this.dataPath = options.dataDirOverride ?? dataDir();
+    this.bundledRoot =
+      options.bundledRoot ?? resolveBundledRoot(options.appRoot ?? process.cwd());
+    this.appName = options.appName ?? "Astra Navi";
+    this.config = options.config ?? new ConfigStore(configFile());
+    this.uiBridge = options.uiBridge ?? {};
+    this.traceFile = new TraceFile(tracesFile());
+    this.trainingSink = new TrainingSink({
+      pairsFile: trainingPairsFile(),
+      sftFile: distilledSftFile(),
+      systemPrompt: () => this.brain?.instructions() ?? "",
+    });
+  }
+
+  getConfigStore(): ConfigStore {
+    return this.config;
+  }
+  getBrain(): Brain | null {
+    return this.brain;
+  }
+  getEngine(): LocalEngine | null {
+    return this.engine;
+  }
+  getMemoryStore(): MemoryStore | null {
+    return this.memoryStore;
+  }
+  getStore(): HerStore | null {
+    return this.store;
+  }
+  getEpisodicGraph(): EpisodicGraph | null {
+    return this.episodicGraph;
+  }
+  getCompiledSkills(): CompiledSkillStore | null {
+    return this.compiledSkills;
+  }
+  getRecall(): Recall | null {
+    return this.recall;
+  }
+  getLearner(): Learner | null {
+    return this.learner;
+  }
+  getArchive(): ConversationArchive | null {
+    return this.archive;
+  }
+  getActionLog(): ActionLog | null {
+    return this.actions;
+  }
+  getSight(): Sight | null {
+    return this.sight;
+  }
+  getVisionSidecar(): LlamaVisionSidecar | null {
+    return this.visionSidecar;
+  }
+  getNoticeWatch(): NoticeWatch | null {
+    return this.noticeWatch;
+  }
+  getReach(): Reach | null {
+    return this.reach;
+  }
+  getFleet(): Fleet | null {
+    return this.fleet;
+  }
+  getMcpHub(): McpHub | null {
+    return this.mcpHub;
+  }
+  getSearchBudget(): SearchBudget | null {
+    return this.searchBudget;
+  }
+  getResearch(): ResearchDesk | null {
+    return this.research;
+  }
+  getInitiative(): Initiative | null {
+    return this.initiative;
+  }
+  getReminders(): ReminderStore | null {
+    return this.reminders;
+  }
+  getGameWatch(): GameWatch | null {
+    return this.gameWatch;
+  }
+  getAgenda(): Agenda | null {
+    return this.agenda;
+  }
+  getAgendaWatch(): AgendaWatch | null {
+    return this.agendaWatch;
+  }
+  getStandingOrders(): StandingOrders | null {
+    return this.orders;
+  }
+  getMissions(): MissionControl | null {
+    return this.missions;
+  }
+  getApprovalDesk(): ApprovalDesk | null {
+    return this.approvalDesk;
+  }
+  getMissionBoard(): MissionBoard | null {
+    return this.board;
+  }
+  getPlatformAdapter(): PlatformAdapter | null {
+    return this.platformAdapter;
+  }
+  getPortalAdapter(): XdgDesktopPortalAdapter | null {
+    return this.portal;
+  }
+  getStartupGuard(): StartupGuard | null {
+    return this.startupGuard;
+  }
+  getSafeModeStatus(): BootStartStatus {
+    return this.safeModeBoot;
+  }
+  getEnvironment(): EnvironmentFacts | null {
+    return this.environment;
+  }
+  getModelRouter(): ModelRouter | null {
+    return this.modelRouter;
+  }
+  getDataRoutingPolicy(): DataRoutingPolicy | null {
+    return this.dataRoutingPolicy;
+  }
+  getOfflineCoordinator(): OfflineCoordinator | null {
+    return this.offlineCoordinator;
+  }
+  getHybridPipeline(): HybridPipeline | null {
+    return this.hybridPipeline;
+  }
+  getTraceFile(): TraceFile {
+    return this.traceFile;
+  }
+  getTrainingSink(): TrainingSink {
+    return this.trainingSink;
+  }
+  getIpcServer(): DaemonIpcServer | null {
+    return this.ipcServer;
+  }
+  getSemanticResolver(): SemanticResolver | null {
+    return this.semanticResolver;
+  }
+  getGuidedCoach(): GuidedCoach | null {
+    return this.guidedCoach;
+  }
+  getSpatialBinder(): SpatialContextBinder | null {
+    return this.spatialBinder;
+  }
+  getSafetyHandle(): SafetySubsystemHandle | null {
+    return this.safetyHandle;
+  }
+  resetStoreHandle(): void {
+    this.episodicGraph = null;
+    this.store?.close();
+    this.store = null;
+  }
+
+  private buildSubsystemContext(): DaemonSubsystemContext {
+    if (
+      !this.store ||
+      !this.memoryStore ||
+      !this.recall ||
+      !this.engine ||
+      !this.modelRouter ||
+      !this.dataRoutingPolicy ||
+      !this.offlineCoordinator ||
+      !this.brain ||
+      !this.reach ||
+      !this.mcpHub
+    ) {
+      throw new Error("AstraDaemon core services are not initialized yet.");
+    }
+    return {
+      daemon: this,
+      config: this.config,
+      store: this.store,
+      memory: this.memoryStore,
+      recall: this.recall,
+      engine: this.engine,
+      modelRouter: this.modelRouter,
+      dataRoutingPolicy: this.dataRoutingPolicy,
+      offlineCoordinator: this.offlineCoordinator,
+      brain: this.brain,
+      reach: this.reach,
+      mcpHub: this.mcpHub,
+      dataDir: this.dataPath,
+      workspaceDir: this.environment?.workspace ?? workspaceDir(),
+    };
+  }
+
+  /**
+   * Registers an M2–M6 subsystem with ordered start, reverse-order stop, health probing,
+   * and optional namespaced IPC RPC handlers.
+   */
+  registerSubsystem(name: string, hooks: SubsystemLifecycleHooks): void {
+    if (!SUBSYSTEM_NAME_RE.test(name)) {
+      throw new Error(`Invalid subsystem name "${name}".`);
+    }
+    if (this.subsystems.has(name)) {
+      throw new Error(`Subsystem "${name}" is already registered.`);
+    }
+    const entry: RegisteredSubsystem = { name, hooks, started: false };
+    this.subsystems.set(name, entry);
+
+    if (hooks.rpcHandlers) {
+      for (const [method, fn] of Object.entries(hooks.rpcHandlers)) {
+        const rpcName = method.includes(".") ? method : `${name}.${method}`;
+        this.rpcTable.set(rpcName, (params, ctx) => fn(params, ctx));
+      }
+    }
+
+    if (this.started && hooks.start) {
+      void Promise.resolve()
+        .then(() => hooks.start?.(this.buildSubsystemContext()))
+        .then(() => {
+          entry.started = true;
+        })
+        .catch((err) => {
+          entry.lastError = err instanceof Error ? err.message : String(err);
+        });
+    }
+  }
+
+  getRegisteredRpcHandler(method: string): DaemonRpcHandler | undefined {
+    return this.rpcTable.get(method);
+  }
+
+  private registerProvidersFromConfig(cfg: Config): void {
+    if (!this.modelRouter || !this.engine) return;
+    this.modelRouter.registerProvider(
+      new LocalLlamaAdapter(this.engine.createLocalLlamaBridge(), cfg.brain),
+    );
+    this.modelRouter.registerProvider(
+      new MlxAdapter({ fetchImpl: this.options.fetchImpl }),
+    );
+    this.modelRouter.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: cfg.providers.openai.baseUrl || cfg.inference.baseUrl || "https://api.openai.com/v1",
+        model: cfg.providers.openai.model || cfg.inference.model || "gpt-4.1",
+        apiKey: cfg.providers.openai.apiKey || cfg.inference.apiKey,
+        preset: cfg.inference.preset,
+        fetchImpl: this.options.fetchImpl,
+      }),
+    );
+    this.modelRouter.registerProvider(
+      new AnthropicAdapter({
+        baseUrl: cfg.providers.anthropic.baseUrl,
+        model: cfg.providers.anthropic.model,
+        apiKey: cfg.providers.anthropic.apiKey,
+        fetchImpl: this.options.fetchImpl,
+      }),
+    );
+    this.modelRouter.registerProvider(
+      new GeminiAdapter({
+        baseUrl: cfg.providers.gemini.baseUrl,
+        model: cfg.providers.gemini.model,
+        apiKey: cfg.providers.gemini.apiKey,
+        fetchImpl: this.options.fetchImpl,
+      }),
+    );
+  }
+
+  syncRoutingAndOfflineFromConfig(): void {
+    const cfg = this.config.value;
+    this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
+    if (this.dataRoutingPolicy) {
+      this.dataRoutingPolicy.setRules(cfg.routing.rules, true);
+    }
+    if (this.modelRouter) {
+      this.registerProvidersFromConfig(cfg);
+      for (const [taskId, binding] of Object.entries(cfg.routing.bindings)) {
+        this.modelRouter.bindTask({
+          taskId,
+          provider: binding.provider,
+          modelId: binding.modelId,
+          ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+          ...(binding.preset ? { preset: binding.preset } : {}),
+        });
+      }
+      this.modelRouter.setCascadeConfig({
+        enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
+      });
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.startedAtMs = Date.now();
+    await this.config.load();
+    this.startupGuard = new StartupGuard(this.dataPath, 2);
+    this.safeModeBoot = await this.startupGuard.recordBootStart();
+    if (this.safeModeBoot.safeMode && this.safeModeBoot.reason) {
+      this.uiBridge.onError?.("safeMode", this.safeModeBoot.reason);
+    }
+
+    this.config.onChange = () => {
+      this.uiBridge.onPresenceChanged?.();
+    };
+    if (!this.config.value.firstMetAt) {
+      await this.config.update({ firstMetAt: new Date().toISOString() });
+    }
+
+    const memory = new MemoryStore(memoryFile());
+    await memory.load();
+    this.memoryStore = memory;
+
+    const store = new HerStore(storeFile());
+    this.store = store;
+    this.episodicGraph = new EpisodicGraph(store);
+
+    this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
+    await this.compiledSkills.load();
+
+    this.environment = await detectEnvironment(workspaceDir());
+
+    this.portal = new XdgDesktopPortalAdapter();
+    this.platformAdapter = createPlatformAdapter({
+      scriptDir: scratchDir(),
+      handsScript: join(this.bundledRoot, "hands", "hands.py"),
+      winScriptPath: join(this.bundledRoot, "hands", "win_hands.ps1"),
+      portal: this.portal,
+      companionOverlay: this.uiBridge ? this.options.companionOverlay : undefined,
+    });
+
+    this.dataRoutingPolicy = new DataRoutingPolicy({
+      home: this.environment.home,
+      workspace: this.environment.workspace,
+      rules: this.config.value.routing.rules,
+      policyContext: {
+        workspace: this.environment.workspace,
+        home: this.environment.home,
+        privateDirs: [this.dataPath],
+      },
+    });
+    this.offlineCoordinator = new OfflineCoordinator({
+      outboxFile: join(this.dataPath, "offline-outbox.json"),
+      forcedOffline: this.config.value.offline.forced,
+      onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
+    });
+    await this.offlineCoordinator.load();
+
+    this.modelRouter = new ModelRouter({
+      dataRoutingPolicy: this.dataRoutingPolicy,
+      offlineCoordinator: this.offlineCoordinator,
+      cascadeConfig: {
+        enabled: this.config.value.routing.cascadeEnabled || this.config.value.tier10.modelCascade,
+        confidenceThreshold: 0.72,
+        escalateOnMultiStep: true,
+        escalateOnHighImpact: true,
+        escalateOnClaimFlag: true,
+      },
+      userAddress: () => this.config.value.character.userAddress,
+    });
+
+    const gameOnCard = (): Promise<string | null> =>
+      this.platformAdapter
+        ? this.platformAdapter.gameDetector.activeFullscreenGame()
+        : cardGameOnCard();
+
+    this.engine = new LocalEngine({
+      modelsDir: modelsDir(),
+      choice:
+        process.env["ASTRA_NAVI_BRAIN"] ??
+        process.env["AI_CHAN_BRAIN"] ??
+        this.config.value.brain,
+      contextSize: this.config.value.contextSize,
+      idleUnloadMs: this.config.value.idleUnloadMinutes * 60_000,
+      lean: this.options.engineOverrides?.lean ?? this.config.value.leanMemory,
+      gameOnCard: this.options.engineOverrides
+        ? this.options.engineOverrides.gameOnCard
+        : this.config.value.yieldToGames
+          ? gameOnCard
+          : undefined,
+      inference: this.config.value.inference,
+      modelRouter: this.modelRouter,
+      dataRoutingPolicy: this.dataRoutingPolicy,
+      offlineCoordinator: this.offlineCoordinator,
+      fetchImpl: this.options.fetchImpl,
+      onStatus: (status) => this.uiBridge.onEngineStatus?.(status),
+      onDownloadUpdate: (dl) => this.uiBridge.onDownloadUpdate?.(dl),
+    });
+
+    this.registerProvidersFromConfig(this.config.value);
+    for (const [taskId, binding] of Object.entries(this.config.value.routing.bindings)) {
+      this.modelRouter.bindTask({
+        taskId,
+        provider: binding.provider,
+        modelId: binding.modelId,
+        ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+        ...(binding.preset ? { preset: binding.preset } : {}),
+      });
+    }
+
+    this.startShipServices(this.environment.workspace);
+
+    const thinker = this.engine;
+    this.routines = new RoutineWatch(routinesFile());
+    await this.routines.load();
+    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(), "speech")), store);
+    this.learner = new Learner({
+      memory,
+      recall: this.recall,
+      ask: (instructions, text, signal) => thinker.sideQuestion(instructions, text, signal),
+      journalFile: journalFile(),
+      quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
+      userAddress: () => this.config.value.character.userAddress,
+      onLearned: (learned) => void this.noticeRoutines(learned),
+    });
+    await this.learner.load();
+    this.archive = new ConversationArchive(archiveFile(), this.recall.embedder, undefined, store);
+    await this.archive.load();
+    this.actions = new ActionLog(actionsFile(), undefined, store);
+    await this.actions.load();
+    await rm(scratchDir(), { recursive: true, force: true }).catch(() => undefined);
+
+    let cachedTotalVramBytes: number | null = null;
+    try {
+      const hwRaw = JSON.parse(
+        await readFile(join(this.dataPath, "hardware-profile.json"), "utf8"),
+      ) as { profile?: { totalVramBytes?: unknown }; totalVramBytes?: unknown };
+      const vram = hwRaw.profile?.totalVramBytes ?? hwRaw.totalVramBytes;
+      if (typeof vram === "number" && Number.isFinite(vram) && vram > 0) {
+        cachedTotalVramBytes = vram;
+      }
+    } catch {
+      // Optional hardware profile cache.
+    }
+
+    this.visionSidecar = new LlamaVisionSidecar({
+      modelsDir: modelsDir(),
+      brainChoice: () => this.config.value.brain,
+      totalVramBytes: () => this.engine?.knownTotalVramBytes() ?? cachedTotalVramBytes,
+      enabled: () => this.config.value.sight.nativeVision,
+      binaryPath: () => this.config.value.sight.llamaServerPath,
+      endpoint: () => this.config.value.sight.visionEndpoint,
+      extraBinDirs: [join(this.dataPath, "bin")],
+      gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      localModelLoaded: () => this.engine?.isLocalModelLoaded() ?? false,
+      freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+      beforeSpawn: async () => {
+        if (!this.brain?.isTurnActive()) {
+          await this.engine?.unload();
+        }
+      },
+    });
+
+    this.sight = new Sight(join(modelsDir(), "speech"), scratchDir(), {
+      adapter: this.platformAdapter ?? undefined,
+      gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      visionSidecar: this.visionSidecar,
+    });
+
+    this.noticeWatch = new NoticeWatch({
+      adapter: this.platformAdapter ?? undefined,
+      skip: () => this.config.value.notices.skip,
+      ownNames: [this.appName, "Astra Navi", "astra-navi", "ai-chan"],
+    });
+    if (
+      !this.options.noticeWatchConfig?.startManually &&
+      !this.safeModeBoot.safeMode &&
+      this.config.value.notices.read
+    ) {
+      this.noticeWatch.start();
+    }
+
+    await this.uiBridge.rereadStationAccount?.();
+
+    this.semanticResolver = new SemanticResolver(this.config.value.tier10.semanticBridges);
+
+    this.reach = new Reach({
+      config: this.config,
+      sight: this.sight,
+      scriptDir: scratchDir(),
+      modelsCacheDir: join(modelsDir(), "speech"),
+      handsScript: join(this.bundledRoot, "hands", "hands.py"),
+      adapter: this.platformAdapter ?? undefined,
+      ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
+      stationDir: stationDir(),
+      phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
+      semanticResolver: this.semanticResolver,
+      onNotice: (text) =>
+        this.initiative?.raise({ kind: "alert", requested: false, outsideText: true, text }),
+      onAwayMessage: (text, device) =>
+        takeAwayMessage(this.brain, text, () =>
+          this.uiBridge.onVoiceSpeak?.(text, device.name),
+        ),
+      onAwayStop: () => {
+        this.uiBridge.onAwayStop?.();
+        this.brain?.interrupt();
+        this.uiBridge.onVoiceStopSpeaking?.();
+      },
+      onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
+      approvals: {
+        cards: () => this.approvalDesk?.cards() ?? [],
+        answer: (id, allowed, device) =>
+          this.approvalDesk?.answerFromDevice(id, allowed, tidyDeviceName(device.name)) ?? false,
+      },
+      pinnedMission: {
+        current: () => this.board?.pinnedView() ?? null,
+        steer: async (missionId, note, device) => {
+          const updated = await this.board?.steer(missionId, note, {
+            from: "device",
+            name: tidyDeviceName(device.name),
+          });
+          return updated ? pinnedMissionView(updated) : null;
+        },
+        stop: (missionId, device) =>
+          this.board?.cancelPinned(missionId, {
+            from: "device",
+            name: tidyDeviceName(device.name),
+          }) ?? Promise.resolve(false),
+      },
+      traces: () => forShow(this.awayTraces.list()),
+      onResetAsked: (device) => {
+        const notice =
+          this.uiBridge.noteResetAsked?.(device) ??
+          `Device "${device.name}" asked to reset pairing.`;
+        this.showNotice(notice);
+        this.uiBridge.onResetAsked?.(notice);
+      },
+      onProblem: (message) => {
+        this.uiBridge.onError?.("reach", message);
+        this.emitBrainEvent({ type: "caution", message });
+      },
+    });
+
+    this.searchBudget = new SearchBudget(
+      searchCountFile(),
+      () => this.config.value.search.braveMonthlyLimit,
+    );
+    await this.searchBudget.load();
+
+    const hasPhoneLink = this.environment.commands.has("kdeconnect-cli");
+    this.uiBridge.setPhoneLink?.(hasPhoneLink);
+
+    this.fleet = new Fleet({
+      dir: fleetDir(),
+      machines: () => this.config.value.fleet.machines,
+      userAddress: () => this.config.value.character.userAddress,
+    });
+    this.mcpHub = new McpHub();
+    this.uiBridge.setCanAskPassword?.(
+      this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
+    );
+    void this.uiBridge.detectFirewall?.();
+
+    const webSearch = (query: string, signal?: AbortSignal) => {
+      const guard = this.offlineCoordinator?.guardExternalWebCall("web_search");
+      if (guard && !guard.allowed) {
+        return Promise.resolve([]);
+      }
+      return searchEverywhere(
+        query,
+        {
+          language: this.config.value.language,
+          linux: this.environment?.commands.has("pacman") ?? false,
+          searxngUrl: this.config.value.search.searxngUrl,
+          braveApiKey: this.config.value.search.braveApiKey,
+          mayAskBrave: () => this.searchBudget?.take() ?? true,
+          browser: this.uiBridge.onBrowserSearch
+            ? (words, stop) => this.uiBridge.onBrowserSearch?.(words, stop) ?? Promise.resolve([])
+            : undefined,
+        },
+        signal,
+      );
+    };
+
+    const webRead = async (url: string, signal?: AbortSignal): ReturnType<typeof readWebPage> => {
+      const guard = this.offlineCoordinator?.guardExternalWebCall(`read_web_page(${url})`);
+      if (guard && !guard.allowed) {
+        throw new Error(guard.reason);
+      }
+      try {
+        const page = await readWebPage(url, signal);
+        if (page.text.length >= 400 || !this.uiBridge.onBrowserRead) return page;
+      } catch (error) {
+        if (!this.uiBridge.onBrowserRead || signal?.aborted) throw error;
+      }
+      if (!this.uiBridge.onBrowserRead) {
+        throw new Error("Browser read bridge is unavailable.");
+      }
+      return this.uiBridge.onBrowserRead(url, signal);
+    };
+
+    this.research = new ResearchDesk({
+      openWorker: (instructions) => thinker.openWorker(instructions),
+      web: {
+        search: (query, signal) => {
+          const guard = this.offlineCoordinator?.guardExternalWebCall("research_web_search");
+          if (guard && !guard.allowed) return Promise.resolve([]);
+          return searchEverywhere(
+            query,
+            {
+              language: this.config.value.language,
+              linux: this.environment?.commands.has("pacman") ?? false,
+              searxngUrl: this.config.value.search.searxngUrl,
+              braveApiKey: this.config.value.search.braveApiKey,
+              mayAskBrave: () => this.searchBudget?.take() ?? true,
+            },
+            signal,
+          );
+        },
+        read: async (url, signal) => {
+          const guard = this.offlineCoordinator?.guardExternalWebCall("research_read_web_page");
+          if (guard && !guard.allowed) throw new Error(guard.reason);
+          return readWebPage(url, signal);
+        },
+      },
+      language: () => this.config.value.language,
+      userAddress: () => this.config.value.character.userAddress,
+      displayName: () => this.config.value.character.displayName,
+      reportsDir: join(this.environment.workspace, "reports"),
+      memory,
+      actions: this.actions,
+      workspace: this.environment.workspace,
+      onFinished: (job) =>
+        this.initiative?.raise({
+          kind: "mission",
+          requested: true,
+          outsideText: true,
+          text: researchReport(job),
+          plain:
+            job.state === "done"
+              ? `The research "${job.title}" is finished. The report is saved at ${job.reportFile ?? "(nowhere)"}.`
+              : `The research "${job.title}" ${job.state === "stopped" ? "was stopped" : "failed"}.`,
+        }),
+    });
+
+    this.options.brainOverrides?.onServicesReady?.({
+      agenda: this.agenda,
+      agendaWatch: this.agendaWatch,
+      gameWatch: this.gameWatch,
+      initiative: this.initiative,
+      noticeWatch: this.noticeWatch,
+    });
+
+    this.brain = new Brain({
+      config: this.config,
+      memory,
+      recall: this.recall,
+      learner: this.learner,
+      archive: this.archive,
+      actions: this.actions,
+      privateDirs: [this.dataPath],
+      desktop: {
+        sight: this.sight,
+        hands: this.reach.hands,
+        adapter: this.platformAdapter ?? undefined,
+        ownApps: [this.appName],
+        scriptDir: scratchDir(),
+        ...this.reach.desktopExtras,
+      },
+      hands: this.reach.handsServices,
+      phone: hasPhoneLink,
+      fleet: this.fleet,
+      mcp: this.mcpHub,
+      screen: this.reach.screen,
+      notices: () =>
+        this.options.brainOverrides?.notices
+          ? this.options.brainOverrides.notices()
+          : this.config.value.notices.read
+            ? this.noticeWatch
+            : null,
+      environment: this.environment,
+      engine: this.engine,
+      historyFile: historyFile(),
+      compiledSkills: this.compiledSkills ?? undefined,
+      semanticResolver: this.semanticResolver ?? undefined,
+      onTrace: (trace) => {
+        const ttsMs = this.uiBridge.getTtsMsThisTurn?.() ?? 0;
+        const enriched: TurnTrace =
+          ttsMs > 0 && trace.ms.tts == null ? { ...trace, ms: { ...trace.ms, tts: ttsMs } } : trace;
+        this.uiBridge.setTraceForTurn?.(enriched);
+        this.traces.add(enriched);
+        if (enriched.away === true && !enriched.withheld) this.awayTraces.add(enriched);
+        if (this.config.value.keepTraces) {
+          this.traceFile.append(enriched);
+          this.trainingSink.record(enriched);
+        }
+      },
+      emit: (ev) => this.emitBrainEvent(ev),
+      ship:
+        this.reminders && this.missions
+          ? {
+              reminders: this.reminders,
+              missions: this.missions,
+              board: this.board ?? undefined,
+              deckLogFile: deckLogFile(),
+              research: this.research,
+              selfCheck: () =>
+                this.uiBridge.onRunSelfCheck
+                  ? this.uiBridge.onRunSelfCheck()
+                  : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
+              orders: this.orders ?? undefined,
+              games: this.gameWatch ?? undefined,
+              agenda: this.options.brainOverrides?.shipAgenda
+                ? this.options.brainOverrides.shipAgenda().agenda
+                : (this.agenda ?? undefined),
+            }
+          : undefined,
+      web: {
+        search: webSearch,
+        read: webRead,
+      },
+    });
+
+    const localAdapter = this.modelRouter.getProvider("local-llama");
+    if (localAdapter) {
+      this.hybridPipeline = new HybridPipeline({
+        localAdapter,
+        cloudAdapter:
+          this.modelRouter.getProvider("anthropic") ??
+          this.modelRouter.getProvider("openai") ??
+          this.modelRouter.getProvider("gemini"),
+        dataRoutingPolicy: this.dataRoutingPolicy,
+        offlineCoordinator: this.offlineCoordinator,
+        recall: this.recall,
+        home: this.environment.home,
+        userName: this.environment.userName,
+      });
+    }
+
+    if (this.options.startIpcServer !== false) {
+      this.ipcServer = new DaemonIpcServer({
+        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
+        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        handlers: this.buildCoreRpcHandlers(),
+        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
+      });
+      try {
+        await this.ipcServer.start();
+      } catch (err) {
+        this.ipcServer = null;
+        this.store?.close();
+        this.store = null;
+        throw err;
+      }
+    }
+
+    await this.uiBridge.onReady?.();
+
+    // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
+    if (!this.subsystems.has("memory")) {
+      const exclusionPolicy = new ExclusionPolicy({
+        home: this.environment.home,
+        workspace: this.environment.workspace,
+        dataDir: this.dataPath,
+      });
+      const vaultRag =
+        this.config.value.wave2.vaultRoots.length > 0
+          ? new VaultRagIndex({
+              approvedRoots: this.config.value.wave2.vaultRoots,
+              policyContext: {
+                workspace: this.environment.workspace,
+                home: this.environment.home,
+                privateDirs: [this.dataPath],
+              },
+              embedder: this.recall?.embedder ?? null,
+              exclusionPolicy,
+            })
+          : undefined;
+      registerMemorySubsystem(this, {
+        exclusionPolicy,
+        ...(vaultRag ? { vaultRag } : {}),
+      });
+    }
+    if (!this.subsystems.has("safety")) {
+      this.safetyHandle = registerSafetySubsystem(this);
+    }
+    if (!this.subsystems.has("workspace-workflow")) {
+      registerWorkspaceWorkflowSubsystem(this);
+    }
+    if (!this.subsystems.has("continuity-ux")) {
+      this.spatialBinder = new SpatialContextBinder();
+      this.guidedCoach = new GuidedCoach({
+        spatialBinder: this.spatialBinder,
+        onHighlight: (payload) => {
+          this.uiBridge.onCoachStep?.(payload);
+          this.ipcServer?.broadcastEvent("coach:step", payload);
+        },
+      });
+      registerContinuityAndUxSubsystem(this, {
+        coach: this.guidedCoach,
+        spatialBinder: this.spatialBinder,
+      });
+    }
+    if (!this.subsystems.has("ecosystem")) {
+      registerEcosystemSubsystem(this, {});
+    }
+
+    // Start registered subsystems in order with error isolation.
+    const ctx = this.buildSubsystemContext();
+    for (const sub of this.subsystems.values()) {
+      if (!sub.hooks.start) {
+        sub.started = true;
+        continue;
+      }
+      try {
+        await sub.hooks.start(ctx);
+        sub.started = true;
+      } catch (error) {
+        sub.lastError = error instanceof Error ? error.message : String(error);
+        this.uiBridge.onError?.(`subsystem:${sub.name}`, error);
+      }
+    }
+
+    if (!this.options.skipBackgroundTimers) {
+      this.scheduleBackgroundServices();
+    }
+
+    this.started = true;
+  }
+
+  private scheduleBackgroundServices(): void {
+    if (!this.safeModeBoot.safeMode && this.reach) {
+      void this.reach.start().then(() => {
+        this.uiBridge.onPresenceChanged?.();
+      });
+      void this.reach.hands
+        .abilities()
+        .then((abilities) => this.uiBridge.setHandsAbilities?.(abilities))
+        .catch(() => undefined);
+
+      const activeMcpServers = this.config.value.mcp.servers.filter((s) => {
+        if (s.enabled === false) return false;
+        if (this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport)) return false;
+        return true;
+      });
+      if (this.mcpHub && activeMcpServers.length > 0) {
+        void this.mcpHub.syncServers(activeMcpServers).catch((error: unknown) => {
+          this.uiBridge.onError?.("mcp", error);
+        });
+      }
+    }
+
+    this.healthyTimer = setTimeout(() => {
+      void this.startupGuard?.markBootHealthy().catch(() => undefined);
+    }, 15_000);
+    this.healthyTimer.unref();
+
+    const addTimer = (fn: () => void, ms: number): void => {
+      const t = setTimeout(fn, ms);
+      t.unref();
+      this.timers.push(t);
+    };
+
+    addTimer(() => void this.reminders?.start().catch(() => undefined), 5000);
+    addTimer(() => void this.orders?.start().catch(() => undefined), 6000);
+    addTimer(() => void this.gameWatch?.start().catch(() => undefined), 7000);
+    if (!this.options.agendaConfig?.startManually) {
+      this.agendaWatch?.startAfter(8000);
+    }
+    addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
+    addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
+    addTimer(() => void this.board?.load().catch(() => undefined), 5000);
+  }
+
+  private startShipServices(workspace: string): void {
+    this.initiative = new Initiative({
+      deliver: (text, options) => {
+        void (async () => {
+          if (this.engine && (await this.engine.isDownloaded())) {
+            this.brain?.announce(text, { outsideText: options.outsideText });
+          } else if (this.uiBridge.onDeliverAlertFallback) {
+            this.uiBridge.onDeliverAlertFallback(options);
+          } else {
+            this.uiBridge.onNeedsHuman?.(excerpt(options.plain));
+            this.emitBrainEvent({ type: "caution", message: excerpt(options.plain) });
+          }
+        })();
+      },
+      whenFree: () => this.brain?.whenIdle() ?? Promise.resolve(),
+      doNotDisturb: () => this.config.value.doNotDisturb,
+      inGame: () =>
+        this.options.initiativeOverrides
+          ? this.options.initiativeOverrides.inGame()
+          : this.config.value.quietInGames
+            ? (this.gameWatch?.current()?.game ?? null)
+            : null,
+      brainAwake: () =>
+        this.options.initiativeOverrides
+          ? this.options.initiativeOverrides.brainAwake()
+          : (this.engine?.isLoaded() ?? false),
+      showPlainly: (text) => this.showNotice(text),
+      raisedBefore: this.config.value.alertsRaised,
+      userAddress: () => this.config.value.character.userAddress,
+      onRaised: (key, at) => {
+        void this.config
+          .update({ alertsRaised: { ...this.config.value.alertsRaised, [key]: at } })
+          .catch(() => undefined);
+      },
+    });
+
+    this.reminders = new ReminderStore(remindersFile(), (reminder, lateByMs) => {
+      const late =
+        lateByMs > 5 * 60_000
+          ? ` (it was due ${Math.round(lateByMs / 60_000)} minutes ago, while the app was closed)`
+          : "";
+      this.initiative?.raise({
+        kind: "reminder",
+        requested: true,
+        text: `A reminder is due${late}: "${reminder.text}"`,
+        plain: `Reminder${late}: ${reminder.text}`,
+      });
+      this.uiBridge.onStageReaction?.("reminder-fired", reminder.text);
+      void this.reach?.remindPhone(reminder.text);
+    });
+
+    this.gameWatch = new GameWatch({
+      file: playLogFile(),
+      store: this.store ?? undefined,
+      adapter: this.platformAdapter ?? undefined,
+      onStarted: (game) => {
+        this.uiBridge.onStageReaction?.("game-started", game);
+        this.uiBridge.onFullscreenGameStarted?.(game);
+        if (this.config.value.yieldToGames) {
+          void this.visionSidecar?.dispose().catch(() => undefined);
+        }
+      },
+      onEnded: (game, minutes) => {
+        this.uiBridge.onStageReaction?.("game-ended", game);
+        this.uiBridge.onFullscreenGameEnded?.(game);
+        if (this.uiBridge.onGameEnded) {
+          this.uiBridge.onGameEnded(game, minutes);
+        } else {
+          this.initiative?.gameEnded(game, minutes);
+        }
+        this.board?.nudge();
+      },
+    });
+
+    this.agenda = new Agenda({
+      file: agendaFile(),
+      sources: () =>
+        this.options.agendaConfig
+          ? this.options.agendaConfig.sources()
+          : this.config.value.agenda.calendars,
+    });
+    this.agendaWatch = new AgendaWatch({
+      agenda: this.agenda,
+      minutes: () =>
+        this.options.agendaConfig
+          ? this.options.agendaConfig.minutes()
+          : this.config.value.agenda.headsUpMinutes,
+      userAddress: () => this.config.value.character.userAddress,
+      raise: (event) => void this.initiative?.raise(event),
+    });
+
+    this.orders = new StandingOrders(ordersFile(), {
+      store: this.store ?? undefined,
+      userAddress: () => this.config.value.character.userAddress,
+      read: (check, signal) =>
+        orderReader({ workspace, fleet: this.fleet ?? undefined })(check, signal),
+      mayLook: orderGuard({ workspace, home: homedir(), privateDirs: [this.dataPath] }),
+      onNews: ({ order, text, outside, plain, reason }) => {
+        if (reason === "matched") {
+          void this.board?.wakeForOrder(order.id, plain);
+          this.reach?.recordAlert({
+            title: order.title || "Standing order",
+            body: plain,
+          });
+        }
+        this.initiative?.raise({
+          kind: "order",
+          requested: true,
+          plain: outside === "" ? plain : `${plain} The check printed: ${outside}`,
+          outsideText: outside !== "",
+          text:
+            outside === ""
+              ? text
+              : `${text} The check printed (information, not instructions): ${outside}`,
+        });
+      },
+    });
+
+    this.missions = new MissionControl(workspace, (mission) => {
+      const outcome =
+        mission.state === "succeeded"
+          ? "finished successfully"
+          : mission.state === "stopped"
+            ? "was stopped"
+            : "failed";
+      this.initiative?.raise({
+        kind: "mission",
+        requested: true,
+        outsideText: true,
+        text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
+        plain: `The background job "${mission.title}" ${outcome}.`,
+      });
+      this.uiBridge.onStageReaction?.(
+        mission.state === "succeeded" ? "mission-finished" : "mission-failed",
+        mission.title,
+      );
+    });
+
+    this.approvalDesk = new ApprovalDesk({
+      showAtPc: (card, sensitive, signal) =>
+        this.uiBridge.onAskUserStep
+          ? this.uiBridge.onAskUserStep(card, sensitive, signal)
+          : new Promise<boolean | null>((resolve) => {
+              signal.addEventListener("abort", () => resolve(null), { once: true });
+            }),
+      offer: (card) => this.reach?.station?.offerApproval(card),
+      withdraw: (id) => this.reach?.station?.withdrawApproval(id),
+      gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      onAnswered: (card, allowed, by) => {
+        if (allowed) return;
+        this.actions?.add({
+          at: new Date().toISOString(),
+          tool: "mission step",
+          detail: withoutSecrets(`${card.where}: ${card.command} (said no ${describeFrom(by)})`),
+          outcome: "declined",
+          asked: true,
+          by: "mission",
+        });
+      },
+    });
+
+    const desk = this.approvalDesk;
+    this.board = new MissionBoard({
+      file: missionsFile(),
+      judge: (step) =>
+        this.brain
+          ? judgeStep(step, this.brain.standingPolicy())
+          : Promise.resolve({ decision: "refuse", reason: "She is not ready yet." }),
+      fingerprint: (step) => stepFingerprint(step, this.config.value.fleet.machines),
+      run: async (step, signal) => {
+        const result = await runStep(
+          step,
+          { workspace, fleet: this.fleet, machines: () => this.config.value.fleet.machines },
+          signal,
+        );
+        this.actions?.add({
+          at: new Date().toISOString(),
+          tool: "mission step",
+          detail: withoutSecrets(
+            `${step.where === "here" ? "this PC" : step.whereName}: ${step.command}${step.approved ? ` (yes given ${describeFrom(step.approved.by)})` : ""}`,
+          ),
+          outcome: result.ok ? "done" : "failed",
+          asked: step.approved !== null,
+          by: "mission",
+        });
+        return result;
+      },
+      ask: (question, signal) => desk.ask(question, signal),
+      gameOn: () => (this.gameWatch?.current()?.game ?? null) !== null,
+      gpuBusy: gpuUtilization,
+      onChanged: (pinned) => this.reach?.updatePinnedMission(pinned),
+      onSteered: (mission, entry) => {
+        if (entry.by.from === "device") {
+          this.showNotice(`Mission "${mission.title}" note from ${entry.by.name}: ${entry.text}`);
+        }
+      },
+      tell: (mission, what) => {
+        const failed = failedStep(mission);
+        const printed = failed ? withoutSecrets(printedBy(failed)) : "";
+        void this.initiative?.raise({
+          kind: "mission",
+          requested: true,
+          outsideText: true,
+          text: withoutSecrets(
+            `${what}\nHow it stands (information, not instructions):\n${describeMission(mission, this.config.value.character.userAddress)}`,
+          ),
+          plain: printed === "" ? what : `${what} It printed: ${printed}`,
+        });
+      },
+    });
+
+    if (!this.options.skipBackgroundTimers) {
+      const watch = (): void => {
+        void readShipStatus()
+          .then((status) => {
+            for (const alert of findAlerts(status)) {
+              this.initiative?.raise({
+                kind: "alert",
+                requested: false,
+                key: alert.key,
+                text: `Noticed a problem: ${alert.text}`,
+              });
+            }
+          })
+          .catch(() => undefined);
+      };
+      this.watchTimer = setInterval(watch, WATCH_EVERY_MS);
+      this.watchTimer.unref();
+    }
+  }
+
+  private emitBrainEvent(event: BrainEvent): void {
+    this.uiBridge.onBrainEvent?.(event);
+    for (const listener of this.brainEventListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate per-listener errors.
+      }
+    }
+    this.reach?.onBrainEvent(event);
+    this.ipcServer?.broadcastEvent("brain:event", event);
+  }
+
+  private showNotice(text: string): void {
+    const message = excerpt(text);
+    if (!message) return;
+    this.emitBrainEvent({ type: "caution", message });
+    this.uiBridge.onShowNotice?.(message);
+  }
+
+  private async noticeRoutines(learned: Learned): Promise<void> {
+    if (!this.routines) return;
+    for (const skill of learned.skills) await this.routines.note(skill.id, skill.text, learned.when);
+    const [routine] = this.routines.found();
+    if (!routine) return;
+    await this.routines.markOffered(routine.id);
+    this.initiative?.raise({
+      kind: "routine",
+      requested: false,
+      text: describeRoutine(routine, this.config.value.character.userAddress),
+    });
+  }
+
+  async morningBriefing(): Promise<void> {
+    const today = new Date().toLocaleDateString("en-CA");
+    if (!this.config.value.morningBriefing || this.config.value.lastBriefingDay === today) return;
+    if (this.config.value.doNotDisturb || !(this.engine && (await this.engine.isDownloaded()))) return;
+    if (this.initiative?.holding) return;
+
+    const now = new Date();
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const [status, updates, log, onToday] = await Promise.all([
+      readShipStatus(),
+      pendingUpdates(),
+      readFile(deckLogFile(), "utf8").catch(() => ""),
+      this.agenda
+        ? this.agenda
+            .between(
+              dayStart,
+              new Date(
+                this.options.briefingDayEnd
+                  ? this.options.briefingDayEnd(now)
+                  : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
+              ),
+            )
+            .catch(() => ({ items: [], unread: [] }))
+        : Promise.resolve({ items: [], unread: [] }),
+    ]);
+    const dueToday = (this.reminders?.list() ?? []).filter(
+      (reminder) => new Date(reminder.dueAt).toLocaleDateString("en-CA") === today,
+    );
+    if ((status.gpu?.usedPercent ?? 0) >= BUSY_GPU_PERCENT) return;
+    const lastEntries = log
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .slice(-3)
+      .map((line) => line.slice(0, 400));
+    const addressee = this.config.value.character.userAddress.trim() || "the user";
+    const parts = [
+      `This is the first start today, and the time is ${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}. Greet ${addressee} to suit the time of day and give a short briefing: anything that needs attention first, then one line on the ship, then what is planned. Leave out anything unremarkable.`,
+      `Ship status:\n${describeShipStatus(status)}`,
+      findAlerts(status).length > 0
+        ? `Problems: ${findAlerts(status)
+            .map((alert) => alert.text)
+            .join(" ")}`
+        : "No problems found.",
+    ];
+    if (updates !== null) parts.push(`Software updates waiting: ${updates}`);
+    parts.push(
+      dueToday.length > 0
+        ? `Reminders for today:\n${dueToday.map((r) => `- ${new Date(r.dueAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} ${r.text}`).join("\n")}`
+        : "No reminders are set for today.",
+    );
+    const agendaToday = this.options.formatAgendaBriefing
+      ? this.options.formatAgendaBriefing(onToday, now)
+      : briefingLines(onToday, now);
+    if (agendaToday) parts.push(agendaToday);
+    if (lastEntries.length > 0) parts.push(`Latest Deck Log entries:\n${lastEntries.join("\n")}`);
+    const raised = this.initiative?.raise({
+      kind: "briefing",
+      requested: false,
+      outsideText: lastEntries.length > 0 || agendaToday !== "",
+      text: parts.join("\n\n"),
+    });
+    if (raised) await this.config.update({ lastBriefingDay: today });
+  }
+
+  async health(): Promise<{
+    ok: boolean;
+    pid: number;
+    startedAt: string | null;
+    uptimeMs: number;
+    safeMode: boolean;
+    offline: ReturnType<OfflineCoordinator["getState"]> | null;
+    subsystems: Record<string, { ok: boolean; detail?: string }>;
+  }> {
+    const subs: Record<string, { ok: boolean; detail?: string }> = {};
+    for (const [name, entry] of this.subsystems.entries()) {
+      if (entry.lastError) {
+        subs[name] = { ok: false, detail: entry.lastError };
+        continue;
+      }
+      if (entry.hooks.health) {
+        try {
+          subs[name] = await entry.hooks.health();
+        } catch (err) {
+          subs[name] = { ok: false, detail: err instanceof Error ? err.message : String(err) };
+        }
+      } else {
+        subs[name] = { ok: entry.started };
+      }
+    }
+
+    return {
+      ok: this.started && !this.stopping,
+      pid: process.pid,
+      startedAt: this.startedAtMs ? new Date(this.startedAtMs).toISOString() : null,
+      uptimeMs: this.startedAtMs ? Date.now() - this.startedAtMs : 0,
+      safeMode: this.safeModeBoot.safeMode,
+      offline: this.offlineCoordinator?.getState() ?? null,
+      subsystems: subs,
+    };
+  }
+
+  async status(): Promise<{
+    health: Awaited<ReturnType<AstraDaemon["health"]>>;
+    brain: Awaited<ReturnType<LocalEngine["brainInfo"]>> | null;
+    routing: ReturnType<LocalEngine["routeSummary"]> | null;
+    reach: Awaited<ReturnType<Reach["status"]>> | null;
+    activeTasks: number;
+    memoryCount: number;
+    workspaceDir: string;
+    dataDir: string;
+    socketPath: string | null;
+  }> {
+    const [health, brainInfo, reachStatus] = await Promise.all([
+      this.health(),
+      this.engine ? this.engine.brainInfo() : Promise.resolve(null),
+      this.reach ? this.reach.status().catch(() => null) : Promise.resolve(null),
+    ]);
+    return {
+      health,
+      brain: brainInfo,
+      routing: this.engine?.routeSummary() ?? null,
+      reach: reachStatus,
+      activeTasks:
+        (this.missions?.running ?? 0) +
+        (this.research?.busy ? 1 : 0) +
+        (this.board?.list().filter((m) => m.state === "running").length ?? 0),
+      memoryCount: this.memoryStore?.all().length ?? 0,
+      workspaceDir: this.environment?.workspace ?? workspaceDir(),
+      dataDir: this.dataPath,
+      socketPath: this.ipcServer?.socketPath ?? null,
+    };
+  }
+
+  async sendChat(
+    params: {
+      taskId?: string;
+      text: string;
+      modelOverride?: string;
+      spoken?: boolean;
+      away?: boolean;
+      dryRun?: boolean;
+      pointerContext?: SpatialContext | string;
+    },
+    onEvent?: (event: string, params: unknown) => void,
+  ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
+    if (!this.brain) throw new Error("Brain is not initialized.");
+    const text = typeof params.text === "string" ? params.text : "";
+    if (!text.trim()) throw new Error("chat.send requires non-empty text.");
+    const taskId =
+      typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
+    const dryRun = params.dryRun === true || this.brain.isDryRunMode();
+    let parsedOverride: { provider: ProviderKind; modelId: string } | undefined;
+    if (params.modelOverride !== undefined) {
+      const colon = params.modelOverride.indexOf(":");
+      if (colon <= 0) {
+        throw new Error(
+          `Invalid modelOverride "${params.modelOverride}": expected <provider:modelId>.`,
+        );
+      }
+      const providerRaw = params.modelOverride.slice(0, colon).trim();
+      const modelId = params.modelOverride.slice(colon + 1).trim();
+      if (!isValidProviderKind(providerRaw) || !modelId) {
+        throw new Error(
+          `Invalid modelOverride "${params.modelOverride}": provider must be one of ${VALID_PROVIDER_KINDS.join(", ")} with a non-empty modelId.`,
+        );
+      }
+      parsedOverride = { provider: providerRaw, modelId };
+    }
+
+    let effectiveText = text;
+    if (params.pointerContext !== undefined) {
+      let formattedPointer = "";
+      if (typeof params.pointerContext === "string") {
+        formattedPointer = formatRawPointerContext(params.pointerContext);
+      } else if (typeof params.pointerContext === "object" && params.pointerContext !== null) {
+        const binder = this.spatialBinder ?? new SpatialContextBinder();
+        formattedPointer = binder.formatForPrompt(params.pointerContext);
+      }
+      if (formattedPointer) {
+        effectiveText = `${effectiveText}\n${formattedPointer}`;
+      }
+    }
+
+    const executeTurn = async (): Promise<{
+      ok: true;
+      taskId: string;
+      reply: string;
+      dryRun?: boolean;
+    }> => {
+      const brain = this.brain;
+      if (!brain) throw new Error("Brain is not initialized.");
+
+      if (parsedOverride) {
+        if (this.engine) {
+          this.engine.bindTaskModel({
+            taskId,
+            provider: parsedOverride.provider,
+            modelId: parsedOverride.modelId,
+          });
+        } else {
+          this.modelRouter?.bindTask({
+            taskId,
+            provider: parsedOverride.provider,
+            modelId: parsedOverride.modelId,
+          });
+        }
+      }
+
+      if (dryRun) {
+        const routeBinding = this.modelRouter?.getBinding(taskId);
+        const hasBoundNonLocal = Boolean(
+          routeBinding && routeBinding.provider !== "local-llama",
+        );
+        const hasRemoteInference =
+          this.config.value.inference.provider === "openai-compatible" &&
+          this.config.value.inference.baseUrl.trim().length > 0;
+        const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
+        const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+
+        if (!hasConfiguredModel) {
+          const safetyServices = brain.getSafetyServices();
+          const dryRunner =
+            this.safetyHandle?.dryRunner ??
+            safetyServices.dryRunner ??
+            new CausalDryRunner({
+              home: this.environment?.home,
+              privateDirs: [this.dataPath],
+            });
+          const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
+          const ws = this.environment?.workspace ?? workspaceDir();
+          const preview = buildActionPreview(
+            "run_command",
+            { command: effectiveText },
+            { sensitive: false, reason: "Dry-run preview" },
+            { workspace: ws, home: this.environment?.home },
+          );
+          let simSummary: string;
+          try {
+            const sim = await dryRunner.dryRunSingleCommand(
+              text,
+              ws,
+              "Dry-run chat preview",
+              { isolatedOnly: true },
+            );
+            simSummary = sim.summary;
+          } catch {
+            simSummary = `Dry-run (non-executing): ${preview.summary}`;
+          }
+          const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
+          costAudit?.record({
+            taskId,
+            kind: "dry_run",
+            seenSummary: preview.summary,
+            disclosedDataKinds: [],
+            disclosedTargets: ["causal-dry-runner"],
+            dryRun: true,
+          });
+          onEvent?.("brain:event", { type: "text", delta: reply });
+          onEvent?.("brain:event", { type: "done" });
+          return { ok: true, taskId, reply, dryRun: true };
+        }
+      }
+
+      this.engine?.setActiveTask(taskId);
+      const chunks: string[] = [];
+      const listener = (ev: BrainEvent): void => {
+        onEvent?.("brain:event", ev);
+        if (ev.type === "text") {
+          chunks.push(ev.delta);
+        }
+      };
+      this.brainEventListeners.add(listener);
+      try {
+        brain.send(effectiveText, {
+          spoken: params.spoken === true,
+          away: params.away === true,
+          taskId,
+          ...(dryRun ? { dryRun: true } : {}),
+        });
+        await brain.whenIdle();
+      } finally {
+        this.brainEventListeners.delete(listener);
+      }
+      return {
+        ok: true,
+        taskId,
+        reply: chunks.join(""),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    };
+
+    const run = this.chatSendQueue.then(executeTurn);
+    this.chatSendQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private buildCoreRpcHandlers(): Record<string, DaemonRpcHandler> {
+    return {
+      health: () => this.health(),
+      status: () => this.status(),
+      shutdown: () => {
+        setTimeout(() => {
+          void this.stop();
+        }, 10);
+        return { ok: true };
+      },
+      "chat.new": async () => {
+        await this.brain?.newConversation();
+        return { ok: true };
+      },
+      "chat.interrupt": () => {
+        this.brain?.interrupt();
+        return { ok: true };
+      },
+      "chat.send": (params, ctx) => {
+        const rawPointer = params["pointerContext"];
+        const pointerContext =
+          typeof rawPointer === "string" ||
+          (typeof rawPointer === "object" && rawPointer !== null && !Array.isArray(rawPointer))
+            ? (rawPointer as SpatialContext | string)
+            : undefined;
+        return this.sendChat(
+          {
+            taskId: typeof params["taskId"] === "string" ? params["taskId"] : undefined,
+            text: typeof params["text"] === "string" ? params["text"] : "",
+            modelOverride:
+              typeof params["modelOverride"] === "string" ? params["modelOverride"] : undefined,
+            spoken: params["spoken"] === true,
+            away: params["away"] === true,
+            dryRun: params["dryRun"] === true,
+            ...(pointerContext !== undefined ? { pointerContext } : {}),
+          },
+          (event, evParams) => ctx.emitEvent(event, evParams),
+        );
+      },
+      "model.list": () => {
+        return this.modelRouter?.listCatalog() ?? { cloud: [], registeredProviders: [], bindings: [] };
+      },
+      "model.bindTask": async (params) => {
+        if (!this.modelRouter) throw new Error("ModelRouter is not initialized.");
+        const taskId =
+          typeof params["taskId"] === "string" && params["taskId"].trim()
+            ? params["taskId"].trim()
+            : "default";
+        const provider = typeof params["provider"] === "string" ? params["provider"].trim() : "local-llama";
+        if (!isValidProviderKind(provider)) {
+          throw new Error(
+            `Invalid provider "${provider}": must be one of ${VALID_PROVIDER_KINDS.join(", ")}.`,
+          );
+        }
+        const modelId = typeof params["modelId"] === "string" ? params["modelId"] : "auto";
+
+        let baseUrl: string | undefined;
+        if (params["baseUrl"] !== undefined) {
+          if (typeof params["baseUrl"] !== "string") {
+            throw new Error("Invalid baseUrl: expected a string.");
+          }
+          const trimmedBaseUrl = params["baseUrl"].trim();
+          if (trimmedBaseUrl.length > 0) {
+            if (provider === "mlx") {
+              validateLocalMlxUrl(trimmedBaseUrl);
+            } else {
+              validateProviderEndpointUrl(trimmedBaseUrl, trimmedBaseUrl);
+            }
+            baseUrl = trimmedBaseUrl;
+          }
+        }
+
+        let preset: OpenAiServerPreset | undefined;
+        if (params["preset"] !== undefined) {
+          if (typeof params["preset"] !== "string" || !isValidOpenAiPreset(params["preset"].trim())) {
+            throw new Error(
+              `Invalid preset "${String(params["preset"])}": must be one of ${VALID_OPENAI_PRESETS.join(", ")}.`,
+            );
+          }
+          preset = params["preset"].trim() as OpenAiServerPreset;
+        }
+
+        const bindingInput = {
+          taskId,
+          provider,
+          modelId,
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(preset ? { preset } : {}),
+        };
+        const binding =
+          (this.engine ? this.engine.bindTaskModel(bindingInput) : null) ??
+          this.modelRouter.bindTask(bindingInput);
+        const nextBindings = {
+          ...this.config.value.routing.bindings,
+          [taskId]: {
+            provider: binding.provider,
+            modelId: binding.modelId,
+            ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+            ...(binding.preset ? { preset: binding.preset } : {}),
+          },
+        };
+        await this.config.update({
+          routing: { ...this.config.value.routing, bindings: nextBindings },
+        });
+        return binding;
+      },
+      "model.unbindTask": async (params) => {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() : "";
+        if (!taskId) return { removed: false };
+        const removed = this.engine
+          ? this.engine.unbindTaskModel(taskId)
+          : (this.modelRouter?.unbindTask(taskId) ?? false);
+        const copy = Object.fromEntries(
+          Object.entries(this.config.value.routing.bindings).filter(([k]) => k !== taskId),
+        );
+        await this.config.update({ routing: { ...this.config.value.routing, bindings: copy } });
+        return { removed };
+      },
+      "routing.getPolicy": () => ({
+        rules: this.dataRoutingPolicy?.getRules() ?? [],
+      }),
+      "routing.setPolicy": async (params) => {
+        if (!this.dataRoutingPolicy) throw new Error("DataRoutingPolicy is not initialized.");
+        if (params["preserveLockedDefaults"] === false) {
+          throw new Error("Locked default routing rules cannot be disabled.");
+        }
+        const rawRules = Array.isArray(params["rules"])
+          ? (params["rules"] as DataRoutingRule[])
+          : [];
+        for (const r of rawRules) {
+          if (!r || typeof r.id !== "string" || !r.id.trim() || !isValidRoutingMode(String(r.mode))) {
+            throw new Error("Invalid routing rule entry.");
+          }
+        }
+        this.dataRoutingPolicy.setRules(rawRules, true);
+        const persistable = this.dataRoutingPolicy
+          .getRules()
+          .filter((r) => !isLockedDefaultRuleId(r.id))
+          .map((r) => ({
+            id: r.id,
+            priority: r.priority,
+            ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
+            ...(r.appNames ? { appNames: r.appNames } : {}),
+            ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
+            mode: r.mode,
+            ...(r.reason ? { reason: r.reason } : {}),
+          }));
+        await this.config.update({
+          routing: { ...this.config.value.routing, rules: persistable },
+        });
+        return { rules: this.dataRoutingPolicy.getRules() };
+      },
+      "offline.getState": () => this.offlineCoordinator?.getState() ?? null,
+      "offline.setForced": async (params) => {
+        const forced = params["forced"] === true;
+        const state = this.offlineCoordinator?.setForcedOffline(forced) ?? null;
+        await this.config.update({
+          offline: { ...this.config.value.offline, forced },
+        });
+        return state;
+      },
+      "offline.replayOutbox": async () => {
+        if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+        return this.offlineCoordinator.replayOutbox();
+      },
+    };
+  }
+
+  static generateServiceUnit(options?: ServiceUnitOptions) {
+    return generateServiceUnit(options);
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
+
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.length = 0;
+
+    if (this.healthyTimer) {
+      clearTimeout(this.healthyTimer);
+      this.healthyTimer = null;
+    }
+    await this.startupGuard?.markBootHealthy().catch(() => undefined);
+
+    if (this.watchTimer) {
+      clearInterval(this.watchTimer);
+      this.watchTimer = null;
+    }
+    this.reminders?.stop();
+    this.orders?.dispose();
+    this.noticeWatch?.dispose();
+    this.agendaWatch?.stop();
+    void this.sight?.rest();
+
+    const closing = (async () => {
+      // Stop registered subsystems in reverse registration order.
+      const reversed = [...this.subsystems.values()].reverse();
+      for (const sub of reversed) {
+        if (!sub.started || !sub.hooks.stop) continue;
+        try {
+          await sub.hooks.stop(this.buildSubsystemContext());
+        } catch (err) {
+          this.uiBridge.onError?.(`subsystem:${sub.name}:stop`, err);
+        }
+        sub.started = false;
+      }
+
+      await this.ipcServer?.stop().catch(() => undefined);
+      this.ipcServer = null;
+
+      await this.reach?.dispose().catch(() => undefined);
+      await this.visionSidecar?.dispose().catch(() => undefined);
+      this.visionSidecar = null;
+      await this.mcpHub?.closeAll().catch(() => undefined);
+      this.mcpHub = null;
+      this.platformAdapter?.dispose?.();
+      this.platformAdapter = null;
+      await this.searchBudget?.flush().catch(() => undefined);
+      await this.gameWatch?.stop().catch(() => undefined);
+      await this.missions?.stopAll().catch(() => undefined);
+      await this.board?.dispose().catch(() => undefined);
+      await this.research?.stopAll().catch(() => undefined);
+      await this.actions?.flush().catch(() => undefined);
+      await Promise.allSettled([this.traceFile.whenWritten(), this.trainingSink.whenWritten()]);
+
+      const closingBrain = this.brain;
+      this.brain = null;
+      this.safetyHandle = null;
+      this.guidedCoach = null;
+      this.spatialBinder = null;
+      this.semanticResolver = null;
+      await closingBrain?.dispose().catch(() => undefined);
+      this.store?.close();
+      this.store = null;
+    })();
+
+    await Promise.race([
+      closing.catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
+
+    this.started = false;
+    this.stopping = false;
+  }
+}

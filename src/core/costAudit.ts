@@ -1,0 +1,824 @@
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { SQLInputValue } from "node:sqlite";
+import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
+import { GENESIS_HASH } from "./actionLog.ts";
+import type { Brain } from "./brain.ts";
+import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
+import { CausalDryRunner } from "./dryRun.ts";
+import { buildActionPreview, toolVerdict, type PolicyContext } from "./permissions.ts";
+import { findCloudModelSpec } from "./providers/catalog.ts";
+import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
+import { QuarantinedReader } from "./quarantinedReader.ts";
+import { SnapshotUndoManager } from "./snapshotUndo.ts";
+import type { HerStore } from "./store.ts";
+import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
+
+export type CostAuditKind = "model_call" | "content_seen" | "tool_disclosure" | "dry_run";
+
+export interface CostAuditInput {
+  at?: string;
+  taskId: string;
+  kind: CostAuditKind;
+  provider?: ProviderKind;
+  modelId?: string;
+  locality?: ProviderLocality;
+  sourceKind?: string;
+  seenContentHash?: string;
+  seenSummary?: string;
+  disclosedDataKinds?: readonly string[];
+  disclosedTargets?: readonly string[];
+  inputTokens?: number;
+  outputTokens?: number;
+  promptTokens?: number | null;
+  estimatedTokens?: boolean;
+  explicitCostUsd?: number;
+  dryRun?: boolean;
+  snapshotId?: string;
+  grantId?: string;
+}
+
+export interface CostAuditEntry {
+  seq: number;
+  at: string;
+  taskId: string;
+  kind: CostAuditKind;
+  provider?: ProviderKind;
+  modelId?: string;
+  locality?: ProviderLocality;
+  sourceKind?: string;
+  seenContentHash?: string;
+  seenSummary?: string;
+  disclosedDataKinds: string[];
+  disclosedTargets: string[];
+  inputTokens: number;
+  outputTokens: number;
+  promptTokens?: number | null;
+  estimatedTokens?: boolean;
+  costUsd: number;
+  dryRun: boolean;
+  snapshotId?: string;
+  grantId?: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface CostAuditQuery {
+  taskId?: string;
+  kind?: CostAuditKind;
+  provider?: ProviderKind;
+  modelId?: string;
+  dryRun?: boolean;
+  since?: string;
+  until?: string;
+  limit?: number;
+}
+
+export interface CostAuditChainVerification {
+  ok: boolean;
+  checked: number;
+  firstBrokenIndex: number | null;
+  reason: string | null;
+}
+
+export interface CostAuditSummary {
+  count: number;
+  totalCostUsd: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  byProvider: Record<string, { calls: number; costUsd: number; inputTokens: number; outputTokens: number }>;
+  byModel: Record<string, { calls: number; costUsd: number; inputTokens: number; outputTokens: number }>;
+  dryRunCount: number;
+  verified: boolean;
+}
+
+export interface CostAuditLogOptions {
+  file?: string;
+  store?: HerStore;
+  limit?: number;
+  now?: () => Date;
+}
+
+const DEFAULT_LIMIT = 5000;
+const SLACK = 200;
+
+function scrubAuditText(text: string, maxChars = 400): string {
+  const step1 = scrubCredentialTokens(text);
+  const step2 = redactSupportText(step1).text;
+  return step2.replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+export function computeCostUsd(
+  provider?: ProviderKind,
+  modelId?: string,
+  inputTokens = 0,
+  outputTokens = 0,
+  explicitUsd?: number,
+): number {
+  if (typeof explicitUsd === "number" && Number.isFinite(explicitUsd) && explicitUsd >= 0) {
+    return Number(explicitUsd.toFixed(8));
+  }
+  if (!provider || provider === "local-llama" || provider === "mlx") {
+    return 0;
+  }
+  const spec = findCloudModelSpec(provider, modelId ?? "");
+  if (!spec) return 0;
+  const inCost = ((Math.max(0, inputTokens) / 1000) * (spec.costPer1kInputUsd ?? 0));
+  const outCost = ((Math.max(0, outputTokens) / 1000) * (spec.costPer1kOutputUsd ?? 0));
+  return Number((inCost + outCost).toFixed(8));
+}
+
+export function computeCostAuditHash(
+  entry: Omit<CostAuditEntry, "entryHash">,
+): string {
+  const payload = JSON.stringify({
+    seq: entry.seq,
+    prevHash: entry.prevHash,
+    at: entry.at,
+    taskId: entry.taskId,
+    kind: entry.kind,
+    provider: entry.provider ?? null,
+    modelId: entry.modelId ?? null,
+    locality: entry.locality ?? null,
+    sourceKind: entry.sourceKind ?? null,
+    seenContentHash: entry.seenContentHash ?? null,
+    seenSummary: entry.seenSummary ?? null,
+    disclosedDataKinds: entry.disclosedDataKinds,
+    disclosedTargets: entry.disclosedTargets,
+    inputTokens: entry.inputTokens,
+    outputTokens: entry.outputTokens,
+    promptTokens: entry.promptTokens ?? null,
+    estimatedTokens: entry.estimatedTokens ?? false,
+    costUsd: entry.costUsd,
+    dryRun: entry.dryRun,
+    snapshotId: entry.snapshotId ?? null,
+    grantId: entry.grantId ?? null,
+  });
+  return createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+export function verifyCostAuditChain(
+  entries: readonly CostAuditEntry[],
+): CostAuditChainVerification {
+  let prev: { seq: number; hash: string } | null = null;
+  let checked = 0;
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (typeof entry.seq !== "number" || !Number.isInteger(entry.seq) || entry.seq < 1) {
+      return {
+        ok: false,
+        checked,
+        firstBrokenIndex: i,
+        reason: `Invalid seq at index ${i}.`,
+      };
+    }
+    if (prev === null) {
+      if (entry.seq === 1 && entry.prevHash !== GENESIS_HASH) {
+        return {
+          ok: false,
+          checked,
+          firstBrokenIndex: i,
+          reason: `Genesis entry at index ${i} has non-zero prevHash.`,
+        };
+      }
+    } else {
+      if (entry.seq !== prev.seq + 1) {
+        return {
+          ok: false,
+          checked,
+          firstBrokenIndex: i,
+          reason: `Sequence gap/reorder at index ${i}: expected ${prev.seq + 1}, got ${entry.seq}.`,
+        };
+      }
+      if (entry.prevHash !== prev.hash) {
+        return {
+          ok: false,
+          checked,
+          firstBrokenIndex: i,
+          reason: `Broken prevHash link at index ${i} (seq ${entry.seq}).`,
+        };
+      }
+    }
+
+    const { entryHash, ...unsigned } = entry;
+    const expected = computeCostAuditHash(unsigned);
+    if (expected !== entryHash) {
+      return {
+        ok: false,
+        checked,
+        firstBrokenIndex: i,
+        reason: `Entry hash mismatch at index ${i} (seq ${entry.seq}): record was modified.`,
+      };
+    }
+
+    prev = { seq: entry.seq, hash: entryHash };
+    checked += 1;
+  }
+
+  return { ok: true, checked, firstBrokenIndex: null, reason: null };
+}
+
+interface CostAuditRow {
+  seq: number;
+  at: string;
+  task_id: string;
+  kind: string;
+  provider: string | null;
+  model_id: string | null;
+  locality: string | null;
+  source_kind: string | null;
+  seen_content_hash: string | null;
+  seen_summary: string | null;
+  disclosed_data_kinds: string;
+  disclosed_targets: string;
+  input_tokens: number;
+  output_tokens: number;
+  prompt_tokens: number | null;
+  estimated_tokens: number;
+  cost_usd: number;
+  dry_run: number;
+  snapshot_id: string | null;
+  grant_id: string | null;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+function rowToAuditEntry(row: CostAuditRow): CostAuditEntry {
+  const parseArr = (raw: string): string[] => {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  return {
+    seq: row.seq,
+    at: row.at,
+    taskId: row.task_id,
+    kind: row.kind as CostAuditKind,
+    ...(row.provider ? { provider: row.provider as ProviderKind } : {}),
+    ...(row.model_id ? { modelId: row.model_id } : {}),
+    ...(row.locality ? { locality: row.locality as ProviderLocality } : {}),
+    ...(row.source_kind ? { sourceKind: row.source_kind } : {}),
+    ...(row.seen_content_hash ? { seenContentHash: row.seen_content_hash } : {}),
+    ...(row.seen_summary ? { seenSummary: row.seen_summary } : {}),
+    disclosedDataKinds: parseArr(row.disclosed_data_kinds),
+    disclosedTargets: parseArr(row.disclosed_targets),
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+    ...(row.prompt_tokens !== null ? { promptTokens: row.prompt_tokens } : {}),
+    ...(row.estimated_tokens === 1 ? { estimatedTokens: true } : {}),
+    costUsd: row.cost_usd,
+    dryRun: row.dry_run === 1,
+    ...(row.snapshot_id ? { snapshotId: row.snapshot_id } : {}),
+    ...(row.grant_id ? { grantId: row.grant_id } : {}),
+    prevHash: row.prev_hash,
+    entryHash: row.entry_hash,
+  };
+}
+
+/**
+ * Tamper-evident SHA-256 hash-chained audit log tracking seen content, model/provider
+ * targets, disclosed data kinds/targets, token usage, USD cost, and dry-run markers (F6.5).
+ */
+export class CostAuditLog {
+  private readonly file: string | null;
+  private readonly store: HerStore | null;
+  private readonly limit: number;
+  private readonly now: () => Date;
+  private entries: CostAuditEntry[] = [];
+  private chainSeq = 0;
+  private chainHeadHash = GENESIS_HASH;
+  private tableReady = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  constructor(options: CostAuditLogOptions = {}) {
+    this.file = options.file ?? null;
+    this.store = options.store ?? null;
+    this.limit = options.limit ?? DEFAULT_LIMIT;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  private ensureTable(): boolean {
+    if (!this.store || !this.store.isOpen) return false;
+    if (this.tableReady) return true;
+    this.store.run(
+      "CREATE TABLE IF NOT EXISTS cost_audit (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, model_id TEXT, locality TEXT, source_kind TEXT, seen_content_hash TEXT, seen_summary TEXT, disclosed_data_kinds TEXT NOT NULL, disclosed_targets TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, prompt_tokens INTEGER, estimated_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL, dry_run INTEGER NOT NULL DEFAULT 0, snapshot_id TEXT, grant_id TEXT, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)",
+    );
+    this.tableReady = true;
+    return true;
+  }
+
+  async load(): Promise<void> {
+    if (this.store && this.store.isOpen) {
+      this.ensureTable();
+      const tail = this.store.one<{ seq: number; entry_hash: string }>(
+        "SELECT seq, entry_hash FROM cost_audit ORDER BY seq DESC LIMIT 1",
+      );
+      if (tail) {
+        this.chainSeq = tail.seq;
+        this.chainHeadHash = tail.entry_hash;
+      }
+      return;
+    }
+
+    if (!this.file) return;
+    const raw = await readFile(this.file, "utf8").catch(() => null);
+    if (!raw) return;
+    const loaded: CostAuditEntry[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        loaded.push(JSON.parse(line) as CostAuditEntry);
+      } catch {
+        // Skip damaged line; verifyChain() catches chain discontinuities.
+      }
+    }
+    this.entries = loaded.slice(-this.limit);
+    const tail = this.entries[this.entries.length - 1];
+    if (tail) {
+      this.chainSeq = tail.seq;
+      this.chainHeadHash = tail.entryHash;
+    }
+  }
+
+  record(input: CostAuditInput): CostAuditEntry {
+    const seq = this.chainSeq + 1;
+    const prevHash = this.chainHeadHash;
+    const inputTokens = Math.max(0, Math.round(input.inputTokens ?? 0));
+    const outputTokens = Math.max(0, Math.round(input.outputTokens ?? 0));
+    const costUsd = computeCostUsd(
+      input.provider,
+      input.modelId,
+      inputTokens,
+      outputTokens,
+      input.explicitCostUsd,
+    );
+
+    const unsigned: Omit<CostAuditEntry, "entryHash"> = {
+      seq,
+      at: input.at ?? this.now().toISOString(),
+      taskId: scrubAuditText(input.taskId || "default", 120),
+      kind: input.kind,
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.modelId ? { modelId: scrubAuditText(input.modelId, 120) } : {}),
+      ...(input.locality ? { locality: input.locality } : {}),
+      ...(input.sourceKind ? { sourceKind: scrubAuditText(input.sourceKind, 80) } : {}),
+      ...(input.seenContentHash ? { seenContentHash: input.seenContentHash.slice(0, 128) } : {}),
+      ...(input.seenSummary ? { seenSummary: scrubAuditText(input.seenSummary, 400) } : {}),
+      disclosedDataKinds: [
+        ...new Set((input.disclosedDataKinds ?? []).map((k) => scrubAuditText(k, 80)).filter(Boolean)),
+      ],
+      disclosedTargets: [
+        ...new Set((input.disclosedTargets ?? []).map((t) => scrubAuditText(t, 160)).filter(Boolean)),
+      ],
+      inputTokens,
+      outputTokens,
+      ...(input.promptTokens !== undefined ? { promptTokens: input.promptTokens } : {}),
+      ...(input.estimatedTokens ? { estimatedTokens: true } : {}),
+      costUsd,
+      dryRun: input.dryRun === true,
+      ...(input.snapshotId ? { snapshotId: input.snapshotId } : {}),
+      ...(input.grantId ? { grantId: input.grantId } : {}),
+      prevHash,
+    };
+
+    const entryHash = computeCostAuditHash(unsigned);
+    const entry: CostAuditEntry = { ...unsigned, entryHash };
+    this.chainSeq = seq;
+    this.chainHeadHash = entryHash;
+
+    const store = this.store;
+    if (store && store.isOpen) {
+      this.ensureTable();
+      store.together(() => {
+        store.run(
+          "INSERT INTO cost_audit (seq, at, task_id, kind, provider, model_id, locality, source_kind, seen_content_hash, seen_summary, disclosed_data_kinds, disclosed_targets, input_tokens, output_tokens, prompt_tokens, estimated_tokens, cost_usd, dry_run, snapshot_id, grant_id, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          entry.seq,
+          entry.at,
+          entry.taskId,
+          entry.kind,
+          entry.provider ?? null,
+          entry.modelId ?? null,
+          entry.locality ?? null,
+          entry.sourceKind ?? null,
+          entry.seenContentHash ?? null,
+          entry.seenSummary ?? null,
+          JSON.stringify(entry.disclosedDataKinds),
+          JSON.stringify(entry.disclosedTargets),
+          entry.inputTokens,
+          entry.outputTokens,
+          entry.promptTokens ?? null,
+          entry.estimatedTokens ? 1 : 0,
+          entry.costUsd,
+          entry.dryRun ? 1 : 0,
+          entry.snapshotId ?? null,
+          entry.grantId ?? null,
+          entry.prevHash,
+          entry.entryHash,
+        );
+        store.run(
+          "DELETE FROM cost_audit WHERE seq NOT IN (SELECT seq FROM cost_audit ORDER BY seq DESC LIMIT ?)",
+          this.limit,
+        );
+      });
+    }
+
+    this.entries.push(entry);
+    if (this.entries.length > this.limit + SLACK) {
+      this.entries = this.entries.slice(-this.limit);
+      if (this.file) {
+        const file = this.file;
+        const body = this.entries.map((e) => JSON.stringify(e)).join("\n");
+        this.writeChain = this.writeChain
+          .then(async () => {
+            await mkdir(dirname(file), { recursive: true });
+            const tmp = `${file}.tmp`;
+            await writeFile(tmp, `${body}\n`, { encoding: "utf8", mode: 0o600 });
+            await rename(tmp, file);
+          })
+          .catch(() => undefined);
+      }
+      return entry;
+    }
+
+    if (this.file) {
+      const file = this.file;
+      this.writeChain = this.writeChain
+        .then(async () => {
+          await mkdir(dirname(file), { recursive: true });
+          await appendFile(file, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+        })
+        .catch(() => undefined);
+    }
+
+    return entry;
+  }
+
+  private chronologicalEntries(): CostAuditEntry[] {
+    if (this.store && this.store.isOpen) {
+      this.ensureTable();
+      return this.store
+        .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
+        .map(rowToAuditEntry);
+    }
+    return [...this.entries];
+  }
+
+  verifyChain(): CostAuditChainVerification {
+    return verifyCostAuditChain(this.chronologicalEntries());
+  }
+
+  query(filter: CostAuditQuery = {}): CostAuditEntry[] {
+    const limit =
+      typeof filter.limit === "number" && Number.isFinite(filter.limit)
+        ? Math.max(0, Math.floor(filter.limit))
+        : 200;
+    if (limit === 0) return [];
+
+    if (this.store && this.store.isOpen) {
+      this.ensureTable();
+      const clauses: string[] = [];
+      const values: SQLInputValue[] = [];
+      if (filter.taskId !== undefined) {
+        clauses.push("task_id = ?");
+        values.push(filter.taskId);
+      }
+      if (filter.kind !== undefined) {
+        clauses.push("kind = ?");
+        values.push(filter.kind);
+      }
+      if (filter.provider !== undefined) {
+        clauses.push("provider = ?");
+        values.push(filter.provider);
+      }
+      if (filter.modelId !== undefined) {
+        clauses.push("model_id = ?");
+        values.push(filter.modelId);
+      }
+      if (filter.dryRun !== undefined) {
+        clauses.push("dry_run = ?");
+        values.push(filter.dryRun ? 1 : 0);
+      }
+      if (filter.since !== undefined) {
+        clauses.push("at >= ?");
+        values.push(filter.since);
+      }
+      if (filter.until !== undefined) {
+        clauses.push("at <= ?");
+        values.push(filter.until);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      values.push(limit);
+      return this.store
+        .all<CostAuditRow>(
+          `SELECT * FROM cost_audit ${where} ORDER BY seq DESC LIMIT ?`,
+          ...values,
+        )
+        .map(rowToAuditEntry);
+    }
+
+    const matched: CostAuditEntry[] = [];
+    for (let i = this.entries.length - 1; i >= 0; i -= 1) {
+      const e = this.entries[i];
+      if (!e) continue;
+      if (filter.taskId !== undefined && e.taskId !== filter.taskId) continue;
+      if (filter.kind !== undefined && e.kind !== filter.kind) continue;
+      if (filter.provider !== undefined && e.provider !== filter.provider) continue;
+      if (filter.modelId !== undefined && e.modelId !== filter.modelId) continue;
+      if (filter.dryRun !== undefined && e.dryRun !== filter.dryRun) continue;
+      if (filter.since !== undefined && e.at < filter.since) continue;
+      if (filter.until !== undefined && e.at > filter.until) continue;
+      matched.push(e);
+      if (matched.length >= limit) break;
+    }
+    return matched;
+  }
+
+  summarize(filter: CostAuditQuery = {}): CostAuditSummary {
+    const allMatched = this.query({ ...filter, limit: this.limit });
+    const byProvider: CostAuditSummary["byProvider"] = {};
+    const byModel: CostAuditSummary["byModel"] = {};
+    let totalCostUsd = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let dryRunCount = 0;
+
+    for (const e of allMatched) {
+      totalCostUsd += e.costUsd;
+      totalInputTokens += e.inputTokens;
+      totalOutputTokens += e.outputTokens;
+      if (e.dryRun) dryRunCount += 1;
+      if (e.provider) {
+        const p = (byProvider[e.provider] ??= {
+          calls: 0,
+          costUsd: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        });
+        p.calls += 1;
+        p.costUsd = Number((p.costUsd + e.costUsd).toFixed(8));
+        p.inputTokens += e.inputTokens;
+        p.outputTokens += e.outputTokens;
+      }
+      if (e.modelId) {
+        const key = e.provider ? `${e.provider}:${e.modelId}` : e.modelId;
+        const m = (byModel[key] ??= {
+          calls: 0,
+          costUsd: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        });
+        m.calls += 1;
+        m.costUsd = Number((m.costUsd + e.costUsd).toFixed(8));
+        m.inputTokens += e.inputTokens;
+        m.outputTokens += e.outputTokens;
+      }
+    }
+
+    return {
+      count: allMatched.length,
+      totalCostUsd: Number(totalCostUsd.toFixed(8)),
+      totalInputTokens,
+      totalOutputTokens,
+      byProvider,
+      byModel,
+      dryRunCount,
+      verified: this.verifyChain().ok,
+    };
+  }
+
+  flush(): Promise<void> {
+    return this.writeChain;
+  }
+}
+
+export interface SafetySubsystemDeps {
+  grantStore?: CapabilityGrantStore;
+  snapshotUndo?: SnapshotUndoManager;
+  costAudit?: CostAuditLog;
+  dryRunner?: CausalDryRunner;
+  quarantinedReader?: QuarantinedReader;
+}
+
+export interface SafetySubsystemHandle {
+  grantStore: CapabilityGrantStore;
+  snapshotUndo: SnapshotUndoManager | null;
+  costAudit: CostAuditLog | null;
+  dryRunner: CausalDryRunner;
+  quarantinedReader: QuarantinedReader | null;
+}
+
+/**
+ * Registers M3 Trust & Safety subsystem (`safety.grant`, `safety.revoke`, `safety.undo`,
+ * `safety.audit`, `safety.setDryRun`) onto `AstraDaemon` via `daemon.registerSubsystem`
+ * and wires services onto `ctx.brain` without touching `src/daemon/runtime.ts`.
+ */
+export function registerSafetySubsystem(
+  daemon: AstraDaemon,
+  deps: SafetySubsystemDeps = {},
+): SafetySubsystemHandle {
+  const grantStore = deps.grantStore ?? new CapabilityGrantStore();
+  const dryRunner = deps.dryRunner ?? new CausalDryRunner();
+  let snapshotUndo: SnapshotUndoManager | null = deps.snapshotUndo ?? null;
+  let costAudit: CostAuditLog | null = deps.costAudit ?? null;
+  let quarantinedReader: QuarantinedReader | null = deps.quarantinedReader ?? null;
+  let attachedBrain: Brain | null = null;
+  let workspaceDir: string | undefined;
+
+  const ensureServicesFromCtx = (ctx: DaemonSubsystemContext): void => {
+    workspaceDir = ctx.workspaceDir;
+    const actionLog = ctx.daemon.getActionLog();
+    if (!snapshotUndo) {
+      snapshotUndo = new SnapshotUndoManager({
+        snapshotRoot: join(ctx.dataDir, "snapshots"),
+        actionLog: actionLog ?? undefined,
+      });
+    } else if (actionLog) {
+      snapshotUndo.attachActionLog(actionLog);
+    }
+    if (!costAudit) {
+      costAudit = new CostAuditLog({
+        file: join(ctx.dataDir, "cost-audit.jsonl"),
+        store: ctx.store,
+      });
+    }
+    if (!quarantinedReader) {
+      quarantinedReader = new QuarantinedReader({
+        client: ctx.modelRouter,
+        costAudit,
+      });
+    }
+    attachedBrain = ctx.brain;
+    ctx.brain.attachSafetyServices({
+      capabilityGrants: grantStore,
+      snapshotUndo,
+      costAudit,
+      dryRunner,
+      quarantinedReader,
+    });
+  };
+
+  daemon.registerSubsystem("safety", {
+    start: async (ctx) => {
+      ensureServicesFromCtx(ctx);
+      await costAudit?.load();
+    },
+    stop: async () => {
+      await costAudit?.flush();
+    },
+    health: () => ({
+      ok: true,
+      detail: `activeGrants=${grantStore.listActive().length}, dryRun=${attachedBrain?.isDryRunMode() ?? false}`,
+    }),
+    rpcHandlers: {
+      "safety.grant": (params) => {
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const taskId = typeof rec["taskId"] === "string" ? rec["taskId"] : "";
+        const tools = Array.isArray(rec["tools"])
+          ? rec["tools"].filter((t): t is string => typeof t === "string")
+          : [];
+        const input: IssueCapabilityGrantInput = {
+          taskId,
+          tools,
+          ...(Array.isArray(rec["pathGlobs"])
+            ? {
+                pathGlobs: rec["pathGlobs"].filter(
+                  (p): p is string => typeof p === "string",
+                ),
+              }
+            : {}),
+          ...(Array.isArray(rec["mcpTools"])
+            ? {
+                mcpTools: rec["mcpTools"].filter((m): m is string => typeof m === "string"),
+              }
+            : {}),
+          ...(typeof rec["ttlMs"] === "number" ? { ttlMs: rec["ttlMs"] } : {}),
+          ...(typeof rec["expiresAt"] === "number" ? { expiresAt: rec["expiresAt"] } : {}),
+          ...(typeof rec["maxInvocations"] === "number"
+            ? { maxInvocations: rec["maxInvocations"] }
+            : {}),
+          ...(typeof rec["reason"] === "string" ? { reason: rec["reason"] } : {}),
+          ...(rec["allowUnderReadOutsideText"] === true
+            ? { allowUnderReadOutsideText: true }
+            : {}),
+          home: homedir(),
+          ...(workspaceDir ? { workspace: workspaceDir } : {}),
+        };
+        const grant = grantStore.issue(input);
+        return { ok: true, grant };
+      },
+      "safety.revoke": (params) => {
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        if (typeof rec["grantId"] === "string" && rec["grantId"].trim()) {
+          return { ok: true, revoked: grantStore.revokeGrant(rec["grantId"]) };
+        }
+        if (typeof rec["taskId"] === "string" && rec["taskId"].trim()) {
+          return { ok: true, revokedCount: grantStore.revokeTask(rec["taskId"]) };
+        }
+        throw new Error("safety.revoke requires grantId or taskId.");
+      },
+      "safety.undo": async (params) => {
+        if (!snapshotUndo) {
+          throw new Error("SnapshotUndoManager is not initialized yet.");
+        }
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const snapshotId = typeof rec["snapshotId"] === "string" ? rec["snapshotId"] : "";
+        return snapshotUndo.undo(snapshotId);
+      },
+      "safety.audit": (params) => {
+        if (!costAudit) {
+          throw new Error("CostAuditLog is not initialized yet.");
+        }
+        const rec = (typeof params === "object" && params !== null ? params : {}) as CostAuditQuery;
+        return {
+          ok: true,
+          entries: costAudit.query(rec),
+          summary: costAudit.summarize(rec),
+          chain: costAudit.verifyChain(),
+        };
+      },
+      "safety.setDryRun": (params) => {
+        if (!attachedBrain) {
+          throw new Error("Safety subsystem is not attached to Brain yet.");
+        }
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const enabled = rec["enabled"] === true;
+        attachedBrain.setDryRunMode(enabled);
+        return { ok: true, dryRun: attachedBrain.isDryRunMode() };
+      },
+      "safety.preview": async (params) => {
+        const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
+          string,
+          unknown
+        >;
+        const toolName = typeof rec["toolName"] === "string" ? rec["toolName"].trim() : "";
+        if (!toolName) {
+          throw new Error('safety.preview requires a non-empty "toolName".');
+        }
+        const input = rec["input"] ?? {};
+        const policyCtx: PolicyContext = {
+          workspace: workspaceDir ?? daemon.getEnvironment()?.workspace ?? process.cwd(),
+          home: daemon.getEnvironment()?.home ?? homedir(),
+        };
+        try {
+          const verdict = await toolVerdict(toolName, input, policyCtx);
+          if (verdict.decision === "ask" && verdict.actionPreview) {
+            return verdict.actionPreview;
+          }
+          return buildActionPreview(
+            toolName,
+            input,
+            verdict.decision === "ask" ? verdict : {},
+            policyCtx,
+          );
+        } catch (err) {
+          return buildActionPreview(
+            toolName,
+            input,
+            {
+              sensitive: true,
+              reason: err instanceof Error ? err.message : String(err),
+            },
+            policyCtx,
+          );
+        }
+      },
+    },
+  });
+
+  return {
+    get grantStore() {
+      return grantStore;
+    },
+    get snapshotUndo() {
+      return snapshotUndo;
+    },
+    get costAudit() {
+      return costAudit;
+    },
+    get dryRunner() {
+      return dryRunner;
+    },
+    get quarantinedReader() {
+      return quarantinedReader;
+    },
+  };
+}

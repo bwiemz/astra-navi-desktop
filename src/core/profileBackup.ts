@@ -1,4 +1,11 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
 import {
   chmod,
   constants as fsConstants,
@@ -9,6 +16,7 @@ import {
   readFile,
   realpath,
   rename,
+  rm,
   stat,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
@@ -20,14 +28,23 @@ import { isInside } from "./riskRules.ts";
 export type { ProfileBackupSummary, ProfileRestoreResult };
 
 export const PROFILE_BACKUP_MAGIC = "ASTRANAVI_PROFILE_V1";
+export const PROFILE_BACKUP_ENC_MAGIC = "ASTRANAVI_PROFILE_ENC_V1";
 export const MAX_ARCHIVE_COMPRESSED_BYTES = 64 * 1024 * 1024;
 export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
+const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
+
+export interface ProfileBackupCryptoOptions {
+  passphrase?: string;
+}
 
 export const PROFILE_STATE_FILES = [
   "config.json",
   "memory.json",
+  "memory.enc",
+  "conversations.enc",
+  "exclusions.json",
   "standing-orders.json",
   "agenda.json",
   "reminders.json",
@@ -38,6 +55,16 @@ export const PROFILE_STATE_FILES = [
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
+
+const EncryptedProfileSchema = z.object({
+  magic: z.literal(PROFILE_BACKUP_ENC_MAGIC),
+  version: z.literal(1),
+  alg: z.literal("aes-256-gcm"),
+  salt: z.string().min(1),
+  iv: z.string().min(1),
+  tag: z.string().min(1),
+  ciphertext: z.string().min(1),
+});
 
 const BackupFileSchema = z.object({
   name: z.string().min(1).max(64),
@@ -95,18 +122,67 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
   await assertNotSymlinkIfExists(targetPath, "restore target");
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const handle = await open(
-    tmpPath,
-    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
-    0o600,
-  );
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
+    handle = await open(
+      tmpPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+      0o600,
+    );
     await handle.writeFile(bytes);
-  } finally {
     await handle.close();
+    handle = null;
+    await chmod(tmpPath, 0o600).catch(() => undefined);
+    await rename(tmpPath, targetPath);
+  } catch (error) {
+    if (handle) await handle.close().catch(() => undefined);
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
   }
-  await chmod(tmpPath, 0o600).catch(() => undefined);
-  await rename(tmpPath, targetPath);
+}
+
+function encryptBackupJson(plainJson: string, passphrase: string): string {
+  if (!passphrase) {
+    throw new Error("Profile backup passphrase cannot be empty.");
+  }
+  const salt = randomBytes(32);
+  const iv = randomBytes(12);
+  const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(PROFILE_BACKUP_ENC_MAGIC, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(plainJson, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    magic: PROFILE_BACKUP_ENC_MAGIC,
+    version: 1 as const,
+    alg: "aes-256-gcm" as const,
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: tag.toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+  });
+}
+
+function decryptBackupJson(
+  enc: z.infer<typeof EncryptedProfileSchema>,
+  passphrase: string | undefined,
+): unknown {
+  if (!passphrase) {
+    throw new Error("Encrypted profile backup requires a passphrase.");
+  }
+  const salt = Buffer.from(enc.salt, "base64");
+  const iv = Buffer.from(enc.iv, "base64");
+  const tag = Buffer.from(enc.tag, "base64");
+  const ciphertext = Buffer.from(enc.ciphertext, "base64");
+  if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
+    throw new Error("Invalid encrypted profile backup parameters.");
+  }
+  const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(PROFILE_BACKUP_ENC_MAGIC, "utf8"));
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  return JSON.parse(plain);
 }
 
 /**
@@ -116,7 +192,11 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
 export async function exportProfileBackup(
   sourceDataDir: string,
   archivePath: string,
+  options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileBackupSummary> {
+  if (options.passphrase !== undefined && options.passphrase.length === 0) {
+    throw new Error("Profile backup passphrase cannot be empty.");
+  }
   await assertNotSymlinkIfExists(sourceDataDir, "source data directory");
   const packed: z.infer<typeof BackupFileSchema>[] = [];
   let totalBytes = 0;
@@ -154,7 +234,10 @@ export async function exportProfileBackup(
     exportedAt,
     files: packed,
   };
-  const compressed = gzipSync(Buffer.from(JSON.stringify(payload), "utf8"), { level: 6 });
+  const jsonText = options.passphrase
+    ? encryptBackupJson(JSON.stringify(payload), options.passphrase)
+    : JSON.stringify(payload);
+  const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
 
   await mkdir(join(archivePath, ".."), { recursive: true, mode: 0o700 });
   await writeAtomicPrivate(archivePath, compressed);
@@ -167,7 +250,10 @@ export async function exportProfileBackup(
   };
 }
 
-function parseAndVerifyArchive(rawGzip: Buffer): {
+function parseAndVerifyArchive(
+  rawGzip: Buffer,
+  options: ProfileBackupCryptoOptions = {},
+): {
   summary: ProfileBackupSummary;
   decodedFiles: { name: string; bytes: Buffer }[];
 } {
@@ -190,6 +276,11 @@ function parseAndVerifyArchive(rawGzip: Buffer): {
     rawJson = JSON.parse(plain.toString("utf8"));
   } catch {
     throw new Error("Invalid profile archive: corrupted JSON manifest.");
+  }
+
+  const encCheck = EncryptedProfileSchema.safeParse(rawJson);
+  if (encCheck.success) {
+    rawJson = decryptBackupJson(encCheck.data, options.passphrase);
   }
 
   const parsed = ProfileBackupSchema.safeParse(rawJson);
@@ -248,9 +339,12 @@ function parseAndVerifyArchive(rawGzip: Buffer): {
   };
 }
 
-export async function inspectProfileBackup(archivePath: string): Promise<ProfileBackupSummary> {
+export async function inspectProfileBackup(
+  archivePath: string,
+  options: ProfileBackupCryptoOptions = {},
+): Promise<ProfileBackupSummary> {
   const rawGzip = await readArchiveBounded(archivePath);
-  return parseAndVerifyArchive(rawGzip).summary;
+  return parseAndVerifyArchive(rawGzip, options).summary;
 }
 
 /**
@@ -261,9 +355,10 @@ export async function inspectProfileBackup(archivePath: string): Promise<Profile
 export async function importProfileBackup(
   archivePath: string,
   targetDataDir: string,
+  options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileRestoreResult> {
   const rawGzip = await readArchiveBounded(archivePath);
-  const { summary, decodedFiles } = parseAndVerifyArchive(rawGzip);
+  const { summary, decodedFiles } = parseAndVerifyArchive(rawGzip, options);
 
   await assertNotSymlinkIfExists(targetDataDir, "target data directory");
   await mkdir(targetDataDir, { recursive: true, mode: 0o700 });

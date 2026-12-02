@@ -1,0 +1,761 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import {
+  detectMemoryPoisoning,
+  MemoryContractError,
+  PROVENANCE_CLASSES,
+  type ProvenanceClass,
+} from "./memory.ts";
+import { withoutSecrets } from "./secrets.ts";
+import {
+  SkillParamSchema,
+  type CompiledSkill,
+  type SkillParam,
+} from "./skillCompiler.ts";
+import { hasUnseen } from "./unseen.ts";
+
+export const WORKFLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
+
+export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("always_pass") }),
+  z.object({
+    kind: z.literal("file_exists"),
+    path: z.string().min(1).max(400),
+    expected: z.boolean().default(true),
+  }),
+  z.object({
+    kind: z.literal("file_contains"),
+    path: z.string().min(1).max(400),
+    pattern: z.string().min(1).max(240),
+  }),
+  z.object({
+    kind: z.literal("window_title"),
+    includes: z.string().min(1).max(200),
+    app: z.string().max(80).optional(),
+  }),
+  z.object({
+    kind: z.literal("selector_present"),
+    tier: z.enum(["os_api", "connector_mcp", "accessibility", "screenshot"]).default("os_api"),
+    selector: z.union([z.string().min(1).max(400), z.record(z.string(), z.unknown())]),
+  }),
+  z.object({
+    kind: z.literal("env_var"),
+    name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
+    expected: z.string().max(240).optional(),
+  }),
+  z.object({
+    kind: z.literal("custom"),
+    id: z.string().min(1).max(80),
+    description: z.string().max(240).optional(),
+  }),
+]);
+export type WorkflowPreCheck = z.infer<typeof WorkflowPreCheckSchema>;
+
+export const WorkflowSelectorSchema = z.union([
+  z.string().min(1).max(400),
+  z.record(z.string(), z.unknown()),
+]);
+
+export const WorkflowStepSchema = z.object({
+  id: z.string().min(1).max(80),
+  tier: z.enum(["os_api", "connector_mcp", "accessibility", "screenshot"]).default("os_api"),
+  tool: z.string().min(1).max(120).optional(),
+  action: z.string().min(1).max(60).optional(),
+  command: z.string().min(1).max(400).optional(),
+  selector: WorkflowSelectorSchema.optional(),
+  args: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+  preCheck: WorkflowPreCheckSchema.optional(),
+  postCheck: WorkflowPreCheckSchema.optional(),
+  expectedOutputPattern: z.string().max(240).optional(),
+  capability: z.string().min(1).max(80).default("workflow.step"),
+});
+export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
+
+export const WorkflowRevisionSchema = z.object({
+  version: z.number().int().min(1),
+  createdAt: z.string(),
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
+  reason: z.string().min(1).max(240),
+  createdBy: z.enum(["user", "agent", "repair", "import"]).default("user"),
+  preChecks: z.array(WorkflowPreCheckSchema),
+  steps: z.array(WorkflowStepSchema).min(1),
+  requiredCapabilities: z.array(z.string()),
+});
+export type WorkflowRevision = z.infer<typeof WorkflowRevisionSchema>;
+
+export const WorkflowSpecSchema = z.object({
+  schemaVersion: z.literal(2).default(2),
+  id: z.string().regex(WORKFLOW_ID_RE),
+  slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
+  name: z.string().min(1).max(120),
+  description: z.string().max(400).default(""),
+  mode: z.enum(["agent_run", "demonstration"]).default("agent_run"),
+  status: z.enum(["active", "proposed", "needs_recalibration", "revoked"]).default("active"),
+  version: z.number().int().min(1),
+  revisions: z.array(WorkflowRevisionSchema).min(1),
+  preChecks: z.array(WorkflowPreCheckSchema),
+  steps: z.array(WorkflowStepSchema).min(1).max(60),
+  params: z.array(SkillParamSchema).max(24).default([]),
+  paramsSchema: z
+    .record(z.string(), z.unknown())
+    .default({ type: "object", properties: {}, required: [] }),
+  requiredCapabilities: z.array(z.string().min(1).max(80)).max(30),
+  provenanceClass: z.enum(PROVENANCE_CLASSES).default("owner_direct"),
+  imported: z.boolean().optional(),
+  signature: z.string().max(512).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WorkflowSpec = z.infer<typeof WorkflowSpecSchema>;
+
+export interface StartRecordingOptions {
+  id?: string;
+  name?: string;
+  description?: string;
+  mode?: "agent_run" | "demonstration";
+  paramsSchema?: Record<string, unknown>;
+  requiredCapabilities?: readonly string[];
+  readOutsideText?: boolean;
+  ownerConfirmed?: boolean;
+  provenanceClass?: ProvenanceClass;
+}
+
+export type WorkflowPreCheckInput = z.input<typeof WorkflowPreCheckSchema>;
+
+export interface RecordStepInput {
+  id?: string;
+  tier?: "os_api" | "connector_mcp" | "accessibility" | "screenshot";
+  tool?: string;
+  action?: string;
+  command?: string;
+  selector?: string | Record<string, unknown>;
+  args?: Record<string, string | number | boolean>;
+  value?: string | number | boolean;
+  inputParam?: string;
+  paramType?: "string" | "number" | "boolean";
+  paramRequired?: boolean;
+  preCheck?: WorkflowPreCheckInput;
+  postCheck?: WorkflowPreCheckInput;
+  expectedOutputPattern?: string;
+  capability?: string;
+}
+
+export interface WorkflowRecorderOptions {
+  dataDir?: string;
+  now?: () => Date;
+}
+
+function toSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return cleaned || "workflow";
+}
+
+function sortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJson);
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(rec).sort((a, b) => a.localeCompare(b))) {
+      const v = rec[k];
+      if (v !== undefined) out[k] = sortJson(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeWorkflowDigest(
+  workflow: Pick<WorkflowSpec, "preChecks" | "steps" | "paramsSchema" | "requiredCapabilities">,
+): string {
+  const payload = JSON.stringify(
+    sortJson({
+      preChecks: workflow.preChecks,
+      steps: workflow.steps,
+      paramsSchema: workflow.paramsSchema,
+      requiredCapabilities: [...workflow.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
+    }),
+  );
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+export const FORBIDDEN_PARAM_NAMES: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
+  try {
+    return new RegExp(pattern);
+  } catch (err) {
+    throw new Error(
+      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+}
+
+function assertTextSafe(label: string, text: string): void {
+  if (hasUnseen(text)) {
+    throw new MemoryContractError(
+      "POISON_PAYLOAD_BLOCKED",
+      `${label} contains invisible control characters.`,
+    );
+  }
+  const poison = detectMemoryPoisoning(text);
+  if (poison.poisoned) {
+    throw new MemoryContractError(
+      "POISON_PAYLOAD_BLOCKED",
+      `${label} failed safety screening (${poison.category}): ${poison.reasons[0] ?? "blocked"}`,
+    );
+  }
+}
+
+function scrubAndScreenRecord(
+  label: string,
+  obj: Record<string, unknown>,
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (FORBIDDEN_PARAM_NAMES.has(key)) {
+      throw new Error(`Forbidden key "${key}" in ${label}.`);
+    }
+    if (typeof val === "string") {
+      const scrubbed = withoutSecrets(val);
+      assertTextSafe(`${label}.${key}`, scrubbed);
+      out[key] = scrubbed;
+    } else if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        throw new Error(`${label}.${key} must be a finite number.`);
+      }
+      out[key] = val;
+    } else if (typeof val === "boolean") {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function screenSelector(
+  selector: string | Record<string, unknown> | undefined,
+  label = "step.selector",
+): void {
+  if (!selector) return;
+  if (typeof selector === "string") {
+    assertTextSafe(label, selector);
+    if (withoutSecrets(selector) !== selector) {
+      throw new MemoryContractError("POISON_PAYLOAD_BLOCKED", `${label} contains secret-like data.`);
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(selector)) {
+    if (FORBIDDEN_PARAM_NAMES.has(k)) {
+      throw new Error(`Forbidden key "${k}" in ${label}.`);
+    }
+    if (typeof v === "string") {
+      assertTextSafe(`${label}.${k}`, v);
+      if (withoutSecrets(v) !== v) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `${label}.${k} contains secret-like data.`,
+        );
+      }
+    }
+  }
+}
+
+export function screenWorkflowCheck(
+  label: "preCheck" | "postCheck",
+  check: WorkflowPreCheck,
+): void {
+  if ("path" in check) {
+    assertTextSafe(`${label}.path`, check.path);
+    if (withoutSecrets(check.path) !== check.path) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `${label}.path contains secret-like data.`,
+      );
+    }
+  }
+  if ("includes" in check) {
+    assertTextSafe(`${label}.includes`, check.includes);
+    if (withoutSecrets(check.includes) !== check.includes) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `${label}.includes contains secret-like data.`,
+      );
+    }
+  }
+  if ("app" in check && typeof check.app === "string" && check.app.length > 0) {
+    assertTextSafe(`${label}.app`, check.app);
+    if (withoutSecrets(check.app) !== check.app) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `${label}.app contains secret-like data.`,
+      );
+    }
+  }
+  if ("pattern" in check) {
+    assertTextSafe(`${label}.pattern`, check.pattern);
+  }
+  if ("selector" in check) {
+    screenSelector(check.selector, `${label}.selector`);
+  }
+  if ("name" in check) {
+    assertTextSafe(`${label}.name`, check.name);
+  }
+  if ("expected" in check && typeof check.expected === "string") {
+    assertTextSafe(`${label}.expected`, check.expected);
+    if (withoutSecrets(check.expected) !== check.expected) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `${label}.expected contains secret-like data.`,
+      );
+    }
+  }
+  if ("id" in check) {
+    assertTextSafe(`${label}.id`, check.id);
+  }
+  if ("description" in check && typeof check.description === "string" && check.description.length > 0) {
+    assertTextSafe(`${label}.description`, check.description);
+    if (withoutSecrets(check.description) !== check.description) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `${label}.description contains secret-like data.`,
+      );
+    }
+  }
+}
+
+interface ActiveRecordingSession {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  mode: "agent_run" | "demonstration";
+  provenanceClass: ProvenanceClass;
+  paramsSchema: Record<string, unknown>;
+  params: SkillParam[];
+  paramNames: Set<string>;
+  capabilityAllowlist: Set<string> | null;
+  steps: WorkflowStep[];
+  preChecks: WorkflowPreCheck[];
+  startedAt: string;
+}
+
+export class WorkflowRecorder {
+  private readonly dataDir?: string;
+  private readonly now: () => Date;
+  private active: ActiveRecordingSession | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  constructor(options: WorkflowRecorderOptions = {}) {
+    this.dataDir = options.dataDir;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  isRecording(): boolean {
+    return this.active !== null;
+  }
+
+  async startRecording(options: StartRecordingOptions = {}): Promise<void> {
+    if (this.active) {
+      throw new Error("A workflow recording session is already active; stop or abort it first.");
+    }
+    if (options.readOutsideText === true && options.ownerConfirmed !== true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Workflow recording blocked: turn is readOutsideText-tainted without explicit owner confirmation.",
+      );
+    }
+    if (options.provenanceClass === "outside_tainted" && options.ownerConfirmed !== true) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Workflow recording blocked: outside_tainted provenance requires explicit owner confirmation.",
+      );
+    }
+
+    const name = (options.name ?? "Recorded Workflow").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!name) {
+      throw new Error("Workflow name cannot be empty.");
+    }
+    assertTextSafe("workflow.name", name);
+    if (withoutSecrets(name) !== name) {
+      throw new MemoryContractError("POISON_PAYLOAD_BLOCKED", "Workflow name contains secret-like data.");
+    }
+
+    const description = (options.description ?? "").trim().slice(0, 400);
+    if (description) {
+      assertTextSafe("workflow.description", description);
+    }
+
+    const slug = toSlug(name);
+    const id = options.id?.trim() || `wf-${slug.slice(0, 28)}-${randomUUID().slice(0, 8)}`;
+    if (!WORKFLOW_ID_RE.test(id)) {
+      throw new Error(`Invalid workflow id "${id}".`);
+    }
+
+    const paramsSchema = options.paramsSchema
+      ? structuredClone(options.paramsSchema)
+      : { type: "object", properties: {}, required: [] as string[] };
+    const capAllow =
+      options.requiredCapabilities && options.requiredCapabilities.length > 0
+        ? new Set(options.requiredCapabilities)
+        : null;
+
+    this.active = {
+      id,
+      slug,
+      name,
+      description,
+      mode: options.mode ?? "agent_run",
+      provenanceClass: options.provenanceClass ?? "owner_direct",
+      paramsSchema,
+      params: [],
+      paramNames: new Set(),
+      capabilityAllowlist: capAllow,
+      steps: [],
+      preChecks: [],
+      startedAt: this.now().toISOString(),
+    };
+  }
+
+  async recordStep(input: RecordStepInput): Promise<void> {
+    if (!this.active) {
+      throw new Error("No active workflow recording session; call startRecording() first.");
+    }
+    if (this.active.steps.length >= 60) {
+      throw new Error("Recorded workflow exceeded 60-step maximum.");
+    }
+
+    if (input.tool) assertTextSafe("step.tool", input.tool);
+    if (input.action) assertTextSafe("step.action", input.action);
+    if (input.command) {
+      assertTextSafe("step.command", input.command);
+    }
+    if (input.expectedOutputPattern) {
+      assertTextSafe("step.expectedOutputPattern", input.expectedOutputPattern);
+      compileSafeRegex(input.expectedOutputPattern, "step.expectedOutputPattern");
+    }
+    screenSelector(input.selector);
+
+    const capability = (input.capability ?? "workflow.step").trim();
+    if (!capability) {
+      throw new Error("Workflow step capability cannot be empty.");
+    }
+    if (this.active.capabilityAllowlist && !this.active.capabilityAllowlist.has(capability)) {
+      throw new Error(
+        `Recorded step capability "${capability}" exceeds declared workflow capabilities.`,
+      );
+    }
+
+    const args = input.args ? scrubAndScreenRecord("step.args", input.args) : {};
+    if (input.value !== undefined) {
+      if (typeof input.value === "string") {
+        const scrubbedVal = withoutSecrets(input.value);
+        assertTextSafe("step.value", scrubbedVal);
+        args["value"] = scrubbedVal;
+      } else {
+        args["value"] = input.value;
+      }
+    }
+
+    if (input.inputParam) {
+      const paramName = input.inputParam.trim();
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(paramName) || FORBIDDEN_PARAM_NAMES.has(paramName)) {
+        throw new Error(`Invalid workflow parameter name "${input.inputParam}".`);
+      }
+      const pType = input.paramType ?? "string";
+      const required = input.paramRequired ?? true;
+      if (!this.active.paramNames.has(paramName)) {
+        this.active.paramNames.add(paramName);
+        this.active.params.push({
+          name: paramName,
+          type: pType,
+          description: `Parameter "${paramName}" captured for step ${this.active.steps.length + 1}`,
+          required,
+        });
+        const props = (this.active.paramsSchema["properties"] ?? {}) as Record<string, unknown>;
+        props[paramName] = { type: pType };
+        this.active.paramsSchema["properties"] = props;
+        if (required) {
+          const reqList = Array.isArray(this.active.paramsSchema["required"])
+            ? ([...this.active.paramsSchema["required"]] as string[])
+            : [];
+          if (!reqList.includes(paramName)) reqList.push(paramName);
+          this.active.paramsSchema["required"] = reqList;
+        }
+      }
+      args[paramName] = `{{${paramName}}}`;
+    }
+
+    const parsedPreCheck = input.preCheck ? WorkflowPreCheckSchema.parse(input.preCheck) : undefined;
+    const parsedPostCheck = input.postCheck ? WorkflowPreCheckSchema.parse(input.postCheck) : undefined;
+
+    if (parsedPreCheck) {
+      screenWorkflowCheck("preCheck", parsedPreCheck);
+      this.active.preChecks.push(parsedPreCheck);
+    }
+    if (parsedPostCheck) {
+      screenWorkflowCheck("postCheck", parsedPostCheck);
+    }
+
+    const stepId = input.id?.trim() || `step-${this.active.steps.length + 1}`;
+    const step = WorkflowStepSchema.parse({
+      id: stepId,
+      tier: input.tier ?? "os_api",
+      ...(input.tool ? { tool: input.tool } : {}),
+      ...(input.action ? { action: input.action } : {}),
+      ...(input.command ? { command: withoutSecrets(input.command) } : {}),
+      ...(input.selector !== undefined ? { selector: input.selector } : {}),
+      args,
+      ...(parsedPreCheck ? { preCheck: parsedPreCheck } : {}),
+      ...(parsedPostCheck ? { postCheck: parsedPostCheck } : {}),
+      ...(input.expectedOutputPattern ? { expectedOutputPattern: input.expectedOutputPattern } : {}),
+      capability,
+    });
+
+    this.active.steps.push(step);
+  }
+
+  async stopRecording(): Promise<WorkflowSpec> {
+    const session = this.active;
+    if (!session) {
+      throw new Error("No active workflow recording session to stop.");
+    }
+    if (session.steps.length === 0) {
+      throw new Error("Cannot finalize an empty/zero-step workflow recording.");
+    }
+    this.active = null;
+
+    const nowIso = this.now().toISOString();
+    const requiredCapabilities = session.capabilityAllowlist
+      ? [...session.capabilityAllowlist].sort((a, b) => a.localeCompare(b))
+      : [...new Set(session.steps.map((s) => s.capability))].sort((a, b) => a.localeCompare(b));
+
+    const digest = computeWorkflowDigest({
+      preChecks: session.preChecks,
+      steps: session.steps,
+      paramsSchema: session.paramsSchema,
+      requiredCapabilities,
+    });
+
+    const initialRevision: WorkflowRevision = {
+      version: 1,
+      createdAt: nowIso,
+      digest,
+      reason: `Recorded via ${session.mode}`,
+      createdBy: session.mode === "demonstration" ? "user" : "agent",
+      preChecks: structuredClone(session.preChecks),
+      steps: structuredClone(session.steps),
+      requiredCapabilities: [...requiredCapabilities],
+    };
+
+    const spec = WorkflowSpecSchema.parse({
+      schemaVersion: 2,
+      id: session.id,
+      slug: session.slug,
+      name: session.name,
+      description: session.description,
+      mode: session.mode,
+      status: "active",
+      version: 1,
+      revisions: [initialRevision],
+      preChecks: session.preChecks,
+      steps: session.steps,
+      params: session.params,
+      paramsSchema: session.paramsSchema,
+      requiredCapabilities,
+      provenanceClass: session.provenanceClass,
+      createdAt: session.startedAt,
+      updatedAt: nowIso,
+    });
+
+    return structuredClone(spec);
+  }
+
+  async abort(): Promise<void> {
+    this.active = null;
+  }
+
+  async recordFromDemoEvents(
+    options: StartRecordingOptions,
+    events: readonly RecordStepInput[],
+  ): Promise<WorkflowSpec> {
+    await this.startRecording({ ...options, mode: options.mode ?? "demonstration" });
+    try {
+      for (const ev of events) {
+        await this.recordStep(ev);
+      }
+      return await this.stopRecording();
+    } catch (err) {
+      await this.abort();
+      throw err;
+    }
+  }
+
+  fromCompiledSkill(skill: CompiledSkill): WorkflowSpec {
+    const nowIso = this.now().toISOString();
+    const steps: WorkflowStep[] = skill.steps.map((s, idx) => ({
+      id: `step-${idx + 1}`,
+      tier: "os_api",
+      tool: s.tool,
+      args: structuredClone(s.argsTemplate),
+      ...(s.expectedOutputPattern ? { expectedOutputPattern: s.expectedOutputPattern } : {}),
+      capability: s.capability,
+    }));
+    const properties: Record<string, unknown> = {};
+    const required: string[] = [];
+    for (const p of skill.params) {
+      properties[p.name] = { type: p.type, ...(p.pattern ? { pattern: p.pattern } : {}) };
+      if (p.required) required.push(p.name);
+    }
+    const paramsSchema = { type: "object", properties, required };
+    const preChecks: WorkflowPreCheck[] = [];
+    const digest = computeWorkflowDigest({
+      preChecks,
+      steps,
+      paramsSchema,
+      requiredCapabilities: skill.requiredCapabilities,
+    });
+    return WorkflowSpecSchema.parse({
+      schemaVersion: 2,
+      id: skill.id,
+      slug: skill.slug,
+      name: skill.name,
+      description: skill.description,
+      mode: "agent_run",
+      status: skill.status,
+      version: skill.version ?? 1,
+      revisions: [
+        {
+          version: skill.version ?? 1,
+          createdAt: skill.updatedAt,
+          digest,
+          reason: "Converted from CompiledSkill",
+          createdBy: "agent",
+          preChecks,
+          steps,
+          requiredCapabilities: [...skill.requiredCapabilities],
+        },
+      ],
+      preChecks,
+      steps,
+      params: structuredClone(skill.params),
+      paramsSchema,
+      requiredCapabilities: [...skill.requiredCapabilities],
+      provenanceClass: skill.provenanceClass ?? "owner_direct",
+      createdAt: skill.createdAt || nowIso,
+      updatedAt: skill.updatedAt || nowIso,
+    });
+  }
+
+  private workflowsDir(): string {
+    if (!this.dataDir) {
+      throw new Error("WorkflowRecorder dataDir is required for disk persistence.");
+    }
+    return join(this.dataDir, "workflows");
+  }
+
+  private filePathFor(id: string): string {
+    if (!WORKFLOW_ID_RE.test(id)) {
+      throw new Error(`Invalid workflow id "${id}".`);
+    }
+    return join(this.workflowsDir(), `${id}.json`);
+  }
+
+  async save(workflow: WorkflowSpec): Promise<string> {
+    const parsed = WorkflowSpecSchema.parse(workflow);
+    const targetPath = this.filePathFor(parsed.id);
+    const dir = this.workflowsDir();
+    const payload = JSON.stringify(parsed, null, 2);
+
+    this.writeChain = this.writeChain.then(async () => {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${targetPath}.${randomUUID().slice(0, 8)}.tmp`;
+      await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      await rename(tmp, targetPath);
+    });
+    await this.writeChain;
+    return targetPath;
+  }
+
+  async load(id: string): Promise<WorkflowSpec | null> {
+    if (!this.dataDir) return null;
+    if (!WORKFLOW_ID_RE.test(id)) return null;
+    try {
+      const raw = await readFile(this.filePathFor(id), "utf8");
+      const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+  }
+
+  async list(): Promise<WorkflowSpec[]> {
+    if (!this.dataDir) return [];
+    const dir = this.workflowsDir();
+    let entries: string[];
+    try {
+      entries = await readdir(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    const specs: WorkflowSpec[] = [];
+    for (const file of entries) {
+      if (!file.endsWith(".json") || file.startsWith(".")) continue;
+      try {
+        const raw = await readFile(join(dir, file), "utf8");
+        const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) specs.push(parsed.data);
+      } catch {
+        // skip corrupted or non-workflow files
+      }
+    }
+    return specs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  listSync(): WorkflowSpec[] {
+    if (!this.dataDir) return [];
+    const dir = this.workflowsDir();
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    const specs: WorkflowSpec[] = [];
+    for (const file of entries) {
+      if (!file.endsWith(".json") || file.startsWith(".")) continue;
+      try {
+        const raw = readFileSync(join(dir, file), "utf8");
+        const parsed = WorkflowSpecSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) specs.push(parsed.data);
+      } catch {
+        // skip corrupted or non-workflow files
+      }
+    }
+    return specs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async delete(id: string): Promise<boolean> {
+    if (!this.dataDir || !WORKFLOW_ID_RE.test(id)) return false;
+    try {
+      await rm(this.filePathFor(id), { force: false });
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
+  }
+}

@@ -55,14 +55,113 @@ export type RouteDecision =
 const WORKER_PROBE_CMD =
   "nproc && cat /proc/loadavg && (nvidia-smi --query-gpu=memory.total,memory.free,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true)";
 
-/** True only for loopback or private LAN/VPN IP addresses; public internet hosts are refused. */
+/** Parses an IPv6 address literal (optionally bracketed/zone-suffixed/IPv4-embedded) into 8 16-bit groups. */
+export function parseIpv6Groups(rawHost: string): number[] | null {
+  const stripped = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  let addr = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  if (!addr || !addr.includes(":")) return null;
+  const lastColon = addr.lastIndexOf(":");
+  const tail = addr.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+    if (!v4) return null;
+    const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    const hi = (((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16);
+    const lo = (((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const doubleColons = addr.split("::");
+  if (doubleColons.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out: number[] = [];
+    for (const s of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+      out.push(Number.parseInt(s, 16));
+    }
+    return out;
+  };
+  if (doubleColons.length === 2) {
+    const left = parsePart(doubleColons[0] ?? "");
+    const right = parsePart(doubleColons[1] ?? "");
+    if (!left || !right || left.length + right.length >= 8) return null;
+    const zeros = new Array<number>(8 - left.length - right.length).fill(0);
+    return [...left, ...zeros, ...right];
+  }
+  const groups = parsePart(addr);
+  if (!groups || groups.length !== 8) return null;
+  return groups;
+}
+
+function isNonMetadataPrivateIpv4(addr: string): boolean {
+  if (isIP(addr) !== 4 || !isPrivateIpv4(addr)) return false;
+  const first = Number.parseInt(addr.split(".")[0] ?? "-1", 10);
+  if (first === 0 || first >= 224) return false;
+  if (addr.startsWith("169.254.")) return false;
+  return true;
+}
+
+/** True only for loopback or private LAN/VPN IP addresses; public, metadata, and link-local hosts are refused. */
 export function isPrivateLanHost(host: string): boolean {
-  const trimmed = host.trim().replace(/^\[|\]$/g, "");
-  if (!trimmed) return false;
-  if (trimmed === "localhost" || trimmed === "::1") return true;
-  if (trimmed.endsWith(".local")) return true;
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(trimmed)?.[1] ?? trimmed;
-  return isIP(mapped) === 4 && isPrivateIpv4(mapped);
+  const stripped = host.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const clean = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  if (!clean) return false;
+  if (clean === "localhost" || clean.endsWith(".local")) return true;
+  if (isIP(clean) === 4) {
+    return isNonMetadataPrivateIpv4(clean);
+  }
+  const groups = parseIpv6Groups(clean);
+  if (!groups) return false;
+  const g0 = groups[0] ?? 0;
+  const g1 = groups[1] ?? 0;
+  const g2 = groups[2] ?? 0;
+  const g3 = groups[3] ?? 0;
+  const g4 = groups[4] ?? 0;
+  const g5 = groups[5] ?? 0;
+  const g6 = groups[6] ?? 0;
+  const g7 = groups[7] ?? 0;
+  const allZeroPrefix4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  const allZeroPrefix5 = allZeroPrefix4 && g4 === 0;
+  const formatV4 = (hi: number, lo: number): string =>
+    `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  if (allZeroPrefix5 && g5 === 0) {
+    if (g6 === 0 && g7 === 0) return false; // :: unspecified
+    if (g6 === 0 && g7 === 1) return true; // ::1 loopback
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (allZeroPrefix5 && g5 === 0xffff) {
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (allZeroPrefix4 && g4 === 0xffff && g5 === 0) {
+    // SIIT IPv4-translated (::ffff:0:0/96)
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (g0 === 0x2002) {
+    // 6to4 (2002::/16): embedded IPv4 in groups[1], groups[2]
+    return isNonMetadataPrivateIpv4(formatV4(g1, g2));
+  }
+  if (
+    g0 === 0x0064 &&
+    g1 === 0xff9b &&
+    ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)
+  ) {
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8)) {
+    return false; // Teredo (2001::/32) or Documentation (2001:db8::/32)
+  }
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) {
+    return false; // Discard-Only (0100::/64)
+  }
+  if ((g0 & 0xffc0) === 0xfec0) {
+    return false; // Deprecated Site-Local (fec0::/10)
+  }
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+    return false; // link-local fe80::/10 or multicast ff00::/8
+  }
+  return (g0 & 0xfe00) === 0xfc00; // IPv6 Unique Local Address fc00::/7
 }
 
 /** Parses `nproc && cat /proc/loadavg && nvidia-smi ...` output into worker metrics. */

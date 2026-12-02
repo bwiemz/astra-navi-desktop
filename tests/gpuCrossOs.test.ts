@@ -537,6 +537,7 @@ describe("Phase 3.1: Native MTP, verified rolling catalog, Vulkan FA recovery, a
       onStatus: () => undefined,
     });
     const plan = engine.buildLlamaServerLaunchPlan({
+      platform: "linux",
       gpuName: "NVIDIA RTX 4090",
       totalVramBytes: 24 * GIB,
       freeVramBytes: 22 * GIB,

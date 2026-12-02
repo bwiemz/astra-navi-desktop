@@ -5,14 +5,33 @@ import Foundation
 /// Stores pending user utterances or voice-note transcripts locally while away from home
 /// Wi-Fi, and replays them only to a validated RFC1918/link-local/mDNS LAN station host.
 public actor OfflineOutboxQueue {
+    public enum EntryKind: String, Codable, Sendable {
+        case say
+        case command
+        case note
+    }
+
     public struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
         public let id: UUID
+        public let kind: EntryKind
         public let text: String
+        public let commandName: String?
+        public let commandArgs: [String: String]?
         public let createdAt: Date
 
-        public init(id: UUID = UUID(), text: String, createdAt: Date = Date()) {
+        public init(
+            id: UUID = UUID(),
+            kind: EntryKind = .say,
+            text: String,
+            commandName: String? = nil,
+            commandArgs: [String: String]? = nil,
+            createdAt: Date = Date()
+        ) {
             self.id = id
+            self.kind = kind
             self.text = text
+            self.commandName = commandName
+            self.commandArgs = commandArgs
             self.createdAt = createdAt
         }
     }
@@ -39,11 +58,21 @@ public actor OfflineOutboxQueue {
         }
     }
 
-    public func enqueue(_ rawText: String) -> OutboxItem? {
+    public func enqueue(
+        _ rawText: String,
+        kind: EntryKind = .say,
+        commandName: String? = nil,
+        commandArgs: [String: String]? = nil
+    ) -> OutboxItem? {
         let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
         let clipped = String(clean.prefix(2000))
-        let item = OutboxItem(text: clipped)
+        let item = OutboxItem(
+            kind: kind,
+            text: clipped,
+            commandName: commandName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            commandArgs: commandArgs
+        )
         items.append(item)
         if items.count > maxItems {
             items.removeFirst(items.count - maxItems)
@@ -64,21 +93,35 @@ public actor OfflineOutboxQueue {
     public func flush(
         to baseURL: URL,
         bearerToken: String,
+        sessionToken: String? = nil,
         pinnedSession: URLSession = .shared
     ) async -> Int {
         guard Self.isPrivateLanURL(baseURL), !items.isEmpty else { return 0 }
         let sayURL = baseURL.appendingPathComponent("say")
+        let commandURL = baseURL.appendingPathComponent("api/command")
         var sentCount = 0
 
         for item in items {
-            var request = URLRequest(url: sayURL)
+            let targetURL = item.kind == .command ? commandURL : sayURL
+            var request = URLRequest(url: targetURL)
             request.httpMethod = "POST"
             request.timeoutInterval = 8
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !bearerToken.isEmpty {
                 request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             }
-            let payload = ["text": item.text]
+            if let sessionToken, !sessionToken.isEmpty {
+                request.setValue(sessionToken, forHTTPHeaderField: "X-Session")
+            }
+            let payload: [String: Any]
+            if item.kind == .command {
+                payload = [
+                    "command": item.commandName ?? item.text,
+                    "args": item.commandArgs ?? ["text": item.text],
+                ]
+            } else {
+                payload = ["text": item.text]
+            }
             guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
                 remove(id: item.id)
                 continue

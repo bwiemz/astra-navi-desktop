@@ -361,7 +361,13 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       expect(stationPinHex).toMatch(/^[0-9a-f]{64}$/);
 
       const env = signFederationEnvelope(
-        { kind: "task_handoff", title: "Print Done", summary: "Unload PLA plate", requestedBy: "Peer" },
+        {
+          kind: "task_handoff",
+          title: "Print Done",
+          summary:
+            "Unload PLA data:image/svg+xml,<svg onload=alert(1)><svg onload=alert(2)></svg></svg> plate",
+          requestedBy: "Peer",
+        },
         "peer-station",
         "this-station",
         aliceKeys.privateKey,
@@ -382,6 +388,174 @@ describe("Multi-User Household Isolation & Station-to-Station Federation", () =>
       expect(okFed.status).toBe(200);
       expect(okFed.body["ok"]).toBe(true);
       expect(received).toHaveLength(1);
+      expect((received[0] as { summary: string }).summary).toBe("Unload PLA [redacted-image] plate");
+
+      // Reply returned by onFederationPayload is also sanitized before sending
+      const replyTestStation = new Station({
+        dir: join(dir, "reply-san"),
+        port: 0,
+        now: () => nowMs,
+        passwordCost: 1 << 14,
+        localAddresses: () => ["127.0.0.1"],
+        federation: fed,
+        onSay: () => true,
+        onStop: () => undefined,
+        onFederationPayload: () => ({
+          kind: "availability",
+          status: "free",
+          note: "Reply data:image/svg+xml, <svg onload=alert(1)></svg> Bearer secret-token-123456",
+        }),
+      });
+      try {
+        await replyTestStation.start();
+        const rPort = Number(new URL(replyTestStation.addresses()[0] ?? "").port);
+        const rPinHex = (replyTestStation.fingerprint() ?? "").replaceAll(":", "").toLowerCase();
+        const replyEnv = signFederationEnvelope(
+          { kind: "availability", status: "free" },
+          "peer-station",
+          "this-station",
+          aliceKeys.privateKey,
+          nowMs + 1000,
+        );
+        const replyRes = await sendFederationEnvelope(
+          {
+            id: "this-station",
+            name: "Local",
+            host: "127.0.0.1",
+            port: rPort,
+            fingerprintSha256: rPinHex,
+            publicKeyPem: aliceKeys.publicKey,
+            enabled: true,
+          },
+          replyEnv,
+        );
+        expect(replyRes.status).toBe(200);
+        expect((replyRes.body["reply"] as { note?: string })?.note).toBe(
+          "Reply [redacted-image] Bearer [hidden]",
+        );
+      } finally {
+        await replyTestStation.stop();
+      }
+
+      // Unknown senderId containing SVG/secret payloads is scrubbed on 403 error response.
+      const badSenderEnv = signFederationEnvelope(
+        { kind: "availability", status: "free" },
+        "bad data:image/svg+xml,<svg onload=alert(99)></svg> sk-live-secret1234567890",
+        "this-station",
+        aliceKeys.privateKey,
+        nowMs + 2000,
+      );
+      const badSenderRes = await jsonReq(port, "POST", "/api/federation", {
+        body: badSenderEnv,
+      });
+      expect(badSenderRes.status).toBe(403);
+      const errText = String(badSenderRes.json["error"] ?? "");
+      expect(errText).toContain("[redacted-image]");
+      expect(errText).toContain("[hidden]");
+      expect(errText).not.toMatch(/<svg|onload=alert|data:image\/|sk-live-/i);
+
+      // Unknown senderId with single-quoted param, UTF-8 BOM, and %20 SVG attribute bypass is also scrubbed on 403.
+      const badSenderBypassEnv = signFederationEnvelope(
+        { kind: "availability", status: "free" },
+        "bad data:image/svg+xml;charset='utf-8',%EF%BB%BF<svg%20onload=alert(99)></svg> sk-live-secret1234567890",
+        "this-station",
+        aliceKeys.privateKey,
+        nowMs + 3000,
+      );
+      const badSenderBypassRes = await jsonReq(port, "POST", "/api/federation", {
+        body: badSenderBypassEnv,
+      });
+      expect(badSenderBypassRes.status).toBe(403);
+      const bypassErrText = String(badSenderBypassRes.json["error"] ?? "");
+      expect(bypassErrText).toContain("[redacted-image]");
+      expect(bypassErrText).toContain("[hidden]");
+      expect(bypassErrText).not.toMatch(/<svg|%20onload|onload=alert|data:image\/|sk-live-/i);
+
+      // Unknown senderId with inner-URI XML-preamble + <g><svg> bypass is scrubbed on 403.
+      const badSenderInnerPreambleEnv = signFederationEnvelope(
+        { kind: "availability", status: "free" },
+        "bad data:image/svg+xml,<svg>data:image/svg+xml,<!-- x --><g onload=alert(99)><svg onload=alert(100)></svg> sk-live-secret1234567890",
+        "this-station",
+        aliceKeys.privateKey,
+        nowMs + 4000,
+      );
+      const badSenderInnerPreambleRes = await jsonReq(port, "POST", "/api/federation", {
+        body: badSenderInnerPreambleEnv,
+      });
+      expect(badSenderInnerPreambleRes.status).toBe(403);
+      const innerPreambleErrText = String(badSenderInnerPreambleRes.json["error"] ?? "");
+      expect(innerPreambleErrText).toContain("[redacted-image]");
+      expect(innerPreambleErrText).toContain("[hidden]");
+      expect(innerPreambleErrText).not.toMatch(/<svg|<g\b|onload=alert|data:image\/|sk-live-/i);
+
+      // Unknown senderId with top-level XML-preamble + <g><svg> bypass is scrubbed on 403.
+      const badSenderTopPreambleEnv = signFederationEnvelope(
+        { kind: "availability", status: "free" },
+        "bad data:image/svg+xml,<!-- x --><g onload=alert(99)><svg onload=alert(100)></svg> sk-live-secret1234567890",
+        "this-station",
+        aliceKeys.privateKey,
+        nowMs + 5000,
+      );
+      const badSenderTopPreambleRes = await jsonReq(port, "POST", "/api/federation", {
+        body: badSenderTopPreambleEnv,
+      });
+      expect(badSenderTopPreambleRes.status).toBe(403);
+      const topPreambleErrText = String(badSenderTopPreambleRes.json["error"] ?? "");
+      expect(topPreambleErrText).toContain("[redacted-image]");
+      expect(topPreambleErrText).toContain("[hidden]");
+      expect(topPreambleErrText).not.toMatch(/<svg|<g\b|onload=alert|data:image\/|sk-live-/i);
+
+      // Unknown senderId with Iter 7 top-level <g></svg>, header smuggle, DOCTYPE bracket-trap, and stray tags is scrubbed on 403.
+      const iter7BadSenders = [
+        "bad data:image/svg+xml,<!-- x --><g></svg><svg onload=alert(100)></svg> sk-live-secret1234567890",
+        'bad data:image/svg+xml,<!-- x --><g>data:image/svg+xml;a="</svg>",<svg onload=alert(100)></svg> sk-live-secret1234567890',
+        "bad data:image/svg+xml,<!DOCTYPE svg [ <!-- ]> --> ]><svg onload=alert(100)></svg> sk-live-secret1234567890",
+        "bad data:image/svg+xml,<!-- x --></svg><!weird><123><?123?><svg onload=alert(100)></svg> sk-live-secret1234567890",
+      ];
+      for (const [i, senderId] of iter7BadSenders.entries()) {
+        const badEnv = signFederationEnvelope(
+          { kind: "availability", status: "free" },
+          senderId,
+          "this-station",
+          aliceKeys.privateKey,
+          nowMs + 6000 + i * 1000,
+        );
+        const badRes = await jsonReq(port, "POST", "/api/federation", {
+          body: badEnv,
+        });
+        expect(badRes.status).toBe(403);
+        const badErrText = String(badRes.json["error"] ?? "");
+        expect(badErrText).toContain("[redacted-image]");
+        expect(badErrText).toContain("[hidden]");
+        expect(badErrText).not.toMatch(/<svg|<g\b|<!weird|<123>|<\?123|onload=alert|data:image\/|sk-live-/i);
+      }
+
+      // Unknown senderId with > 64-char XML wrapper tag (raw and %HH-encoded) is scrubbed on 403 (NEW_LONG_TAG_FED_403).
+      const longTag = "custom_svg_wrapper_element_name_exceeding_sixty_four_chars_abcdef";
+      const pctLongTag = "custom_svg_wrapper_element_name_exceeding_sixty_four_chars_%61bcdef";
+      const iter8LongTagBadSenders = [
+        `bad data:image/svg+xml,<!-- x --><${longTag}><svg/><svg onload=alert(100)></svg> sk-live-secret1234567890`,
+        `bad data:image/svg+xml,<?xml version="1.0"?><${longTag}><svg></svg><svg onload=alert(100)></svg></${pctLongTag}> sk-live-secret1234567890`,
+      ];
+      for (const [i, senderId] of iter8LongTagBadSenders.entries()) {
+        const badEnv = signFederationEnvelope(
+          { kind: "availability", status: "free" },
+          senderId,
+          "this-station",
+          aliceKeys.privateKey,
+          nowMs + 12000 + i * 1000,
+        );
+        const badRes = await jsonReq(port, "POST", "/api/federation", {
+          body: badEnv,
+        });
+        expect(badRes.status).toBe(403);
+        const badErrText = String(badRes.json["error"] ?? "");
+        expect(badErrText).toContain("[redacted-image]");
+        expect(badErrText).toContain("[hidden]");
+        expect(badErrText).not.toMatch(
+          /<svg|<g\b|custom_svg_wrapper|onload=alert|data:image\/|sk-live-/i,
+        );
+      }
 
       // Mismatched TLS fingerprint rejects before accepting HTTP response.
       const env2 = signFederationEnvelope(

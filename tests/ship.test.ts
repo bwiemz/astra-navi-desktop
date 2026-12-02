@@ -217,20 +217,29 @@ describe("ReminderStore", () => {
   let dir: string;
   let file: string;
   let due: { reminder: Reminder; late: number }[];
+  let stores: ReminderStore[];
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "aichan-remind-"));
     file = join(dir, "reminders.json");
     due = [];
+    stores = [];
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.setSystemTime(new Date(2026, 10, 20, 15, 0, 0));
   });
   afterEach(async () => {
     vi.useRealTimers();
+    for (const s of stores) {
+      s.stop();
+      await s.flush();
+    }
     await rm(dir, { recursive: true, force: true });
   });
-  const store = (): ReminderStore =>
-    new ReminderStore(file, (reminder, late) => due.push({ reminder, late }));
+  const store = (): ReminderStore => {
+    const s = new ReminderStore(file, (reminder, late) => due.push({ reminder, late }));
+    stores.push(s);
+    return s;
+  };
 
   it("fires when the time comes, once, and forgets it", async () => {
     const reminders = store();

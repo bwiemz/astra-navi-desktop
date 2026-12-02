@@ -95,6 +95,12 @@ export interface TurnTrace {
     held: number | null;
     prompt?: number | null;
   };
+  /** True when the turn ran in global dry-run mode (F6.5). */
+  dryRun?: boolean;
+  /** Routed provider & model identifiers for cost/audit correlation (F6.5). */
+  provider?: string;
+  modelId?: string;
+  costUsd?: number;
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

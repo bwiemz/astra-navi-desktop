@@ -1,12 +1,18 @@
-import { createHash, createPublicKey, randomBytes } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { ipcMain } from "electron";
 import type { Config, ConfigStore } from "../core/config.ts";
-import { generatePeerKeypair, PeerStateSyncEngine, syncWithLanPeer } from "../core/peerSync.ts";
+import type { EpisodicGraph } from "../core/episodic.ts";
+import type { ExclusionPolicy, ExclusionRuleInput } from "../core/exclusionPolicy.ts";
+import { inspectMemoryItem } from "../core/learned.ts";
+import type { MemoryKind, MemoryStore } from "../core/memory.ts";
+import { PeerStateSyncEngine, syncWithLanPeer } from "../core/peerSync.ts";
 import { PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
+import type { HerStore } from "../core/store.ts";
+import { loadOrCreateUserSyncIdentity } from "../core/sync/memorySyncBridge.ts";
 import { VaultRagIndex } from "../core/vaultRag.ts";
 import { isPrivateLanHost } from "../core/workerMesh.ts";
 import type {
@@ -36,8 +42,13 @@ export const WAVE2_PLUGIN_IDS = new Set([
 export interface Wave2IpcDeps {
   config: ConfigStore;
   workspaceDir: string;
+  dataDir?: string;
   pluginsDir?: string;
   localNodeId?: string;
+  memoryStore?: MemoryStore;
+  store?: HerStore;
+  episodicGraph?: EpisodicGraph;
+  exclusionPolicy?: ExclusionPolicy;
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
 
@@ -158,23 +169,24 @@ function loadBundledPluginManifests(pluginsDir: string): PluginManifest[] {
 
 function createSyncEngine(deps: Wave2IpcDeps): PeerStateSyncEngine {
   const nodeId = deps.localNodeId ?? `desktop-${createHash("sha1").update(deps.workspaceDir).digest("hex").slice(0, 8)}`;
-  const keypair = generatePeerKeypair(nodeId);
+  const keyDir = deps.dataDir ?? join(deps.workspaceDir, ".astra-sync");
+  const identity = loadOrCreateUserSyncIdentity(nodeId, keyDir);
   const trustedPeers: Record<string, string> = {};
   for (const peer of deps.config.value.wave2.lanPeers) {
     trustedPeers[peer.id] = peer.publicKeyPem;
   }
   return new PeerStateSyncEngine({
     nodeId,
-    sharedSecret: randomBytes(32),
-    privateKeyPem: keypair.privateKeyPem,
-    publicKeyPem: keypair.publicKeyPem,
+    sharedSecret: Buffer.from(identity.rootKeyHex, "hex"),
+    privateKeyPem: identity.ed25519PrivateKeyPem,
+    publicKeyPem: identity.ed25519PublicKeyPem,
     trustedPeers,
   });
 }
 
 /** Builds a serializable snapshot of Wave 2 Vault RAG roots, LAN Sync peers, and opt-in plugins. */
 export async function buildWave2Snapshot(
-  deps: Pick<Wave2IpcDeps, "config" | "workspaceDir" | "pluginsDir" | "localNodeId">,
+  deps: Pick<Wave2IpcDeps, "config" | "workspaceDir" | "dataDir" | "pluginsDir" | "localNodeId">,
   syncEngine?: PeerStateSyncEngine,
   now = new Date(),
 ): Promise<Wave2Snapshot> {
@@ -419,10 +431,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (nextPeers.length === deps.config.value.wave2.lanPeers.length) {
           return { ok: false, message: `Peer "${target}" not found.` };
         }
+        syncEngine.revokePeer(target);
         await deps.config.update({
           wave2: { ...deps.config.value.wave2, lanPeers: nextPeers },
         });
-        return { ok: true, message: `Unpaired LAN peer "${target}".` };
+        return { ok: true, message: `Unpaired and revoked LAN peer "${target}".` };
       },
     );
 
@@ -489,6 +502,145 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           ok: true,
           message: `Plugin "${manifest.name}" (${cleanId}) ${enabled ? "enabled (opt-in)" : "disabled"} — scopes: ${manifest.permissions.join(", ")}.`,
         };
+      },
+    );
+
+    ipcMain.handle(
+      "wave2:memory-inspect",
+      async (event, id: string): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.memoryStore) {
+          return { ok: false, message: "MemoryStore not attached." };
+        }
+        const mem = deps.memoryStore.get(String(id ?? "").trim());
+        if (!mem || deps.exclusionPolicy?.isMemoryExcluded(mem)) {
+          return { ok: false, message: `Memory "${id}" not found.` };
+        }
+        return { ok: true, message: "Memory found.", detail: inspectMemoryItem(mem) };
+      },
+    );
+
+    ipcMain.handle(
+      "wave2:memory-edit",
+      async (
+        event,
+        patch: { id: string; text?: string; kind?: MemoryKind; points?: string[]; pinned?: boolean; reason?: string },
+      ): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.memoryStore) {
+          return { ok: false, message: "MemoryStore not attached." };
+        }
+        const cleanId = String(patch?.id ?? "").trim();
+        let updated = deps.memoryStore.get(cleanId) ?? null;
+        if (!updated) {
+          return { ok: false, message: `Memory "${cleanId}" not found.` };
+        }
+        if (patch.text !== undefined) {
+          updated = await deps.memoryStore.update(cleanId, patch.text, {
+            kind: patch.kind,
+            points: patch.points,
+            reason: patch.reason,
+            ownerConfirmed: true,
+          });
+        }
+        if (updated && patch.pinned !== undefined) {
+          updated = await deps.memoryStore.pin(cleanId, patch.pinned);
+        }
+        return updated
+          ? { ok: true, message: `Updated memory "${cleanId}".`, detail: inspectMemoryItem(updated) }
+          : { ok: false, message: `Memory "${cleanId}" not found.` };
+      },
+    );
+
+    ipcMain.handle(
+      "wave2:memory-forget",
+      async (event, id: string): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.memoryStore) {
+          return { ok: false, message: "MemoryStore not attached." };
+        }
+        const ok = await deps.memoryStore.forget(String(id ?? "").trim());
+        return ok
+          ? { ok: true, message: `Forgot memory "${id}".` }
+          : { ok: false, message: `Memory "${id}" not found.` };
+      },
+    );
+
+    ipcMain.handle(
+      "wave2:episodes-query",
+      async (
+        event,
+        filter: { query?: string; participant?: string; filePattern?: string; app?: string; limit?: number } = {},
+      ): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.episodicGraph) {
+          return { ok: true, message: "No episodic graph attached.", detail: [] };
+        }
+        const episodes = deps.episodicGraph.queryEpisodes({
+          ...filter,
+          exclusionPolicy: deps.exclusionPolicy,
+        });
+        return { ok: true, message: `Found ${episodes.length} episode(s).`, detail: episodes };
+      },
+    );
+
+    ipcMain.handle("wave2:exclusions-list", async (event): Promise<Wave2ActionResult> => {
+      if (!fromAuthorized(event)) {
+        return { ok: false, message: "Unauthorized caller." };
+      }
+      const rules = deps.exclusionPolicy?.listRules() ?? [];
+      return { ok: true, message: `${rules.length} exclusion rule(s).`, detail: rules };
+    });
+
+    ipcMain.handle(
+      "wave2:exclusions-add",
+      async (event, rule: ExclusionRuleInput): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.exclusionPolicy) {
+          return { ok: false, message: "ExclusionPolicy not attached." };
+        }
+        try {
+          const added = deps.exclusionPolicy.addRule(rule);
+          return { ok: true, message: `Added exclusion rule "${added.id}".`, detail: added };
+        } catch (error) {
+          return {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "wave2:exclusions-remove",
+      async (event, id: string): Promise<Wave2ActionResult> => {
+        if (!fromAuthorized(event)) {
+          return { ok: false, message: "Unauthorized caller." };
+        }
+        if (!deps.exclusionPolicy) {
+          return { ok: false, message: "ExclusionPolicy not attached." };
+        }
+        try {
+          const removed = deps.exclusionPolicy.removeRule(String(id ?? "").trim());
+          return removed
+            ? { ok: true, message: `Removed exclusion rule "${id}".` }
+            : { ok: false, message: `Exclusion rule "${id}" not found.` };
+        } catch (error) {
+          return {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
       },
     );
   }

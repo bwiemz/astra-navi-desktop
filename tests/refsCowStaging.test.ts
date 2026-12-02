@@ -251,7 +251,15 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     });
     const result = await runner.dryRunShellPipeline({
       targetDir: src,
-      steps: [{ title: "Flip mode", command: "sed -i 's/MODE=dev/MODE=prod/' settings.env" }],
+      steps: [
+        {
+          title: "Flip mode",
+          command:
+            process.platform === "win32"
+              ? `node --input-type=commonjs -e "const fs=require('fs');fs.writeFileSync('settings.env',fs.readFileSync('settings.env','utf8').replace('MODE=dev','MODE=prod'))"`
+              : "sed 's/MODE=dev/MODE=prod/' settings.env > settings.env.tmp && mv settings.env.tmp settings.env",
+        },
+      ],
       postConditions: [{ kind: "file_contains", path: "settings.env", pattern: "MODE=prod" }],
     });
 

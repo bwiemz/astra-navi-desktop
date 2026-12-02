@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
+import type { EncryptedStore } from "./encryptedStore.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -227,13 +228,21 @@ export class StoreFromTheFuture extends Error {
   }
 }
 
+export interface HerStoreOptions {
+  encryptedStore?: EncryptedStore;
+}
+
 export class HerStore {
+  readonly filePath: string;
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
+  private readonly encryptedStoreRef: EncryptedStore | null;
   private closed = false;
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
-  constructor(file: string) {
+  constructor(file: string, options: HerStoreOptions = {}) {
+    this.filePath = file;
+    this.encryptedStoreRef = options.encryptedStore ?? null;
     const onDisk = file !== ":memory:";
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -248,6 +257,7 @@ export class HerStore {
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
+      this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
       throw error;
@@ -351,6 +361,85 @@ export class HerStore {
     return !this.closed;
   }
 
+  getEncryptedStore(): EncryptedStore | null {
+    return this.encryptedStoreRef;
+  }
+
+  /**
+   * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
+   * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
+   * `sync_tombstones`, `sync_meta`) exist without altering `LAYOUT_VERSION` (5).
+   */
+  ensureM2Tables(): void {
+    if (this.closed) return;
+    const hadConnectorWords = this.hasTable("connector_words");
+    const hadEpisodeWords = this.hasTable("episode_words");
+    this.together(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS connector_items (
+          id TEXT PRIMARY KEY,
+          source_kind TEXT NOT NULL,
+          source_uri TEXT NOT NULL,
+          timestamp TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL,
+          provenance_class TEXT NOT NULL DEFAULT 'imported',
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_connector_items_kind_ts
+          ON connector_items (source_kind, timestamp);
+        CREATE VIRTUAL TABLE IF NOT EXISTS connector_words USING fts5(
+          id UNINDEXED,
+          words,
+          tokenize = "unicode61 remove_diacritics 0"
+        );
+        CREATE TABLE IF NOT EXISTS screen_timeline (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          app TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          url TEXT NOT NULL DEFAULT '',
+          path TEXT NOT NULL DEFAULT '',
+          timestamp TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_screen_timeline_ts ON screen_timeline (timestamp);
+        CREATE TABLE IF NOT EXISTS episode_contexts (
+          episode_id INTEGER PRIMARY KEY,
+          window_title TEXT NOT NULL DEFAULT '',
+          file_uri TEXT NOT NULL DEFAULT '',
+          calendar_event TEXT NOT NULL DEFAULT '',
+          participants_json TEXT NOT NULL DEFAULT '[]',
+          transcript_excerpt TEXT NOT NULL DEFAULT '',
+          url TEXT NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS episode_words USING fts5(
+          episode_id UNINDEXED,
+          words,
+          tokenize = "unicode61 remove_diacritics 0"
+        );
+        CREATE TABLE IF NOT EXISTS sync_tombstones (
+          id TEXT NOT NULL,
+          namespace TEXT NOT NULL,
+          deleted_at TEXT NOT NULL,
+          origin_node_id TEXT NOT NULL,
+          PRIMARY KEY (id, namespace)
+        );
+        CREATE TABLE IF NOT EXISTS sync_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      if (!hadConnectorWords) {
+        this.db.exec(`INSERT INTO connector_words (connector_words, rank) VALUES ('secure-delete', 1);`);
+      }
+      if (!hadEpisodeWords) {
+        this.db.exec(`INSERT INTO episode_words (episode_words, rank) VALUES ('secure-delete', 1);`);
+      }
+    });
+  }
+
   /** True when a table or virtual table with `name` exists in the current SQLite layout. */
   hasTable(name: string): boolean {
     if (this.closed) return false;
@@ -365,6 +454,7 @@ export class HerStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.encryptedStoreRef?.unregisterAttachedStore(this);
     this.statements.clear();
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");

@@ -6,17 +6,29 @@ import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import { createTools, type ToolHost, type WebAccess } from "./agentTools.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
+import {
+  type CapabilityGrant,
+  CapabilityGrantStore,
+  type IssueCapabilityGrantInput,
+} from "./capabilityGrants.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import type { ConfigStore } from "./config.ts";
+import { computeCostUsd, type CostAuditLog } from "./costAudit.ts";
+import type { CausalDryRunner } from "./dryRun.ts";
 import type { LocalEngine } from "./engine.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import type { MemoryStore } from "./memory.ts";
 import { MoodStream } from "./moodStream.ts";
-import { TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
-import type { PermissionRiskLevel } from "./riskRules.ts";
+import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
+import type { ProviderKind } from "./providers/types.ts";
+import type { QuarantinedReader } from "./quarantinedReader.ts";
+import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
+import type { SemanticResolver } from "./semanticBridge.ts";
+import type { CompiledSkillStore } from "./skillCompiler.ts";
+import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter } from "./toolRouter.ts";
 import {
   hardenFunctionsForGrammar,
@@ -94,6 +106,22 @@ export interface BrainDeps {
   screen?: { next(): string; reset(): void };
   /** The desktop's notifications, while the user lets her read them; null while not. */
   notices?: () => NoticeWatch | null;
+  /** Task-scoped, time-limited capability grants (F6.1). */
+  capabilityGrants?: CapabilityGrantStore;
+  /** Zero-tool quarantined reader isolating untrusted web/external content (F6.2). */
+  quarantinedReader?: QuarantinedReader;
+  /** Pre-mutation filesystem snapshot & undo manager (F6.3). */
+  snapshotUndo?: SnapshotUndoManager;
+  /** Tamper-evident cost, disclosure & seen-content audit log (F6.5). */
+  costAudit?: CostAuditLog;
+  /** Copy-on-Write causal dry-run simulator (F6.5). */
+  dryRunner?: CausalDryRunner;
+  /** Initial global dry-run mode (default false). */
+  dryRunMode?: boolean;
+  /** Compiled skill store for selective ToolRouter workflow routing (R4). */
+  compiledSkills?: CompiledSkillStore;
+  /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
+  semanticResolver?: SemanticResolver;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
   /**
@@ -141,6 +169,10 @@ export interface SendOptions {
   away?: boolean;
   /** Milliseconds spent transcribing speech to text before sending. */
   sttMs?: number;
+  /** Optional task ID for per-task routing and CapabilityGrant scoping (F6.1). */
+  taskId?: string;
+  /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
+  dryRun?: boolean;
 }
 
 interface QueuedMessage {
@@ -157,6 +189,10 @@ interface QueuedMessage {
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
   lookup?: boolean;
+  /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
+  outsideText?: boolean;
+  taskId?: string;
+  dryRun?: boolean;
 }
 
 /**
@@ -184,6 +220,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.lockScreen,
   TOOLS.operate,
   TOOLS.phone,
+  TOOLS.borrowPhoneCamera,
   TOOLS.remote,
   TOOLS.keepWatch,
   TOOLS.agenda,
@@ -404,9 +441,24 @@ export class Brain {
   private saveChain: Promise<void> = Promise.resolve();
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
   private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
+  private capabilityGrants: CapabilityGrantStore | null;
+  private quarantinedReader: QuarantinedReader | null;
+  private snapshotUndo: SnapshotUndoManager | null;
+  private costAudit: CostAuditLog | null;
+  private dryRunner: CausalDryRunner | null;
+  private dryRunMode: boolean;
+  private activeTaskId = "default";
+  private readonly sessionTaskIds = new Set<string>(["default"]);
+  private turnDryRun = false;
 
   constructor(deps: BrainDeps) {
     this.deps = deps;
+    this.capabilityGrants = deps.capabilityGrants ?? null;
+    this.quarantinedReader = deps.quarantinedReader ?? null;
+    this.snapshotUndo = deps.snapshotUndo ?? null;
+    this.costAudit = deps.costAudit ?? null;
+    this.dryRunner = deps.dryRunner ?? null;
+    this.dryRunMode = deps.dryRunMode === true;
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
@@ -449,6 +501,79 @@ export class Brain {
     );
   }
 
+  /** Attaches or updates M3 Trust & Safety services (grants, quarantine, snapshots, cost audit, dry-run). */
+  attachSafetyServices(services: {
+    capabilityGrants?: CapabilityGrantStore;
+    quarantinedReader?: QuarantinedReader;
+    snapshotUndo?: SnapshotUndoManager;
+    costAudit?: CostAuditLog;
+    dryRunner?: CausalDryRunner;
+    dryRunMode?: boolean;
+  }): void {
+    if (services.capabilityGrants !== undefined) this.capabilityGrants = services.capabilityGrants;
+    if (services.quarantinedReader !== undefined) this.quarantinedReader = services.quarantinedReader;
+    if (services.snapshotUndo !== undefined) this.snapshotUndo = services.snapshotUndo;
+    if (services.costAudit !== undefined) this.costAudit = services.costAudit;
+    if (services.dryRunner !== undefined) this.dryRunner = services.dryRunner;
+    if (services.dryRunMode !== undefined) this.dryRunMode = services.dryRunMode;
+  }
+
+  setDryRunMode(enabled: boolean): void {
+    this.dryRunMode = enabled;
+  }
+
+  isDryRunMode(): boolean {
+    return this.dryRunMode;
+  }
+
+  getSafetyServices(): {
+    dryRunner: CausalDryRunner | null;
+    costAudit: CostAuditLog | null;
+  } {
+    return {
+      dryRunner: this.dryRunner,
+      costAudit: this.costAudit,
+    };
+  }
+
+  grantCapability(
+    input: Omit<IssueCapabilityGrantInput, "taskId"> & { taskId?: string },
+  ): CapabilityGrant {
+    this.capabilityGrants ??= new CapabilityGrantStore({ home: this.deps.environment.home });
+    const taskId = input.taskId ?? this.activeTaskId;
+    this.sessionTaskIds.add(taskId);
+    return this.capabilityGrants.issue({
+      home: this.deps.environment.home,
+      workspace: this.deps.environment.workspace,
+      ...input,
+      taskId,
+    });
+  }
+
+  private revokeAllSessionGrants(): void {
+    if (this.capabilityGrants) {
+      this.sessionTaskIds.add(this.activeTaskId);
+      for (const tid of this.sessionTaskIds) {
+        this.capabilityGrants.revokeTask(tid);
+      }
+    }
+    this.sessionTaskIds.clear();
+    this.sessionTaskIds.add("default");
+    this.activeTaskId = "default";
+  }
+
+  revokeGrant(grantId: string): boolean {
+    return this.capabilityGrants?.revokeGrant(grantId) ?? false;
+  }
+
+  revokeTaskGrants(taskId?: string): number {
+    return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId) ?? 0;
+  }
+
+  completeTask(taskId?: string): number {
+    return this.revokeTaskGrants(taskId);
+  }
+
   /** Returns false when the message was not taken (too many from other devices are already waiting). */
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
@@ -459,6 +584,8 @@ export class Brain {
       ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
       event: false,
       away: options.away === true,
+      ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
+      ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
     });
     return true;
   }
@@ -471,7 +598,12 @@ export class Brain {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
     if (options.outsideText) this.readOutsideText = true;
-    this.enqueue({ text: trimmed, spoken: false, event: true });
+    this.enqueue({
+      text: trimmed,
+      spoken: false,
+      event: true,
+      ...(options.outsideText ? { outsideText: true } : {}),
+    });
   }
 
   private enqueue(message: QueuedMessage): void {
@@ -561,6 +693,7 @@ export class Brain {
     this.clock.reset();
     this.deps.screen?.reset();
     this.deps.mcp?.sequenceGuard.clear();
+    this.revokeAllSessionGrants();
     this.readOutsideText = false;
     this.instructionsDirty = false;
     this.deps.engine.setHistory([]);
@@ -600,6 +733,8 @@ export class Brain {
     this.makingRoom?.abort();
     this.interrupt();
     await this.whenIdle(); // lets the interrupted reply save what it had
+    this.revokeAllSessionGrants();
+    await this.costAudit?.flush().catch(() => undefined);
     await this.saveChain.catch(() => undefined);
     await this.deps.learner?.dispose();
     await this.deps.engine.dispose();
@@ -688,7 +823,14 @@ export class Brain {
     }
     const wanted = deps.lab?.fittingTools ?? deps.config.value.fittingTools;
     const hasMcp = allNames.some((name) => name.startsWith("mcp:"));
-    if (!wanted && !hasMcp) return all;
+    const hasWorkflowTools = allNames.some(
+      (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
+    );
+    const compiledSkillDescriptors =
+      deps.compiledSkills && (wanted || hasWorkflowTools)
+        ? await deps.compiledSkills.toRouterDescriptors(deps.recall?.embedder ?? null)
+        : [];
+    if (!wanted && !hasMcp && !hasWorkflowTools) return all;
     this.router ??= new ToolRouter(deps.recall?.embedder ?? null);
     const toolDescriptions = Object.fromEntries(
       Object.entries(all).map(([name, fn]) => [name, fn.description ?? ""]),
@@ -710,6 +852,7 @@ export class Brain {
       toolDescriptions,
       alwaysOfferMcpTools,
       readOnlyMcpTools,
+      ...(compiledSkillDescriptors.length > 0 ? { compiledSkills: compiledSkillDescriptors } : {}),
       ...(this.saidBefore === undefined ? {} : { before: this.saidBefore }),
     });
     // Enforce the 48-tool MCP exposure cap AFTER routing, filling exact/server/meaning matches
@@ -727,9 +870,19 @@ export class Brain {
       .filter((name) => name.startsWith("mcp:"))
       .sort((a, b) => mcpPriority(a) - mcpPriority(b))
       .slice(0, MAX_EXPOSED_MCP_TOOLS);
+    const routedWorkflows = route.offered.filter(
+      (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
+    );
     const offered = wanted
       ? new Set([...route.offered.filter((name) => !name.startsWith("mcp:")), ...routedMcp])
-      : new Set([...allNames.filter((name) => !name.startsWith("mcp:")), ...routedMcp]);
+      : new Set([
+          ...allNames.filter(
+            (name) =>
+              !name.startsWith("mcp:") && !name.startsWith("skill:") && !name.startsWith("workflow:"),
+          ),
+          ...routedMcp,
+          ...routedWorkflows,
+        ]);
     // Only what this message itself called for is carried forward. A tool that is here
     // because it was on offer a moment ago, or because it goes with another, would
     // otherwise keep itself on offer for ever.
@@ -738,15 +891,21 @@ export class Brain {
         ([tool, reason]) =>
           offered.has(tool) &&
           (wanted
-            ? /^(?:words|meaning|names a machine|mcp (?:exact name|server|meaning))/.test(reason)
-            : tool.startsWith("mcp:") && /^mcp (?:exact name|server|meaning)/.test(reason)),
+            ? /^(?:words|meaning|names a machine|mcp (?:exact name|server|meaning)|workflow (?:exact|meaning))/.test(
+                reason,
+              )
+            : (tool.startsWith("mcp:") && /^mcp (?:exact name|server|meaning)/.test(reason)) ||
+              ((tool.startsWith("skill:") || tool.startsWith("workflow:")) &&
+                /^workflow (?:exact|meaning)/.test(reason))),
       )
       .map(([tool]) => tool);
     this.pickedFor = wanted
       ? Object.fromEntries(Object.entries(route.why).filter(([tool]) => offered.has(tool)))
       : Object.fromEntries(
           Object.entries(route.why).filter(
-            ([tool]) => tool.startsWith("mcp:") && offered.has(tool),
+            ([tool]) =>
+              (tool.startsWith("mcp:") || tool.startsWith("skill:") || tool.startsWith("workflow:")) &&
+              offered.has(tool),
           ),
         );
     this.offeredFewer = offered.size < allNames.length;
@@ -776,6 +935,13 @@ export class Brain {
     this.makingRoom?.abort();
     // A correction keeps the standing of the message it corrects.
     if (!message.correction) this.turnAway = message.away === true;
+    const turnTaskId =
+      message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
+    this.activeTaskId = turnTaskId;
+    this.sessionTaskIds.add(turnTaskId);
+    const turnDryRun = this.dryRunMode || message.dryRun === true;
+    this.turnDryRun = turnDryRun;
+    const historyBeforeDryRun = turnDryRun ? [...deps.engine.getHistory()] : null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
     this.toolsDone = 0;
@@ -834,11 +1000,27 @@ export class Brain {
         this.instructionsDirty = false;
       }
       this.instructedFor = abilities;
+      let effectiveMessageText = message.text;
+      if (message.outsideText && this.quarantinedReader) {
+        this.readOutsideText = true;
+        const q = await this.quarantinedReader.summarizeUntrusted({
+          source: "notice",
+          sourceRef: "brain.announce",
+          content: message.text,
+          classification: "private",
+          taskId: turnTaskId,
+          signal,
+        });
+        effectiveMessageText = q.ok
+          ? q.summary
+          : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
+      }
+      if (signal.aborted) return;
       const hookPipeline = deps.engine.hooks?.() ?? null;
       const hookCtx: TurnHookContext | null =
         hookPipeline && hookPipeline.list().length > 0
           ? {
-              userText: message.text,
+              userText: effectiveMessageText,
               spoken: message.spoken === true,
               isEvent: message.event === true,
               away: this.turnAway,
@@ -884,9 +1066,21 @@ export class Brain {
               {
                 ...createTools(host),
                 ...createKnowledgeTools(host),
-                ...(deps.desktop ? createDesktopTools(host, deps.desktop) : {}),
+                ...(deps.desktop
+                  ? createDesktopTools(host, {
+                      ...deps.desktop,
+                      ...(deps.semanticResolver && !deps.desktop.semanticResolver
+                        ? { semanticResolver: deps.semanticResolver }
+                        : {}),
+                    })
+                  : {}),
                 ...(deps.hands && deps.config.value.hands.inPrograms
-                  ? createHandsTools(host, deps.hands)
+                  ? createHandsTools(host, {
+                      ...deps.hands,
+                      ...(deps.semanticResolver && !deps.hands.semanticResolver
+                        ? { semanticResolver: deps.semanticResolver }
+                        : {}),
+                    })
                   : {}),
                 ...(deps.phone ? createPhoneTools(host) : {}),
                 ...(deps.notices && deps.config.value.notices.read
@@ -950,7 +1144,7 @@ export class Brain {
       // Last, so that it is the nearest thing to her answer. Not when she is telling
       // of an event, which has its own instructions in it.
       const form = message.event ? "" : `\n\n${formLine(message.spoken, characterOverride)}`;
-      const prompt = `${mark}${message.text}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
+      const prompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
       deps.lab?.onPrompt?.(prompt);
       const promptTextTokens = deps.engine.countTokens?.(prompt) ?? null;
       const heldBeforePrompt = deps.engine.meter?.()?.held ?? meterBefore?.held ?? null;
@@ -1081,7 +1275,9 @@ export class Brain {
       // the user: a reminder may not vanish because of how she worded it.
       if (!signal.aborted && message.event && !message.correction) {
         this.moodStream.flush();
-        if (!this.replyHasText) deps.emit({ type: "caution", message: message.text.slice(0, 600) });
+        if (!this.replyHasText) {
+          deps.emit({ type: "caution", message: effectiveMessageText.slice(0, 600) });
+        }
       }
       // What this reply used stays on offer for the next few, and so does what was
       // picked out for it: "and the other one?" names nothing.
@@ -1098,7 +1294,7 @@ export class Brain {
         this.usedMcpOfLate.push([...new Set(usedMcp)]);
         while (this.usedMcpOfLate.length > TURNS_A_TOOL_STAYS_ON_OFFER) this.usedMcpOfLate.shift();
         this.pickedMcpLastTurn = [...new Set(pickedMcp)];
-        this.saidBefore = message.text.slice(0, 400);
+        this.saidBefore = effectiveMessageText.slice(0, 400);
       } else if (!signal.aborted && message.correction) {
         // What her second go used belongs to the reply it put right: it may be the
         // very tool that was not thought of the first time.
@@ -1119,18 +1315,20 @@ export class Brain {
         this.turnsSinceTool += 1;
       }
       if (!signal.aborted) {
-        if (!message.event && !message.correction) {
-          this.lastTurnRecord = {
-            startedAtIso: new Date(traceBegan).toISOString(),
-            userText: message.text,
-            archived:
-              Boolean(deps.archive) &&
-              deps.config.value.keepConversations &&
-              !falseClaim &&
-              !this.turnReadUnsaved,
-          };
+        if (!turnDryRun) {
+          if (!message.event && !message.correction) {
+            this.lastTurnRecord = {
+              startedAtIso: new Date(traceBegan).toISOString(),
+              userText: message.text,
+              archived:
+                Boolean(deps.archive) &&
+                deps.config.value.keepConversations &&
+                !falseClaim &&
+                !this.turnReadUnsaved,
+            };
+          }
+          this.journal(message, falseClaim);
         }
-        this.journal(message, falseClaim);
       }
       if (hookCtx && hookPipeline && !signal.aborted) {
         hookCtx.usedTools = this.turnTools.map((record) => record.tool);
@@ -1138,8 +1336,50 @@ export class Brain {
         hookCtx.falseClaim = falseClaim;
         await hookPipeline.runBeforeCommit(hookCtx);
       }
+      const needsTurnStats = !signal.aborted && Boolean(this.costAudit || deps.onTrace);
+      const meterAfter = needsTurnStats ? (deps.engine.meter?.() ?? null) : null;
+      const routeInfo = needsTurnStats ? (deps.engine.routeSummary?.() ?? null) : null;
+      const brainLabel = needsTurnStats
+        ? ((await deps.engine.brainInfo?.())?.label ?? "unknown")
+        : "";
+      const traceProvider: ProviderKind = routeInfo?.binding?.provider ?? "local-llama";
+      const traceModelId = routeInfo?.binding?.modelId ?? brainLabel;
+      const meteredRead =
+        meterAfter && meterBefore ? Math.max(0, meterAfter.input - meterBefore.input) : null;
+      const meteredWritten =
+        meterAfter && meterBefore ? Math.max(0, meterAfter.output - meterBefore.output) : null;
+      const estimatedRead = Math.ceil(
+        (prompt.length + this.tracedCalls.reduce((sum, call) => sum + call.result.length, 0)) / 4,
+      );
+      const estimatedWritten = Math.ceil(this.replyText.length / 4);
+      const auditInputTokens = meteredRead ?? estimatedRead;
+      const auditOutputTokens = meteredWritten ?? estimatedWritten;
+      const turnCostUsd = computeCostUsd(
+        traceProvider,
+        traceModelId,
+        auditInputTokens,
+        auditOutputTokens,
+      );
+      if (!signal.aborted && this.costAudit) {
+        this.costAudit.record({
+          at: new Date(traceBegan).toISOString(),
+          taskId: turnTaskId,
+          kind: "model_call",
+          provider: traceProvider,
+          modelId: traceModelId,
+          ...(routeInfo?.binding ? {} : { locality: "local-gguf" }),
+          seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}`,
+          disclosedDataKinds: this.turnTools.map((record) => record.tool),
+          disclosedTargets: [`${traceProvider}:${traceModelId}`],
+          inputTokens: auditInputTokens,
+          outputTokens: auditOutputTokens,
+          promptTokens,
+          estimatedTokens: meteredRead === null,
+          explicitCostUsd: turnCostUsd,
+          dryRun: turnDryRun,
+        });
+      }
       if (!signal.aborted && deps.onTrace) {
-        const meterAfter = deps.engine.meter();
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
         const llmMs = Math.max(0, promptWallMs - toolsMs);
@@ -1148,9 +1388,9 @@ export class Brain {
             at: new Date(traceBegan).toISOString(),
             kind: message.correction ? "again" : message.event ? "ship" : "user",
             away: this.turnAway,
-            said: withoutSecrets(message.text).slice(0, 4000),
+            said: withoutSecrets(effectiveMessageText).slice(0, 4000),
             spoken: message.spoken === true,
-            brain: (await deps.engine.brainInfo()).label,
+            brain: brainLabel,
             offered: this.offeredNow,
             ...(this.pickedFor ? { pickedFor: this.pickedFor } : {}),
             // In a reply that read what may not be written down, any other call may have
@@ -1184,6 +1424,10 @@ export class Brain {
               held: meterAfter?.held ?? null,
               prompt: promptTokens,
             },
+            dryRun: turnDryRun,
+            provider: traceProvider,
+            modelId: traceModelId,
+            costUsd: turnCostUsd,
           });
         } catch (error) {
           console.warn("[brain] the record of that reply could not be kept:", error);
@@ -1205,6 +1449,13 @@ export class Brain {
         this.backlog.unshift({ ...message, retold: true });
       this.abort = null;
       this.denyAllPending();
+      if (turnDryRun && historyBeforeDryRun !== null) {
+        try {
+          deps.engine.setHistory(historyBeforeDryRun);
+        } catch {
+          // ignore if engine disposed
+        }
+      }
       // What notifications said was for this reply only. Once it is given, the list and
       // her own retelling of it are taken out of the conversation she holds in mind as
       // well, leaving a note that they were read. So nothing later in the conversation
@@ -1222,7 +1473,8 @@ export class Brain {
           console.warn("[brain] could not put the notifications out of mind:", error);
         }
       }
-      this.finishReply();
+      this.turnDryRun = false;
+      this.finishReply(turnDryRun);
     }
   }
 
@@ -1235,14 +1487,16 @@ export class Brain {
     this.deps.emit({ type: "reply-start" });
   }
 
-  private finishReply(): void {
+  private finishReply(skipPersist = false): void {
     this.moodStream.flush();
     if (this.replyOpen) {
       this.replyOpen = false;
       this.deps.emit({ type: "reply-end" });
     }
     this.turnActive = false;
-    void this.saveHistory();
+    if (!skipPersist) {
+      void this.saveHistory();
+    }
     for (const waiter of this.idleWaiters.splice(0)) waiter();
     const next = this.disposed ? undefined : this.backlog.shift();
     if (next) {
@@ -1251,7 +1505,9 @@ export class Brain {
       this.deps.engine.restingNow();
       this.deps.learner?.rest();
       this.deps.emit({ type: "status", state: "idle" });
-      void this.makeRoom();
+      if (!skipPersist) {
+        void this.makeRoom();
+      }
     }
   }
 
@@ -1438,6 +1694,8 @@ export class Brain {
             }
           : {}),
         machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
+        taskId: this.activeTaskId,
+        ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(mcp
           ? {
               mcpPolicy: (toolName: string) =>
@@ -1453,6 +1711,33 @@ export class Brain {
       recall: deps.recall,
       archive: deps.config.value.keepConversations ? deps.archive : undefined,
       web: deps.web,
+      dryRun: this.turnDryRun,
+      ...(this.dryRunner ? { dryRunner: this.dryRunner } : {}),
+      ...(this.quarantinedReader ? { quarantinedReader: this.quarantinedReader } : {}),
+      ...(this.capabilityGrants
+        ? { consumeGrant: (grantId: string) => this.capabilityGrants?.consume(grantId) ?? false }
+        : {}),
+      ...(this.snapshotUndo
+        ? {
+            snapshotBeforeChange: (req) => {
+              const undoMgr = this.snapshotUndo;
+              if (!undoMgr) return Promise.resolve(null);
+              return undoMgr.capturePreChange({
+                tool: req.tool,
+                paths: req.paths,
+                reason: req.reason,
+                workspace: req.workspace ?? deps.environment.workspace,
+              });
+            },
+          }
+        : {}),
+      ...(this.costAudit
+        ? {
+            recordAuditEvent: (ev) => {
+              this.costAudit?.record(ev);
+            },
+          }
+        : {}),
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
         this.readOutsideText = true;
@@ -1568,6 +1853,7 @@ export class Brain {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
+      actionPreview?: ActionPreview;
     },
   ): Promise<boolean> {
     const canRemember = request.rememberable && !request.sensitive;
@@ -1591,19 +1877,21 @@ export class Brain {
       const onAbort = (): void => answer("deny");
       this.pendingPermissions.set(id, answer);
       signal.addEventListener("abort", onAbort, { once: true });
+      const permissionReq = {
+        id,
+        title: request.title,
+        detail: request.detail,
+        note: request.note,
+        sensitive: request.sensitive,
+        canRemember,
+        ...(request.risk ? { risk: request.risk } : {}),
+        ...(request.diff !== undefined ? { diff: request.diff } : {}),
+        ...(request.rawCommand !== undefined ? { rawCommand: request.rawCommand } : {}),
+        ...(request.actionPreview !== undefined ? { actionPreview: request.actionPreview } : {}),
+      } as Extract<BrainEvent, { type: "permission" }>["request"];
       this.deps.emit({
         type: "permission",
-        request: {
-          id,
-          title: request.title,
-          detail: request.detail,
-          note: request.note,
-          sensitive: request.sensitive,
-          canRemember,
-          ...(request.risk ? { risk: request.risk } : {}),
-          ...(request.diff !== undefined ? { diff: request.diff } : {}),
-          ...(request.rawCommand !== undefined ? { rawCommand: request.rawCommand } : {}),
-        },
+        request: permissionReq,
       });
     });
   }

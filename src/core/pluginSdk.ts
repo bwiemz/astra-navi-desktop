@@ -253,9 +253,34 @@ export async function runPluginBundledEvals(
   return { ok: failures.length === 0, passed, total: cases.length, failures };
 }
 
+export type PluginTrustMode = "bundled" | "third_party";
+
 export type PluginVerifyResult =
   | { ok: true; manifest: PluginManifest }
   | { ok: false; reason: string };
+
+/**
+ * Verifies a third-party plugin bundle, strictly requiring a non-empty Ed25519 signature,
+ * SHA-256 entry digest, private-LAN endpoint validation, and optional bundled eval cases.
+ */
+export async function verifyThirdPartyPlugin(options: {
+  manifest: unknown;
+  signature: string;
+  entryBytes: Uint8Array;
+  trustedPublicKeysPem: readonly string[];
+  evalContext?: PolicyContext;
+}): Promise<PluginVerifyResult> {
+  if (!options.signature || !options.signature.trim()) {
+    return { ok: false, reason: "Third-party plugin requires a non-empty Ed25519 signature." };
+  }
+  if (options.trustedPublicKeysPem.length === 0) {
+    return {
+      ok: false,
+      reason: "Third-party plugin verification requires at least one trusted Ed25519 public key.",
+    };
+  }
+  return verifyPluginBundle(options);
+}
 
 /**
  * Verifies plugin manifest structure, private-LAN bridge constraints, Ed25519 signature,

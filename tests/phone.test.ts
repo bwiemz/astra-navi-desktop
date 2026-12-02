@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -412,11 +412,12 @@ describe("her phone tool", () => {
     expect(await phoneTool({ action: "send_file", path: "notes.txt" })).toBe(
       "Sent notes.txt to Pixel 8. The phone saves it in its downloads.",
     );
+    const expectedNotesPath = await realpath(join(dir, "notes.txt"));
     expect(connect.sent().map((call) => call.args[1])).toEqual([
       "--share-text=milk, eggs",
       "--share=https://example.org/map",
       "--ping-msg=Dinner is ready",
-      `--share=${join(dir, "notes.txt")}`,
+      `--share=${expectedNotesPath}`,
     ]);
   });
 

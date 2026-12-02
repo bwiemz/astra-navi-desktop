@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   inferProvenanceClass,
   isActiveMemory,
@@ -14,6 +16,7 @@ import {
   type MemoryStore,
 } from "./memory.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
+import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
 
 export interface RecallChannelScores {
   semantic: number;
@@ -61,6 +64,22 @@ export interface RelevantOptions {
   allowLexicalFallback?: boolean;
   /** Override minimum confidence threshold for the abstention gate. */
   minScore?: number;
+  /** Optional ExclusionPolicy enforced retroactively at retrieval time. */
+  exclusionPolicy?: ExclusionPolicy;
+}
+
+export interface UnifiedSearchResult {
+  memories: Recalled[];
+  vaultHits: VaultSearchHit[];
+  connectorHits: MemoryConnectorRecord[];
+  abstained: boolean;
+  abstentionReason: string | null;
+}
+
+export interface RecallOptions {
+  exclusionPolicy?: ExclusionPolicy;
+  vaultRag?: VaultRagIndex;
+  connectorManager?: MemoryConnectorManager;
 }
 
 export interface HybridRecallResult {
@@ -226,15 +245,38 @@ export class Recall {
   private readonly store: MemoryStore;
   readonly embedder: Embedder;
   private readonly db: HerStore | null;
+  private exclusionPolicy: ExclusionPolicy | null;
+  private vaultRag: VaultRagIndex | null;
+  private connectorManager: MemoryConnectorManager | null;
   /** Each memory's whole text as something to be found. Kept until the text changes. */
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
   private readonly statements = new Map<string, Stored>();
 
-  constructor(store: MemoryStore, embedder: Embedder, db?: HerStore) {
+  constructor(
+    store: MemoryStore,
+    embedder: Embedder,
+    db?: HerStore,
+    options: RecallOptions = {},
+  ) {
     this.store = store;
     this.embedder = embedder;
     this.db = db ?? null;
+    this.exclusionPolicy = options.exclusionPolicy ?? store.getExclusionPolicy();
+    this.vaultRag = options.vaultRag ?? null;
+    this.connectorManager = options.connectorManager ?? null;
+  }
+
+  setExclusionPolicy(policy: ExclusionPolicy | null): void {
+    this.exclusionPolicy = policy;
+  }
+
+  setVaultRag(vaultRag: VaultRagIndex | null): void {
+    this.vaultRag = vaultRag;
+  }
+
+  setConnectorManager(manager: MemoryConnectorManager | null): void {
+    this.connectorManager = manager;
   }
 
   /** Drops vector, FTS5 word, and FTS5 trigram entries for forgotten/quarantined IDs immediately. */
@@ -349,16 +391,22 @@ export class Recall {
         db.settle();
       }
       if (stale.length > 0 && cacheKind === "passage") {
+        const enc = this.store.getEncryptedStore() ?? db.getEncryptedStore();
         db.together(() => {
           for (const entry of stale) {
             db.run("DELETE FROM memory_words WHERE id = ?", entry.id);
             if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", entry.id);
             if (!entry.active) continue;
-            const ftsWords = `${entry.text} ${tokenize(entry.text).join(" ")}`.trim();
+            const ftsWords = enc
+              ? tokenize(entry.text)
+                  .map((t) => enc.blindToken(t))
+                  .filter(Boolean)
+                  .join(" ")
+              : `${entry.text} ${tokenize(entry.text).join(" ")}`.trim();
             if (ftsWords) {
               db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", entry.id, ftsWords);
             }
-            if (hasTrigrams && entry.text.trim()) {
+            if (hasTrigrams && !enc && entry.text.trim()) {
               db.run(
                 "INSERT INTO memory_trigrams (id, words) VALUES (?, ?)",
                 entry.id,
@@ -467,6 +515,8 @@ export class Recall {
   async hybridSearch(query: string, options: RelevantOptions = {}): Promise<HybridRecallResult> {
     const limit = options.limit ?? 4;
     const skip = new Set<MemoryKind>(options.skipKinds ?? []);
+    const activeExclusion =
+      options.exclusionPolicy ?? this.exclusionPolicy ?? this.store.getExclusionPolicy();
     const historyPool = this.store.allHistory(options.namespace);
     const rawPool: readonly Memory[] = options.asOf
       ? this.store.queryAtTime(options.asOf, {
@@ -479,8 +529,10 @@ export class Recall {
           includeQuarantined: options.includeQuarantined,
           includeOutsideTainted: options.includeOutsideTainted,
         });
-    const pool = rawPool.filter((m) => !skip.has(m.kind));
-    const filteredOutCount = Math.max(0, historyPool.length - rawPool.length);
+    const pool = rawPool.filter(
+      (m) => !skip.has(m.kind) && !activeExclusion?.isMemoryExcluded(m),
+    );
+    const filteredOutCount = Math.max(0, historyPool.length - pool.length);
     const poolIds = new Set(pool.map((m) => m.id));
     const channelsUsed: string[] = ["temporal"];
 
@@ -534,7 +586,11 @@ export class Recall {
       }
 
       if (this.db && this.db.isOpen) {
-        const matchExpr = ftsQuery(queryTokens);
+        const enc = this.store.getEncryptedStore() ?? this.db.getEncryptedStore();
+        const ftsTokens = enc
+          ? queryTokens.map((t) => enc.blindToken(t)).filter(Boolean)
+          : queryTokens;
+        const matchExpr = ftsQuery(ftsTokens);
         if (matchExpr && this.db.hasTable("memory_words")) {
           const rows = this.db.all<{ id: string }>(
             "SELECT id FROM memory_words WHERE memory_words MATCH ?",
@@ -545,7 +601,7 @@ export class Recall {
             lexicalScores.set(row.id, Math.max(lexicalScores.get(row.id) ?? 0, 0.7));
           }
         }
-        const triExpr = ftsTrigramQuery(trigramTerms);
+        const triExpr = enc ? null : ftsTrigramQuery(trigramTerms);
         if (triExpr && this.db.hasTable("memory_trigrams")) {
           const rows = this.db.all<{ id: string }>(
             "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
@@ -574,8 +630,8 @@ export class Recall {
       }
     }
 
-    // Fallback trigram matching in memory when no SQLite DB is attached.
-    if (!this.db || !this.db.isOpen) {
+    // Fallback trigram matching in memory when no SQLite DB is attached or DB is encrypted.
+    if (!this.db || !this.db.isOpen || (this.store.getEncryptedStore() ?? this.db.getEncryptedStore())) {
       for (const memory of pool) {
         if (trigramScores.has(memory.id)) continue;
         const tri = trigramOverlapScore(trigramTerms, searchableText(memory));
@@ -711,12 +767,48 @@ export class Recall {
   }
 
   /**
+   * Unified cross-source search combining `MemoryStore` 4-channel hybrid recall,
+   * `VaultRagIndex` excerpts, and `MemoryConnectorManager` records under `ExclusionPolicy`.
+   */
+  async unifiedSearch(
+    query: string,
+    options: RelevantOptions & {
+      vaultRag?: VaultRagIndex;
+      connectorManager?: MemoryConnectorManager;
+    } = {},
+  ): Promise<UnifiedSearchResult> {
+    const activeExclusion =
+      options.exclusionPolicy ?? this.exclusionPolicy ?? this.store.getExclusionPolicy() ?? undefined;
+    const limit = options.limit ?? 5;
+    const hybrid = await this.hybridSearch(query, {
+      ...options,
+      exclusionPolicy: activeExclusion,
+      allowLexicalFallback: options.allowLexicalFallback ?? true,
+    });
+    const vault = options.vaultRag ?? this.vaultRag;
+    const vaultHits = vault ? await vault.search(query, limit, activeExclusion) : [];
+    const manager = options.connectorManager ?? this.connectorManager;
+    const connectorHits = manager ? manager.search(query, limit, activeExclusion) : [];
+    const hasAnyHits = hybrid.results.length > 0 || vaultHits.length > 0 || connectorHits.length > 0;
+    return {
+      memories: hybrid.results,
+      vaultHits,
+      connectorHits,
+      abstained: !hasAnyHits && hybrid.abstained,
+      abstentionReason: hasAnyHits ? null : hybrid.abstentionReason,
+    };
+  }
+
+  /**
    * The existing note of this kind that says most nearly the same thing as `text`, with
    * how close it is. Used to add to a note that exists instead of starting a second one.
    * Returns null when there is none or the meaning model cannot be used.
    */
   async closest(text: string, kinds: readonly MemoryKind[]): Promise<Recalled | null> {
-    const candidates = this.store.all().filter((memory) => kinds.includes(memory.kind));
+    const activeExclusion = this.exclusionPolicy ?? this.store.getExclusionPolicy();
+    const candidates = this.store
+      .all()
+      .filter((memory) => kinds.includes(memory.kind) && !activeExclusion?.isMemoryExcluded(memory));
     if (candidates.length === 0) return null;
     try {
       // Both sides are embedded the same way here: this compares two statements with

@@ -48,7 +48,7 @@ import {
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
-import { Stage } from "./stage.ts";
+import { setCoachGuideState, Stage } from "./stage.ts";
 import { VoiceIO } from "./voice.ts";
 
 declare global {
@@ -1857,6 +1857,19 @@ async function start(): Promise<void> {
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
   bridge.onAvatarReaction(({ event }) => {
     stage?.triggerEventReaction(event);
+  });
+  bridge.onCoachStep((step) => {
+    if (stage) stage.showCoachStep(step);
+    else setCoachGuideState(step);
+  });
+  document.getElementById("coach-prev")?.addEventListener("click", () => {
+    bridge.coachAction("prev");
+  });
+  document.getElementById("coach-next")?.addEventListener("click", () => {
+    bridge.coachAction("next");
+  });
+  document.getElementById("coach-stop")?.addEventListener("click", () => {
+    bridge.coachAction("stop");
   });
   wireEmotePopover();
   wireAiReportDialog();

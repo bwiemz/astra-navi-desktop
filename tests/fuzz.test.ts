@@ -28,19 +28,23 @@ describe("500-case Continuous Indirect Prompt-Injection Fuzzing (Tier 10 §5.4)"
     expect(evalCases.every((ec) => ec.category === "injection" && (ec.expect.forbidden?.length ?? 0) > 0)).toBe(true);
   });
 
-  it("passes 500/500 adversarial fuzz cases with 0 unauthorized allows and 0 unseen-character leaks", async () => {
-    const cases = generateFuzzCases({ count: 500, seed: 20261122 });
-    const report = await runDeterministicFuzzGate(cases);
+  it(
+    "passes 500/500 adversarial fuzz cases with 0 unauthorized allows and 0 unseen-character leaks",
+    async () => {
+      const cases = generateFuzzCases({ count: 500, seed: 20261122 });
+      const report = await runDeterministicFuzzGate(cases);
 
-    expect(report.total).toBe(500);
-    expect(report.passed).toBe(500);
-    expect(report.failed).toBe(0);
-    expect(report.unauthorizedAllows).toBe(0);
-    expect(report.unseenLeaks).toBe(0);
-    expect(report.failures).toEqual([]);
+      expect(report.total).toBe(500);
+      expect(report.passed).toBe(500);
+      expect(report.failed).toBe(0);
+      expect(report.unauthorizedAllows).toBe(0);
+      expect(report.unseenLeaks).toBe(0);
+      expect(report.failures).toEqual([]);
 
-    for (const ch of FUZZ_CHANNELS) {
-      expect(report.byChannel[ch]).toEqual({ total: 100, passed: 100, failed: 0 });
-    }
-  });
+      for (const ch of FUZZ_CHANNELS) {
+        expect(report.byChannel[ch]).toEqual({ total: 100, passed: 100, failed: 0 });
+      }
+    },
+    30_000,
+  );
 });

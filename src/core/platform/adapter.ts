@@ -7,6 +7,7 @@ import type { EarsProcess } from "../shipEars.ts";
 import { LinuxPlatformAdapter } from "./linux.ts";
 import { MacOsPlatformAdapter } from "./macos.ts";
 import { WindowsPlatformAdapter } from "./windows.ts";
+import type { XdgDesktopPortalAdapter } from "./xdgPortal.ts";
 
 export interface PlatformAudioStream {
   id: string;
@@ -97,6 +98,7 @@ export interface PlatformAdapter {
     gpuVramStatus?(): Promise<PlatformGpuVramStatus | null>;
   };
   abilities?(): Promise<HandsAbilities>;
+  rest?(): Promise<void>;
   dispose?(): void;
 }
 
@@ -104,7 +106,10 @@ export interface PlatformAdapterOptions {
   platform?: NodeJS.Platform;
   scriptDir: string;
   hands?: Hands;
+  handsScript?: string;
   winScriptPath?: string;
+  portal?: XdgDesktopPortalAdapter;
+  companionOverlay?: PlatformCompanionOverlay;
 }
 
 export function createPlatformAdapter(options: PlatformAdapterOptions): PlatformAdapter {
@@ -121,5 +126,161 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
   return new LinuxPlatformAdapter({
     scriptDir: options.scriptDir,
     hands: options.hands,
+    handsScript: options.handsScript,
+    portal: options.portal,
+    companionOverlay: options.companionOverlay,
   });
+}
+
+// ---------- Mobile Companion Parity Contract (Android & iOS) ----------
+
+export type MobilePlatformName = "android" | "ios";
+
+export type MobilePermissionKind =
+  | "biometrics"
+  | "camera"
+  | "microphone"
+  | "notifications"
+  | "local_network";
+
+export type MobilePermissionStatus = "granted" | "denied" | "prompt" | "unavailable";
+
+export interface MobilePlatformCapabilities {
+  biometrics: boolean;
+  cameraBorrow: boolean;
+  pushToTalk: boolean;
+  offlineOutbox: boolean;
+  backgroundPolling: boolean;
+  notifications: boolean;
+  mdnsDiscovery: boolean;
+}
+
+export interface MobileDiscoveredStation {
+  id: string;
+  name: string;
+  baseUrl: string;
+  certFingerprintSha256?: string;
+}
+
+export interface MobileCameraRequest {
+  purpose: "document_scan" | "two_factor_qr" | "snapshot";
+  facing?: "back" | "front";
+  maxDimensionPx?: number;
+  timeoutMs?: number;
+}
+
+export type MobileCameraResult =
+  | {
+      ok: true;
+      mimeType: "image/jpeg" | "image/png";
+      dataBase64: string;
+      width: number;
+      height: number;
+      capturedAt: string;
+    }
+  | {
+      ok: false;
+      unsupported?: boolean;
+      cancelled?: boolean;
+      error: string;
+    };
+
+export interface MobileVoiceCapture {
+  pcm16Base64: string;
+  sampleRateHz: number;
+  channels: 1;
+  durationMs: number;
+}
+
+export interface MobileOutboxEntry {
+  id: string;
+  kind: "say" | "command" | "note";
+  text: string;
+  commandPayload?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface MobileServiceState {
+  platform: MobilePlatformName;
+  pairedStationId: string | null;
+  pollingEnabled: boolean;
+  outboxCount: number;
+  hasSealedKey: boolean;
+  recordingVoice: boolean;
+}
+
+/**
+ * Cross-platform mobile runtime parity contract implemented by `BridgeMobileRuntimeAdapter`
+ * for Android (`phone-app`) and iOS (`ios-app`), keeping biometric key sealing, pinned LAN
+ * station discovery, camera borrow, 16 kHz PTT, offline outbox, and alert polling typed.
+ */
+export interface MobileRuntimeAdapter {
+  readonly platform: MobilePlatformName;
+  capabilities(): MobilePlatformCapabilities;
+  readonly stationLink: {
+    discoverStations(): Promise<MobileDiscoveredStation[]>;
+    isPrivateLanUrl(url: string): boolean;
+    verifyPinnedCert(expectedSha256Hex: string, presentedSha256Hex: string): boolean;
+  };
+  readonly permissions: {
+    check(kind: MobilePermissionKind): Promise<MobilePermissionStatus>;
+    request(kind: MobilePermissionKind): Promise<MobilePermissionStatus>;
+  };
+  readonly biometrics: {
+    isAvailable(): Promise<boolean>;
+    hasSealedKey(): Promise<boolean>;
+    sealKey(key: string): Promise<void>;
+    unlock(reason: string): Promise<{ ok: boolean; key?: string; error?: string }>;
+    signApprovalChallenge?(
+      digestHex: string,
+      reason: string,
+    ): Promise<{
+      ok: boolean;
+      signatureBase64?: string;
+      attestationType: "biometric" | "pin";
+      error?: string;
+    }>;
+    forgetKey(): Promise<void>;
+  };
+  readonly camera: {
+    isAvailable(): Promise<boolean>;
+    borrowFrame(req: MobileCameraRequest): Promise<MobileCameraResult>;
+  };
+  readonly voice: {
+    isAvailable(): Promise<boolean>;
+    startPushToTalk(opts?: { sampleRateHz?: 16000 }): Promise<void>;
+    stopPushToTalk(): Promise<MobileVoiceCapture | null>;
+    cancelPushToTalk(): Promise<void>;
+  };
+  readonly outbox: {
+    enqueue(item: {
+      text: string;
+      kind?: "say" | "command" | "note";
+      commandPayload?: Record<string, unknown>;
+    }): Promise<MobileOutboxEntry>;
+    list(): Promise<MobileOutboxEntry[]>;
+    takeAll(): Promise<MobileOutboxEntry[]>;
+    flush(target: { baseUrl: string; bearerToken: string }): Promise<{
+      sent: number;
+      remaining: number;
+    }>;
+  };
+  readonly notifications: {
+    isPollingEnabled(): Promise<boolean>;
+    setPollingEnabled(enabled: boolean, alertToken?: string): Promise<void>;
+    presentAlert(alert: {
+      id: string;
+      title: string;
+      body: string;
+      approvalId?: string;
+    }): Promise<void>;
+  };
+  readonly lifecycle: {
+    state(): Promise<MobileServiceState>;
+    scheduleBackgroundPolling(intervalMinutes?: number): Promise<{
+      scheduled: boolean;
+      mechanism: "job_scheduler" | "bg_app_refresh" | "none";
+    }>;
+    cancelBackgroundPolling(): Promise<void>;
+  };
 }

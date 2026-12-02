@@ -13,6 +13,69 @@ const execFileAsync = promisify(execFile);
 /** Deterministic four-tier application inspection and control priority ladder (Spec §4.1). */
 export type ResolutionTier = "semantic-bridge" | "at-spi" | "som-ocr" | "raw-input";
 
+/** Strict M4 priority routing tiers: OS API -> App Connector/MCP/DOM/LSP -> Accessibility -> Screenshot. */
+export type PriorityTier = "os_api" | "connector_mcp" | "accessibility" | "screenshot";
+
+export const PRIORITY_TIERS: readonly PriorityTier[] = [
+  "os_api",
+  "connector_mcp",
+  "accessibility",
+  "screenshot",
+];
+
+export interface TierTraceEntry {
+  tier: PriorityTier | ResolutionTier;
+  status: "hit" | "miss" | "skipped" | "error";
+  durationMs: number;
+  detail?: string;
+}
+
+export interface TargetBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ResolveTargetQuery<T = unknown> {
+  action:
+    | "inspect"
+    | "controls"
+    | "press"
+    | "click"
+    | "fill"
+    | "type"
+    | "key"
+    | "scroll"
+    | "audio"
+    | "dom"
+    | "diagnostics";
+  target: string;
+  window?: { id?: string; app?: string; title?: string; pid?: number };
+  url?: string;
+  uri?: string;
+  mcpTool?: string;
+  mcpArgs?: Record<string, unknown>;
+  /** Optional explicit tier handlers; evaluated strictly in PRIORITY_TIERS order. */
+  osApi?: () => Promise<T | null>;
+  connectorMcp?: () => Promise<T | null>;
+  accessibility?: () => Promise<T | null>;
+  screenshot?: () => Promise<T | null>;
+  /** Optional allowlist of tiers; unknown tier names throw immediately (fail closed). */
+  allowedTiers?: readonly PriorityTier[];
+}
+
+export interface ResolveTargetResult<T = unknown> {
+  ok: boolean;
+  tier: PriorityTier | null;
+  target: T | null;
+  bounds?: TargetBounds;
+  confidence?: number;
+  outsideTextTainted?: boolean;
+  reason?: string;
+  trace: TierTraceEntry[];
+}
+
 export type SemanticAppKind = "kwin" | "editor-lsp" | "browser-dom" | "pipewire" | "mcp";
 
 export interface SemanticBridgeProvider<TReq = unknown, TRes = unknown> {
@@ -33,15 +96,52 @@ export type LadderResult<T> =
   | { ok: true; tierUsed: ResolutionTier; result: T }
   | { ok: false; tierUsed: null; reason: string };
 
+const PRIORITY_TIER_SET = new Set<string>(PRIORITY_TIERS);
+
+function extractOptionalBounds(value: unknown): TargetBounds | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const b = (value as Record<string, unknown>)["bounds"];
+  if (typeof b !== "object" || b === null) return undefined;
+  const rec = b as Record<string, unknown>;
+  if (
+    typeof rec["x"] === "number" &&
+    typeof rec["y"] === "number" &&
+    typeof rec["width"] === "number" &&
+    typeof rec["height"] === "number"
+  ) {
+    return { x: rec["x"], y: rec["y"], width: rec["width"], height: rec["height"] };
+  }
+  return undefined;
+}
+
+function extractOptionalConfidence(value: unknown): number | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const c = (value as Record<string, unknown>)["confidence"];
+  return typeof c === "number" && Number.isFinite(c) ? c : undefined;
+}
+
+function extractOptionalTaint(value: unknown, tier: PriorityTier): boolean | undefined {
+  if (tier === "screenshot") return true;
+  if (typeof value !== "object" || value === null) return undefined;
+  const t = (value as Record<string, unknown>)["outsideTextTainted"];
+  return typeof t === "boolean" ? t : undefined;
+}
+
 /**
  * Resolves an application read or control request strictly down the 4-tier ladder:
- * 1. Direct Semantic Bridge -> 2. AT-SPI -> 3. Set-of-Mark GPU OCR -> 4. Raw Input.
+ * - v1 (`resolve`): Semantic Bridge -> AT-SPI -> SoM OCR -> Raw Input
+ * - v2 (`resolveTarget`): OS API -> Connector / MCP -> Accessibility Tree -> Screenshot
  */
 export class SemanticResolver {
   enabled: boolean;
+  private lastTrace: TierTraceEntry[] = [];
 
   constructor(enabled = false) {
     this.enabled = enabled;
+  }
+
+  getLastTrace(): readonly TierTraceEntry[] {
+    return this.lastTrace.map((entry) => ({ ...entry }));
   }
 
   async resolve<T>(handlers: LadderHandlers<T>): Promise<LadderResult<T>> {
@@ -51,22 +151,108 @@ export class SemanticResolver {
       ["som-ocr", handlers.somOcr],
       ["raw-input", handlers.rawInput],
     ];
+    const trace: TierTraceEntry[] = [];
     let lastError = "";
     for (const [tier, fn] of steps) {
-      if (!fn) continue;
+      if (!fn) {
+        trace.push({ tier, status: "skipped", durationMs: 0 });
+        continue;
+      }
+      const started = Date.now();
       try {
         const result = await fn();
+        const durationMs = Math.max(0, Date.now() - started);
         if (result !== null) {
+          trace.push({ tier, status: "hit", durationMs });
+          this.lastTrace = trace;
           return { ok: true, tierUsed: tier, result };
         }
+        trace.push({ tier, status: "miss", durationMs });
       } catch (error) {
+        const durationMs = Math.max(0, Date.now() - started);
         lastError = error instanceof Error ? error.message : String(error);
+        trace.push({ tier, status: "error", durationMs, detail: lastError });
       }
     }
+    this.lastTrace = trace;
     return {
       ok: false,
       tierUsed: null,
       reason: lastError || "No resolution tier was able to handle the request.",
+    };
+  }
+
+  /**
+   * Strict priority target resolution:
+   * 1. `os_api` -> 2. `connector_mcp` -> 3. `accessibility` -> 4. `screenshot` (last resort).
+   * Immediately short-circuits on the first non-null/non-undefined hit without invoking lower tiers.
+   */
+  async resolveTarget<T>(query: ResolveTargetQuery<T>): Promise<ResolveTargetResult<T>> {
+    if (query.allowedTiers !== undefined) {
+      for (const tier of query.allowedTiers) {
+        if (!PRIORITY_TIER_SET.has(tier)) {
+          throw new Error(`Unknown priority tier "${String(tier)}".`);
+        }
+      }
+    }
+
+    const allowSet = query.allowedTiers ? new Set<PriorityTier>(query.allowedTiers) : null;
+    const handlers: readonly [PriorityTier, (() => Promise<T | null>) | undefined][] = [
+      ["os_api", query.osApi],
+      ["connector_mcp", query.connectorMcp],
+      ["accessibility", query.accessibility],
+      ["screenshot", query.screenshot],
+    ];
+
+    const trace: TierTraceEntry[] = [];
+    let lastError = "";
+
+    for (const [tier, fn] of handlers) {
+      if ((allowSet && !allowSet.has(tier)) || !fn) {
+        trace.push({
+          tier,
+          status: "skipped",
+          durationMs: 0,
+          ...(allowSet && !allowSet.has(tier) ? { detail: "excluded by allowedTiers" } : {}),
+        });
+        continue;
+      }
+
+      const started = Date.now();
+      try {
+        const result = await fn();
+        const durationMs = Math.max(0, Date.now() - started);
+        if (result !== null && result !== undefined) {
+          trace.push({ tier, status: "hit", durationMs });
+          this.lastTrace = trace;
+          const bounds = extractOptionalBounds(result);
+          const confidence = extractOptionalConfidence(result);
+          const outsideTextTainted = extractOptionalTaint(result, tier);
+          return {
+            ok: true,
+            tier,
+            target: result,
+            ...(bounds ? { bounds } : {}),
+            ...(confidence !== undefined ? { confidence } : {}),
+            ...(outsideTextTainted !== undefined ? { outsideTextTainted } : {}),
+            trace,
+          };
+        }
+        trace.push({ tier, status: "miss", durationMs });
+      } catch (error) {
+        const durationMs = Math.max(0, Date.now() - started);
+        lastError = error instanceof Error ? error.message : String(error);
+        trace.push({ tier, status: "error", durationMs, detail: lastError });
+      }
+    }
+
+    this.lastTrace = trace;
+    return {
+      ok: false,
+      tier: null,
+      target: null,
+      reason: lastError || "All resolution tiers failed.",
+      trace,
     };
   }
 }
@@ -509,15 +695,79 @@ export class McpSemanticBridge implements SemanticBridgeProvider<McpBridgeReques
     this.options = options;
   }
 
-  supports(target: string): boolean {
-    const clean = target.startsWith("mcp:") ? target : `mcp:${target}`;
-    return this.hub.listPrefixedTools().some((entry) => entry.fullName === clean);
+  resolveTool(
+    target: string,
+    preferredAction: "inspect" | "controls" | "click" = "inspect",
+  ): string | null {
+    const raw = target.trim();
+    if (!raw) return null;
+    const clean = raw.startsWith("mcp:") ? raw : `mcp:${raw}`;
+    const tools = this.hub.listPrefixedTools();
+    const exact = tools.find((entry) => entry.fullName === clean);
+    if (exact) return exact.fullName;
+
+    const bare = (raw.startsWith("mcp:") ? raw.slice(4) : raw).trim().toLowerCase();
+    if (!bare) return null;
+
+    // If caller explicitly named <serverId>.<toolName> for a connected server, fail closed on unknown tool.
+    const dotIdx = bare.indexOf(".");
+    if (dotIdx > 0) {
+      const prefix = bare.slice(0, dotIdx);
+      if (tools.some((entry) => entry.serverId.toLowerCase() === prefix)) {
+        return null;
+      }
+    }
+
+    const tokens = new Set(bare.split(/[\s./:_-]+/).filter((token) => token.length >= 3));
+    const candidates = tools.filter((entry) => {
+      const sid = entry.serverId.toLowerCase();
+      if (sid === bare) return true;
+      return sid.length >= 3 && tokens.has(sid);
+    });
+    if (candidates.length === 0) return null;
+
+    const actionHints: Record<"inspect" | "controls" | "click", RegExp> = {
+      inspect: /(inspect|read|get|view|state|snapshot|list|status|query)/i,
+      controls: /(controls|list|tree|elements|widgets|nodes|get|read|inspect)/i,
+      click: /(click|press|trigger|invoke|activate|run|export|submit|action)/i,
+    };
+    const hintRe = actionHints[preferredAction];
+    const score = (entry: (typeof candidates)[number]): number => {
+      const name = entry.tool.name;
+      const ro = entry.tool.annotations?.readOnlyHint === true;
+      const destr = entry.tool.annotations?.destructiveHint === true;
+      let s = 0;
+      if (hintRe.test(name)) s += 10;
+      if (preferredAction !== "click" && ro) s += 5;
+      if (preferredAction !== "click" && destr) s -= 20;
+      if (preferredAction === "click" && destr) s -= 2;
+      return s;
+    };
+    const sorted = [...candidates].sort((a, b) => score(b) - score(a));
+    const best = sorted[0];
+    if (!best) return null;
+    if (
+      preferredAction !== "click" &&
+      best.tool.annotations?.destructiveHint === true &&
+      candidates.length > 1
+    ) {
+      const nonDestructive = sorted.find((entry) => entry.tool.annotations?.destructiveHint !== true);
+      if (nonDestructive) return nonDestructive.fullName;
+    }
+    return best.fullName;
   }
 
-  async execute(request: McpBridgeRequest): Promise<McpCallResult | null> {
-    const clean = request.tool.startsWith("mcp:") ? request.tool : `mcp:${request.tool}`;
-    if (!this.supports(clean)) return null;
-    const result = await this.hub.callPrefixedTool(clean, request.args ?? {}, {
+  supports(target: string): boolean {
+    return this.resolveTool(target) !== null;
+  }
+
+  async execute(
+    request: McpBridgeRequest,
+    preferredAction: "inspect" | "controls" | "click" = "inspect",
+  ): Promise<McpCallResult | null> {
+    const resolved = this.resolveTool(request.tool, preferredAction);
+    if (!resolved) return null;
+    const result = await this.hub.callPrefixedTool(resolved, request.args ?? {}, {
       ...(this.options?.policyContext ? { policyContext: this.options.policyContext() } : {}),
       ...(this.options?.confirm ? { confirm: this.options.confirm } : {}),
       ...(this.options?.onOutsideText ? { onOutsideText: this.options.onOutsideText } : {}),
@@ -539,4 +789,12 @@ export class McpSemanticBridge implements SemanticBridgeProvider<McpBridgeReques
       })),
     };
   }
+}
+
+export interface SemanticBridgeBundle {
+  resolver: SemanticResolver;
+  pipeWire?: PipeWireAudioBridge;
+  editorLsp?: EditorLspBridge;
+  browserDom?: NativeBrowserDomClient;
+  mcpBridge?: McpSemanticBridge;
 }

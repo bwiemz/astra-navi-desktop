@@ -1,0 +1,335 @@
+import { statSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Embedder } from "../src/core/embedder.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { Recall } from "../src/core/recall.ts";
+import { VaultRagIndex } from "../src/core/vaultRag.ts";
+import { ScreenWatch } from "../src/core/watch.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "astra-excl-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const dummyEmbedder: Embedder = {
+  async embed() {
+    throw new Error("offline");
+  },
+};
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("F2.3 Unified ExclusionPolicy", () => {
+  it("rejects empty and catch-all patterns and protects locked default rules", async () => {
+    const home = await makeTempDir("astra-excl-home-");
+    expect(() => new ExclusionPolicy({ home, paths: [""] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["*"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["**"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["/"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["~"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, urls: ["https://*/*"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, apps: ["*"] })).toThrow();
+
+    const policy = new ExclusionPolicy({ home });
+    expect(policy.isExcluded({ path: join(home, ".ssh", "id_ed25519") })).toBe(true);
+    expect(policy.isExcluded({ path: join(home, "proj", ".env.production") })).toBe(true);
+    expect(policy.isExcluded({ path: join(home, "certs", "prod.pem") })).toBe(true);
+    expect(policy.isExcluded({ app: "KeePassXC" })).toBe(true);
+    expect(policy.isExcluded({ app: "com.1password.1Password" })).toBe(true);
+
+    const lockedIds = policy.listRules().filter((r) => r.locked).map((r) => r.id);
+    expect(lockedIds.length).toBeGreaterThanOrEqual(3);
+    for (const id of lockedIds) {
+      expect(() => policy.removeRule(id)).toThrow(/locked/i);
+    }
+  });
+
+  it("canonicalizes .. traversal, file:// URIs, symlinks, trailing slashes, and URL queries", async () => {
+    const root = await makeTempDir("astra-excl-canon-");
+    const home = join(root, "home");
+    const dataDir = join(root, "data");
+    const financeDir = join(home, "finance");
+    const docsDir = join(home, "docs");
+    await mkdir(financeDir, { recursive: true });
+    await mkdir(docsDir, { recursive: true });
+
+    const realTax = join(financeDir, "tax-2026.csv");
+    await writeFile(realTax, "secret", "utf8");
+    const aliasLink = join(docsDir, "public-link.csv");
+    await symlink(realTax, aliasLink);
+
+    const policy = new ExclusionPolicy({
+      home,
+      dataDir,
+      paths: ["~/finance/**"],
+      urls: ["https://bank.example.com/*", "internal-hr.local"],
+      apps: ["Signal"],
+    });
+
+    expect(policy.isExcluded({ path: join(home, "finance", "..", "finance", "tax-2026.csv") })).toBe(
+      true,
+    );
+    expect(policy.isExcluded({ path: `file://${aliasLink}` })).toBe(true);
+    expect(policy.isExcluded({ path: `${financeDir}/` })).toBe(true);
+    expect(policy.isExcluded({ url: "https://bank.example.com/accounts?tab=1#top" })).toBe(true);
+    expect(policy.isExcluded({ url: "https://portal.internal-hr.local/paystubs" })).toBe(true);
+    expect(policy.isExcluded({ app: "org.signal.Signal" })).toBe(true);
+
+    // Persists custom rules to exclusions.json (0o600) and reloads cleanly
+    const added = policy.addRule({ apps: ["Slack"], reason: "Work chat excluded" });
+    expect(statSync(join(dataDir, "exclusions.json")).mode & 0o777).toBe(0o600);
+
+    const reloaded = new ExclusionPolicy({ home, dataDir });
+    expect(reloaded.isExcluded({ app: "Slack" })).toBe(true);
+    expect(reloaded.removeRule(added.id)).toBe(true);
+    expect(new ExclusionPolicy({ home, dataDir }).isExcluded({ app: "Slack" })).toBe(false);
+  });
+
+  it("merges skip apps, filters notices, and enforces retroactive exclusions across Watch, VaultRag, MemoryStore, and Recall", async () => {
+    const root = await makeTempDir("astra-excl-retro-");
+    const home = join(root, "home");
+    const vaultDir = join(root, "vault");
+    await mkdir(join(vaultDir, "drafts"), { recursive: true });
+    const draftFile = join(vaultDir, "drafts", "plan.md");
+    const safeFile = join(vaultDir, "public.md");
+    await writeFile(draftFile, "Draft secret roadmap phoenixdraft99", "utf8");
+    await writeFile(safeFile, "Public architecture guide alphapublic88", "utf8");
+
+    const policy = new ExclusionPolicy({ home, apps: ["Obsidian"] });
+    expect(policy.mergeSkipApps(["Kate"])).toContain("Obsidian");
+    expect(
+      policy.filterNotices([
+        { app: "Obsidian", summary: "Private note" },
+        { app: "BuildBot", summary: "Green" },
+      ]),
+    ).toEqual([{ app: "BuildBot", summary: "Green" }]);
+
+    // ScreenWatch retroactive masking
+    const watch = new ScreenWatch({
+      follow: async () => async () => undefined,
+      read: async () => "sensitive",
+      ownApps: [],
+      skip: () => [],
+      exclusionPolicy: policy,
+    });
+    watch.seen({
+      id: "w1",
+      app: "org.kde.kate",
+      title: "notes.md",
+      pid: 1234,
+      dialog: false,
+      fullScreen: false,
+      width: 1200,
+      height: 800,
+    });
+    expect(watch.timeline()[0]?.title).toBe("notes.md");
+    policy.addRule({ apps: ["org.kde.kate"] });
+    expect(watch.timeline()[0]?.title).toBe("");
+    await watch.stop();
+
+    // VaultRagIndex retroactive suppression
+    const rag = new VaultRagIndex({ approvedRoots: [vaultDir], exclusionPolicy: policy });
+    await rag.reindex();
+    expect(await rag.search("phoenixdraft99", 5)).toHaveLength(1);
+
+    // MemoryStore & Recall retroactive suppression
+    const memory = new MemoryStore(join(root, "memory.json"), undefined, {
+      exclusionPolicy: policy,
+    });
+    await memory.load();
+    await memory.save({
+      kind: "fact",
+      text: "Draft roadmap reference phoenixdraft99",
+      sourceExcerpt: draftFile,
+      tags: [draftFile],
+    });
+    await memory.save({
+      kind: "fact",
+      text: "Public guide reference alphapublic88",
+      sourceExcerpt: safeFile,
+      tags: [safeFile],
+    });
+
+    const recall = new Recall(memory, dummyEmbedder, undefined, {
+      exclusionPolicy: policy,
+      vaultRag: rag,
+    });
+    expect((await recall.unifiedSearch("phoenixdraft99")).memories).toHaveLength(1);
+
+    // Add exclusion rule retroactively
+    policy.addRule({ paths: [join(vaultDir, "drafts", "**")] });
+
+    expect(await rag.search("phoenixdraft99", 5)).toEqual([]);
+    expect(memory.search("phoenixdraft99", 5)).toEqual([]);
+    const afterUnified = await recall.unifiedSearch("phoenixdraft99");
+    expect(afterUnified.memories).toEqual([]);
+    expect(afterUnified.vaultHits).toEqual([]);
+    expect((await recall.unifiedSearch("alphapublic88")).memories).toHaveLength(1);
+
+    // Pre-ingestion block on new excluded saves
+    await expect(
+      memory.save({
+        kind: "fact",
+        text: "New excluded note",
+        sourceExcerpt: draftFile,
+        tags: [draftFile],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+  });
+
+  it("handles Windows ~\\ paths, non-default ports (:8443), repeated catch-all globs, bare hosts, and mixed-case Linux path tags", async () => {
+    const root = await makeTempDir("astra-excl-EdgeCase-");
+    const home = join(root, "HomeDir");
+    const financeDir = join(home, "Finance");
+    await mkdir(financeDir, { recursive: true });
+
+    // Reject repeated catch-all globs
+    expect(() => new ExclusionPolicy({ home, paths: ["~/**/**"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["/**/**"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["~/*/**"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: ["**/**"] })).toThrow();
+    expect(() => new ExclusionPolicy({ home, paths: [`${home}/**/**`] })).toThrow();
+
+    // Reject .. traversal globs resolving to root or home catch-alls
+    expect(() => new ExclusionPolicy({ home, paths: ["~/foo/../**"] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home, paths: ["~/a/../**/*"] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home, paths: ["/foo/../**"] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home, paths: ["/a/../**/*"] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home, paths: [`${home}/foo/../**`] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home, paths: ["~/foo/.."] })).toThrow(/Refused/);
+
+    // Legitimate non-catch-all patterns continue to work
+    const scopedPolicy = new ExclusionPolicy({
+      home,
+      paths: ["~/finance/**", "~/Projects/AI Chan/**"],
+    });
+    expect(scopedPolicy.isExcluded({ path: join(home, "Projects", "AI Chan", "secret.txt") })).toBe(
+      true,
+    );
+
+    // Reject file:// catch-all / home-broad / traversal URIs, while allowing scoped file:// URIs
+    const fixedHome = "/home/alice";
+    const fixedWorkspace = "/home/alice/work";
+    expect(() => new ExclusionPolicy({ home: fixedHome, paths: ["file:///**"] })).toThrow(
+      /Refused/,
+    );
+    expect(() => new ExclusionPolicy({ home: fixedHome, paths: ["file:///"] })).toThrow(/Refused/);
+    expect(() => new ExclusionPolicy({ home: fixedHome, paths: ["file:///home/alice/**"] })).toThrow(
+      /Refused/,
+    );
+    expect(() =>
+      new ExclusionPolicy({ home: fixedHome, paths: ["file:///home/alice/foo/../**"] }),
+    ).toThrow(/Refused/);
+    expect(() =>
+      new ExclusionPolicy({ home: fixedHome, workspace: fixedWorkspace, paths: ["../**"] }),
+    ).toThrow(/Refused/);
+    // Reject ancestor-of-home / ancestor-of-workspace catch-all patterns and malformed file:// URLs
+    for (const badPattern of [
+      "../../**",
+      "file:///home/alice/../**",
+      "file:///home/alice/%2e%2e/**",
+      "/home/**",
+      "file:///home/**",
+      "file://%2F**",
+    ]) {
+      expect(
+        () => new ExclusionPolicy({ home: fixedHome, workspace: fixedWorkspace, paths: [badPattern] }),
+      ).toThrow(/Refused/);
+    }
+    expect(() =>
+      new ExclusionPolicy({
+        home: fixedHome,
+        workspace: "/srv/repos/app",
+        paths: ["/srv/**"],
+      }),
+    ).toThrow(/Refused/);
+    const localhostFilePolicy = new ExclusionPolicy({
+      home: fixedHome,
+      workspace: fixedWorkspace,
+      paths: ["file://localhost/home/alice/tax-docs/**"],
+    });
+    expect(localhostFilePolicy.isExcluded({ path: "/home/alice/tax-docs/w2.pdf" })).toBe(true);
+    expect(localhostFilePolicy.isExcluded({ path: "/home/alice/other/notes.txt" })).toBe(false);
+
+    const normalizedPatternPolicy = new ExclusionPolicy({
+      home: fixedHome,
+      workspace: fixedWorkspace,
+      paths: [
+        "./finance/**",
+        "sub/../budgets/**",
+        "/home/alice/Projects/foo/../finance/**",
+        "file:///home/alice/tax-docs/**",
+        "**/sub/../secrets/**",
+      ],
+    });
+    expect(
+      normalizedPatternPolicy.isExcluded({ path: "/home/alice/work/finance/tax.csv" }),
+    ).toBe(true);
+    expect(
+      normalizedPatternPolicy.isExcluded({ path: "/home/alice/work/budgets/q4.xlsx" }),
+    ).toBe(true);
+    expect(
+      normalizedPatternPolicy.isExcluded({ path: "/home/alice/Projects/finance/tax.csv" }),
+    ).toBe(true);
+    expect(normalizedPatternPolicy.isExcluded({ path: "/home/alice/tax-docs/w2.pdf" })).toBe(true);
+    expect(normalizedPatternPolicy.isExcluded({ path: "/tmp/any/secrets/token.txt" })).toBe(true);
+    expect(normalizedPatternPolicy.isExcluded({ path: "/home/alice/work/other/notes.txt" })).toBe(
+      false,
+    );
+    expect(normalizedPatternPolicy.isExcluded({ path: "/home/alice/other/notes.txt" })).toBe(false);
+
+    const policy = new ExclusionPolicy({
+      home,
+      paths: ["~/Finance/**"],
+      urls: [
+        "https://mail.bank.com/*",
+        "https://portal.example.org:9443/*",
+        "https://bank.example.com/*",
+        "ledger.internal.local",
+      ],
+    });
+
+    // Windows-style ~\ in isMemoryExcluded (sourceExcerpt, tags, path:)
+    expect(policy.isMemoryExcluded({ sourceExcerpt: "~\\Finance\\taxes.md" })).toBe(true);
+    expect(policy.isMemoryExcluded({ tags: ["~\\Finance\\taxes.md"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ tags: ["path:~\\Finance\\taxes.md"] })).toBe(true);
+
+    // Non-default port matching for portless URL globs, while explicit-port globs stay strict
+    expect(policy.isExcluded({ url: "https://mail.bank.com:8443/login?next=foo" })).toBe(true);
+    expect(policy.isExcluded({ url: "https://portal.example.org:8443/login" })).toBe(false);
+    expect(policy.isExcluded({ url: "https://portal.example.org:9443/login" })).toBe(true);
+
+    // Bare host URL matching
+    expect(policy.isExcluded({ url: "bank.example.com" })).toBe(true);
+    expect(policy.isExcluded({ url: "ledger.internal.local" })).toBe(true);
+
+    // Mixed-case Linux path/URL tag preservation in MemoryStore.save()
+    const mixedSecret = join(financeDir, "Q4-Ledger.csv");
+    const memory = new MemoryStore(join(root, "memory.json"));
+    await memory.load();
+    const saved = await memory.save({
+      kind: "fact",
+      text: "Mixed case finance reference",
+      tags: [`path:${mixedSecret}`, "url:https://Docs.AstraNavi.Local/Private", "Style"],
+    });
+    expect(saved.memory.tags).toContain(`path:${mixedSecret}`);
+    expect(saved.memory.tags).toContain("url:https://Docs.AstraNavi.Local/Private");
+    expect(saved.memory.tags).toContain("style");
+
+    expect(policy.isMemoryExcluded(saved.memory)).toBe(true);
+    memory.setExclusionPolicy(policy);
+    expect(memory.search("Mixed case finance reference")).toEqual([]);
+  });
+});

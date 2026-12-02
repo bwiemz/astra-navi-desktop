@@ -1,4 +1,10 @@
-import type { Memory, MemoryKind, MemorySource } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  type Memory,
+  type MemoryKind,
+  type MemorySource,
+  type ProvenanceClass,
+} from "./memory.ts";
 
 const HEADINGS: readonly [MemoryKind, string][] = [
   ["profile", "About you"],
@@ -20,6 +26,16 @@ export interface MemoryManagerEntry {
   tags: string[];
   pinned: boolean;
   source: MemorySource;
+  provenanceClass: ProvenanceClass;
+  validFrom: string;
+  validUntil: string | null;
+  ingestedAt: string;
+  invalidatedByEpisodeId: number | null;
+  sourceTurnId: string | null;
+  quarantined: boolean;
+  subject?: string;
+  field?: string;
+  value?: string;
   createdAt: string;
   updatedAt: string;
   hits: number;
@@ -101,6 +117,37 @@ export function explainWhyRemembered(memory: Memory): string {
   return parts.join(" ");
 }
 
+/** Builds a full inspection view for one memory item with provenance and bi-temporal lineage. */
+export function inspectMemoryItem(memory: Memory): MemoryManagerEntry {
+  const source = inferMemorySource(memory);
+  const pinned = Boolean(memory.pinned);
+  return {
+    id: memory.id,
+    kind: memory.kind,
+    text: memory.text,
+    points: [...memory.points],
+    tags: [...memory.tags],
+    pinned,
+    source,
+    provenanceClass: inferProvenanceClass(memory),
+    validFrom: memory.validFrom ?? memory.createdAt,
+    validUntil: memory.validUntil ?? null,
+    ingestedAt: memory.ingestedAt ?? memory.createdAt,
+    invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
+    sourceTurnId: memory.sourceTurnId ?? null,
+    quarantined: memory.quarantined === true,
+    ...(memory.subject !== undefined ? { subject: memory.subject } : {}),
+    ...(memory.field !== undefined ? { field: memory.field } : {}),
+    ...(memory.value !== undefined ? { value: memory.value } : {}),
+    createdAt: memory.createdAt,
+    updatedAt: memory.updatedAt,
+    hits: memory.hits,
+    alwaysInPrompt: pinned || ALWAYS_LOADED_KINDS.has(memory.kind),
+    whyRemembered: explainWhyRemembered(memory),
+    sourceExcerpt: memory.sourceExcerpt?.trim() || null,
+  };
+}
+
 /** Builds a structured, editable memory-ownership snapshot for Settings and Workbench UIs. */
 export function buildMemoryManagerSnapshot(
   memories: readonly Memory[],
@@ -113,25 +160,7 @@ export function buildMemoryManagerSnapshot(
       b.hits - a.hits,
   );
 
-  const entries: MemoryManagerEntry[] = sorted.map((memory) => {
-    const source = inferMemorySource(memory);
-    const pinned = Boolean(memory.pinned);
-    return {
-      id: memory.id,
-      kind: memory.kind,
-      text: memory.text,
-      points: [...memory.points],
-      tags: [...memory.tags],
-      pinned,
-      source,
-      createdAt: memory.createdAt,
-      updatedAt: memory.updatedAt,
-      hits: memory.hits,
-      alwaysInPrompt: pinned || ALWAYS_LOADED_KINDS.has(memory.kind),
-      whyRemembered: explainWhyRemembered(memory),
-      sourceExcerpt: memory.sourceExcerpt?.trim() || null,
-    };
-  });
+  const entries: MemoryManagerEntry[] = sorted.map((memory) => inspectMemoryItem(memory));
 
   return {
     memoryFile,

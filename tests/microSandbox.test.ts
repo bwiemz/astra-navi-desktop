@@ -180,5 +180,31 @@ describe("Ephemeral Rootless Micro-Sandboxes (Tier 10 §5.3)", () => {
     });
     expect(live.ok).toBe(true);
     expect(live.stdout.trim()).toBe("42");
+
+    const liveNode = await runMicroSandbox({
+      enabled: true,
+      runtime: "node",
+      code: "console.log(21 * 2)",
+      policyContext: { workspace: ws, home: ws },
+    });
+    expect(liveNode.blocked).toBe(false);
+    expect(liveNode.ok).toBe(true);
+    expect(liveNode.exitCode).toBe(0);
+    expect(liveNode.stdout.trim()).toBe("42");
+  });
+
+  it("builds Node 24 compatible prlimit args (--data and --as >= 4 GiB) while keeping Python --as", () => {
+    const nodeArgs = buildBwrapArgs({
+      runtime: "node",
+      scratchDir: "/tmp/scratch-node",
+      scriptFilename: "__script__.mjs",
+      inputMounts: [],
+      memoryMb: 256,
+      roSystemDirs: ["/usr", "/lib"],
+    });
+    expect(nodeArgs).toContain("--data=1073741824");
+    expect(nodeArgs).toContain("--as=4294967296");
+    expect(nodeArgs).toContain("--max-old-space-size=256");
+    expect(nodeArgs.slice(-2)).toEqual(["node", "/work/__script__.mjs"]);
   });
 });

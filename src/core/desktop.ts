@@ -7,7 +7,8 @@ import type { PlatformAdapter } from "./platform/adapter.ts";
 /**
  * Working the desktop directly: its windows, what is playing, the volume, the
  * clipboard, the lock screen. Each goes through the desktop's own published interface
- * (KWin, MPRIS, PipeWire, Klipper, logind), started with fixed arguments and no shell.
+ * (KWin, Hyprland, Sway, X11 EWMH, AT-SPI2, MPRIS, PipeWire, Klipper, logind),
+ * started with fixed arguments and no shell.
  */
 
 export type DesktopRunner = (
@@ -16,6 +17,16 @@ export type DesktopRunner = (
   timeoutMs?: number,
   stdinText?: string,
 ) => Promise<string>;
+
+export type LinuxWindowBackend = "kwin" | "hyprland" | "sway" | "x11" | "wayland-atspi";
+
+export interface DesktopQueryOptions {
+  env?: NodeJS.ProcessEnv;
+  runner?: DesktopRunner;
+}
+
+const X11_ID_RE = /^0x[0-9a-fA-F]+$/;
+const SWAY_CON_ID_RE = /^\d+$/;
 
 function run(
   program: string,
@@ -82,12 +93,56 @@ export function mapKwinError(error: unknown): Error {
   return error instanceof Error ? error : new Error(message);
 }
 
+function isKwinUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /org\.kde\.KWin/i.test(message) ||
+    /ServiceUnknown/i.test(message) ||
+    /was not provided by any \.service files/i.test(message) ||
+    /require KDE Plasma \(KWin\)/i.test(message) ||
+    /This needs "dbus-send", which is not installed/i.test(message)
+  );
+}
+
+/** Classifies which Linux window backend should handle desktop queries for the current session. */
+export function detectLinuxWindowBackend(
+  env: NodeJS.ProcessEnv = process.env,
+): LinuxWindowBackend {
+  if (env["HYPRLAND_INSTANCE_SIGNATURE"]) {
+    return "hyprland";
+  }
+  if (env["SWAYSOCK"]) {
+    return "sway";
+  }
+  const desktop = (env["XDG_CURRENT_DESKTOP"] ?? env["DESKTOP_SESSION"] ?? "").toUpperCase();
+  const sessionType = (env["XDG_SESSION_TYPE"] ?? "").trim().toLowerCase();
+  if (desktop.includes("KDE") || desktop.includes("PLASMA")) {
+    return "kwin";
+  }
+  if (sessionType === "x11" || (!env["WAYLAND_DISPLAY"] && Boolean(env["DISPLAY"]))) {
+    return "x11";
+  }
+  return "wayland-atspi";
+}
+
+function fallbackAfterKwin(env: NodeJS.ProcessEnv = process.env): Exclude<LinuxWindowBackend, "kwin"> {
+  const sessionType = (env["XDG_SESSION_TYPE"] ?? "").trim().toLowerCase();
+  if (sessionType === "x11" || (!env["WAYLAND_DISPLAY"] && Boolean(env["DISPLAY"]))) {
+    return "x11";
+  }
+  return "wayland-atspi";
+}
+
 /**
  * KWin runs small scripts on request but has no way to hand a value back, so the script
  * prints its answer to the system log behind a marker made up for this one call, and
  * the answer is read from there. A window's title cannot fake the marker: it is random.
  */
-async function askKwin(scriptDir: string, body: string): Promise<unknown> {
+async function askKwin(
+  scriptDir: string,
+  body: string,
+  runner: DesktopRunner = run,
+): Promise<unknown> {
   const mark = `AICHAN${randomBytes(8).toString("hex")}`;
   const name = `ai-chan-task-${mark.toLowerCase()}`;
   const file = join(scriptDir, `${name}.js`);
@@ -96,7 +151,7 @@ async function askKwin(scriptDir: string, body: string): Promise<unknown> {
     mode: 0o600,
   });
   const scripting = (method: string, ...args: string[]): Promise<string> =>
-    run("dbus-send", [
+    runner("dbus-send", [
       "--session",
       "--print-reply",
       "--dest=org.kde.KWin",
@@ -119,8 +174,8 @@ async function askKwin(scriptDir: string, body: string): Promise<unknown> {
         : undefined;
       const log = await (
         logFile
-          ? run("grep", ["-a", "--", mark, logFile])
-          : run("journalctl", [
+          ? runner("grep", ["-a", "--", mark, logFile])
+          : runner("journalctl", [
               "--user",
               "--output=cat",
               "--since=-15s",
@@ -170,10 +225,764 @@ function isWindow(value: unknown): value is DesktopWindow {
   );
 }
 
+// ---------- X11 EWMH (`xprop`) & non-KWin Wayland parsers ----------
+
+export interface XpropRootInfo {
+  desktopWidth: number;
+  desktopHeight: number;
+  activeWindowId: string | null;
+  clientIds: string[];
+}
+
+export interface XpropWindowProps {
+  title: string;
+  app: string;
+  pid: number;
+  minimized: boolean;
+  fullScreen: boolean;
+  dialog: boolean;
+  skipWindow: boolean;
+}
+
+export interface XpropGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function normalizeXid(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!X11_ID_RE.test(trimmed)) return null;
+  const num = BigInt(trimmed);
+  if (num <= 0n) return null;
+  return `0x${num.toString(16)}`;
+}
+
+/** Parses `xprop -root _NET_DESKTOP_GEOMETRY _NET_ACTIVE_WINDOW _NET_CLIENT_LIST_STACKING _NET_CLIENT_LIST` output. */
+export function parseXpropRootIds(raw: string): XpropRootInfo {
+  let desktopWidth = 0;
+  let desktopHeight = 0;
+  let activeWindowId: string | null = null;
+  let stackingIds: string[] = [];
+  let clientListIds: string[] = [];
+
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("_NET_DESKTOP_GEOMETRY")) {
+      const m = /=\s*(\d+)\s*,\s*(\d+)/.exec(trimmed);
+      if (m?.[1] && m[2]) {
+        desktopWidth = Number(m[1]);
+        desktopHeight = Number(m[2]);
+      }
+    } else if (trimmed.startsWith("_NET_WORKAREA") && (desktopWidth <= 0 || desktopHeight <= 0)) {
+      const m = /=\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)/.exec(trimmed);
+      if (m?.[1] && m[2]) {
+        desktopWidth = Number(m[1]);
+        desktopHeight = Number(m[2]);
+      }
+    } else if (trimmed.startsWith("_NET_ACTIVE_WINDOW")) {
+      const m = /(0x[0-9a-fA-F]+)/.exec(trimmed);
+      if (m?.[1]) activeWindowId = normalizeXid(m[1]);
+    } else if (trimmed.startsWith("_NET_CLIENT_LIST_STACKING")) {
+      const ids = [...trimmed.matchAll(/0x[0-9a-fA-F]+/g)]
+        .map((m) => normalizeXid(m[0]))
+        .filter((v): v is string => v !== null);
+      if (ids.length > 0) stackingIds = ids;
+    } else if (trimmed.startsWith("_NET_CLIENT_LIST")) {
+      const ids = [...trimmed.matchAll(/0x[0-9a-fA-F]+/g)]
+        .map((m) => normalizeXid(m[0]))
+        .filter((v): v is string => v !== null);
+      if (ids.length > 0) clientListIds = ids;
+    }
+  }
+
+  return {
+    desktopWidth: desktopWidth > 0 ? desktopWidth : 1920,
+    desktopHeight: desktopHeight > 0 ? desktopHeight : 1080,
+    activeWindowId,
+    clientIds: stackingIds.length > 0 ? stackingIds : clientListIds,
+  };
+}
+
+/** Parses geometry from `xwininfo -id <xid>` or JSON `{ x, y, width, height }`. */
+export function parseXpropGeometry(raw: string): XpropGeometry | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const x = Number(parsed["x"]);
+      const y = Number(parsed["y"]);
+      const width = Number(parsed["width"]);
+      const height = Number(parsed["height"]);
+      if (
+        Number.isFinite(x) &&
+        Number.isFinite(y) &&
+        Number.isFinite(width) &&
+        Number.isFinite(height) &&
+        width > 0 &&
+        height > 0
+      ) {
+        return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+      }
+    } catch {
+      return null;
+    }
+  }
+  const absX = /Absolute upper-left X:\s*(-?\d+)/i.exec(trimmed);
+  const absY = /Absolute upper-left Y:\s*(-?\d+)/i.exec(trimmed);
+  const widthM = /Width:\s*(\d+)/i.exec(trimmed);
+  const heightM = /Height:\s*(\d+)/i.exec(trimmed);
+  if (absX?.[1] && absY?.[1] && widthM?.[1] && heightM?.[1]) {
+    const width = Number(widthM[1]);
+    const height = Number(heightM[1]);
+    if (width > 0 && height > 0) {
+      return {
+        x: Number(absX[1]),
+        y: Number(absY[1]),
+        width,
+        height,
+      };
+    }
+  }
+  return null;
+}
+
+/** Parses `xprop -id <xid> _NET_WM_NAME WM_NAME WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_WINDOW_TYPE`. */
+export function parseXpropWindowProps(raw: string): XpropWindowProps {
+  let netName = "";
+  let wmName = "";
+  let app = "";
+  let pid = -1;
+  let minimized = false;
+  let fullScreen = false;
+  let dialog = false;
+  let skipWindow = false;
+
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("_NET_WM_NAME")) {
+      const m = /=\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
+      if (m?.[1] !== undefined) netName = m[1].replaceAll('\\"', '"');
+    } else if (trimmed.startsWith("WM_NAME")) {
+      const m = /=\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
+      if (m?.[1] !== undefined) wmName = m[1].replaceAll('\\"', '"');
+    } else if (trimmed.startsWith("WM_CLASS")) {
+      const strings = [...trimmed.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1] ?? "");
+      const candidate = strings[1] || strings[0] || "";
+      if (candidate) app = candidate;
+    } else if (trimmed.startsWith("_NET_WM_PID")) {
+      const m = /=\s*(\d+)/.exec(trimmed);
+      if (m?.[1]) pid = Number(m[1]);
+    } else if (trimmed.startsWith("_NET_WM_STATE")) {
+      if (trimmed.includes("_NET_WM_STATE_HIDDEN")) minimized = true;
+      if (trimmed.includes("_NET_WM_STATE_FULLSCREEN")) fullScreen = true;
+      if (trimmed.includes("_NET_WM_STATE_SKIP_TASKBAR")) skipWindow = true;
+    } else if (trimmed.startsWith("_NET_WM_WINDOW_TYPE")) {
+      if (
+        trimmed.includes("_NET_WM_WINDOW_TYPE_DOCK") ||
+        trimmed.includes("_NET_WM_WINDOW_TYPE_DESKTOP") ||
+        trimmed.includes("_NET_WM_WINDOW_TYPE_SPLASH")
+      ) {
+        skipWindow = true;
+      }
+      if (trimmed.includes("_NET_WM_WINDOW_TYPE_DIALOG")) {
+        dialog = true;
+      }
+    }
+  }
+
+  return {
+    title: (netName || wmName).slice(0, 160),
+    app: app || "unknown",
+    pid,
+    minimized,
+    fullScreen,
+    dialog,
+    skipWindow,
+  };
+}
+
+const PYTHON_X11_GEOM_SCRIPT = [
+  "import ctypes, json, sys",
+  "class XWindowAttributes(ctypes.Structure):",
+  "    _fields_ = [",
+  "        ('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),",
+  "        ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', ctypes.c_void_p),",
+  "        ('root', ctypes.c_ulong), ('c_class', ctypes.c_int), ('bit_gravity', ctypes.c_int),",
+  "        ('win_gravity', ctypes.c_int), ('backing_store', ctypes.c_int), ('backing_planes', ctypes.c_ulong),",
+  "        ('backing_pixel', ctypes.c_ulong), ('save_under', ctypes.c_int), ('colormap', ctypes.c_ulong),",
+  "        ('map_installed', ctypes.c_int), ('map_state', ctypes.c_int), ('all_event_masks', ctypes.c_long),",
+  "        ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long), ('override_redirect', ctypes.c_int),",
+  "        ('screen', ctypes.c_void_p),",
+  "    ]",
+  "x11 = ctypes.CDLL('libX11.so.6')",
+  "x11.XOpenDisplay.restype = ctypes.c_void_p",
+  "x11.XOpenDisplay.argtypes = [ctypes.c_char_p]",
+  "x11.XDefaultRootWindow.restype = ctypes.c_ulong",
+  "x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]",
+  "x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]",
+  "x11.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]",
+  "x11.XCloseDisplay.argtypes = [ctypes.c_void_p]",
+  "dpy = x11.XOpenDisplay(None)",
+  "out = {}",
+  "if dpy:",
+  "    root = x11.XDefaultRootWindow(dpy)",
+  "    for raw in sys.argv[1:]:",
+  "        try:",
+  "            wid = int(raw, 16)",
+  "            attrs = XWindowAttributes()",
+  "            if x11.XGetWindowAttributes(dpy, wid, ctypes.byref(attrs)):",
+  "                rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()",
+  "                x11.XTranslateCoordinates(dpy, wid, root, 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child))",
+  "                out[raw] = {'x': rx.value, 'y': ry.value, 'width': max(1, attrs.width), 'height': max(1, attrs.height)}",
+  "        except Exception:",
+  "            pass",
+  "    x11.XCloseDisplay(dpy)",
+  "print(json.dumps(out))",
+].join("\n");
+
+const PYTHON_X11_ACT_SCRIPT = [
+  "import ctypes, sys",
+  "class XClientMessageEvent(ctypes.Structure):",
+  "    _fields_ = [",
+  "        ('type', ctypes.c_int), ('serial', ctypes.c_ulong), ('send_event', ctypes.c_int),",
+  "        ('display', ctypes.c_void_p), ('window', ctypes.c_ulong), ('message_type', ctypes.c_ulong),",
+  "        ('format', ctypes.c_int), ('l', ctypes.c_long * 5),",
+  "    ]",
+  "class XEvent(ctypes.Union):",
+  "    _fields_ = [('xclient', XClientMessageEvent), ('pad', ctypes.c_long * 24)]",
+  "x11 = ctypes.CDLL('libX11.so.6')",
+  "x11.XOpenDisplay.restype = ctypes.c_void_p",
+  "x11.XOpenDisplay.argtypes = [ctypes.c_char_p]",
+  "x11.XDefaultRootWindow.restype = ctypes.c_ulong",
+  "x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]",
+  "x11.XDefaultScreen.argtypes = [ctypes.c_void_p]",
+  "x11.XInternAtom.restype = ctypes.c_ulong",
+  "x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]",
+  "x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(XEvent)]",
+  "x11.XIconifyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]",
+  "x11.XFlush.argtypes = [ctypes.c_void_p]",
+  "x11.XCloseDisplay.argtypes = [ctypes.c_void_p]",
+  "wid = int(sys.argv[1], 16)",
+  "action = sys.argv[2]",
+  "dpy = x11.XOpenDisplay(None)",
+  "if not dpy:",
+  "    sys.exit(1)",
+  "root = x11.XDefaultRootWindow(dpy)",
+  "def send_msg(atom_name, data):",
+  "    atom = x11.XInternAtom(dpy, atom_name, 0)",
+  "    ev = XEvent()",
+  "    ev.xclient.type = 33",
+  "    ev.xclient.window = wid",
+  "    ev.xclient.message_type = atom",
+  "    ev.xclient.format = 32",
+  "    for idx, val in enumerate(data[:5]):",
+  "        ev.xclient.l[idx] = val",
+  "    x11.XSendEvent(dpy, root, 0, (1 << 19) | (1 << 20), ctypes.byref(ev))",
+  "if action == 'focus':",
+  "    send_msg(b'_NET_ACTIVE_WINDOW', [1, 0, 0, 0, 0])",
+  "elif action == 'minimize':",
+  "    x11.XIconifyWindow(dpy, wid, x11.XDefaultScreen(dpy))",
+  "elif action == 'maximize':",
+  "    h = x11.XInternAtom(dpy, b'_NET_WM_STATE_MAXIMIZED_HORZ', 0)",
+  "    v = x11.XInternAtom(dpy, b'_NET_WM_STATE_MAXIMIZED_VERT', 0)",
+  "    send_msg(b'_NET_WM_STATE', [1, h, v, 1, 0])",
+  "    send_msg(b'_NET_ACTIVE_WINDOW', [1, 0, 0, 0, 0])",
+  "elif action == 'close':",
+  "    send_msg(b'_NET_CLOSE_WINDOW', [0, 1, 0, 0, 0])",
+  "x11.XFlush(dpy)",
+  "x11.XCloseDisplay(dpy)",
+  "print('true')",
+].join("\n");
+
+const PYTHON_ATSPI_LAYOUT_SCRIPT = [
+  "import json, gi",
+  "gi.require_version('Atspi', '2.0')",
+  "from gi.repository import Atspi",
+  "desktop = Atspi.get_desktop(0)",
+  "windows = []",
+  "order = 0",
+  "for i in range(desktop.get_child_count()):",
+  "    app = desktop.get_child_at_index(i)",
+  "    if not app:",
+  "        continue",
+  "    app_name = app.get_name() or 'unknown'",
+  "    try:",
+  "        pid = int(app.get_process_id())",
+  "    except Exception:",
+  "        pid = -1",
+  "    for j in range(app.get_child_count()):",
+  "        win = app.get_child_at_index(j)",
+  "        if not win:",
+  "            continue",
+  "        role = win.get_role_name()",
+  "        if role not in ('frame', 'dialog', 'window'):",
+  "            continue",
+  "        st = win.get_state_set()",
+  "        if not st.contains(Atspi.StateType.VISIBLE) and not st.contains(Atspi.StateType.SHOWING):",
+  "            continue",
+  "        x, y, w, h = 0, 0, 800, 600",
+  "        try:",
+  "            comp = win.get_component_iface()",
+  "            if comp:",
+  "                ext = comp.get_extents(Atspi.CoordType.SCREEN)",
+  "                if ext.width > 0 and ext.height > 0:",
+  "                    x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)",
+  "        except Exception:",
+  "            pass",
+  "        order += 1",
+  "        windows.append({",
+  "            'id': f'atspi:{pid}:{j}',",
+  "            'title': (win.get_name() or '')[:160],",
+  "            'app': app_name,",
+  "            'active': bool(st.contains(Atspi.StateType.ACTIVE)),",
+  "            'minimized': bool(st.contains(Atspi.StateType.ICONIFIED)),",
+  "            'pid': pid,",
+  "            'fullScreen': False,",
+  "            'dialog': role == 'dialog',",
+  "            'order': order,",
+  "            'x': x, 'y': y, 'width': w, 'height': h,",
+  "        })",
+  "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080}))",
+].join("\n");
+
+/** Parses `hyprctl -j clients` + optional `hyprctl -j monitors` into `DesktopLayout`. */
+export function parseHyprlandClientsJson(
+  clientsJson: string,
+  monitorsJson?: string,
+  activeAddress?: string,
+): DesktopLayout {
+  let width = 1920;
+  let height = 1080;
+  if (monitorsJson) {
+    try {
+      const monitors = JSON.parse(monitorsJson) as unknown;
+      if (Array.isArray(monitors)) {
+        let maxX = 0;
+        let maxY = 0;
+        for (const m of monitors) {
+          if (typeof m !== "object" || m === null) continue;
+          const rec = m as Record<string, unknown>;
+          const mx = typeof rec["x"] === "number" ? rec["x"] : 0;
+          const my = typeof rec["y"] === "number" ? rec["y"] : 0;
+          const mw = typeof rec["width"] === "number" ? rec["width"] : 0;
+          const mh = typeof rec["height"] === "number" ? rec["height"] : 0;
+          if (mw > 0 && mh > 0) {
+            maxX = Math.max(maxX, mx + mw);
+            maxY = Math.max(maxY, my + mh);
+          }
+        }
+        if (maxX > 0 && maxY > 0) {
+          width = maxX;
+          height = maxY;
+        }
+      }
+    } catch {
+      // Keep default dimensions.
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clientsJson);
+  } catch {
+    return { windows: [], width, height };
+  }
+  if (!Array.isArray(parsed)) return { windows: [], width, height };
+
+  const windows: WindowDetail[] = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    if (typeof item !== "object" || item === null) continue;
+    const c = item as Record<string, unknown>;
+    const addr = typeof c["address"] === "string" ? c["address"] : "";
+    if (!addr) continue;
+    const at = Array.isArray(c["at"]) ? (c["at"] as unknown[]) : [0, 0];
+    const size = Array.isArray(c["size"]) ? (c["size"] as unknown[]) : [0, 0];
+    const w = typeof size[0] === "number" ? size[0] : 0;
+    const h = typeof size[1] === "number" ? size[1] : 0;
+    if (w <= 0 || h <= 0) continue;
+    const focusId = typeof c["focusHistoryID"] === "number" ? c["focusHistoryID"] : i;
+    windows.push({
+      id: addr,
+      title: (typeof c["title"] === "string" ? c["title"] : "").slice(0, 160),
+      app:
+        (typeof c["class"] === "string" && c["class"]) ||
+        (typeof c["initialClass"] === "string" && c["initialClass"]) ||
+        "unknown",
+      active: activeAddress ? addr === activeAddress : focusId === 0,
+      minimized: c["mapped"] === false || c["hidden"] === true,
+      pid: typeof c["pid"] === "number" ? c["pid"] : -1,
+      fullScreen: c["fullscreen"] === true || c["fullscreen"] === 1 || c["fullscreen"] === 2,
+      dialog: c["floating"] === true && Boolean(c["transient"]),
+      order: Math.max(0, 1000 - focusId),
+      x: typeof at[0] === "number" ? at[0] : 0,
+      y: typeof at[1] === "number" ? at[1] : 0,
+      width: w,
+      height: h,
+    });
+  }
+  return { windows, width, height };
+}
+
+/** Parses `swaymsg -t get_tree` + optional `swaymsg -t get_outputs` into `DesktopLayout`. */
+export function parseSwayTreeJson(treeJson: string, outputsJson?: string): DesktopLayout {
+  let width = 1920;
+  let height = 1080;
+  if (outputsJson) {
+    try {
+      const outputs = JSON.parse(outputsJson) as unknown;
+      if (Array.isArray(outputs)) {
+        let maxX = 0;
+        let maxY = 0;
+        for (const o of outputs) {
+          if (typeof o !== "object" || o === null) continue;
+          const rect = (o as Record<string, unknown>)["rect"] as Record<string, unknown> | undefined;
+          if (!rect) continue;
+          const ox = typeof rect["x"] === "number" ? rect["x"] : 0;
+          const oy = typeof rect["y"] === "number" ? rect["y"] : 0;
+          const ow = typeof rect["width"] === "number" ? rect["width"] : 0;
+          const oh = typeof rect["height"] === "number" ? rect["height"] : 0;
+          if (ow > 0 && oh > 0) {
+            maxX = Math.max(maxX, ox + ow);
+            maxY = Math.max(maxY, oy + oh);
+          }
+        }
+        if (maxX > 0 && maxY > 0) {
+          width = maxX;
+          height = maxY;
+        }
+      }
+    } catch {
+      // Keep default dimensions.
+    }
+  }
+
+  let root: unknown;
+  try {
+    root = JSON.parse(treeJson);
+  } catch {
+    return { windows: [], width, height };
+  }
+
+  const windows: WindowDetail[] = [];
+  let order = 0;
+  const visit = (node: unknown, inScratchpad = false): void => {
+    if (typeof node !== "object" || node === null) return;
+    const n = node as Record<string, unknown>;
+    const name = typeof n["name"] === "string" ? n["name"] : "";
+    const nextScratchpad = inScratchpad || name === "__i3_scratch";
+    const type = typeof n["type"] === "string" ? n["type"] : "";
+    const pid = typeof n["pid"] === "number" ? n["pid"] : -1;
+    const rect = n["rect"] as Record<string, unknown> | undefined;
+    if ((type === "con" || type === "floating_con") && pid > 0 && rect) {
+      const w = typeof rect["width"] === "number" ? rect["width"] : 0;
+      const h = typeof rect["height"] === "number" ? rect["height"] : 0;
+      if (w > 0 && h > 0) {
+        order += 1;
+        const winProps = n["window_properties"] as Record<string, unknown> | undefined;
+        const app =
+          (typeof n["app_id"] === "string" && n["app_id"]) ||
+          (typeof winProps?.["class"] === "string" && winProps["class"]) ||
+          "unknown";
+        windows.push({
+          id: String(n["id"] ?? order),
+          title: name.slice(0, 160),
+          app,
+          active: n["focused"] === true,
+          minimized: nextScratchpad || n["visible"] === false,
+          pid,
+          fullScreen: n["fullscreen_mode"] === 1,
+          dialog: n["window_role"] === "dialog" || type === "floating_con",
+          order,
+          x: typeof rect["x"] === "number" ? rect["x"] : 0,
+          y: typeof rect["y"] === "number" ? rect["y"] : 0,
+          width: w,
+          height: h,
+        });
+      }
+    }
+    if (Array.isArray(n["nodes"])) {
+      for (const child of n["nodes"]) visit(child, nextScratchpad);
+    }
+    if (Array.isArray(n["floating_nodes"])) {
+      for (const child of n["floating_nodes"]) visit(child, nextScratchpad);
+    }
+  };
+  visit(root);
+  return { windows, width, height };
+}
+
+/** Parses AT-SPI2 JSON layout output produced by `PYTHON_ATSPI_LAYOUT_SCRIPT`. */
+export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  } catch {
+    return { windows: [], width: 1920, height: 1080 };
+  }
+  const width =
+    typeof parsed["width"] === "number" && parsed["width"] > 0 ? parsed["width"] : 1920;
+  const height =
+    typeof parsed["height"] === "number" && parsed["height"] > 0 ? parsed["height"] : 1080;
+  const rawList = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
+  const windows = rawList.filter(isDetail);
+  return { windows, width, height };
+}
+
+async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
+  const rootRaw = await runner("xprop", [
+    "-root",
+    "_NET_DESKTOP_GEOMETRY",
+    "_NET_WORKAREA",
+    "_NET_ACTIVE_WINDOW",
+    "_NET_CLIENT_LIST_STACKING",
+    "_NET_CLIENT_LIST",
+  ]);
+  const rootInfo = parseXpropRootIds(rootRaw);
+  const validIds = rootInfo.clientIds.filter((id) => X11_ID_RE.test(id));
+  if (validIds.length === 0) {
+    return { windows: [], width: rootInfo.desktopWidth, height: rootInfo.desktopHeight };
+  }
+
+  let geomMap: Record<string, XpropGeometry> = {};
+  try {
+    const geomOut = await runner("python3", ["-I", "-c", PYTHON_X11_GEOM_SCRIPT, ...validIds]);
+    const parsed = JSON.parse(geomOut) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "object" && v !== null) {
+        const g = parseXpropGeometry(JSON.stringify(v));
+        if (g) geomMap[k] = g;
+      }
+    }
+  } catch {
+    geomMap = {};
+  }
+
+  const windows: WindowDetail[] = [];
+  for (let idx = 0; idx < validIds.length; idx += 1) {
+    const xid = validIds[idx];
+    if (!xid) continue;
+    let propsRaw: string;
+    try {
+      propsRaw = await runner("xprop", [
+        "-id",
+        xid,
+        "_NET_WM_NAME",
+        "WM_NAME",
+        "WM_CLASS",
+        "_NET_WM_PID",
+        "_NET_WM_STATE",
+        "_NET_WM_WINDOW_TYPE",
+      ]);
+    } catch {
+      continue;
+    }
+    const props = parseXpropWindowProps(propsRaw);
+    if (props.skipWindow) continue;
+
+    let geom = geomMap[xid] ?? null;
+    if (!geom) {
+      try {
+        const infoRaw = await runner("xwininfo", ["-id", xid]);
+        geom = parseXpropGeometry(infoRaw);
+      } catch {
+        geom = null;
+      }
+    }
+    const rect = geom ?? { x: 0, y: 0, width: 800, height: 600 };
+    windows.push({
+      id: xid,
+      title: props.title,
+      app: props.app,
+      active: rootInfo.activeWindowId !== null && xid.toLowerCase() === rootInfo.activeWindowId.toLowerCase(),
+      minimized: props.minimized,
+      pid: props.pid,
+      fullScreen: props.fullScreen,
+      dialog: props.dialog,
+      order: idx,
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+    });
+  }
+
+  return {
+    windows,
+    width: rootInfo.desktopWidth,
+    height: rootInfo.desktopHeight,
+  };
+}
+
+async function x11ActOnWindow(
+  id: string,
+  action: WindowAction,
+  runner: DesktopRunner,
+): Promise<boolean> {
+  const normalized = normalizeXid(id);
+  if (!normalized) return false;
+  if (action === "focus" || action === "close") {
+    try {
+      await runner("wmctrl", ["-i", action === "focus" ? "-a" : "-c", normalized]);
+      return true;
+    } catch {
+      // Fall back to fixed X11 EWMH ClientMessage helper.
+    }
+  }
+  await runner("python3", ["-I", "-c", PYTHON_X11_ACT_SCRIPT, normalized, action]);
+  return true;
+}
+
+async function hyprlandDesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
+  const [clients, monitors, active] = await Promise.all([
+    runner("hyprctl", ["-j", "clients"]),
+    runner("hyprctl", ["-j", "monitors"]).catch(() => "[]"),
+    runner("hyprctl", ["-j", "activewindow"]).catch(() => "{}"),
+  ]);
+  let activeAddr: string | undefined;
+  try {
+    const parsed = JSON.parse(active) as Record<string, unknown>;
+    if (typeof parsed["address"] === "string") activeAddr = parsed["address"];
+  } catch {
+    activeAddr = undefined;
+  }
+  return parseHyprlandClientsJson(clients, monitors, activeAddr);
+}
+
+async function hyprlandActOnWindow(
+  id: string,
+  action: WindowAction,
+  runner: DesktopRunner,
+): Promise<boolean> {
+  const normalized = normalizeXid(id);
+  if (!normalized) return false;
+  if (action === "focus") {
+    await runner("hyprctl", ["dispatch", "focuswindow", `address:${normalized}`]);
+    return true;
+  }
+  if (action === "close") {
+    await runner("hyprctl", ["dispatch", "closewindow", `address:${normalized}`]);
+    return true;
+  }
+  if (action === "maximize") {
+    await runner("hyprctl", ["dispatch", "focuswindow", `address:${normalized}`]);
+    await runner("hyprctl", ["dispatch", "fullscreen", "1"]);
+    return true;
+  }
+  return false;
+}
+
+async function swayDesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
+  const [tree, outputs] = await Promise.all([
+    runner("swaymsg", ["-t", "get_tree"]),
+    runner("swaymsg", ["-t", "get_outputs"]).catch(() => "[]"),
+  ]);
+  return parseSwayTreeJson(tree, outputs);
+}
+
+async function swayActOnWindow(
+  id: string,
+  action: WindowAction,
+  runner: DesktopRunner,
+): Promise<boolean> {
+  if (!SWAY_CON_ID_RE.test(id)) return false;
+  const selector = `[con_id=${id}]`;
+  if (action === "focus") {
+    await runner("swaymsg", [selector, "focus"]);
+    return true;
+  }
+  if (action === "close") {
+    await runner("swaymsg", [selector, "kill"]);
+    return true;
+  }
+  if (action === "maximize") {
+    await runner("swaymsg", [selector, "fullscreen", "toggle"]);
+    return true;
+  }
+  if (action === "minimize") {
+    await runner("swaymsg", [selector, "move", "scratchpad"]);
+    return true;
+  }
+  return false;
+}
+
+async function waylandAtspiDesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
+  const out = await runner("python3", ["-I", "-c", PYTHON_ATSPI_LAYOUT_SCRIPT], 8_000);
+  return parseAtspiWindowsJson(out);
+}
+
+function hitTestFromLayout(
+  layout: DesktopLayout,
+  x: number,
+  y: number,
+): { id: string; app: string; title: string } | null {
+  const sorted = [...layout.windows].sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
+  for (const w of sorted) {
+    if (w.minimized) continue;
+    if (x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height) {
+      return { id: w.id, app: w.app, title: w.title };
+    }
+  }
+  return null;
+}
+
+async function dispatchBackendLayout(
+  backend: Exclude<LinuxWindowBackend, "kwin">,
+  runner: DesktopRunner,
+): Promise<DesktopLayout> {
+  if (backend === "hyprland") return hyprlandDesktopLayout(runner);
+  if (backend === "sway") return swayDesktopLayout(runner);
+  if (backend === "x11") return x11DesktopLayout(runner);
+  return waylandAtspiDesktopLayout(runner);
+}
+
 /** The windows open on the desktop. Her own companion window is not among them. */
-export async function listWindows(scriptDir: string): Promise<DesktopWindow[]> {
-  const answer = await askKwin(scriptDir, LIST_WINDOWS);
-  return Array.isArray(answer) ? answer.filter(isWindow) : [];
+export async function listWindows(
+  scriptDir: string,
+  options: DesktopQueryOptions = {},
+): Promise<DesktopWindow[]> {
+  const env = options.env ?? process.env;
+  const runner = options.runner ?? run;
+  const backend = detectLinuxWindowBackend(env);
+
+  if (backend === "kwin") {
+    try {
+      const answer = await askKwin(scriptDir, LIST_WINDOWS, runner);
+      return Array.isArray(answer) ? answer.filter(isWindow) : [];
+    } catch (kwinErr) {
+      if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
+      const fb = fallbackAfterKwin(env);
+      try {
+        const layout = await dispatchBackendLayout(fb, runner);
+        return layout.windows.map(({ id, title, app, active, minimized }) => ({
+          id,
+          title,
+          app,
+          active,
+          minimized,
+        }));
+      } catch (fbErr) {
+        throw new Error(
+          `KWin unavailable and fallback backend "${fb}" failed: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`,
+          { cause: fbErr },
+        );
+      }
+    }
+  }
+
+  const layout = await dispatchBackendLayout(backend, runner);
+  return layout.windows.map(({ id, title, app, active, minimized }) => ({
+    id,
+    title,
+    app,
+    active,
+    minimized,
+  }));
 }
 
 /**
@@ -215,17 +1024,24 @@ export async function actOnWindow(
   scriptDir: string,
   id: string,
   action: WindowAction,
+  options: DesktopQueryOptions = {},
 ): Promise<boolean> {
   if (rehearsing()) return true;
-  const act = {
-    focus: "w.minimized = false; workspace.activeWindow = w;",
-    minimize: "w.minimized = true;",
-    maximize: "w.minimized = false; w.setMaximize(true, true); workspace.activeWindow = w;",
-    close: "w.closeWindow();",
-  }[action];
-  const answer = await askKwin(
-    scriptDir,
-    `
+  const env = options.env ?? process.env;
+  const runner = options.runner ?? run;
+  const backend = detectLinuxWindowBackend(env);
+
+  if (backend === "kwin") {
+    const act = {
+      focus: "w.minimized = false; workspace.activeWindow = w;",
+      minimize: "w.minimized = true;",
+      maximize: "w.minimized = false; w.setMaximize(true, true); workspace.activeWindow = w;",
+      close: "w.closeWindow();",
+    }[action];
+    try {
+      const answer = await askKwin(
+        scriptDir,
+        `
   var done = false;
   var all = workspace.windowList();
   for (var i = 0; i < all.length; i++) {
@@ -234,8 +1050,21 @@ export async function actOnWindow(
   }
   print("__MARK__ " + JSON.stringify(done));
 `,
-  );
-  return answer === true;
+        runner,
+      );
+      return answer === true;
+    } catch (kwinErr) {
+      if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
+      const fb = fallbackAfterKwin(env);
+      if (fb === "x11") return x11ActOnWindow(id, action, runner);
+      return false;
+    }
+  }
+
+  if (backend === "hyprland") return hyprlandActOnWindow(id, action, runner);
+  if (backend === "sway") return swayActOnWindow(id, action, runner);
+  if (backend === "x11") return x11ActOnWindow(id, action, runner);
+  return false;
 }
 
 // ---------- windows in detail, for working inside them ----------
@@ -300,14 +1129,38 @@ function isDetail(value: unknown): value is WindowDetail {
 }
 
 /** Every window and dialog with its owner and place. Her own windows are among them. */
-export async function desktopLayout(scriptDir: string): Promise<DesktopLayout> {
-  const answer = (await askKwin(scriptDir, LIST_DETAIL)) as Record<string, unknown> | null;
-  const windows = Array.isArray(answer?.["windows"]) ? answer["windows"].filter(isDetail) : [];
-  const width = typeof answer?.["width"] === "number" ? answer["width"] : 0;
-  const height = typeof answer?.["height"] === "number" ? answer["height"] : 0;
-  if (width <= 0 || height <= 0)
-    throw new Error("The window manager did not say how big the desktop is.");
-  return { windows, width, height };
+export async function desktopLayout(
+  scriptDir: string,
+  options: DesktopQueryOptions = {},
+): Promise<DesktopLayout> {
+  const env = options.env ?? process.env;
+  const runner = options.runner ?? run;
+  const backend = detectLinuxWindowBackend(env);
+
+  if (backend === "kwin") {
+    try {
+      const answer = (await askKwin(scriptDir, LIST_DETAIL, runner)) as Record<string, unknown> | null;
+      const windows = Array.isArray(answer?.["windows"]) ? answer["windows"].filter(isDetail) : [];
+      const width = typeof answer?.["width"] === "number" ? answer["width"] : 0;
+      const height = typeof answer?.["height"] === "number" ? answer["height"] : 0;
+      if (width <= 0 || height <= 0)
+        throw new Error("The window manager did not say how big the desktop is.");
+      return { windows, width, height };
+    } catch (kwinErr) {
+      if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
+      const fb = fallbackAfterKwin(env);
+      try {
+        return await dispatchBackendLayout(fb, runner);
+      } catch (fbErr) {
+        throw new Error(
+          `KWin unavailable and fallback backend "${fb}" failed: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`,
+          { cause: fbErr },
+        );
+      }
+    }
+  }
+
+  return dispatchBackendLayout(backend, runner);
 }
 
 /**
@@ -318,10 +1171,17 @@ export async function windowAt(
   scriptDir: string,
   x: number,
   y: number,
+  options: DesktopQueryOptions = {},
 ): Promise<{ id: string; app: string; title: string } | null> {
-  const answer = await askKwin(
-    scriptDir,
-    `
+  const env = options.env ?? process.env;
+  const runner = options.runner ?? run;
+  const backend = detectLinuxWindowBackend(env);
+
+  if (backend === "kwin") {
+    try {
+      const answer = await askKwin(
+        scriptDir,
+        `
   var X = ${Math.round(x)}, Y = ${Math.round(y)};
   var order = workspace.stackingOrder;
   var hit = null;
@@ -334,12 +1194,23 @@ export async function windowAt(
   }
   print("__MARK__ " + JSON.stringify(hit ? { id: String(hit.internalId), app: String(hit.resourceClass), title: String(hit.caption).slice(0, 160) } : null));
 `,
-  );
-  if (typeof answer !== "object" || answer === null) return null;
-  const hit = answer as Record<string, unknown>;
-  return typeof hit["id"] === "string"
-    ? { id: hit["id"], app: String(hit["app"]), title: String(hit["title"]) }
-    : null;
+        runner,
+      );
+      if (typeof answer !== "object" || answer === null) return null;
+      const hit = answer as Record<string, unknown>;
+      return typeof hit["id"] === "string"
+        ? { id: hit["id"], app: String(hit["app"]), title: String(hit["title"]) }
+        : null;
+    } catch (kwinErr) {
+      if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
+      const fb = fallbackAfterKwin(env);
+      const layout = await dispatchBackendLayout(fb, runner);
+      return hitTestFromLayout(layout, x, y);
+    }
+  }
+
+  const layout = await dispatchBackendLayout(backend, runner);
+  return hitTestFromLayout(layout, x, y);
 }
 
 /** Resolves desktop layout via `PlatformAdapter` when present, falling back to KWin. */

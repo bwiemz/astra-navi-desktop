@@ -31,9 +31,9 @@ describe("BRAIN_MODELS xl & verifyModelSha256", () => {
     expect(pickAutomatically(96 * GIB).id).toBe("standard");
     const resolved = resolveBrain("xl", "/models", 96 * GIB);
     expect(resolved.download?.id).toBe("xl");
-    expect(resolved.path).toBe("/models/Qwen3.5-122B-A10B-UD-IQ3_S.gguf");
+    expect(resolved.path).toBe(join("/models", "Qwen3.5-122B-A10B-UD-IQ3_S.gguf"));
     const fastMoe = resolveBrain("qwen3.5-35b-a3b-moe", "/models", 24 * GIB);
-    expect(fastMoe.path).toBe("/models/Qwen3.5-35B-A3B-Q4_K_M.gguf");
+    expect(fastMoe.path).toBe(join("/models", "Qwen3.5-35B-A3B-Q4_K_M.gguf"));
     expect(fastMoe.download?.architecture).toBe("moe");
     expect(fastMoe.download?.activeParamsB).toBe(3);
   });

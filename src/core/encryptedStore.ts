@@ -1,0 +1,874 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  hkdfSync,
+  randomBytes,
+  scryptSync,
+} from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmod,
+  constants as fsConstants,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { searchableText, tokenize, type Memory } from "./memory.ts";
+import { isInside } from "./riskRules.ts";
+import {
+  resolveLocalSecretBackend,
+  type LocalSecretBackendProbe,
+  type LocalSecretBackendResolution,
+} from "./secrets.ts";
+import { HerStore } from "./store.ts";
+
+const MAGIC_AAD_PREFIX = "astranavi-enc:v1:";
+const IV_LENGTH = 12;
+const TAG_LENGTH = 16;
+const SALT_LENGTH = 32;
+const KEY_LENGTH = 32;
+const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
+const SEALED_FIELD_PREFIX = "enc:v1:";
+const DEFAULT_KEY_FILE = ".memory.key";
+
+export interface EncryptedEnvelope {
+  version: 1;
+  alg: "aes-256-gcm";
+  kdf: "scrypt" | "hkdf";
+  salt: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  context?: string;
+}
+
+export interface KeyringSecretBackend {
+  getSecret(keyId: string): Buffer | null;
+  setSecret(keyId: string, secret: Buffer): void;
+}
+
+export interface EncryptedStoreOptions {
+  dataDir: string;
+  passphrase?: string;
+  key?: Uint8Array;
+  keyFileName?: string;
+  secretBackend?: LocalSecretBackendProbe;
+  keyring?: KeyringSecretBackend;
+}
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
+
+function weekdayToken(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  return WEEKDAYS[new Date(ms).getUTCDay()] ?? "";
+}
+
+function parseStringArrayJson(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseEnvelope(raw: EncryptedEnvelope | string): EncryptedEnvelope {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      throw new Error("Invalid encrypted envelope: malformed JSON.");
+    }
+  }
+  if (!isRecord(obj)) {
+    throw new Error("Invalid encrypted envelope: expected object.");
+  }
+  if (obj["version"] !== 1 || obj["alg"] !== "aes-256-gcm") {
+    throw new Error("Unsupported encrypted envelope version or algorithm.");
+  }
+  const kdf = obj["kdf"];
+  if (kdf !== "scrypt" && kdf !== "hkdf") {
+    throw new Error("Unsupported encrypted envelope KDF.");
+  }
+  for (const field of ["salt", "iv", "tag", "ciphertext"] as const) {
+    if (typeof obj[field] !== "string" || obj[field].length === 0) {
+      throw new Error(`Invalid encrypted envelope: missing "${field}".`);
+    }
+  }
+  return {
+    version: 1,
+    alg: "aes-256-gcm",
+    kdf,
+    salt: obj["salt"] as string,
+    iv: obj["iv"] as string,
+    tag: obj["tag"] as string,
+    ciphertext: obj["ciphertext"] as string,
+    ...(typeof obj["context"] === "string" ? { context: obj["context"] } : {}),
+  };
+}
+
+function validateRelativeName(name: string): string {
+  const trimmed = name.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("\0") ||
+    trimmed.includes("..") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    basename(trimmed) !== trimmed
+  ) {
+    throw new Error(`Unsafe encrypted store entry name "${name}".`);
+  }
+  return trimmed;
+}
+
+/**
+ * Authenticated AES-256-GCM at-rest store for Astra Navi memory, conversations,
+ * and backups. Supports explicit user passphrases (`scryptSync`) or OS keyring /
+ * `0o600` owner-only local key fallback (`hkdfSync` via `resolveLocalSecretBackend`).
+ */
+export class EncryptedStore {
+  readonly dataDir: string;
+  readonly secretBackendResolution: LocalSecretBackendResolution;
+
+  private passphrase: string | null = null;
+  private rawMasterKey: Buffer | null = null;
+  private readonly keyFileName: string;
+  private readonly keyring?: KeyringSecretBackend;
+  private readonly scryptCache = new Map<string, Buffer>();
+  private readonly attachedStores = new Set<HerStore>();
+  private blindKeyCache: Buffer | null = null;
+  private fieldSalt: Buffer | null = null;
+
+  constructor(options: EncryptedStoreOptions) {
+    if (!options.dataDir || typeof options.dataDir !== "string" || options.dataDir.trim() === "") {
+      throw new Error("EncryptedStore requires a non-empty dataDir.");
+    }
+    this.dataDir = resolve(options.dataDir);
+
+    if (options.passphrase !== undefined) {
+      if (typeof options.passphrase !== "string" || options.passphrase.length === 0) {
+        throw new Error("EncryptedStore passphrase cannot be empty.");
+      }
+      this.passphrase = options.passphrase;
+    }
+
+    if (options.key !== undefined) {
+      if (options.key.length !== KEY_LENGTH) {
+        throw new Error(`EncryptedStore key must be exactly ${KEY_LENGTH} bytes.`);
+      }
+      this.rawMasterKey = Buffer.from(options.key);
+    }
+
+    this.keyFileName = validateRelativeName(options.keyFileName ?? DEFAULT_KEY_FILE);
+    this.keyring = options.keyring;
+    this.secretBackendResolution = resolveLocalSecretBackend(
+      options.secretBackend ?? {
+        platform: process.platform,
+        safeStorageAvailable: Boolean(options.keyring),
+        hasSecretService: Boolean(options.keyring),
+      },
+    );
+  }
+
+  private ensureKeyMaterial(): { mode: "scrypt" | "hkdf"; secret: string | Buffer } {
+    if (this.passphrase !== null) {
+      return { mode: "scrypt", secret: this.passphrase };
+    }
+    if (this.rawMasterKey !== null) {
+      return { mode: "hkdf", secret: this.rawMasterKey };
+    }
+
+    const keyringId = `astranavi:${this.dataDir}:${this.keyFileName}`;
+    if (
+      this.secretBackendResolution.backend === "os-keyring" &&
+      this.keyring
+    ) {
+      const existing = this.keyring.getSecret(keyringId);
+      if (existing && existing.length === KEY_LENGTH) {
+        this.rawMasterKey = Buffer.from(existing);
+        return { mode: "hkdf", secret: this.rawMasterKey };
+      }
+      const generated = randomBytes(KEY_LENGTH);
+      this.keyring.setSecret(keyringId, generated);
+      this.rawMasterKey = generated;
+      return { mode: "hkdf", secret: this.rawMasterKey };
+    }
+
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const keyPath = join(this.dataDir, this.keyFileName);
+    if (existsSync(keyPath)) {
+      const bytes = readFileSync(keyPath);
+      if (bytes.length !== KEY_LENGTH) {
+        throw new Error(`EncryptedStore key file "${this.keyFileName}" is corrupted.`);
+      }
+      chmodSync(keyPath, 0o600);
+      this.rawMasterKey = bytes;
+      return { mode: "hkdf", secret: this.rawMasterKey };
+    }
+
+    const generated = randomBytes(KEY_LENGTH);
+    writeFileSync(keyPath, generated, { mode: 0o600, flag: "wx" });
+    chmodSync(keyPath, 0o600);
+    this.rawMasterKey = generated;
+    return { mode: "hkdf", secret: this.rawMasterKey };
+  }
+
+  private deriveEnvelopeKey(
+    kdf: "scrypt" | "hkdf",
+    salt: Buffer,
+    context: string,
+  ): Buffer {
+    const material = this.ensureKeyMaterial();
+    if (kdf === "scrypt") {
+      if (material.mode !== "scrypt" || typeof material.secret !== "string") {
+        throw new Error("Encrypted payload requires a passphrase, but store is using key-file mode.");
+      }
+      const cacheKey = `${salt.toString("hex")}:${material.secret}`;
+      let master = this.scryptCache.get(cacheKey);
+      if (!master) {
+        master = scryptSync(material.secret, salt, KEY_LENGTH, SCRYPT_PARAMS);
+        if (this.scryptCache.size > 16) this.scryptCache.clear();
+        this.scryptCache.set(cacheKey, master);
+      }
+      return Buffer.from(hkdfSync("sha256", master, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH));
+    }
+
+    const rawSecret =
+      typeof material.secret === "string"
+        ? Buffer.from(material.secret, "utf8")
+        : material.secret;
+    return Buffer.from(hkdfSync("sha256", rawSecret, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH));
+  }
+
+  private getBlindKey(): Buffer {
+    if (this.blindKeyCache) return this.blindKeyCache;
+    const material = this.ensureKeyMaterial();
+    const fixedSalt = Buffer.from("astranavi-fts-blind-salt-v1", "utf8");
+    const master =
+      material.mode === "scrypt" && typeof material.secret === "string"
+        ? scryptSync(material.secret, fixedSalt, KEY_LENGTH, SCRYPT_PARAMS)
+        : typeof material.secret === "string"
+          ? Buffer.from(material.secret, "utf8")
+          : material.secret;
+    this.blindKeyCache = Buffer.from(
+      hkdfSync("sha256", master, fixedSalt, "astranavi-fts-blind-v1", KEY_LENGTH),
+    );
+    return this.blindKeyCache;
+  }
+
+  /**
+   * Derives a deterministic, non-reversible HMAC token safe for FTS5 indexing when
+   * SQLite columns are encrypted at rest.
+   */
+  blindToken(token: string): string {
+    const normalized = token.trim().toLowerCase();
+    if (!normalized) return "";
+    const digest = createHmac("sha256", this.getBlindKey()).update(normalized, "utf8").digest("hex");
+    return `bt_${digest.slice(0, 24)}`;
+  }
+
+  /** Encrypts `plaintext` into a self-contained authenticated AES-256-GCM envelope. */
+  seal(plaintext: Buffer | string, context = "record", explicitSalt?: Buffer): EncryptedEnvelope {
+    const plainBuf = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext, "utf8");
+    const material = this.ensureKeyMaterial();
+    const salt = explicitSalt ?? randomBytes(SALT_LENGTH);
+    const iv = randomBytes(IV_LENGTH);
+    const key = this.deriveEnvelopeKey(material.mode, salt, context);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
+    const ciphertext = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+    const tag = cipher.getAuthTag();
+
+    return {
+      version: 1,
+      alg: "aes-256-gcm",
+      kdf: material.mode,
+      salt: salt.toString("base64"),
+      iv: iv.toString("base64"),
+      tag: tag.toString("base64"),
+      ciphertext: ciphertext.toString("base64"),
+      context,
+    };
+  }
+
+  /** Decrypts and authenticates an `EncryptedEnvelope` (or JSON string thereof). */
+  unseal(envelopeInput: EncryptedEnvelope | string, expectedContext?: string): Buffer {
+    const envelope = parseEnvelope(envelopeInput);
+    const context = expectedContext ?? envelope.context ?? "record";
+    if (expectedContext && envelope.context && envelope.context !== expectedContext) {
+      throw new Error(`Encrypted envelope context mismatch: expected "${expectedContext}".`);
+    }
+    const salt = Buffer.from(envelope.salt, "base64");
+    const iv = Buffer.from(envelope.iv, "base64");
+    const tag = Buffer.from(envelope.tag, "base64");
+    const ciphertext = Buffer.from(envelope.ciphertext, "base64");
+
+    if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
+      throw new Error("Invalid encrypted envelope: truncated or malformed cryptographic parameters.");
+    }
+
+    const key = this.deriveEnvelopeKey(envelope.kdf, salt, context);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAAD(Buffer.from(`${MAGIC_AAD_PREFIX}${context}`, "utf8"));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  }
+
+  /** Encrypts an individual string field (e.g. a SQLite text column) into an authenticated token. */
+  sealField(plaintext: string, context = "field"): string {
+    if (!this.fieldSalt) {
+      this.fieldSalt = randomBytes(SALT_LENGTH);
+    }
+    const env = this.seal(plaintext, context, this.fieldSalt);
+    return `${SEALED_FIELD_PREFIX}${Buffer.from(JSON.stringify(env), "utf8").toString("base64")}`;
+  }
+
+  /** Decrypts a field encrypted with `sealField`. */
+  unsealField(sealed: string, context = "field"): string {
+    if (!sealed.startsWith(SEALED_FIELD_PREFIX)) {
+      throw new Error("Expected an encrypted field token.");
+    }
+    const json = Buffer.from(sealed.slice(SEALED_FIELD_PREFIX.length), "base64").toString("utf8");
+    return this.unseal(json, context).toString("utf8");
+  }
+
+  isSealedField(value: string): boolean {
+    return value.startsWith(SEALED_FIELD_PREFIX);
+  }
+
+  /** Registers an open `HerStore` so `rotateKey()` atomically re-seals SQLite columns & blind tokens. */
+  registerAttachedStore(store: HerStore): void {
+    this.attachedStores.add(store);
+  }
+
+  /** Unregisters a closed `HerStore`. */
+  unregisterAttachedStore(store: HerStore): void {
+    this.attachedStores.delete(store);
+  }
+
+  private unsealIfSealed(value: string, context: string): string {
+    return this.isSealedField(value) ? this.unsealField(value, context) : value;
+  }
+
+  private resolveSafeTarget(name: string): { safeName: string; targetPath: string } {
+    const safeName = validateRelativeName(name);
+    const targetPath = resolve(this.dataDir, safeName);
+    if (!isInside(targetPath, this.dataDir) || targetPath === this.dataDir) {
+      throw new Error(`Refused path escape outside EncryptedStore dataDir: "${name}".`);
+    }
+    return { safeName, targetPath };
+  }
+
+  private async assertNotSymlink(path: string): Promise<void> {
+    try {
+      const st = await lstat(path);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlink target "${basename(path)}".`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  private async writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await this.assertNotSymlink(targetPath);
+    const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      handle = await open(
+        tmpPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        0o600,
+      );
+      await handle.writeFile(bytes);
+      await handle.close();
+      handle = null;
+      await chmod(tmpPath, 0o600).catch(() => undefined);
+      await rename(tmpPath, targetPath);
+    } catch (error) {
+      if (handle) {
+        await handle.close().catch(() => undefined);
+      }
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
+  async writeEncrypted(name: string, plaintext: Buffer | string): Promise<void> {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    const envelope = this.seal(plaintext, safeName);
+    const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
+    await this.writeAtomicPrivate(targetPath, encoded);
+  }
+
+  /** Reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
+  async readEncrypted(name: string): Promise<Buffer> {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    await this.assertNotSymlink(targetPath);
+    const raw = await readFile(targetPath, "utf8");
+    return this.unseal(raw, safeName);
+  }
+
+  /**
+   * Rotates the encryption key/passphrase across all encrypted files in `dataDir` AND
+   * all sealed SQLite columns + FTS5 `blindToken` indexes in attached / local `HerStore`
+   * databases. Reads and verifies all files and rows with the current key before mutating.
+   */
+  async rotateKey(
+    newKeyOrPassphrase: string | Uint8Array,
+    options: { store?: HerStore } = {},
+  ): Promise<{ rotatedFiles: number; rotatedStores: number }> {
+    if (typeof newKeyOrPassphrase === "string") {
+      if (newKeyOrPassphrase.length === 0) {
+        throw new Error("EncryptedStore new passphrase cannot be empty.");
+      }
+    } else if (newKeyOrPassphrase.length !== KEY_LENGTH) {
+      throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
+    }
+
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    const entries = await readdir(this.dataDir, { withFileTypes: true });
+    const pending: { name: string; targetPath: string; plaintext: Buffer }[] = [];
+    const memoriesById = new Map<string, Memory>();
+
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name === this.keyFileName || entry.name.endsWith(".tmp")) continue;
+      const targetPath = join(this.dataDir, entry.name);
+      let raw: string;
+      try {
+        raw = await readFile(targetPath, "utf8");
+      } catch {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (
+        !isRecord(parsed) ||
+        parsed["version"] !== 1 ||
+        parsed["alg"] !== "aes-256-gcm" ||
+        typeof parsed["ciphertext"] !== "string"
+      ) {
+        continue;
+      }
+      const plaintext = this.unseal(raw, entry.name);
+      pending.push({ name: entry.name, targetPath, plaintext });
+      if (entry.name === "memory.enc") {
+        try {
+          const memFile = JSON.parse(plaintext.toString("utf8")) as { memories?: unknown };
+          if (Array.isArray(memFile.memories)) {
+            for (const m of memFile.memories) {
+              if (isRecord(m) && typeof m["id"] === "string") {
+                memoriesById.set(m["id"], m as unknown as Memory);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: fallback uses columns from memory_facts.
+        }
+      }
+    }
+
+    const storesToRotate = new Set<HerStore>();
+    for (const s of this.attachedStores) {
+      if (s.isOpen) storesToRotate.add(s);
+    }
+    if (options.store && options.store.isOpen) {
+      storesToRotate.add(options.store);
+    }
+
+    let tempStore: HerStore | null = null;
+    const defaultDbPath = resolve(join(this.dataDir, "her.db"));
+    if (
+      existsSync(defaultDbPath) &&
+      ![...storesToRotate].some(
+        (s) => s.filePath !== ":memory:" && resolve(s.filePath) === defaultDbPath,
+      )
+    ) {
+      tempStore = new HerStore(defaultDbPath, { encryptedStore: this });
+      storesToRotate.add(tempStore);
+    }
+
+    interface StoreRotationSnapshot {
+      store: HerStore;
+      turns: { id: number; said: string; reply: string }[];
+      facts: {
+        id: string;
+        subject: string;
+        field: string;
+        value: string;
+        text: string;
+        active: boolean;
+      }[];
+      episodes: { id: number; at: string; activeApp: string; summary: string }[];
+      episodeContexts: {
+        episodeId: number;
+        windowTitle: string;
+        fileUri: string;
+        calendarEvent: string;
+        participantsJson: string;
+        transcriptExcerpt: string;
+        url: string;
+      }[];
+      connectorItems: {
+        id: string;
+        sourceUri: string;
+        title: string;
+        text: string;
+        tagsJson: string;
+        metadataJson: string;
+      }[];
+      screenTimeline: {
+        id: number;
+        app: string;
+        title: string;
+        url: string;
+        path: string;
+      }[];
+    }
+
+    const storeSnapshots: StoreRotationSnapshot[] = [];
+
+    try {
+      for (const store of storesToRotate) {
+        const turns = store.hasTable("turns")
+          ? store
+              .all<{ id: number; said: string; reply: string }>(
+                "SELECT id, said, reply FROM turns",
+              )
+              .map((row) => ({
+                id: row.id,
+                said: this.unsealIfSealed(row.said, "turn:said"),
+                reply: this.unsealIfSealed(row.reply, "turn:reply"),
+              }))
+          : [];
+
+        const facts = store.hasTable("memory_facts")
+          ? store
+              .all<{
+                id: string;
+                subject: string;
+                field: string;
+                value: string;
+                text: string;
+                valid_until: string | null;
+                quarantined: number;
+                provenance_class: string;
+              }>(
+                "SELECT id, subject, field, value, text, valid_until, quarantined, provenance_class FROM memory_facts",
+              )
+              .map((row) => ({
+                id: row.id,
+                subject: row.subject ? this.unsealIfSealed(row.subject, `fact:${row.id}:subject`) : "",
+                field: row.field ? this.unsealIfSealed(row.field, `fact:${row.id}:field`) : "",
+                value: row.value ? this.unsealIfSealed(row.value, `fact:${row.id}:value`) : "",
+                text: this.unsealIfSealed(row.text, `fact:${row.id}:text`),
+                active:
+                  row.valid_until === null &&
+                  row.quarantined === 0 &&
+                  row.provenance_class !== "outside_tainted",
+              }))
+          : [];
+
+        const episodes = store.hasTable("episodes")
+          ? store
+              .all<{ id: number; at: string; active_app: string; summary: string }>(
+                "SELECT id, at, active_app, summary FROM episodes",
+              )
+              .map((row) => ({
+                id: row.id,
+                at: row.at,
+                activeApp: row.active_app,
+                summary: this.unsealIfSealed(row.summary, `ep:${row.id}:summary`),
+              }))
+          : [];
+
+        const episodeContexts = store.hasTable("episode_contexts")
+          ? store
+              .all<{
+                episode_id: number;
+                window_title: string;
+                file_uri: string;
+                calendar_event: string;
+                participants_json: string;
+                transcript_excerpt: string;
+                url: string;
+              }>(
+                "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts",
+              )
+              .map((row) => ({
+                episodeId: row.episode_id,
+                windowTitle: row.window_title
+                  ? this.unsealIfSealed(row.window_title, `ep:${row.episode_id}:window_title`)
+                  : "",
+                fileUri: row.file_uri
+                  ? this.unsealIfSealed(row.file_uri, `ep:${row.episode_id}:file_uri`)
+                  : "",
+                calendarEvent: row.calendar_event
+                  ? this.unsealIfSealed(row.calendar_event, `ep:${row.episode_id}:calendar_event`)
+                  : "",
+                participantsJson: row.participants_json
+                  ? this.unsealIfSealed(row.participants_json, `ep:${row.episode_id}:participants`)
+                  : "[]",
+                transcriptExcerpt: row.transcript_excerpt
+                  ? this.unsealIfSealed(row.transcript_excerpt, `ep:${row.episode_id}:transcript`)
+                  : "",
+                url: row.url ? this.unsealIfSealed(row.url, `ep:${row.episode_id}:url`) : "",
+              }))
+          : [];
+
+        const connectorItems = store.hasTable("connector_items")
+          ? store
+              .all<{
+                id: string;
+                source_uri: string;
+                title: string;
+                text: string;
+                tags_json: string;
+                metadata_json: string;
+              }>(
+                "SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items",
+              )
+              .map((row) => ({
+                id: row.id,
+                sourceUri: this.unsealIfSealed(row.source_uri, `conn:${row.id}:source_uri`),
+                title: row.title ? this.unsealIfSealed(row.title, `conn:${row.id}:title`) : "",
+                text: this.unsealIfSealed(row.text, `conn:${row.id}:text`),
+                tagsJson: this.unsealIfSealed(row.tags_json, `conn:${row.id}:tags`),
+                metadataJson: this.unsealIfSealed(row.metadata_json, `conn:${row.id}:metadata`),
+              }))
+          : [];
+
+        const screenTimeline = store.hasTable("screen_timeline")
+          ? store
+              .all<{ id: number; app: string; title: string; url: string; path: string }>(
+                "SELECT id, app, title, url, path FROM screen_timeline",
+              )
+              .map((row) => ({
+                id: row.id,
+                app: this.unsealIfSealed(row.app, `st:${row.id}:app`),
+                title: row.title ? this.unsealIfSealed(row.title, `st:${row.id}:title`) : "",
+                url: row.url ? this.unsealIfSealed(row.url, `st:${row.id}:url`) : "",
+                path: row.path ? this.unsealIfSealed(row.path, `st:${row.id}:path`) : "",
+              }))
+          : [];
+
+        storeSnapshots.push({
+          store,
+          turns,
+          facts,
+          episodes,
+          episodeContexts,
+          connectorItems,
+          screenTimeline,
+        });
+      }
+
+      // Switch active key material ONLY after all existing files and SQLite rows verified cleanly.
+      this.scryptCache.clear();
+      this.blindKeyCache = null;
+      this.fieldSalt = null;
+      if (typeof newKeyOrPassphrase === "string") {
+        this.passphrase = newKeyOrPassphrase;
+        this.rawMasterKey = null;
+      } else {
+        this.passphrase = null;
+        this.rawMasterKey = Buffer.from(newKeyOrPassphrase);
+        if (this.secretBackendResolution.backend === "owner-file-0600") {
+          await this.writeAtomicPrivate(join(this.dataDir, this.keyFileName), this.rawMasterKey);
+        } else if (this.keyring) {
+          this.keyring.setSecret(`astranavi:${this.dataDir}:${this.keyFileName}`, this.rawMasterKey);
+        }
+      }
+
+      for (const snap of storeSnapshots) {
+        const { store } = snap;
+        const hasTurnWords = store.hasTable("turn_words");
+        const hasMemoryWords = store.hasTable("memory_words");
+        const hasMemoryTrigrams = store.hasTable("memory_trigrams");
+        const hasEpisodeWords = store.hasTable("episode_words");
+        const hasConnectorWords = store.hasTable("connector_words");
+
+        const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
+
+        store.together(() => {
+          for (const turn of snap.turns) {
+            store.run(
+              "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
+              this.sealField(turn.said, "turn:said"),
+              this.sealField(turn.reply, "turn:reply"),
+              turn.id,
+            );
+            if (hasTurnWords) {
+              store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
+              const fts = tokenize(`${turn.said} ${turn.reply}`)
+                .map((t) => this.blindToken(t))
+                .filter(Boolean)
+                .join(" ");
+              if (fts) {
+                store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", turn.id, fts);
+              }
+            }
+          }
+
+          for (const fact of snap.facts) {
+            store.run(
+              "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ? WHERE id = ?",
+              fact.subject ? this.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
+              fact.field ? this.sealField(fact.field, `fact:${fact.id}:field`) : "",
+              fact.value ? this.sealField(fact.value, `fact:${fact.id}:value`) : "",
+              this.sealField(fact.text, `fact:${fact.id}:text`),
+              fact.id,
+            );
+            if (hasMemoryWords) {
+              store.run("DELETE FROM memory_words WHERE id = ?", fact.id);
+              if (fact.active) {
+                const memObj = memoriesById.get(fact.id);
+                const rawText = memObj
+                  ? searchableText(memObj)
+                  : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
+                const fts = tokenize(rawText)
+                  .map((t) => this.blindToken(t))
+                  .filter(Boolean)
+                  .join(" ");
+                if (fts) {
+                  store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
+                }
+              }
+            }
+            if (hasMemoryTrigrams) {
+              store.run("DELETE FROM memory_trigrams WHERE id = ?", fact.id);
+            }
+          }
+
+          for (const ctx of snap.episodeContexts) {
+            store.run(
+              `UPDATE episode_contexts
+               SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
+                   transcript_excerpt = ?, url = ?
+               WHERE episode_id = ?`,
+              ctx.windowTitle
+                ? this.sealField(ctx.windowTitle, `ep:${ctx.episodeId}:window_title`)
+                : "",
+              ctx.fileUri ? this.sealField(ctx.fileUri, `ep:${ctx.episodeId}:file_uri`) : "",
+              ctx.calendarEvent
+                ? this.sealField(ctx.calendarEvent, `ep:${ctx.episodeId}:calendar_event`)
+                : "",
+              this.sealField(ctx.participantsJson, `ep:${ctx.episodeId}:participants`),
+              ctx.transcriptExcerpt
+                ? this.sealField(ctx.transcriptExcerpt, `ep:${ctx.episodeId}:transcript`)
+                : "",
+              ctx.url ? this.sealField(ctx.url, `ep:${ctx.episodeId}:url`) : "",
+              ctx.episodeId,
+            );
+          }
+
+          for (const ep of snap.episodes) {
+            store.run(
+              "UPDATE episodes SET summary = ? WHERE id = ?",
+              this.sealField(ep.summary, `ep:${ep.id}:summary`),
+              ep.id,
+            );
+            if (hasEpisodeWords) {
+              store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
+              const ctx = contextByEpId.get(ep.id);
+              const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
+              const rawText = [
+                ep.summary,
+                ep.activeApp,
+                weekdayToken(ep.at),
+                ctx?.windowTitle ?? "",
+                ctx?.fileUri ?? "",
+                ctx?.calendarEvent ?? "",
+                ...participants,
+                ctx?.transcriptExcerpt ?? "",
+                ctx?.url ?? "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const words = tokenize(rawText)
+                .map((t) => this.blindToken(t))
+                .filter(Boolean)
+                .join(" ");
+              if (words) {
+                store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, words);
+              }
+            }
+          }
+
+          for (const item of snap.connectorItems) {
+            store.run(
+              `UPDATE connector_items
+               SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
+               WHERE id = ?`,
+              this.sealField(item.sourceUri, `conn:${item.id}:source_uri`),
+              item.title ? this.sealField(item.title, `conn:${item.id}:title`) : "",
+              this.sealField(item.text, `conn:${item.id}:text`),
+              this.sealField(item.tagsJson, `conn:${item.id}:tags`),
+              this.sealField(item.metadataJson, `conn:${item.id}:metadata`),
+              item.id,
+            );
+            if (hasConnectorWords) {
+              store.run("DELETE FROM connector_words WHERE id = ?", item.id);
+              const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
+              const words = tokenize(rawForIndex)
+                .map((t) => this.blindToken(t))
+                .filter(Boolean)
+                .join(" ");
+              if (words) {
+                store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, words);
+              }
+            }
+          }
+
+          for (const st of snap.screenTimeline) {
+            store.run(
+              "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
+              this.sealField(st.app, `st:${st.id}:app`),
+              st.title ? this.sealField(st.title, `st:${st.id}:title`) : "",
+              st.url ? this.sealField(st.url, `st:${st.id}:url`) : "",
+              st.path ? this.sealField(st.path, `st:${st.id}:path`) : "",
+              st.id,
+            );
+          }
+        });
+        store.settle();
+      }
+
+      for (const item of pending) {
+        const reWrapped = this.seal(item.plaintext, item.name);
+        await this.writeAtomicPrivate(
+          item.targetPath,
+          Buffer.from(JSON.stringify(reWrapped, null, 2), "utf8"),
+        );
+      }
+
+      return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length };
+    } finally {
+      if (tempStore && tempStore.isOpen) {
+        tempStore.close();
+      }
+    }
+  }
+}

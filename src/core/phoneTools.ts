@@ -5,6 +5,7 @@ import { guarded, type ToolHost } from "./agentTools.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { resolveToolPath, TOOLS } from "./permissions.ts";
 import {
+  borrowPhoneCamera,
   isWebLink,
   listPhones,
   MAX_PHONE_TEXT_CHARS,
@@ -14,12 +15,16 @@ import {
   ringPhone,
   sendTextToPhone,
   sendToPhone,
+  type CameraBorrowPurpose,
   type Phone,
+  type PhoneCameraTransport,
   type PhoneRunner,
 } from "./phone.ts";
 
 const PHONE_ACTIONS = ["list", "ring", "send_text", "send_link", "send_file", "ping"] as const;
 type PhoneAction = (typeof PHONE_ACTIONS)[number];
+const CAMERA_PURPOSES = ["document_scan", "two_factor_qr", "snapshot"] as const;
+const CAMERA_FACINGS = ["back", "front"] as const;
 
 interface PhoneInput {
   action: PhoneAction;
@@ -27,6 +32,13 @@ interface PhoneInput {
   text?: string;
   link?: string;
   path?: string;
+}
+
+interface BorrowCameraInput {
+  purpose: CameraBorrowPurpose;
+  facing?: "back" | "front";
+  phone?: string;
+  timeout_ms?: number;
 }
 
 function describePhone(phone: Phone): string {
@@ -47,12 +59,12 @@ const ACTIVITY: Record<PhoneAction, string> = {
   ping: "Sending a note to your phone",
 };
 
-/** Her reach beyond the PC: the phone paired with it through KDE Connect. */
+/** Her reach beyond the PC: the phone paired with it through KDE Connect or Station camera borrow. */
 export function createPhoneTools(
   host: ToolHost,
-  options: { run?: PhoneRunner } = {},
+  options: { run?: PhoneRunner; cameraTransport?: PhoneCameraTransport } = {},
 ): ChatSessionModelFunctions {
-  const { run } = options;
+  const { run, cameraTransport } = options;
   return {
     [TOOLS.phone]: defineChatSessionFunction({
       description:
@@ -146,6 +158,47 @@ export function createPhoneTools(
               await sendToPhone(phone.id, file, run);
               return `Sent ${basename(file)} to ${phone.name}. The phone saves it in its downloads.`;
           }
+        },
+      ),
+    }),
+
+    [TOOLS.borrowPhoneCamera]: defineChatSessionFunction({
+      description:
+        "Borrow the paired phone's camera momentarily to scan a document, capture a two-factor QR code, or take a snapshot.",
+      params: {
+        type: "object",
+        properties: {
+          purpose: { enum: CAMERA_PURPOSES },
+          facing: { enum: CAMERA_FACINGS },
+          phone: {
+            type: "string",
+            description: "Words from the phone's name. Only needed when several are paired.",
+          },
+          timeout_ms: {
+            type: "number",
+            description: "Capture timeout in milliseconds (1000 to 120000).",
+          },
+        },
+        required: ["purpose"],
+      },
+      handler: guarded<BorrowCameraInput>(
+        host,
+        TOOLS.borrowPhoneCamera,
+        (input) => `Borrowing phone camera for ${input.purpose}`,
+        async (input) => {
+          const result = await borrowPhoneCamera(
+            {
+              purpose: input.purpose,
+              ...(input.facing ? { facing: input.facing } : {}),
+              ...(input.phone ? { phone: input.phone } : {}),
+              ...(input.timeout_ms !== undefined ? { timeoutMs: input.timeout_ms } : {}),
+            },
+            { ...(cameraTransport ? { transport: cameraTransport } : {}) },
+          );
+          if (result.ok) {
+            return `Phone camera borrow (${result.purpose}) succeeded: ${result.summary}`;
+          }
+          return result.summary;
         },
       ),
     }),

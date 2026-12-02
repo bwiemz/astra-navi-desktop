@@ -28,7 +28,9 @@ import { MmdWasmInstanceTypeSPR } from "babylon-mmd/esm/Runtime/Optimized/Instan
 import { GetMmdWasmInstance } from "babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance";
 import { MultiPhysicsRuntime } from "babylon-mmd/esm/Runtime/Optimized/Physics/Bind/Impl/multiPhysicsRuntime";
 import { MmdBulletPhysics } from "babylon-mmd/esm/Runtime/Optimized/Physics/mmdBulletPhysics";
-import type { Mood } from "../../shared/ipc.ts";
+import type { CoachOverlayStepState, Mood } from "../../shared/ipc.ts";
+
+export type { CoachOverlayStepState };
 import {
   evaluateGestureMotion,
   GESTURES,
@@ -2049,5 +2051,43 @@ export class Stage {
       this.frameRequest = 0;
     }
     this.engine.dispose();
+  }
+
+  /** Updates the renderer's "Show Me How" coach guide state and subtle avatar cue. */
+  showCoachStep(step: CoachOverlayStepState | null): void {
+    setCoachGuideState(step);
+    if (step) {
+      this.play("nod");
+      this.stir();
+    }
+  }
+}
+
+/** Updates `#coach-overlay` and `#coach-announce` safely using DOM `textContent` properties only. */
+export function setCoachGuideState(step: CoachOverlayStepState | null): void {
+  if (typeof document === "undefined") return;
+  const overlay = document.getElementById("coach-overlay");
+  const counter = document.getElementById("coach-step-counter");
+  const titleEl = document.getElementById("coach-step-title");
+  const instructionEl = document.getElementById("coach-step-instruction");
+  const announceEl = document.getElementById("coach-announce");
+
+  if (!step) {
+    if (overlay) overlay.hidden = true;
+    if (titleEl) titleEl.textContent = "";
+    if (instructionEl) instructionEl.textContent = "";
+    if (announceEl) announceEl.textContent = "Guided coaching stopped.";
+    return;
+  }
+
+  const stepNum = Math.max(1, step.stepIndex + 1);
+  const total = Math.max(stepNum, step.totalSteps);
+  if (counter) counter.textContent = `Step ${stepNum} of ${total}`;
+  if (titleEl) titleEl.textContent = step.title;
+  if (instructionEl) instructionEl.textContent = step.instruction;
+  if (overlay) overlay.hidden = false;
+  if (announceEl) {
+    announceEl.textContent =
+      step.ariaAnnouncement ?? `Step ${stepNum} of ${total}: ${step.title}. ${step.instruction}`;
   }
 }

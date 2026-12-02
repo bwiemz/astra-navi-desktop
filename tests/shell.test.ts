@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -199,7 +199,9 @@ describe("runCommand", () => {
   it("runs in the given folder", async () => {
     const dir = await mkdtemp(join(tmpdir(), "aichan-shell-"));
     try {
-      expect((await runCommand("pwd", { cwd: dir, timeoutMs: 5000 })).output).toBe(dir);
+      const cmd = process.platform === "win32" ? "cd" : "pwd";
+      const expected = await realpath(dir);
+      expect((await runCommand(cmd, { cwd: dir, timeoutMs: 5000 })).output).toBe(expected);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -207,7 +209,8 @@ describe("runCommand", () => {
 
   it("stops a command that runs too long, children included", async () => {
     const started = Date.now();
-    const result = await runCommand("sleep 30 | sleep 30", { cwd: tmpdir(), timeoutMs: 300 });
+    const cmd = process.platform === "win32" ? "ping -n 30 127.0.0.1" : "sleep 30 | sleep 30";
+    const result = await runCommand(cmd, { cwd: tmpdir(), timeoutMs: 300 });
     expect(result.timedOut).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
   });
@@ -229,7 +232,8 @@ describe("runCommand", () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 200);
     const started = Date.now();
-    await runCommand("sleep 30", { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
+    const cmd = process.platform === "win32" ? "ping -n 30 127.0.0.1" : "sleep 30";
+    await runCommand(cmd, { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
     expect(Date.now() - started).toBeLessThan(5000);
   });
 });

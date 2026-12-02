@@ -1,9 +1,78 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { accessSync, constants, existsSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { AntiCheatBoundaryError, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+
+export interface LinuxHandsProbe {
+  hasPython: boolean;
+  hasScript: boolean;
+  nativeBin: string | null;
+  hasXdotool: boolean;
+  hasWtype: boolean;
+  forcePython?: boolean;
+  preferNative?: boolean;
+}
+
+/**
+ * Selects between `hands/hands.py` and the compiled `linux-hands` Rust binary.
+ * Because `linux-hands-native` currently stubs AT-SPI2 `controls`/`press`/`fill` and
+ * lacks `/dev/uinput` support (requiring `xdotool`/`wtype`), `hands.py` is preferred
+ * whenever `python3` and `hands.py` are present unless `ASTRA_NAVI_PREFER_NATIVE_HANDS=1`.
+ */
+export function selectLinuxHandsBackend(probe: LinuxHandsProbe): "python" | "native" {
+  if (probe.forcePython) return "python";
+  if (probe.preferNative && probe.nativeBin) return "native";
+  if (probe.hasScript && probe.hasPython) return "python";
+  if (probe.nativeBin) return "native";
+  return "python";
+}
+
+function commandOnPath(cmd: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!cmd) return false;
+  if (isAbsolute(cmd) || cmd.includes("/") || cmd.includes("\\")) {
+    try {
+      accessSync(cmd, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const pathVal = env["PATH"] ?? "";
+  for (const dir of pathVal.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, cmd);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return true;
+    } catch {
+      // keep searching
+    }
+  }
+  try {
+    execFileSync("which", [cmd], { stdio: "ignore", timeout: 1000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function probeLinuxHandsRuntime(
+  scriptPath: string,
+  python = "python3",
+  env: NodeJS.ProcessEnv = process.env,
+): LinuxHandsProbe {
+  return {
+    hasPython: commandOnPath(python, env),
+    hasScript: Boolean(scriptPath) && existsSync(scriptPath),
+    nativeBin: resolveNativeLinuxHandsBinary(dirname(scriptPath)),
+    hasXdotool: commandOnPath("xdotool", env),
+    hasWtype: commandOnPath("wtype", env),
+    forcePython: env["ASTRA_NAVI_FORCE_PYTHON_HANDS"] === "1",
+    preferNative: env["ASTRA_NAVI_PREFER_NATIVE_HANDS"] === "1",
+  };
+}
 
 /** Locates the compiled Rust `linux-hands` binary when built locally or bundled alongside `hands/`. */
 export function resolveNativeLinuxHandsBinary(
@@ -218,6 +287,8 @@ export class Hands {
   private switchOn = false;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
   private unsubAntiCheat: (() => void) | null = null;
+  private activeBackend: "python" | "native" | "custom" = "python";
+  private cachedProbe: LinuxHandsProbe | null = null;
 
   constructor(options: HandsOptions) {
     this.options = options;
@@ -253,20 +324,37 @@ export class Hands {
     return Boolean(process.env["AI_CHAN_REHEARSE_DESKTOP"]);
   }
 
+  private probeRuntime(): LinuxHandsProbe {
+    const python = this.options.python ?? "python3";
+    if (!this.cachedProbe) {
+      this.cachedProbe = probeLinuxHandsRuntime(this.options.script, python);
+    }
+    return this.cachedProbe;
+  }
+
   private ensure(): ChildProcessWithoutNullStreams {
     if (this.disposed) throw new Error("Her hands have been put away.");
     if (this.child) return this.child;
     const python = this.options.python ?? "python3";
-    const nativeBin =
-      !this.options.start && process.platform === "linux"
-        ? resolveNativeLinuxHandsBinary(dirname(this.options.script))
-        : null;
-    const child =
-      this.options.start?.(python, this.options.script) ??
-      (nativeBin
-        ? spawn(nativeBin, [], { stdio: ["pipe", "pipe", "pipe"] })
-        : // -I: the helper must not pick up modules from the current folder or the user's site.
-          spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] }));
+    let child: ChildProcessWithoutNullStreams;
+    if (this.options.start) {
+      this.activeBackend = "custom";
+      child = this.options.start(python, this.options.script);
+    } else if (process.platform === "linux") {
+      const probe = this.probeRuntime();
+      const selected = selectLinuxHandsBackend(probe);
+      if (selected === "native" && probe.nativeBin) {
+        this.activeBackend = "native";
+        child = spawn(probe.nativeBin, [], { stdio: ["pipe", "pipe", "pipe"] });
+      } else {
+        this.activeBackend = "python";
+        // -I: the helper must not pick up modules from the current folder or the user's site.
+        child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });
+      }
+    } else {
+      this.activeBackend = "python";
+      child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });
+    }
     this.child = child;
     const fail = (reason: string): void => {
       if (this.child !== child) return;
@@ -396,6 +484,22 @@ export class Hands {
         : { controls: true, controlsProblem: "", input: true };
     }
     const answer = await this.ask("hello", {}, 8000);
+    if (answer["backend"] === "linux-hands-native") {
+      const probe = this.probeRuntime();
+      const controlsImplemented = answer["controlsImplemented"] === true;
+      const controls = controlsImplemented && answer["controls"] === true;
+      const uinputSupported = answer["uinputSupported"] === true;
+      const input = answer["input"] === true && (uinputSupported || probe.hasXdotool || probe.hasWtype);
+      return {
+        controls,
+        controlsProblem: controls
+          ? typeof answer["controlsProblem"] === "string"
+            ? answer["controlsProblem"]
+            : ""
+          : "Native linux-hands binary does not yet implement AT-SPI2 controls; python3 + hands.py is required for control reading.",
+        input,
+      };
+    }
     return {
       controls: answer["controls"] === true,
       controlsProblem:
@@ -521,6 +625,9 @@ export class Hands {
   async rest(): Promise<void> {
     if (this.restTimer) clearTimeout(this.restTimer);
     this.restTimer = null;
+    if (this.options.adapter?.rest) {
+      await this.options.adapter.rest().catch(() => undefined);
+    }
     const child = this.child;
     if (!child) return;
     if (this.windowListener) {

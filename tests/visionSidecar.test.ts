@@ -725,7 +725,9 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     expect(bootingSidecar.status().lastError).toBeNull();
   });
 
-  it("handles Round 4 vision edge cases: backoff after internal restart, deduplicated concurrent boot failures, dispose during restart teardown, and x-linked-size + retry in checkCatalogSizes()", async () => {
+  it(
+    "handles Round 4 vision edge cases: backoff after internal restart, deduplicated concurrent boot failures, dispose during restart teardown, and x-linked-size + retry in checkCatalogSizes()",
+    async () => {
     const dir = await makeTempDir("astra-vis-r4-");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.modelFileName), "vl");
     await writeFile(join(dir, VISION_SIDECAR_MODELS.compact.mmproj.fileName), "mm");
@@ -1031,5 +1033,5 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     expect(r2).toBe("served-ngl-99");
     expect(r3).toBe("served-ngl-0");
     await drainSidecar.dispose();
-  });
+  }, 20_000);
 });

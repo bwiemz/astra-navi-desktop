@@ -63,6 +63,7 @@ const MAX_HTTP_BODY_BYTES = 512 * 1024;
 export function scrubSecretsForSync(text: string): string {
   return text
     .replace(/\bsk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}\b/g, "[redacted-secret]")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[redacted-secret]")
     .replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[redacted-secret]")
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted-aws-key]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}\b/gi, "Bearer [redacted-token]")
@@ -71,7 +72,7 @@ export function scrubSecretsForSync(text: string): string {
       /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["']?)[^\s"',}]{8,}(["']?)/gi,
       "$1[redacted-secret]$2",
     )
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted-key]");
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted-key]");
 }
 
 /** Generates an Ed25519 node signing identity for encrypted LAN P2P sync. */
@@ -129,6 +130,7 @@ export class PeerStateSyncEngine {
   private readonly sharedKey: Buffer;
   private readonly privateKeyPem: string;
   private readonly trustedPeers = new Map<string, string>();
+  private readonly revokedPeers = new Set<string>();
   private readonly records = new Map<string, SyncRecord>();
   private readonly seenEnvelopeNonces = new Map<string, number>();
   private readonly now: () => number;
@@ -151,7 +153,26 @@ export class PeerStateSyncEngine {
   }
 
   trustPeer(peerNodeId: string, publicKeyPem: string): void {
+    this.revokedPeers.delete(peerNodeId);
     this.trustedPeers.set(peerNodeId, publicKeyPem);
+  }
+
+  /** Revokes a previously trusted peer device and invalidates its cached envelope nonces. */
+  revokePeer(peerNodeId: string): boolean {
+    const clean = peerNodeId.trim();
+    if (!clean || clean === this.nodeId) return false;
+    const existed = this.trustedPeers.delete(clean);
+    this.revokedPeers.add(clean);
+    for (const nonceKey of this.seenEnvelopeNonces.keys()) {
+      if (nonceKey.startsWith(`${clean}:`)) {
+        this.seenEnvelopeNonces.delete(nonceKey);
+      }
+    }
+    return existed || this.revokedPeers.has(clean);
+  }
+
+  isPeerTrusted(peerNodeId: string): boolean {
+    return this.trustedPeers.has(peerNodeId) && !this.revokedPeers.has(peerNodeId);
   }
 
   put(key: string, namespace: string, value: unknown, updatedAtMs = this.now()): SyncRecord {
@@ -270,6 +291,14 @@ export class PeerStateSyncEngine {
   } {
     if (envelope.version !== 1) {
       return { ok: false, applied: 0, records: [], reason: "Unsupported sync envelope version." };
+    }
+    if (this.revokedPeers.has(envelope.senderNodeId)) {
+      return {
+        ok: false,
+        applied: 0,
+        records: [],
+        reason: `Sync peer "${envelope.senderNodeId}" has been revoked.`,
+      };
     }
     const peerPub = this.trustedPeers.get(envelope.senderNodeId);
     if (!peerPub) {

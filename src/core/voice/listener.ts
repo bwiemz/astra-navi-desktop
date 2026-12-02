@@ -4,6 +4,12 @@ import {
   type HouseholdIsolationManager,
   type HouseholdProfile,
 } from "../household.ts";
+import {
+  computeRms,
+  type BargeInController,
+  type BargeInEvent,
+  type NlmsEchoCanceller,
+} from "./aec.ts";
 import type { Qwen3AsrMultilingualClient } from "./experimentalMultilingualVoice.ts";
 
 const VAD_MODEL = "onnx-community/silero-vad";
@@ -266,6 +272,14 @@ export interface ListenerOptions {
    * voice-print locally and forwards the matched `HouseholdProfile` (or null) to `onUtterance`.
    */
   household?: HouseholdIsolationManager;
+  /** Optional software NLMS echo canceller applied while `guarded` (speaker playing) is active. */
+  aec?: NlmsEchoCanceller;
+  /** Supplies matching 16 kHz speaker playback reference frames for `aec`. */
+  getRefFrame?: (sampleCount: number) => Float32Array | null;
+  /** Optional sub-150ms barge-in controller evaluated per 32ms frame while speaking. */
+  bargeIn?: BargeInController;
+  /** Optional callback invoked when `bargeIn` triggers an interruption. */
+  onBargeIn?: (event: BargeInEvent) => void;
   onUtterance(text: string, sttMs?: number, speaker?: HouseholdProfile | null): void;
   onError(message: string): void;
 }
@@ -382,7 +396,13 @@ export class Listener {
 
     let offset = 0;
     for (; offset + FRAME <= joined.length; offset += FRAME) {
-      const frame = joined.slice(offset, offset + FRAME);
+      let frame: Float32Array = joined.slice(offset, offset + FRAME);
+      if (this.guarded && this.options.aec && this.options.getRefFrame) {
+        const ref = this.options.getRefFrame(frame.length);
+        if (ref && ref.length > 0) {
+          frame = this.options.aec.process(frame, ref);
+        }
+      }
       const result = await vad({
         input: new Tensor("float32", frame, [1, FRAME]),
         sr: this.sampleRateTensor,
@@ -396,6 +416,18 @@ export class Listener {
     this.leftover = joined.slice(offset);
   }
 
+  /** Evaluates one 32ms (512-sample) frame with an externally provided VAD probability (useful in tests/custom VADs). */
+  async evaluateScoredFrame(frame: Float32Array, speechProbability: number): Promise<void> {
+    let effective = frame;
+    if (this.guarded && this.options.aec && this.options.getRefFrame) {
+      const ref = this.options.getRefFrame(frame.length);
+      if (ref && ref.length > 0) {
+        effective = this.options.aec.process(frame, ref);
+      }
+    }
+    await this.onFrame(effective, speechProbability, this.epoch);
+  }
+
   private async onFrame(
     frame: Float32Array,
     speechProbability: number,
@@ -403,6 +435,32 @@ export class Listener {
   ): Promise<void> {
     const startAt = this.guarded ? 0.85 : 0.5;
     const stayAbove = this.guarded ? 0.6 : 0.35;
+
+    if (this.guarded && this.options.bargeIn?.speaking) {
+      const residualRms = computeRms(frame);
+      const bargeEvent = this.options.bargeIn.processFrame({
+        speechProbability,
+        residualRms,
+      });
+      if (bargeEvent !== null) {
+        if (!this.recording) {
+          this.recording = true;
+          this.utterance = [...this.preRoll, frame];
+          this.preRoll = [];
+          this.speechMs = FRAME_MS;
+          this.silenceMs = 0;
+        } else {
+          this.utterance.push(frame);
+          this.speechMs += FRAME_MS;
+          this.silenceMs = 0;
+        }
+        this.announcedStart = true;
+        this.options.onState("hearing");
+        this.options.onBargeIn?.(bargeEvent);
+        this.options.onSpeechStart();
+        return;
+      }
+    }
 
     if (!this.recording) {
       this.preRoll.push(frame);

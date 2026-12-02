@@ -713,14 +713,27 @@ export async function runAgentMigration(
   }
 
   // 2. MEMORY.md (+ optional Hermes `memories/*.md`)
+  // Deduplicate by filesystem device/inode (and lowercased realpath fallback) so
+  // case-insensitive APFS (macOS) and NTFS (Windows) do not double-import MEMORY.md and memory.md.
   const memoryFiles: string[] = [];
+  const seenMemoryFileKeys = new Set<string>();
+  const addMemoryFile = async (cand: string): Promise<void> => {
+    const info = await stat(cand, { bigint: true }).catch(() => null);
+    if (!info?.isFile()) return;
+    const key =
+      info.ino > 0n
+        ? `ino:${info.dev.toString()}:${info.ino.toString()}`
+        : `path:${cand.toLowerCase()}`;
+    if (seenMemoryFileKeys.has(key)) return;
+    seenMemoryFileKeys.add(key);
+    memoryFiles.push(cand);
+  };
   for (const cand of [
     join(sourceDir, "MEMORY.md"),
     join(sourceDir, "workspace", "MEMORY.md"),
     join(sourceDir, "memory.md"),
   ]) {
-    const info = await stat(cand).catch(() => null);
-    if (info?.isFile()) memoryFiles.push(cand);
+    await addMemoryFile(cand);
   }
   const memoriesSubdir = join(sourceDir, "memories");
   const memoriesSubInfo = await stat(memoriesSubdir).catch(() => null);
@@ -728,11 +741,11 @@ export async function runAgentMigration(
     const entries = await readdir(memoriesSubdir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (!entry.isSymbolicLink() && entry.isFile() && extname(entry.name).toLowerCase() === ".md") {
-        memoryFiles.push(join(memoriesSubdir, entry.name));
+        await addMemoryFile(join(memoriesSubdir, entry.name));
       }
     }
   }
-  for (const memFile of [...new Set(memoryFiles)]) {
+  for (const memFile of memoryFiles) {
     const rawMem = await readBoundedTextIfExists(memFile);
     if (rawMem === null) continue;
     discoveredFiles.push(memFile);

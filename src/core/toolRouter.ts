@@ -260,6 +260,17 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       "スマホを鳴らして",
     ],
   },
+  [TOOLS.borrowPhoneCamera]: {
+    words:
+      /\b(?:phone camera|borrow.*camera|scan (?:a )?document|qr code|2fa code|two[- ]factor)\b|スマホ.*カメラ|携帯.*カメラ|手机相机|扫二维码/i,
+    sayings: [
+      "borrow my phone camera to scan this document",
+      "use my phone camera for the QR code",
+      "take a photo with my phone camera",
+      "scan this 2FA code using my phone",
+    ],
+    with: [TOOLS.phone],
+  },
   [TOOLS.remote]: {
     words:
       /\b(?:server|servers|nas|proxmox|vm|vms|container|containers|docker|ssh|other machine|homelab|node|cluster|zfs|pool)\b|サーバー|服务器|虚拟机|容器/i,
@@ -502,6 +513,14 @@ function nearness(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+export interface CompiledWorkflowRouteDescriptor {
+  toolName: string;
+  name: string;
+  description: string;
+  sayings: readonly string[];
+  embeddings?: readonly Float32Array[];
+}
+
 export interface RouteOptions {
   /** Every tool she could be offered right now, by name. */
   available: readonly string[];
@@ -517,6 +536,8 @@ export interface RouteOptions {
   alwaysOfferMcpTools?: readonly string[];
   /** Optional set of `mcp:*` tools marked read-only so intra-server ranking prefers read-only tools for read requests. */
   readOnlyMcpTools?: ReadonlySet<string>;
+  /** Optional compiled skills / deterministic workflow descriptors routed selectively (never unconditional). */
+  compiledSkills?: readonly CompiledWorkflowRouteDescriptor[];
 }
 
 export interface Route {
@@ -541,6 +562,32 @@ export const NEAREST_FEW = 2;
 export const STANDS_OUT_AMONG_NEAREST = 1.0;
 /** However many stand out, no more than this are added by meaning. */
 export const MOST_BY_MEANING = 4;
+
+const MAX_ROUTED_WORKFLOW_TOOLS = 4;
+
+function isWorkflowToolName(tool: string): boolean {
+  return tool.startsWith("skill:") || tool.startsWith("workflow:");
+}
+
+function matchCompiledWorkflowTool(
+  rawLower: string,
+  msgTokens: ReadonlySet<string>,
+  descriptor: CompiledWorkflowRouteDescriptor,
+): boolean {
+  const slug = descriptor.toolName.replace(/^(?:skill|workflow):/, "").toLowerCase();
+  if (slug.length >= 3 && rawLower.includes(slug)) return true;
+  const nameLower = descriptor.name.trim().toLowerCase();
+  if (nameLower.length >= 3 && rawLower.includes(nameLower)) return true;
+  for (const saying of descriptor.sayings) {
+    const s = saying.trim().toLowerCase();
+    if (s.length >= 3 && rawLower.includes(s)) return true;
+    const sayingTokens = extractMatchTokens(s);
+    if (sayingTokens.size >= 2 && [...sayingTokens].every((t) => msgTokens.has(t))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export class ToolRouter {
   private readonly embedder: Embedder | null;
@@ -626,11 +673,14 @@ export class ToolRouter {
       }
     };
     const mcpTools: string[] = [];
-    // Built-in tools with no hints are offered unconditionally; external `mcp:*` tools
-    // are routed selectively by server/tool name & description so large servers never flood context.
+    const workflowTools: string[] = [];
+    // Built-in tools with no hints are offered unconditionally; external `mcp:*` and compiled
+    // `skill:*`/`workflow:*` tools are routed selectively so large registries never flood context.
     for (const tool of available) {
       if (tool.startsWith("mcp:")) {
         mcpTools.push(tool);
+      } else if (isWorkflowToolName(tool)) {
+        workflowTools.push(tool);
       } else if (!CORE_TOOLS.includes(tool) && HINTS[tool] === undefined) {
         add(tool, "no hints");
       }
@@ -642,6 +692,20 @@ export class ToolRouter {
     if (namesAMachine(text, options.machines ?? [])) add(TOOLS.remote, "names a machine");
     for (const tool of options.recent ?? []) add(tool, "used just now");
     for (const tool of options.alwaysOfferMcpTools ?? []) add(tool, "mcp always offer");
+    if (workflowTools.length > 0 && options.compiledSkills && message.trim().length > 0) {
+      const rawLower = message.toLowerCase();
+      const msgTokens = extractMatchTokens(message);
+      const workflowSet = new Set(workflowTools);
+      let addedWorkflows = 0;
+      for (const desc of options.compiledSkills) {
+        if (addedWorkflows >= MAX_ROUTED_WORKFLOW_TOOLS) break;
+        if (!workflowSet.has(desc.toolName)) continue;
+        if (matchCompiledWorkflowTool(rawLower, msgTokens, desc)) {
+          add(desc.toolName, "workflow exact");
+          addedWorkflows += 1;
+        }
+      }
+    }
     if (mcpTools.length > 0 && message.trim().length > 0) {
       // Deterministic MCP signals only (no generic word scoring): exact tool name or server ID
       // (>= 3 chars, word boundaries) against the current user message only. Within a matched
@@ -668,7 +732,13 @@ export class ToolRouter {
     }
     try {
       const known = await this.known();
-      if (this.embedder && (known.size > 0 || mcpTools.length > 0) && message.trim().length > 0) {
+      const hasWorkflowEmbeds =
+        workflowTools.length > 0 && Boolean(options.compiledSkills?.length);
+      if (
+        this.embedder &&
+        (known.size > 0 || mcpTools.length > 0 || hasWorkflowEmbeds) &&
+        message.trim().length > 0
+      ) {
         const [asked] = await this.embedder.embed([message.slice(0, 600)], "query");
         if (asked) {
           const allKnownScored = [...known.entries()].map(([tool, vectors]) => ({
@@ -690,6 +760,44 @@ export class ToolRouter {
                 add(tool, `meaning +${out.toFixed(1)}`);
               }
             });
+          }
+
+          if (hasWorkflowEmbeds && options.compiledSkills) {
+            const workflowSet = new Set(workflowTools);
+            const wfScored: { tool: string; score: number }[] = [];
+            for (const desc of options.compiledSkills) {
+              if (!workflowSet.has(desc.toolName)) continue;
+              const vectors =
+                desc.embeddings && desc.embeddings.length > 0
+                  ? desc.embeddings
+                  : desc.sayings.length > 0
+                    ? await this.embedder.embed(desc.sayings, "passage")
+                    : [];
+              if (vectors.length === 0) continue;
+              const score = Math.max(...vectors.map((vec) => nearness(asked, vec)));
+              wfScored.push({ tool: desc.toolName, score });
+            }
+            if (wfScored.length > 0) {
+              const baseline = [
+                ...allKnownScored.map((s) => s.score),
+                ...wfScored.map((s) => s.score),
+              ];
+              const wMean = baseline.reduce((sum, s) => sum + s, 0) / (baseline.length || 1);
+              const wSpread = Math.sqrt(
+                baseline.reduce((sum, s) => sum + (s - wMean) ** 2, 0) / (baseline.length || 1),
+              );
+              if (wSpread > 1e-6) {
+                let addedWf = 0;
+                for (const { tool, score } of wfScored.sort((a, b) => b.score - a.score)) {
+                  if (addedWf >= MAX_ROUTED_WORKFLOW_TOOLS) break;
+                  const z = (score - wMean) / wSpread;
+                  if (z >= STANDS_OUT) {
+                    add(tool, `workflow meaning +${z.toFixed(1)}`);
+                    addedWf += 1;
+                  }
+                }
+              }
+            }
           }
 
           // Semantic matching against external MCP tool descriptions using the same embedder,

@@ -1,9 +1,11 @@
 import { realpathSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import type { PolicyContext } from "./permissions.ts";
+import { fileURLToPath } from "node:url";
+import type { PolicyContext, RequestSummary } from "./permissions.ts";
+import { scrubCredentialTokens } from "./supportBundle.ts";
 
 /**
  * What makes a thing she might touch risky: a path where passwords, keys or sign-in
@@ -31,7 +33,7 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /(^|\/)\.env(\.[\w.-]+)?$/,
   /(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,
   /\.(pem|key|p12|pfx|kdbx)$/i,
-  /^\/etc\/(shadow|gshadow|sudoers)(\b|\.d\/)/,
+  /^\/(?:private\/)?etc\/(shadow|gshadow|sudoers|master\.passwd)(\b|\.d\/)/,
   // Nearly everything under /proc describes running programs, their environment included.
   /^\/proc\/(?!(?:cpuinfo|meminfo|version|uptime|loadavg|stat|mounts|partitions|swaps)$)/,
   // Shell and login files often hold `export TOKEN=...` lines.
@@ -53,36 +55,148 @@ export const SENSITIVE_REASON =
 export const BROAD_REASON =
   "This reaches across folders where passwords, keys or sign-in data are kept.";
 
-function canonicalSync(path: string): string {
-  if (!isAbsolute(path)) return path;
-  let current = path;
-  const tail: string[] = [];
-  for (;;) {
+export function safePercentDecode(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+const FILE_URI_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+export function decodeFileUriInput(raw: string): string {
+  const trimmed = raw.trim();
+  let candidate = trimmed;
+  if (!FILE_URI_PREFIX_RE.test(candidate)) {
+    if (!/^file%3a/i.test(candidate)) return raw;
+    candidate = safePercentDecode(candidate);
+    if (!FILE_URI_PREFIX_RE.test(candidate)) return raw;
+  }
+  let decodedPath: string;
+  const afterScheme = candidate.slice(5);
+  if (/^\/\/(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^\/\/(?:~|%7e)/i, "")}`;
+  } else if (/^(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
+  } else {
     try {
-      return join(realpathSync.native(current), ...tail);
+      decodedPath = fileURLToPath(candidate);
     } catch {
-      const parent = dirname(current);
-      if (parent === current) return path;
-      tail.unshift(basename(current));
-      current = parent;
+      try {
+        const parsed = new URL(candidate);
+        const host = safePercentDecode(parsed.hostname || "");
+        if (host === "~") {
+          const p = parsed.pathname === "/" && !/\/$/.test(candidate) ? "" : parsed.pathname;
+          decodedPath = `~${p}`;
+        } else {
+          decodedPath =
+            parsed.pathname || candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+        }
+      } catch {
+        decodedPath = candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+      }
     }
   }
+  let decoded = safePercentDecode(decodedPath);
+  const slashNorm = decoded.replace(/\\/g, "/");
+  if (/^\/+~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
+  } else if (/^~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm;
+  } else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
+  }
+  return decoded;
+}
+
+function canonicalSync(path: string): string {
+  const clean = decodeFileUriInput(path).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return clean;
+  let current = clean;
+  for (let pass = 0; pass < 64; pass += 1) {
+    let probe = current;
+    const tail: string[] = [];
+    let next: string;
+    for (;;) {
+      try {
+        next = join(realpathSync.native(probe), ...tail);
+        break;
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) {
+          next = resolve(current);
+          break;
+        }
+        tail.unshift(basename(probe));
+        probe = parent;
+      }
+    }
+    if (next === current) return next;
+    current = next;
+  }
+  return current;
 }
 
 function normalizeComparePath(path: string): string {
-  const canon = canonicalSync(path).split(sep).join("/").replace(/\/+$/, "") || "/";
+  const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
   return process.platform === "win32" ? canon.toLowerCase() : canon;
 }
 
 export function isSensitivePath(path: string): boolean {
-  const normalized = path.split(sep).join("/").replace(/^[a-zA-Z]:(?=\/)/, "");
-  return SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
+  const decoded = decodeFileUriInput(path);
+  const check = (candidate: string): boolean => {
+    let normalized = candidate
+      .replace(/\\/g, "/")
+      .replace(/^[a-zA-Z]:(?=\/)/, "")
+      .replace(/^\/+(?=~(?:\/|$))/, "");
+    if (process.platform !== "win32") {
+      normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+    }
+    return SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
+  };
+  if (check(path)) return true;
+  if (decoded !== path) {
+    if (check(decoded)) return true;
+    const winStripped = decoded.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
+    if (winStripped !== decoded && check(winStripped)) return true;
+  }
+  return false;
 }
 
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
 export function isPrivatePath(path: string, context: PolicyContext): boolean {
-  if (isSensitivePath(path)) return true;
-  const normalized = normalizeComparePath(path);
+  const decoded = decodeFileUriInput(path);
+  const slashNorm = decoded.replace(/\\/g, "/");
+  let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (
+    isSensitivePath(path) ||
+    (decoded !== path && isSensitivePath(decoded)) ||
+    (slashNorm !== decoded && isSensitivePath(slashNorm)) ||
+    (winStripped !== slashNorm && isSensitivePath(winStripped))
+  ) {
+    return true;
+  }
+  const expanded = expandHome(winStripped, context.home ?? homedir());
+  const normalized = normalizeComparePath(expanded);
   return (context.privateDirs ?? []).some((dir) => {
     const folder = normalizeComparePath(dir);
     return (
@@ -109,36 +223,80 @@ export function isBroadPath(path: string, home: string): boolean {
       `${homeDir}/.local/share`,
       `${homeDir}/.var`,
     ].includes(normalized) ||
-    ["/etc", "/proc", "/root", "/var", "/run", "/run/user"].includes(posixNorm)
+    ["/etc", "/private/etc", "/proc", "/root", "/var", "/private/var", "/run", "/run/user"].includes(
+      posixNorm,
+    )
   );
 }
 
+const DARWIN_ROOT_SYSTEM_SYMLINKS: Readonly<Record<string, string>> = {
+  "/var": "private/var",
+  "/tmp": "private/tmp",
+  "/etc": "private/etc",
+};
+
+/**
+ * True ONLY on macOS (`darwin`) for Apple's immutable SIP-protected root-level
+ * system symlinks (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`).
+ * Verifies the live `readlink` target so user-created symlinks anywhere else are never exempted.
+ */
+export async function isDarwinRootSystemSymlink(candidatePath: string): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
+  const expected = DARWIN_ROOT_SYSTEM_SYMLINKS[candidatePath];
+  if (!expected) return false;
+  const target = await readlink(candidatePath).catch(() => null);
+  return target === expected || target === `/${expected}`;
+}
+
 function expandHome(path: string, home: string): string {
-  if (path === "~") return home;
-  if (path.startsWith("~/")) return join(home, path.slice(2));
+  let norm = path.replace(/\\/g, "/").replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    norm = norm.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (norm === "~") return home;
+  if (norm.startsWith("~/")) {
+    return join(home, norm.slice(2));
+  }
   return path;
 }
 
 /** Resolves symlinks in the deepest part of the path that exists, so a link cannot dodge the rules. */
 export async function canonical(path: string): Promise<string> {
   let current = path;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(await realpath(current), ...tail);
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return path;
-      tail.unshift(basename(current));
-      current = parent;
+  for (let pass = 0; pass < 64; pass += 1) {
+    let probe = current;
+    const tail: string[] = [];
+    let next: string;
+    for (;;) {
+      try {
+        next = join(await realpath(probe), ...tail);
+        break;
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) {
+          next = resolve(current);
+          break;
+        }
+        tail.unshift(basename(probe));
+        probe = parent;
+      }
     }
+    if (next === current) return next;
+    current = next;
   }
+  return current;
 }
 
 export async function resolvePath(raw: string, context: PolicyContext): Promise<string> {
   const home = context.home ?? homedir();
-  const expanded = expandHome(raw, home);
-  return canonical(isAbsolute(expanded) ? expanded : resolve(context.workspace, expanded));
+  const decoded = decodeFileUriInput(raw);
+  const expanded = expandHome(decoded, home);
+  if (isAbsolute(expanded)) {
+    return canonical(expanded);
+  }
+  const resolvedWorkspace = await canonical(resolve(context.workspace));
+  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+  return canonical(`${base}/${expanded}`);
 }
 
 export function isInside(path: string, folder: string): boolean {
@@ -178,9 +336,6 @@ export function hasShellExpansion(command: string): boolean {
 }
 
 const GLOB_CHARACTERS = /[*?[\]{}$`]/;
-/** Commands that print the environment, which can hold access tokens. */
-const ENVIRONMENT_DUMP =
-  /(^|[\s;&|(])(printenv|env|set|export\s+-p|declare\s+-[a-zA-Z]*[px])\s*($|[;&|)>])/;
 /** Commands that read or copy file contents, possibly a whole tree of them. */
 const READS_WIDELY =
   /(^|[\s;&|(])(grep|egrep|fgrep|rg|ag|ack|tar|zip|7z|cp|rsync|scp|cat|head|tail|strings|xxd|base64)(\s|$)/;
@@ -191,6 +346,18 @@ export type PermissionRiskLevel = "read-only" | "modify" | "high-impact";
 
 const HIGH_IMPACT_COMMAND_PATTERN =
   /\b(rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b/i;
+const SHELL_HIGH_IMPACT_PATTERN =
+  /(?:^|[;&|\n]\s*)(?:rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b/i;
+const GIT_GLOBAL_OPTS =
+  "(?:\\s+(?:-[Cc](?:\\s+\\S+|\\S+)|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)|-[pP]))*";
+const GIT_DESTRUCTIVE_SOURCE = `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n;|&]*(?:--force(?:-with-lease)?|\\s-f(?:\\s|$))|reset\\s+--hard\\b|clean\\b[^\\n;|&]*-[a-zA-Z]*f)`;
+const GIT_DESTRUCTIVE_RE = new RegExp(GIT_DESTRUCTIVE_SOURCE, "i");
+const GIT_BLAST_RE = new RegExp(
+  `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n]*(?:--force(?:-with-lease)?|\\s-f\\b)|reset\\s+--hard|clean\\b)`,
+  "i",
+);
+const FIND_DESTRUCTIVE_RE =
+  /(?:^|[\s;&|(])find\b[^\n;|&]*(?:\s-delete\b|\s-(?:exec|execdir|ok|okdir)\s+(?:[^\s;|&]*\/)?(?:rm|rmdir|mv|shred|truncate|dd)\b)/i;
 
 /** Classifies a permission approval prompt into Read-Only, Modify, or High-Impact. */
 export function classifyApprovalRisk(input: {
@@ -201,6 +368,15 @@ export function classifyApprovalRisk(input: {
   title?: string;
   detail?: string;
 }): PermissionRiskLevel {
+  const isShellTool = input.toolName === "run_command" || input.toolName === "start_mission";
+  const detailHighImpact = isShellTool
+    ? normalizeShellForPreview(input.detail ?? "").some(
+        (v) =>
+          SHELL_HIGH_IMPACT_PATTERN.test(v) ||
+          FIND_DESTRUCTIVE_RE.test(v) ||
+          GIT_DESTRUCTIVE_RE.test(v),
+      )
+    : HIGH_IMPACT_COMMAND_PATTERN.test(input.detail ?? "");
   if (
     input.sensitive ||
     input.commandRisk === "sensitive" ||
@@ -209,7 +385,7 @@ export function classifyApprovalRisk(input: {
     input.toolName === "tidy_storage" ||
     input.toolName === "plan_mission" ||
     (input.toolName === "remote" && input.changesSomething) ||
-    HIGH_IMPACT_COMMAND_PATTERN.test(input.detail ?? "")
+    detailHighImpact
   ) {
     return "high-impact";
   }
@@ -228,6 +404,21 @@ export function classifyApprovalRisk(input: {
  *   text does not say what it will touch.
  * - "plain": every path in it is spelled out and none is private.
  */
+function isEnvironmentDumpTokens(tokens: readonly ShellToken[]): boolean {
+  if (tokens.length === 0) return false;
+  const verb = (tokens[0]?.value ?? "").replace(/^.*[/\\]/, "").toLowerCase();
+  if (verb === "printenv") return true;
+  if (verb === "env") {
+    return !tokens
+      .slice(1)
+      .some((t) => t.value !== "" && !t.value.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t.value));
+  }
+  if (verb === "set") return tokens.length === 1;
+  if (verb === "export") return tokens[1]?.value === "-p";
+  if (verb === "declare") return /^-[a-zA-Z]*[px]/.test(tokens[1]?.value ?? "");
+  return false;
+}
+
 export async function classifyCommand(
   command: string,
   context: PolicyContext,
@@ -237,7 +428,10 @@ export async function classifyCommand(
   const dequoted = command.replace(/["']/g, "");
   const unquoted = dequoted.replace(/\\/g, "");
   const variants = unquoted === dequoted ? [unquoted] : [unquoted, dequoted];
-  if (variants.some((variant) => ENVIRONMENT_DUMP.test(variant))) return "sensitive";
+  const unwrappedTokenLists = extractUnwrappedTokenLists(command);
+  if (unwrappedTokenLists.some((tl) => isEnvironmentDumpTokens(tl))) {
+    return "sensitive";
+  }
 
   /**
    * Where a word points if it is a file name. Commands run inside the assistant's own
@@ -262,30 +456,49 @@ export async function classifyCommand(
       if (/^~[^/]/.test(word)) otherAccount = true;
     }
   }
+  for (const tokenList of unwrappedTokenLists) {
+    for (const tok of tokenList) {
+      if (!tok.value) continue;
+      if (isPrivatePath(expandHome(tok.value, home), context)) return "sensitive";
+      const path = await target(tok.value);
+      if (path !== null && isPrivatePath(path, context)) return "sensitive";
+      if (/^~[^/]/.test(tok.value)) otherAccount = true;
+    }
+  }
+
+  const checkRecursiveWords = async (words: readonly string[]): Promise<boolean> => {
+    const rawName = words[0] ?? "";
+    const name = rawName.replace(/^.*[/\\]/, "");
+    // A search through a whole folder reads files nobody named: `.env`, keys, anything in
+    // there. Outside her own folder that is the user's call.
+    const recursive =
+      /^(?:rg|ag|ack)$/.test(name) ||
+      (/^(?:e|f)?grep$/.test(name) &&
+        words.some(
+          (word) => /^-[a-zA-Z]*[rR]/.test(word) || /^--(?:dereference-)?recursive$/.test(word),
+        ));
+    for (const word of words.slice(1)) {
+      const path = await target(word);
+      if (path === null) continue;
+      // A search pattern resolves to a name inside her folder and so passes; only a real
+      // path leading somewhere else trips this.
+      if (recursive && !isInside(path, workspace)) return true;
+      // Device files never end (`/dev/zero`) or are not text; reading one is not a look-only act.
+      const posixDevice = path.split(sep).join("/").replace(/^[a-zA-Z]:(?=\/)/, "");
+      if (posixDevice.startsWith("/dev/") && posixDevice !== "/dev/null") deviceFile = true;
+    }
+    return false;
+  };
 
   for (const text of variants) {
     for (const segment of text.split(/\|\||&&|[|;\n]/)) {
       const words = segment.split(/[\s<>()=,]+/).filter(Boolean);
-      const name = words[0] ?? "";
-      // A search through a whole folder reads files nobody named: `.env`, keys, anything in
-      // there. Outside her own folder that is the user's call.
-      const recursive =
-        /^(?:rg|ag|ack)$/.test(name) ||
-        (/^(?:e|f)?grep$/.test(name) &&
-          words.some(
-            (word) => /^-[a-zA-Z]*[rR]/.test(word) || /^--(?:dereference-)?recursive$/.test(word),
-          ));
-      for (const word of words.slice(1)) {
-        const path = await target(word);
-        if (path === null) continue;
-        // A search pattern resolves to a name inside her folder and so passes; only a real
-        // path leading somewhere else trips this.
-        if (recursive && !isInside(path, workspace)) return "broad";
-        // Device files never end (`/dev/zero`) or are not text; reading one is not a look-only act.
-        const posixDevice = path.split(sep).join("/").replace(/^[a-zA-Z]:(?=\/)/, "");
-        if (posixDevice.startsWith("/dev/") && posixDevice !== "/dev/null") deviceFile = true;
-      }
+      if (await checkRecursiveWords(words)) return "broad";
     }
+  }
+  for (const tokenList of unwrappedTokenLists) {
+    const words = tokenList.map((t) => t.value).filter(Boolean);
+    if (await checkRecursiveWords(words)) return "broad";
   }
 
   // Judged one command at a time, so `df -h / | tail -1` is not mistaken for reading all of `/`.
@@ -297,6 +510,15 @@ export async function classifyCommand(
         const path = await target(word);
         if (path !== null && isBroadPath(path, home)) return "broad";
       }
+    }
+  }
+  for (const tokenList of unwrappedTokenLists) {
+    const rendered = renderNormalizedTokens(tokenList);
+    if (!READS_WIDELY.test(rendered)) continue;
+    for (const tok of tokenList.slice(1)) {
+      if (!tok.value) continue;
+      const path = await target(tok.value);
+      if (path !== null && isBroadPath(path, home)) return "broad";
     }
   }
   return otherAccount || deviceFile || hasShellExpansion(command) ? "opaque" : "plain";
@@ -440,6 +662,16 @@ const SENSITIVE_HINT_RE =
 const PRIVATE_FILE_HINT_RE =
   /(^|\/)(?:vault|secrets?|private|credentials?|keys?|wallets?|passwords?|diary|\.env)(\/|\.|$)/i;
 
+function normalizeToolNameForMatching(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2");
+}
+
+function normalizeToolSegmentsForMatching(name: string): string {
+  return normalizeToolNameForMatching(name).replace(/[:.]/g, "_");
+}
+
 function readInputString(input: unknown, key: string): string {
   if (typeof input !== "object" || input === null) return "";
   const val = (input as Record<string, unknown>)[key];
@@ -483,20 +715,34 @@ export function classifyToolSequenceRole(
 
   if (toolName === "run_command" || toolName === "start_mission") {
     const command = readInputString(input, "command");
-    if (EGRESS_COMMAND_RE.test(command) || EGRESS_INLINE_NET_RE.test(command)) {
+    const unwrappedVariants = normalizeShellForPreview(command);
+    const unwrappedTokens = extractUnwrappedTokenLists(command).flat();
+    if (
+      EGRESS_COMMAND_RE.test(command) ||
+      EGRESS_INLINE_NET_RE.test(command) ||
+      unwrappedVariants.some(
+        (v) => EGRESS_COMMAND_RE.test(v) || EGRESS_INLINE_NET_RE.test(v),
+      )
+    ) {
       return { role: "exfil_egress", sensitive: true, target: command.slice(0, 120) };
     }
     const dequoted = command.replace(/["'\\]/g, "");
     const tokens = dequoted.split(/[\s;|&<>()=,]+/).filter(Boolean);
+    const unwrappedLists = extractUnwrappedTokenLists(command);
+    const tokenValues = [...tokens, ...unwrappedTokens.map((t) => t.value).filter(Boolean)];
     const touchesSensitive =
-      ENVIRONMENT_DUMP.test(dequoted) ||
-      tokens.some(
+      unwrappedLists.some((tl) => isEnvironmentDumpTokens(tl)) ||
+      tokenValues.some(
         (tok) =>
           isSensitivePath(tok) ||
           (ctx ? isPrivatePath(tok, ctx) : false) ||
           PRIVATE_FILE_HINT_RE.test(tok),
       );
-    if (touchesSensitive || READS_WIDELY.test(dequoted)) {
+    if (
+      touchesSensitive ||
+      READS_WIDELY.test(dequoted) ||
+      unwrappedVariants.some((v) => READS_WIDELY.test(v))
+    ) {
       return { role: "private_read", sensitive: touchesSensitive, target: command.slice(0, 120) };
     }
     return { role: "neutral", sensitive: false };
@@ -551,15 +797,27 @@ export function classifyToolSequenceRole(
   }
 
   if (toolName.startsWith("plugin:")) {
-    const short = toolName.slice("plugin:".length);
-    if (/^vault\b|\bvault\b/i.test(short)) {
-      return { role: "private_read", sensitive: true, target: short };
+    const rest = toolName.slice("plugin:".length);
+    const colonIdx = rest.indexOf(":");
+    const sepIdx = colonIdx >= 0 ? colonIdx : rest.indexOf(".");
+    const pluginId = sepIdx >= 0 ? rest.slice(0, sepIdx) : "";
+    const short = sepIdx >= 0 ? rest.slice(sepIdx + 1) : rest;
+    const shortNorm = normalizeToolSegmentsForMatching(short);
+    const pluginNorm = pluginId ? normalizeToolSegmentsForMatching(pluginId) : "";
+    if (MCP_EXFIL_NAME_RE.test(shortNorm)) {
+      return { role: "exfil_egress", sensitive: true, target: rest };
     }
-    if (MCP_EXFIL_NAME_RE.test(short)) {
-      return { role: "exfil_egress", sensitive: true, target: short };
+    if (/^vault\b|\bvault\b/i.test(rest)) {
+      return { role: "private_read", sensitive: true, target: rest };
     }
-    if (MCP_PRIVATE_READ_NAME_RE.test(short)) {
-      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(short), target: short };
+    if (MCP_PRIVATE_READ_NAME_RE.test(shortNorm)) {
+      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
+    }
+    if (pluginNorm && MCP_EXFIL_NAME_RE.test(pluginNorm)) {
+      return { role: "exfil_egress", sensitive: true, target: rest };
+    }
+    if (pluginNorm && MCP_PRIVATE_READ_NAME_RE.test(pluginNorm)) {
+      return { role: "private_read", sensitive: SENSITIVE_HINT_RE.test(rest), target: rest };
     }
     return { role: "neutral", sensitive: false };
   }
@@ -568,14 +826,15 @@ export function classifyToolSequenceRole(
     const rest = toolName.slice("mcp:".length);
     const dot = rest.lastIndexOf(".");
     const short = dot >= 0 ? rest.slice(dot + 1) : rest;
+    const shortNorm = normalizeToolNameForMatching(short);
     const ann = options.mcpAnnotations;
-    if (ann?.openWorldHint === true || MCP_EXFIL_NAME_RE.test(short)) {
+    if (ann?.openWorldHint === true || MCP_EXFIL_NAME_RE.test(shortNorm)) {
       return { role: "exfil_egress", sensitive: true, target: rest };
     }
     if (ann?.readOnlyHint === false || ann?.destructiveHint === true) {
       return { role: "exfil_egress", sensitive: ann?.destructiveHint === true, target: rest };
     }
-    if (ann?.readOnlyHint === true || MCP_PRIVATE_READ_NAME_RE.test(short)) {
+    if (ann?.readOnlyHint === true || MCP_PRIVATE_READ_NAME_RE.test(shortNorm)) {
       return {
         role: "private_read",
         sensitive: SENSITIVE_HINT_RE.test(rest),
@@ -781,4 +1040,1934 @@ export function sanitizeVisualText(raw: string, maxChars = 5000): string {
     cleaned = next;
   }
   return cleaned.length > safeMax ? cleaned.slice(0, safeMax) : cleaned;
+}
+
+// ---------- unified irreversible action confirmation previews (F6.4) ----------
+
+export type ActionPreviewType =
+  | "shell_destructive"
+  | "outbound_send"
+  | "payment"
+  | "delete"
+  | "public_post"
+  | "file_write"
+  | "remote_action"
+  | "mcp_action"
+  | "other";
+
+export type ActionBlastRadius =
+  | "single_item"
+  | "directory"
+  | "workspace"
+  | "external_recipients"
+  | "system_wide";
+
+export interface ActionPreview {
+  irreversible: boolean;
+  actionType: ActionPreviewType;
+  targets: string[];
+  summary: string;
+  blastRadius: ActionBlastRadius;
+  previewPayload: Record<string, unknown>;
+}
+
+interface ShellToken {
+  value: string;
+  wasQuoted: boolean;
+}
+
+type WrapperPositionalDecision = "consume" | "consume_and_done" | "skip_cmd" | "done";
+
+interface WrapperSpec {
+  shortBool: string;
+  shortVal: string;
+  shortOptVal?: string;
+  shortSplit?: string;
+  shortScript?: string;
+  longBool: readonly string[];
+  longVal: readonly string[];
+  longOptVal?: readonly string[];
+  longSplit?: readonly string[];
+  longScript?: readonly string[];
+  allowsEnvAssignments?: boolean;
+  allowsBareDash?: boolean;
+  allowsNumericNice?: boolean;
+  doubleDashEndsWrapper?: boolean;
+  positionalBeforeCmd?: (
+    seenFlags: ReadonlySet<string>,
+    nextTok: string,
+    afterTok: string | undefined,
+  ) => WrapperPositionalDecision;
+  joinRemainingAsShellScript?: (
+    seenFlags: ReadonlySet<string>,
+    remaining?: readonly ShellToken[],
+  ) => boolean;
+}
+
+const GNU_TIMEOUT_DURATION_RE =
+  /^(?:[+-]?inf(?:inity)?[smhd]?|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?[smhd]?|[+-]?0x(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)(?:p[+-]?\d+)?[smhd]?)$/i;
+
+const WRAPPER_SPECS: ReadonlyMap<string, WrapperSpec> = new Map<string, WrapperSpec>([
+  [
+    "command",
+    {
+      shortBool: "pvV",
+      shortVal: "",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "builtin",
+    {
+      shortBool: "",
+      shortVal: "",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "exec",
+    {
+      shortBool: "cl",
+      shortVal: "a",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "nohup",
+    {
+      shortBool: "",
+      shortVal: "",
+      longBool: ["--help", "--version"],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "env",
+    {
+      shortBool: "i0v",
+      shortVal: "uaC",
+      shortSplit: "S",
+      longBool: ["--ignore-environment", "--null", "--debug", "--help", "--version"],
+      longVal: ["--unset", "--argv0", "--chdir", "--env0-from"],
+      longOptVal: ["--block-signal", "--default-signal", "--ignore-signal"],
+      longSplit: ["--split-string"],
+      allowsEnvAssignments: true,
+      allowsBareDash: true,
+      doubleDashEndsWrapper: false,
+    },
+  ],
+  [
+    "timeout",
+    {
+      shortBool: "v",
+      shortVal: "ks",
+      longBool: ["--preserve-status", "--foreground", "--verbose", "--help", "--version"],
+      longVal: ["--kill-after", "--signal"],
+      doubleDashEndsWrapper: false,
+      positionalBeforeCmd: (_seen, nextTok) =>
+        GNU_TIMEOUT_DURATION_RE.test(nextTok.trim()) ? "consume_and_done" : "done",
+    },
+  ],
+  [
+    "nice",
+    {
+      shortBool: "",
+      shortVal: "n",
+      longBool: ["--help", "--version"],
+      longVal: ["--adjustment"],
+      allowsNumericNice: true,
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "ionice",
+    {
+      shortBool: "t",
+      shortVal: "cnpPu",
+      longBool: ["--ignore", "--help", "--version"],
+      longVal: ["--class", "--classdata", "--pid", "--pgid", "--uid"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "stdbuf",
+    {
+      shortBool: "",
+      shortVal: "ioe",
+      longBool: ["--help", "--version"],
+      longVal: ["--input", "--output", "--error"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "sudo",
+    {
+      shortBool: "AbBEHiNnPSVvklsK",
+      shortVal: "ugphCDRTUrt",
+      longBool: [
+        "--askpass",
+        "--background",
+        "--bell",
+        "--non-interactive",
+        "--no-update",
+        "--set-home",
+        "--preserve-groups",
+        "--stdin",
+        "--login",
+        "--shell",
+        "--validate",
+        "--list",
+        "--remove-timestamp",
+        "--reset-timestamp",
+        "--version",
+        "--help",
+        "--edit",
+      ],
+      longVal: [
+        "--user",
+        "--group",
+        "--host",
+        "--prompt",
+        "--close-from",
+        "--chdir",
+        "--chroot",
+        "--command-timeout",
+        "--other-user",
+        "--role",
+        "--type",
+      ],
+      longOptVal: ["--preserve-env"],
+      allowsEnvAssignments: true,
+      doubleDashEndsWrapper: true,
+      joinRemainingAsShellScript: (seen, remaining) =>
+        (seen.has("-s") || seen.has("--shell") || seen.has("-i") || seen.has("--login")) &&
+        Boolean(remaining && remaining.length > 0),
+    },
+  ],
+  [
+    "doas",
+    {
+      shortBool: "Lns",
+      shortVal: "uCa",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "pkexec",
+    {
+      shortBool: "",
+      shortVal: "",
+      longBool: ["--disable-internal-agent", "--keep-cwd", "--help", "--version"],
+      longVal: ["--user"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "setsid",
+    {
+      shortBool: "cfwhV",
+      shortVal: "",
+      longBool: ["--ctty", "--fork", "--wait", "--help", "--version"],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "time",
+    {
+      shortBool: "pvaqVh",
+      shortVal: "fo",
+      longBool: ["--portability", "--verbose", "--append", "--quiet", "--version", "--help"],
+      longVal: ["--format", "--output"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "taskset",
+    {
+      shortBool: "apchV",
+      shortVal: "",
+      longBool: ["--all-tasks", "--pid", "--cpu-list", "--help", "--version"],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: (seen) =>
+        seen.has("-p") || seen.has("--pid") ? "skip_cmd" : "consume_and_done",
+    },
+  ],
+  [
+    "chrt",
+    {
+      shortBool: "bdefiorRamphvV",
+      shortVal: "TPD",
+      longBool: [
+        "--batch",
+        "--deadline",
+        "--ext",
+        "--fifo",
+        "--idle",
+        "--other",
+        "--rr",
+        "--reset-on-fork",
+        "--all-tasks",
+        "--max",
+        "--pid",
+        "--verbose",
+        "--help",
+        "--version",
+      ],
+      longVal: ["--sched-runtime", "--sched-period", "--sched-deadline"],
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: (seen, nextTok) => {
+        if (seen.has("-p") || seen.has("--pid")) return "skip_cmd";
+        return /^[+-]?\d+$/.test(nextTok) ? "consume_and_done" : "done";
+      },
+    },
+  ],
+  [
+    "flock",
+    {
+      shortBool: "sxunoFhV",
+      shortVal: "wE",
+      shortScript: "c",
+      longBool: [
+        "--shared",
+        "--exclusive",
+        "--unlock",
+        "--nb",
+        "--nonblocking",
+        "--close",
+        "--no-fork",
+        "--fcntl",
+        "--verbose",
+        "--help",
+        "--version",
+      ],
+      longVal: ["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"],
+      longScript: ["--command"],
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: (_seen, _nextTok, afterTok) => {
+        if (
+          afterTok &&
+          (afterTok === "-c" ||
+            afterTok.startsWith("-c") ||
+            afterTok === "--command" ||
+            afterTok.startsWith("--command="))
+        ) {
+          return "consume";
+        }
+        return "consume_and_done";
+      },
+    },
+  ],
+  [
+    "unshare",
+    {
+      shortBool: "frchV",
+      shortVal: "lRwSG",
+      shortOptVal: "muinpUCT",
+      longBool: [
+        "--fork",
+        "--map-root-user",
+        "--map-current-user",
+        "--map-auto",
+        "--keep-caps",
+        "--help",
+        "--version",
+      ],
+      longVal: [
+        "--load-interp",
+        "--root",
+        "--wd",
+        "--setuid",
+        "--setgid",
+        "--propagation",
+        "--map-user",
+        "--map-group",
+        "--map-users",
+        "--map-groups",
+        "--owner",
+        "--setgroups",
+        "--monotonic",
+        "--boottime",
+      ],
+      longOptVal: [
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--mount-proc",
+        "--mount-binfmt",
+        "--kill-child",
+      ],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "nsenter",
+    {
+      shortBool: "aeFchV",
+      shortVal: "tNW",
+      shortOptVal: "muinpCUTSGrw",
+      longBool: [
+        "--all",
+        "--user-parent",
+        "--preserve-credentials",
+        "--keep-caps",
+        "--env",
+        "--no-fork",
+        "--join-cgroup",
+        "--follow-context",
+        "--help",
+        "--version",
+      ],
+      longVal: ["--target", "--net-socket", "--wdns"],
+      longOptVal: [
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--cgroup",
+        "--user",
+        "--time",
+        "--setuid",
+        "--setgid",
+        "--root",
+        "--wd",
+      ],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "chroot",
+    {
+      shortBool: "",
+      shortVal: "",
+      longBool: ["--skip-chdir", "--help", "--version"],
+      longVal: ["--groups", "--userspec"],
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: () => "consume_and_done",
+    },
+  ],
+  [
+    "runuser",
+    {
+      shortBool: "mplfPThV",
+      shortVal: "uwgGs",
+      shortScript: "c",
+      longBool: ["--login", "--preserve-environment", "--fast", "--pty", "--no-pty", "--help", "--version"],
+      longVal: ["--user", "--whitelist-environment", "--group", "--supp-group", "--shell"],
+      longScript: ["--command", "--session-command"],
+      allowsBareDash: true,
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: (seen, _nextTok, afterTok) => {
+        if (seen.has("-u") || seen.has("--user")) return "done";
+        if (
+          afterTok &&
+          (afterTok === "-c" ||
+            afterTok.startsWith("-c") ||
+            afterTok === "--command" ||
+            afterTok.startsWith("--command=") ||
+            afterTok === "--session-command" ||
+            afterTok.startsWith("--session-command="))
+        ) {
+          return "consume";
+        }
+        return "consume_and_done";
+      },
+    },
+  ],
+  [
+    "su",
+    {
+      shortBool: "mplfPThV",
+      shortVal: "gGs",
+      shortScript: "c",
+      longBool: ["--login", "--preserve-environment", "--fast", "--pty", "--no-pty", "--help", "--version"],
+      longVal: ["--group", "--supp-group", "--shell"],
+      longScript: ["--command", "--session-command"],
+      allowsBareDash: true,
+      doubleDashEndsWrapper: true,
+      positionalBeforeCmd: (_seen, _nextTok, afterTok) => {
+        if (
+          afterTok &&
+          (afterTok === "-c" ||
+            afterTok.startsWith("-c") ||
+            afterTok === "--command" ||
+            afterTok.startsWith("--command=") ||
+            afterTok === "--session-command" ||
+            afterTok.startsWith("--session-command="))
+        ) {
+          return "consume";
+        }
+        return "consume_and_done";
+      },
+    },
+  ],
+  [
+    "script",
+    {
+      shortBool: "aefqhV",
+      shortVal: "IOBTmEo",
+      shortOptVal: "t",
+      shortScript: "c",
+      longBool: ["--append", "--return", "--force", "--quiet", "--help", "--version"],
+      longVal: [
+        "--log-in",
+        "--log-out",
+        "--log-io",
+        "--log-timing",
+        "--echo",
+        "--output-limit",
+      ],
+      longOptVal: ["--timing"],
+      longScript: ["--command"],
+      doubleDashEndsWrapper: false,
+      positionalBeforeCmd: (_seen, _nextTok, afterTok) => {
+        if (
+          afterTok &&
+          (afterTok === "--" ||
+            afterTok === "-c" ||
+            afterTok.startsWith("-c") ||
+            afterTok === "--command" ||
+            afterTok.startsWith("--command="))
+        ) {
+          return "consume";
+        }
+        return "skip_cmd";
+      },
+    },
+  ],
+  [
+    "watch",
+    {
+      shortBool: "bcCefgprtwhvx",
+      shortVal: "qns",
+      shortOptVal: "d",
+      longBool: [
+        "--beep",
+        "--color",
+        "--no-color",
+        "--errexit",
+        "--chgexit",
+        "--no-rerun",
+        "--precise",
+        "--no-title",
+        "--no-wrap",
+        "--exec",
+        "--help",
+        "--version",
+      ],
+      longVal: ["--equexit", "--interval", "--shotsdir"],
+      longOptVal: ["--differences"],
+      doubleDashEndsWrapper: true,
+      joinRemainingAsShellScript: (seen) => !seen.has("-x") && !seen.has("--exec"),
+    },
+  ],
+  [
+    "strace",
+    {
+      shortBool: "CdDfhiIkKqQrRtTvVwxXyYzZ",
+      shortVal: "aAbDeEoOpPsSuUX",
+      longBool: [
+        "--decode-fds",
+        "--detach-on",
+        "--follow-forks",
+        "--help",
+        "--version",
+        "--no-abbrev",
+        "--quiet",
+        "--relative-timestamps",
+        "--summary-only",
+        "--syscall-times",
+        "--verbose",
+      ],
+      longVal: [
+        "--attach",
+        "--columns",
+        "--decode-pids",
+        "--env",
+        "--eval",
+        "--output",
+        "--output-separately",
+        "--pid",
+        "--read",
+        "--seccomp-bpf",
+        "--signal",
+        "--stack-traces",
+        "--status",
+        "--string-limit",
+        "--strings-in-hex",
+        "--successful-only",
+        "--summary",
+        "--trace",
+        "--trace-path",
+        "--user",
+        "--write",
+      ],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "ltrace",
+    {
+      shortBool: "aCbdfhiLrStTVw",
+      shortVal: "eEFlnopsux",
+      longBool: [
+        "--align",
+        "--demangle",
+        "--debug",
+        "--help",
+        "--no-signals",
+        "--relative-timestamps",
+        "--summary",
+        "--syscalls",
+        "--version",
+      ],
+      longVal: [
+        "--config",
+        "--env",
+        "--filter",
+        "--indent",
+        "--library",
+        "--output",
+        "--pid",
+        "--user",
+      ],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "busybox",
+    {
+      shortBool: "",
+      shortVal: "",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "xargs",
+    {
+      shortBool: "0oprtx",
+      shortVal: "aEdILnPs",
+      longBool: [
+        "--null",
+        "--no-run-if-empty",
+        "--interactive",
+        "--verbose",
+        "--exit",
+        "--show-limits",
+        "--help",
+        "--version",
+      ],
+      longVal: [
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-lines",
+        "--max-procs",
+        "--max-chars",
+        "--process-slot-var",
+      ],
+      longOptVal: ["--eof", "--replace"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "eatmydata",
+    {
+      shortBool: "h",
+      shortVal: "",
+      longBool: ["--help"],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "proxychains",
+    {
+      shortBool: "q",
+      shortVal: "f",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "proxychains4",
+    {
+      shortBool: "q",
+      shortVal: "f",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "torsocks",
+    {
+      shortBool: "idh",
+      shortVal: "aPu",
+      longBool: ["--isolate", "--debug", "--help", "--version", "--shell"],
+      longVal: ["--address", "--port", "--user", "--pass", "--config"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "tsocks",
+    {
+      shortBool: "h",
+      shortVal: "",
+      longBool: [],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "fakeroot",
+    {
+      shortBool: "uhv",
+      shortVal: "lsi",
+      longBool: ["--unknown-is-real", "--help", "--version"],
+      longVal: ["--lib", "--faked", "--save-file", "--load-file"],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+  [
+    "authbind",
+    {
+      shortBool: "h",
+      shortVal: "",
+      longBool: ["--deep"],
+      longVal: [],
+      doubleDashEndsWrapper: true,
+    },
+  ],
+]);
+
+const SHELL_INTERPRETER_CMDS = new Set([
+  "sh",
+  "bash",
+  "dash",
+  "ash",
+  "zsh",
+  "ksh",
+  "mksh",
+  "fish",
+  "pwsh",
+]);
+
+const SQL_CLIENT_CMDS = new Set([
+  "psql",
+  "sqlite3",
+  "mysql",
+  "mariadb",
+  "duckdb",
+  "sqlcmd",
+  "usql",
+  "pgcli",
+  "mycli",
+]);
+
+const NON_EXEC_DATA_CMDS = new Set([
+  "echo",
+  "printf",
+  "true",
+  "false",
+  ":",
+  "test",
+  "[",
+  "cat",
+  "tac",
+  "nl",
+  "rev",
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "ag",
+  "ack",
+  "ls",
+  "dir",
+  "vdir",
+  "stat",
+  "file",
+  "wc",
+  "sort",
+  "uniq",
+  "diff",
+  "cmp",
+  "cut",
+  "tr",
+  "basename",
+  "dirname",
+  "realpath",
+  "readlink",
+  "which",
+  "whereis",
+  "type",
+  "hostname",
+  "date",
+  "uname",
+  "id",
+  "whoami",
+  "df",
+  "du",
+  "free",
+  "ps",
+  "git",
+  "cp",
+  "ln",
+  "mkdir",
+  "touch",
+  ...SQL_CLIENT_CMDS,
+]);
+
+const FALLBACK_DESTRUCTIVE_VERBS = new Set([
+  "rm",
+  "rmdir",
+  "mv",
+  "dd",
+  "mkfs",
+  "shred",
+  "truncate",
+  "killall",
+  "pkill",
+  "chmod",
+  "chown",
+  "systemctl",
+  "git",
+]);
+
+const FALLBACK_EGRESS_VERBS = new Set([
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "netcat",
+  "socat",
+  "ssh",
+  "scp",
+  "sftp",
+  "rsync",
+  "ftp",
+  "telnet",
+  "dig",
+  "nslookup",
+  "host",
+  "sendmail",
+  "mailx",
+  "invoke-webrequest",
+  "invoke-restmethod",
+  "iwr",
+  "irm",
+]);
+
+const FALLBACK_DATA_VALUE_FLAGS = new Set([
+  "-m",
+  "-t",
+  "-e",
+  "-f",
+  "-d",
+  "-s",
+  "-b",
+  "-c",
+  "-n",
+  "-l",
+  "--title",
+  "--message",
+  "--msg",
+  "--body",
+  "--description",
+  "--desc",
+  "--comment",
+  "--subject",
+  "--name",
+  "--label",
+  "--tag",
+  "--text",
+  "--pattern",
+  "--query",
+  "--summary",
+  "--note",
+  "--reason",
+  "--content",
+  "--value",
+  "--data",
+  "--caption",
+  "--header",
+]);
+
+const SHELL_ZERO_ARG_LONG_FLAGS = new Set([
+  "--norc",
+  "--noprofile",
+  "--no-rcs",
+  "--no-config",
+  "--posix",
+  "--login",
+  "--restricted",
+  "--noediting",
+  "--verbose",
+  "--debugger",
+  "--debug",
+  "--pretty-print",
+  "--dump-strings",
+  "--dump-po-strings",
+  "--rpm-requires",
+  "--protected",
+  "--interactive",
+  "--private",
+  "--help",
+  "--version",
+]);
+
+type LongFlagResolution = {
+  type: "split" | "script" | "required" | "none";
+  matchedFull: string;
+};
+
+function resolveLongFlagKind(spec: WrapperSpec, longFlag: string): LongFlagResolution | null {
+  if (spec.longSplit?.includes(longFlag)) return { type: "split", matchedFull: longFlag };
+  if (spec.longScript?.includes(longFlag)) return { type: "script", matchedFull: longFlag };
+  if (spec.longVal.includes(longFlag)) return { type: "required", matchedFull: longFlag };
+  if (spec.longOptVal?.includes(longFlag) || spec.longBool.includes(longFlag)) {
+    return { type: "none", matchedFull: longFlag };
+  }
+  if (longFlag.length < 3) return null;
+
+  const splitMatches = (spec.longSplit ?? []).filter((f) => f.startsWith(longFlag));
+  const scriptMatches = (spec.longScript ?? []).filter((f) => f.startsWith(longFlag));
+  const reqMatches = spec.longVal.filter((f) => f.startsWith(longFlag));
+  const noneMatches = [...spec.longBool, ...(spec.longOptVal ?? [])].filter((f) =>
+    f.startsWith(longFlag),
+  );
+
+  const cats =
+    (splitMatches.length > 0 ? 1 : 0) +
+    (scriptMatches.length > 0 ? 1 : 0) +
+    (reqMatches.length > 0 ? 1 : 0) +
+    (noneMatches.length > 0 ? 1 : 0);
+  if (cats !== 1) return null;
+
+  if (splitMatches[0]) return { type: "split", matchedFull: splitMatches[0] };
+  if (scriptMatches[0]) return { type: "script", matchedFull: scriptMatches[0] };
+  if (reqMatches[0]) return { type: "required", matchedFull: reqMatches[0] };
+  if (noneMatches[0]) return { type: "none", matchedFull: noneMatches[0] };
+  return null;
+}
+
+function splitRawShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? "";
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      cur += ch + (command[i + 1] ?? "");
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    const prev = i > 0 ? (command[i - 1] ?? "") : "";
+    if (ch === "#" && (i === 0 || /[\s;|&(\n]/.test(prev))) {
+      while (i < command.length && command[i] !== "\n") {
+        i += 1;
+      }
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    const next = i + 1 < command.length ? (command[i + 1] ?? "") : "";
+    if (
+      ch === ";" ||
+      ch === "\n" ||
+      ch === "|" ||
+      (ch === "&" && prev !== ">" && next !== ">")
+    ) {
+      if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) {
+        i += 1;
+      }
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function parseShellTokens(segment: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let cur = "";
+  let inWord = false;
+  let wasQuoted = false;
+  let i = 0;
+
+  const flush = (): void => {
+    if (inWord) {
+      tokens.push({ value: cur, wasQuoted });
+      cur = "";
+      inWord = false;
+      wasQuoted = false;
+    }
+  };
+
+  while (i < segment.length) {
+    const ch = segment[i] ?? "";
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      wasQuoted = true;
+      inWord = true;
+      const close = segment.indexOf("'", i + 1);
+      if (close === -1) {
+        cur += segment.slice(i + 1);
+        break;
+      }
+      cur += segment.slice(i + 1, close);
+      i = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      wasQuoted = true;
+      inWord = true;
+      i += 1;
+      while (i < segment.length) {
+        const inner = segment[i] ?? "";
+        if (inner === '"') {
+          i += 1;
+          break;
+        }
+        if (inner === "\\" && i + 1 < segment.length) {
+          const esc = segment[i + 1] ?? "";
+          if ('"\\$`'.includes(esc)) {
+            cur += esc;
+            i += 2;
+            continue;
+          }
+          if (esc === "\n") {
+            i += 2;
+            continue;
+          }
+          cur += `\\${esc}`;
+          i += 2;
+          continue;
+        }
+        cur += inner;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      wasQuoted = true;
+      inWord = true;
+      const esc = segment[i + 1] ?? "";
+      if (esc !== "\n") cur += esc;
+      i += 2;
+      continue;
+    }
+    cur += ch;
+    inWord = true;
+    i += 1;
+  }
+  flush();
+  return tokens;
+}
+
+function renderNormalizedTokens(tokens: readonly ShellToken[]): string {
+  if (tokens.length === 0) return "";
+  const first = tokens[0]?.value ?? "";
+  const verb = /\s/.test(first) ? first : first.replace(/^.*[/\\]/, "");
+  const verbLower = verb.toLowerCase();
+  const preserveLiterals = SQL_CLIENT_CMDS.has(verbLower);
+  const parts: string[] = [verb];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (preserveLiterals) {
+      parts.push(tok.value === "" ? '""' : tok.value);
+      continue;
+    }
+    if (tok.value === "" || /\s/.test(tok.value)) {
+      const eqMatch = /^(--?[A-Za-z0-9_-]+)=/.exec(tok.value);
+      if (eqMatch?.[1]) {
+        parts.push(`${eqMatch[1]}=<quoted>`);
+      } else {
+        parts.push("<quoted>");
+      }
+      continue;
+    }
+    parts.push(tok.value);
+  }
+  return parts.join(" ");
+}
+
+type WrapperParseResult =
+  | { kind: "env_split"; splitStr: string; trailing: ShellToken[] }
+  | { kind: "script"; scriptStr: string }
+  | { kind: "script_and_tokens"; scriptStr: string; remaining: ShellToken[] }
+  | { kind: "skip_cmd" }
+  | { kind: "tokens"; remaining: ShellToken[]; stoppedEarly: boolean };
+
+function parseWrapperInvocation(spec: WrapperSpec, tokens: readonly ShellToken[]): WrapperParseResult {
+  let idx = 1;
+  const seenFlags = new Set<string>();
+  let optionsEnded = false;
+  let stoppedEarly = false;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok) break;
+    const val = tok.value;
+
+    if (!optionsEnded && val === "--") {
+      optionsEnded = true;
+      idx += 1;
+      if (spec.doubleDashEndsWrapper !== false) break;
+      continue;
+    }
+    if (!optionsEnded && spec.allowsBareDash && val === "-") {
+      seenFlags.add("-");
+      idx += 1;
+      continue;
+    }
+    if (!optionsEnded && spec.allowsNumericNice && /^[+-]\d+$/.test(val)) {
+      idx += 1;
+      continue;
+    }
+    if (!optionsEnded && val.startsWith("--")) {
+      const eqIdx = val.indexOf("=");
+      const longFlag = eqIdx >= 0 ? val.slice(0, eqIdx) : val;
+      const resolved = resolveLongFlagKind(spec, longFlag);
+      if (!resolved) {
+        stoppedEarly = true;
+        break;
+      }
+      seenFlags.add(resolved.matchedFull);
+      if (resolved.type === "split") {
+        const splitStr = eqIdx >= 0 ? val.slice(eqIdx + 1) : (tokens[idx + 1]?.value ?? "");
+        const trailing = tokens.slice(eqIdx >= 0 ? idx + 1 : idx + 2);
+        return { kind: "env_split", splitStr, trailing };
+      }
+      if (resolved.type === "script") {
+        const scriptStr = eqIdx >= 0 ? val.slice(eqIdx + 1) : (tokens[idx + 1]?.value ?? "");
+        return { kind: "script", scriptStr };
+      }
+      if (resolved.type === "required") {
+        idx += eqIdx >= 0 ? 1 : 2;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    if (!optionsEnded && val.startsWith("-") && val.length > 1) {
+      let consumedAll = false;
+      for (let fi = 1; fi < val.length; fi += 1) {
+        const ch = val[fi] ?? "";
+        if (spec.shortSplit?.includes(ch)) {
+          const inline = val.slice(fi + 1);
+          const splitStr = inline.length > 0 ? inline : (tokens[idx + 1]?.value ?? "");
+          const trailing = tokens.slice(inline.length > 0 ? idx + 1 : idx + 2);
+          return { kind: "env_split", splitStr, trailing };
+        }
+        if (spec.shortScript?.includes(ch)) {
+          const inline = val.slice(fi + 1);
+          const scriptStr = inline.length > 0 ? inline : (tokens[idx + 1]?.value ?? "");
+          return { kind: "script", scriptStr };
+        }
+        if (spec.shortVal.includes(ch)) {
+          idx += fi === val.length - 1 ? 2 : 1;
+          consumedAll = true;
+          break;
+        }
+        if (spec.shortOptVal?.includes(ch)) {
+          idx += 1;
+          consumedAll = true;
+          break;
+        }
+        if (spec.shortBool.includes(ch)) {
+          seenFlags.add(`-${ch}`);
+          continue;
+        }
+        stoppedEarly = true;
+        break;
+      }
+      if (stoppedEarly) break;
+      if (!consumedAll) idx += 1;
+      continue;
+    }
+    if (!optionsEnded && spec.allowsEnvAssignments && /^[A-Za-z_][A-Za-z0-9_]*=/.test(val)) {
+      idx += 1;
+      continue;
+    }
+    if (spec.positionalBeforeCmd) {
+      const decision = spec.positionalBeforeCmd(seenFlags, val, tokens[idx + 1]?.value);
+      if (decision === "skip_cmd") return { kind: "skip_cmd" };
+      if (decision === "consume") {
+        idx += 1;
+        continue;
+      }
+      if (decision === "consume_and_done") {
+        idx += 1;
+        break;
+      }
+    }
+    break;
+  }
+
+  const remaining = tokens.slice(idx);
+  if (spec.joinRemainingAsShellScript?.(seenFlags, remaining) && remaining.length > 0) {
+    return {
+      kind: "script_and_tokens",
+      scriptStr: remaining.map((t) => t.value).join(" "),
+      remaining,
+    };
+  }
+  return { kind: "tokens", remaining, stoppedEarly };
+}
+
+function extractShellInterpreterScript(
+  verb: string,
+  tokens: readonly ShellToken[],
+): string | null {
+  let idx = 1;
+  let sawDashC = false;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok) break;
+    const val = tok.value;
+    if (val === "--") {
+      idx += 1;
+      break;
+    }
+    if (
+      val === "-o" ||
+      val === "+o" ||
+      val === "-O" ||
+      val === "+O" ||
+      val === "--rcfile" ||
+      val === "--init-file"
+    ) {
+      idx += 2;
+      continue;
+    }
+    if (
+      val.startsWith("-o") ||
+      val.startsWith("+o") ||
+      val.startsWith("-O") ||
+      val.startsWith("+O") ||
+      val.startsWith("--rcfile=") ||
+      val.startsWith("--init-file=")
+    ) {
+      idx += 1;
+      continue;
+    }
+    if (val === "--command" || (verb === "pwsh" && /^-c(?:ommand)?$/i.test(val))) {
+      return tokens[idx + 1]?.value ?? null;
+    }
+    if (val.startsWith("--command=")) {
+      return val.slice("--command=".length);
+    }
+    if (verb === "pwsh") {
+      const pwshCmdMatch = /^-(?:c(?:ommand)?|-command)[:=](.+)$/i.exec(val);
+      if (pwshCmdMatch?.[1]) {
+        return pwshCmdMatch[1];
+      }
+      const lower = val.toLowerCase();
+      if (/^--?(?:noprofile|nop|noninteractive|noni|nologo|nol|noexit|noe|sta|mta)$/.test(lower)) {
+        idx += 1;
+        continue;
+      }
+      if (
+        /^--?(?:executionpolicy|ep|windowstyle|inputformat|outputformat|workingdirectory|wd|settingsfile)$/.test(
+          lower,
+        )
+      ) {
+        idx += 2;
+        continue;
+      }
+      if (
+        /^--?(?:executionpolicy|ep|windowstyle|inputformat|outputformat|workingdirectory|wd|settingsfile)[:=]/.test(
+          lower,
+        )
+      ) {
+        idx += 1;
+        continue;
+      }
+    }
+    if (SHELL_ZERO_ARG_LONG_FLAGS.has(val)) {
+      idx += 1;
+      continue;
+    }
+    if ((val.startsWith("-") || val.startsWith("+")) && !val.startsWith("--") && val.length > 1) {
+      if (val.startsWith("-") && val.slice(1).includes("c")) {
+        sawDashC = true;
+      }
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (!sawDashC) return null;
+  return tokens[idx]?.value ?? null;
+}
+
+interface UnwrappedSegmentResult {
+  rendered: string[];
+  innermostTokenLists: ShellToken[][];
+}
+
+function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedSegmentResult {
+  if (tokens.length === 0) return { rendered: [], innermostTokenLists: [] };
+
+  let startIdx = 0;
+  while (
+    startIdx + 1 < tokens.length &&
+    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[startIdx]?.value ?? "")
+  ) {
+    startIdx += 1;
+  }
+  const cur = startIdx > 0 ? tokens.slice(startIdx) : [...tokens];
+  const rendered: string[] = [];
+  const currentRendered = renderNormalizedTokens(cur);
+  if (currentRendered) rendered.push(currentRendered);
+
+  if (depth >= 8) {
+    return { rendered, innermostTokenLists: [cur] };
+  }
+
+  const firstVal = cur[0]?.value ?? "";
+  const verb = firstVal.replace(/^.*[/\\]/, "").toLowerCase();
+  const nestedInnermost: ShellToken[][] = [];
+
+  const mergeResult = (sub: UnwrappedSegmentResult): void => {
+    for (const line of sub.rendered) rendered.push(line);
+    for (const tl of sub.innermostTokenLists) nestedInnermost.push(tl);
+  };
+
+  const recurseScript = (scriptText: string): void => {
+    for (const rawSeg of splitRawShellSegments(scriptText)) {
+      const subTokens = parseShellTokens(rawSeg);
+      if (subTokens.length > 0) {
+        mergeResult(unwrapShellTokens(subTokens, depth + 1));
+      }
+    }
+  };
+
+  if (verb === "eval") {
+    let idx = 1;
+    if (cur[idx]?.value === "--") idx += 1;
+    const scriptText = cur
+      .slice(idx)
+      .map((t) => t.value)
+      .join(" ");
+    if (scriptText.trim()) recurseScript(scriptText);
+    return {
+      rendered: [...new Set(rendered)],
+      innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+    };
+  }
+
+  if (SHELL_INTERPRETER_CMDS.has(verb)) {
+    const scriptText = extractShellInterpreterScript(verb, cur);
+    if (scriptText !== null) {
+      recurseScript(scriptText);
+      return {
+        rendered: [...new Set(rendered)],
+        innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+      };
+    }
+  }
+
+  const spec = WRAPPER_SPECS.get(verb);
+  let needStructuralFallback = false;
+
+  if (spec) {
+    const parsed = parseWrapperInvocation(spec, cur);
+    if (parsed.kind === "env_split") {
+      const splitTokens = parseShellTokens(parsed.splitStr);
+      const spliced: ShellToken[] = [
+        { value: "env", wasQuoted: false },
+        ...splitTokens,
+        ...parsed.trailing,
+      ];
+      mergeResult(unwrapShellTokens(spliced, depth + 1));
+      return {
+        rendered: [...new Set(rendered)],
+        innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+      };
+    }
+    if (parsed.kind === "script" || parsed.kind === "script_and_tokens") {
+      recurseScript(parsed.scriptStr);
+      if (parsed.kind === "script_and_tokens" && parsed.remaining.length > 0) {
+        mergeResult(unwrapShellTokens(parsed.remaining, depth + 1));
+      }
+      return {
+        rendered: [...new Set(rendered)],
+        innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+      };
+    }
+    if (parsed.kind === "skip_cmd") {
+      return { rendered: [...new Set(rendered)], innermostTokenLists: [cur] };
+    }
+    if (parsed.stoppedEarly) {
+      needStructuralFallback = true;
+    } else if (parsed.remaining.length > 0) {
+      mergeResult(unwrapShellTokens(parsed.remaining, depth + 1));
+      return {
+        rendered: [...new Set(rendered)],
+        innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+      };
+    }
+  } else if (verb === "find") {
+    for (let i = 1; i < cur.length; i += 1) {
+      const arg = cur[i]?.value ?? "";
+      if (/^-(?:exec|execdir|ok|okdir)$/i.test(arg)) {
+        let end = i + 1;
+        while (end < cur.length && cur[end]?.value !== ";" && cur[end]?.value !== "+") {
+          end += 1;
+        }
+        const sub = cur.slice(i + 1, end);
+        if (sub.length > 0) {
+          const subVerb = (sub[0]?.value ?? "").replace(/^.*[/\\]/, "").toLowerCase();
+          if (
+            WRAPPER_SPECS.has(subVerb) ||
+            SHELL_INTERPRETER_CMDS.has(subVerb) ||
+            subVerb === "eval" ||
+            FALLBACK_DESTRUCTIVE_VERBS.has(subVerb) ||
+            subVerb.startsWith("mkfs.") ||
+            FALLBACK_EGRESS_VERBS.has(subVerb)
+          ) {
+            mergeResult(unwrapShellTokens(sub, depth + 1));
+          }
+        }
+        i = end;
+      }
+    }
+  } else if (!NON_EXEC_DATA_CMDS.has(verb)) {
+    needStructuralFallback = true;
+  }
+
+  // Structural fallback (oscillation guard): discovers embedded wrappers, shell -c, or
+  // path-prefixed destructive executables behind unknown prefixes or unexpected flags.
+  if (needStructuralFallback && !NON_EXEC_DATA_CMDS.has(verb)) {
+    let matchedFallback = false;
+    for (let i = 1; i < cur.length; i += 1) {
+      const tok = cur[i];
+      if (!tok || /\s/.test(tok.value)) continue;
+      const subVerb = tok.value.replace(/^.*[/\\]/, "").toLowerCase();
+      if (
+        WRAPPER_SPECS.has(subVerb) ||
+        SHELL_INTERPRETER_CMDS.has(subVerb) ||
+        subVerb === "eval"
+      ) {
+        mergeResult(unwrapShellTokens(cur.slice(i), depth + 1));
+        matchedFallback = true;
+        break;
+      }
+    }
+    if (!matchedFallback && !SHELL_INTERPRETER_CMDS.has(verb)) {
+      for (let i = 1; i < cur.length; i += 1) {
+        const tok = cur[i];
+        if (!tok || /\s/.test(tok.value)) continue;
+        const prevVal = cur[i - 1]?.value ?? "";
+        const prevIsDataFlag =
+          prevVal !== "--" &&
+          FALLBACK_DATA_VALUE_FLAGS.has(prevVal.startsWith("--") ? prevVal.toLowerCase() : prevVal);
+        if (tok.wasQuoted && !tok.value.startsWith("/") && i > 1 && !spec && prevIsDataFlag) continue;
+        const subVerb = tok.value.replace(/^.*[/\\]/, "").toLowerCase();
+        if (
+          FALLBACK_DESTRUCTIVE_VERBS.has(subVerb) ||
+          subVerb.startsWith("mkfs.") ||
+          FALLBACK_EGRESS_VERBS.has(subVerb)
+        ) {
+          mergeResult(unwrapShellTokens(cur.slice(i), depth + 1));
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    rendered: [...new Set(rendered)],
+    innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+  };
+}
+
+function extractUnwrappedTokenLists(rawCommand: string): ShellToken[][] {
+  const lists: ShellToken[][] = [];
+  for (const rawSeg of splitRawShellSegments(rawCommand)) {
+    const tokens = parseShellTokens(rawSeg);
+    if (tokens.length === 0) continue;
+    const res = unwrapShellTokens(tokens, 0);
+    for (const tl of res.innermostTokenLists) {
+      if (tl.length > 0) lists.push(tl);
+    }
+  }
+  return lists;
+}
+
+function normalizeShellForPreview(rawCommand: string): string[] {
+  const out = new Set<string>();
+  const perSegCombined: string[] = [];
+  for (const rawSeg of splitRawShellSegments(rawCommand)) {
+    const tokens = parseShellTokens(rawSeg);
+    if (tokens.length === 0) continue;
+    const res = unwrapShellTokens(tokens, 0);
+    for (const line of res.rendered) out.add(line);
+    const deepest = res.innermostTokenLists[0];
+    if (deepest) {
+      const deepestLine = renderNormalizedTokens(deepest);
+      if (deepestLine) perSegCombined.push(deepestLine);
+    }
+  }
+  if (perSegCombined.length > 1) {
+    out.add(perSegCombined.join(" ; "));
+  }
+  return [...out];
+}
+
+const DESTRUCTIVE_SHELL_RE = new RegExp(
+  `(?:^|[;&|(\\n]\\s*)(?:rm|rmdir|mv|dd|mkfs(?:\\.[a-z0-9]+)?|shred|truncate|killall|pkill|format|diskpart)\\b|(?:^|[;&|(\\n]\\s*)kill\\s+-9\\b|(?:^|[;&|(\\n]\\s*)find\\b[^\\n;|&]*(?:\\s-delete\\b|\\s-(?:exec|execdir|ok|okdir)\\s+(?:[^\\s;|&]*\\/)?(?:rm|rmdir|mv|shred|truncate|dd)\\b)|${GIT_DESTRUCTIVE_SOURCE}|\\b(?:chmod|chown)\\b[^\\n;|&]*(?:\\s-[a-zA-Z]*[rR][a-zA-Z]*\\b|\\s--recursive\\b)|\\bsystemctl\\s+(?:stop|disable|mask)\\b|\\b(?:DROP\\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\\s+TABLE|DELETE\\s+FROM)\\b`,
+  "i",
+);
+
+const PAYMENT_TOOL_RE =
+  /(?:^|[_:.-])(pay|payment|transfer|charge|checkout|purchase|invoice_send|send_invoice|stripe|billing|wire|refund|send_money)(?:$|[_:.-])/i;
+const PUBLIC_POST_TOOL_RE =
+  /(?:^|[_:.-])(post|publish|tweet|toot|comment|issue_create|create_issue|pr_create|create_pull_request|deploy|release|broadcast|submit_post)(?:$|[_:.-])/i;
+const OUTBOUND_SEND_TOOL_RE =
+  /(?:^|[_:.-])(send_email|send_mail|email|mail|send_message|send|reply|dm|sms|call|webhook|notify|forward|invite|upload)(?:$|[_:.-])/i;
+const DELETE_TOOL_RE =
+  /(?:^|[_:.-])(delete|remove|unlink|purge|drop|trash|erase|wipe|destroy)(?:$|[_:.-])/i;
+
+function scrubPreviewText(text: string, maxLen = 400): string {
+  const scrubbed = scrubCredentialTokens(text).replace(/\s+/g, " ").trim();
+  return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}…` : scrubbed;
+}
+
+function scrubPreviewValue(value: unknown, depth = 0): unknown {
+  if (depth > 4) return "[truncated]";
+  if (typeof value === "string") return scrubPreviewText(value, 500);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => scrubPreviewValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (count >= 20) break;
+      if (/pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|auth/i.test(k)) {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = scrubPreviewValue(v, depth + 1);
+      }
+      count += 1;
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function extractStringList(record: Record<string, unknown>, keys: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const key of keys) {
+    const raw = record[key];
+    if (typeof raw === "string" && raw.trim()) {
+      found.push(scrubPreviewText(raw, 200));
+    } else if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === "string" && item.trim()) {
+          found.push(scrubPreviewText(item, 200));
+        }
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+function extractCommandTargets(rawCommand: string): string[] {
+  const unwrappedLists = extractUnwrappedTokenLists(rawCommand);
+  const targets: string[] = [];
+  for (const tokenList of unwrappedLists) {
+    let pastDoubleDash = false;
+    for (const tok of tokenList.slice(1)) {
+      const val = tok.value.trim();
+      if (!val) continue;
+      if (!pastDoubleDash && val === "--") {
+        pastDoubleDash = true;
+        continue;
+      }
+      if (!pastDoubleDash && val.startsWith("-")) continue;
+      if (/^(?:&&|\|\||[|;]|[0-9]*>>?|[0-9]*<<?|&>>?|<>)$/.test(val)) continue;
+      targets.push(scrubPreviewText(val, 200));
+      if (targets.length >= 12) break;
+    }
+    if (targets.length >= 12) break;
+  }
+  if (targets.length > 0) return [...new Set(targets)];
+
+  const scrubbed = scrubCredentialTokens(rawCommand);
+  const tokens = scrubbed
+    .split(/[\s;|&<>()]+/)
+    .map((t) => t.replace(/^["']|["']$/g, "").trim())
+    .filter(Boolean);
+  if (tokens.length <= 1) return [];
+  for (const tok of tokens.slice(1)) {
+    if (tok.startsWith("-")) continue;
+    if (/^(?:&&|\|\||[|;])$/.test(tok)) continue;
+    targets.push(scrubPreviewText(tok, 200));
+    if (targets.length >= 12) break;
+  }
+  return [...new Set(targets)];
+}
+
+function classifyShellBlastRadius(command: string, targets: readonly string[]): ActionBlastRadius {
+  const variants = normalizeShellForPreview(command);
+  if (
+    variants.some((v) =>
+      /\b(?:mkfs|dd|diskpart|format|shutdown|reboot|poweroff|killall|systemctl\s+(?:stop|disable|mask)|DROP\s+DATABASE|DROP\s+TABLE|TRUNCATE\s+TABLE)\b/i.test(
+        v,
+      ),
+    ) ||
+    targets.some((t) => /^\/(?:$|etc\b|usr\b|var\b|boot\b|bin\b|lib\b|sys\b|proc\b)/.test(t))
+  ) {
+    return "system_wide";
+  }
+  if (variants.some((v) => GIT_BLAST_RE.test(v))) {
+    return "workspace";
+  }
+  if (
+    variants.some(
+      (v) =>
+        /\s-[a-zA-Z]*[rR]/.test(v) ||
+        /\brmdir\b|\b--recursive\b|\bfind\b[^\n;|&]*\s-delete\b/i.test(v),
+    )
+  ) {
+    return "directory";
+  }
+  return targets.length > 1 ? "directory" : "single_item";
+}
+
+/**
+ * Builds a structured, secret-scrubbed `ActionPreview` describing reversibility,
+ * targets, blast radius, and payload preview for permission prompts (F6.4).
+ */
+export function buildActionPreview(
+  toolName: string,
+  input: unknown,
+  verdict: {
+    sensitive?: boolean;
+    reason?: string;
+    commandRisk?: CommandRisk;
+    summary?: RequestSummary;
+  } = {},
+  context?: PolicyContext,
+): ActionPreview {
+  const rec = (typeof input === "object" && input !== null ? input : {}) as Record<
+    string,
+    unknown
+  >;
+  if (verdict.reason === "This was asked for from another device, not at this PC.") {
+    return {
+      irreversible: false,
+      actionType: "other",
+      targets: [],
+      summary: "Blocked while away from PC",
+      blastRadius: "single_item",
+      previewPayload: {},
+    };
+  }
+  const action = typeof rec["action"] === "string" ? rec["action"].trim() : "";
+  const scrubbedSummaryDiff =
+    typeof verdict.summary?.diff === "string" ? scrubCredentialTokens(verdict.summary.diff) : null;
+
+  // 1. Shell commands (run_command, start_mission, or remote action="run")
+  if (
+    toolName === "run_command" ||
+    toolName === "start_mission" ||
+    (toolName === "remote" && action === "run")
+  ) {
+    const rawCommand =
+      typeof rec["command"] === "string"
+        ? rec["command"]
+        : typeof verdict.summary?.rawCommand === "string"
+          ? verdict.summary.rawCommand
+          : typeof verdict.summary?.detail === "string"
+            ? verdict.summary.detail
+            : "";
+    const scrubbedCommand = scrubCredentialTokens(rawCommand);
+    const targets = extractCommandTargets(rawCommand);
+    const destructive = normalizeShellForPreview(rawCommand).some((v) =>
+      DESTRUCTIVE_SHELL_RE.test(v),
+    );
+    if (destructive) {
+      const blastRadius = classifyShellBlastRadius(rawCommand, targets);
+      return {
+        irreversible: true,
+        actionType: "shell_destructive",
+        targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
+        summary: `Irreversible shell command (${blastRadius.replace("_", " ")}): ${scrubPreviewText(scrubbedCommand, 180)}`,
+        blastRadius,
+        previewPayload: {
+          command: scrubPreviewText(scrubbedCommand, 800),
+          ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
+          ...(toolName === "remote" && typeof rec["machine"] === "string"
+            ? { machine: scrubPreviewText(rec["machine"], 80) }
+            : {}),
+        },
+      };
+    }
+    return {
+      irreversible: false,
+      actionType: toolName === "remote" ? "remote_action" : "other",
+      targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
+      summary: `Shell command: ${scrubPreviewText(scrubbedCommand, 180)}`,
+      blastRadius: toolName === "remote" ? "external_recipients" : "single_item",
+      previewPayload: {
+        command: scrubPreviewText(scrubbedCommand, 800),
+        ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
+      },
+    };
+  }
+
+  // 2. Local file writes
+  if (toolName === "write_file" || (toolName === "remote" && (action === "write_file" || action === "put"))) {
+    const path = typeof rec["path"] === "string" ? scrubPreviewText(rec["path"], 240) : "";
+    const content = typeof rec["content"] === "string" ? rec["content"] : "";
+    const isRemote = toolName === "remote";
+    const insideWorkspace = Boolean(path && context?.workspace && isInside(path, context.workspace));
+    const blastRadius: ActionBlastRadius = isRemote
+      ? "external_recipients"
+      : insideWorkspace
+        ? "workspace"
+        : "single_item";
+    return {
+      irreversible: isRemote,
+      actionType: isRemote ? "remote_action" : "file_write",
+      targets: path ? [path] : [],
+      summary: `${isRemote ? "Remote file write" : "Write file"}${path ? `: ${path}` : ""} (${content.length} chars)`,
+      blastRadius,
+      previewPayload: {
+        ...(path ? { path } : {}),
+        bytes: Buffer.byteLength(content, "utf8"),
+        diff: scrubbedSummaryDiff,
+        snapshotBacked: !isRemote,
+      },
+    };
+  }
+
+  const combinedName = action ? `${toolName}:${action}` : toolName;
+  const matchName = normalizeToolNameForMatching(combinedName);
+
+  // 3. Payments / financial transfers
+  if (PAYMENT_TOOL_RE.test(matchName)) {
+    const targets = extractStringList(rec, [
+      "recipient",
+      "to",
+      "account",
+      "destination",
+      "vendor",
+      "invoice",
+      "invoiceId",
+      "customer",
+    ]);
+    const amount = rec["amount"] ?? rec["total"] ?? rec["price"];
+    const currency = typeof rec["currency"] === "string" ? rec["currency"].trim() : undefined;
+    const amountLabel =
+      amount !== undefined ? `${String(amount)}${currency ? ` ${currency}` : ""}` : "payment";
+    return {
+      irreversible: true,
+      actionType: "payment",
+      targets,
+      summary: `Irreversible payment (${amountLabel})${targets.length ? ` to ${targets.join(", ")}` : ""}`,
+      blastRadius: "external_recipients",
+      previewPayload: scrubPreviewValue({
+        ...(amount !== undefined ? { amount } : {}),
+        ...(currency ? { currency } : {}),
+        recipients: targets,
+        ...(action ? { action } : {}),
+      }) as Record<string, unknown>,
+    };
+  }
+
+  // 4. Public posts / publications / deployments
+  if (PUBLIC_POST_TOOL_RE.test(matchName)) {
+    const targets = extractStringList(rec, [
+      "repo",
+      "repository",
+      "channel",
+      "forum",
+      "board",
+      "url",
+      "target",
+      "environment",
+      "org",
+    ]);
+    const title = typeof rec["title"] === "string" ? scrubPreviewText(rec["title"], 160) : undefined;
+    const body =
+      typeof rec["body"] === "string"
+        ? rec["body"]
+        : typeof rec["text"] === "string"
+          ? rec["text"]
+          : typeof rec["content"] === "string"
+            ? rec["content"]
+            : "";
+    return {
+      irreversible: true,
+      actionType: "public_post",
+      targets,
+      summary: `Irreversible public post via ${toolName}${targets.length ? ` -> ${targets.join(", ")}` : ""}`,
+      blastRadius: "external_recipients",
+      previewPayload: scrubPreviewValue({
+        ...(title ? { title } : {}),
+        ...(body ? { bodyPreview: body.slice(0, 300) } : {}),
+        targets,
+      }) as Record<string, unknown>,
+    };
+  }
+
+  // 5. Outbound sends (email, SMS, chat, webhook, phone send/ping)
+  if (
+    OUTBOUND_SEND_TOOL_RE.test(matchName) ||
+    (toolName === "phone" && (action === "send_text" || action === "send_link" || action === "send_file"))
+  ) {
+    const targets = extractStringList(rec, [
+      "to",
+      "cc",
+      "bcc",
+      "recipient",
+      "recipients",
+      "email",
+      "channel",
+      "chat_id",
+      "phone",
+      "number",
+      "url",
+      "webhook",
+      "path",
+    ]);
+    const subject =
+      typeof rec["subject"] === "string" ? scrubPreviewText(rec["subject"], 160) : undefined;
+    const body =
+      typeof rec["body"] === "string"
+        ? rec["body"]
+        : typeof rec["text"] === "string"
+          ? rec["text"]
+          : typeof rec["message"] === "string"
+            ? rec["message"]
+            : "";
+    return {
+      irreversible: true,
+      actionType: "outbound_send",
+      targets,
+      summary: `Irreversible outbound send via ${toolName}${targets.length ? ` to ${targets.join(", ")}` : ""}`,
+      blastRadius: "external_recipients",
+      previewPayload: scrubPreviewValue({
+        ...(subject ? { subject } : {}),
+        recipientCount: targets.length,
+        targets,
+        ...(body ? { bodyPreview: body.slice(0, 300) } : {}),
+      }) as Record<string, unknown>,
+    };
+  }
+
+  // 6. Deletes (tidy_storage, forget, delete_*, remove_*, etc.)
+  if (
+    toolName === "tidy_storage" ||
+    toolName === "forget" ||
+    DELETE_TOOL_RE.test(matchName)
+  ) {
+    const targets = extractStringList(rec, ["path", "id", "target", "file", "table", "bucket", "resource"]);
+    const blastRadius: ActionBlastRadius =
+      toolName === "tidy_storage"
+        ? "workspace"
+        : targets.some((t) => t.endsWith("/") || t.includes("*"))
+          ? "directory"
+          : "single_item";
+    return {
+      irreversible: true,
+      actionType: "delete",
+      targets:
+        targets.length > 0
+          ? targets
+          : toolName === "tidy_storage"
+            ? ["unused downloaded models / voice designer"]
+            : [],
+      summary: `Irreversible delete via ${toolName}${targets.length ? `: ${targets.join(", ")}` : ""}`,
+      blastRadius,
+      previewPayload: scrubPreviewValue({
+        targets,
+        ...(action ? { action } : {}),
+        snapshotBacked: false,
+      }) as Record<string, unknown>,
+    };
+  }
+
+  // 7. Fallback for MCP / remote / windows / other tools
+  const targets = extractStringList(rec, ["path", "url", "target", "machine", "window", "id"]);
+  if (toolName.startsWith("mcp:")) {
+    return {
+      irreversible: false,
+      actionType: "mcp_action",
+      targets,
+      summary: `MCP tool ${toolName}${targets.length ? ` (${targets.join(", ")})` : ""}`,
+      blastRadius: "external_recipients",
+      previewPayload: scrubPreviewValue(rec) as Record<string, unknown>,
+    };
+  }
+  if (toolName === "remote") {
+    return {
+      irreversible: false,
+      actionType: "remote_action",
+      targets,
+      summary: `Remote action (${action || "call"})${targets.length ? `: ${targets.join(", ")}` : ""}`,
+      blastRadius: "external_recipients",
+      previewPayload: scrubPreviewValue(rec) as Record<string, unknown>,
+    };
+  }
+  return {
+    irreversible: false,
+    actionType: "other",
+    targets,
+    summary: scrubPreviewText(verdict.summary?.title || verdict.reason || toolName, 180),
+    blastRadius: "single_item",
+    previewPayload: scrubPreviewValue(rec) as Record<string, unknown>,
+  };
 }

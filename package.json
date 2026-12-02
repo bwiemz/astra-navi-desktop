@@ -14,6 +14,9 @@
   },
   "type": "module",
   "main": "out/main/index.js",
+  "bin": {
+    "astra": "./src/cli/index.ts"
+  },
   "scripts": {
     "start": "env -u ELECTRON_RUN_AS_NODE electron-vite preview",
     "build": "electron-vite build",
@@ -30,6 +33,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "check": "npm run typecheck && npm run lint && npm run test",
     "setup": "node scripts/bootstrap.ts",
     "setup-voice": "node scripts/bootstrap.ts voice",

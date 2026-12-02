@@ -304,6 +304,14 @@ export const APP_NOTICE =
 /** Alias retained for existing imports across main/station/tests. */
 export const UNOFFICIAL_NOTICE = APP_NOTICE;
 
+export interface CoachOverlayStepState {
+  title: string;
+  instruction: string;
+  stepIndex: number;
+  totalSteps: number;
+  ariaAnnouncement?: string;
+}
+
 /** The API the preload script exposes to the window as `window.aichan`. */
 export interface AichanBridge {
   ready(): Promise<AppState>;
@@ -360,4 +368,8 @@ export interface AichanBridge {
   onDropped(listener: (typedTaken: number) => void): void;
   /** Real-time desktop/companion event reactions driving avatar mood + gesture animations. */
   onAvatarReaction(listener: (payload: AvatarReactionEvent) => void): void;
+  /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
+  coachAction(action: "prev" | "next" | "stop"): void;
+  /** Updates the "Show Me How" coach overlay step (or clears it when null). */
+  onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
 }

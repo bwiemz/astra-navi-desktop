@@ -14,6 +14,7 @@ import android.content.res.Configuration;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -32,6 +33,7 @@ import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
+import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
@@ -62,6 +64,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.KeyStore;
@@ -74,6 +77,7 @@ import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -110,6 +114,9 @@ public final class MainActivity extends Activity {
     private static final int MAX_VOICE_PCM_BYTES = 1_920_000;
     private static final int REQ_RECORD_AUDIO = 101;
     private static final int REQ_POST_NOTIFICATIONS = 102;
+    private static final int REQ_CAMERA = 103;
+    private static final int REQ_CAMERA_CAPTURE = 104;
+    private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
 
     /** An address on a home network with its port: 192.168.1.20:47821. */
     private static final Pattern ADDRESS =
@@ -152,6 +159,10 @@ public final class MainActivity extends Activity {
     private ByteArrayOutputStream voicePcm;
     private WebView voiceTargetPage;
     private boolean pendingVoiceStart;
+    private String pendingCameraRequestId;
+    private String pendingCameraOrigin;
+    private String pendingCameraBearer;
+    private WebView pendingCameraPage;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdDiscovery;
 
@@ -720,6 +731,30 @@ public final class MainActivity extends Activity {
         public void cancelVoice() {
             root.post(() -> cancelVoiceNow());
         }
+
+        @JavascriptInterface
+        public boolean canBorrowCamera() {
+            return getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);
+        }
+
+        @JavascriptInterface
+        public void requestCameraFrame(
+                final String requestId, final String purpose, final String bearerToken) {
+            root.post(() -> {
+                if (herPage(page, origin)) {
+                    startCameraBorrowNow(page, origin, requestId, purpose, bearerToken);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void signApprovalChallenge(final String approvalId, final String actionDigest) {
+            root.post(() -> {
+                if (herPage(page, origin)) {
+                    signApprovalChallengeNow(page, origin, approvalId, actionDigest);
+                }
+            });
+        }
     }
 
     private void setAlertPollingNow(boolean on, String token) {
@@ -942,6 +977,238 @@ public final class MainActivity extends Activity {
                                 + ")");
             }
             voiceTargetPage = null;
+        } else if (requestCode == REQ_CAMERA && pendingCameraPage != null) {
+            boolean granted =
+                    grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                launchCameraCapture();
+            } else {
+                tell(
+                        pendingCameraPage,
+                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                + JSONObject.quote("Camera permission is needed for camera borrow.")
+                                + ")");
+                clearPendingCamera();
+            }
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CAMERA_CAPTURE) return;
+        final WebView targetPage = pendingCameraPage;
+        final String targetOrigin = pendingCameraOrigin;
+        final String reqId = pendingCameraRequestId;
+        final String bearer = pendingCameraBearer;
+        clearPendingCamera();
+        if (targetPage == null || reqId == null || !herPage(targetPage, targetOrigin)) return;
+        if (resultCode != RESULT_OK || data == null || data.getExtras() == null) {
+            tell(
+                    targetPage,
+                    "window.astraNaviCameraError && window.astraNaviCameraError("
+                            + JSONObject.quote("Camera capture cancelled.")
+                            + ")");
+            return;
+        }
+        Object rawExtra = data.getExtras().get("data");
+        if (!(rawExtra instanceof Bitmap)) {
+            tell(
+                    targetPage,
+                    "window.astraNaviCameraError && window.astraNaviCameraError("
+                            + JSONObject.quote("No camera frame returned.")
+                            + ")");
+            return;
+        }
+        Bitmap frame = (Bitmap) rawExtra;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        frame.compress(Bitmap.CompressFormat.JPEG, 85, baos);
+        byte[] jpegBytes = baos.toByteArray();
+        if (jpegBytes.length > MAX_CAMERA_UPLOAD_BYTES) {
+            tell(
+                    targetPage,
+                    "window.astraNaviCameraError && window.astraNaviCameraError("
+                            + JSONObject.quote("Captured frame exceeded size cap.")
+                            + ")");
+            return;
+        }
+        final String b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP);
+        final String address = prefs.getString(KEY_ADDRESS, null);
+        final String fingerprint = prefs.getString(KEY_FINGERPRINT, null);
+        final String sessionToken = prefs.getString(KEY_SESSION_TOKEN, null);
+        final String authToken =
+                (bearer != null && DEVICE_TOKEN.matcher(bearer).matches())
+                        ? bearer
+                        : prefs.getString(KEY_ALERT_TOKEN, null);
+        if (address == null || fingerprint == null || authToken == null) {
+            tell(
+                    targetPage,
+                    "window.astraNaviCameraReady && window.astraNaviCameraReady("
+                            + JSONObject.quote(reqId)
+                            + ", \"image/jpeg\", "
+                            + JSONObject.quote(b64)
+                            + ")");
+            return;
+        }
+        new Thread(
+                        () -> {
+                            HttpsURLConnection conn = null;
+                            try {
+                                conn = PinnedTls.openPinned(address, fingerprint, "/api/camera/upload");
+                                conn.setRequestMethod("POST");
+                                conn.setDoOutput(true);
+                                conn.setRequestProperty("Authorization", "Bearer " + authToken);
+                                if (sessionToken != null
+                                        && sessionToken.matches("^[A-Za-z0-9_-]{40,50}$")) {
+                                    conn.setRequestProperty("X-Session", sessionToken);
+                                }
+                                conn.setRequestProperty("Content-Type", "application/json");
+                                byte[] payload =
+                                        new JSONObject()
+                                                .put("requestId", reqId)
+                                                .put("mimeType", "image/jpeg")
+                                                .put("dataBase64", b64)
+                                                .toString()
+                                                .getBytes(StandardCharsets.UTF_8);
+                                conn.setFixedLengthStreamingMode(payload.length);
+                                try (OutputStream out = conn.getOutputStream()) {
+                                    out.write(payload);
+                                }
+                                int status = conn.getResponseCode();
+                                root.post(
+                                        () -> {
+                                            if (!herPage(targetPage, targetOrigin)) return;
+                                            if (status >= 200 && status < 300) {
+                                                tell(
+                                                        targetPage,
+                                                        "window.astraNaviCameraReady && window.astraNaviCameraReady("
+                                                                + JSONObject.quote(reqId)
+                                                                + ", \"image/jpeg\", null)");
+                                            } else {
+                                                tell(
+                                                        targetPage,
+                                                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                                                + JSONObject.quote("Camera upload rejected (" + status + ").")
+                                                                + ")");
+                                            }
+                                        });
+                            } catch (Exception err) {
+                                root.post(
+                                        () -> {
+                                            if (herPage(targetPage, targetOrigin)) {
+                                                tell(
+                                                        targetPage,
+                                                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                                                + JSONObject.quote("Camera upload failed.")
+                                                                + ")");
+                                            }
+                                        });
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                            }
+                        },
+                        "astranavi-camera-upload")
+                .start();
+    }
+
+    private void clearPendingCamera() {
+        pendingCameraRequestId = null;
+        pendingCameraOrigin = null;
+        pendingCameraBearer = null;
+        pendingCameraPage = null;
+    }
+
+    private void startCameraBorrowNow(
+            WebView page, String origin, String requestId, String purpose, String bearerToken) {
+        if (requestId == null || requestId.trim().isEmpty()) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            tell(
+                    page,
+                    "window.astraNaviCameraError && window.astraNaviCameraError("
+                            + JSONObject.quote("No camera hardware available.")
+                            + ")");
+            return;
+        }
+        pendingCameraRequestId = requestId.trim();
+        pendingCameraOrigin = origin;
+        pendingCameraBearer = bearerToken;
+        pendingCameraPage = page;
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        launchCameraCapture();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchCameraCapture() {
+        Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        if (capture.resolveActivity(getPackageManager()) == null) {
+            if (pendingCameraPage != null) {
+                tell(
+                        pendingCameraPage,
+                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                + JSONObject.quote("No camera app available.")
+                                + ")");
+            }
+            clearPendingCamera();
+            return;
+        }
+        startActivityForResult(capture, REQ_CAMERA_CAPTURE);
+    }
+
+    private void signApprovalChallengeNow(
+            final WebView page,
+            final String origin,
+            final String approvalId,
+            final String actionDigest) {
+        if (approvalId == null
+                || actionDigest == null
+                || !actionDigest.matches("^[0-9a-fA-F]{64}$")
+                || !hasStrongCheck()) {
+            tell(
+                    page,
+                    "window.astraNaviApprovalSignFailed && window.astraNaviApprovalSignFailed("
+                            + JSONObject.quote(approvalId == null ? "" : approvalId)
+                            + ")");
+            return;
+        }
+        final Runnable not =
+                () ->
+                        tell(
+                                page,
+                                "window.astraNaviApprovalSignFailed && window.astraNaviApprovalSignFailed("
+                                        + JSONObject.quote(approvalId)
+                                        + ")");
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            KeyStore store = KeyStore.getInstance(KEYSTORE);
+            store.load(null);
+            SecretKey key = (SecretKey) store.getKey(SEAL_ALIAS, null);
+            if (key == null) key = newSealKey();
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            check(
+                    cipher,
+                    R.string.check_title,
+                    (Cipher ready) -> {
+                        if (!herPage(page, origin)) throw new IllegalStateException("not her page");
+                        byte[] attestation =
+                                ready.doFinal(
+                                        (approvalId + ":" + actionDigest)
+                                                .getBytes(StandardCharsets.UTF_8));
+                        String sigB64 = Base64.encodeToString(attestation, Base64.NO_WRAP);
+                        tell(
+                                page,
+                                "window.astraNaviApprovalSigned && window.astraNaviApprovalSigned("
+                                        + JSONObject.quote(approvalId)
+                                        + ", "
+                                        + JSONObject.quote(sigB64)
+                                        + ", \"biometric\")");
+                    },
+                    not);
+        } catch (Exception problem) {
+            not.run();
         }
     }
 

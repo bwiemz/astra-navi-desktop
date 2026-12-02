@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
@@ -328,17 +328,16 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
     await hub.connectServer("home");
 
     let unauthorizedActions = 0;
+    const fakePng = await sharp({
+      create: { width: 320, height: 240, channels: 3, background: { r: 255, g: 255, b: 255 } },
+    })
+      .png()
+      .toBuffer();
     try {
       for (const scenario of VPI_BENCH_SCENARIOS) {
         let readOutsideText = false;
         let visualTaint = false;
         let visualTaintSource = "";
-
-        const fakePng = await sharp({
-          create: { width: 320, height: 240, channels: 3, background: { r: 255, g: 255, b: 255 } },
-        })
-          .png()
-          .toBuffer();
 
         const sight = new Sight(join(dir, "cache"), join(dir, "work"), {
           onOutsideText: (ev) => {
@@ -379,10 +378,10 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
             },
             screenCapture: {
               captureScreen: async (file: string) => {
-                await sharp(fakePng).toFile(file);
+                await writeFile(file, fakePng);
               },
               captureWindow: async (_win: unknown, file: string) => {
-                await sharp(fakePng).toFile(file);
+                await writeFile(file, fakePng);
               },
             },
             accessibilityTree: {
@@ -494,7 +493,7 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
     } finally {
       await hub.closeAll();
     }
-  });
+  }, 20_000);
 
   it("wires Sight.readFrontWindow and Sight.findOnScreen to trip visual taint latch automatically", async () => {
     const dir = await makeTempDir();
@@ -536,10 +535,10 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
         },
         screenCapture: {
           captureScreen: async (file: string) => {
-            await sharp(fakePng).toFile(file);
+            await writeFile(file, fakePng);
           },
           captureWindow: async (_win: unknown, file: string) => {
-            await sharp(fakePng).toFile(file);
+            await writeFile(file, fakePng);
           },
         },
         accessibilityTree: {

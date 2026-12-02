@@ -1,6 +1,7 @@
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { shown } from "./fleetRules.ts";
 import type { AnsweredFrom, StepQuestion } from "./missionPlan.ts";
+import { canonicalJsonBytes } from "./pluginSdk.ts";
 
 /**
  * Putting a mission's step to the user, wherever they are.
@@ -191,4 +192,201 @@ export class ApprovalDesk {
       showAtPc();
     });
   }
+}
+
+export type CrossDeviceAttestationType = "biometric" | "watch_tap" | "pin";
+
+export interface CrossDeviceApprovalToken {
+  tokenId: string;
+  approvalId: string;
+  actionDigest: string;
+  deviceId: string;
+  attestationType: CrossDeviceAttestationType;
+  expiresAt: number;
+  signature: string;
+}
+
+export interface MintCrossDeviceApprovalTokenInput {
+  approvalId: string;
+  actionDigest: string;
+  deviceId: string;
+  attestationType: CrossDeviceAttestationType;
+  expiresAt?: number;
+  ttlMs?: number;
+  tokenId?: string;
+  secret?: string | Buffer;
+  now?: number;
+}
+
+export interface VerifyCrossDeviceApprovalTokenContext {
+  expectedApprovalId?: string;
+  expectedActionDigest?: string;
+  expectedDeviceId?: string;
+  allowedAttestationTypes?: readonly CrossDeviceAttestationType[];
+  secret?: string | Buffer;
+  now?: number;
+  maxTtlMs?: number;
+  seenTokenIds?: Map<string, number>;
+  consume?: boolean;
+}
+
+const DEFAULT_APPROVAL_TOKEN_TTL_MS = 5 * 60_000;
+const MAX_APPROVAL_TOKEN_TTL_MS = 15 * 60_000;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const ATTESTATION_TYPES: ReadonlySet<string> = new Set(["biometric", "watch_tap", "pin"]);
+
+let processApprovalSecret: Buffer | null = null;
+
+function resolveApprovalSecret(secret?: string | Buffer): Buffer {
+  if (Buffer.isBuffer(secret) && secret.length > 0) return secret;
+  if (typeof secret === "string" && secret.length > 0) return Buffer.from(secret, "utf8");
+  if (!processApprovalSecret) {
+    processApprovalSecret = randomBytes(32);
+  }
+  return processApprovalSecret;
+}
+
+/** Computes the canonical 64-hex SHA-256 digest of an approval card command. */
+export function hashApprovalCommand(command: string): string {
+  return createHash("sha256").update(command, "utf8").digest("hex");
+}
+
+function approvalTokenSigningBytes(token: Omit<CrossDeviceApprovalToken, "signature">): Buffer {
+  return canonicalJsonBytes({
+    tokenId: token.tokenId,
+    approvalId: token.approvalId,
+    actionDigest: token.actionDigest.toLowerCase(),
+    deviceId: token.deviceId,
+    attestationType: token.attestationType,
+    expiresAt: token.expiresAt,
+  });
+}
+
+/** Mints an HMAC-SHA256 signed, bounded-TTL approval token bound to device, action digest, and attestation. */
+export function mintCrossDeviceApprovalToken(
+  input: MintCrossDeviceApprovalTokenInput,
+): CrossDeviceApprovalToken {
+  const approvalId = input.approvalId.trim();
+  const actionDigest = input.actionDigest.trim().toLowerCase();
+  const deviceId = input.deviceId.trim();
+  if (!approvalId || approvalId.length > 128) {
+    throw new Error("CrossDeviceApprovalToken requires a valid approvalId.");
+  }
+  if (!SHA256_HEX_RE.test(actionDigest)) {
+    throw new Error("CrossDeviceApprovalToken requires a 64-hex SHA-256 actionDigest.");
+  }
+  if (!deviceId || deviceId.length > 128) {
+    throw new Error("CrossDeviceApprovalToken requires a valid deviceId.");
+  }
+  if (!ATTESTATION_TYPES.has(input.attestationType)) {
+    throw new Error(`Unsupported attestationType "${String(input.attestationType)}".`);
+  }
+  const now = input.now ?? Date.now();
+  const rawExpires =
+    input.expiresAt !== undefined
+      ? Math.trunc(input.expiresAt)
+      : Math.trunc(now + Math.max(1000, Math.min(MAX_APPROVAL_TOKEN_TTL_MS, input.ttlMs ?? DEFAULT_APPROVAL_TOKEN_TTL_MS)));
+  if (!Number.isFinite(rawExpires) || rawExpires <= now) {
+    throw new Error("CrossDeviceApprovalToken expiresAt must be in the future.");
+  }
+  const tokenId = (input.tokenId?.trim() || randomBytes(16).toString("base64url")).slice(0, 128);
+  const unsigned: Omit<CrossDeviceApprovalToken, "signature"> = {
+    tokenId,
+    approvalId,
+    actionDigest,
+    deviceId,
+    attestationType: input.attestationType,
+    expiresAt: rawExpires,
+  };
+  const signature = createHmac("sha256", resolveApprovalSecret(input.secret))
+    .update(approvalTokenSigningBytes(unsigned))
+    .digest("base64url");
+  return { ...unsigned, signature };
+}
+
+/** Cryptographically verifies a CrossDeviceApprovalToken against expiry, signature, bindings, and replay map. */
+export function verifyCrossDeviceApprovalToken(
+  token: unknown,
+  ctx: VerifyCrossDeviceApprovalTokenContext = {},
+): boolean {
+  if (typeof token !== "object" || token === null || Array.isArray(token)) return false;
+  const record = token as Record<string, unknown>;
+  const tokenId = typeof record["tokenId"] === "string" ? record["tokenId"].trim() : "";
+  const approvalId = typeof record["approvalId"] === "string" ? record["approvalId"].trim() : "";
+  const actionDigest =
+    typeof record["actionDigest"] === "string" ? record["actionDigest"].trim().toLowerCase() : "";
+  const deviceId = typeof record["deviceId"] === "string" ? record["deviceId"].trim() : "";
+  const attestationType = record["attestationType"];
+  const expiresAt = record["expiresAt"];
+  const signature = typeof record["signature"] === "string" ? record["signature"].trim() : "";
+
+  if (!tokenId || tokenId.length > 128) return false;
+  if (!approvalId || approvalId.length > 128) return false;
+  if (!SHA256_HEX_RE.test(actionDigest)) return false;
+  if (!deviceId || deviceId.length > 128) return false;
+  if (typeof attestationType !== "string" || !ATTESTATION_TYPES.has(attestationType)) return false;
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return false;
+  if (!signature || !/^[A-Za-z0-9_-]{32,128}$/.test(signature)) return false;
+
+  const now = ctx.now ?? Date.now();
+  const maxTtlMs = ctx.maxTtlMs ?? MAX_APPROVAL_TOKEN_TTL_MS;
+  if (expiresAt <= now || expiresAt > now + maxTtlMs) return false;
+
+  if (ctx.expectedApprovalId !== undefined && approvalId !== ctx.expectedApprovalId) return false;
+  if (ctx.expectedDeviceId !== undefined && deviceId !== ctx.expectedDeviceId) return false;
+  if (
+    ctx.allowedAttestationTypes !== undefined &&
+    !ctx.allowedAttestationTypes.includes(attestationType as CrossDeviceAttestationType)
+  ) {
+    return false;
+  }
+  if (ctx.expectedActionDigest !== undefined) {
+    const expectedNorm = ctx.expectedActionDigest.trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(expectedNorm)) return false;
+    const actualDigestBuf = Buffer.from(actionDigest, "utf8");
+    const expectedDigestBuf = Buffer.from(expectedNorm, "utf8");
+    if (
+      actualDigestBuf.length !== expectedDigestBuf.length ||
+      !timingSafeEqual(actualDigestBuf, expectedDigestBuf)
+    ) {
+      return false;
+    }
+  }
+
+  let providedSigBuf: Buffer;
+  try {
+    providedSigBuf = Buffer.from(signature, "base64url");
+  } catch {
+    return false;
+  }
+  const expectedSigBuf = createHmac("sha256", resolveApprovalSecret(ctx.secret))
+    .update(
+      approvalTokenSigningBytes({
+        tokenId,
+        approvalId,
+        actionDigest,
+        deviceId,
+        attestationType: attestationType as CrossDeviceAttestationType,
+        expiresAt,
+      }),
+    )
+    .digest();
+  if (
+    providedSigBuf.length !== expectedSigBuf.length ||
+    !timingSafeEqual(providedSigBuf, expectedSigBuf)
+  ) {
+    return false;
+  }
+
+  if (ctx.seenTokenIds) {
+    for (const [seenId, exp] of ctx.seenTokenIds) {
+      if (exp <= now) ctx.seenTokenIds.delete(seenId);
+    }
+    if (ctx.seenTokenIds.has(tokenId)) return false;
+    if (ctx.consume !== false) {
+      ctx.seenTokenIds.set(tokenId, expiresAt);
+    }
+  }
+
+  return true;
 }

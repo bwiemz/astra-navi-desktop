@@ -1,4 +1,34 @@
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
+import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
+import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
+import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
+
+export interface MissionsPanelExtraData {
+  agentQueue?: readonly AgentQueueViewItem[];
+  workspaces?: readonly WorkspaceViewItem[];
+  workflows?: readonly WorkflowViewItem[];
+}
+
+interface MissionControlBridgeApi {
+  getSnapshot?: () => Promise<{
+    agentQueue?: AgentQueueViewItem[];
+    workspaces?: WorkspaceViewItem[];
+    workflows?: WorkflowViewItem[];
+  }>;
+  actMission?: (id: string, action: string) => Promise<{ ok: boolean; message: string }>;
+}
+
+interface MissionControlWindowApi {
+  missionControl?: MissionControlBridgeApi;
+  workbench?: {
+    missionControl?: MissionControlBridgeApi;
+  };
+}
+
+function getMissionControlApi(): MissionControlBridgeApi | undefined {
+  const win = (globalThis as unknown as { window?: MissionControlWindowApi }).window;
+  return win?.workbench?.missionControl ?? win?.missionControl;
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -86,106 +116,170 @@ export function renderMissionsPanel(
   container: HTMLElement,
   missions: readonly MissionDagView[],
   onAction: (id: string, action: MissionControlAction) => Promise<void>,
+  extra?: MissionsPanelExtraData,
 ): void {
   container.replaceChildren();
+  const missionsSection = el("div");
   if (missions.length === 0) {
     const empty = el("div", "card");
     empty.appendChild(el("p", "muted", "No durable multi-step missions recorded yet."));
-    container.appendChild(empty);
+    missionsSection.appendChild(empty);
+  } else {
+    for (const mission of missions) {
+      const card = el("article", "card");
+      const header = el("div", "card-header");
+      const info = el("div");
+      info.appendChild(el("h2", "card-title", mission.title));
+      info.appendChild(
+        el(
+          "p",
+          "muted",
+          `${mission.goal}${mission.wakeDescription ? ` · Wake: ${mission.wakeDescription}` : ""}`,
+        ),
+      );
+      header.appendChild(info);
+
+      const right = el("div", "btn-row");
+      right.appendChild(el("span", `badge ${mission.state}`, mission.state));
+
+      const addBtn = (
+        label: string,
+        action: MissionControlAction,
+        enabled: boolean,
+        cls = "",
+      ): void => {
+        if (!enabled) return;
+        const btn = el("button", cls, label);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          btn.disabled = true;
+          void onAction(mission.id, action);
+        });
+        right.appendChild(btn);
+      };
+
+      addBtn("Approve Step", "approve", mission.canApprove, "btn-ok");
+      addBtn("Pause", "pause", mission.canPauseOrCancel && mission.state !== "blocked");
+      addBtn("Resume", "resume", mission.canResume, "btn-primary");
+      addBtn("Rollback Checkpoint", "rollback", mission.canRollback);
+      addBtn("Cancel", "cancel", mission.canPauseOrCancel, "btn-danger");
+
+      header.appendChild(right);
+      card.appendChild(header);
+
+      if (mission.note) {
+        card.appendChild(el("p", "muted", `Status note: ${mission.note}`));
+      }
+
+      if (mission.nodes.length > 0) {
+        card.appendChild(buildDagSvg(mission));
+      }
+
+      const stepsWrap = el("div", "step-list");
+      for (const step of mission.nodes) {
+        const item = el("div", "step-item");
+        const top = el("div", "list-row-top");
+        top.appendChild(
+          el("strong", "", `Step ${step.index + 1}: ${step.title} (${step.whereName})`),
+        );
+        top.appendChild(el("span", `badge ${step.state}`, step.state));
+        item.appendChild(top);
+        item.appendChild(el("div", "muted", `Command: ${step.command}`));
+        if (step.approvedSummary) {
+          item.appendChild(el("div", "muted", step.approvedSummary));
+        }
+        if (step.outputPreview) {
+          const pre = el("pre", "code-box", step.outputPreview);
+          item.appendChild(pre);
+        }
+        if (step.diffPreview) {
+          const details = document.createElement("details");
+          const sum = el("summary", "muted", "Inspect step output / diff");
+          details.appendChild(sum);
+          details.appendChild(el("pre", "code-box", step.diffPreview));
+          item.appendChild(details);
+        }
+        stepsWrap.appendChild(item);
+      }
+      card.appendChild(stepsWrap);
+
+      if (mission.thread.length > 0) {
+        const details = document.createElement("details");
+        details.appendChild(
+          el("summary", "muted", `Checkpoint Timeline (${mission.thread.length} events)`),
+        );
+        for (const entry of mission.thread) {
+          details.appendChild(
+            el("div", "muted", `[${entry.at.slice(0, 19).replace("T", " ")}] ${entry.kind}: ${entry.text}`),
+          );
+        }
+        card.appendChild(details);
+      }
+
+      missionsSection.appendChild(card);
+    }
+  }
+  container.appendChild(missionsSection);
+
+  const queueHost = el("div");
+  const wsHost = el("div");
+  const wfHost = el("div");
+  container.append(queueHost, wsHost, wfHost);
+
+  const dispatchMultiplex = async (id: string, prefixedAction: string): Promise<void> => {
+    if (typeof onAction === "function") {
+      await onAction(id, prefixedAction as MissionControlAction);
+      return;
+    }
+    const api = getMissionControlApi();
+    if (api?.actMission) {
+      await api.actMission(id, prefixedAction);
+    }
+  };
+
+  const renderExtra = (data: MissionsPanelExtraData): void => {
+    if (data.agentQueue) {
+      renderAgentQueuePanel(queueHost, data.agentQueue, {
+        onPause: (id) => dispatchMultiplex(id, "queue:pause"),
+        onResume: (id) => dispatchMultiplex(id, "queue:resume"),
+        onCancel: (id) => dispatchMultiplex(id, "queue:cancel"),
+        onEnqueue: (title) => dispatchMultiplex(title, "queue:enqueue"),
+      });
+    }
+    if (data.workspaces) {
+      renderWorkspacesPanel(wsHost, data.workspaces, {
+        onCreate: (name) => dispatchMultiplex(name, "workspace:create"),
+        onWatch: (id) => dispatchMultiplex(id, "workspace:watch"),
+        onTakeover: (id) => dispatchMultiplex(id, "workspace:takeover"),
+        onHandback: (id) => dispatchMultiplex(id, "workspace:handback"),
+        onStop: (id) => dispatchMultiplex(id, "workspace:stop"),
+      });
+    }
+    if (data.workflows) {
+      renderWorkflowsPanel(wfHost, data.workflows, {
+        onRun: (id) => dispatchMultiplex(id, "workflow:run"),
+        onExport: (id) => dispatchMultiplex(id, "workflow:export"),
+      });
+    }
+  };
+
+  if (extra) {
+    renderExtra(extra);
     return;
   }
 
-  for (const mission of missions) {
-    const card = el("article", "card");
-    const header = el("div", "card-header");
-    const info = el("div");
-    info.appendChild(el("h2", "card-title", mission.title));
-    info.appendChild(
-      el(
-        "p",
-        "muted",
-        `${mission.goal}${mission.wakeDescription ? ` · Wake: ${mission.wakeDescription}` : ""}`,
-      ),
-    );
-    header.appendChild(info);
-
-    const right = el("div", "btn-row");
-    right.appendChild(el("span", `badge ${mission.state}`, mission.state));
-
-    const addBtn = (
-      label: string,
-      action: MissionControlAction,
-      enabled: boolean,
-      cls = "",
-    ): void => {
-      if (!enabled) return;
-      const btn = el("button", cls, label);
-      btn.type = "button";
-      btn.addEventListener("click", () => {
-        btn.disabled = true;
-        void onAction(mission.id, action);
-      });
-      right.appendChild(btn);
-    };
-
-    addBtn("Approve Step", "approve", mission.canApprove, "btn-ok");
-    addBtn("Pause", "pause", mission.canPauseOrCancel && mission.state !== "blocked");
-    addBtn("Resume", "resume", mission.canResume, "btn-primary");
-    addBtn("Rollback Checkpoint", "rollback", mission.canRollback);
-    addBtn("Cancel", "cancel", mission.canPauseOrCancel, "btn-danger");
-
-    header.appendChild(right);
-    card.appendChild(header);
-
-    if (mission.note) {
-      card.appendChild(el("p", "muted", `Status note: ${mission.note}`));
-    }
-
-    if (mission.nodes.length > 0) {
-      card.appendChild(buildDagSvg(mission));
-    }
-
-    const stepsWrap = el("div", "step-list");
-    for (const step of mission.nodes) {
-      const item = el("div", "step-item");
-      const top = el("div", "list-row-top");
-      top.appendChild(
-        el("strong", "", `Step ${step.index + 1}: ${step.title} (${step.whereName})`),
-      );
-      top.appendChild(el("span", `badge ${step.state}`, step.state));
-      item.appendChild(top);
-      item.appendChild(el("div", "muted", `Command: ${step.command}`));
-      if (step.approvedSummary) {
-        item.appendChild(el("div", "muted", step.approvedSummary));
-      }
-      if (step.outputPreview) {
-        const pre = el("pre", "code-box", step.outputPreview);
-        item.appendChild(pre);
-      }
-      if (step.diffPreview) {
-        const details = document.createElement("details");
-        const sum = el("summary", "muted", "Inspect step output / diff");
-        details.appendChild(sum);
-        details.appendChild(el("pre", "code-box", step.diffPreview));
-        item.appendChild(details);
-      }
-      stepsWrap.appendChild(item);
-    }
-    card.appendChild(stepsWrap);
-
-    if (mission.thread.length > 0) {
-      const details = document.createElement("details");
-      details.appendChild(
-        el("summary", "muted", `Checkpoint Timeline (${mission.thread.length} events)`),
-      );
-      for (const entry of mission.thread) {
-        details.appendChild(
-          el("div", "muted", `[${entry.at.slice(0, 19).replace("T", " ")}] ${entry.kind}: ${entry.text}`),
-        );
-      }
-      card.appendChild(details);
-    }
-
-    container.appendChild(card);
+  const mcApi = getMissionControlApi();
+  if (mcApi?.getSnapshot) {
+    void mcApi
+      .getSnapshot()
+      .then((snap) => {
+        if (!snap) return;
+        renderExtra({
+          agentQueue: snap.agentQueue,
+          workspaces: snap.workspaces,
+          workflows: snap.workflows,
+        });
+      })
+      .catch(() => undefined);
   }
 }

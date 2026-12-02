@@ -1,0 +1,158 @@
+import type { ChatHistoryItem } from "node-llama-cpp";
+import type { ChatSessionLike, ChatSessionPromptOptions } from "../openaiBackend.ts";
+import {
+  normalizeMessagesToSimple,
+  type ModelSpec,
+  type ProviderAdapter,
+  type ProviderCompletionRequest,
+  type ProviderResponse,
+} from "./types.ts";
+
+export interface LocalLlamaBridge {
+  createNativeSession(systemPrompt: string): Promise<ChatSessionLike>;
+  sideQuestion(instructions: string, text: string, signal?: AbortSignal): Promise<string | null>;
+  isAvailable(): Promise<{ ok: boolean; reason?: string }>;
+  getModelLabel(): string;
+  getContextWindow(): number;
+}
+
+class DeferredLocalLlamaSession implements ChatSessionLike {
+  private readonly bridge: LocalLlamaBridge;
+  private systemPrompt: string;
+  private history: ChatHistoryItem[] = [];
+  private inner: ChatSessionLike | null = null;
+  private disposed = false;
+
+  constructor(bridge: LocalLlamaBridge, systemPrompt: string) {
+    this.bridge = bridge;
+    this.systemPrompt = systemPrompt;
+  }
+
+  private async ensureInner(): Promise<ChatSessionLike> {
+    if (this.disposed) throw new Error("LocalLlama session has been disposed.");
+    if (!this.inner) {
+      this.inner = await this.bridge.createNativeSession(this.systemPrompt);
+      if (this.history.length > 0) {
+        const sys = this.inner.getChatHistory().filter((i) => i.type === "system");
+        this.inner.setChatHistory([...sys, ...this.history]);
+      }
+    }
+    return this.inner;
+  }
+
+  getChatHistory(): ChatHistoryItem[] {
+    if (this.inner) return this.inner.getChatHistory();
+    return [{ type: "system", text: this.systemPrompt }, ...this.history];
+  }
+
+  setChatHistory(items: ChatHistoryItem[]): void {
+    const sys = items.find((i) => i.type === "system");
+    if (sys && sys.type === "system" && typeof sys.text === "string") {
+      this.systemPrompt = sys.text;
+    }
+    this.history = items.filter((i) => i.type !== "system");
+    if (this.inner) {
+      this.inner.setChatHistory(items);
+    }
+  }
+
+  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    const session = await this.ensureInner();
+    const out = await session.prompt(text, options);
+    this.history = session.getChatHistory().filter((i) => i.type !== "system");
+    return out;
+  }
+
+  async decide(
+    options: unknown,
+    extra?: { functions?: ChatSessionPromptOptions["functions"]; signal?: AbortSignal },
+  ): Promise<{ claimed: { value: number } }> {
+    const session = await this.ensureInner();
+    return session.decide(options, extra);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.inner?.dispose();
+    this.inner = null;
+  }
+}
+
+export class LocalLlamaAdapter implements ProviderAdapter {
+  readonly id = "local-llama" as const;
+  readonly locality = "local-gguf" as const;
+  private readonly bridge: LocalLlamaBridge;
+  private readonly defaultModelId: string;
+
+  constructor(bridge: LocalLlamaBridge, defaultModelId = "auto") {
+    this.bridge = bridge;
+    this.defaultModelId = defaultModelId;
+  }
+
+  getModelSpec(modelId = this.defaultModelId): ModelSpec {
+    return {
+      provider: "local-llama",
+      modelId: modelId || this.defaultModelId,
+      label: this.bridge.getModelLabel(),
+      locality: "local-gguf",
+      supportsTools: true,
+      supportsVision: false,
+      supportsStructuredOutput: true,
+      contextWindow: this.bridge.getContextWindow(),
+    };
+  }
+
+  isAvailable(): Promise<{ ok: boolean; reason?: string }> {
+    return this.bridge.isAvailable();
+  }
+
+  async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
+    const modelId = req.modelId ?? this.defaultModelId;
+    const { system, turns } = normalizeMessagesToSimple(req.messages, req.systemPrompt);
+    const lastUser = [...turns].reverse().find((t) => t.role === "user")?.content ?? "";
+
+    if (!req.tools && !req.onTextChunk && turns.length <= 1) {
+      const side = await this.bridge.sideQuestion(system, lastUser, req.signal);
+      if (side !== null) {
+        return {
+          text: side,
+          provider: "local-llama",
+          modelId,
+          locality: "local-gguf",
+        };
+      }
+    }
+
+    const session = await this.bridge.createNativeSession(system);
+    const prior = turns.slice(0, -1).map(
+      (t): ChatHistoryItem =>
+        t.role === "user"
+          ? { type: "user", text: t.content }
+          : { type: "model", response: [t.content] },
+    );
+    if (prior.length > 0) {
+      session.setChatHistory([{ type: "system", text: system }, ...prior]);
+    }
+    const text = await session.prompt(lastUser, {
+      ...(req.tools ? { functions: req.tools } : {}),
+      ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
+      ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+      ...(req.onTextChunk ? { onTextChunk: req.onTextChunk } : {}),
+    });
+    return {
+      text,
+      provider: "local-llama",
+      modelId,
+      locality: "local-gguf",
+    };
+  }
+
+  createSession(options: {
+    taskId: string;
+    modelId: string;
+    systemPrompt: string;
+  }): ChatSessionLike {
+    return new DeferredLocalLlamaSession(this.bridge, options.systemPrompt);
+  }
+}

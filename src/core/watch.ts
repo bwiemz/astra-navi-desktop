@@ -1,4 +1,5 @@
 import type { WindowSeen } from "./hands.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 
 /**
  * Keeping watch on the screen.
@@ -55,6 +56,10 @@ export interface WatchDeps {
   ownApps: readonly string[];
   /** Programs the user has said she must never read. */
   skip(): readonly string[];
+  /** Unified exclusion policy (apps, URLs, paths). */
+  exclusionPolicy?: ExclusionPolicy;
+  /** Optional listener invoked when an active non-private stretch closes. */
+  onStretch?(stretch: Stretch): void;
   /** Something on screen looks like it needs attention. */
   onNotice?(notice: WatchNotice): void;
   /** Optional active user form of address so `[screen]` lines avoid "Captain" when customized. */
@@ -234,8 +239,20 @@ export class ScreenWatch {
     await stop?.().catch(() => undefined);
   }
 
+  private effectiveSkip(): readonly string[] {
+    const base = this.deps.skip();
+    return this.deps.exclusionPolicy ? this.deps.exclusionPolicy.mergeSkipApps(base) : base;
+  }
+
+  private isExcludedSeen(seen: Pick<WindowSeen, "app" | "title">): boolean {
+    if (this.deps.exclusionPolicy?.isExcluded({ app: seen.app })) return true;
+    return isPrivate(seen, this.effectiveSkip());
+  }
+
   private whyUnread(front: WindowSeen & { secret: boolean }): string | null {
-    return front.secret ? "it is private" : unreadable(front, this.deps.skip());
+    return front.secret || this.deps.exclusionPolicy?.isExcluded({ app: front.app })
+      ? "it is private"
+      : unreadable(front, this.effectiveSkip());
   }
 
   private watching(): boolean {
@@ -259,7 +276,7 @@ export class ScreenWatch {
       const cameBack = !this.frontIsActive;
       this.frontIsActive = true;
       // Once private, private until another window comes to the front.
-      const secret = this.front.secret || isPrivate(seen, this.deps.skip());
+      const secret = this.front.secret || this.isExcludedSeen(seen);
       this.front = { ...this.front, ...seen, title: secret ? "" : this.front.title, secret };
       if (!secret && seen.title !== this.front.title) {
         // Titles can tick over every second (a player's clock); wait for one that stays.
@@ -276,7 +293,7 @@ export class ScreenWatch {
     this.closeStretch(at);
     // A private window's title can itself say too much (the page open in a private tab),
     // so it is not kept at all.
-    const secret = isPrivate(seen, this.deps.skip());
+    const secret = this.isExcludedSeen(seen);
     this.front = { ...seen, title: secret ? "" : seen.title, since: at, secret };
     this.frontIsActive = true;
     this.pendingTitle = null;
@@ -303,7 +320,12 @@ export class ScreenWatch {
 
   private closeStretch(at: number): void {
     const last = this.stretches[this.stretches.length - 1];
-    if (last) last.to = at;
+    if (last) {
+      last.to = at;
+      if (!this.isExcludedSeen({ app: last.app, title: last.title })) {
+        this.deps.onStretch?.({ ...last });
+      }
+    }
   }
 
   private planRead(inMs: number): void {
@@ -404,7 +426,10 @@ export class ScreenWatch {
     const front = this.front;
     if (!front) return null;
     const unread = this.whyUnread(front);
-    if (unread) return { app: front.app, title: front.title, text: "", ageMs: 0, unread };
+    if (unread) {
+      const maskedTitle = this.isExcludedSeen(front) ? "" : front.title;
+      return { app: front.app, title: maskedTitle, text: "", ageMs: 0, unread };
+    }
     if (!this.reading || this.reading.id !== front.id) return null;
     const ageMs = this.now() - this.reading.at;
     if (ageMs > maxAgeMs) return null;
@@ -414,8 +439,15 @@ export class ScreenWatch {
   /** Where the user has been, oldest first. The last stretch runs to now. */
   timeline(): Stretch[] {
     const at = this.now();
-    return this.stretches.map((stretch, index) =>
-      index === this.stretches.length - 1 ? { ...stretch, to: at } : { ...stretch },
-    );
+    return this.stretches.map((stretch, index) => {
+      const to = index === this.stretches.length - 1 ? at : stretch.to;
+      const excluded = this.isExcludedSeen({ app: stretch.app, title: stretch.title });
+      return {
+        app: stretch.app,
+        title: excluded ? "" : stretch.title,
+        from: stretch.from,
+        to,
+      };
+    });
   }
 }

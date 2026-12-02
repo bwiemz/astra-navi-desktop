@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import sharp from "sharp";
 import { gameOnCard, readLinuxGpuVram } from "../cardWatch.ts";
@@ -20,12 +21,33 @@ import {
   type WindowAction,
   type WindowDetail,
 } from "../desktop.ts";
-import type { ControlList, Hands } from "../hands.ts";
+import { Hands, type ControlList, type HandsAbilities } from "../hands.ts";
 import { startMonitor } from "../notices.ts";
+import { resolveBundledRoot } from "../paths.ts";
 import { SHIP_EARS_RATE } from "../shipEars.ts";
-import type { PlatformAdapter, PlatformAudioStream } from "./adapter.ts";
+import type {
+  PlatformAdapter,
+  PlatformAudioStream,
+  PlatformCompanionOverlay,
+} from "./adapter.ts";
+import { XdgDesktopPortalAdapter, type XdgPortalCapabilities } from "./xdgPortal.ts";
 
 const execFileAsync = promisify(execFile);
+
+export type LinuxCommandRunner = (
+  program: string,
+  args: readonly string[],
+  timeoutMs?: number,
+) => Promise<{ stdout: string; stderr?: string }>;
+
+const defaultRunner: LinuxCommandRunner = async (program, args, timeoutMs = 10_000) => {
+  const res = await execFileAsync(program, args, {
+    timeout: timeoutMs,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { stdout: res.stdout, stderr: res.stderr };
+};
 
 /** Parses `pw-dump` JSON output for active application audio streams. */
 export function parsePipeWireStreams(pwDumpJson: string): PlatformAudioStream[] {
@@ -53,27 +75,95 @@ export function parsePipeWireStreams(pwDumpJson: string): PlatformAudioStream[] 
   return streams;
 }
 
+export interface LinuxPlatformAdapterOptions {
+  scriptDir: string;
+  hands?: Hands;
+  handsScript?: string;
+  portal?: XdgDesktopPortalAdapter;
+  companionOverlay?: PlatformCompanionOverlay;
+  runner?: LinuxCommandRunner;
+  env?: NodeJS.ProcessEnv;
+}
+
 export class LinuxPlatformAdapter implements PlatformAdapter {
   readonly platform = "linux" as const;
   private readonly scriptDir: string;
-  private readonly hands?: Hands;
+  private readonly hands: Hands;
+  private readonly ownsHands: boolean;
+  private readonly portal: XdgDesktopPortalAdapter;
+  private readonly runner: LinuxCommandRunner;
+  private readonly env: NodeJS.ProcessEnv;
+  readonly windowManager: PlatformAdapter["windowManager"];
 
-  constructor(options: { scriptDir: string; hands?: Hands }) {
+  constructor(options: LinuxPlatformAdapterOptions) {
     this.scriptDir = options.scriptDir;
-    this.hands = options.hands;
+    this.env = options.env ?? process.env;
+    this.runner = options.runner ?? defaultRunner;
+    this.portal = options.portal ?? new XdgDesktopPortalAdapter({ env: this.env });
+
+    if (options.hands) {
+      const wrappedAdapter = (options.hands as unknown as { options?: { adapter?: unknown } })
+        ?.options?.adapter;
+      if (wrappedAdapter) {
+        throw new Error("Circular Hands/LinuxPlatformAdapter reference is not allowed.");
+      }
+      this.hands = options.hands;
+      this.ownsHands = false;
+    } else {
+      const scriptPath =
+        options.handsScript ?? join(resolveBundledRoot(process.cwd()), "hands", "hands.py");
+      this.hands = new Hands({ script: scriptPath });
+      this.ownsHands = true;
+    }
+
+    this.windowManager = {
+      layout: (): Promise<DesktopLayout> => desktopLayout(this.scriptDir, { env: this.env }),
+      windowAt: (x: number, y: number) => windowAt(this.scriptDir, x, y, { env: this.env }),
+      act: (windowId: string, action: WindowAction) =>
+        actOnWindow(this.scriptDir, windowId, action, { env: this.env }),
+      lockScreen: () => lockScreen(),
+      ...(options.companionOverlay ? { companionOverlay: options.companionOverlay } : {}),
+    };
   }
 
   private requireHands(): Hands {
-    if (!this.hands) throw new Error("Desktop hands helper is not available.");
     return this.hands;
   }
 
-  readonly windowManager: PlatformAdapter["windowManager"] = {
-    layout: (): Promise<DesktopLayout> => desktopLayout(this.scriptDir),
-    windowAt: (x: number, y: number) => windowAt(this.scriptDir, x, y),
-    act: (windowId: string, action: WindowAction) => actOnWindow(this.scriptDir, windowId, action),
-    lockScreen: () => lockScreen(),
-  };
+  async portalCapabilities(): Promise<XdgPortalCapabilities> {
+    return this.portal.probe();
+  }
+
+  async abilities(): Promise<HandsAbilities> {
+    const [base, caps] = await Promise.all([
+      this.requireHands().abilities(),
+      this.portal.probe().catch(() => null),
+    ]);
+    if (base.controls || !caps || caps.notices.length === 0) {
+      return base;
+    }
+    const extra = caps.notices[0];
+    const problem = base.controlsProblem
+      ? `${base.controlsProblem} (${extra})`
+      : (extra ?? "");
+    return {
+      controls: base.controls,
+      controlsProblem: problem,
+      input: base.input,
+    };
+  }
+
+  async rest(): Promise<void> {
+    if (this.ownsHands) {
+      await this.hands.rest();
+    }
+  }
+
+  dispose(): void {
+    if (this.ownsHands) {
+      void this.hands.dispose().catch(() => undefined);
+    }
+  }
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
     controls: (target, words): Promise<ControlList> => this.requireHands().controls(target, words),
@@ -110,14 +200,70 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     setMuted: (muted: boolean) => setMuted(muted),
   };
 
+  private async captureFullScreenTo(outPath: string): Promise<void> {
+    const isWayland =
+      (this.env["XDG_SESSION_TYPE"] ?? "").toLowerCase() === "wayland" ||
+      Boolean(this.env["WAYLAND_DISPLAY"]) ||
+      Boolean(this.env["HYPRLAND_INSTANCE_SIGNATURE"]) ||
+      Boolean(this.env["SWAYSOCK"]);
+    const display = this.env["DISPLAY"] ?? "";
+    const attempted: string[] = [];
+
+    const tryCmd = async (program: string, args: readonly string[]): Promise<boolean> => {
+      attempted.push(program);
+      try {
+        await this.runner(program, args, 10_000);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (await tryCmd("spectacle", ["-b", "-n", "-f", "-o", outPath])) return;
+
+    if (isWayland) {
+      if (await tryCmd("grim", [outPath])) return;
+      if (await tryCmd("gnome-screenshot", ["-f", outPath])) return;
+      attempted.push("xdg-portal-screencast");
+      const portalRes = await this.portal.captureScreenFrame(outPath).catch(() => null);
+      if (portalRes?.ok) return;
+      if (display) {
+        if (await tryCmd("import", ["-window", "root", outPath])) return;
+      }
+    } else {
+      if (await tryCmd("import", ["-window", "root", outPath])) return;
+      if (await tryCmd("scrot", [outPath])) return;
+      if (display) {
+        if (
+          await tryCmd("ffmpeg", [
+            "-y",
+            "-f",
+            "x11grab",
+            "-i",
+            display,
+            "-frames:v",
+            "1",
+            outPath,
+          ])
+        ) {
+          return;
+        }
+      }
+    }
+
+    throw new Error(
+      `Linux screen capture failed; tried: ${attempted.join(", ") || "none"}.`,
+    );
+  }
+
   readonly screenCapture: PlatformAdapter["screenCapture"] = {
     captureScreen: async (outPath: string) => {
-      await execFileAsync("spectacle", ["-b", "-n", "-f", "-o", outPath], { timeout: 10_000 });
+      await this.captureFullScreenTo(outPath);
     },
     captureWindow: async (window: WindowDetail, outPath: string) => {
       const fullTmp = `${outPath}.full.png`;
       try {
-        await execFileAsync("spectacle", ["-b", "-n", "-f", "-o", fullTmp], { timeout: 10_000 });
+        await this.captureFullScreenTo(fullTmp);
         const meta = await sharp(fullTmp).metadata();
         const imgW = meta.width ?? 0;
         const imgH = meta.height ?? 0;
@@ -136,7 +282,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   readonly audioLoopback: PlatformAdapter["audioLoopback"] = {
     isAvailable: async () => {
       try {
-        await execFileAsync("wpctl", ["--version"], { timeout: 3_000 });
+        await this.runner("wpctl", ["--version"], 3_000);
         return true;
       } catch {
         return false;
@@ -144,10 +290,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     },
     listStreams: async () => {
       try {
-        const { stdout } = await execFileAsync("pw-dump", [], {
-          timeout: 5_000,
-          maxBuffer: 4 * 1024 * 1024,
-        });
+        const { stdout } = await this.runner("pw-dump", [], 5_000);
         return parsePipeWireStreams(stdout);
       } catch {
         return [];
@@ -172,7 +315,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   readonly systemNotices: PlatformAdapter["systemNotices"] = {
     isAvailable: async () => {
       try {
-        await execFileAsync("busctl", ["--user", "status"], { timeout: 3_000 });
+        await this.runner("busctl", ["--user", "status"], 3_000);
         return true;
       } catch {
         return false;

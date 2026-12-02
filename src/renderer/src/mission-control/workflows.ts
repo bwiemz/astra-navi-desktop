@@ -1,0 +1,118 @@
+export interface WorkflowViewItem {
+  id: string;
+  slug: string;
+  name: string;
+  version: number;
+  status: string;
+  mode: string;
+  stepCount: number;
+  updatedAt: string;
+}
+
+export interface WorkflowsPanelHandlers {
+  onRun(id: string): Promise<void>;
+  onDiff?(id: string, fromVersion: number, toVersion: number): Promise<string | null>;
+  onExport(id: string): Promise<void>;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export function renderWorkflowsPanel(
+  container: HTMLElement,
+  workflows: readonly WorkflowViewItem[],
+  handlers: WorkflowsPanelHandlers,
+): void {
+  container.replaceChildren();
+  const card = el("section", "card");
+  card.dataset.panel = "deterministic-workflows";
+
+  const header = el("div", "card-header");
+  const info = el("div");
+  info.appendChild(el("h2", "card-title", "Deterministic Script Workflows"));
+  info.appendChild(
+    el(
+      "p",
+      "muted",
+      `${workflows.length} recorded workflow(s) · replays at script speed (0 AI calls) until a check drifts`,
+    ),
+  );
+  header.appendChild(info);
+  card.appendChild(header);
+
+  if (workflows.length === 0) {
+    card.appendChild(el("p", "muted", "No deterministic workflows recorded yet."));
+    container.appendChild(card);
+    return;
+  }
+
+  const list = el("div", "step-list");
+  for (const wf of workflows) {
+    const item = el("article", "step-item");
+    item.dataset.workflowId = wf.id;
+
+    const top = el("div", "list-row-top");
+    top.appendChild(
+      el("strong", "", `${wf.name} (v${wf.version} · ${wf.stepCount} step(s) · ${wf.mode})`),
+    );
+    top.appendChild(el("span", `badge ${wf.status}`, wf.status));
+    item.appendChild(top);
+
+    const actions = el("div", "btn-row");
+    const runBtn = el("button", "btn-primary", "Run Script");
+    runBtn.type = "button";
+    runBtn.addEventListener("click", () => {
+      runBtn.disabled = true;
+      void handlers.onRun(wf.id).finally(() => {
+        runBtn.disabled = false;
+      });
+    });
+    actions.appendChild(runBtn);
+
+    const diffPre = el("pre", "code-box");
+    diffPre.hidden = true;
+
+    if (wf.version > 1 && handlers.onDiff) {
+      const onDiff = handlers.onDiff;
+      const diffBtn = el("button", "", `Diff v${wf.version - 1}..v${wf.version}`);
+      diffBtn.type = "button";
+      diffBtn.addEventListener("click", () => {
+        diffBtn.disabled = true;
+        void onDiff(wf.id, wf.version - 1, wf.version)
+          .then((text) => {
+            diffPre.textContent = text || "(no differences)";
+            diffPre.hidden = false;
+          })
+          .finally(() => {
+            diffBtn.disabled = false;
+          });
+      });
+      actions.appendChild(diffBtn);
+    }
+
+    const exportBtn = el("button", "", "Export Signed Bundle");
+    exportBtn.type = "button";
+    exportBtn.addEventListener("click", () => {
+      exportBtn.disabled = true;
+      void handlers.onExport(wf.id).finally(() => {
+        exportBtn.disabled = false;
+      });
+    });
+    actions.appendChild(exportBtn);
+
+    item.appendChild(actions);
+    item.appendChild(diffPre);
+    list.appendChild(item);
+  }
+
+  card.appendChild(list);
+  container.appendChild(card);
+}

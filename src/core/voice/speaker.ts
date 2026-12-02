@@ -66,6 +66,7 @@ export class Speaker {
   /** Bumped on stop, so audio from an interrupted reply is thrown away. */
   private generation = 0;
   private activeUtterance: { text: string; startedAtMs: number; durationMs: number } | null = null;
+  private playbackTimeline: { text: string; startedAtMs: number; durationMs: number }[] = [];
 
   constructor(options: SpeakerOptions) {
     this.options = options;
@@ -130,16 +131,32 @@ export class Speaker {
     this.splitter = new SentenceSplitter();
     this.dualSegmenter?.reset();
     this.activeUtterance = null;
+    this.playbackTimeline = [];
+  }
+
+  /** Clears finished playback timeline entries once the audio output finishes playing. */
+  clearPlaybackState(): void {
+    this.activeUtterance = null;
+    this.playbackTimeline = [];
   }
 
   /** Interrupts playback mid-utterance and reports how many words the user heard. */
   interrupt(
     nowMs = Date.now(),
   ): { fullText: string; heardText: string; spokenWordOffset: number; elapsedMs: number } | null {
-    const active = this.activeUtterance;
+    const timeline = [...this.playbackTimeline];
+    const fallbackActive = this.activeUtterance;
     this.stop();
+    const active =
+      timeline.find(
+        (entry) => nowMs >= entry.startedAtMs && nowMs < entry.startedAtMs + entry.durationMs,
+      ) ??
+      [...timeline].reverse().find((entry) => nowMs >= entry.startedAtMs + entry.durationMs) ??
+      timeline.find((entry) => nowMs < entry.startedAtMs) ??
+      timeline[timeline.length - 1] ??
+      fallbackActive;
     if (!active) return null;
-    const elapsedMs = Math.max(0, nowMs - active.startedAtMs);
+    const elapsedMs = Math.max(0, Math.min(active.durationMs, nowMs - active.startedAtMs));
     const offset = estimateSpokenOffset(active.text, elapsedMs, active.durationMs);
     const report = {
       fullText: active.text,
@@ -222,7 +239,22 @@ export class Speaker {
         this.options.onSynthesized?.(ms);
         const durationMs = (audio.samples.length / Math.max(1, audio.sampleRate)) * 1000;
         const visemes = textToVisemes(spokenText, durationMs, item.spokenLanguage);
-        this.activeUtterance = { text: spokenText, startedAtMs: Date.now(), durationMs };
+        const now = Date.now();
+        while (
+          this.playbackTimeline.length > 0 &&
+          (this.playbackTimeline[0]?.startedAtMs ?? 0) + (this.playbackTimeline[0]?.durationMs ?? 0) <= now
+        ) {
+          this.playbackTimeline.shift();
+        }
+        const prev = this.playbackTimeline[this.playbackTimeline.length - 1];
+        const scheduledStart = prev
+          ? Math.max(now, prev.startedAtMs + prev.durationMs + 120)
+          : now;
+        const entry = { text: spokenText, startedAtMs: scheduledStart, durationMs };
+        this.playbackTimeline.push(entry);
+        if (this.playbackTimeline.length === 1) {
+          this.activeUtterance = entry;
+        }
         if (
           this.options.dualLanguage?.enabled &&
           item.subtitleText !== undefined &&

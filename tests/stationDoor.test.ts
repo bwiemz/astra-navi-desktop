@@ -1,12 +1,11 @@
-import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { request as plainRequest } from "node:http";
 import { request as secureRequest } from "node:https";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { writeSelfSignedCertFiles } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
 
 /**
@@ -28,11 +27,11 @@ beforeAll(async () => {
     onStop: () => undefined,
     localAddresses: () => ["127.0.0.1"],
     makeCertificate: async (target) => {
-      await promisify(execFile)("openssl", [
-        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-        "-keyout", join(target, "key.pem"), "-out", join(target, "cert.pem"),
-        "-days", "2", "-subj", "/CN=test",
-      ]); // prettier-ignore
+      await writeSelfSignedCertFiles(join(target, "key.pem"), join(target, "cert.pem"), {
+        commonName: "test",
+        ipAddresses: ["127.0.0.1"],
+        days: 2,
+      });
     },
   });
   await station.start();

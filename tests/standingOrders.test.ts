@@ -191,8 +191,11 @@ describe("making a standing order", () => {
   });
 
   it("says in plain words what it will do", () => {
+    const expectedEnd = new Date(NOW.getTime() + 7 * 86_400_000).toISOString().slice(0, 10);
     expect(describeOrder(order({ everyMinutes: 10 }))).toMatch(
-      /^\[w-[0-9a-f]{6}\] "render done": every 10 min, run `ls renders` on this PC; tells you when the answer contains "final\.mp4"\. Ends 2026-11-28\.$/,
+      new RegExp(
+        `^\\[w-[0-9a-f]{6}\\] "render done": every 10 min, run \`ls renders\` on this PC; tells you when the answer contains "final\\.mp4"\\. Ends ${expectedEnd}\\.$`,
+      ),
     );
   });
 });
@@ -497,7 +500,9 @@ describe("carrying out a check", () => {
   it("runs a command on this PC and reads how it ended", async () => {
     const read = orderReader({ workspace: tmpdir() });
     const stop = new AbortController();
-    expect(await read(order({ command: "printf hello" }).check, stop.signal)).toEqual({
+    const helloCmd =
+      process.platform === "win32" ? "echo hello" : "printf hello";
+    expect(await read(order({ command: helloCmd }).check, stop.signal)).toEqual({
       ok: true,
       text: "hello",
     });

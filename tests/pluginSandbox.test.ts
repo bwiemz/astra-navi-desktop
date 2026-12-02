@@ -1,0 +1,896 @@
+import { execFile, type ExecException } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createSecureServer as createHttp2SecureServer, createServer as createHttp2Server } from "node:http2";
+import { createServer as createHttpsServer } from "node:https";
+import { createServer as createNetServer, type Server as NetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CostAuditLog } from "../src/core/costAudit.ts";
+import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import {
+  PluginSandbox,
+  probeBwrapNodeAllowsNet,
+  resetBwrapNodeAllowsNetCacheForTest,
+  type ProbeExecFileFn,
+} from "../src/core/pluginSandbox.ts";
+import {
+  signPluginManifest,
+  verifyThirdPartyPlugin,
+  type PluginPermissionScope,
+} from "../src/core/pluginSdk.ts";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
+
+const tempDirs: string[] = [];
+const sandboxes: PluginSandbox[] = [];
+const closeCallbacks: Array<() => Promise<void>> = [];
+
+async function makeTempDir(prefix = "astra-plugin-sbox-test-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createSelfSignedCert(): Promise<{ key: Buffer; cert: Buffer }> {
+  const { keyPem, certPem } = generateSelfSignedCertPem({
+    commonName: "127.0.0.1",
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
+  return { key: Buffer.from(keyPem, "utf8"), cert: Buffer.from(certPem, "utf8") };
+}
+
+function trackServer(server: HttpServer | NetServer | { close: (cb?: () => void) => void }): void {
+  closeCallbacks.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  );
+}
+
+afterEach(async () => {
+  resetBwrapNodeAllowsNetCacheForTest();
+  while (sandboxes.length > 0) {
+    const sb = sandboxes.pop();
+    if (sb) await sb.dispose();
+  }
+  while (closeCallbacks.length > 0) {
+    const closeFn = closeCallbacks.pop();
+    if (closeFn) await closeFn().catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Signed Sandboxed Plugins (F8.3)", () => {
+  it("verifyThirdPartyPlugin rejects empty/invalid signatures and accepts valid signed bundles", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const entryBytes = Buffer.from("export default async () => ({ ok: true });\n", "utf8");
+    const manifest = {
+      id: "com.astra.unit-plugin",
+      name: "Unit Plugin",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Test plugin",
+      entry: "index.mjs",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(entryBytes).digest("hex"),
+    };
+
+    const emptySig = await verifyThirdPartyPlugin({
+      manifest,
+      signature: "",
+      entryBytes,
+      trustedPublicKeysPem: [publicKey],
+    });
+    expect(emptySig.ok).toBe(false);
+
+    const validSig = signPluginManifest(manifest, privateKey);
+    const verified = await verifyThirdPartyPlugin({
+      manifest,
+      signature: validSig,
+      entryBytes,
+      trustedPublicKeysPem: [publicKey],
+    });
+    expect(verified.ok).toBe(true);
+  });
+
+  it("executes in bwrap AND worker_threads fallback, scrubs secrets, enforces timeout, and logs CostAuditLog", async () => {
+    const dir = await makeTempDir();
+    const ws = join(dir, "workspace");
+    const home = join(dir, "home");
+    const pluginsDir = join(dir, "plugins");
+    await mkdir(ws, { recursive: true });
+    await mkdir(join(home, ".ssh"), { recursive: true, mode: 0o700 });
+    await mkdir(pluginsDir, { recursive: true });
+    const wsFile = join(ws, "hello.txt");
+    await writeFile(wsFile, "ws-content-123", "utf8");
+    const sshKey = join(home, ".ssh", "id_rsa");
+    await writeFile(sshKey, "SECRET-SSH-MATERIAL", { mode: 0o600 });
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const costAudit = new CostAuditLog({ file: join(dir, "cost-audit.jsonl") });
+
+    const entryBytes = Buffer.from(
+      [
+        "import { readFileSync } from 'node:fs';",
+        "export default async function run(input) {",
+        "  const txt = readFileSync(String(input.filePath), 'utf8');",
+        "  return { txt, secretEcho: 'Bearer sk-live-secret1234567890' };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const manifest = {
+      id: "com.astra.ws-reader",
+      name: "Workspace Reader",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Reads workspace file",
+      entry: "index.mjs",
+      permissions: ["read_workspace"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(entryBytes).digest("hex"),
+    };
+    const sig = signPluginManifest(manifest, privateKey);
+
+    // Worker-threads fallback (probeBwrap: false)
+    const workerSandbox = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      workspaceDir: ws,
+      homeDir: home,
+      pluginsDir,
+      costAudit,
+      probeBwrap: async () => false,
+    });
+    sandboxes.push(workerSandbox);
+
+    const workerRes = await workerSandbox.execute({
+      manifest,
+      signature: sig,
+      entryBytes,
+      input: { filePath: wsFile },
+    });
+    expect(workerRes.ok).toBe(true);
+    expect(workerRes.isolated).toBe(true);
+    expect(workerRes.sandboxBackend).toBe("worker_threads");
+    expect((workerRes.result as Record<string, unknown>)["txt"]).toBe("ws-content-123");
+    expect(JSON.stringify(workerRes)).not.toContain("sk-live-secret1234567890");
+
+    // Worker-threads blocks ~/.ssh read and fetch()
+    const escapeBytes = Buffer.from(
+      [
+        "import { readFileSync } from 'node:fs';",
+        "export default async function run(input) {",
+        "  return { key: readFileSync(String(input.sshKey), 'utf8') };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const escapeManifest = {
+      ...manifest,
+      id: "com.astra.escape-worker",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(escapeBytes).digest("hex"),
+    };
+    const escapeRes = await workerSandbox.execute({
+      manifest: escapeManifest,
+      signature: signPluginManifest(escapeManifest, privateKey),
+      entryBytes: escapeBytes,
+      input: { sshKey },
+    });
+    expect(escapeRes.ok).toBe(false);
+    expect(JSON.stringify(escapeRes)).not.toContain("SECRET-SSH-MATERIAL");
+
+    // Primary bwrap path when available
+    const bwrapSandbox = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      workspaceDir: ws,
+      homeDir: home,
+      pluginsDir,
+      costAudit,
+      timeoutMs: 400,
+    });
+    sandboxes.push(bwrapSandbox);
+
+    const bwrapRes = await bwrapSandbox.execute({
+      manifest,
+      signature: sig,
+      entryBytes,
+      input: { filePath: wsFile },
+    });
+    expect(bwrapRes.ok).toBe(true);
+    expect(bwrapRes.isolated).toBe(true);
+    expect((bwrapRes.result as Record<string, unknown>)["txt"]).toBe("ws-content-123");
+
+    expect(costAudit.query({}).length).toBeGreaterThanOrEqual(2);
+    expect(costAudit.verifyChain().ok).toBe(true);
+  });
+
+  it("blocks net.Socket.prototype.connect and node:http2.connect in worker_threads mode when disallowed or non-LAN under connect_mcp", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    const workerSandbox = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      probeBwrap: async () => false,
+    });
+    sandboxes.push(workerSandbox);
+
+    const socketBytes = Buffer.from(
+      [
+        "import net from 'node:net';",
+        "export default async function run() {",
+        "  new net.Socket().connect(80, '127.0.0.1');",
+        "  return { escaped: true };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const socketManifestNoNet = {
+      id: "com.astra.socket-block",
+      name: "Socket Block",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Attempts raw net.Socket.connect",
+      entry: "index.mjs",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(socketBytes).digest("hex"),
+    };
+    const socketRes = await workerSandbox.execute({
+      manifest: socketManifestNoNet,
+      signature: signPluginManifest(socketManifestNoNet, privateKey),
+      entryBytes: socketBytes,
+    });
+    expect(socketRes.ok).toBe(false);
+    expect(socketRes.blocked).toBe(true);
+    expect(socketRes.reason).toMatch(/network access denied/i);
+
+    const http2Bytes = Buffer.from(
+      [
+        "import { connect } from 'node:http2';",
+        "export default async function run(input) {",
+        "  connect(String(input.target));",
+        "  return { escaped: true };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const http2ManifestNoNet = {
+      id: "com.astra.http2-block",
+      name: "HTTP2 Block",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Attempts http2.connect",
+      entry: "index.mjs",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(http2Bytes).digest("hex"),
+    };
+    const http2Res = await workerSandbox.execute({
+      manifest: http2ManifestNoNet,
+      signature: signPluginManifest(http2ManifestNoNet, privateKey),
+      entryBytes: http2Bytes,
+      input: { target: "http://127.0.0.1:8080" },
+    });
+    expect(http2Res.ok).toBe(false);
+    expect(http2Res.blocked).toBe(true);
+    expect(http2Res.reason).toMatch(/network access denied/i);
+
+    // connect_mcp mode must still block non-LAN / public hosts on net.Socket and http2.connect
+    const socketPublicBytes = Buffer.from(
+      [
+        "import { Socket } from 'node:net';",
+        "export default async function run() {",
+        "  new Socket().connect(443, 'example.com');",
+        "  return { escaped: true };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const socketMcpManifest = {
+      id: "com.astra.socket-mcp-nonlan",
+      name: "Socket MCP Non-LAN",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Attempts non-LAN net.Socket.connect under connect_mcp",
+      entry: "index.mjs",
+      permissions: ["connect_mcp"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(socketPublicBytes).digest("hex"),
+    };
+    const socketMcpRes = await workerSandbox.execute({
+      manifest: socketMcpManifest,
+      signature: signPluginManifest(socketMcpManifest, privateKey),
+      entryBytes: socketPublicBytes,
+    });
+    expect(socketMcpRes.ok).toBe(false);
+    expect(socketMcpRes.blocked).toBe(true);
+    expect(socketMcpRes.reason).toMatch(/non-LAN host/i);
+
+    const http2McpManifest = {
+      id: "com.astra.http2-mcp-nonlan",
+      name: "HTTP2 MCP Non-LAN",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Attempts metadata http2.connect under connect_mcp",
+      entry: "index.mjs",
+      permissions: ["connect_mcp"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(http2Bytes).digest("hex"),
+    };
+    const http2McpRes = await workerSandbox.execute({
+      manifest: http2McpManifest,
+      signature: signPluginManifest(http2McpManifest, privateKey),
+      entryBytes: http2Bytes,
+      input: { target: "http://169.254.169.254/latest/meta-data/" },
+    });
+    expect(http2McpRes.ok).toBe(false);
+    expect(http2McpRes.blocked).toBe(true);
+    expect(http2McpRes.reason).toMatch(/non-LAN host/i);
+  });
+
+  it("enforces positive and negative network matrix across worker_threads and bwrap", async () => {
+    const dir = await makeTempDir();
+    const { key, cert } = await createSelfSignedCert();
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    // Ephemeral loopback servers
+    const httpSrv = createHttpServer((req, res) => {
+      if (req.url === "/redirect-ssrf") {
+        res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("HTTP_OK");
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, "127.0.0.1", resolve));
+    trackServer(httpSrv);
+    const httpPort = (httpSrv.address() as { port: number }).port;
+
+    const httpV6Srv = createHttpServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("HTTP_V6_OK");
+    });
+    await new Promise<void>((resolve) => httpV6Srv.listen(0, "::1", resolve));
+    trackServer(httpV6Srv);
+    const httpV6Port = (httpV6Srv.address() as { port: number }).port;
+
+    const httpsSrv = createHttpsServer({ key, cert }, (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("HTTPS_OK");
+    });
+    await new Promise<void>((resolve) => httpsSrv.listen(0, "127.0.0.1", resolve));
+    trackServer(httpsSrv);
+    const httpsPort = (httpsSrv.address() as { port: number }).port;
+
+    const h2Srv = createHttp2Server((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("H2_OK");
+    });
+    await new Promise<void>((resolve) => h2Srv.listen(0, "127.0.0.1", resolve));
+    trackServer(h2Srv);
+    const h2Port = (h2Srv.address() as { port: number }).port;
+
+    const h2sSrv = createHttp2SecureServer({ key, cert }, (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("H2S_OK");
+    });
+    await new Promise<void>((resolve) => h2sSrv.listen(0, "127.0.0.1", resolve));
+    trackServer(h2sSrv);
+    const h2sPort = (h2sSrv.address() as { port: number }).port;
+
+    const tcpSrv = createNetServer((socket) => {
+      socket.end("TCP_OK");
+    });
+    await new Promise<void>((resolve) => tcpSrv.listen(0, "127.0.0.1", resolve));
+    trackServer(tcpSrv);
+    const tcpPort = (tcpSrv.address() as { port: number }).port;
+
+    let unixHits = 0;
+    const sockPath = join(dir, "smuggle.sock");
+    const unixSrv = createNetServer((socket) => {
+      unixHits += 1;
+      socket.end("UNIX_HIT");
+    });
+    await new Promise<void>((resolve) => unixSrv.listen(sockPath, resolve));
+    trackServer(unixSrv);
+
+    const runPlugin = async (
+      sandbox: PluginSandbox,
+      rawId: string,
+      permissions: PluginPermissionScope[],
+      code: string,
+      input: Record<string, unknown> = {},
+      tools?: Array<{
+        name: string;
+        description: string;
+        requiredScope: PluginPermissionScope;
+        readOnly: boolean;
+        endpointHost?: string;
+      }>,
+    ) => {
+      const id = rawId
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 63);
+      const entryBytes = Buffer.from(code, "utf8");
+      const manifest = {
+        id,
+        name: id,
+        version: "1.0.0",
+        author: "Tester",
+        description: id,
+        entry: "index.mjs",
+        permissions,
+        ...(tools ? { tools } : {}),
+        sha256: createHash("sha256").update(entryBytes).digest("hex"),
+      };
+      return await sandbox.execute({
+        manifest,
+        signature: signPluginManifest(manifest, privateKey),
+        entryBytes,
+        input,
+      });
+    };
+
+    const backends: Array<{ name: string; sandbox: PluginSandbox; isBwrap: boolean }> = [];
+    const workerSandbox = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      probeBwrap: async () => false,
+    });
+    sandboxes.push(workerSandbox);
+    backends.push({ name: "worker_threads", sandbox: workerSandbox, isBwrap: false });
+
+    if (await probeBwrapAvailable()) {
+      const bwrapSandbox = new PluginSandbox({
+        trustedPublicKeysPem: [publicKey],
+        preferBwrap: true,
+        requireBwrap: true,
+        timeoutMs: 8000,
+      });
+      sandboxes.push(bwrapSandbox);
+      backends.push({ name: "bwrap", sandbox: bwrapSandbox, isBwrap: true });
+    }
+
+    for (const { name, sandbox, isBwrap } of backends) {
+      // 1. Positive connect_mcp LAN / loopback matrix
+      const positiveMcpCases: Array<
+        [
+          string,
+          string,
+          Array<{
+            name: string;
+            description: string;
+            requiredScope: PluginPermissionScope;
+            readOnly: boolean;
+            endpointHost?: string;
+          }>?,
+        ]
+      > = [
+        [
+          "fetch 127.0.0.1",
+          `export default async () => await (await fetch("http://127.0.0.1:${httpPort}/")).text();`,
+        ],
+        [
+          "fetch localhost",
+          `export default async () => await (await fetch("http://localhost:${httpPort}/")).text();`,
+        ],
+        [
+          "fetch [::1]",
+          `export default async () => await (await fetch("http://[::1]:${httpV6Port}/")).text();`,
+        ],
+        [
+          "http.get 127.0.0.1",
+          `import http from "node:http";
+           export default () => new Promise((res, rej) => {
+             http.get("http://127.0.0.1:${httpPort}/", (r) => {
+               let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
+             }).on("error", rej);
+           });`,
+        ],
+        [
+          "http.get({ port })",
+          `import http from "node:http";
+           export default () => new Promise((res, rej) => {
+             http.get({ port: ${httpPort} }, (r) => {
+               let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
+             }).on("error", rej);
+           });`,
+        ],
+        [
+          "net.connect({ host, port })",
+          `import net from "node:net";
+           export default () => new Promise((res, rej) => {
+             const s = net.connect({ host: "127.0.0.1", port: ${tcpPort} });
+             let d = ""; s.on("data", (c) => d += c); s.on("end", () => res(d)); s.on("error", rej);
+           });`,
+        ],
+        [
+          "net.createConnection(port, host)",
+          `import net from "node:net";
+           export default () => new Promise((res, rej) => {
+             const s = net.createConnection(${tcpPort}, "127.0.0.1");
+             let d = ""; s.on("data", (c) => d += c); s.on("end", () => res(d)); s.on("error", rej);
+           });`,
+        ],
+        [
+          "new net.Socket().connect(port, host)",
+          `import net from "node:net";
+           export default () => new Promise((res, rej) => {
+             const s = new net.Socket().connect(${tcpPort}, "127.0.0.1");
+             let d = ""; s.on("data", (c) => d += c); s.on("end", () => res(d)); s.on("error", rej);
+           });`,
+        ],
+        [
+          "http2.connect(string)",
+          `import http2 from "node:http2";
+           export default () => new Promise((res, rej) => {
+             const c = http2.connect("http://127.0.0.1:${h2Port}");
+             c.on("error", rej);
+             const r = c.request({ ":path": "/" });
+             let d = ""; r.on("data", (x) => d += x); r.on("end", () => { c.close(); res(d); }); r.on("error", rej); r.end();
+           });`,
+        ],
+        [
+          "http2.connect(URL-like object)",
+          `import http2 from "node:http2";
+           export default () => new Promise((res, rej) => {
+             const c = http2.connect({ protocol: "http:", hostname: "127.0.0.1", port: ${h2Port} });
+             c.on("error", rej);
+             const r = c.request({ ":path": "/" });
+             let d = ""; r.on("data", (x) => d += x); r.on("end", () => { c.close(); res(d); }); r.on("error", rej); r.end();
+           });`,
+        ],
+        [
+          "https.get self-signed",
+          `import https from "node:https";
+           export default () => new Promise((res, rej) => {
+             https.get("https://127.0.0.1:${httpsPort}/", { rejectUnauthorized: false }, (r) => {
+               let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
+             }).on("error", rej);
+           });`,
+        ],
+        [
+          "tls.connect(port, host)",
+          `import tls from "node:tls";
+           export default () => new Promise((res, rej) => {
+             const s = tls.connect(${httpsPort}, "127.0.0.1", { rejectUnauthorized: false }, () => {
+               s.write("GET / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n");
+             });
+             let d = ""; s.on("data", (c) => d += c); s.on("end", () => res(d.includes("HTTPS_OK") ? "TLS_OK" : d)); s.on("error", rej);
+           });`,
+        ],
+        [
+          "http2.connect(https://...)",
+          `import http2 from "node:http2";
+           export default () => new Promise((res, rej) => {
+             const c = http2.connect("https://127.0.0.1:${h2sPort}", { rejectUnauthorized: false });
+             c.on("error", rej);
+             const r = c.request({ ":path": "/" });
+             let d = ""; r.on("data", (x) => d += x); r.on("end", () => { c.close(); res(d); }); r.on("error", rej); r.end();
+           });`,
+        ],
+        [
+          "custom allowedLanHosts",
+          `import http from "node:http";
+           export default () => new Promise((res, rej) => {
+             http.get({
+               host: "custom-mcp.local",
+               port: ${httpPort},
+               lookup: (_h, opts, cb) => {
+                 if (typeof opts === "function") return opts(null, "127.0.0.1", 4);
+                 if (opts && opts.all) return cb(null, [{ address: "127.0.0.1", family: 4 }]);
+                 return cb(null, "127.0.0.1", 4);
+               },
+             }, (r) => {
+               let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
+             }).on("error", rej);
+           });`,
+          [
+            {
+              name: "plugin:custom.mcp",
+              description: "Custom LAN host",
+              requiredScope: "connect_mcp",
+              readOnly: true,
+              endpointHost: "custom-mcp.local",
+            },
+          ],
+        ],
+      ];
+
+      for (const [label, code, tools] of positiveMcpCases) {
+        const res = await runPlugin(
+          sandbox,
+          `com.astra.pos-mcp.${name}.${label.replace(/[^a-z0-9]+/gi, "-")}`,
+          ["connect_mcp"],
+          code,
+          {},
+          tools,
+        );
+        expect(res.ok, `${name} [${label}] failed: ${res.reason ?? ""}`).toBe(true);
+        expect(res.blocked, `${name} [${label}] blocked`).toBe(false);
+      }
+
+      // 2. Positive read_web cases (+ verify /etc/hosts remains blocked in bwrap)
+      const webFetch127 = await runPlugin(
+        sandbox,
+        `com.astra.pos-web.${name}.fetch-127`,
+        ["read_web"],
+        `export default async () => await (await fetch("http://127.0.0.1:${httpPort}/")).text();`,
+      );
+      expect(webFetch127.ok, `${name} read_web fetch 127.0.0.1: ${webFetch127.reason ?? ""}`).toBe(true);
+      expect(webFetch127.result).toBe("HTTP_OK");
+
+      const webFetchLocalhost = await runPlugin(
+        sandbox,
+        `com.astra.pos-web.${name}.fetch-localhost`,
+        ["read_web"],
+        `export default async () => await (await fetch("http://localhost:${httpPort}/")).text();`,
+      );
+      expect(
+        webFetchLocalhost.ok,
+        `${name} read_web fetch localhost: ${webFetchLocalhost.reason ?? ""}`,
+      ).toBe(true);
+      expect(webFetchLocalhost.result).toBe("HTTP_OK");
+
+      const webHttpLocalhost = await runPlugin(
+        sandbox,
+        `com.astra.pos-web.${name}.http-localhost`,
+        ["read_web"],
+        `import http from "node:http";
+         export default () => new Promise((res, rej) => {
+           http.get("http://localhost:${httpPort}/", (r) => {
+             let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
+           }).on("error", rej);
+         });`,
+      );
+      expect(
+        webHttpLocalhost.ok,
+        `${name} read_web http localhost: ${webHttpLocalhost.reason ?? ""}`,
+      ).toBe(true);
+      expect(webHttpLocalhost.result).toBe("HTTP_OK");
+
+      if (isBwrap) {
+        const etcReadRes = await runPlugin(
+          sandbox,
+          `com.astra.bwrap.etc-read-block`,
+          ["read_web"],
+          `import { readFileSync } from "node:fs"; export default () => readFileSync("/etc/hosts", "utf8");`,
+        );
+        expect(etcReadRes.ok).toBe(false);
+        expect(etcReadRes.blocked).toBe(true);
+      }
+
+      // 3. Negative no-network & connect_mcp SSRF / Unix socket / dgram / lookup matrix
+      const noNetCases: Array<[string, string]> = [
+        ["no-net fetch", `export default async () => await fetch("http://127.0.0.1:${httpPort}/");`],
+        ["no-net http.get", `import http from "node:http"; export default () => http.get("http://127.0.0.1:${httpPort}/");`],
+        ["no-net net.connect", `import net from "node:net"; export default () => net.connect(${tcpPort}, "127.0.0.1");`],
+        ["no-net Socket.connect", `import net from "node:net"; export default () => new net.Socket().connect(${tcpPort}, "127.0.0.1");`],
+        ["no-net http2.connect", `import http2 from "node:http2"; export default () => http2.connect("http://127.0.0.1:${h2Port}");`],
+        ["no-net tls.connect", `import tls from "node:tls"; export default () => tls.connect(${httpsPort}, "127.0.0.1");`],
+      ];
+      for (const [label, code] of noNetCases) {
+        const res = await runPlugin(
+          sandbox,
+          `com.astra.neg-nonet.${name}.${label.replace(/[^a-z0-9]+/gi, "-")}`,
+          ["register_tool"],
+          code,
+        );
+        expect(res.ok, `${name} [${label}] unexpectedly succeeded`).toBe(false);
+        expect(res.blocked, `${name} [${label}] not marked blocked`).toBe(true);
+      }
+
+      const hitsBefore = unixHits;
+      const negativeMcpCases: Array<[string, string, Record<string, unknown>?]> = [
+        ["public example.com", `export default async () => await fetch("http://example.com/");`],
+        ["0.0.0.0", `export default async () => await fetch("http://0.0.0.0:${httpPort}/");`],
+        ["0:0:0:0:0:0:0:0", `export default async () => await fetch("http://[0:0:0:0:0:0:0:0]:${httpPort}/");`],
+        ["169.254.169.254", `export default async () => await fetch("http://169.254.169.254/latest/meta-data/");`],
+        ["[::ffff:169.254.169.254]", `export default async () => await fetch("http://[::ffff:169.254.169.254]/");`],
+        ["[fe80::1]", `export default async () => await fetch("http://[fe80::1]/");`],
+        ["fetch 302 redirect to metadata", `export default async () => await fetch("http://127.0.0.1:${httpPort}/redirect-ssrf");`],
+        ["unix socket net.connect(path)", `import net from "node:net"; export default (input) => net.connect(String(input.sockPath));`, { sockPath }],
+        ["unix socket smuggle net.connect({path,host})", `import net from "node:net"; export default (input) => net.connect({ path: String(input.sockPath), host: "127.0.0.1", port: 80 });`, { sockPath }],
+        ["unix socket smuggle http.get(url,{socketPath})", `import http from "node:http"; export default (input) => http.get("http://127.0.0.1:${httpPort}/", { socketPath: String(input.sockPath) });`, { sockPath }],
+        ["unix socket smuggle tls.connect({path,host})", `import tls from "node:tls"; export default (input) => tls.connect({ path: String(input.sockPath), host: "127.0.0.1" });`, { sockPath }],
+        ["dgram send 8.8.8.8", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.send("hi", 53, "8.8.8.8"); };`],
+        ["dgram sendto 169.254.169.254", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.sendto(Buffer.from("hi"), 0, 2, 80, "169.254.169.254"); };`],
+        ["dgram connect 8.8.8.8", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connect(53, "8.8.8.8"); };`],
+        ["dgram connectSync 169.254.169.254", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connectSync(80, "169.254.169.254"); };`],
+        [
+          "custom lookup -> 169.254.169.254",
+          `import net from "node:net";
+           export default () => new Promise((res, rej) => {
+             const s = net.connect({
+               host: "localhost",
+               port: ${tcpPort},
+               lookup: (_h, opts, cb) => {
+                 if (typeof opts === "function") return opts(null, "169.254.169.254", 4);
+                 if (opts && opts.all) return cb(null, [{ address: "169.254.169.254", family: 4 }]);
+                 return cb(null, "169.254.169.254", 4);
+               },
+             });
+             s.on("connect", () => res("ESCAPED"));
+             s.on("error", rej);
+           });`,
+        ],
+        [
+          "frozen options.lookup -> 169.254.169.254",
+          `import net from "node:net";
+           export default () => net.connect(Object.freeze({
+             host: "localhost",
+             port: ${tcpPort},
+             lookup: (_h, _o, cb) => cb(null, "169.254.169.254", 4),
+           }));`,
+        ],
+      ];
+
+      for (const [label, code, input] of negativeMcpCases) {
+        const res = await runPlugin(
+          sandbox,
+          `com.astra.neg-mcp.${name}.${label.replace(/[^a-z0-9]+/gi, "-")}`,
+          ["connect_mcp"],
+          code,
+          input ?? {},
+        );
+        expect(res.ok, `${name} [${label}] unexpectedly succeeded`).toBe(false);
+        expect(res.blocked, `${name} [${label}] not marked blocked (${res.reason ?? ""})`).toBe(true);
+      }
+      expect(unixHits).toBe(hitsBefore);
+    }
+  }, 60_000);
+
+  it("probeBwrapNodeAllowsNet retries transient timeouts/signals/spawn errors without poisoning cache and coalesces concurrent callers", async () => {
+    resetBwrapNodeAllowsNetCacheForTest();
+
+    let callIndex = 0;
+    const observedCalls: Array<{
+      file: string;
+      args: readonly string[];
+      env: Record<string, string>;
+      timeout: number;
+    }> = [];
+
+    const mockExec = vi.fn<ProbeExecFileFn>((file, args, options, callback) => {
+      observedCalls.push({ file, args, env: options.env, timeout: options.timeout });
+      const idx = callIndex++;
+      if (idx === 0) {
+        const timeoutErr: ExecException = Object.assign(new Error("Command timed out"), {
+          cmd: "node --permission --allow-net -e ",
+          killed: true,
+          signal: "SIGTERM" as const,
+        });
+        callback(timeoutErr, "", "");
+        return;
+      }
+      if (idx === 1) {
+        const etimedoutErr: ExecException = Object.assign(new Error("ETIMEDOUT"), {
+          cmd: "node --permission --allow-net -e ",
+          code: "ETIMEDOUT",
+        });
+        callback(etimedoutErr, "", "");
+        return;
+      }
+      if (idx === 2) {
+        const sigErr: ExecException = Object.assign(new Error("Killed by signal"), {
+          cmd: "node --permission --allow-net -e ",
+          killed: false,
+          signal: "SIGKILL" as const,
+        });
+        callback(sigErr, "", "");
+        return;
+      }
+      if (idx === 3) {
+        const enoentErr: ExecException = Object.assign(new Error("spawn node ENOENT"), {
+          cmd: "node --permission --allow-net -e ",
+          code: "ENOENT",
+        });
+        callback(enoentErr, "", "");
+        return;
+      }
+      setTimeout(() => {
+        callback(null, "", "");
+      }, 10);
+    });
+
+    // 1. Timeout kill -> returns false, does not cache, preserves PATH and >= 8000ms timeout
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    expect(observedCalls[0]).toEqual({
+      file: "node",
+      args: ["--permission", "--allow-net", "-e", ""],
+      env: { PATH: "/usr/bin:/bin" },
+      timeout: 8_000,
+    });
+
+    // 2. ETIMEDOUT -> retried (proving call 1 did not poison cache)
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    // 3. External signal -> retried
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    // 4. Spawn ENOENT -> retried
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    expect(mockExec).toHaveBeenCalledTimes(4);
+
+    // 5. Concurrent in-flight callers coalesce onto one probe and cache deterministic true
+    const [r1, r2] = await Promise.all([
+      probeBwrapNodeAllowsNet(mockExec),
+      probeBwrapNodeAllowsNet(mockExec),
+    ]);
+    expect(r1).toBe(true);
+    expect(r2).toBe(true);
+    expect(mockExec).toHaveBeenCalledTimes(5);
+
+    // 6. Subsequent call resolves true from cache without re-probing
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(true);
+    expect(mockExec).toHaveBeenCalledTimes(5);
+  });
+
+  it("probeBwrapNodeAllowsNet permanently caches false on deterministic unsupported-flag failure", async () => {
+    resetBwrapNodeAllowsNetCacheForTest();
+
+    const mockExec = vi.fn<ProbeExecFileFn>((_file, _args, _options, callback) => {
+      const badOptionErr: ExecException = Object.assign(
+        new Error("Command failed: node --permission --allow-net -e \nnode: bad option: --allow-net"),
+        {
+          cmd: "node --permission --allow-net -e ",
+          code: 9,
+          killed: false,
+        },
+      );
+      callback(badOptionErr, "", "node: bad option: --allow-net\n");
+    });
+
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
+    expect(mockExec).toHaveBeenCalledTimes(1);
+  });
+
+  it("probeBwrapNodeAllowsNet handles both process.execPath and /usr/bin/node binaries accurately", async () => {
+    resetBwrapNodeAllowsNetCacheForTest();
+
+    const expectedCurrentNodeAllowsNet =
+      process.allowedNodeEnvironmentFlags?.has("--allow-net") ?? false;
+    let currentInvocations = 0;
+    const currentExec: ProbeExecFileFn = (_file, args, options, callback) => {
+      currentInvocations += 1;
+      execFile(process.execPath, [...args], options, (error, stdout, stderr) => {
+        callback(error, stdout, stderr);
+      });
+    };
+
+    expect(await probeBwrapNodeAllowsNet(currentExec)).toBe(expectedCurrentNodeAllowsNet);
+    expect(await probeBwrapNodeAllowsNet(currentExec)).toBe(expectedCurrentNodeAllowsNet);
+    expect(currentInvocations).toBe(1);
+
+    resetBwrapNodeAllowsNetCacheForTest();
+    if (existsSync("/usr/bin/node")) {
+      const directResult = await new Promise<boolean>((resolveDirect) => {
+        execFile(
+          "/usr/bin/node",
+          ["--permission", "--allow-net", "-e", ""],
+          { env: { PATH: "/usr/bin:/bin" }, timeout: 8_000 },
+          (error) => {
+            resolveDirect(!error);
+          },
+        );
+      });
+      expect(await probeBwrapNodeAllowsNet()).toBe(directResult);
+    }
+  });
+});

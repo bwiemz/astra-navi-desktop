@@ -33,29 +33,37 @@ describe("her records in one database", () => {
 
   it("makes the file, for this account only, and keeps what is put in it", () => {
     const store = new HerStore(file);
-    const id = store.run(
-      "INSERT INTO actions (at, tool, detail, outcome) VALUES (?, ?, ?, ?)",
-      "2026-11-22T10:00:00.000Z",
-      "run_command",
-      "ls",
-      "done",
-    );
-    expect(id).toBe(1);
-    // The side files too: they hold the same words for a while.
-    for (const name of readdirSync(join(dir, "kept"))) {
-      expect(statSync(join(dir, "kept", name)).mode & 0o777, name).toBe(0o600);
+    try {
+      const id = store.run(
+        "INSERT INTO actions (at, tool, detail, outcome) VALUES (?, ?, ?, ?)",
+        "2026-11-22T10:00:00.000Z",
+        "run_command",
+        "ls",
+        "done",
+      );
+      expect(id).toBe(1);
+      if (process.platform !== "win32") {
+        // The side files too: they hold the same words for a while.
+        for (const name of readdirSync(join(dir, "kept"))) {
+          expect(statSync(join(dir, "kept", name)).mode & 0o777, name).toBe(0o600);
+        }
+        expect(statSync(join(dir, "kept")).mode & 0o777).toBe(0o700);
+      }
+    } finally {
+      store.close();
     }
-    expect(statSync(join(dir, "kept")).mode & 0o777).toBe(0o700);
-    store.close();
 
     const again = new HerStore(file);
-    expect(again.all<{ tool: string }>("SELECT tool FROM actions")).toEqual([
-      { tool: "run_command" },
-    ]);
-    expect(again.one<{ tool: string }>("SELECT tool FROM actions WHERE id = ?", 99)).toBe(
-      undefined,
-    );
-    again.close();
+    try {
+      expect(again.all<{ tool: string }>("SELECT tool FROM actions")).toEqual([
+        { tool: "run_command" },
+      ]);
+      expect(again.one<{ tool: string }>("SELECT tool FROM actions WHERE id = ?", 99)).toBe(
+        undefined,
+      );
+    } finally {
+      again.close();
+    }
     // Closing twice is nothing.
     again.close();
   });

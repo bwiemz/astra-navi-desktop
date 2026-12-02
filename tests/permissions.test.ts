@@ -332,6 +332,13 @@ describe("classifyCommand", () => {
     await symlink(join(home, ".ssh"), join(home, "innocent"));
     expect(await classify(`cat ${join(home, "innocent", "config")}`)).toBe("sensitive");
   });
+
+  it("unwraps env -S and util-linux wrappers in classifyCommand without quoted-data false positives", async () => {
+    expect(await classify("env -iS'printenv'")).toBe("sensitive");
+    expect(await classify("setsid -w env -iS'cat ~/.ssh/id_rsa'")).toBe("sensitive");
+    expect(await classify("setsid rg secret ../outside")).toBe("broad");
+    expect(await classify('env -iS\'echo "printenv"\'')).toBe("plain");
+  });
 });
 
 describe("isBroadPath and isPlainWebAddress", () => {

@@ -1,3 +1,10 @@
+import type {
+  AttentionArbiter,
+  AttentionItem,
+  AttentionSignals,
+  DigestItem,
+  UrgencyTier,
+} from "./attention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { playTime } from "./gameWatch.ts";
 
@@ -34,6 +41,8 @@ export interface ShipEvent {
   confidence?: number;
   /** Optional context bucket key paired with `calibratedThresholds`. */
   contextBucket?: string;
+  /** Optional urgency tier used by `AttentionArbiter` when attached. */
+  urgency?: UrgencyTier;
 }
 
 export interface InitiativeDeps {
@@ -63,6 +72,14 @@ export interface InitiativeDeps {
   onRaised?(key: string, at: number): void;
   /** Optional adaptive threshold lookup from `EpisodicGraph`. */
   calibratedThresholds?(contextBucket: string): { tauSpeak: number };
+  /** Optional cross-device attention arbiter for focus/meeting digest batching. */
+  attentionArbiter?: AttentionArbiter;
+  /** Optional focus/presence signal provider used with `attentionArbiter`. */
+  attentionSignals?: () => Promise<AttentionSignals> | AttentionSignals;
+  /** Optional mobile routing callback when `attentionArbiter` selects `route_mobile`. */
+  onRouteMobile?: (item: AttentionItem) => void;
+  /** Optional non-intrusive overlay callback when `attentionArbiter` selects `overlay_non_intrusive`. */
+  onOverlayNotice?: (item: AttentionItem) => void;
   now?(): number;
 }
 
@@ -73,7 +90,37 @@ const REPEAT_AFTER_MS = 6 * 60 * 60 * 1000;
 const MAX_HELD = 20;
 
 /** An event in the queue. One made of several held ones carries all their keys. */
-type Queued = ShipEvent & { keys?: string[] };
+type Queued = ShipEvent & {
+  keys?: string[];
+  digestSummary?: boolean;
+  attentionRouted?: boolean;
+  prefetchedSignals?: Promise<AttentionSignals | null>;
+};
+
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return (
+    value instanceof Promise ||
+    (typeof value === "object" &&
+      value !== null &&
+      "then" in value &&
+      typeof (value as { then?: unknown }).then === "function")
+  );
+}
+
+function defaultUrgencyForEvent(event: ShipEvent): UrgencyTier {
+  if (event.urgency) return event.urgency;
+  switch (event.kind) {
+    case "alert":
+    case "order":
+    case "reminder":
+    case "mission":
+      return "timely";
+    case "briefing":
+    case "routine":
+    case "agenda":
+      return "digestible";
+  }
+}
 
 export class Initiative {
   private readonly deps: InitiativeDeps;
@@ -82,14 +129,82 @@ export class Initiative {
   private readonly lastRaised = new Map<string, number>();
   private lastDeliveredAt = 0;
   private draining = false;
+  private arbiter: AttentionArbiter | null;
+  private getSignals: (() => Promise<AttentionSignals> | AttentionSignals) | null;
+  private onRouteMobile?: (item: AttentionItem) => void;
+  private onOverlayNotice?: (item: AttentionItem) => void;
+  private attentionSeq = 0;
 
   constructor(deps: InitiativeDeps) {
     this.deps = deps;
+    this.arbiter = deps.attentionArbiter ?? null;
+    this.getSignals = deps.attentionSignals ?? null;
+    this.onRouteMobile = deps.onRouteMobile;
+    this.onOverlayNotice = deps.onOverlayNotice;
     for (const [key, at] of Object.entries(deps.raisedBefore ?? {})) this.lastRaised.set(key, at);
   }
 
   private now(): number {
     return this.deps.now?.() ?? Date.now();
+  }
+
+  /** Attaches or replaces the `AttentionArbiter` and focus-signal provider dynamically. */
+  attachAttentionArbiter(
+    arbiter: AttentionArbiter,
+    getSignals?: () => Promise<AttentionSignals> | AttentionSignals,
+    callbacks?: {
+      onRouteMobile?: (item: AttentionItem) => void;
+      onOverlayNotice?: (item: AttentionItem) => void;
+    },
+  ): void {
+    this.arbiter = arbiter;
+    if (getSignals) this.getSignals = getSignals;
+    if (callbacks?.onRouteMobile) this.onRouteMobile = callbacks.onRouteMobile;
+    if (callbacks?.onOverlayNotice) this.onOverlayNotice = callbacks.onOverlayNotice;
+  }
+
+  get attentionArbiter(): AttentionArbiter | null {
+    return this.arbiter;
+  }
+
+  /** Flushes queued digest items from the attached `AttentionArbiter` into proactive delivery. */
+  flushAttentionDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
+    if (!this.arbiter) return { count: 0, summary: "", items: [] };
+    const flushed = this.arbiter.flushDigest(lead);
+    if (flushed.count > 0) {
+      this.waiting.push({
+        kind: "briefing",
+        requested: false,
+        text: flushed.summary,
+        plain: flushed.summary,
+        digestSummary: true,
+      });
+      void this.drain();
+    }
+    return flushed;
+  }
+
+  private defaultSignals(): AttentionSignals {
+    const game = this.deps.inGame?.() ?? null;
+    return {
+      gameActive: game !== null,
+      voiceActive: false,
+      screenLocked: false,
+      idleSeconds: 0,
+      phoneOnLan: false,
+    };
+  }
+
+  private toAttentionItem(event: ShipEvent): AttentionItem {
+    this.attentionSeq += 1;
+    return {
+      id: event.key ? `${event.key}-${this.attentionSeq}` : `ship-${this.attentionSeq}`,
+      kind: event.kind,
+      urgency: defaultUrgencyForEvent(event),
+      text: event.text,
+      plain: event.plain ?? event.text,
+      at: new Date(this.now()).toISOString(),
+    };
   }
 
   /** Reports something that happened. Returns false when it was dropped as a repeat. */
@@ -118,7 +233,54 @@ export class Initiative {
         return true;
       }
     }
-    this.waiting.push(event);
+    let queuedEvent: Queued = event;
+    if (this.arbiter && !event.requested) {
+      let probeResult: Promise<AttentionSignals> | AttentionSignals | undefined;
+      try {
+        probeResult = this.getSignals ? this.getSignals() : this.defaultSignals();
+      } catch {
+        probeResult = undefined;
+      }
+      if (probeResult !== undefined) {
+        if (isPromiseLike(probeResult)) {
+          // Attach a rejection handler synchronously so async signal failures never leak
+          // as UnhandledPromiseRejection, and reuse the resolved value inside drain().
+          const prefetchedSignals = Promise.resolve(probeResult).then(
+            (signals): AttentionSignals | null => signals,
+            (): AttentionSignals | null => null,
+          );
+          queuedEvent = { ...event, prefetchedSignals };
+        } else {
+          const item = this.toAttentionItem(event);
+          const decision = this.arbiter.route(item, probeResult);
+          if (decision.action === "queue_digest") {
+            return true;
+          }
+          if (decision.action === "route_mobile") {
+            if (this.onRouteMobile) {
+              this.onRouteMobile(item);
+              this.told([event]);
+            }
+            return true;
+          }
+          if (decision.action === "overlay_non_intrusive") {
+            if (this.onOverlayNotice) {
+              this.onOverlayNotice(item);
+              this.told([event]);
+            } else if (this.deps.showPlainly) {
+              this.deps.showPlainly(item.plain ?? item.text, {
+                outsideText: event.outsideText === true,
+                kind: event.kind,
+              });
+              this.told([event]);
+            }
+            return true;
+          }
+          queuedEvent = { ...event, attentionRouted: true };
+        }
+      }
+    }
+    this.waiting.push(queuedEvent);
     void this.drain();
     return true;
   }
@@ -131,6 +293,9 @@ export class Initiative {
   release(lead: string | null = null): void {
     if (this.quiet()) return;
     this.tellHeld(lead);
+    if (this.arbiter && this.arbiter.queuedCount > 0) {
+      this.flushAttentionDigest(lead ?? undefined);
+    }
   }
 
   /**
@@ -220,6 +385,66 @@ export class Initiative {
         if (this.quiet()) {
           for (const event of batch.filter((entry) => !entry.requested)) this.hold(event);
           batch = batch.filter((entry) => entry.requested);
+        }
+        if (batch.length === 0) continue;
+        if (this.arbiter && this.getSignals) {
+          const asyncCandidates = batch.filter(
+            (e) => !e.requested && !e.digestSummary && !e.attentionRouted,
+          );
+          if (asyncCandidates.length > 0) {
+            let sharedFallbackSignals: AttentionSignals | null | undefined;
+            const kept: Queued[] = [];
+            for (const event of batch) {
+              if (event.requested || event.digestSummary || event.attentionRouted) {
+                kept.push(event);
+                continue;
+              }
+              let signals: AttentionSignals | null = null;
+              if (event.prefetchedSignals) {
+                signals = await event.prefetchedSignals;
+              } else {
+                if (sharedFallbackSignals === undefined) {
+                  try {
+                    sharedFallbackSignals = await this.getSignals();
+                  } catch {
+                    sharedFallbackSignals = null;
+                  }
+                }
+                signals = sharedFallbackSignals;
+              }
+              if (!signals) {
+                kept.push(event);
+                continue;
+              }
+              const item = this.toAttentionItem(event);
+              const decision = this.arbiter.route(item, signals);
+              if (decision.action === "queue_digest") {
+                continue;
+              }
+              if (decision.action === "route_mobile") {
+                if (this.onRouteMobile) {
+                  this.onRouteMobile(item);
+                  this.told([event]);
+                }
+                continue;
+              }
+              if (decision.action === "overlay_non_intrusive") {
+                if (this.onOverlayNotice) {
+                  this.onOverlayNotice(item);
+                  this.told([event]);
+                } else if (this.deps.showPlainly) {
+                  this.deps.showPlainly(item.plain ?? item.text, {
+                    outsideText: event.outsideText === true,
+                    kind: event.kind,
+                  });
+                  this.told([event]);
+                }
+                continue;
+              }
+              kept.push(event);
+            }
+            batch = kept;
+          }
         }
         if (batch.length === 0) continue;
         // In a game, with her model put away: shown as they are, each on its own, and

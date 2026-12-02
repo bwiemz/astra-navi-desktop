@@ -1,0 +1,705 @@
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
+import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
+
+export interface CapabilityGrant {
+  grantId: string;
+  taskId: string;
+  tools: string[];
+  pathGlobs?: string[];
+  mcpTools?: string[];
+  expiresAt: number;
+  maxInvocations: number;
+  remainingInvocations: number;
+  revoked: boolean;
+  createdAt: number;
+  reason?: string;
+  /**
+   * Default false. Even when true, grants NEVER bypass hard blocks (`handsOff`, `away`,
+   * `sequenceGuard`, `visualTaint`, `isPrivatePath`, `protectedFiles`, `"sensitive"`/`"broad"`
+   * commands, `clipboard > 600` under `readOutsideText`, or outbound network/exfil tools).
+   */
+  allowUnderReadOutsideText?: boolean;
+}
+
+export interface IssueCapabilityGrantInput {
+  taskId: string;
+  tools: readonly string[];
+  pathGlobs?: readonly string[];
+  mcpTools?: readonly string[];
+  /** Relative TTL in ms (used when `expiresAt` is omitted). Defaults to 1 hour if neither is set. */
+  ttlMs?: number;
+  /** Absolute epoch ms expiration timestamp. */
+  expiresAt?: number;
+  /** Maximum number of executions allowed before exhaustion (default 50). */
+  maxInvocations?: number;
+  reason?: string;
+  allowUnderReadOutsideText?: boolean;
+  /** Optional home/workspace context used to canonicalize relative or `~/` globs at issue time. */
+  home?: string;
+  workspace?: string;
+}
+
+export interface CapabilityGrantQuery {
+  taskId: string;
+  toolName: string;
+  paths?: readonly string[];
+  /** True when the tool accepts filesystem paths and every path must be bound by `pathGlobs`. */
+  requiresPathMatch?: boolean;
+  readOutsideText?: boolean;
+  home?: string;
+  workspace?: string;
+  now?: number;
+}
+
+export interface CapabilityGrantStoreOptions {
+  now?: () => number;
+  home?: string;
+}
+
+const DEFAULT_TTL_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_INVOCATIONS = 50;
+
+function expandHomePath(raw: string, home: string): string {
+  let norm = raw.replace(/\\/g, "/").replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    norm = norm.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (norm === "~") return home;
+  if (norm.startsWith("~/")) {
+    return join(home, norm.slice(2));
+  }
+  return raw;
+}
+
+function canonicalizeAbsPathSync(absPath: string): string {
+  let current = absPath;
+  for (let pass = 0; pass < 64; pass += 1) {
+    let probe = current;
+    const tail: string[] = [];
+    let next: string;
+    for (;;) {
+      try {
+        const real = realpathSync.native(probe);
+        next = tail.length > 0 ? join(real, ...tail) : real;
+        break;
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) {
+          next = resolve(current);
+          break;
+        }
+        tail.unshift(basename(probe));
+        probe = parent;
+      }
+    }
+    if (next === current) {
+      const posix = next.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+      return process.platform === "win32" ? posix.toLowerCase() : posix;
+    }
+    current = next;
+  }
+  const posix = current.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+export function canonicalizeGrantPathSync(
+  rawPath: string,
+  options: { home?: string; workspace?: string } = {},
+): string {
+  const home = options.home ?? homedir();
+  const workspace = options.workspace ?? process.cwd();
+  const decoded = decodeFileUriInput(safePercentDecode(rawPath)).trim().replace(/\\/g, "/");
+  const expanded = expandHomePath(decoded, home).replace(/\\/g, "/");
+  if (isAbsolute(expanded)) {
+    return canonicalizeAbsPathSync(expanded);
+  }
+  if (process.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
+    // Windows drive-letter paths on POSIX must never resolve relative to a POSIX workspace.
+    const driveInput = /^[A-Za-z]:$/.test(expanded) ? `${expanded}/` : expanded;
+    const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/\/+$/, "");
+    return winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
+  }
+  const resolvedWorkspace = canonicalizeAbsPathSync(resolve(workspace));
+  const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+  return canonicalizeAbsPathSync(`${base}/${expanded}`);
+}
+
+function escapeRegexChar(ch: string): string {
+  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function normalizeGlobPattern(
+  rawGlob: string,
+  options: { home?: string; workspace?: string } = {},
+): string {
+  const home = options.home ?? homedir();
+  const trimmed = decodeFileUriInput(safePercentDecode(rawGlob)).trim().split("\\").join("/");
+  if (!trimmed) return "";
+
+  const expanded = expandHomePath(trimmed, home).split("\\").join("/");
+  // Find the first glob token so we can canonicalize the static directory prefix
+  // (preventing symlinked base directories like ~/Downloads -> /mnt/data from breaking matches).
+  const firstMeta = expanded.search(/[*?[\]{}]/);
+  if (firstMeta === -1) {
+    return canonicalizeGrantPathSync(expanded, options);
+  }
+  const slashBeforeMeta = expanded.lastIndexOf("/", firstMeta);
+  if (slashBeforeMeta > 0) {
+    const staticPrefix = expanded.slice(0, slashBeforeMeta);
+    const wildcardTail = expanded.slice(slashBeforeMeta + 1);
+    const canonPrefix = canonicalizeGrantPathSync(staticPrefix, options);
+    const cleanPrefix = canonPrefix === "/" ? "" : canonPrefix.replace(/\/+$/, "");
+    const combined = `${cleanPrefix}/${wildcardTail}`;
+    return process.platform === "win32" ? combined.toLowerCase() : combined;
+  }
+  if (slashBeforeMeta === 0) {
+    return process.platform === "win32" ? expanded.toLowerCase() : expanded;
+  }
+  const base = options.workspace
+    ? canonicalizeGrantPathSync(options.workspace, options)
+    : canonicalizeGrantPathSync(".", options);
+  const combined = `${base === "/" ? "" : base}/${expanded}`;
+  return process.platform === "win32" ? combined.toLowerCase() : combined;
+}
+
+function compileGlobRegex(normalizedGlob: string): RegExp | null {
+  if (!normalizedGlob) return null;
+  // Special case: `dir/**` matches `dir` itself as well as anything beneath `dir/`.
+  let pattern = normalizedGlob;
+  let dirWildcardSuffix = false;
+  if (pattern.endsWith("/**") && pattern.length > 3) {
+    pattern = pattern.slice(0, -3);
+    dirWildcardSuffix = true;
+  }
+
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        const after = pattern[i + 2];
+        if (after === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += escapeRegexChar(ch);
+    }
+  }
+  if (dirWildcardSuffix) {
+    regex += "(?:/.*)?";
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+const CHAIN_TARGET_PREFIX_RE =
+  /^(?:~(?:[\\/]|$)|\/|\\|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))|file:(?:\/\/|\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))|\.\.[\\/])/i;
+const SYSTEM_ROOT_SEGMENT_RE =
+  /^\/+(?:etc|proc|sys|dev|var|run|root|home|Users|tmp|private|mnt|opt|srv|usr)(?:\/|$)/i;
+const LEADING_SLASH_SPECIAL_TARGET_RE =
+  /^\/+(?:~(?:\/|$)|[A-Za-z]:(?:\/|$|~(?:\/|$))|file:)/i;
+
+/**
+ * Splits composite `@`/`+` path-chain escape payloads (e.g. `a.txt@~/finance/tax.pdf`,
+ * `a.txt+b:%7e/finance/tax.pdf`, `pub/a.txt@file%3a/~/finance/tax.pdf`) into their
+ * constituent path targets without breaking spaces, `/@org/` scoped dirs, or `c++/` dirs.
+ */
+export function extractCompositePathChainTargets(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return [];
+  const pctDecoded = safePercentDecode(trimmed);
+  const uriDecoded = decodeFileUriInput(pctDecoded);
+  const variants = new Set<string>([trimmed, pctDecoded, uriDecoded]);
+  const out = new Set<string>();
+
+  for (const variant of variants) {
+    if (!variant.includes("@") && !variant.includes("+")) continue;
+    const splitIndices: number[] = [];
+    for (let i = 0; i < variant.length; i += 1) {
+      const ch = variant[i];
+      if (ch !== "@" && ch !== "+") continue;
+      const right = variant.slice(i + 1);
+      if (!CHAIN_TARGET_PREFIX_RE.test(right)) continue;
+
+      if (ch === "+" && i > 0) {
+        const leftNorm = variant.slice(0, i).replace(/\\/g, "/");
+        const rightNorm = right.replace(/\\/g, "/");
+        const leftSeg = leftNorm.slice(leftNorm.lastIndexOf("/") + 1);
+        const isCppSegment = /^[A-Za-z][A-Za-z0-9_-]*\+$/.test(leftSeg);
+        if (isCppSegment && rightNorm.startsWith("/")) {
+          const leftTop = /^\/([^/]+)\//.exec(leftNorm)?.[1]?.toLowerCase();
+          const rightTop = /^\/+([^/]+)(?:\/|$)/.exec(rightNorm)?.[1]?.toLowerCase();
+          const sharesRoot = Boolean(leftTop && rightTop && leftTop === rightTop);
+          if (
+            !sharesRoot &&
+            !SYSTEM_ROOT_SEGMENT_RE.test(rightNorm) &&
+            !LEADING_SLASH_SPECIAL_TARGET_RE.test(rightNorm)
+          ) {
+            continue;
+          }
+        }
+      }
+      splitIndices.push(i);
+    }
+
+    if (splitIndices.length === 0) continue;
+    let start = 0;
+    for (const idx of splitIndices) {
+      const segment = variant.slice(start, idx).trim();
+      if (segment) out.add(segment);
+      start = idx + 1;
+    }
+    const tail = variant.slice(start).trim();
+    if (tail) out.add(tail);
+  }
+
+  return [...out];
+}
+
+export class RequestPathDepthError extends Error {
+  constructor(message = "Request parameters exceed maximum nesting depth for path policy inspection.") {
+    super(message);
+    this.name = "RequestPathDepthError";
+  }
+}
+
+const REQUEST_PATH_EXACT_KEYS: ReadonlySet<string> = new Set([
+  "path",
+  "paths",
+  "file",
+  "files",
+  "filepath",
+  "filepaths",
+  "fileuri",
+  "fileuris",
+  "docpath",
+  "docpaths",
+  "target",
+  "targets",
+  "targetpath",
+  "targetpaths",
+  "source",
+  "sources",
+  "sourcepath",
+  "sourcepaths",
+  "outpath",
+  "outpaths",
+  "output",
+  "outputs",
+  "outputpath",
+  "outputpaths",
+  "dest",
+  "dests",
+  "destpath",
+  "destpaths",
+  "destination",
+  "destinations",
+  "uri",
+  "uris",
+  "url",
+  "urls",
+  "dir",
+  "dirs",
+  "directory",
+  "directories",
+  "cwd",
+  "root",
+  "roots",
+  "filepattern",
+]);
+
+const REQUEST_PATH_KEY_SUFFIX_RE =
+  /(?:path|paths|file|files|uri|uris|dir|dirs|directory|directories|cwd|root|roots)$/i;
+const PATH_SHAPED_VALUE_RE =
+  /^(?:~(?:[\\/]|$)|\/|\\|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))|file:|(?:\.\.(?:[\\/]|$))|\.(?:[\\/]))/i;
+const TRAVERSAL_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+function normalizeRequestKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function isOnlyCppRelativeTail(text: string, ref: string): boolean {
+  if (!ref.startsWith("/")) return false;
+  if (SYSTEM_ROOT_SEGMENT_RE.test(ref) || LEADING_SLASH_SPECIAL_TARGET_RE.test(ref)) {
+    return false;
+  }
+  let pos = 0;
+  let found = 0;
+  while (pos < text.length) {
+    const idx = text.indexOf(ref, pos);
+    if (idx === -1) break;
+    found += 1;
+    const beforeNorm = text.slice(0, idx).replace(/\\/g, "/");
+    if (!/(?:^|\/|\s)[A-Za-z][A-Za-z0-9_-]*\+\+$/.test(beforeNorm)) {
+      return false;
+    }
+    pos = idx + 1;
+  }
+  return found > 0;
+}
+
+export function extractPolicyRequestPaths(
+  sources: readonly unknown[],
+  options: { maxDepth?: number } = {},
+): string[] {
+  const maxDepth = options.maxDepth ?? 32;
+  const out = new Set<string>();
+  const visited = new WeakSet<object>();
+
+  const scanString = (raw: string, keyNorm: string | null, isPathKey: boolean): void => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const decoded = safePercentDecode(trimmed).trim();
+    const candidates = decoded && decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+    let wholeAdded = false;
+
+    if (isPathKey) {
+      if (keyNorm === "filepattern") {
+        if (candidates.some((c) => /[\\/~:]|\.\./.test(c))) {
+          out.add(trimmed);
+          wholeAdded = true;
+        }
+      } else if (
+        keyNorm === "uri" ||
+        keyNorm === "uris" ||
+        keyNorm === "url" ||
+        keyNorm === "urls" ||
+        (keyNorm !== null && /(?:uri|url)s?$/i.test(keyNorm))
+      ) {
+        if (
+          !/^(?:astra|https?):\/\//i.test(trimmed) &&
+          !/^(?:astra|https?):\/\//i.test(decoded)
+        ) {
+          out.add(trimmed);
+          wholeAdded = true;
+        }
+      } else {
+        out.add(trimmed);
+        wholeAdded = true;
+      }
+    }
+
+    for (const c of candidates) {
+      if (
+        PATH_SHAPED_VALUE_RE.test(c) ||
+        TRAVERSAL_SEGMENT_RE.test(c) ||
+        extractCompositePathChainTargets(c).length > 0
+      ) {
+        out.add(c);
+        wholeAdded = true;
+      }
+      const chainTargets = new Set(extractCompositePathChainTargets(c));
+      for (const { ref, isUrlField, skipPathGlobs } of extractMemoryPathRefs({ sourceExcerpt: c })) {
+        if (isUrlField || skipPathGlobs) continue;
+        if (wholeAdded && c.startsWith(ref)) continue;
+        if (ref.startsWith("/") && !chainTargets.has(ref) && isOnlyCppRelativeTail(c, ref)) {
+          continue;
+        }
+        out.add(ref);
+      }
+    }
+  };
+
+  const visit = (value: unknown, keyNorm: string | null, isPathKey: boolean, depth: number): void => {
+    if (depth > maxDepth) {
+      throw new RequestPathDepthError();
+    }
+    if (typeof value === "string") {
+      scanString(value, keyNorm, isPathKey);
+      return;
+    }
+    if (Array.isArray(value)) {
+      if (visited.has(value)) return;
+      visited.add(value);
+      for (const item of value) {
+        visit(item, keyNorm, isPathKey, depth + 1);
+      }
+      return;
+    }
+    if (typeof value === "object" && value !== null) {
+      if (visited.has(value)) return;
+      visited.add(value);
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        scanString(k, null, false);
+        const childNorm = normalizeRequestKey(k);
+        const childIsPathKey =
+          REQUEST_PATH_EXACT_KEYS.has(childNorm) || REQUEST_PATH_KEY_SUFFIX_RE.test(childNorm);
+        visit(v, childNorm, childIsPathKey, depth + 1);
+      }
+    }
+  };
+
+  for (const src of sources) {
+    if (src === undefined || src === null) continue;
+    visit(src, null, false, 0);
+  }
+  return [...out];
+}
+
+export function arePathsAllowedByGlobs(
+  rawPaths: readonly string[],
+  pathGlobs: readonly string[],
+  options: { home?: string; workspace?: string } = {},
+): boolean {
+  if (pathGlobs.length === 0) return true;
+  const matchesTarget = (target: string): boolean => {
+    const canonicalTarget = canonicalizeGrantPathSync(target, options);
+    return pathGlobs.some((glob) => matchNormalizedGlob(canonicalTarget, glob, options));
+  };
+  return rawPaths.every((raw) => {
+    if (!matchesTarget(raw)) return false;
+    for (const target of extractCompositePathChainTargets(raw)) {
+      if (!matchesTarget(target)) return false;
+    }
+    return true;
+  });
+}
+
+export function matchNormalizedGlob(
+  canonicalTarget: string,
+  rawGlob: string,
+  options: { home?: string; workspace?: string } = {},
+): boolean {
+  const normGlob = normalizeGlobPattern(rawGlob, options);
+  const compiled = compileGlobRegex(normGlob);
+  if (!compiled) return false;
+  const target = process.platform === "win32" ? canonicalTarget.toLowerCase() : canonicalTarget;
+  return compiled.test(target);
+}
+
+function matchToolScope(grantTools: readonly string[], toolName: string): boolean {
+  for (const raw of grantTools) {
+    const pattern = raw.trim();
+    if (!pattern) continue;
+    if (pattern === toolName || pattern === "*") return true;
+    if (pattern === "mcp:*" && toolName.startsWith("mcp:")) return true;
+    if (pattern === "plugin:*" && toolName.startsWith("plugin:")) return true;
+    if (pattern.endsWith(".*") && toolName.startsWith(pattern.slice(0, -1))) return true;
+  }
+  return false;
+}
+
+function matchMcpScope(mcpPatterns: readonly string[], toolName: string): boolean {
+  if (!toolName.startsWith("mcp:")) return true;
+  const bare = toolName.slice("mcp:".length);
+  for (const raw of mcpPatterns) {
+    const pattern = raw.trim();
+    if (!pattern) continue;
+    if (pattern === toolName || pattern === bare || pattern === "*" || pattern === "mcp:*") {
+      return true;
+    }
+    const normalizedPattern = pattern.startsWith("mcp:") ? pattern.slice("mcp:".length) : pattern;
+    if (normalizedPattern.endsWith(".*")) {
+      const serverPrefix = normalizedPattern.slice(0, -1); // includes trailing "."
+      if (bare.startsWith(serverPrefix)) return true;
+    }
+  }
+  return false;
+}
+
+function cloneGrant(grant: CapabilityGrant): CapabilityGrant {
+  return {
+    ...grant,
+    tools: [...grant.tools],
+    ...(grant.pathGlobs ? { pathGlobs: [...grant.pathGlobs] } : {}),
+    ...(grant.mcpTools ? { mcpTools: [...grant.mcpTools] } : {}),
+  };
+}
+
+/**
+ * In-memory store for task-scoped, time-limited, invocation-capped CapabilityGrants (F6.1).
+ *
+ * `match()` is strictly read-only so policy checks (`toolVerdict()`) and dry-run previews
+ * never consume quota; `consume()` is called only immediately prior to live tool execution.
+ */
+export class CapabilityGrantStore {
+  private readonly grants = new Map<string, CapabilityGrant>();
+  private readonly nowFn: () => number;
+  private readonly defaultHome: string | undefined;
+
+  constructor(options: CapabilityGrantStoreOptions = {}) {
+    this.nowFn = options.now ?? (() => Date.now());
+    this.defaultHome = options.home;
+  }
+
+  issue(input: IssueCapabilityGrantInput): CapabilityGrant {
+    const taskId = input.taskId.trim();
+    if (!taskId) {
+      throw new Error("CapabilityGrant requires a non-empty taskId.");
+    }
+    const tools = [...new Set(input.tools.map((t) => t.trim()).filter(Boolean))];
+    if (tools.length === 0) {
+      throw new Error("CapabilityGrant requires at least one tool.");
+    }
+
+    const createdAt = this.nowFn();
+    const expiresAt =
+      typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt)
+        ? input.expiresAt
+        : createdAt +
+          (typeof input.ttlMs === "number" && Number.isFinite(input.ttlMs)
+            ? input.ttlMs
+            : DEFAULT_TTL_MS);
+
+    const maxInvocations =
+      typeof input.maxInvocations === "number" && Number.isFinite(input.maxInvocations)
+        ? Math.max(0, Math.floor(input.maxInvocations))
+        : DEFAULT_MAX_INVOCATIONS;
+
+    const home = input.home ?? this.defaultHome;
+    const pathGlobs = input.pathGlobs
+      ?.map((g) => g.trim())
+      .filter(Boolean)
+      .map((g) => normalizeGlobPattern(g, { home, workspace: input.workspace }));
+
+    const mcpTools = input.mcpTools?.map((m) => m.trim()).filter(Boolean);
+
+    const grant: CapabilityGrant = {
+      grantId: `grant-${randomUUID()}`,
+      taskId,
+      tools,
+      ...(pathGlobs && pathGlobs.length > 0 ? { pathGlobs } : {}),
+      ...(mcpTools && mcpTools.length > 0 ? { mcpTools } : {}),
+      expiresAt,
+      maxInvocations,
+      remainingInvocations: maxInvocations,
+      revoked: false,
+      createdAt,
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      ...(input.allowUnderReadOutsideText === true ? { allowUnderReadOutsideText: true } : {}),
+    };
+    this.grants.set(grant.grantId, grant);
+    return cloneGrant(grant);
+  }
+
+  get(grantId: string): CapabilityGrant | null {
+    const found = this.grants.get(grantId);
+    return found ? cloneGrant(found) : null;
+  }
+
+  private isGrantActive(grant: CapabilityGrant, now: number): boolean {
+    return !grant.revoked && now < grant.expiresAt && grant.remainingInvocations > 0;
+  }
+
+  /**
+   * Read-only lookup: returns the first active grant matching `query`, or `null`.
+   * Does NOT decrement `remainingInvocations`.
+   */
+  match(query: CapabilityGrantQuery, now = query.now ?? this.nowFn()): CapabilityGrant | null {
+    const taskId = query.taskId.trim();
+    if (!taskId) return null;
+    const home = query.home ?? this.defaultHome;
+
+    for (const grant of this.grants.values()) {
+      if (grant.taskId !== taskId) continue;
+      if (!this.isGrantActive(grant, now)) continue;
+      if (query.readOutsideText === true && grant.allowUnderReadOutsideText !== true) continue;
+      if (!matchToolScope(grant.tools, query.toolName)) continue;
+
+      if (query.toolName.startsWith("mcp:") && grant.mcpTools && grant.mcpTools.length > 0) {
+        if (!matchMcpScope(grant.mcpTools, query.toolName)) continue;
+      }
+
+      const pathGlobs = grant.pathGlobs;
+      if (pathGlobs && pathGlobs.length > 0) {
+        const rawPaths = query.paths ?? [];
+        if (query.requiresPathMatch && rawPaths.length === 0) continue;
+        if (rawPaths.length > 0) {
+          const matchesTarget = (target: string): boolean => {
+            const canonicalTarget = canonicalizeGrantPathSync(target, {
+              home,
+              workspace: query.workspace,
+            });
+            return pathGlobs.some((glob) =>
+              matchNormalizedGlob(canonicalTarget, glob, { home, workspace: query.workspace }),
+            );
+          };
+          const allMatch = rawPaths.every((raw) => {
+            if (!matchesTarget(raw)) return false;
+            for (const target of extractCompositePathChainTargets(raw)) {
+              if (!matchesTarget(target)) return false;
+            }
+            return true;
+          });
+          if (!allMatch) continue;
+        }
+      }
+
+      return cloneGrant(grant);
+    }
+
+    return null;
+  }
+
+  /**
+   * Atomically verifies `grantId` is still active and decrements `remainingInvocations`.
+   * Fails closed (returns `false`) if revoked, expired, or exhausted.
+   */
+  consume(grantId: string, now = this.nowFn()): boolean {
+    const grant = this.grants.get(grantId);
+    if (!grant) return false;
+    if (!this.isGrantActive(grant, now)) return false;
+    grant.remainingInvocations -= 1;
+    if (grant.remainingInvocations < 0) {
+      grant.remainingInvocations = 0;
+      return false;
+    }
+    return true;
+  }
+
+  revokeGrant(grantId: string): boolean {
+    const grant = this.grants.get(grantId);
+    if (!grant || grant.revoked) return false;
+    grant.revoked = true;
+    return true;
+  }
+
+  revokeTask(taskId: string): number {
+    const target = taskId.trim();
+    if (!target) return 0;
+    let count = 0;
+    for (const grant of this.grants.values()) {
+      if (grant.taskId === target && !grant.revoked) {
+        grant.revoked = true;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  pruneExpired(now = this.nowFn()): number {
+    let removed = 0;
+    for (const [id, grant] of this.grants.entries()) {
+      if (grant.revoked || now >= grant.expiresAt || grant.remainingInvocations <= 0) {
+        this.grants.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  listActive(taskId?: string, now = this.nowFn()): CapabilityGrant[] {
+    const filterTask = taskId?.trim();
+    const active: CapabilityGrant[] = [];
+    for (const grant of this.grants.values()) {
+      if (filterTask && grant.taskId !== filterTask) continue;
+      if (this.isGrantActive(grant, now)) {
+        active.push(cloneGrant(grant));
+      }
+    }
+    return active;
+  }
+}

@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { redactDataImageUris } from "./continuity.ts";
+import { withoutSecrets } from "./secrets.ts";
 
 /**
  * Reaching the user's phone, through KDE Connect. The phone has to be paired with this
@@ -257,9 +260,125 @@ export async function sendToPhone(
 ): Promise<void> {
   const device = checkedId(id);
   if (target.includes("\u0000")) throw new Error("That is not something that can be sent.");
-  if (!isWebLink(target) && !target.startsWith("/")) {
+  if (!isWebLink(target) && !target.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(target)) {
     throw new Error("Only a web address or a file given by its full path can be sent.");
   }
   if (rehearsing()) return;
   await run(CLI, [`--device=${device}`, `--share=${target}`]);
+}
+
+export type CameraBorrowPurpose = "document_scan" | "two_factor_qr" | "snapshot";
+
+export interface PhoneCameraBorrowRequest {
+  purpose: CameraBorrowPurpose;
+  facing?: "back" | "front";
+  maxDimensionPx?: number;
+  timeoutMs?: number;
+  deviceId?: string;
+  phone?: string;
+}
+
+export interface PhoneCameraBorrowResult {
+  ok: boolean;
+  requestId: string;
+  purpose: CameraBorrowPurpose;
+  mimeType?: "image/jpeg" | "image/png";
+  bytes?: number;
+  width?: number;
+  height?: number;
+  capturedAt?: string;
+  unsupported?: boolean;
+  cancelled?: boolean;
+  summary: string;
+  error?: string;
+}
+
+export type PhoneCameraTransport = (
+  req: PhoneCameraBorrowRequest & { requestId: string },
+) => Promise<PhoneCameraBorrowResult>;
+
+const CAMERA_PURPOSES: ReadonlySet<string> = new Set([
+  "document_scan",
+  "two_factor_qr",
+  "snapshot",
+]);
+
+/** Validates and dispatches a bounded phone camera borrow request over a local/mockable transport. */
+export async function borrowPhoneCamera(
+  req: PhoneCameraBorrowRequest,
+  options: { transport?: PhoneCameraTransport } = {},
+): Promise<PhoneCameraBorrowResult> {
+  if (!CAMERA_PURPOSES.has(req.purpose)) {
+    throw new Error(
+      `Invalid camera borrow purpose "${String(req.purpose)}". Expected document_scan, two_factor_qr, or snapshot.`,
+    );
+  }
+  if (req.facing !== undefined && req.facing !== "back" && req.facing !== "front") {
+    throw new Error('Camera facing must be "back" or "front".');
+  }
+  const maxDimensionPx =
+    req.maxDimensionPx !== undefined && Number.isFinite(req.maxDimensionPx)
+      ? Math.max(256, Math.min(4096, Math.trunc(req.maxDimensionPx)))
+      : 1600;
+  const timeoutMs =
+    req.timeoutMs !== undefined && Number.isFinite(req.timeoutMs)
+      ? Math.max(1000, Math.min(120_000, Math.trunc(req.timeoutMs)))
+      : 30_000;
+  const requestId = randomUUID();
+  const normalized: PhoneCameraBorrowRequest & { requestId: string } = {
+    purpose: req.purpose,
+    ...(req.facing ? { facing: req.facing } : {}),
+    maxDimensionPx,
+    timeoutMs,
+    ...(req.deviceId ? { deviceId: req.deviceId.slice(0, 80) } : {}),
+    ...(req.phone ? { phone: req.phone.slice(0, 80) } : {}),
+    requestId,
+  };
+
+  if (!options.transport) {
+    return {
+      ok: false,
+      requestId,
+      purpose: req.purpose,
+      unsupported: true,
+      capturedAt: new Date().toISOString(),
+      summary: `Phone camera borrow (${req.purpose}) requires an active paired Station or mobile camera bridge.`,
+      error: "No paired phone camera transport is attached.",
+    };
+  }
+
+  try {
+    const raw = await options.transport(normalized);
+    // Never forward raw base64/binary payloads or unredacted secrets in telemetry summaries.
+    return {
+      ok: Boolean(raw.ok),
+      requestId: raw.requestId || requestId,
+      purpose: req.purpose,
+      ...(raw.mimeType ? { mimeType: raw.mimeType } : {}),
+      ...(typeof raw.bytes === "number" ? { bytes: raw.bytes } : {}),
+      ...(typeof raw.width === "number" ? { width: raw.width } : {}),
+      ...(typeof raw.height === "number" ? { height: raw.height } : {}),
+      capturedAt: raw.capturedAt ?? new Date().toISOString(),
+      ...(raw.unsupported ? { unsupported: true } : {}),
+      ...(raw.cancelled ? { cancelled: true } : {}),
+      summary: withoutSecrets(
+        redactDataImageUris(
+          raw.summary || `Phone camera borrow (${req.purpose}) ${raw.ok ? "captured" : "did not capture"}.`,
+        ),
+      ).slice(0, 500),
+      ...(raw.error ? { error: withoutSecrets(redactDataImageUris(raw.error)).slice(0, 300) } : {}),
+    };
+  } catch (err) {
+    const message = withoutSecrets(
+      redactDataImageUris(err instanceof Error ? err.message : String(err)),
+    ).slice(0, 300);
+    return {
+      ok: false,
+      requestId,
+      purpose: req.purpose,
+      capturedAt: new Date().toISOString(),
+      summary: `Phone camera borrow (${req.purpose}) failed: ${message}`,
+      error: message,
+    };
+  }
 }

@@ -194,6 +194,11 @@ export class ReminderStore {
     this.timer = null;
   }
 
+  /** Waits for any in-flight disk persistence triggered by firing or updates to settle. */
+  async flush(): Promise<void> {
+    await this.writeChain.catch(() => undefined);
+  }
+
   list(): Reminder[] {
     return [...this.reminders].sort((a, b) => a.dueAt.localeCompare(b.dueAt));
   }
@@ -281,7 +286,19 @@ export class ReminderStore {
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.tmp`;
         await writeFile(tmp, payload, "utf8");
-        await rename(tmp, this.file);
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          try {
+            await rename(tmp, this.file);
+            return;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (process.platform === "win32" && (code === "EPERM" || code === "EBUSY") && attempt < 3) {
+              await new Promise((resolveDelay) => setTimeout(resolveDelay, 20 * (attempt + 1)));
+              continue;
+            }
+            throw error;
+          }
+        }
       });
     return this.writeChain;
   }

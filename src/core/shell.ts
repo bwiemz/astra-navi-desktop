@@ -30,9 +30,14 @@ export function runCommand(
     });
   }
   return new Promise((resolve, reject) => {
-    const child = spawn("bash", ["-c", command], {
+    const isWin = process.platform === "win32";
+    const shellBin = isWin ? process.env["ComSpec"] || "cmd.exe" : "bash";
+    const shellArgs = isWin ? ["/d", "/s", "/c", `"${command}"`] : ["-c", command];
+    const child = spawn(shellBin, shellArgs, {
       cwd: options.cwd,
-      detached: true,
+      detached: !isWin,
+      windowsHide: isWin,
+      windowsVerbatimArguments: isWin,
       stdio: ["ignore", "pipe", "pipe"],
       // No terminal is attached, so tools must not wait for one.
       env: { ...process.env, DEBIAN_FRONTEND: "noninteractive", PAGER: "cat", GIT_PAGER: "cat" },
@@ -48,6 +53,29 @@ export function runCommand(
 
     const stop = (): void => {
       if (child.pid === undefined) return;
+      if (isWin) {
+        try {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+            windowsHide: true,
+            stdio: "ignore",
+          });
+          killer.once("error", () => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // already gone
+            }
+          });
+          killer.unref();
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already gone
+          }
+        }
+        return;
+      }
       try {
         process.kill(-child.pid, "SIGTERM");
         setTimeout(() => {
@@ -152,11 +180,30 @@ export function parseSimpleCommandLine(line: string): ParsedLine | null {
       inWord = true;
       i += 1;
     } else if (char === "\\") {
-      const escaped = line[i + 1];
-      if (escaped === undefined || escaped === "\n") return null;
-      word += escaped;
-      inWord = true;
-      i += 2;
+      if (process.platform === "win32") {
+        // On Windows `\` is a path separator (e.g. C:\Users\...), not a POSIX shell escape,
+        // except when escaping whitespace (`foo\ bar`) in portable command tokenization.
+        const next = line[i + 1];
+        if (next === undefined || next === "\n" || next === "\r") return null;
+        if (next === " " || next === "\t") {
+          word += next;
+          inWord = true;
+          i += 2;
+        } else {
+          word += "\\";
+          inWord = true;
+          i += 1;
+        }
+      } else {
+        const escaped = line[i + 1];
+        if (escaped === undefined || escaped === "\n") return null;
+        word += escaped;
+        inWord = true;
+        i += 2;
+      }
+    } else if (process.platform === "win32" && char === "^") {
+      // cmd.exe uses `^` as an escape character; fail closed when unquoted.
+      return null;
     } else if ((char === "|" || char === "&" || char === ";") && !line.startsWith("&>", i)) {
       const two = line.slice(i, i + 2);
       const operator: Operator | null =

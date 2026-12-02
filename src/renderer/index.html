@@ -137,6 +137,38 @@
          waiting on, said at once without moving the focus. -->
     <div id="reply-aloud" class="visually-hidden" aria-live="polite"></div>
     <p id="permission-ask" class="visually-hidden" role="alert"></p>
+    <div id="coach-announce" class="visually-hidden" aria-live="assertive"></div>
+
+    <section
+      id="coach-overlay"
+      class="coach-overlay"
+      hidden
+      role="region"
+      aria-label="Show Me How Guide"
+      aria-labelledby="coach-step-title"
+    >
+      <div class="coach-overlay-head">
+        <span id="coach-step-counter" class="coach-step-counter">Step 1 of 1</span>
+        <strong id="coach-step-title" class="coach-step-title"></strong>
+      </div>
+      <p id="coach-step-instruction" class="coach-step-instruction"></p>
+      <div class="coach-overlay-actions">
+        <button id="coach-prev" type="button" class="button" aria-label="Previous guided step">
+          Previous
+        </button>
+        <button
+          id="coach-next"
+          type="button"
+          class="button button-primary"
+          aria-label="Next guided step"
+        >
+          Next
+        </button>
+        <button id="coach-stop" type="button" class="button" aria-label="Stop guided coaching">
+          Stop
+        </button>
+      </div>
+    </section>
 
     <div id="stage-wrap" class="stage-wrap">
       <canvas id="stage" class="stage"></canvas>

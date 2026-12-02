@@ -50,6 +50,7 @@ export interface DesktopIpcDeps {
   resizeWindow(layout: WindowLayout): void;
   setClickThrough?(on: boolean): void;
   setHandsOff?(off: boolean): Promise<void>;
+  coachAction?(action: "prev" | "next" | "stop"): Promise<void>;
   openSettings(): void;
   importModel(): Promise<void>;
   importModelFile?(
@@ -210,6 +211,14 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   ipcMain.on("hands:off", (event, off: unknown) => {
     if (!fromMainWindow(event) || typeof off !== "boolean") return;
     void deps.setHandsOff?.(off).catch((error: unknown) => console.error(error));
+  });
+  ipcMain.on("coach:action", (event, action: unknown) => {
+    if (!fromMainWindow(event)) return;
+    if (action === "prev" || action === "next" || action === "stop") {
+      void Promise.resolve(deps.coachAction?.(action)).catch((error: unknown) =>
+        console.warn("[coach] action failed:", error),
+      );
+    }
   });
   let forgetInFlight = false;
   ipcMain.handle(

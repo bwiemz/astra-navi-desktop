@@ -149,3 +149,151 @@ export function compareText(before: string, after: string, options: DiffOptions 
       : out.join("\n");
   return { added, removed, text, same: false };
 }
+
+export interface WorkflowDiffStep {
+  index: number;
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+  changedFields?: string[];
+}
+
+export interface WorkflowDiffResult {
+  same: boolean;
+  addedSteps: WorkflowDiffStep[];
+  removedSteps: WorkflowDiffStep[];
+  modifiedSteps: WorkflowDiffStep[];
+  addedPreChecks: Record<string, unknown>[];
+  removedPreChecks: Record<string, unknown>[];
+  capabilityChanges: { added: string[]; removed: string[] };
+  changes: string[];
+  added: number;
+  removed: number;
+  text: string;
+  textDiff: TextDiff;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stableSortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableSortJson);
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort((a, b) => a.localeCompare(b))) {
+      const entry = value[key];
+      if (entry !== undefined) out[key] = stableSortJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function stableString(value: unknown): string {
+  return JSON.stringify(stableSortJson(value));
+}
+
+/**
+ * Produces both a structural change-by-change comparison and a unified text diff
+ * between two workflow specifications or revisions. Throws if either input is invalid.
+ */
+export function diffWorkflows(
+  vA: unknown,
+  vB: unknown,
+  options: DiffOptions = {},
+): WorkflowDiffResult {
+  if (!isPlainRecord(vA) || !isPlainRecord(vB)) {
+    throw new Error("diffWorkflows requires two non-null workflow objects or revisions.");
+  }
+  if (!Array.isArray(vA["steps"]) || !Array.isArray(vB["steps"])) {
+    throw new Error("diffWorkflows requires both workflow revisions to include a steps array.");
+  }
+
+  const stepsA = vA["steps"].filter(isPlainRecord);
+  const stepsB = vB["steps"].filter(isPlainRecord);
+  const addedSteps: WorkflowDiffStep[] = [];
+  const removedSteps: WorkflowDiffStep[] = [];
+  const modifiedSteps: WorkflowDiffStep[] = [];
+  const changes: string[] = [];
+
+  const maxLen = Math.max(stepsA.length, stepsB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = stepsA[i];
+    const b = stepsB[i];
+    if (!a && b) {
+      addedSteps.push({ index: i, after: b });
+      changes.push(`+ Step ${i + 1}: added (${String(b["tool"] ?? b["action"] ?? b["selector"] ?? "step")})`);
+    } else if (a && !b) {
+      removedSteps.push({ index: i, before: a });
+      changes.push(`- Step ${i + 1}: removed (${String(a["tool"] ?? a["action"] ?? a["selector"] ?? "step")})`);
+    } else if (a && b && stableString(a) !== stableString(b)) {
+      const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+      const changedFields: string[] = [];
+      for (const key of keys) {
+        if (stableString(a[key]) !== stableString(b[key])) {
+          changedFields.push(key);
+        }
+      }
+      modifiedSteps.push({ index: i, before: a, after: b, changedFields });
+      changes.push(`~ Step ${i + 1}: changed [${changedFields.join(", ")}]`);
+    }
+  }
+
+  const preA = Array.isArray(vA["preChecks"]) ? vA["preChecks"].filter(isPlainRecord) : [];
+  const preB = Array.isArray(vB["preChecks"]) ? vB["preChecks"].filter(isPlainRecord) : [];
+  const preASet = new Set(preA.map(stableString));
+  const preBSet = new Set(preB.map(stableString));
+  const addedPreChecks = preB.filter((item) => !preASet.has(stableString(item)));
+  const removedPreChecks = preA.filter((item) => !preBSet.has(stableString(item)));
+  for (const item of addedPreChecks) {
+    changes.push(`+ PreCheck added: ${stableString(item)}`);
+  }
+  for (const item of removedPreChecks) {
+    changes.push(`- PreCheck removed: ${stableString(item)}`);
+  }
+
+  const capsA = Array.isArray(vA["requiredCapabilities"])
+    ? vA["requiredCapabilities"].filter((c): c is string => typeof c === "string")
+    : [];
+  const capsB = Array.isArray(vB["requiredCapabilities"])
+    ? vB["requiredCapabilities"].filter((c): c is string => typeof c === "string")
+    : [];
+  const capASet = new Set(capsA);
+  const capBSet = new Set(capsB);
+  const addedCaps = capsB.filter((c) => !capASet.has(c));
+  const removedCaps = capsA.filter((c) => !capBSet.has(c));
+  for (const c of addedCaps) changes.push(`+ Capability added: ${c}`);
+  for (const c of removedCaps) changes.push(`- Capability removed: ${c}`);
+
+  const jsonA = JSON.stringify(stableSortJson(vA), null, 2);
+  const jsonB = JSON.stringify(stableSortJson(vB), null, 2);
+  const textDiff = compareText(jsonA, jsonB, {
+    context: options.context ?? 2,
+    maxLines: options.maxLines ?? 160,
+  });
+
+  const same =
+    textDiff.same &&
+    addedSteps.length === 0 &&
+    removedSteps.length === 0 &&
+    modifiedSteps.length === 0 &&
+    addedPreChecks.length === 0 &&
+    removedPreChecks.length === 0 &&
+    addedCaps.length === 0 &&
+    removedCaps.length === 0;
+
+  return {
+    same,
+    addedSteps,
+    removedSteps,
+    modifiedSteps,
+    addedPreChecks,
+    removedPreChecks,
+    capabilityChanges: { added: addedCaps, removed: removedCaps },
+    changes,
+    added: textDiff.added,
+    removed: textDiff.removed,
+    text: textDiff.text,
+    textDiff,
+  };
+}

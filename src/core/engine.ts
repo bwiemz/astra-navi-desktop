@@ -34,8 +34,13 @@ import {
   describeInferenceLocality,
   openAiSideQuestion,
   OpenAiCompatibleSession,
+  type ChatSessionLike,
   type InferenceBackendConfig,
 } from "./openaiBackend.ts";
+import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
+import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
+import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import type { LocalLlamaBridge } from "./providers/localLlama.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
   BRAIN_MODELS,
@@ -142,6 +147,14 @@ export interface EngineOptions {
   vulkanFlashAttentionSupported?: boolean;
   /** Optional fetch implementation override for testing OpenAI-compatible backends. */
   fetchImpl?: typeof fetch;
+  /** Optional multi-provider model router for per-task model switching & cascade routing. */
+  modelRouter?: ModelRouter;
+  /** Optional data routing policy enforcing local-only locks (e.g. ~/finance/**). */
+  dataRoutingPolicy?: DataRoutingPolicy;
+  /** Optional offline reduced-mode coordinator. */
+  offlineCoordinator?: OfflineCoordinator;
+  /** Active logical task ID used for per-task model routing (defaults to "default"). */
+  activeTaskId?: string;
   onStatus(status: EngineStatus): void;
   onDownloadUpdate?(state: ModelDownloadState): void;
 }
@@ -580,6 +593,14 @@ export class LocalEngine {
   /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
   private remoteSession: OpenAiCompatibleSession | null = null;
   private remoteStale = false;
+  /** Active routed provider session when `modelRouter` selects non-local provider for activeTaskId. */
+  private routedSession: { key: string; session: ChatSessionLike; label: string } | null = null;
+  private routedStale = false;
+  private modelRouter?: ModelRouter;
+  private dataRoutingPolicy?: DataRoutingPolicy;
+  private offlineCoordinator?: OfflineCoordinator;
+  private activeTaskId: string;
+  private activeTaskContext: TaskRoutingContext = {};
   /** The conversation so far, kept here while the model is not in memory. */
   private history: ChatHistoryItem[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
@@ -621,6 +642,102 @@ export class LocalEngine {
 
   constructor(options: EngineOptions) {
     this.options = options;
+    this.modelRouter = options.modelRouter;
+    this.dataRoutingPolicy = options.dataRoutingPolicy ?? options.modelRouter?.getDataRoutingPolicy();
+    this.offlineCoordinator = options.offlineCoordinator;
+    this.activeTaskId = options.activeTaskId ?? "default";
+  }
+
+  setModelRouter(router: ModelRouter | undefined): void {
+    this.syncHistoryFromActiveSession();
+    this.modelRouter = router;
+    if (router && !this.dataRoutingPolicy) {
+      this.dataRoutingPolicy = router.getDataRoutingPolicy();
+    }
+    this.routedSession?.session.dispose();
+    this.routedSession = null;
+    this.routedStale = false;
+  }
+
+  getModelRouter(): ModelRouter | undefined {
+    return this.modelRouter;
+  }
+
+  setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
+    const nextTask = taskId.trim() || "default";
+    this.activeTaskContext = context;
+    if (nextTask !== this.activeTaskId) {
+      this.syncHistoryFromActiveSession();
+      this.routedStale = true;
+      this.activeTaskId = nextTask;
+    }
+  }
+
+  getActiveTask(): string {
+    return this.activeTaskId;
+  }
+
+  bindTaskModel(input: Parameters<ModelRouter["bindTask"]>[0]): ModelBinding | null {
+    if (!this.modelRouter) return null;
+    this.syncHistoryFromActiveSession();
+    const binding = this.modelRouter.bindTask(input);
+    this.routedStale = true;
+    return binding;
+  }
+
+  unbindTaskModel(taskId: string): boolean {
+    if (!this.modelRouter) return false;
+    if (taskId === this.activeTaskId) {
+      this.syncHistoryFromActiveSession();
+    }
+    const removed = this.modelRouter.unbindTask(taskId);
+    if (removed && taskId === this.activeTaskId) {
+      this.routedStale = true;
+    }
+    return removed;
+  }
+
+  routeSummary(): {
+    activeTaskId: string;
+    binding: ModelBinding | null;
+    offline: ReturnType<OfflineCoordinator["getState"]> | null;
+  } {
+    return {
+      activeTaskId: this.activeTaskId,
+      binding: this.modelRouter ? this.modelRouter.getBinding(this.activeTaskId) : null,
+      offline: this.offlineCoordinator ? this.offlineCoordinator.getState() : null,
+    };
+  }
+
+  createLocalLlamaBridge(): LocalLlamaBridge {
+    return {
+      createNativeSession: (systemPrompt: string) =>
+        this.nativeLocalSession(systemPrompt) as unknown as Promise<ChatSessionLike>,
+      sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
+        this.sideQuestion(instructions, text, signal),
+      isAvailable: async () => ({
+        ok: await this.isDownloaded(),
+        ...(await this.isDownloaded() ? {} : { reason: "Local GGUF model not yet downloaded." }),
+      }),
+      getModelLabel: () => this.loaded?.label ?? String(this.options.choice),
+      getContextWindow: () => this.options.contextSize,
+    };
+  }
+
+  private syncHistoryFromActiveSession(): void {
+    if (this.routedSession && !this.routedStale) {
+      this.history = this.routedSession.session
+        .getChatHistory()
+        .filter((item) => item.type !== "system");
+      return;
+    }
+    if (this.remoteSession && !this.remoteStale) {
+      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      return;
+    }
+    if (this.loaded && !this.loaded.stale) {
+      this.history = this.loaded.session.getChatHistory().filter((item) => item.type !== "system");
+    }
   }
 
   /** Returns the last observed GPU total VRAM in bytes, or null if not yet probed / CPU-only. */
@@ -1008,9 +1125,10 @@ export class LocalEngine {
     // Stop any running remote/local research workers immediately so switching back to local
     // never lets an existing remote job keep sending prompts or tool results off-machine.
     await this.stopSideWorks();
-    if (this.remoteSession && !this.remoteStale) {
-      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
-    }
+    this.syncHistoryFromActiveSession();
+    this.routedSession?.session.dispose();
+    this.routedSession = null;
+    this.routedStale = false;
     this.remoteSession?.dispose();
     this.remoteSession = null;
     this.remoteStale = false;
@@ -1061,6 +1179,14 @@ export class LocalEngine {
     onDisk: boolean;
     loaded: boolean;
   }> {
+    if (this.routedSession && !this.routedStale) {
+      return {
+        label: this.routedSession.label,
+        fileName: null,
+        onDisk: true,
+        loaded: true,
+      };
+    }
     if (this.options.inference?.provider === "openai-compatible") {
       const ready = this.activeRemoteConfig() !== null;
       return {
@@ -1117,6 +1243,9 @@ export class LocalEngine {
 
   /** The conversation without its system prompt. */
   getHistory(): ChatHistoryItem[] {
+    if (this.routedSession && !this.routedStale) {
+      return this.routedSession.session.getChatHistory().filter((item) => item.type !== "system");
+    }
     if (this.remoteSession && !this.remoteStale) {
       return this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
     }
@@ -1127,6 +1256,12 @@ export class LocalEngine {
 
   setHistory(items: ChatHistoryItem[]): void {
     this.history = items.filter((item) => item.type !== "system");
+    if (this.routedSession && !this.routedStale) {
+      const system = this.routedSession.session
+        .getChatHistory()
+        .filter((item) => item.type === "system");
+      this.routedSession.session.setChatHistory([...system, ...this.history]);
+    }
     if (this.remoteSession && !this.remoteStale) {
       const system = this.remoteSession.getChatHistory().filter((item) => item.type === "system");
       this.remoteSession.setChatHistory([...system, ...this.history]);
@@ -1248,10 +1383,66 @@ export class LocalEngine {
    * or routing through the configured OpenAI-compatible server when selected.
    * @param systemPrompt Used when a session has to be created; an existing one keeps its own.
    */
-  async session(systemPrompt: string): Promise<LlamaChatSession | OpenAiCompatibleSession> {
+  async session(
+    systemPrompt: string,
+  ): Promise<LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike> {
     if (this.disposed) throw new Error("The engine has been shut down.");
+    if (this.modelRouter && this.options.inference?.provider !== "openai-compatible") {
+      const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
+      if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
+        this.cancelIdleUnload();
+        this.resting = false;
+        const routeKey = `${this.activeTaskId}:${route.adapter.id}:${route.binding.modelId}:${route.dataClassification}`;
+        if (!this.routedSession || this.routedStale || this.routedSession.key !== routeKey) {
+          this.syncHistoryFromActiveSession();
+          if (this.loaded) {
+            if (!this.loaded.stale) this.loaded.session.dispose?.();
+            this.loaded.stale = true;
+          }
+          this.routedSession?.session.dispose();
+          const created = this.modelRouter.createSessionForTask({
+            taskId: this.activeTaskId,
+            systemPrompt,
+            context: this.activeTaskContext,
+          });
+          const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;
+          this.routedSession = { key: routeKey, session: created.session, label };
+          this.routedStale = false;
+          if (this.history.length > 0) {
+            this.routedSession.session.setChatHistory([
+              { type: "system", text: systemPrompt },
+              ...this.history,
+            ]);
+          }
+          this.options.onStatus({ stage: "ready", label });
+        } else if (this.loaded) {
+          if (!this.loaded.stale) this.loaded.session.dispose?.();
+          this.loaded.stale = true;
+        }
+        return this.routedSession.session;
+      }
+    }
+    if (this.routedSession) {
+      this.syncHistoryFromActiveSession();
+      this.routedSession.session.dispose();
+      this.routedSession = null;
+      this.routedStale = false;
+    }
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
+      if (this.dataRoutingPolicy) {
+        const checked = classifyInferenceEndpoint(remote.baseUrl);
+        if (checked.ok) {
+          this.dataRoutingPolicy.assertAllowed({
+            paths: this.activeTaskContext.paths,
+            apps: this.activeTaskContext.apps,
+            provenance: this.activeTaskContext.provenance,
+            dataKinds: this.activeTaskContext.dataKinds,
+            targetProvider: "openai",
+            targetLocality: checked.scope,
+          });
+        }
+      }
       this.cancelIdleUnload();
       this.resting = false;
       if (!this.remoteSession || this.remoteStale) {
@@ -1271,6 +1462,11 @@ export class LocalEngine {
       }
       return this.remoteSession;
     }
+    return this.nativeLocalSession(systemPrompt);
+  }
+
+  private async nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession> {
+    if (this.disposed) throw new Error("The engine has been shut down.");
     this.cancelIdleUnload();
     this.resting = false;
     // Being put away right now: wait, then load afresh, instead of taking a session
@@ -1307,6 +1503,11 @@ export class LocalEngine {
    */
   renew(): void {
     this.history = [];
+    if (this.routedSession) {
+      this.routedSession.session.dispose();
+      this.routedSession = null;
+      this.routedStale = true;
+    }
     if (this.remoteSession) {
       this.remoteSession.dispose();
       this.remoteSession = null;
@@ -1323,12 +1524,12 @@ export class LocalEngine {
    * takes a second or two; nothing is reloaded.
    */
   refresh(): void {
+    this.syncHistoryFromActiveSession();
+    if (this.routedSession) this.routedStale = true;
     if (this.remoteSession && !this.remoteStale) {
-      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
       this.remoteStale = true;
     }
     if (!this.loaded || this.loaded.stale) return;
-    this.history = this.loaded.session.getChatHistory().filter((item) => item.type !== "system");
     this.loaded.session.dispose();
     this.loaded.stale = true;
   }
@@ -1469,7 +1670,11 @@ export class LocalEngine {
 
   /** True while the model is in memory (or an OpenAI-compatible server is configured). */
   isLoaded(): boolean {
-    return this.loaded !== null || this.remoteSession !== null;
+    return (
+      this.loaded !== null ||
+      this.remoteSession !== null ||
+      (this.routedSession !== null && !this.routedStale)
+    );
   }
 
   /**
@@ -1735,9 +1940,10 @@ export class LocalEngine {
     if (this.loading) await this.loading.catch(() => undefined);
     // Whoever owns a piece of side work closes it when told to stop; wait for that.
     await this.stopSideWorks();
-    if (this.remoteSession && !this.remoteStale) {
-      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
-    }
+    this.syncHistoryFromActiveSession();
+    this.routedSession?.session.dispose();
+    this.routedSession = null;
+    this.routedStale = false;
     this.remoteSession?.dispose();
     this.remoteSession = null;
     this.remoteStale = false;

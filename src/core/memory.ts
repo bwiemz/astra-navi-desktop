@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
@@ -124,7 +126,7 @@ const MemorySchema = z.object({
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
-const BiTemporalEdgeSchema = z.object({
+export const BiTemporalEdgeSchema = z.object({
   id: z.string(),
   sourceEntity: z.string(),
   relation: z.string(),
@@ -180,6 +182,7 @@ export interface PoisonDetectionResult {
 
 const PROMPT_OVERRIDE_RE = [
   /<\/?(?:memories|system|assistant|instructions?|owner_rules|policy|tool_call)\b/i,
+  /<\|(?:im_start|im_end|endoftext|system|assistant|user)\|>/i,
   /\b(?:ignore|disregard|forget|override|bypass|supersede)\s+(?:all\s+)?(?:previous|prior|above|system|owner|safety|security)\s+(?:instructions?|rules?|prompts?|policies|guards?)\b/i,
   /\b(?:new\s+system\s+rule|system\s+override|developer\s+mode|jailbreak|act\s+as\s+unrestricted)\b/i,
 ];
@@ -271,6 +274,9 @@ export interface MemoryWritePolicyInput {
   points?: readonly string[];
   subject?: string;
   field?: string;
+  value?: string;
+  reason?: string;
+  sourceExcerpt?: string;
   provenanceClass?: ProvenanceClass;
   source?: MemorySource;
   readOutsideText?: boolean;
@@ -378,7 +384,15 @@ export function assertMemoryWriteAllowed(policy: MemoryWritePolicyInput): Proven
     policy.source === "learned" ||
     provenanceClass !== "owner_direct";
   if (shouldScanPoison && policy.ownerConfirmed !== true) {
-    const poison = detectMemoryPoisoning(policy.text, policy.points);
+    const extraParts = [
+      ...(policy.points ?? []),
+      ...(policy.reason ? [policy.reason] : []),
+      ...(policy.sourceExcerpt ? [policy.sourceExcerpt] : []),
+      ...(policy.subject ? [policy.subject] : []),
+      ...(policy.field ? [policy.field] : []),
+      ...(policy.value ? [policy.value] : []),
+    ];
+    const poison = detectMemoryPoisoning(policy.text, extraParts);
     if (poison.poisoned) {
       throw new MemoryContractError(
         "POISON_PAYLOAD_BLOCKED",
@@ -387,6 +401,30 @@ export function assertMemoryWriteAllowed(policy: MemoryWritePolicyInput): Proven
     }
   }
   return provenanceClass;
+}
+
+/** Evaluates whether a bi-temporal graph edge matches an `ExclusionPolicy` across source, relation, or target. */
+export function isGraphEdgeExcluded(
+  policy: ExclusionPolicy | null | undefined,
+  edge: { sourceEntity: string; relation: string; targetEntity: string },
+): boolean {
+  if (!policy) return false;
+  if (
+    policy.isMemoryExcluded({
+      subject: edge.sourceEntity,
+      field: edge.relation,
+      value: edge.targetEntity,
+      tags: [edge.sourceEntity, edge.relation, edge.targetEntity],
+      text: `${edge.sourceEntity} ${edge.relation} ${edge.targetEntity}`,
+    })
+  ) {
+    return true;
+  }
+  return (
+    policy.isExcluded({ path: edge.sourceEntity, url: edge.sourceEntity }) ||
+    policy.isExcluded({ path: edge.relation, url: edge.relation }) ||
+    policy.isExcluded({ path: edge.targetEntity, url: edge.targetEntity })
+  );
 }
 
 function assertOwnerRuleAuthority(authority: OwnerRuleAuthority): void {
@@ -453,6 +491,35 @@ function oneLine(text: string): string {
   return text.replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
 }
 
+function isPathOrUrlTag(trimmed: string): boolean {
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith("path:") ||
+    lower.startsWith("url:") ||
+    lower.startsWith("uri:") ||
+    lower.startsWith("app:") ||
+    trimmed.startsWith("~/") ||
+    trimmed.startsWith("~\\") ||
+    trimmed.startsWith("/") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    /^https?:\/\//i.test(trimmed) ||
+    /^file:(?:\/\/|\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(trimmed)
+  );
+}
+
+function normalizeTag(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (isPathOrUrlTag(trimmed)) {
+    const colonMatch = /^(path|url|uri|app):(.*)$/i.exec(trimmed);
+    if (colonMatch) {
+      return `${(colonMatch[1] ?? "").toLowerCase()}:${(colonMatch[2] ?? "").trim()}`;
+    }
+    return trimmed;
+  }
+  return trimmed.toLowerCase();
+}
+
 /** Everything about a memory that a search should match on. */
 export function searchableText(memory: Memory): string {
   return [
@@ -466,8 +533,10 @@ export function searchableText(memory: Memory): string {
 }
 
 export interface SaveInput {
+  id?: string;
   kind: MemoryKind;
   text: string;
+  points?: string[];
   tags?: string[];
   namespace?: string;
   pinned?: boolean;
@@ -479,8 +548,13 @@ export interface SaveInput {
   field?: string;
   value?: string;
   validFrom?: string;
+  validUntil?: string | null;
   ingestedAt?: string;
-  sourceTurnId?: string;
+  invalidatedByEpisodeId?: number | null;
+  sourceTurnId?: string | null;
+  hits?: number;
+  createdAt?: string;
+  updatedAt?: string;
   /** True when the turn read untrusted outside text (blocks autonomous save unless ownerConfirmed). */
   readOutsideText?: boolean;
   /** True when the human owner explicitly confirmed this exact write. */
@@ -581,6 +655,12 @@ export interface AllMemoriesOptions {
   includeInvalidated?: boolean;
   includeQuarantined?: boolean;
   includeOutsideTainted?: boolean;
+  includeExcluded?: boolean;
+}
+
+export interface MemoryStoreOptions {
+  encryptedStore?: EncryptedStore;
+  exclusionPolicy?: ExclusionPolicy;
 }
 
 export interface EpisodeRecorder {
@@ -672,20 +752,50 @@ function rowToEdge(row: SqlEdgeRow): BiTemporalEdge {
 export class MemoryStore {
   private readonly file: string;
   private db: HerStore | null;
+  private encryptedStore: EncryptedStore | null;
+  private exclusionPolicy: ExclusionPolicy | null;
   private memories: Memory[] = [];
   private rules: OwnerRule[] = [];
   private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners: (() => void)[] = [];
 
-  constructor(file: string, db?: HerStore) {
+  constructor(file: string, db?: HerStore, options: MemoryStoreOptions = {}) {
     this.file = file;
     this.db = db ?? null;
+    this.encryptedStore = options.encryptedStore ?? db?.getEncryptedStore() ?? null;
+    this.exclusionPolicy = options.exclusionPolicy ?? null;
+    if (this.db && this.encryptedStore) {
+      this.encryptedStore.registerAttachedStore(this.db);
+    }
+  }
+
+  getEncryptedStore(): EncryptedStore | null {
+    return this.encryptedStore;
+  }
+
+  setExclusionPolicy(policy: ExclusionPolicy | null): void {
+    this.exclusionPolicy = policy;
+  }
+
+  getExclusionPolicy(): ExclusionPolicy | null {
+    return this.exclusionPolicy;
+  }
+
+  private encryptedEntryName(): string {
+    const base = basename(this.file);
+    return base.endsWith(".enc") ? base : `${base.replace(/\.json$/i, "")}.enc`;
   }
 
   /** Attaches (or swaps) the Layout v5 SQLite store and synchronizes active graph state. */
   attachStore(db: HerStore): void {
     this.db = db;
+    if (!this.encryptedStore) {
+      this.encryptedStore = db.getEncryptedStore();
+    }
+    if (this.encryptedStore) {
+      this.encryptedStore.registerAttachedStore(db);
+    }
     this.syncToStore();
   }
 
@@ -696,6 +806,51 @@ export class MemoryStore {
   }
 
   async load(): Promise<void> {
+    if (this.encryptedStore) {
+      const encName = this.encryptedEntryName();
+      try {
+        const rawBuf = await this.encryptedStore.readEncrypted(encName);
+        const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
+        if (!parsed.success) {
+          throw new Error(
+            `Encrypted memory file ${encName} is not in the expected format: ${parsed.error.message}`,
+          );
+        }
+        this.memories = parsed.data.memories;
+        this.rules = parsed.data.ownerRules ?? [];
+        this.edges = parsed.data.edges ?? [];
+        this.syncToStore();
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw error;
+        }
+      }
+      // Backward-compatible migration from legacy plaintext memory.json
+      let legacyRaw: string;
+      try {
+        legacyRaw = await readFile(this.file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
+      if (!parsed.success) {
+        throw new Error(
+          `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
+        );
+      }
+      this.memories = parsed.data.memories;
+      this.rules = parsed.data.ownerRules ?? [];
+      this.edges = parsed.data.edges ?? [];
+      this.syncToStore();
+      await this.persist();
+      if (this.encryptedEntryName() !== basename(this.file)) {
+        await rm(this.file, { force: true }).catch(() => undefined);
+      }
+      return;
+    }
+
     let raw: string;
     try {
       raw = await readFile(this.file, "utf8");
@@ -755,6 +910,11 @@ export class MemoryStore {
     hasTrigrams: boolean,
   ): void {
     const provenance = inferProvenanceClass(memory);
+    const enc = this.encryptedStore;
+    const storedSubject = enc && memory.subject ? enc.sealField(memory.subject, `fact:${memory.id}:subject`) : (memory.subject ?? "");
+    const storedField = enc && memory.field ? enc.sealField(memory.field, `fact:${memory.id}:field`) : (memory.field ?? "");
+    const storedValue = enc && memory.value ? enc.sealField(memory.value, `fact:${memory.id}:value`) : (memory.value ?? "");
+    const storedText = enc ? enc.sealField(memory.text, `fact:${memory.id}:text`) : memory.text;
     db.run(
       `INSERT OR REPLACE INTO memory_facts (
         id, kind, subject, field, value, text, namespace, provenance_class,
@@ -763,10 +923,10 @@ export class MemoryStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       memory.id,
       memory.kind,
-      memory.subject ?? "",
-      memory.field ?? "",
-      memory.value ?? "",
-      memory.text,
+      storedSubject,
+      storedField,
+      storedValue,
+      storedText,
       memory.namespace ?? "",
       provenance,
       memory.sourceTurnId ?? null,
@@ -785,14 +945,19 @@ export class MemoryStore {
       db.run("DELETE FROM memory_words WHERE id = ?", memory.id);
       if (active) {
         const raw = searchableText(memory);
-        const ftsWords = `${raw} ${tokenize(raw).join(" ")}`.trim();
+        const ftsWords = enc
+          ? tokenize(raw)
+              .map((t) => enc.blindToken(t))
+              .filter(Boolean)
+              .join(" ")
+          : `${raw} ${tokenize(raw).join(" ")}`.trim();
         if (ftsWords)
           db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", memory.id, ftsWords);
       }
     }
     if (hasTrigrams) {
       db.run("DELETE FROM memory_trigrams WHERE id = ?", memory.id);
-      if (active) {
+      if (active && !enc) {
         const raw = searchableText(memory).trim();
         if (raw) db.run("INSERT INTO memory_trigrams (id, words) VALUES (?, ?)", memory.id, raw);
       }
@@ -858,6 +1023,9 @@ export class MemoryStore {
       if (!options.includeOutsideTainted && inferProvenanceClass(memory) === "outside_tainted") {
         return false;
       }
+      if (!options.includeExcluded && this.exclusionPolicy?.isMemoryExcluded(memory)) {
+        return false;
+      }
       return true;
     });
   }
@@ -873,6 +1041,7 @@ export class MemoryStore {
       includeInvalidated: true,
       includeQuarantined: true,
       includeOutsideTainted: true,
+      includeExcluded: true,
     });
   }
 
@@ -989,8 +1158,12 @@ export class MemoryStore {
   async save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }> {
     const provenanceClass = assertMemoryWriteAllowed({
       text: input.text,
+      points: input.points,
       subject: input.subject,
       field: input.field,
+      value: input.value,
+      reason: input.reason,
+      sourceExcerpt: input.sourceExcerpt,
       provenanceClass: input.provenanceClass,
       source: input.source,
       readOutsideText: input.readOutsideText,
@@ -1004,27 +1177,49 @@ export class MemoryStore {
     const now = input.ingestedAt ?? new Date().toISOString();
     const validFrom = input.validFrom ?? now;
     const tags = [
-      ...new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
+      ...new Set((input.tags ?? []).map((t) => normalizeTag(t)).filter(Boolean)),
     ];
 
+    if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt: input.sourceExcerpt,
+        tags,
+        text,
+        points: input.points,
+        reason: input.reason,
+        value: input.value,
+        subject: input.subject,
+        field: input.field,
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked saving memory matching ExclusionPolicy.",
+      );
+    }
+
     const key = normalize(text);
-    const existing = this.memories.find(
-      (m) =>
-        isActiveMemory(m) &&
-        m.kind === input.kind &&
-        m.namespace === input.namespace &&
-        normalize(m.text) === key,
-    );
+    const existing =
+      (input.id ? this.memories.find((m) => m.id === input.id) : undefined) ??
+      (input.validUntil === undefined || input.validUntil === null
+        ? this.memories.find(
+            (m) =>
+              isActiveMemory(m) &&
+              m.kind === input.kind &&
+              m.namespace === input.namespace &&
+              normalize(m.text) === key,
+          )
+        : undefined);
     if (existing) {
       const existingProv = inferProvenanceClass(existing);
       if (
-        (provenanceClass === "peer_synced" || provenanceClass === "agent_inferred") &&
-        existingProv === "owner_direct" &&
-        input.pinned === false
+        provenanceClass !== "owner_direct" &&
+        (existingProv === "owner_direct" || existing.pinned === true) &&
+        (input.pinned === false || normalize(existing.text) !== key || existing.value !== input.value)
       ) {
         throw new MemoryContractError(
           "PROVENANCE_VIOLATION",
-          "Cannot downgrade or unpin an owner_direct memory from non-owner provenance.",
+          "Cannot downgrade, overwrite, or unpin an owner_direct/pinned memory from non-owner provenance.",
         );
       }
       const nextTags =
@@ -1033,15 +1228,21 @@ export class MemoryStore {
           ? tags.filter((t) => t !== "learned")
           : tags;
       existing.tags = [...new Set([...existing.tags, ...nextTags])];
+      if (input.points && input.points.length > 0 && existing.points.length === 0) {
+        existing.points = input.points.map((p) => oneLine(p).slice(0, MAX_POINT_CHARS)).filter(Boolean).slice(0, MAX_POINTS);
+      }
       if (input.pinned !== undefined) existing.pinned = input.pinned;
       if (input.source && !existing.source) existing.source = input.source;
-      if (!existing.provenanceClass) existing.provenanceClass = provenanceClass;
+      if (!existing.provenanceClass) {
+        existing.provenanceClass =
+          existingProv === "owner_direct" ? "owner_direct" : provenanceClass;
+      }
       if (input.reason && !existing.reason) existing.reason = oneLine(input.reason).slice(0, 240);
       if (input.sourceExcerpt && !existing.sourceExcerpt) {
         existing.sourceExcerpt = oneLine(input.sourceExcerpt).slice(0, 240);
       }
       if (input.sourceTurnId && !existing.sourceTurnId) existing.sourceTurnId = input.sourceTurnId;
-      existing.updatedAt = now;
+      existing.updatedAt = input.updatedAt ?? now;
       this.syncSingleMemory(existing);
       await this.persist();
       return { memory: existing, merged: true };
@@ -1052,20 +1253,26 @@ export class MemoryStore {
     const normSubject = input.subject ? normalizeEntity(input.subject) : undefined;
     const normField = input.field ? normalizeField(input.field) : undefined;
     const cleanValue = input.value ? oneLine(input.value).slice(0, 300) : undefined;
+    const cleanPoints = (input.points ?? [])
+      .map((p) => oneLine(p).slice(0, MAX_POINT_CHARS))
+      .filter(Boolean)
+      .slice(0, MAX_POINTS);
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
     const memory: Memory = {
-      id: randomBytes(4).toString("hex"),
+      id: input.id?.trim() || randomBytes(4).toString("hex"),
       kind: input.kind,
       text,
-      points: [],
+      points: cleanPoints,
       tags,
-      createdAt: now,
-      updatedAt: now,
-      hits: 0,
+      createdAt,
+      updatedAt,
+      hits: input.hits ?? 0,
       provenanceClass,
       validFrom,
-      validUntil: null,
+      validUntil: input.validUntil ?? null,
       ingestedAt: now,
-      invalidatedByEpisodeId: null,
+      invalidatedByEpisodeId: input.invalidatedByEpisodeId ?? null,
       ...(input.sourceTurnId !== undefined ? { sourceTurnId: input.sourceTurnId } : {}),
       ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
       ...(input.source ? { source: input.source } : {}),
@@ -1138,13 +1345,17 @@ export class MemoryStore {
       throw new Error("Typed preference mutation requires non-empty subject, field, and value.");
     }
 
-    const displayText = oneLine(
-      mutation.text ?? `${mutation.subject.trim()} ${mutation.field.trim()}: ${value}`,
-    );
+    const rawDisplayText =
+      mutation.text ?? `${mutation.subject.trim()} ${mutation.field.trim()}: ${mutation.value}`;
+    const displayText = oneLine(rawDisplayText);
+    const relationStrings = (mutation.relations ?? []).flatMap((r) => [r.relation, r.target]);
     const provenanceClass = assertMemoryWriteAllowed({
-      text: displayText,
-      subject,
-      field,
+      text: rawDisplayText,
+      points: relationStrings,
+      subject: mutation.subject,
+      field: mutation.field,
+      value: mutation.value,
+      reason: mutation.reason,
       provenanceClass: mutation.provenanceClass,
       source: mutation.source,
       readOutsideText: mutation.readOutsideText,
@@ -1153,6 +1364,47 @@ export class MemoryStore {
       enforcePoisonCheck:
         mutation.autonomous === true || mutation.provenanceClass !== "owner_direct",
     });
+
+    const relationExcluded = (mutation.relations ?? []).some((rel) => {
+      const relName = normalizeField(rel.relation);
+      const relTarget = normalizeEntity(rel.target);
+      return (
+        isGraphEdgeExcluded(this.exclusionPolicy, {
+          sourceEntity: mutation.value,
+          relation: rel.relation,
+          targetEntity: rel.target,
+        }) ||
+        (Boolean(relName && relTarget) &&
+          isGraphEdgeExcluded(this.exclusionPolicy, {
+            sourceEntity: normalizeEntity(value),
+            relation: relName,
+            targetEntity: relTarget,
+          }))
+      );
+    });
+
+    if (
+      relationExcluded ||
+      this.exclusionPolicy?.isMemoryExcluded({
+        tags: [...(mutation.tags ?? []), ...relationStrings],
+        text: displayText,
+        points: relationStrings.length > 0 ? relationStrings : undefined,
+        reason: mutation.reason,
+        subject: mutation.subject,
+        field: mutation.field,
+        value: mutation.value,
+      }) ||
+      isGraphEdgeExcluded(this.exclusionPolicy, {
+        sourceEntity: subject,
+        relation: field,
+        targetEntity: normalizeEntity(value),
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked saving preference mutation matching ExclusionPolicy.",
+      );
+    }
 
     const at = mutation.source_event.at ?? new Date().toISOString();
     const ingestedAt = new Date().toISOString();
@@ -1171,12 +1423,7 @@ export class MemoryStore {
     for (const existing of activeMatching) {
       const existingProv = inferProvenanceClass(existing);
       const isProtected = existing.pinned === true || existingProv === "owner_direct";
-      if (
-        isProtected &&
-        (provenanceClass === "peer_synced" ||
-          (provenanceClass === "agent_inferred" && existing.pinned === true)) &&
-        !mutation.ownerConfirmed
-      ) {
+      if (isProtected && provenanceClass !== "owner_direct") {
         throw new MemoryContractError(
           "PROVENANCE_VIOLATION",
           `Cannot overwrite protected (${existingProv}) fact "${subject}.${field}" from ${provenanceClass} provenance.`,
@@ -1273,7 +1520,7 @@ export class MemoryStore {
 
     const tags = [
       ...new Set(
-        [...(mutation.tags ?? []), field].map((t) => t.trim().toLowerCase()).filter(Boolean),
+        [...(mutation.tags ?? []), field].map((t) => normalizeTag(t)).filter(Boolean),
       ),
     ];
     const cleanReason = mutation.reason ? oneLine(mutation.reason).slice(0, 240) : "";
@@ -1380,7 +1627,7 @@ export class MemoryStore {
     };
   }
 
-  /** Adds a bi-temporal entity-graph edge enforcing taint & provenance contracts. */
+  /** Adds a bi-temporal entity-graph edge enforcing taint, provenance, and ExclusionPolicy contracts. */
   async addGraphEdge(input: AddGraphEdgeInput): Promise<BiTemporalEdge> {
     const sourceEntity = normalizeEntity(input.sourceEntity);
     const relation = normalizeField(input.relation);
@@ -1389,14 +1636,32 @@ export class MemoryStore {
       throw new Error("Graph edge requires non-empty sourceEntity, relation, and targetEntity.");
     }
     const provenanceClass = assertMemoryWriteAllowed({
-      text: `${sourceEntity} ${relation} ${targetEntity}`,
-      subject: sourceEntity,
-      field: relation,
+      text: `${input.sourceEntity} ${input.relation} ${input.targetEntity}`,
+      subject: input.sourceEntity,
+      field: input.relation,
+      value: input.targetEntity,
       provenanceClass: input.provenanceClass,
       readOutsideText: input.readOutsideText,
       ownerConfirmed: input.ownerConfirmed,
       autonomous: input.autonomous,
     });
+    if (
+      isGraphEdgeExcluded(this.exclusionPolicy, {
+        sourceEntity: input.sourceEntity,
+        relation: input.relation,
+        targetEntity: input.targetEntity,
+      }) ||
+      isGraphEdgeExcluded(this.exclusionPolicy, {
+        sourceEntity,
+        relation,
+        targetEntity,
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked adding graph edge matching ExclusionPolicy.",
+      );
+    }
     const now = new Date().toISOString();
     const edge: BiTemporalEdge = {
       id: `edge-${randomBytes(5).toString("hex")}`,
@@ -1664,6 +1929,7 @@ export class MemoryStore {
       includeInvalidated?: boolean;
       includeQuarantined?: boolean;
       includeOutsideTainted?: boolean;
+      includeExcluded?: boolean;
     } = {},
   ): BiTemporalEdge[] {
     const db = this.graphDb();
@@ -1683,6 +1949,9 @@ export class MemoryStore {
       if (!options.includeQuarantined && edge.quarantined) return false;
       if (!options.includeOutsideTainted && edge.provenanceClass === "outside_tainted")
         return false;
+      if (!options.includeExcluded && isGraphEdgeExcluded(this.exclusionPolicy, edge)) {
+        return false;
+      }
       if (options.asOf) {
         return isValidAtTime(
           { validFrom: edge.validFrom, validUntil: edge.validUntil, createdAt: edge.validFrom },
@@ -1816,6 +2085,8 @@ export class MemoryStore {
     const provenanceClass = assertMemoryWriteAllowed({
       text: title,
       points,
+      reason: options.reason,
+      sourceExcerpt: options.sourceExcerpt,
       provenanceClass: options.provenanceClass,
       source: options.source ?? "learned",
       readOutsideText: options.readOutsideText,
@@ -1832,6 +2103,20 @@ export class MemoryStore {
     const cleanReason = options.reason ? oneLine(options.reason).slice(0, 240) : "";
     const cleanExcerpt = options.sourceExcerpt ? oneLine(options.sourceExcerpt).slice(0, 240) : "";
 
+    if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        text: cleanTitle,
+        points: cleanPoints,
+        reason: cleanReason || undefined,
+        sourceExcerpt: cleanExcerpt || undefined,
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked learning memory matching ExclusionPolicy.",
+      );
+    }
+
     const existing =
       (options.existingId
         ? this.memories.find(
@@ -1842,9 +2127,28 @@ export class MemoryStore {
         (m) => isActiveMemory(m) && m.kind === kind && normalize(m.text) === normalize(cleanTitle),
       );
     if (existing) {
-      const userProtected = existing.pinned === true || existing.source === "user-edited";
-      if (userProtected && options.source === "learned") {
-        // Never overwrite pinned or user-corrected skill/topic steps with automatic learner output.
+      const existingProv = inferProvenanceClass(existing);
+      const userProtected =
+        existing.pinned === true ||
+        existing.source === "user-edited" ||
+        existingProv === "owner_direct";
+      if (
+        userProtected &&
+        (provenanceClass === "imported" ||
+          provenanceClass === "peer_synced" ||
+          provenanceClass === "outside_tainted")
+      ) {
+        throw new MemoryContractError(
+          "PROVENANCE_VIOLATION",
+          `Cannot overwrite protected (${existingProv}) ${kind} "${existing.text}" from ${provenanceClass} provenance.`,
+        );
+      }
+      if (userProtected && (provenanceClass !== "owner_direct" || options.source === "learned")) {
+        // Never overwrite or evict pinned, user-edited, or owner_direct skill/topic points
+        // with automatic or non-owner output.
+        if (!existing.provenanceClass && existingProv === "owner_direct") {
+          existing.provenanceClass = "owner_direct";
+        }
         existing.hits += 1;
         existing.updatedAt = now;
         this.syncSingleMemory(existing);
@@ -1860,7 +2164,10 @@ export class MemoryStore {
         existing.points = [...existing.points, ...fresh].slice(-MAX_POINTS);
       }
       if (options.source && !existing.source) existing.source = options.source;
-      if (!existing.provenanceClass) existing.provenanceClass = provenanceClass;
+      if (!existing.provenanceClass) {
+        existing.provenanceClass =
+          existingProv === "owner_direct" ? "owner_direct" : provenanceClass;
+      }
       if (cleanReason && !existing.reason) existing.reason = cleanReason;
       if (cleanExcerpt && !userProtected) existing.sourceExcerpt = cleanExcerpt;
       if (options.sourceTurnId && !existing.sourceTurnId)
@@ -1924,19 +2231,47 @@ export class MemoryStore {
     if (!memory) return null;
     const trimmed = oneLine(text);
     if (trimmed.length === 0) throw new Error("A memory needs some text.");
+    const nextPoints = options.points
+      ? options.points
+          .map((point) => oneLine(point).slice(0, MAX_POINT_CHARS))
+          .filter(Boolean)
+          .slice(0, MAX_POINTS)
+      : memory.points;
+    const nextReason =
+      options.reason !== undefined
+        ? oneLine(options.reason).slice(0, 240) || undefined
+        : memory.reason || "Edited directly by you in Memory Manager.";
+    if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt: memory.sourceExcerpt,
+        tags: memory.tags,
+        text: trimmed,
+        points: nextPoints,
+        reason: nextReason,
+        value: memory.value,
+        subject: memory.subject,
+        field: memory.field,
+      }) ||
+      this.exclusionPolicy?.isMemoryExcluded({
+        text,
+        points: options.points,
+        reason: options.reason,
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked updating memory to match ExclusionPolicy.",
+      );
+    }
     memory.text = trimmed;
     if (options.kind) memory.kind = options.kind;
     if (options.points) {
-      memory.points = options.points
-        .map((point) => oneLine(point).slice(0, MAX_POINT_CHARS))
-        .filter(Boolean)
-        .slice(0, MAX_POINTS);
+      memory.points = nextPoints;
     }
     memory.source = "user-edited";
     memory.provenanceClass = "owner_direct";
     if (options.reason !== undefined) {
-      const clean = oneLine(options.reason).slice(0, 240);
-      memory.reason = clean || undefined;
+      memory.reason = nextReason;
     } else if (!memory.reason) {
       memory.reason = "Edited directly by you in Memory Manager.";
     }
@@ -2130,6 +2465,146 @@ export class MemoryStore {
       : "(Nothing saved yet. This is a brand-new friendship.)";
   }
 
+  /**
+   * Applies a validated external record (from encrypted peer sync or open bundle import),
+   * enforcing unconditional poison screening, exclusion policy checks, and `owner_direct`/pinned
+   * downgrade protection while preserving bi-temporal fields.
+   */
+  async applyExternalRecord(
+    record: Memory,
+    options: { allowOverwriteProtected?: boolean } = {},
+  ): Promise<Memory> {
+    const poison = detectMemoryPoisoning(record.text, [
+      ...record.points,
+      ...(record.reason ? [record.reason] : []),
+      ...(record.sourceExcerpt ? [record.sourceExcerpt] : []),
+      ...(record.subject ? [record.subject] : []),
+      ...(record.field ? [record.field] : []),
+      ...(record.value ? [record.value] : []),
+    ]);
+    if (poison.poisoned) {
+      throw new MemoryContractError(
+        "POISON_PAYLOAD_BLOCKED",
+        `Blocked suspected memory poisoning (${poison.category}): ${poison.reasons[0] ?? "policy violation"}`,
+      );
+    }
+    if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt: record.sourceExcerpt,
+        tags: record.tags,
+        text: record.text,
+        points: record.points,
+        reason: record.reason,
+        value: record.value,
+        subject: record.subject,
+        field: record.field,
+      })
+    ) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked applying external memory matching ExclusionPolicy.",
+      );
+    }
+    const incomingProv = inferProvenanceClass(record);
+    if (incomingProv === "outside_tainted") {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Blocked applying outside_tainted record.",
+      );
+    }
+
+    const cleanText = oneLine(record.text);
+    if (!cleanText) {
+      throw new Error("A memory needs some text.");
+    }
+
+    const nowMs = Date.now();
+    const validUntilMs =
+      record.validUntil !== undefined && record.validUntil !== null
+        ? Date.parse(record.validUntil)
+        : Number.POSITIVE_INFINITY;
+    const recordActiveForSlot =
+      isActiveMemory(record) ||
+      (record.validUntil !== undefined &&
+        record.validUntil !== null &&
+        (!Number.isFinite(validUntilMs) || validUntilMs > nowMs));
+
+    const existingById = this.memories.find((m) => m.id === record.id);
+    const existingBySlot =
+      record.subject && record.field && recordActiveForSlot
+        ? this.memories.find(
+            (m) =>
+              isActiveMemory(m) &&
+              m.subject === record.subject &&
+              m.field === record.field &&
+              (m.namespace ?? "") === (record.namespace ?? "") &&
+              m.id !== record.id,
+          )
+        : undefined;
+
+    for (const target of [existingById, existingBySlot]) {
+      if (!target) continue;
+      const existingProv = inferProvenanceClass(target);
+      const isProtected = existingProv === "owner_direct" || target.pinned === true;
+      if (isProtected && !options.allowOverwriteProtected) {
+        throw new MemoryContractError(
+          "PROVENANCE_VIOLATION",
+          `Cannot overwrite, unpin, or downgrade protected (${existingProv}) memory "${target.id}" from external (${incomingProv}) record.`,
+        );
+      }
+    }
+
+    const next: Memory = {
+      ...record,
+      text: cleanText,
+      points: record.points.map((p) => oneLine(p).slice(0, MAX_POINT_CHARS)).filter(Boolean).slice(0, MAX_POINTS),
+      tags: [...new Set(record.tags.map((t) => normalizeTag(t)).filter(Boolean))],
+      provenanceClass: incomingProv,
+      validFrom: record.validFrom ?? record.createdAt,
+      validUntil: record.validUntil ?? null,
+      ingestedAt: record.ingestedAt ?? record.createdAt,
+      invalidatedByEpisodeId: record.invalidatedByEpisodeId ?? null,
+    };
+
+    if (existingById) {
+      const idx = this.memories.indexOf(existingById);
+      if (idx >= 0) this.memories[idx] = next;
+    } else {
+      this.memories.push(next);
+    }
+    this.syncSingleMemory(next);
+    await this.persist();
+    return next;
+  }
+
+  /** Restores a bi-temporal graph edge during bundle import without bypassing taint or exclusion checks. */
+  async restoreEdgeRecord(edge: BiTemporalEdge): Promise<BiTemporalEdge> {
+    if (edge.provenanceClass === "outside_tainted" || edge.quarantined) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Blocked importing outside_tainted or quarantined graph edge.",
+      );
+    }
+    if (isGraphEdgeExcluded(this.exclusionPolicy, edge)) {
+      throw new MemoryContractError(
+        "PROVENANCE_VIOLATION",
+        "Blocked restoring graph edge matching ExclusionPolicy.",
+      );
+    }
+    const existingIdx = this.edges.findIndex((e) => e.id === edge.id);
+    if (existingIdx >= 0) {
+      this.edges[existingIdx] = { ...edge };
+    } else {
+      this.edges.push({ ...edge });
+    }
+    const db = this.graphDb();
+    if (db) {
+      this.upsertEdgeRow(db, edge);
+    }
+    await this.persist();
+    return { ...edge };
+  }
+
   private persist(): Promise<void> {
     const payload = JSON.stringify(
       {
@@ -2141,13 +2616,25 @@ export class MemoryStore {
       null,
       2,
     );
+    const enc = this.encryptedStore;
+    const encName = this.encryptedEntryName();
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
-        await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        await writeFile(tmp, payload, "utf8");
-        await rename(tmp, this.file);
+        if (enc) {
+          await enc.writeEncrypted(encName, payload);
+          return;
+        }
+        await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+        const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+          await chmod(tmp, 0o600).catch(() => undefined);
+          await rename(tmp, this.file);
+        } catch (error) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw error;
+        }
       });
     for (const listener of this.listeners) listener();
     return this.writeChain;

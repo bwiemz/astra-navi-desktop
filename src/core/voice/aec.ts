@@ -8,7 +8,22 @@ import { afterWakeName } from "../wakeName.ts";
 
 export const BARGE_IN_FRAME_MS = 32;
 export const BARGE_IN_TRIGGER_MS = 120;
+export const BARGE_IN_CHUNK_SAMPLES = 512; // 32 ms at 16 kHz
 const SAFE_AUDIO_NODE = /^[A-Za-z0-9_.:-]+$/;
+
+/** Splits a microphone sample block into 32 ms (512-sample) slices for low-latency barge-in. */
+export function sliceBargeInFrames(
+  samples: Float32Array,
+  frameSamples = BARGE_IN_CHUNK_SAMPLES,
+): Float32Array[] {
+  if (samples.length === 0) return [];
+  if (samples.length <= frameSamples) return [samples];
+  const frames: Float32Array[] = [];
+  for (let offset = 0; offset < samples.length; offset += frameSamples) {
+    frames.push(samples.subarray(offset, Math.min(samples.length, offset + frameSamples)));
+  }
+  return frames;
+}
 
 export interface PipeWireAecSpec {
   program: "pactl";

@@ -1,0 +1,423 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
+import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
+import { LocalEngine } from "../src/core/engine.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { ModelRouter } from "../src/core/modelRouter.ts";
+import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
+import {
+  AnthropicAdapter,
+  CLOUD_MODEL_CATALOG,
+  GeminiAdapter,
+  LocalLlamaAdapter,
+  MlxAdapter,
+  OpenAiAdapter,
+} from "../src/core/providers/index.ts";
+import { HerStore } from "../src/core/store.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "astranavi-router-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("ModelRouter & multi-provider adapters", () => {
+  it("keeps CLOUD_MODEL_CATALOG populated while ROLLING_MODEL_CATALOG stays GGUF-only", () => {
+    expect(CLOUD_MODEL_CATALOG.some((m) => m.provider === "anthropic")).toBe(true);
+    expect(CLOUD_MODEL_CATALOG.some((m) => m.provider === "openai")).toBe(true);
+    expect(CLOUD_MODEL_CATALOG.some((m) => m.provider === "gemini")).toBe(true);
+  });
+
+  it("switches per-task models across Claude, GPT, Gemini, and Local while preserving MemoryStore/HerStore & history", async () => {
+    const dir = await makeTempDir();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+    await memory.save({ kind: "fact", text: "User works in TypeScript", tags: ["work"] });
+    const store = new HerStore(join(dir, "her.db"));
+
+    const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, headers, body });
+
+      if (url.includes("api.anthropic.com")) {
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Claude reply" }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "Gemini reply" }] } }],
+            usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "OpenAI reply" } }],
+          usage: { prompt_tokens: 8, completion_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const router = new ModelRouter({
+      providers: [
+        new AnthropicAdapter({ apiKey: "sk-ant-test-1234567890", fetchImpl: mockFetch }),
+        new OpenAiAdapter({ apiKey: "sk-openai-test-1234567890", fetchImpl: mockFetch }),
+        new GeminiAdapter({ apiKey: "AIzaSyTestGeminiKey123456", fetchImpl: mockFetch }),
+        new MlxAdapter({ platform: "darwin", arch: "arm64", fetchImpl: mockFetch }),
+      ],
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
+    });
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 8192,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      onStatus: () => undefined,
+    });
+    router.registerProvider(new LocalLlamaAdapter(engine.createLocalLlamaBridge(), "small"));
+
+    router.bindTask({ taskId: "task-claude", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+    router.bindTask({ taskId: "task-gemini", provider: "gemini", modelId: "gemini-2.5-flash" });
+    router.bindTask({ taskId: "task-gpt", provider: "openai", modelId: "gpt-4.1" });
+
+    engine.setActiveTask("task-claude");
+    const s1 = await engine.session("System prompt");
+    const r1 = await s1.prompt("Hello Claude");
+    expect(r1).toBe("Claude reply");
+
+    engine.setActiveTask("task-gemini");
+    const s2 = await engine.session("System prompt");
+    const r2 = await s2.prompt("Hello Gemini");
+    expect(r2).toBe("Gemini reply");
+    // History from task-claude must be preserved across per-task model switch!
+    expect(engine.getHistory().length).toBeGreaterThanOrEqual(4);
+
+    engine.setActiveTask("task-gpt");
+    const s3 = await engine.session("System prompt");
+    const r3 = await s3.prompt("Hello GPT");
+    expect(r3).toBe("OpenAI reply");
+
+    // Shared memory & HerStore remain untouched across switches.
+    expect(memory.all().some((m) => m.text.includes("TypeScript"))).toBe(true);
+    store.close();
+
+    // Verify Gemini NEVER puts ?key= in URL and ALWAYS uses x-goog-api-key header!
+    const gemCall = calls.find((c) => c.url.includes("generativelanguage.googleapis.com"));
+    expect(gemCall).toBeDefined();
+    expect(gemCall?.url).not.toContain("key=");
+    expect(gemCall?.headers["x-goog-api-key"]).toBe("AIzaSyTestGeminiKey123456");
+
+    // Verify Anthropic uses x-api-key header.
+    const antCall = calls.find((c) => c.url.includes("api.anthropic.com"));
+    expect(antCall?.headers["x-api-key"]).toBe("sk-ant-test-1234567890");
+  });
+
+  it("preserves Qwen3.5 enable_thinking: false with 400/422 retry fallback on local OpenAI-compatible servers", async () => {
+    let attempt = 0;
+    const payloads: Record<string, unknown>[] = [];
+    const adapter = new OpenAiAdapter({
+      baseUrl: "http://127.0.0.1:8080/v1",
+      model: "qwen3.5-9b",
+      fetchImpl: async (_input, init) => {
+        attempt += 1;
+        payloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        if (attempt === 1) {
+          return new Response("Unknown field: chat_template_kwargs", { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const res = await adapter.complete({
+      taskId: "t1",
+      messages: [{ role: "user", content: "hi" }],
+      dataClassification: "workspace",
+    });
+    expect(res.text).toBe("ok");
+    expect(attempt).toBe(2);
+    expect(payloads[0]?.["chat_template_kwargs"]).toEqual({ enable_thinking: false });
+    expect(payloads[1]?.["chat_template_kwargs"]).toBeUndefined();
+  });
+
+  it("wires cascade.ts shouldEscalate and buildStitchPrompt inside ModelRouter sessions", async () => {
+    const promptSpy = vi.fn();
+    const router = new ModelRouter({
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true },
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+      providers: [
+        new OpenAiAdapter({
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen3.5:4b",
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            promptSpy({ target: "small", body });
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: "Working on it." } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        }),
+        new AnthropicAdapter({
+          apiKey: "sk-ant-test-cascade-1234",
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            promptSpy({ target: "cloud", body });
+            return new Response(
+              JSON.stringify({
+                content: [{ type: "text", text: "Escalated multi-step answer." }],
+                usage: { input_tokens: 20, output_tokens: 10 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        }),
+      ],
+    });
+    router.bindTask({ taskId: "cascade-task", provider: "openai", modelId: "qwen3.5:4b" });
+
+    const { session } = router.createSessionForTask({
+      taskId: "cascade-task",
+      systemPrompt: "Sys",
+    });
+    // Multi-step phrasing triggers cascade escalation.
+    const out = await session.prompt("Check logs and then restart nginx");
+    expect(out).toBe("Escalated multi-step answer.");
+    expect(promptSpy).toHaveBeenCalledTimes(2);
+    const cloudBody = promptSpy.mock.calls[1]?.[0]?.body as { messages: { content: string }[] };
+    expect(cloudBody.messages.at(-1)?.content).toContain("Already spoken to user");
+  });
+
+  it("clears stale routedSession in brainInfo()/isLoaded() and preserves history across cloud <-> local-llama switches", async () => {
+    const dir = await makeTempDir();
+    const router = new ModelRouter({
+      providers: [
+        new AnthropicAdapter({
+          apiKey: "sk-ant-test-switch",
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                content: [{ type: "text", text: "Cloud turn reply" }],
+                usage: { input_tokens: 5, output_tokens: 3 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        }),
+      ],
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+    });
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 8192,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      onStatus: () => undefined,
+    });
+    router.registerProvider(new LocalLlamaAdapter(engine.createLocalLlamaBridge(), "small"));
+
+    router.bindTask({ taskId: "cloud", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+    router.bindTask({ taskId: "local", provider: "local-llama", modelId: "auto" });
+
+    // Switch to cloud task and run a prompt
+    engine.setActiveTask("cloud");
+    const cloudSession = await engine.session("Sys");
+    const cloudReply = await cloudSession.prompt("Hello from cloud");
+    expect(cloudReply).toBe("Cloud turn reply");
+    expect(engine.isLoaded()).toBe(true);
+    expect((await engine.brainInfo()).label).toBe("claude-sonnet-4-5 (anthropic)");
+
+    // Switch back to local-llama task: brainInfo() and isLoaded() must NOT report stale cloud model,
+    // and getHistory() must still preserve the cloud turns.
+    engine.setActiveTask("local");
+    expect(engine.isLoaded()).toBe(false);
+    expect((await engine.brainInfo()).label).not.toContain("anthropic");
+    expect(engine.getHistory().some((h) => h.type === "user" && h.text === "Hello from cloud")).toBe(
+      true,
+    );
+
+    // Also test loaded.session -> cloud -> local-llama history sync and stale marking
+    let localSessionDisposed = false;
+    const fakeLocalSession = {
+      getChatHistory: () => [
+        { type: "system", text: "Sys" },
+        { type: "user", text: "Local pre-turn" },
+        { type: "model", response: ["Local pre-reply"] },
+      ],
+      setChatHistory: vi.fn(),
+      dispose: () => {
+        localSessionDisposed = true;
+      },
+    };
+    (engine as unknown as { loaded: Record<string, unknown> }).loaded = {
+      path: join(dir, "models", "fake.gguf"),
+      model: { dispose: async () => undefined },
+      context: { dispose: async () => undefined },
+      sequence: {},
+      session: fakeLocalSession,
+      label: "Small Fake GGUF",
+      adapter: null,
+      stale: false,
+      anchor: null,
+      instructionsMark: null,
+    };
+
+    // Switch to cloud while loaded.session is active: must sync local pre-turn into cloud session & mark loaded.stale = true
+    engine.setActiveTask("cloud");
+    const cloudSession2 = await engine.session("Sys");
+    expect(localSessionDisposed).toBe(true);
+    expect(
+      (engine as unknown as { loaded: { stale: boolean } }).loaded.stale,
+    ).toBe(true);
+    expect(
+      cloudSession2
+        .getChatHistory()
+        .some((h) => h.type === "user" && h.text === "Local pre-turn"),
+    ).toBe(true);
+
+    // Switch back to local via bindTaskModel and verify routedSession is cleared cleanly
+    engine.bindTaskModel({ taskId: "cloud", provider: "local-llama", modelId: "auto" });
+    expect(engine.isLoaded()).toBe(true);
+    expect((await engine.brainInfo()).label).toBe("Small Fake GGUF");
+  });
+
+  it("honors per-binding baseUrl and preset for OpenAI-compatible and MLX adapters in ModelRouter", async () => {
+    const requestedUrls: string[] = [];
+    const defaultOpenAi = new OpenAiAdapter({
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4.1",
+      apiKey: "sk-test-default",
+      fetchImpl: async (input) => {
+        requestedUrls.push(typeof input === "string" ? input : input.toString());
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Scoped OpenAI reply" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const mlx = new MlxAdapter({
+      platform: "darwin",
+      arch: "arm64",
+      baseUrl: "http://127.0.0.1:8088",
+    });
+
+    const router = new ModelRouter({
+      providers: [defaultOpenAi, mlx],
+      dataRoutingPolicy: new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" }),
+    });
+
+    // Bind a task to a custom loopback Ollama endpoint with preset: "ollama"
+    router.bindTask({
+      taskId: "local-ollama",
+      provider: "openai",
+      modelId: "qwen3.5:9b",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      preset: "ollama",
+    });
+
+    // Because binding.baseUrl is loopback, locality must be "local-loopback" and allow ~/finance/**!
+    const route = router.resolveForTask("local-ollama", { paths: ["~/finance/tax.csv"] });
+    expect(route.adapter.locality).toBe("local-loopback");
+    expect(route.decision.allowed).toBe(true);
+
+    const res = await router.dispatch({
+      taskId: "local-ollama",
+      paths: ["~/finance/tax.csv"],
+      messages: [{ role: "user", content: "Hello loopback" }],
+      dataClassification: "local-only",
+    });
+    expect(res.text).toBe("Scoped OpenAI reply");
+    expect(requestedUrls).toEqual(["http://127.0.0.1:11434/v1/chat/completions"]);
+
+    // MLX per-binding baseUrl override is also reflected in adapter metadata
+    router.bindTask({
+      taskId: "mlx-alt",
+      provider: "mlx",
+      modelId: "mlx-community/Qwen2.5-7B-Instruct-4bit",
+      baseUrl: "http://127.0.0.1:8099",
+    });
+    const mlxRoute = router.resolveForTask("mlx-alt");
+    expect(mlxRoute.adapter.getModelSpec(mlxRoute.binding.modelId).baseUrl).toContain("8099");
+  });
+
+  it("throws synchronously from AnthropicAdapter.createSession and GeminiAdapter.createSession on local-only data with 0 fetch calls", async () => {
+    const fetchSpy = vi.fn(async () => new Response("{}"));
+    const anthropic = new AnthropicAdapter({ apiKey: "sk-ant-test", fetchImpl: fetchSpy });
+    const gemini = new GeminiAdapter({ apiKey: "AIzaTestKey", fetchImpl: fetchSpy });
+    const openai = new OpenAiAdapter({ apiKey: "sk-openai-test", fetchImpl: fetchSpy });
+
+    expect(() =>
+      anthropic.createSession({
+        taskId: "finance-ant",
+        modelId: "claude-sonnet-4-5",
+        systemPrompt: "Sys",
+        dataClassification: "local-only",
+      }),
+    ).toThrow(/Fail-closed routing violation/i);
+
+    expect(() =>
+      gemini.createSession({
+        taskId: "finance-gem",
+        modelId: "gemini-2.5-flash",
+        systemPrompt: "Sys",
+        dataClassification: "local-only",
+      }),
+    ).toThrow(/Fail-closed routing violation/i);
+
+    expect(() =>
+      openai.createSession({
+        taskId: "finance-oai",
+        modelId: "gpt-4.1",
+        systemPrompt: "Sys",
+        dataClassification: "local-only",
+      }),
+    ).toThrow(/Fail-closed routing violation/i);
+
+    // Also verify direct complete() still fails closed for local-only
+    await expect(
+      anthropic.complete({
+        taskId: "finance-ant",
+        messages: [{ role: "user", content: "hi" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(/Fail-closed routing violation/i);
+
+    await expect(
+      gemini.complete({
+        taskId: "finance-gem",
+        messages: [{ role: "user", content: "hi" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(/Fail-closed routing violation/i);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});

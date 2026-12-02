@@ -6,6 +6,7 @@ import type {
   AppState,
   AvatarReactionEvent,
   BrainEvent,
+  CoachOverlayStepState,
   DropFilesResult,
   ModelFraming,
   PastExchange,
@@ -80,6 +81,10 @@ const bridge: AichanBridge = {
   },
   onFocusInput: (listener) => {
     ipcRenderer.on("ui:focus-input", () => listener());
+  },
+  coachAction: (action) => ipcRenderer.send("coach:action", action),
+  onCoachStep: (listener) => {
+    ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));
   },
 };
 

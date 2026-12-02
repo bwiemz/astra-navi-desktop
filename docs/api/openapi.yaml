@@ -1,0 +1,353 @@
+openapi: "3.1.0"
+info:
+  title: Astra Navi Local Developer API
+  version: "1.0.0"
+  description: >
+    Authenticated loopback-only REST and Server-Sent Events (SSE) API exposed by
+    AstraDaemon / LocalApiServer for third-party builders, workflow triggers,
+    owned memory queries, and ecosystem telemetry.
+servers:
+  - url: http://127.0.0.1:47900
+    description: Local loopback Astra API server
+security:
+  - bearerAuth: []
+paths:
+  /v1/health:
+    get:
+      summary: Get daemon and offline mode health status
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service health and offline coordinator status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /v1/events:
+    get:
+      summary: Subscribe to live ecosystem and task Server-Sent Events
+      operationId: streamEvents
+      responses:
+        "200":
+          description: Sanitized text/event-stream of local ecosystem events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /v1/memory:
+    get:
+      summary: List active, non-excluded, non-quarantined memories
+      operationId: listMemories
+      responses:
+        "200":
+          description: Active sanitized memory records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memories:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MemoryRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/memory/{id}:
+    get:
+      summary: Inspect a single active memory record by ID
+      operationId: getMemoryById
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sanitized memory record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memory:
+                    $ref: "#/components/schemas/MemoryRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/memory/search:
+    post:
+      summary: Search active owned memories and contextual episodes
+      operationId: searchMemory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                query:
+                  type: string
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+      responses:
+        "200":
+          description: Filtered and secret-scrubbed search results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MemoryRecord"
+                  episodes:
+                    type: array
+                    items:
+                      type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/tasks:
+    get:
+      summary: List queued and running background agent tasks
+      operationId: listTasks
+      responses:
+        "200":
+          description: Task queue snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tasks:
+                    type: array
+                    items:
+                      type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      summary: Enqueue a new background agent task
+      operationId: createTask
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - title
+              properties:
+                title:
+                  type: string
+                task:
+                  type: string
+                priority:
+                  type: integer
+                workspaceId:
+                  type: string
+                workflowId:
+                  type: string
+      responses:
+        "201":
+          description: Created task record
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/workflows:
+    get:
+      summary: List recorded deterministic workflows
+      operationId: listWorkflows
+      responses:
+        "200":
+          description: Recorded workflows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workflows:
+                    type: array
+                    items:
+                      type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/workflows/{id}/run:
+    post:
+      summary: Execute a deterministic workflow by ID
+      operationId: runWorkflow
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                params:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: Workflow execution result
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/mcp:
+    get:
+      summary: Inspect inbound MCP tools and outbound MCP server status
+      operationId: getMcpStatus
+      responses:
+        "200":
+          description: MCP inventory (credentials redacted)
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/a2a:
+    get:
+      summary: Inspect rule-governed A2A peer policies and transport status
+      operationId: getA2aStatus
+      responses:
+        "200":
+          description: A2A policy and transport status
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Constant-time verified per-user local API bearer token.
+  responses:
+    BadRequest:
+      description: Malformed JSON or missing required parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid HTTP bearer credential
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Blocked by hands-off mode or policy rules
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource or endpoint not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: Request body exceeded bounded payload limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    RateLimited:
+      description: Sliding-window rate limit exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+    HealthResponse:
+      type: object
+      required:
+        - ok
+        - mode
+      properties:
+        ok:
+          type: boolean
+        mode:
+          type: string
+          enum:
+            - normal
+            - offline_reduced
+        version:
+          type: string
+        offline:
+          type: object
+    MemoryRecord:
+      type: object
+      required:
+        - id
+        - kind
+        - text
+        - provenanceClass
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        text:
+          type: string
+        provenanceClass:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time

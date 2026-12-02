@@ -5,6 +5,13 @@ import { isIP } from "node:net";
 import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { isPlainWebAddress, isPublicIp } from "./permissions.ts";
+import {
+  sanitizeExtractedValue,
+  type DefaultUntrustedSummary,
+  type QuarantinedExtractResult,
+  type QuarantinedReader,
+} from "./quarantinedReader.ts";
+import { sanitizeVisualText } from "./riskRules.ts";
 
 /**
  * Web access without any account or key: search results come from DuckDuckGo's plain
@@ -74,7 +81,9 @@ function dropTags(html: string): string {
 }
 
 function stripTags(html: string): string {
-  return decodeEntities(dropTags(html)).replace(/\s+/g, " ").trim();
+  return sanitizeVisualText(decodeEntities(dropTags(html)), 4000)
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /** Cuts whole elements out (scripts, menus), from each opening tag to its closing tag. */
@@ -137,7 +146,7 @@ export function htmlToText(whole: string): string {
       .replace(/<\/(p|div|section|article|li|tr|h[1-6]|blockquote|pre)>|<br\s{0,10}\/?>/gi, "\n")
       .replace(/<li[^<>]{0,500}>/gi, "- "),
   );
-  const text = decodeEntities(body)
+  const text = sanitizeVisualText(decodeEntities(body), MAX_PAGE_CHARS * 4)
     .split("\n")
     .map((line) => line.replace(/[ \t\u00a0]+/g, " ").trim())
     .filter((line) => /[\p{L}\p{N}]/u.test(line))
@@ -407,5 +416,40 @@ export async function readWebPage(
     text: readable.slice(0, MAX_PAGE_CHARS),
     shortened: readable.length > MAX_PAGE_CHARS,
     links: isHtml ? pageLinks(text, url) : [],
+  };
+}
+
+/** Fetches a web page and processes its body through the zero-tool `QuarantinedReader`. */
+export async function readWebPageQuarantined(
+  address: string,
+  reader: QuarantinedReader,
+  signal?: AbortSignal,
+): Promise<{
+  url: string;
+  shortened: boolean;
+  links?: PageLink[];
+  quarantined: QuarantinedExtractResult<DefaultUntrustedSummary>;
+}> {
+  const page = await readWebPage(address, signal);
+  const quarantined = await reader.summarizeUntrusted({
+    source: "web",
+    sourceRef: page.url,
+    content: page.text,
+    ...(signal ? { signal } : {}),
+  });
+  const safeLinks =
+    quarantined.ok && page.links
+      ? page.links
+          .map((link) => ({
+            text: sanitizeExtractedValue(link.text).trim(),
+            url: sanitizeVisualText(link.url, 300).trim(),
+          }))
+          .filter((link) => link.text.length >= 4 && isPlainWebAddress(link.url))
+      : undefined;
+  return {
+    url: page.url,
+    shortened: page.shortened,
+    ...(safeLinks && safeLinks.length > 0 ? { links: safeLinks } : {}),
+    quarantined,
   };
 }

@@ -11,6 +11,7 @@ import type { HandsServices } from "./handsTools.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
 import { listPhones, pingPhone } from "./phone.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { PriorityTier, SemanticResolver, TierTraceEntry } from "./semanticBridge.ts";
 import { ShipEars } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
 import {
@@ -63,6 +64,28 @@ export interface ReachDeps {
   pinnedMission?: StationDeps["pinnedMission"];
   /** Away-only turn traces shown in the station's collapsible inspector drawer. */
   traces?: StationDeps["traces"];
+  /** Multi-user household isolation manager forwarded into Station. */
+  household?: StationDeps["household"];
+  /** Station-to-station LAN/VPN federation manager forwarded into Station. */
+  federation?: StationDeps["federation"];
+  /** Optional handler invoked after accepting a signed federation envelope. */
+  onFederationPayload?: StationDeps["onFederationPayload"];
+  /** Session continuity manager forwarded into Station `/api/handoff`. */
+  continuity?: StationDeps["continuity"];
+  /** Cross-device dispatcher forwarded into Station `/api/command`. */
+  crossDevice?: StationDeps["crossDevice"];
+  /** Optional command override forwarded into Station `/api/command`. */
+  onCommand?: StationDeps["onCommand"];
+  /** Optional camera upload callback forwarded into Station `/api/camera/upload`. */
+  onCameraUpload?: StationDeps["onCameraUpload"];
+  /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
+  semanticResolver?: SemanticResolver;
+  /** Optional telemetry callback recording which priority tier resolved a desktop/hands tool call. */
+  onTierResolved?: (event: {
+    tool: string;
+    tier: PriorityTier;
+    trace: readonly TierTraceEntry[];
+  }) => void;
 }
 
 export interface ReachStatus {
@@ -119,17 +142,24 @@ export class Reach {
       sight: this.deps.sight,
       scriptDir: this.deps.scriptDir,
       ownApps: this.deps.ownApps,
+      ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
+      ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
     };
   }
 
   /** The parts of her desktop tools that depend on what is switched on right now. */
-  get desktopExtras(): Pick<DesktopServices, "watch" | "ears"> {
+  get desktopExtras(): Pick<
+    DesktopServices,
+    "watch" | "ears" | "semanticResolver" | "onTierResolved"
+  > {
     return {
       watch: () => this.watch,
       ears: () =>
         this.ears
           ? { heard: this.ears, transcribe: (samples) => this.transcriber.transcribe(samples) }
           : null,
+      ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
+      ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
     };
   }
 
@@ -330,6 +360,15 @@ export class Reach {
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),
       ...(this.deps.pinnedMission ? { pinnedMission: this.deps.pinnedMission } : {}),
       ...(this.deps.traces ? { traces: this.deps.traces } : {}),
+      ...(this.deps.household ? { household: this.deps.household } : {}),
+      ...(this.deps.federation ? { federation: this.deps.federation } : {}),
+      ...(this.deps.onFederationPayload
+        ? { onFederationPayload: this.deps.onFederationPayload }
+        : {}),
+      ...(this.deps.continuity ? { continuity: this.deps.continuity } : {}),
+      ...(this.deps.crossDevice ? { crossDevice: this.deps.crossDevice } : {}),
+      ...(this.deps.onCommand ? { onCommand: this.deps.onCommand } : {}),
+      ...(this.deps.onCameraUpload ? { onCameraUpload: this.deps.onCameraUpload } : {}),
     });
     try {
       await station.start();
@@ -345,6 +384,16 @@ export class Reach {
   /** Broadcasts the updated pinned mission view (or null) to connected devices, if open. */
   updatePinnedMission(mission: PinnedMissionView | null): void {
     this.stationServer?.updatePinnedMission?.(mission);
+  }
+
+  /** Requests a single-use phone camera frame via the running Station, if open. */
+  requestPhoneCamera(input: {
+    purpose: "document_scan" | "two_factor_qr" | "snapshot";
+    facing?: "back" | "front";
+    timeoutMs?: number;
+  }): { requestId: string; purpose: "document_scan" | "two_factor_qr" | "snapshot"; expiresAt: number } | null {
+    if (!this.stationServer?.running) return null;
+    return this.stationServer.createCameraRequest(input);
   }
 
   /** Records a standing-order alert and broadcasts it to connected devices when open. */
