@@ -100,6 +100,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | replay [--json]",
+      "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> | import <path> [--json]",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
@@ -458,6 +459,78 @@ export async function runCli(
       }
 
       throw new Error(`Unknown offline subcommand: ${sub}`);
+    }
+
+    if (cmd === "plugin" || cmd === "plugins") {
+      if (sub === "list" || sub === "status" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.list"),
+          (d) => d.listPlugins(),
+        );
+        const plugins = result as Array<{
+          id: string;
+          name: string;
+          version: string;
+          approved: boolean;
+          verifiedSignature: boolean;
+          platformSupported: boolean;
+          bwrapAvailable: boolean;
+          permissions: string[];
+          error?: string;
+        }>;
+        if (asJson) {
+          out.write(`${JSON.stringify({ plugins }, null, 2)}\n`);
+        } else if (plugins.length === 0) {
+          out.write("No bundled plugins discovered.\n");
+        } else {
+          for (const p of plugins) {
+            const state = p.approved ? "approved" : "off";
+            const sig = p.verifiedSignature ? "signed" : "INVALID_SIG";
+            const sbox = p.platformSupported && p.bwrapAvailable ? "bwrap" : "unsupported";
+            out.write(
+              `- ${p.id} v${p.version} [${state} · ${sig} · ${sbox}] scopes=${p.permissions.join(",") || "none"}${p.error ? ` (${p.error})` : ""}\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "approve") {
+        const pluginId = positional[2] ?? "";
+        if (!pluginId) throw new Error("Usage: astra plugin approve <pluginId>");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.approve", { pluginId }),
+          (d) => d.approvePlugin(pluginId),
+        );
+        const res = result as { ok: boolean; message: string };
+        if (!res.ok) {
+          if (asJson) out.write(`${JSON.stringify(res, null, 2)}\n`);
+          else err.write(`${res.message}\n`);
+          return 1;
+        }
+        out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.message}\n`);
+        return 0;
+      }
+
+      if (sub === "revoke") {
+        const pluginId = positional[2] ?? "";
+        if (!pluginId) throw new Error("Usage: astra plugin revoke <pluginId>");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("plugins.revoke", { pluginId }),
+          (d) => d.revokePlugin(pluginId),
+        );
+        const res = result as { ok: boolean; message: string };
+        out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.message}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown plugin subcommand: ${sub}`);
     }
 
     if (cmd === "workflow") {

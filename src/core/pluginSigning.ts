@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { probeBwrapAvailable } from "./microSandbox.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   PluginManifestSchema,
@@ -154,4 +155,27 @@ export async function loadAndVerifyAllPlugins(
     results.push(await loadAndVerifyPluginDirectory(join(pluginsDir, name), options));
   }
   return results;
+}
+
+export async function checkPluginPlatformSupport(
+  options: {
+    platform?: NodeJS.Platform;
+    probeBwrap?: () => Promise<boolean>;
+  } = {},
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      reason: `Sandboxed plugins are Linux-only (require rootless bubblewrap \`bwrap\`; unsupported on ${platform}).`,
+    };
+  }
+  const probe = options.probeBwrap ?? probeBwrapAvailable;
+  if (!(await probe())) {
+    return {
+      ok: false,
+      reason: "Rootless bubblewrap (`bwrap`) is unavailable on this host; refusing plugin activation.",
+    };
+  }
+  return { ok: true };
 }

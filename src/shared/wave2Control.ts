@@ -40,6 +40,11 @@ export interface Wave2PluginView {
   description: string;
   defaultEnabled: boolean;
   enabled: boolean;
+  approved?: boolean;
+  verifiedSignature?: boolean;
+  platformSupported?: boolean;
+  bwrapAvailable?: boolean;
+  verificationError?: string;
   isWave2: boolean;
   permissions: PluginPermissionScope[];
   tools: Wave2PluginToolView[];

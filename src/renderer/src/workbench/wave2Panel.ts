@@ -225,12 +225,27 @@ export function renderWorkbenchWave2Panel(
       el("div", "muted", plugin.description),
     );
     const controls = el("div", "btn-row");
+    const blockedByPlatform = plugin.platformSupported === false;
+    const blockedByBwrap = plugin.bwrapAvailable === false;
+    const blockedBySig = plugin.verifiedSignature === false;
+    const canEnable = !blockedByPlatform && !blockedByBwrap && !blockedBySig;
+    if (blockedByPlatform) {
+      controls.append(el("span", "badge critical", "Linux-only (bwrap required)"));
+    } else if (blockedBySig) {
+      controls.append(el("span", "badge critical", "Signature Invalid"));
+    } else if (blockedByBwrap) {
+      controls.append(el("span", "badge critical", "bwrap Unavailable"));
+    }
     controls.append(
       el("span", `badge ${plugin.enabled ? "ok" : "warn"}`, plugin.enabled ? "Enabled (Opt-In)" : "Disabled (Default Off)"),
     );
     const toggleBtn = el("button", plugin.enabled ? "btn-danger" : "btn-ok", plugin.enabled ? "Disable" : "Enable");
     toggleBtn.type = "button";
     toggleBtn.dataset.pluginId = plugin.id;
+    if (!plugin.enabled && !canEnable) {
+      toggleBtn.disabled = true;
+      if (plugin.verificationError) toggleBtn.title = plugin.verificationError;
+    }
     toggleBtn.addEventListener("click", async () => {
       const res = await ops.wave2.togglePlugin(plugin.id, !plugin.enabled);
       ops.setStatus(res.message);

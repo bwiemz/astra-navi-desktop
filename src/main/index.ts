@@ -842,6 +842,9 @@ const workbench = createWorkbenchController({
   dataDir,
   workspaceDir: workspaceDir(),
   pluginsDir: join(resolveBundledRoot(app.getAppPath()), "plugins"),
+  onPluginsChanged: async () => {
+    await daemon?.syncPluginsFromConfig();
+  },
   board: () => daemon?.getMissionBoard() ?? null,
   approvalDesk: () => daemon?.getApprovalDesk() ?? null,
   memoryStore: () => daemon?.getMemoryStore() ?? null,

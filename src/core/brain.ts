@@ -3,7 +3,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
-import { createTools, type ToolHost, type WebAccess } from "./agentTools.ts";
+import { createTools, createPluginTools, type PluginToolExecutor, type ToolHost, type WebAccess } from "./agentTools.ts";
+import type { PluginRegistry } from "./pluginSdk.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
 import {
@@ -115,6 +116,10 @@ export interface BrainDeps {
   fleet?: Fleet;
   /** External local/LAN Model Context Protocol (MCP) server hub. */
   mcp?: McpHub;
+  /** Signed, explicitly approved bundled/third-party plugin registry (F16b). */
+  pluginRegistry?: PluginRegistry;
+  /** Sandboxed tool executors keyed by declared `plugin:*` tool name. */
+  pluginExecutors?: ReadonlyMap<string, PluginToolExecutor>;
   /** Tells her which program the user is in, while she keeps watch. */
   screen?: { next(): string; reset(): void };
   /** The desktop's notifications, while the user lets her read them; null while not. */
@@ -1406,6 +1411,9 @@ export class Brain {
           : {
               ...builtInUsual,
               ...(deps.mcp ? createMcpTools(host, deps.mcp) : {}),
+              ...(deps.pluginRegistry && deps.pluginExecutors
+                ? createPluginTools(host, deps.pluginRegistry, deps.pluginExecutors)
+                : {}),
             };
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard();

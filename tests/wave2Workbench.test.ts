@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -357,5 +357,95 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
       if (prevEnv === undefined) delete process.env["ASTRA_NAVI_DISABLE_PDFTOTEXT"];
       else process.env["ASTRA_NAVI_DISABLE_PDFTOTEXT"] = prevEnv;
     }
+  });
+
+  it("rejects wave2:plugin-toggle on non-Linux, missing bwrap, or tampered signature/entry and fires onPluginsChanged", async () => {
+    const dir = await makeTempDir();
+    const pluginsCopy = join(dir, "plugins");
+    await cp(join(process.cwd(), "plugins", "obs-cohost"), join(pluginsCopy, "obs-cohost"), {
+      recursive: true,
+    });
+
+    const authSender = { id: 91 };
+    const authEvent = { sender: authSender };
+    const { createWave2Ipc } = await import("../src/main/wave2Ipc.ts");
+
+    // 1. Non-Linux host fails closed
+    const cfgWin = new ConfigStore(join(dir, "cfg-win.json"));
+    await cfgWin.load();
+    createWave2Ipc({
+      config: cfgWin,
+      workspaceDir: dir,
+      pluginsDir: pluginsCopy,
+      platform: "win32",
+      isAuthorizedSender: (ev) => ev.sender === authSender,
+    }).registerIpc();
+    const winToggle = ipcHandlers.get("wave2:plugin-toggle");
+    if (!winToggle) throw new Error("Missing wave2:plugin-toggle");
+    const winRes = (await winToggle(authEvent, "obs-cohost", true)) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(winRes.ok).toBe(false);
+    expect(winRes.message).toMatch(/Linux-only/i);
+    expect(cfgWin.value.wave2.enabledPlugins).toEqual([]);
+
+    // 2. Missing bwrap fails closed
+    ipcHandlers.clear();
+    const cfgNoBwrap = new ConfigStore(join(dir, "cfg-nobwrap.json"));
+    await cfgNoBwrap.load();
+    createWave2Ipc({
+      config: cfgNoBwrap,
+      workspaceDir: dir,
+      pluginsDir: pluginsCopy,
+      platform: "linux",
+      probeBwrap: async () => false,
+      isAuthorizedSender: (ev) => ev.sender === authSender,
+    }).registerIpc();
+    const noBwrapToggle = ipcHandlers.get("wave2:plugin-toggle");
+    if (!noBwrapToggle) throw new Error("Missing wave2:plugin-toggle");
+    const noBwrapRes = (await noBwrapToggle(authEvent, "obs-cohost", true)) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(noBwrapRes.ok).toBe(false);
+    expect(noBwrapRes.message).toMatch(/bwrap|bubblewrap/i);
+
+    // 3. Valid Linux + bwrap fires onPluginsChanged, then tampered index.mjs is rejected
+    ipcHandlers.clear();
+    const cfgOk = new ConfigStore(join(dir, "cfg-ok.json"));
+    await cfgOk.load();
+    let changedCalls = 0;
+    createWave2Ipc({
+      config: cfgOk,
+      workspaceDir: dir,
+      pluginsDir: pluginsCopy,
+      platform: "linux",
+      probeBwrap: async () => true,
+      onPluginsChanged: () => {
+        changedCalls += 1;
+      },
+      isAuthorizedSender: (ev) => ev.sender === authSender,
+    }).registerIpc();
+    const okToggle = ipcHandlers.get("wave2:plugin-toggle");
+    if (!okToggle) throw new Error("Missing wave2:plugin-toggle");
+    const okRes = (await okToggle(authEvent, "obs-cohost", true)) as { ok: boolean };
+    expect(okRes.ok).toBe(true);
+    expect(changedCalls).toBe(1);
+    expect(cfgOk.value.wave2.enabledPlugins).toEqual(["obs-cohost"]);
+
+    await writeFile(join(pluginsCopy, "obs-cohost", "index.mjs"), "export default () => ({});\n");
+    const tamperRes = (await okToggle(authEvent, "obs-cohost", true)) as {
+      ok: boolean;
+      message: string;
+    };
+    expect(tamperRes.ok).toBe(false);
+    expect(tamperRes.message).toMatch(/SHA-256/i);
+
+    // Revoking remains allowed cleanly
+    const revokeRes = (await okToggle(authEvent, "obs-cohost", false)) as { ok: boolean };
+    expect(revokeRes.ok).toBe(true);
+    expect(cfgOk.value.wave2.enabledPlugins).toEqual([]);
+    expect(changedCalls).toBe(2);
   });
 });

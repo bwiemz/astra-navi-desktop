@@ -28,6 +28,7 @@ export interface WorkbenchDeps {
   dataDir(): string;
   workspaceDir: string;
   pluginsDir?: string;
+  onPluginsChanged?: () => Promise<void> | void;
   board(): MissionBoard | null;
   approvalDesk(): ApprovalDesk | null;
   memoryStore(): MemoryStore | null;
@@ -86,6 +87,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     config: deps.config,
     workspaceDir: deps.workspaceDir,
     pluginsDir: deps.pluginsDir,
+    onPluginsChanged: deps.onPluginsChanged,
     isAuthorizedSender: fromWorkbenchWindow,
   });
 

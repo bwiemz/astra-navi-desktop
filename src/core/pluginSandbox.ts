@@ -30,8 +30,9 @@ export interface PluginSandboxOptions {
   timeoutMs?: number;
   memoryMb?: number;
   cpuSeconds?: number;
-  costAudit?: CostAuditLog;
+  costAudit?: CostAuditLog | (() => CostAuditLog | undefined);
   requireSignature?: boolean;
+  platform?: NodeJS.Platform;
   preferBwrap?: boolean;
   requireBwrap?: boolean;
   probeBwrap?: () => Promise<boolean>;
@@ -993,7 +994,7 @@ export class PluginSandbox {
   private readonly timeoutMs: number;
   private readonly memoryMb: number;
   private readonly cpuSeconds: number;
-  private readonly costAudit?: CostAuditLog;
+  private readonly costAudit?: CostAuditLog | (() => CostAuditLog | undefined);
   private readonly preferBwrap: boolean;
   private readonly requireBwrap: boolean;
   private readonly probeBwrap: () => Promise<boolean>;
@@ -1075,8 +1076,9 @@ export class PluginSandbox {
   }
 
   private recordAudit(manifest: PluginManifest, request: PluginSandboxExecuteRequest): void {
-    if (!this.costAudit) return;
-    this.costAudit.record({
+    const audit = typeof this.costAudit === "function" ? this.costAudit() : this.costAudit;
+    if (!audit) return;
+    audit.record({
       taskId: request.taskId?.trim() || manifest.id,
       kind: "tool_disclosure",
       sourceKind: "plugin",
