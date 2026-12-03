@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -759,6 +760,8 @@ export class MemoryStore {
   private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners: (() => void)[] = [];
+  private loaded = false;
+  private loadError: unknown = null;
 
   constructor(file: string, db?: HerStore, options: MemoryStoreOptions = {}) {
     this.file = file;
@@ -787,6 +790,40 @@ export class MemoryStore {
     return base.endsWith(".enc") ? base : `${base.replace(/\.json$/i, "")}.enc`;
   }
 
+  private encryptedFilePath(): string {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    return join(dir, this.encryptedEntryName());
+  }
+
+  private assertWritable(): void {
+    if (this.loadError !== null) {
+      if (
+        this.loadError instanceof Error &&
+        (this.loadError as { code?: unknown }).code === "KEY_UNAVAILABLE"
+      ) {
+        throw this.loadError;
+      }
+      const detail =
+        this.loadError instanceof Error ? this.loadError.message : String(this.loadError);
+      throw new Error(`Refusing to write MemoryStore after failed load(): ${detail}`, {
+        cause: this.loadError,
+      });
+    }
+    if (!this.loaded) {
+      const encPath = this.encryptedFilePath();
+      if (this.encryptedStore && existsSync(encPath)) {
+        throw new Error(
+          `Refusing to overwrite existing encrypted memory "${this.encryptedEntryName()}" before load() has succeeded.`,
+        );
+      }
+      if (!this.encryptedStore && existsSync(encPath)) {
+        throw new Error(
+          `Refusing to write MemoryStore while encrypted memory "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+        );
+      }
+    }
+  }
+
   /** Attaches (or swaps) the Layout v5 SQLite store and synchronizes active graph state. */
   attachStore(db: HerStore): void {
     this.db = db;
@@ -806,37 +843,87 @@ export class MemoryStore {
   }
 
   async load(): Promise<void> {
+    if (!this.encryptedStore && !this.db && existsSync(join(dirname(this.file), this.encryptedEntryName()))) {
+      this.encryptedStore = new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
+      );
+    }
+
     if (this.encryptedStore) {
-      this.encryptedStore.verifyKeyAccess();
-      const encName = this.encryptedEntryName();
       try {
-        const rawBuf = await this.encryptedStore.readEncrypted(encName);
-        const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
+        this.encryptedStore.verifyKeyAccess();
+        const encName = this.encryptedEntryName();
+        try {
+          const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
+          if (!parsed.success) {
+            throw new Error(
+              `Encrypted memory file ${encName} is not in the expected format: ${parsed.error.message}`,
+            );
+          }
+          this.memories = parsed.data.memories;
+          this.rules = parsed.data.ownerRules ?? [];
+          this.edges = parsed.data.edges ?? [];
+          this.syncToStore();
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        // Backward-compatible migration from legacy plaintext memory.json
+        let legacyRaw: string;
+        try {
+          legacyRaw = await readFile(this.file, "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            this.loaded = true;
+            this.loadError = null;
+            return;
+          }
+          throw error;
+        }
+        const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
         if (!parsed.success) {
           throw new Error(
-            `Encrypted memory file ${encName} is not in the expected format: ${parsed.error.message}`,
+            `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
           );
         }
         this.memories = parsed.data.memories;
         this.rules = parsed.data.ownerRules ?? [];
         this.edges = parsed.data.edges ?? [];
         this.syncToStore();
+        this.loaded = true;
+        this.loadError = null;
+        await this.persist();
+        if (this.encryptedEntryName() !== basename(this.file)) {
+          await rm(this.file, { force: true }).catch(() => undefined);
+        }
         return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw error;
-        }
-      }
-      // Backward-compatible migration from legacy plaintext memory.json
-      let legacyRaw: string;
-      try {
-        legacyRaw = await readFile(this.file, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        this.loaded = false;
+        this.loadError = error;
         throw error;
       }
-      const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
+    }
+
+    try {
+      let raw: string;
+      try {
+        raw = await readFile(this.file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        }
+        throw error;
+      }
+      const parsed = FileSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
+        // Never silently start empty over an unreadable file: the next save would erase it.
         throw new Error(
           `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
         );
@@ -845,31 +932,13 @@ export class MemoryStore {
       this.rules = parsed.data.ownerRules ?? [];
       this.edges = parsed.data.edges ?? [];
       this.syncToStore();
-      await this.persist();
-      if (this.encryptedEntryName() !== basename(this.file)) {
-        await rm(this.file, { force: true }).catch(() => undefined);
-      }
-      return;
-    }
-
-    let raw: string;
-    try {
-      raw = await readFile(this.file, "utf8");
+      this.loaded = true;
+      this.loadError = null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      this.loaded = false;
+      this.loadError = error;
       throw error;
     }
-    const parsed = FileSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) {
-      // Never silently start empty over an unreadable file: the next save would erase it.
-      throw new Error(
-        `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
-      );
-    }
-    this.memories = parsed.data.memories;
-    this.rules = parsed.data.ownerRules ?? [];
-    this.edges = parsed.data.edges ?? [];
-    this.syncToStore();
   }
 
   /** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
@@ -1067,6 +1136,7 @@ export class MemoryStore {
 
   /** Adds a human-authored immutable Owner Rule. Tools, learners, and dreamers are always rejected. */
   async addOwnerRule(text: string, authority: OwnerRuleAuthority): Promise<OwnerRule> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const cleaned = oneLine(text);
     if (cleaned.length === 0) throw new Error("An Owner Rule needs some text.");
@@ -1100,6 +1170,7 @@ export class MemoryStore {
     texts: readonly string[],
     authority: OwnerRuleAuthority,
   ): Promise<readonly OwnerRule[]> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const now = new Date().toISOString();
     const next: OwnerRule[] = [];
@@ -1138,6 +1209,7 @@ export class MemoryStore {
 
   /** Removes an Owner Rule by ID (strictly requires human_owner authority on untainted turn). */
   async removeOwnerRule(id: string, authority: OwnerRuleAuthority): Promise<boolean> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const before = this.rules.length;
     this.rules = this.rules.filter((rule) => rule.id !== id);
@@ -1157,6 +1229,7 @@ export class MemoryStore {
   }
 
   async save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }> {
+    this.assertWritable();
     const provenanceClass = assertMemoryWriteAllowed({
       text: input.text,
       points: input.points,
@@ -1302,6 +1375,7 @@ export class MemoryStore {
     namespace?: string;
     at?: string;
   }): Promise<Memory> {
+    this.assertWritable();
     const text = oneLine(input.text);
     if (text.length === 0) throw new Error("A memory needs some text.");
     const now = input.at ?? new Date().toISOString();
@@ -1339,6 +1413,7 @@ export class MemoryStore {
     mutation: TypedPreferenceMutation,
     options: { episodic?: EpisodeRecorder } = {},
   ): Promise<PreferenceMutationResult> {
+    this.assertWritable();
     const subject = normalizeEntity(mutation.subject);
     const field = normalizeField(mutation.field);
     const value = oneLine(mutation.value).slice(0, 300);
@@ -1630,6 +1705,7 @@ export class MemoryStore {
 
   /** Adds a bi-temporal entity-graph edge enforcing taint, provenance, and ExclusionPolicy contracts. */
   async addGraphEdge(input: AddGraphEdgeInput): Promise<BiTemporalEdge> {
+    this.assertWritable();
     const sourceEntity = normalizeEntity(input.sourceEntity);
     const relation = normalizeField(input.relation);
     const targetEntity = normalizeEntity(input.targetEntity);
@@ -1699,6 +1775,7 @@ export class MemoryStore {
       ownerConfirmed?: boolean;
     } = {},
   ): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -1746,6 +1823,7 @@ export class MemoryStore {
 
   /** Selectively quarantines a memory and its edges, immediately dropping it from active search. */
   async quarantine(id: string, reason: string, options: { at?: string } = {}): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError("OWNER_RULES_IMMUTABLE", "Owner Rules cannot be quarantined.");
     }
@@ -1778,6 +1856,7 @@ export class MemoryStore {
 
   /** Selectively quarantines every fact & edge originating from a compromised turn ID. */
   async quarantineByTurn(sourceTurnId: string, reason: string): Promise<string[]> {
+    this.assertWritable();
     const ids: string[] = [];
     for (const memory of this.memories) {
       if (memory.sourceTurnId === sourceTurnId && memory.quarantined !== true) {
@@ -1820,6 +1899,7 @@ export class MemoryStore {
       promoteToOwnerDirect?: boolean;
     },
   ): Promise<boolean> {
+    this.assertWritable();
     if (authority.ownerConfirmed !== true || authority.readOutsideText === true) {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
@@ -2083,6 +2163,7 @@ export class MemoryStore {
       autonomous?: boolean;
     } = {},
   ): Promise<{ memory: Memory; created: boolean }> {
+    this.assertWritable();
     const provenanceClass = assertMemoryWriteAllowed({
       text: title,
       points,
@@ -2216,6 +2297,7 @@ export class MemoryStore {
       ownerConfirmed?: boolean;
     } = {},
   ): Promise<Memory | null> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2284,6 +2366,7 @@ export class MemoryStore {
 
   /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
   async pin(id: string, pinned: boolean): Promise<Memory | null> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2300,6 +2383,7 @@ export class MemoryStore {
   }
 
   async forget(id: string): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2316,6 +2400,7 @@ export class MemoryStore {
   }
 
   async forgetIds(ids: readonly string[]): Promise<number> {
+    this.assertWritable();
     if (ids.length === 0) return 0;
     for (const id of ids) {
       if (this.rules.some((r) => r.id === id)) {
@@ -2339,6 +2424,7 @@ export class MemoryStore {
 
   /** Removes memories newly created on or after `sinceIso` and returns their IDs. */
   async forgetCreatedSince(sinceIso: string): Promise<string[]> {
+    this.assertWritable();
     const cutoff = Date.parse(sinceIso);
     if (!Number.isFinite(cutoff)) return [];
     const removedIds: string[] = [];
@@ -2475,6 +2561,7 @@ export class MemoryStore {
     record: Memory,
     options: { allowOverwriteProtected?: boolean } = {},
   ): Promise<Memory> {
+    this.assertWritable();
     const poison = detectMemoryPoisoning(record.text, [
       ...record.points,
       ...(record.reason ? [record.reason] : []),
@@ -2580,6 +2667,7 @@ export class MemoryStore {
 
   /** Restores a bi-temporal graph edge during bundle import without bypassing taint or exclusion checks. */
   async restoreEdgeRecord(edge: BiTemporalEdge): Promise<BiTemporalEdge> {
+    this.assertWritable();
     if (edge.provenanceClass === "outside_tainted" || edge.quarantined) {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
@@ -2607,6 +2695,7 @@ export class MemoryStore {
   }
 
   private persist(): Promise<void> {
+    this.assertWritable();
     const payload = JSON.stringify(
       {
         version: 1,
@@ -2624,6 +2713,7 @@ export class MemoryStore {
       .then(async () => {
         if (enc) {
           await enc.writeEncrypted(encName, payload);
+          this.loaded = true;
           return;
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
@@ -2632,6 +2722,7 @@ export class MemoryStore {
           await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
           await chmod(tmp, 0o600).catch(() => undefined);
           await rename(tmp, this.file);
+          this.loaded = true;
         } catch (error) {
           await rm(tmp, { force: true }).catch(() => undefined);
           throw error;

@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Embedder } from "./embedder.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { EncryptedStore } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
+import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 
 /** One exchange as it is kept: what the user said and what she answered. */
@@ -91,10 +93,12 @@ export class ConversationArchive {
   private readonly embedder: Embedder;
   private readonly limit: number;
   private readonly store: HerStore | null;
-  private readonly encryptedStore: EncryptedStore | null;
+  private encryptedStore: EncryptedStore | null;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private sinceTidy = 0;
+  private loaded = false;
+  private loadError: unknown = null;
 
   constructor(
     file: string,
@@ -113,6 +117,40 @@ export class ConversationArchive {
   private encryptedEntryName(): string {
     const base = basename(this.file);
     return base.endsWith(".enc") ? base : `${base.replace(/\.jsonl$/i, "")}.enc`;
+  }
+
+  private encryptedFilePath(): string {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    return join(dir, this.encryptedEntryName());
+  }
+
+  private assertWritable(): void {
+    if (this.loadError !== null) {
+      if (
+        this.loadError instanceof Error &&
+        (this.loadError as { code?: unknown }).code === "KEY_UNAVAILABLE"
+      ) {
+        throw this.loadError;
+      }
+      const detail =
+        this.loadError instanceof Error ? this.loadError.message : String(this.loadError);
+      throw new Error(`Refusing to write ConversationArchive after failed load(): ${detail}`, {
+        cause: this.loadError,
+      });
+    }
+    if (!this.store && !this.loaded) {
+      const encPath = this.encryptedFilePath();
+      if (this.encryptedStore && existsSync(encPath)) {
+        throw new Error(
+          `Refusing to overwrite existing encrypted archive "${this.encryptedEntryName()}" before load() has succeeded.`,
+        );
+      }
+      if (!this.encryptedStore && existsSync(encPath)) {
+        throw new Error(
+          `Refusing to write ConversationArchive while encrypted archive "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+        );
+      }
+    }
   }
 
   private decodeStoredText(value: string, context: string): string {
@@ -184,61 +222,93 @@ export class ConversationArchive {
   async load(): Promise<void> {
     if (this.store) {
       const store = this.store;
-      if (this.encryptedStore) {
-        this.encryptedStore.verifyKeyAccess();
-      }
-      if (!store.isOpen || store.wasBroughtOver("conversations.jsonl")) return;
-      let raw: string | null = null;
       try {
-        raw = await readFile(this.file, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          console.warn("[archive] could not read past conversations:", error);
+        if (this.encryptedStore) {
+          this.encryptedStore.verifyKeyAccess();
+        }
+        if (!store.isOpen || store.wasBroughtOver("conversations.jsonl")) {
+          this.loaded = true;
+          this.loadError = null;
           return;
         }
+        let raw: string | null = null;
+        try {
+          raw = await readFile(this.file, "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            console.warn("[archive] could not read past conversations:", error);
+            this.loaded = true;
+            this.loadError = null;
+            return;
+          }
+        }
+        const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
+        store.together(() => {
+          for (const turn of imported) this.insertTurnInStore(store, turn);
+          store.noteBroughtOver("conversations.jsonl", new Date());
+        });
+        if (raw && this.encryptedStore) {
+          await rm(this.file, { force: true }).catch(() => undefined);
+        }
+        this.loaded = true;
+        this.loadError = null;
+        return;
+      } catch (error) {
+        this.loaded = false;
+        this.loadError = error;
+        throw error;
       }
-      const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
-      store.together(() => {
-        for (const turn of imported) this.insertTurnInStore(store, turn);
-        store.noteBroughtOver("conversations.jsonl", new Date());
-      });
-      if (raw && this.encryptedStore) {
-        await rm(this.file, { force: true }).catch(() => undefined);
-      }
-      return;
+    }
+
+    if (!this.encryptedStore && existsSync(join(dirname(this.file), this.encryptedEntryName()))) {
+      this.encryptedStore = new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
+      );
     }
 
     if (this.encryptedStore) {
-      this.encryptedStore.verifyKeyAccess();
-      const encName = this.encryptedEntryName();
       try {
-        const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
-        const turns = this.parseLegacy(rawEnc);
-        this.turns = turns.slice(-this.limit);
-        if (turns.length > this.limit) await this.rewrite();
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.encryptedStore.verifyKeyAccess();
+        const encName = this.encryptedEntryName();
+        try {
+          const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
+          const turns = this.parseLegacy(rawEnc);
+          this.turns = turns.slice(-this.limit);
+          this.loaded = true;
+          this.loadError = null;
+          if (turns.length > this.limit) await this.rewrite();
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        // Migrate legacy plaintext conversations.jsonl to encrypted conversations.enc
+        let legacyRaw: string;
+        try {
+          legacyRaw = await readFile(this.file, "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            this.loaded = true;
+            this.loadError = null;
+            return;
+          }
           throw error;
         }
-      }
-      // Migrate legacy plaintext conversations.jsonl to encrypted conversations.enc
-      let legacyRaw: string;
-      try {
-        legacyRaw = await readFile(this.file, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          console.warn("[archive] could not read past conversations:", error);
+        const turns = this.parseLegacy(legacyRaw);
+        this.turns = turns.slice(-this.limit);
+        this.loaded = true;
+        this.loadError = null;
+        await this.rewrite();
+        if (encName !== basename(this.file)) {
+          await rm(this.file, { force: true }).catch(() => undefined);
         }
         return;
+      } catch (error) {
+        this.loaded = false;
+        this.loadError = error;
+        throw error;
       }
-      const turns = this.parseLegacy(legacyRaw);
-      this.turns = turns.slice(-this.limit);
-      await this.rewrite();
-      if (encName !== basename(this.file)) {
-        await rm(this.file, { force: true }).catch(() => undefined);
-      }
-      return;
     }
 
     let raw: string;
@@ -248,15 +318,20 @@ export class ConversationArchive {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn("[archive] could not read past conversations:", error);
       }
+      this.loaded = true;
+      this.loadError = null;
       return;
     }
     const turns = this.parseLegacy(raw);
     this.turns = turns.slice(-this.limit);
+    this.loaded = true;
+    this.loadError = null;
     if (turns.length > this.limit) await this.rewrite();
   }
 
   /** Keeps one finished exchange. */
   async add(turn: ArchivedTurn): Promise<void> {
+    this.assertWritable();
     const kept: Stored = {
       at: turn.at,
       said: clipText(turn.said, MAX_SAID_CHARS),
@@ -294,6 +369,7 @@ export class ConversationArchive {
     if (this.encryptedStore) {
       if (this.turns.length > this.limit) this.turns = this.turns.slice(-this.limit);
       await this.rewrite();
+      this.loaded = true;
       return;
     }
     this.sinceTidy += 1;
@@ -400,6 +476,7 @@ export class ConversationArchive {
 
   /** Removes and returns the newest archived turn (for Forget Last Turn / Edit & Resend). */
   async removeLast(): Promise<ArchivedTurn | null> {
+    this.assertWritable();
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return null;
@@ -483,6 +560,7 @@ export class ConversationArchive {
   }
 
   private rewrite(): Promise<void> {
+    this.assertWritable();
     this.sinceTidy = 0;
     const body = this.turns.map((turn) => JSON.stringify(this.pack(turn))).join("\n");
     const enc = this.encryptedStore;
