@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -304,6 +305,93 @@ describe("WyomingBridgeServer & WyomingTcpClient Security Hardening (F14c)", () 
       await authClient.close();
     } finally {
       await daemon.stop();
+    }
+  });
+
+  it("does not leak sockets/IPs on connection rate limit and force-closes half-open rejected sockets", async () => {
+    const token = "astra_tok_wyoming_rate_leak_1234";
+    let nowMs = 100_000;
+    const srv = new WyomingBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      authToken: token,
+      authTimeoutMs: 80,
+      idleTimeoutMs: 5_000,
+      maxConnections: 16,
+      maxConnectionsPerIp: 4,
+      rateLimitPerMinute: 2,
+      rateLimitNow: () => nowMs,
+    });
+    closers.push(() => srv.stop());
+    const addr = await srv.start();
+
+    // 1. Exhaust preAuthLimiter (limit = max(rateLimitPerMinute, 30) = 30; each auth connect consumes 2 tokens)
+    for (let i = 0; i < 15; i += 1) {
+      const c = new WyomingTcpClient("127.0.0.1", addr.port, { authToken: token });
+      await c.connect();
+      await c.close();
+    }
+
+    // 2. Trigger 5 rate-limited connections (>= maxConnectionsPerIp=4)
+    for (let i = 0; i < 5; i += 1) {
+      const limited = new WyomingTcpClient("127.0.0.1", addr.port);
+      await limited.connect(1000);
+      const reply = await limited.nextEvent(1000);
+      expect(reply.type).toBe("error");
+      expect(reply.data?.["code"]).toBe("rate_limited");
+      await limited.close();
+    }
+
+    // Ensure no leaked socket or IP tracking remains
+    await new Promise((r) => setTimeout(r, 30));
+    const internals = srv as unknown as {
+      sockets: Set<unknown>;
+      socketIps: Map<unknown, string>;
+    };
+    expect(internals.sockets.size).toBe(0);
+    expect(internals.socketIps.size).toBe(0);
+
+    // 3. Advance past the 60s window and verify a legitimate authenticated client succeeds
+    nowMs += 61_000;
+    const recovered = new WyomingTcpClient("127.0.0.1", addr.port, { authToken: token });
+    await recovered.connect(1000);
+    const info = await recovered.describe();
+    expect(info.type).toBe("info");
+    await recovered.close();
+
+    // 4. Malicious half-open sockets that read the error/FIN and refuse to close their write half
+    // after unauthorized or auth_timeout must be force-destroyed well before idleTimeoutMs (5000ms)
+    // so connection slots (maxConnections=16, maxConnectionsPerIp=4) cannot be pinned.
+    const halfOpenSockets: ReturnType<typeof createConnection>[] = [];
+    const openHalfOpen = (sendInitial?: string): Promise<void> =>
+      new Promise((resolveOpen) => {
+        const sock = createConnection({ host: "127.0.0.1", port: addr.port, allowHalfOpen: true }, () => {
+          if (sendInitial) sock.write(sendInitial);
+          resolveOpen();
+        });
+        sock.on("data", () => undefined);
+        sock.on("error", () => undefined);
+        halfOpenSockets.push(sock);
+      });
+
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        await openHalfOpen(i < 2 ? `${JSON.stringify({ type: "describe" })}\n` : undefined);
+      }
+
+      // Wait past authTimeoutMs (80ms) + 250ms force-destroy fallback, still far below idleTimeoutMs (5000ms)
+      await new Promise((r) => setTimeout(r, 450));
+      expect(internals.sockets.size).toBe(0);
+      expect(internals.socketIps.size).toBe(0);
+
+      const afterHalfOpen = new WyomingTcpClient("127.0.0.1", addr.port, { authToken: token });
+      await afterHalfOpen.connect(1000);
+      expect((await afterHalfOpen.describe()).type).toBe("info");
+      await afterHalfOpen.close();
+    } finally {
+      for (const s of halfOpenSockets) {
+        s.destroy();
+      }
     }
   });
 });

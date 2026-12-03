@@ -318,6 +318,7 @@ export class WyomingBridgeServer {
   private readonly onSatelliteEvent?: WyomingBridgeOptions["onSatelliteEvent"];
   private server: Server | null = null;
   private readonly sockets = new Set<Socket>();
+  private readonly drainingSockets = new Set<Socket>();
   private readonly socketIps = new Map<Socket, string>();
 
   constructor(options: WyomingBridgeOptions = {}) {
@@ -481,7 +482,11 @@ export class WyomingBridgeServer {
     for (const socket of this.sockets) {
       socket.destroy();
     }
+    for (const socket of this.drainingSockets) {
+      socket.destroy();
+    }
     this.sockets.clear();
+    this.drainingSockets.clear();
     this.socketIps.clear();
     if (!server) return;
     await new Promise<void>((resolve) => {
@@ -566,23 +571,48 @@ export class WyomingBridgeServer {
       return;
     }
 
-    this.sockets.add(socket);
-    this.socketIps.set(socket, remoteIp);
-
     const connRate = this.preAuthLimiter.consume(`ip:${remoteIp}`);
     if (!connRate.allowed) {
-      try {
-        socket.end(
-          encodeWyomingEvent({
-            type: "error",
-            data: { code: "rate_limited", text: "Wyoming connection rate limit exceeded." },
-          }),
-        );
-      } catch {
+      this.drainingSockets.add(socket);
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      const finishDrain = (): void => {
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        this.drainingSockets.delete(socket);
+      };
+      socket.once("close", finishDrain);
+      socket.on("error", () => {
+        finishDrain();
+        if (!socket.destroyed) socket.destroy();
+      });
+      if (!socket.destroyed && socket.writable) {
+        drainTimer = setTimeout(() => {
+          drainTimer = null;
+          if (!socket.destroyed) socket.destroy();
+        }, 250);
+        drainTimer.unref?.();
+        try {
+          socket.end(
+            encodeWyomingEvent({
+              type: "error",
+              data: { code: "rate_limited", text: "Wyoming connection rate limit exceeded." },
+            }),
+          );
+        } catch {
+          finishDrain();
+          socket.destroy();
+        }
+      } else {
+        finishDrain();
         socket.destroy();
       }
       return;
     }
+
+    this.sockets.add(socket);
+    this.socketIps.set(socket, remoteIp);
 
     const parser = new WyomingFrameParser();
     let audioChunks: Buffer[] = [];
@@ -594,6 +624,24 @@ export class WyomingBridgeServer {
     let verifiedToken: VerifiedListenerToken | null = null;
     let closed = false;
     let pendingFrames = 0;
+    let authTimer: ReturnType<typeof setTimeout> | null = null;
+    let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = (): void => {
+      closed = true;
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      if (forceDestroyTimer) {
+        clearTimeout(forceDestroyTimer);
+        forceDestroyTimer = null;
+      }
+      this.sockets.delete(socket);
+      this.socketIps.delete(socket);
+    };
+    socket.on("close", cleanup);
+    socket.on("error", cleanup);
 
     const writeEvent = (ev: WyomingEvent): boolean => {
       if (socket.destroyed || !socket.writable) return false;
@@ -620,11 +668,29 @@ export class WyomingBridgeServer {
     };
 
     const closeSocketWithFrame = (ev: WyomingEvent): void => {
+      if (closed) return;
       closed = true;
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
       if (!socket.destroyed && socket.writable) {
+        if (!forceDestroyTimer) {
+          forceDestroyTimer = setTimeout(() => {
+            forceDestroyTimer = null;
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          }, 250);
+          forceDestroyTimer.unref?.();
+        }
         try {
           socket.end(encodeWyomingEvent(ev));
         } catch {
+          if (forceDestroyTimer) {
+            clearTimeout(forceDestroyTimer);
+            forceDestroyTimer = null;
+          }
           socket.destroy();
         }
       } else {
@@ -632,7 +698,7 @@ export class WyomingBridgeServer {
       }
     };
 
-    const authTimer = setTimeout(() => {
+    authTimer = setTimeout(() => {
       if (!authenticated && !closed) {
         closeSocketWithFrame({
           type: "error",
@@ -691,7 +757,10 @@ export class WyomingBridgeServer {
           });
           return;
         }
-        clearTimeout(authTimer);
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
         authenticated = true;
         verifiedToken = verified;
         writeEvent({
@@ -949,15 +1018,6 @@ export class WyomingBridgeServer {
           });
       }
     });
-
-    const cleanup = (): void => {
-      closed = true;
-      clearTimeout(authTimer);
-      this.sockets.delete(socket);
-      this.socketIps.delete(socket);
-    };
-    socket.on("close", cleanup);
-    socket.on("error", cleanup);
   }
 }
 
