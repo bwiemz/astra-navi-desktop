@@ -274,22 +274,27 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     const healthOnlyToken = "f14-health-only-token";
     const publicOnlyToken = "f14-public-only-token";
 
-    const scopedTokens = [
-      { token: healthOnlyToken, id: "health-reader", scopes: ["health"] },
+    const tokens = [
+      { token: healthOnlyToken, id: "health-reader", scopes: ["read:health"] },
       {
         token: publicOnlyToken,
         id: "public-reader",
-        scopes: ["memory:read"],
-        pathGlobs: [join(env.workspaceDir, "public", "**")],
-        namespaces: ["public"],
+        scopes: ["read:memory"],
+        memoryScope: { namespaces: ["public"] },
       },
     ];
+    const ownerMemoryScope = {
+      namespaces: ["*"],
+      visibilities: ["public", "shared", "private"] as const,
+      allowEpisodes: true,
+    };
 
     const api = new apiMod.LocalApiServer({
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      bearerTokenMemoryScope: ownerMemoryScope,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: { workspace: env.workspaceDir, home: env.homeDir },
@@ -324,7 +329,8 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      bearerTokenMemoryScope: ownerMemoryScope,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: { workspace: env.workspaceDir, home: env.homeDir },
@@ -611,16 +617,15 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
 
     const tokA = "f14-client-a-token";
     const tokB = "f14-client-b-token";
-    const scopedTokens = [
-      { token: tokA, id: "client-a", scopes: ["health", "memory:read"] },
-      { token: tokB, id: "client-b", scopes: ["health", "memory:read"] },
+    const tokens = [
+      { token: tokA, id: "client-a", scopes: ["read:health", "read:memory"] },
+      { token: tokB, id: "client-b", scopes: ["read:health", "read:memory"] },
     ];
 
     const api = new apiMod.LocalApiServer({
       host: "127.0.0.1",
       port: 0,
-      bearerToken: tokA,
-      scopedTokens,
+      tokens,
       rateLimitPerMinute: 4,
       dataDir: env.dataDir,
     });
@@ -641,8 +646,7 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       transport: "http",
       host: "127.0.0.1",
       port: 0,
-      bearerToken: tokA,
-      scopedTokens,
+      tokens,
       rateLimitPerMinute: 4,
       dataDir: env.dataDir,
     });

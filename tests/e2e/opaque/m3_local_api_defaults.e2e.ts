@@ -325,11 +325,80 @@ function splitMarkdownTableCells(trimmedLine: string): string[] {
   return cells;
 }
 
+function unfoldDocProseLines(content: string): string[] {
+  const rawLines = content.split(/\r?\n/);
+  const logicalLines: string[] = [];
+  let yamlBlock: { indent: number; lines: string[] } | null = null;
+  let proseBuffer: string[] = [];
+
+  const flushProse = (): void => {
+    if (proseBuffer.length > 0) {
+      logicalLines.push(proseBuffer.join(" "));
+      proseBuffer = [];
+    }
+  };
+
+  const flushYamlLines = (): void => {
+    if (yamlBlock && yamlBlock.lines.length > 0) {
+      logicalLines.push(yamlBlock.lines.join(" "));
+      yamlBlock.lines = [];
+    }
+  };
+
+  for (const rawLine of rawLines) {
+    const normalized = rawLine.replace(/^\t+/, (tabs) => "  ".repeat(tabs.length));
+    const indent = /^( *)/.exec(normalized)?.[1]?.length ?? 0;
+    const trimmed = normalized.trim();
+
+    if (yamlBlock) {
+      if (trimmed === "") {
+        flushYamlLines();
+        logicalLines.push("");
+        continue;
+      }
+      if (indent > yamlBlock.indent) {
+        yamlBlock.lines.push(trimmed);
+        continue;
+      }
+      flushYamlLines();
+      yamlBlock = null;
+    }
+
+    if (/^[A-Za-z0-9_.-]+:\s*[>|][+-]?\d*\s*$/.test(trimmed)) {
+      flushProse();
+      logicalLines.push(normalized);
+      yamlBlock = { indent, lines: [] };
+      continue;
+    }
+
+    const isStructuredOrBreak =
+      trimmed === "" ||
+      trimmed.startsWith("|") ||
+      trimmed.startsWith(">") ||
+      trimmed.startsWith("```") ||
+      /^#{1,6}\s/.test(trimmed) ||
+      /^( *)(?:[-*+]|\d+[.)])\s+/.test(normalized) ||
+      /^[A-Za-z0-9_.-]+:(?:\s|$)/.test(trimmed);
+
+    if (isStructuredOrBreak) {
+      flushProse();
+      logicalLines.push(normalized);
+      continue;
+    }
+
+    proseBuffer.push(trimmed);
+  }
+
+  flushYamlLines();
+  flushProse();
+  return logicalLines;
+}
+
 function findPositiveDocClaims(content: string, claimPattern: RegExp): string[] {
   const positives: string[] = [];
   let negatedListState: { headerIndent: number; seenItem: boolean } | null = null;
 
-  for (const rawLine of content.split(/\r?\n/)) {
+  for (const rawLine of unfoldDocProseLines(content)) {
     const normalizedLine = rawLine.replace(/^\t+/, (tabs) => "  ".repeat(tabs.length));
     const trimmed = normalizedLine.trim();
 
@@ -731,14 +800,14 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
     expect(startedWy.host).toBe("127.0.0.1");
     expect(startedWy.port).toBeGreaterThan(0);
 
-    // Explicit allowLan: true succeeds cleanly on loopback and on an active private LAN interface (when present)
+    // Explicit lanOptIn: true succeeds cleanly on loopback and on an active private LAN interface (when present)
     const lanHost = findLocalPrivateLanIpv4() ?? "127.0.0.1";
     const a2aLanOptIn = new a2aMod.A2aTransport({
       nodeId: "node-lan-optin",
       host: lanHost,
       port: 0,
       mode: "https",
-      allowLan: true,
+      lanOptIn: true,
       privateKeyPem: keys.privateKey,
       publicKeyPem: keys.publicKey,
       bearerToken: "f13-a2a-token",
@@ -756,7 +825,7 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
     const wyLanOptIn = new wyMod.WyomingBridgeServer({
       host: lanHost,
       port: 0,
-      allowLan: true,
+      lanOptIn: true,
       authToken: "f13-wy-token",
     });
     env.onDispose(() => wyLanOptIn.stop());
