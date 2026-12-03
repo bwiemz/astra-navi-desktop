@@ -1,0 +1,367 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { CausalDryRunner } from "../src/core/dryRun.ts";
+import { TOOLS } from "../src/core/permissions.ts";
+import { compileSafeRegex } from "../src/core/safeRegex.ts";
+import {
+  CompiledSkillStore,
+  dryRunValidateSkill,
+  synthesizeSkillFromTrajectories,
+} from "../src/core/skillCompiler.ts";
+import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "astra-safe-regex-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function sortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJson);
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = sortJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
+  it("rejects character class, escape, inline-modifier, and quantified-anchor ReDoS bypasses in < 50ms", () => {
+    const bypassVectors = [
+      "[](a+)+$",
+      "[^](a+)+$",
+      "[](a|a)+$",
+      "[^](a|a)+$",
+      "\\c(a+)+$",
+      "[\\c](a+)+$",
+      "\\p{(a+)+}$",
+      "\\P{(a+)+}$",
+      "\\u{(a+)+}$",
+      "(?i:a|A)+$",
+      "(?i:(a|A))+$",
+      "(?i:[a-z]|[A-Z])+$",
+    ];
+
+    for (const pattern of bypassVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "bypass"), pattern).toThrow(/Unsafe regular expression/i);
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+
+    // Quantified anchors & unknown (?...) syntax must also never be accepted
+    for (const pattern of ["(\\b+)+$", "(\\^+)+$", "(?#comment)(a+)+$"]) {
+      expect(() => compileSafeRegex(pattern, "rejected"), pattern).toThrow(
+        /(Unsafe|Invalid) regular expression/i,
+      );
+    }
+  });
+
+  it("rejects wrapped, prefixed, bounded, and multi-level ambiguous alternations in < 50ms", () => {
+    const wrappedVectors = [
+      "((a|a))+$",
+      "(([a-z]|[a-z]))+$",
+      "(?:(a|aa))+$",
+      "((\\w|\\d))+$",
+      "((a|ab))+$",
+      "(x(a|a))+$",
+      "((a|a)){1,5}$",
+      "((a|a)?)+$",
+      "(x|(a|a))+$",
+      "((a|b)|(a|c))+$",
+      "((|a))+$",
+      "(?:a?b|b)+$",
+    ];
+
+    for (const pattern of wrappedVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "wrapped"), pattern).toThrow(/Unsafe regular expression/i);
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+  });
+
+  it("rejects separated, group-wrapped, and nullable-bridge polynomial wildcards in < 50ms", () => {
+    const polynomialVectors = [
+      ".*a.*a.*=",
+      ".*a.*=",
+      "\\w+a\\w+=",
+      "(?:.*a)(?:.*a)(?:.*a)=",
+      "(.*a)(.*a)=",
+      "(?:\\w+)(?:\\w+)=",
+      "([a-z]+)([a-z]+)=",
+      "\\s*[A-Za-z0-9_]*\\s*=",
+      "a+(b|a)a+=",
+      "(?s:.*)a.*=",
+    ];
+
+    for (const pattern of polynomialVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "polynomial"), pattern).toThrow(/Unsafe regular expression/i);
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+  });
+
+  it("rejects unmatched parens and unclosed groups/charclasses cleanly", () => {
+    expect(() => compileSafeRegex("a)b", "unmatched")).toThrow(/Invalid regular expression/i);
+    expect(() => compileSafeRegex("(abc", "unclosed")).toThrow(/Invalid regular expression/i);
+    expect(() => compileSafeRegex("[unclosed", "charclass")).toThrow(/Invalid regular expression/i);
+  });
+
+  it("accepts legitimate complex patterns (including ^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$) and runs fast on 10k chars", () => {
+    const validPatterns: Array<{ pattern: string; sample: string; expected: boolean }> = [
+      {
+        pattern: "^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$",
+        sample: `   ${"a".repeat(10000)}   `,
+        expected: true,
+      },
+      {
+        pattern: "^v?\\d+\\.\\d+\\.\\d+$",
+        sample: "v1.23.456",
+        expected: true,
+      },
+      {
+        pattern: "^(ok|done|passed)$",
+        sample: "passed",
+        expected: true,
+      },
+      {
+        pattern: "^[0-9a-f]{64}$",
+        sample: "a".repeat(64),
+        expected: true,
+      },
+      {
+        pattern: "^/[a-z0-9_./-]+$",
+        sample: "/var/log/astra-navi/run.log",
+        expected: true,
+      },
+      {
+        pattern: "[\\]]+",
+        sample: "]]]",
+        expected: true,
+      },
+      {
+        pattern: "[a-z\\]]+",
+        sample: "abc]def",
+        expected: true,
+      },
+      {
+        pattern: "((foo|bar))+$",
+        sample: "foobarfoo",
+        expected: true,
+      },
+      {
+        pattern: "(([a-z]|[0-9]))+$",
+        sample: "a1b2c3",
+        expected: true,
+      },
+      {
+        pattern: "[^=]*=.*",
+        sample: `${"k".repeat(10000)}=${"v".repeat(10000)}`,
+        expected: true,
+      },
+      {
+        pattern: "[^/]+/[^/]+",
+        sample: `${"dir".repeat(3000)}/${"file".repeat(3000)}`,
+        expected: true,
+      },
+      {
+        pattern: "(foo+|bar+)-(baz+|qux+)$",
+        sample: `${"foooo"}-${"quxxx"}`,
+        expected: true,
+      },
+    ];
+
+    for (const { pattern, sample, expected } of validPatterns) {
+      const re = compileSafeRegex(pattern, "valid");
+      const start = performance.now();
+      expect(re.test(sample), pattern).toBe(expected);
+      expect(performance.now() - start, pattern).toBeLessThan(10);
+    }
+  });
+
+  it("rejects [^](a+)+$, ((a|a))+$, and .*a.*a.*= across all 5 F17e entry points in < 50ms", async () => {
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+    await writeFile(join(wsDir, "payload.txt"), "x" + "a".repeat(30) + "!\n", "utf8");
+
+    const vectors = ["[^](a+)+$", "((a|a))+$", ".*a.*a.*="];
+    const rec = new WorkflowRecorder({ dataDir });
+    await rec.startRecording({ name: "Base Flow", requiredCapabilities: ["fs.read"] });
+    await rec.recordStep({
+      id: "s1",
+      tier: "os_api",
+      tool: TOOLS.readFile,
+      args: { path: "payload.txt" },
+      expectedOutputPattern: "ok",
+      capability: "fs.read",
+    });
+    const baseSpec = await rec.stopRecording();
+    await rec.save(baseSpec);
+
+    const synth = synthesizeSkillFromTrajectories([
+      {
+        taskKey: "read_payload",
+        title: "Read Payload",
+        at: "2026-11-20T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "a.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+      {
+        taskKey: "read_payload",
+        title: "Read Payload",
+        at: "2026-11-21T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "b.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+      {
+        taskKey: "read_payload",
+        title: "Read Payload",
+        at: "2026-11-22T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "c.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+    ]);
+    expect(synth.ok).toBe(true);
+    if (!synth.ok) return;
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const runner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      trustedPublicKeysPem: [pubPem],
+    });
+    const skillStore = new CompiledSkillStore(join(dataDir, "skills.json"));
+    const proposed = await skillStore.propose(synth.skill);
+    const dryRunner = new CausalDryRunner({
+      exec: async () => ({ stdout: "ext4 /dev/sda1\n", stderr: "" }),
+    });
+
+    for (const evil of vectors) {
+      const t0 = performance.now();
+
+      // 1. WorkflowRecorder.startRecording(paramsSchema)
+      const schemaRec = new WorkflowRecorder({ dataDir });
+      await expect(
+        schemaRec.startRecording({
+          name: "Bad Schema",
+          paramsSchema: { type: "object", properties: { p: { type: "string", pattern: evil } } },
+        }),
+      ).rejects.toThrow(/Unsafe regular expression/i);
+
+      // 2. WorkflowRecorder.recordStep
+      const stepRec = new WorkflowRecorder({ dataDir });
+      await stepRec.startRecording({ name: "Bad Step", requiredCapabilities: ["fs.read"] });
+      await expect(
+        stepRec.recordStep({
+          tier: "os_api",
+          tool: TOOLS.readFile,
+          args: { path: "payload.txt" },
+          expectedOutputPattern: evil,
+          capability: "fs.read",
+        }),
+      ).rejects.toThrow(/Unsafe regular expression/i);
+
+      // 3. WorkflowRecorder.fromCompiledSkill
+      const badSkill = structuredClone(synth.skill);
+      if (badSkill.steps[0]) badSkill.steps[0].expectedOutputPattern = evil;
+      expect(() => rec.fromCompiledSkill(badSkill), evil).toThrow(/Unsafe regular expression/i);
+
+      // 4. WorkflowRunner.importWorkflow
+      const maliciousWf = structuredClone(baseSpec);
+      maliciousWf.id = `evil-${vectors.indexOf(evil)}`;
+      if (maliciousWf.steps[0]) maliciousWf.steps[0].expectedOutputPattern = evil;
+      const hex = createHash("sha256")
+        .update(Buffer.from(JSON.stringify(sortJson(maliciousWf)), "utf8"))
+        .digest("hex");
+      const digestSha256 = `sha256:${hex.slice(0, 16)}-${hex.slice(16, 32)}-${hex.slice(32, 48)}-${hex.slice(48, 64)}`;
+      const exportedAt = new Date().toISOString();
+      const sigPayload = Buffer.from(
+        JSON.stringify(
+          sortJson({
+            schema: "astra.workflow.v1",
+            exportedAt,
+            workflow: maliciousWf,
+            digestSha256,
+          }),
+        ),
+        "utf8",
+      );
+      const badBundle = JSON.stringify({
+        schema: "astra.workflow.v1",
+        exportedAt,
+        workflow: maliciousWf,
+        digestSha256,
+        signerPublicKeyPem: pubPem,
+        signature: sign(null, sigPayload, privPem).toString("base64"),
+      });
+      await expect(runner.importWorkflow(badBundle)).rejects.toThrow(/Unsafe regular expression/i);
+
+      // 5. CompiledSkillStore (propose, evolveMacro, recalibrate) & dryRunValidateSkill
+      const badProposeSkill = structuredClone(badSkill);
+      badProposeSkill.id = `${badSkill.id}-evil-${vectors.indexOf(evil)}`;
+      badProposeSkill.slug = `${badSkill.slug}-evil-${vectors.indexOf(evil)}`;
+      await expect(skillStore.propose(badProposeSkill)).rejects.toThrow(/Unsafe regular expression/i);
+      await expect(
+        skillStore.evolveMacro(proposed.id, badSkill.steps, proposed.requiredCapabilities, {
+          cases: [
+            {
+              name: "evil",
+              params: { path: "payload.txt" },
+              policyContext: { workspace: wsDir, home: dir },
+              simulateStep: async () => ({ ok: true, output: "ok" }),
+            },
+          ],
+        }),
+      ).rejects.toThrow(/Unsafe regular expression/i);
+      await expect(
+        skillStore.recalibrate(proposed.id, badSkill.steps, proposed.requiredCapabilities),
+      ).rejects.toThrow(/Unsafe regular expression/i);
+      const valReport = await dryRunValidateSkill(badSkill, {
+        cases: [
+          {
+            name: "evil",
+            params: { path: "payload.txt" },
+            policyContext: { workspace: wsDir, home: dir },
+            simulateStep: async () => ({ ok: true, output: "ok" }),
+          },
+        ],
+      });
+      expect(valReport.passed).toBe(false);
+      expect(valReport.failures.join("\n")).toMatch(/Unsafe regular expression/i);
+
+      // 6. dryRunShellPipeline (output_matches & file_contains)
+      const dryRes = await dryRunner.dryRunShellPipeline({
+        targetDir: wsDir,
+        isolatedOnly: false,
+        steps: [{ title: "Emit", command: "printf 'ok'" }],
+        postConditions: [
+          { kind: "output_matches", pattern: evil },
+          { kind: "file_contains", path: "payload.txt", pattern: evil },
+        ],
+      });
+      expect(dryRes.ok).toBe(false);
+      expect(dryRes.postConditions[0]?.detail).toMatch(/Unsafe regular expression/i);
+      expect(dryRes.postConditions[1]?.detail).toMatch(/Unsafe regular expression/i);
+
+      expect(performance.now() - t0, evil).toBeLessThan(1000);
+    }
+  });
+});

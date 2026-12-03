@@ -3,26 +3,27 @@ export const MAX_SAFE_REGEX_GROUP_DEPTH = 4;
 export const MAX_SAFE_REGEX_QUANTIFIERS = 12;
 export const MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH = 3;
 
+type CharInterval = readonly [number, number];
+
 interface RegexQuantifier {
   min: number;
   max: number;
 }
 
+interface ParserFlags {
+  caseInsensitive: boolean;
+  dotAll: boolean;
+}
+
 type RegexAtom =
   | {
-      kind: "literal";
-      charValue: string;
+      kind: "charset";
+      intervals: CharInterval[];
       min: number;
       max: number;
     }
   | {
-      kind: "shorthand";
-      code: string;
-      min: number;
-      max: number;
-    }
-  | {
-      kind: "charclass" | "wildcard" | "anchor";
+      kind: "anchor";
       min: number;
       max: number;
     }
@@ -33,18 +34,171 @@ type RegexAtom =
       max: number;
     };
 
-function parseHexEscape(pattern: string, start: number, digits: number): { ch: string; next: number } | null {
+function normalizeIntervals(raw: readonly CharInterval[]): CharInterval[] {
+  const valid: Array<[number, number]> = [];
+  for (const [loRaw, hiRaw] of raw) {
+    const lo = Math.max(0, loRaw);
+    const hi = Math.min(0xffff, hiRaw);
+    if (lo <= hi) {
+      valid.push([lo, hi]);
+    }
+  }
+  if (valid.length === 0) return [];
+  valid.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const first = valid[0];
+  if (!first) return [];
+  const merged: Array<[number, number]> = [[first[0], first[1]]];
+  for (let i = 1; i < valid.length; i += 1) {
+    const cur = merged[merged.length - 1];
+    const next = valid[i];
+    if (!cur || !next) continue;
+    if (next[0] <= cur[1] + 1) {
+      if (next[1] > cur[1]) cur[1] = next[1];
+    } else {
+      merged.push([next[0], next[1]]);
+    }
+  }
+  return merged;
+}
+
+function unionIntervals(a: readonly CharInterval[], b: readonly CharInterval[]): CharInterval[] {
+  if (a.length === 0) return normalizeIntervals(b);
+  if (b.length === 0) return normalizeIntervals(a);
+  return normalizeIntervals([...a, ...b]);
+}
+
+function invertIntervals(intervals: readonly CharInterval[]): CharInterval[] {
+  const norm = normalizeIntervals(intervals);
+  const out: CharInterval[] = [];
+  let cursor = 0;
+  for (const [lo, hi] of norm) {
+    if (cursor < lo) {
+      out.push([cursor, lo - 1]);
+    }
+    cursor = hi + 1;
+  }
+  if (cursor <= 0xffff) {
+    out.push([cursor, 0xffff]);
+  }
+  return out;
+}
+
+function intervalsOverlap(a: readonly CharInterval[], b: readonly CharInterval[]): boolean {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ai = a[i];
+    const bj = b[j];
+    if (!ai || !bj) break;
+    const [alo, ahi] = ai;
+    const [blo, bhi] = bj;
+    if (ahi < blo) {
+      i += 1;
+    } else if (bhi < alo) {
+      j += 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+function intervalsEqual(a: readonly CharInterval[], b: readonly CharInterval[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (!ai || !bi || ai[0] !== bi[0] || ai[1] !== bi[1]) return false;
+  }
+  return true;
+}
+
+function expandAsciiCaseInsensitive(intervals: readonly CharInterval[]): CharInterval[] {
+  const extra: CharInterval[] = [...intervals];
+  for (const [lo, hi] of intervals) {
+    const upperLo = Math.max(lo, 65);
+    const upperHi = Math.min(hi, 90);
+    if (upperLo <= upperHi) {
+      extra.push([upperLo + 32, upperHi + 32]);
+    }
+    const lowerLo = Math.max(lo, 97);
+    const lowerHi = Math.min(hi, 122);
+    if (lowerLo <= lowerHi) {
+      extra.push([lowerLo - 32, lowerHi - 32]);
+    }
+  }
+  return normalizeIntervals(extra);
+}
+
+const ALL_INTERVALS: CharInterval[] = [[0, 0xffff]];
+const DIGIT_INTERVALS: CharInterval[] = [[48, 57]];
+const NON_DIGIT_INTERVALS: CharInterval[] = invertIntervals(DIGIT_INTERVALS);
+const WORD_INTERVALS: CharInterval[] = normalizeIntervals([
+  [48, 57],
+  [65, 90],
+  [95, 95],
+  [97, 122],
+]);
+const NON_WORD_INTERVALS: CharInterval[] = invertIntervals(WORD_INTERVALS);
+const SPACE_INTERVALS: CharInterval[] = normalizeIntervals([
+  [9, 13],
+  [32, 32],
+  [160, 160],
+  [5760, 5760],
+  [8192, 8202],
+  [8232, 8233],
+  [8239, 8239],
+  [8287, 8287],
+  [12288, 12288],
+  [65279, 65279],
+]);
+const NON_SPACE_INTERVALS: CharInterval[] = invertIntervals(SPACE_INTERVALS);
+const DOT_INTERVALS: CharInterval[] = invertIntervals([
+  [10, 10],
+  [13, 13],
+  [8232, 8233],
+]);
+
+function shorthandIntervals(code: string): CharInterval[] {
+  switch (code) {
+    case "d":
+      return DIGIT_INTERVALS;
+    case "D":
+      return NON_DIGIT_INTERVALS;
+    case "w":
+      return WORD_INTERVALS;
+    case "W":
+      return NON_WORD_INTERVALS;
+    case "s":
+      return SPACE_INTERVALS;
+    case "S":
+      return NON_SPACE_INTERVALS;
+    default:
+      return ALL_INTERVALS;
+  }
+}
+
+function parseHexEscapeCode(
+  pattern: string,
+  start: number,
+  digits: number,
+): { code: number; next: number } | null {
   const slice = pattern.slice(start, start + digits);
   if (slice.length !== digits || !/^[0-9a-fA-F]+$/.test(slice)) return null;
-  const code = Number.parseInt(slice, 16);
-  return { ch: String.fromCodePoint(code), next: start + digits };
+  return { code: Number.parseInt(slice, 16), next: start + digits };
+}
+
+function makeLiteralIntervals(code: number, flags: ParserFlags): CharInterval[] {
+  const base: CharInterval[] = [[code, code]];
+  return flags.caseInsensitive ? expandAsciiCaseInsensitive(base) : base;
 }
 
 function readEscape(
   pattern: string,
   pos: number,
+  flags: ParserFlags,
   label: string,
-): { kind: "literal"; charValue: string; next: number } | { kind: "shorthand"; code: string; next: number } | { kind: "anchor"; next: number } {
+): { kind: "charset"; intervals: CharInterval[]; next: number } | { kind: "anchor"; next: number } {
   const ch = pattern[pos];
   if (ch === undefined) {
     throw new Error(`Invalid regular expression in ${label}: trailing backslash.`);
@@ -56,78 +210,164 @@ function readEscape(
     return { kind: "anchor", next: pos + 1 };
   }
   if (ch === "d" || ch === "D" || ch === "w" || ch === "W" || ch === "s" || ch === "S") {
-    return { kind: "shorthand", code: ch, next: pos + 1 };
-  }
-  if (ch === "p" || ch === "P") {
-    if (pattern[pos + 1] === "{") {
-      const closeIdx = pattern.indexOf("}", pos + 2);
-      if (closeIdx !== -1) {
-        return { kind: "shorthand", code: ch, next: closeIdx + 1 };
-      }
-    }
-    return { kind: "shorthand", code: ch, next: pos + 1 };
+    return { kind: "charset", intervals: shorthandIntervals(ch), next: pos + 1 };
   }
   switch (ch) {
     case "n":
-      return { kind: "literal", charValue: "\n", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x0a, 0x0a]], next: pos + 1 };
     case "r":
-      return { kind: "literal", charValue: "\r", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x0d, 0x0d]], next: pos + 1 };
     case "t":
-      return { kind: "literal", charValue: "\t", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x09, 0x09]], next: pos + 1 };
     case "f":
-      return { kind: "literal", charValue: "\f", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x0c, 0x0c]], next: pos + 1 };
     case "v":
-      return { kind: "literal", charValue: "\v", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x0b, 0x0b]], next: pos + 1 };
     case "0":
-      return { kind: "literal", charValue: "\0", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x00, 0x00]], next: pos + 1 };
     case "x": {
-      const hex = parseHexEscape(pattern, pos + 1, 2);
-      if (hex) return { kind: "literal", charValue: hex.ch, next: hex.next };
-      return { kind: "literal", charValue: "x", next: pos + 1 };
+      const hex = parseHexEscapeCode(pattern, pos + 1, 2);
+      if (hex) {
+        return { kind: "charset", intervals: makeLiteralIntervals(hex.code, flags), next: hex.next };
+      }
+      return { kind: "charset", intervals: makeLiteralIntervals(0x78, flags), next: pos + 1 };
     }
     case "u": {
-      if (pattern[pos + 1] === "{") {
-        const closeIdx = pattern.indexOf("}", pos + 2);
-        if (closeIdx !== -1) {
-          const hexStr = pattern.slice(pos + 2, closeIdx);
-          if (/^[0-9a-fA-F]+$/.test(hexStr)) {
-            const code = Number.parseInt(hexStr, 16);
-            if (code <= 0x10ffff) {
-              return { kind: "literal", charValue: String.fromCodePoint(code), next: closeIdx + 1 };
-            }
-          }
-        }
+      // compileSafeRegex compiles without /u or /v flags, so only \uHHHH is a Unicode escape;
+      // \u{...} is an IdentityEscape for 'u' followed by literal/quantifier '{...}'.
+      const hex = parseHexEscapeCode(pattern, pos + 1, 4);
+      if (hex) {
+        return { kind: "charset", intervals: makeLiteralIntervals(hex.code, flags), next: hex.next };
       }
-      const hex = parseHexEscape(pattern, pos + 1, 4);
-      if (hex) return { kind: "literal", charValue: hex.ch, next: hex.next };
-      return { kind: "literal", charValue: "u", next: pos + 1 };
+      return { kind: "charset", intervals: makeLiteralIntervals(0x75, flags), next: pos + 1 };
     }
-    case "c":
-      if (pos + 1 < pattern.length) {
-        return { kind: "literal", charValue: pattern[pos + 1] ?? "c", next: pos + 2 };
+    case "c": {
+      // Annex B non-/u: \cX is a ControlEscape only when X is ASCII letter [A-Za-z].
+      // Otherwise \c matches literal '\\' + 'c', leaving pattern[pos + 1] unconsumed.
+      const ctrl = pattern[pos + 1];
+      if (ctrl !== undefined && /^[A-Za-z]$/.test(ctrl)) {
+        const code = ctrl.charCodeAt(0) % 32;
+        return { kind: "charset", intervals: [[code, code]], next: pos + 2 };
       }
-      return { kind: "literal", charValue: "c", next: pos + 1 };
+      return { kind: "charset", intervals: [[0x5c, 0x5c], [0x63, 0x63]], next: pos + 1 };
+    }
     default:
-      return { kind: "literal", charValue: ch, next: pos + 1 };
+      return {
+        kind: "charset",
+        intervals: makeLiteralIntervals(ch.charCodeAt(0), flags),
+        next: pos + 1,
+      };
   }
 }
 
-function readCharClassEnd(pattern: string, start: number): number {
+function readCharClassItem(
+  pattern: string,
+  pos: number,
+  label: string,
+):
+  | { kind: "single"; code: number; next: number }
+  | { kind: "set"; intervals: CharInterval[]; next: number } {
+  const ch = pattern[pos];
+  if (ch === undefined) {
+    throw new Error(`Invalid regular expression in ${label}: unclosed character class.`);
+  }
+  if (ch !== "\\") {
+    return { kind: "single", code: ch.charCodeAt(0), next: pos + 1 };
+  }
+  const esc = pattern[pos + 1];
+  if (esc === undefined) {
+    throw new Error(`Invalid regular expression in ${label}: trailing backslash in character class.`);
+  }
+  if (esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "s" || esc === "S") {
+    return { kind: "set", intervals: shorthandIntervals(esc), next: pos + 2 };
+  }
+  switch (esc) {
+    case "b":
+      return { kind: "single", code: 0x08, next: pos + 2 };
+    case "n":
+      return { kind: "single", code: 0x0a, next: pos + 2 };
+    case "r":
+      return { kind: "single", code: 0x0d, next: pos + 2 };
+    case "t":
+      return { kind: "single", code: 0x09, next: pos + 2 };
+    case "f":
+      return { kind: "single", code: 0x0c, next: pos + 2 };
+    case "v":
+      return { kind: "single", code: 0x0b, next: pos + 2 };
+    case "0":
+      return { kind: "single", code: 0x00, next: pos + 2 };
+    case "x": {
+      const hex = parseHexEscapeCode(pattern, pos + 2, 2);
+      if (hex) return { kind: "single", code: hex.code, next: hex.next };
+      return { kind: "single", code: 0x78, next: pos + 2 };
+    }
+    case "u": {
+      const hex = parseHexEscapeCode(pattern, pos + 2, 4);
+      if (hex) return { kind: "single", code: hex.code, next: hex.next };
+      return { kind: "single", code: 0x75, next: pos + 2 };
+    }
+    case "c": {
+      const ctrl = pattern[pos + 2];
+      if (ctrl !== undefined && /^[A-Za-z]$/.test(ctrl)) {
+        return { kind: "single", code: ctrl.charCodeAt(0) % 32, next: pos + 3 };
+      }
+      return { kind: "set", intervals: [[0x5c, 0x5c], [0x63, 0x63]], next: pos + 2 };
+    }
+    default:
+      return { kind: "single", code: esc.charCodeAt(0), next: pos + 2 };
+  }
+}
+
+function readCharClass(
+  pattern: string,
+  start: number,
+  flags: ParserFlags,
+  label: string,
+): { intervals: CharInterval[]; next: number } {
   let i = start + 1;
-  if (pattern[i] === "^") i += 1;
-  if (pattern[i] === "]") i += 1;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "]") {
-      return i + 1;
-    }
+  let negated = false;
+  if (pattern[i] === "^") {
+    negated = true;
     i += 1;
   }
-  return pattern.length;
+  const raw: CharInterval[] = [];
+  while (i < pattern.length) {
+    if (pattern[i] === "]") {
+      let intervals = normalizeIntervals(raw);
+      if (flags.caseInsensitive) {
+        intervals = expandAsciiCaseInsensitive(intervals);
+      }
+      if (negated) {
+        intervals = invertIntervals(intervals);
+      }
+      return { intervals, next: i + 1 };
+    }
+    const item = readCharClassItem(pattern, i, label);
+    if (
+      item.kind === "single" &&
+      pattern[item.next] === "-" &&
+      item.next + 1 < pattern.length &&
+      pattern[item.next + 1] !== "]"
+    ) {
+      const endItem = readCharClassItem(pattern, item.next + 1, label);
+      if (endItem.kind === "single") {
+        const lo = Math.min(item.code, endItem.code);
+        const hi = Math.max(item.code, endItem.code);
+        raw.push([lo, hi]);
+      } else {
+        raw.push([item.code, item.code], [0x2d, 0x2d], ...endItem.intervals);
+      }
+      i = endItem.next;
+    } else {
+      if (item.kind === "single") {
+        raw.push([item.code, item.code]);
+      } else {
+        raw.push(...item.intervals);
+      }
+      i = item.next;
+    }
+  }
+  throw new Error(`Invalid regular expression in ${label}: unclosed character class.`);
 }
 
 function readQuantifier(
@@ -168,6 +408,7 @@ function parseGroupBranches(
   startPos: number,
   depth: number,
   state: { quantifierCount: number },
+  flags: ParserFlags,
   label: string,
 ): { branches: RegexAtom[][]; next: number } {
   if (depth > MAX_SAFE_REGEX_GROUP_DEPTH) {
@@ -182,6 +423,9 @@ function parseGroupBranches(
   while (pos < pattern.length) {
     const ch = pattern[pos];
     if (ch === ")") {
+      if (depth === 0) {
+        throw new Error(`Invalid regular expression in ${label}: unmatched closing parenthesis.`);
+      }
       return { branches, next: pos + 1 };
     }
     if (ch === "|") {
@@ -194,6 +438,7 @@ function parseGroupBranches(
     let atom: RegexAtom;
     if (ch === "(") {
       let bodyStart = pos + 1;
+      let childFlags: ParserFlags = flags;
       if (pattern[bodyStart] === "?") {
         const afterQ = pattern.slice(bodyStart + 1);
         if (
@@ -210,43 +455,69 @@ function parseGroupBranches(
           bodyStart += 2;
         } else if (afterQ.startsWith("<")) {
           const endName = pattern.indexOf(">", bodyStart + 2);
-          if (endName !== -1) bodyStart = endName + 1;
-        } else {
-          const colonIdx = pattern.indexOf(":", bodyStart + 1);
-          if (colonIdx !== -1 && colonIdx - bodyStart <= 8) {
-            bodyStart = colonIdx + 1;
+          if (endName === -1) {
+            throw new Error(`Invalid regular expression in ${label}: unclosed named group.`);
           }
+          bodyStart = endName + 1;
+        } else {
+          const modMatch = /^([ims]*)(?:-([ims]*))?:/.exec(afterQ);
+          if (!modMatch) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: unsupported group syntax is not allowed.`,
+            );
+          }
+          const add = modMatch[1] ?? "";
+          const remove = modMatch[2] ?? "";
+          childFlags = {
+            caseInsensitive: (flags.caseInsensitive || add.includes("i")) && !remove.includes("i"),
+            dotAll: (flags.dotAll || add.includes("s")) && !remove.includes("s"),
+          };
+          bodyStart += 1 + modMatch[0].length;
         }
       }
-      const sub = parseGroupBranches(pattern, bodyStart, depth + 1, state, label);
+      const sub = parseGroupBranches(pattern, bodyStart, depth + 1, state, childFlags, label);
       pos = sub.next;
       atom = { kind: "group", branches: sub.branches, min: 1, max: 1 };
     } else if (ch === "[") {
-      pos = readCharClassEnd(pattern, pos);
-      atom = { kind: "charclass", min: 1, max: 1 };
+      const cc = readCharClass(pattern, pos, flags, label);
+      pos = cc.next;
+      atom = { kind: "charset", intervals: cc.intervals, min: 1, max: 1 };
     } else if (ch === "\\") {
-      const esc = readEscape(pattern, pos + 1, label);
+      const esc = readEscape(pattern, pos + 1, flags, label);
       pos = esc.next;
-      if (esc.kind === "literal") {
-        atom = { kind: "literal", charValue: esc.charValue, min: 1, max: 1 };
-      } else if (esc.kind === "shorthand") {
-        atom = { kind: "shorthand", code: esc.code, min: 1, max: 1 };
+      if (esc.kind === "charset") {
+        atom = { kind: "charset", intervals: esc.intervals, min: 1, max: 1 };
       } else {
         atom = { kind: "anchor", min: 1, max: 1 };
       }
     } else if (ch === ".") {
       pos += 1;
-      atom = { kind: "wildcard", min: 1, max: 1 };
+      atom = {
+        kind: "charset",
+        intervals: flags.dotAll ? ALL_INTERVALS : DOT_INTERVALS,
+        min: 1,
+        max: 1,
+      };
     } else if (ch === "^" || ch === "$") {
       pos += 1;
       atom = { kind: "anchor", min: 1, max: 1 };
     } else {
       pos += 1;
-      atom = { kind: "literal", charValue: ch ?? "", min: 1, max: 1 };
+      atom = {
+        kind: "charset",
+        intervals: makeLiteralIntervals((ch ?? "").charCodeAt(0), flags),
+        min: 1,
+        max: 1,
+      };
     }
 
     const qRes = readQuantifier(pattern, pos);
     if (qRes) {
+      if (atom.kind === "anchor" && (qRes.q.min !== 1 || qRes.q.max !== 1)) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: quantified anchors are not allowed.`,
+        );
+      }
       state.quantifierCount += 1;
       if (state.quantifierCount > MAX_SAFE_REGEX_QUANTIFIERS) {
         throw new Error(
@@ -261,6 +532,9 @@ function parseGroupBranches(
     current.push(atom);
   }
 
+  if (depth > 0) {
+    throw new Error(`Invalid regular expression in ${label}: unclosed group.`);
+  }
   return { branches, next: pos };
 }
 
@@ -278,112 +552,215 @@ function groupHasInnerQuantifier(branches: readonly RegexAtom[][]): boolean {
   return false;
 }
 
-function extractSimpleLiteralBranchPrefix(branch: readonly RegexAtom[]): string | null {
-  if (branch.length === 0) return null;
-  let firstChar: string | null = null;
+function branchCanMatchEmpty(branch: readonly RegexAtom[]): boolean {
   for (const atom of branch) {
-    if (atom.min !== 1 || atom.max !== 1) return null;
-    if (atom.kind === "literal") {
-      if (firstChar === null) firstChar = atom.charValue;
+    if (atom.min === 0 || atom.kind === "anchor") {
       continue;
     }
-    if (atom.kind === "group" && atom.branches.length === 1 && atom.branches[0]) {
-      const subPrefix = extractSimpleLiteralBranchPrefix(atom.branches[0]);
-      if (subPrefix === null) return null;
-      if (firstChar === null) firstChar = subPrefix;
-      continue;
+    if (atom.kind === "charset") {
+      return false;
     }
-    return null;
-  }
-  return firstChar;
-}
-
-function canShorthandMatchChar(code: string, ch: string): boolean {
-  switch (code) {
-    case "d":
-      return ch >= "0" && ch <= "9";
-    case "D":
-      return !(ch >= "0" && ch <= "9");
-    case "w":
-      return /[A-Za-z0-9_]/.test(ch);
-    case "W":
-      return !/[A-Za-z0-9_]/.test(ch);
-    case "s":
-      return /\s/.test(ch);
-    case "S":
-      return !/\s/.test(ch);
-    default:
-      return true;
-  }
-}
-
-function canAtomsOverlap(a: RegexAtom, b: RegexAtom): boolean {
-  if (a.kind === "literal" && b.kind === "literal") {
-    return a.charValue === b.charValue;
-  }
-  if (a.kind === "shorthand" && b.kind === "literal") {
-    return canShorthandMatchChar(a.code, b.charValue);
-  }
-  if (a.kind === "literal" && b.kind === "shorthand") {
-    return canShorthandMatchChar(b.code, a.charValue);
-  }
-  if (a.kind === "shorthand" && b.kind === "shorthand") {
-    if (a.code === b.code) return true;
-    if ((a.code === "d" && b.code === "s") || (a.code === "s" && b.code === "d")) return false;
-    if ((a.code === "w" && b.code === "s") || (a.code === "s" && b.code === "w")) return false;
-    if ((a.code === "d" && b.code === "D") || (a.code === "D" && b.code === "d")) return false;
-    if ((a.code === "w" && b.code === "W") || (a.code === "W" && b.code === "w")) return false;
-    if ((a.code === "s" && b.code === "S") || (a.code === "S" && b.code === "s")) return false;
-    return true;
+    if (atom.kind === "group") {
+      if (!atom.branches.some((b) => branchCanMatchEmpty(b))) {
+        return false;
+      }
+    }
   }
   return true;
 }
 
-function validateBranches(branches: readonly RegexAtom[][], label: string): void {
-  for (const branch of branches) {
-    let unboundedCount = 0;
-    let prevUnbounded: RegexAtom | null = null;
+function branchFirstCharIntervals(branch: readonly RegexAtom[]): CharInterval[] {
+  let result: CharInterval[] = [];
+  for (const atom of branch) {
+    if (atom.kind === "anchor" || atom.max === 0) {
+      continue;
+    }
+    if (atom.kind === "charset") {
+      result = unionIntervals(result, atom.intervals);
+      if (atom.min >= 1) {
+        return result;
+      }
+      continue;
+    }
+    if (atom.kind === "group") {
+      for (const sub of atom.branches) {
+        result = unionIntervals(result, branchFirstCharIntervals(sub));
+      }
+      if (atom.min >= 1 && !atom.branches.some((b) => branchCanMatchEmpty(b))) {
+        return result;
+      }
+      continue;
+    }
+  }
+  return result;
+}
 
+function collectGroupCharIntervals(branches: readonly RegexAtom[][]): CharInterval[] {
+  let acc: CharInterval[] = [];
+  for (const branch of branches) {
     for (const atom of branch) {
-      if (atom.kind === "group") {
-        if (atom.max > 1 && groupHasInnerQuantifier(atom.branches)) {
-          throw new Error(
-            `Unsafe regular expression in ${label}: nested quantifiers are not allowed.`,
-          );
-        }
-        if (atom.max > 1 && atom.branches.length > 1) {
-          const seenPrefixes = new Set<string>();
-          for (const alt of atom.branches) {
-            const prefix = extractSimpleLiteralBranchPrefix(alt);
-            if (prefix === null || seenPrefixes.has(prefix)) {
+      if (atom.max === 0) continue;
+      if (atom.kind === "charset") {
+        acc = unionIntervals(acc, atom.intervals);
+      } else if (atom.kind === "group") {
+        acc = unionIntervals(acc, collectGroupCharIntervals(atom.branches));
+      }
+    }
+  }
+  return acc;
+}
+
+function validateAlternations(
+  branches: readonly RegexAtom[][],
+  label: string,
+  inRepeatingAncestor: boolean,
+): void {
+  for (const branch of branches) {
+    for (const atom of branch) {
+      if (atom.kind !== "group") continue;
+      if (atom.max > 1 && groupHasInnerQuantifier(atom.branches)) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: nested quantifiers are not allowed.`,
+        );
+      }
+      const inRepeat = inRepeatingAncestor || atom.max > 1;
+      if (inRepeat && atom.branches.length > 1) {
+        const firstSets: CharInterval[][] = [];
+        for (const alt of atom.branches) {
+          if (branchCanMatchEmpty(alt)) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: ambiguous alternation inside repeating group is not allowed.`,
+            );
+          }
+          const first = branchFirstCharIntervals(alt);
+          if (first.length === 0) {
+            throw new Error(
+              `Unsafe regular expression in ${label}: ambiguous alternation inside repeating group is not allowed.`,
+            );
+          }
+          for (const prev of firstSets) {
+            if (intervalsOverlap(prev, first)) {
               throw new Error(
                 `Unsafe regular expression in ${label}: ambiguous alternation inside repeating group is not allowed.`,
               );
             }
-            seenPrefixes.add(prefix);
           }
+          firstSets.push(first);
         }
-        validateBranches(atom.branches, label);
       }
+      validateAlternations(atom.branches, label, inRepeat);
+    }
+  }
+}
 
+function addUniqueIntervalSet(target: CharInterval[][], candidate: CharInterval[]): void {
+  if (!target.some((existing) => intervalsEqual(existing, candidate))) {
+    target.push(candidate);
+  }
+}
+
+function filterActiveThroughGroupOnce(
+  branches: readonly RegexAtom[][],
+  incoming: readonly CharInterval[][],
+  label: string,
+): CharInterval[][] {
+  const out: CharInterval[][] = [];
+  for (const branch of branches) {
+    const res = analyzeSequence(branch, incoming, label);
+    for (const u of res.exitUnbounded) {
+      addUniqueIntervalSet(out, u);
+    }
+  }
+  return out;
+}
+
+function analyzeSequence(
+  atoms: readonly RegexAtom[],
+  incomingUnbounded: readonly CharInterval[][],
+  label: string,
+): { exitUnbounded: CharInterval[][]; unboundedCount: number } {
+  let activeUnbounded: CharInterval[][] = [...incomingUnbounded];
+  let unboundedCount = 0;
+
+  for (const atom of atoms) {
+    if (atom.kind === "anchor") {
+      continue;
+    }
+
+    if (atom.kind === "charset") {
       if (atom.max === Infinity) {
+        if (activeUnbounded.some((u) => intervalsOverlap(u, atom.intervals))) {
+          throw new Error(
+            `Unsafe regular expression in ${label}: overlapping unbounded quantifiers are not allowed.`,
+          );
+        }
         unboundedCount += 1;
         if (unboundedCount > MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH) {
           throw new Error(
             `Unsafe regular expression in ${label}: too many unbounded quantifiers in sequence.`,
           );
         }
-        if (prevUnbounded && canAtomsOverlap(prevUnbounded, atom)) {
-          throw new Error(
-            `Unsafe regular expression in ${label}: overlapping unbounded quantifiers are not allowed.`,
-          );
+        if (atom.min >= 1) {
+          activeUnbounded = activeUnbounded.filter((u) => intervalsOverlap(u, atom.intervals));
         }
-        prevUnbounded = atom;
-      } else if (atom.min >= 1 && atom.kind !== "anchor") {
-        prevUnbounded = null;
+        addUniqueIntervalSet(activeUnbounded, atom.intervals);
+      } else if (atom.min >= 1) {
+        activeUnbounded = activeUnbounded.filter((u) => intervalsOverlap(u, atom.intervals));
       }
+      continue;
+    }
+
+    // atom.kind === "group"
+    if (atom.max === Infinity) {
+      const groupChars = collectGroupCharIntervals(atom.branches);
+      if (activeUnbounded.some((u) => intervalsOverlap(u, groupChars))) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: overlapping unbounded quantifiers are not allowed.`,
+        );
+      }
+      unboundedCount += 1;
+      if (unboundedCount > MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: too many unbounded quantifiers in sequence.`,
+        );
+      }
+      if (atom.min >= 1) {
+        activeUnbounded = filterActiveThroughGroupOnce(atom.branches, activeUnbounded, label);
+      }
+      addUniqueIntervalSet(activeUnbounded, groupChars);
+    } else if (atom.max > 1) {
+      // groupHasInnerQuantifier guarantees 0 inner quantifiers here
+      if (atom.min >= 1) {
+        activeUnbounded = filterActiveThroughGroupOnce(atom.branches, activeUnbounded, label);
+      }
+    } else if (atom.max === 1) {
+      const nextActive: CharInterval[][] = [];
+      let maxBranchUnbounded = 0;
+      if (atom.min === 0) {
+        for (const u of activeUnbounded) {
+          addUniqueIntervalSet(nextActive, u);
+        }
+      }
+      for (const branch of atom.branches) {
+        const branchRes = analyzeSequence(branch, activeUnbounded, label);
+        if (branchRes.unboundedCount > maxBranchUnbounded) {
+          maxBranchUnbounded = branchRes.unboundedCount;
+        }
+        for (const u of branchRes.exitUnbounded) {
+          addUniqueIntervalSet(nextActive, u);
+        }
+      }
+      unboundedCount += maxBranchUnbounded;
+      if (unboundedCount > MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: too many unbounded quantifiers in sequence.`,
+        );
+      }
+      activeUnbounded = nextActive;
     }
   }
+
+  return { exitUnbounded: activeUnbounded, unboundedCount };
 }
 
 export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
@@ -405,7 +782,17 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
     );
   }
 
-  const parsed = parseGroupBranches(pattern, 0, 0, { quantifierCount: 0 }, label);
-  validateBranches(parsed.branches, label);
+  const parsed = parseGroupBranches(
+    pattern,
+    0,
+    0,
+    { quantifierCount: 0 },
+    { caseInsensitive: false, dotAll: false },
+    label,
+  );
+  validateAlternations(parsed.branches, label, false);
+  for (const branch of parsed.branches) {
+    analyzeSequence(branch, [], label);
+  }
   return compiled;
 }
