@@ -283,4 +283,43 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     expect(macUpper.allowed).toBe(false);
     expect(macUpper.mode).toBe("local-only");
   });
+
+  it("hard-locks dreaming dataKind to local-only and prevents rule removal or overwrite", () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+
+    const remoteDecision = policy.evaluate({
+      dataKinds: ["dreaming"],
+      targetProvider: "openai",
+      targetLocality: "remote-internet",
+    });
+    expect(remoteDecision.allowed).toBe(false);
+    expect(remoteDecision.mode).toBe("local-only");
+    expect(remoteDecision.matchedRuleId).toBe("default-dreaming-lock");
+
+    const lanDecision = policy.evaluate({
+      dataKinds: ["Dreaming"],
+      targetLocality: "private-lan",
+    });
+    expect(lanDecision.allowed).toBe(false);
+    expect(lanDecision.mode).toBe("local-only");
+
+    const localDecision = policy.evaluate({
+      dataKinds: ["dreaming"],
+      targetProvider: "local-llama",
+      targetLocality: "local-gguf",
+    });
+    expect(localDecision.allowed).toBe(true);
+    expect(localDecision.mode).toBe("local-only");
+
+    expect(policy.removeRule("default-dreaming-lock")).toBe(false);
+    policy.addRule({
+      id: "default-dreaming-lock",
+      priority: 1000,
+      dataKinds: ["dreaming"],
+      mode: "cloud-allowed",
+    });
+    expect(
+      policy.evaluate({ dataKinds: ["dreaming"], targetLocality: "remote-internet" }).allowed,
+    ).toBe(false);
+  });
 });

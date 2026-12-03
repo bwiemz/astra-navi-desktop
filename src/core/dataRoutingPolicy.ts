@@ -126,6 +126,13 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
     reason: "Banking and financial sites are hard-locked to local execution.",
   },
   {
+    id: "default-dreaming-lock",
+    priority: 1000,
+    dataKinds: ["dreaming"],
+    mode: "local-only",
+    reason: "Idle dreaming consolidation is strictly local-only and never runs on cloud inference.",
+  },
+  {
     id: "default-tainted-local-or-redacted",
     priority: 500,
     provenanceClasses: ["outside_tainted"],
