@@ -96,7 +96,11 @@ describe("Phase 3.4 Verifiable Anti-Cheat Safe Game Mode Boundary & Virtual-HID 
     expect(isForbiddenProcessMemoryPath("/proc/self/maps")).toBe(true);
     expect(isForbiddenProcessMemoryPath("/dev/mem")).toBe(true);
     expect(isForbiddenProcessMemoryPath("\\\\.\\PhysicalDrive0")).toBe(true);
+    expect(isForbiddenProcessMemoryPath("\\Device\\PhysicalMemory")).toBe(true);
+    expect(isForbiddenProcessMemoryPath("\\\\?\\Device\\PhysicalMemory")).toBe(true);
+    expect(isForbiddenProcessMemoryPath("/Device/PhysicalMemory")).toBe(true);
     expect(isForbiddenProcessMemoryPath("/tmp/telemetry/status.json")).toBe(false);
+    expect(isForbiddenProcessMemoryPath("/home/user/notes.txt")).toBe(false);
 
     const guard = new AntiCheatBoundaryGuard();
     guard.enterGame("VALORANT-Win64-Shipping.exe", { fullscreen: true });
@@ -847,13 +851,26 @@ describe("Phase 3.4 Read-Only Official Game Telemetry Plugin Safety (`plugins/la
     expect(fac["outsideText"]).toBe(true);
     expect((fac["metrics"] as Record<string, unknown>)["rocketsLaunched"]).toBe(12);
 
-    // Anti-cheat & security refusals: /proc memory reads, symlink escape, traversal, unapproved files, WAN hosts.
+    // Anti-cheat & security refusals: /proc memory reads, NT kernel device paths, symlink escape, traversal, unapproved files, WAN hosts.
     await expect(
       plugin.handleTool("plugin:game.official_telemetry", {
         game: "factorio",
         filePath: "/proc/1234/mem",
       }),
     ).rejects.toThrow(/memory path/i);
+    for (const ntPath of [
+      "\\Device\\PhysicalMemory",
+      "\\\\?\\Device\\PhysicalMemory",
+      "/Device/PhysicalMemory",
+      "/./PhysicalDrive0",
+    ]) {
+      await expect(
+        plugin.handleTool("plugin:game.official_telemetry", {
+          game: "factorio",
+          filePath: ntPath,
+        }),
+      ).rejects.toThrow(/memory path/i);
+    }
     await expect(
       plugin.handleTool("plugin:game.official_telemetry", {
         game: "factorio",

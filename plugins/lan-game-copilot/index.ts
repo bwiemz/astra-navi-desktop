@@ -5,7 +5,10 @@ import { isAbsolute, relative, resolve } from "node:path";
 const FORBIDDEN_MEMORY_PATH_PATTERNS: readonly RegExp[] = [
   /^\/proc\/(?:self|\d+)\/(?:mem|pagemap|maps|smaps|auxv|syscall|environ)$/i,
   /^\/dev\/(?:mem|kmem|port)$/i,
-  /^\\\\\.\\(?:physicaldrive|globalroot|device)/i,
+  /^\\\\[.?]\\(?:physicaldrive|globalroot|device)/i,
+  /^\/[.?]\/(?:physicaldrive|globalroot|device)/i,
+  /^\/+(?:\?\/)?device\/(?:physicalmemory|harddisk|ksecdd)/i,
+  /^\\+(?:\?\\)?device\\(?:physicalmemory|harddisk|ksecdd)/i,
 ];
 
 function isForbiddenProcessMemoryPath(filePath: string): boolean {
