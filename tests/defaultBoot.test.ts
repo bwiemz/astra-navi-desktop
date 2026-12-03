@@ -40,6 +40,7 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
     expect(defaults.listeners.wyoming.lanOptIn).toBe(false);
     expect(defaults.listeners.wyoming.host).toBe("127.0.0.1");
     expect(defaults.tier10.signedPlugins).toBe(false);
+    expect(defaults.tier10.nightlyHygiene).toBe(false);
     expect(defaults.wave2.enabledPlugins).toEqual([]);
     expect(defaults.connectors.files).toEqual({
       enabled: false,
@@ -159,6 +160,11 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       expect(daemon.getScreenTimeline()?.enabled).toBe(false);
       expect(daemon.getScreenTimeline()?.isActive).toBe(false);
       expect(await connMgr?.ingestAll()).toMatchObject({ ingested: 0, records: [] });
+      expect(daemon.getDreamingStatus()).toMatchObject({
+        enabled: false,
+        localOnly: true,
+        running: false,
+      });
     } finally {
       await daemon.stop();
     }
@@ -262,6 +268,11 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       expect(daemon.getScreenTimeline()?.enabled).toBe(false);
       expect(daemon.getScreenTimeline()?.isActive).toBe(false);
       expect(await connMgr?.ingestAll()).toMatchObject({ ingested: 0, records: [] });
+      expect(daemon.getDreamingStatus()).toMatchObject({
+        enabled: false,
+        localOnly: true,
+        running: false,
+      });
     } finally {
       await daemon.stop();
     }

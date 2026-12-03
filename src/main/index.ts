@@ -834,6 +834,23 @@ const settings = createSettingsController({
   onConnectorsChanged: async () => {
     await daemon?.syncConnectorsFromConfig();
   },
+  dreamingStatus: () =>
+    daemon?.getDreamingStatus() ?? {
+      enabled: config.value.tier10.nightlyHygiene === true,
+      localOnly: true,
+      running: false,
+      lastCheckedAt: null,
+      lastReport: null,
+    },
+  onDreamingChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  runDreamingNow: async () => {
+    if (!daemon) {
+      throw new Error("AstraDaemon is not running.");
+    }
+    return daemon.runDreamingNow();
+  },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
   sendToWindow,

@@ -114,6 +114,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline on | off | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra dream status | enable | disable | run [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra daemon start [--foreground] | stop | status [--json]",
@@ -749,6 +750,58 @@ export async function runCli(
       }
 
       throw new Error(`Unknown connectors subcommand: ${sub}`);
+    }
+
+    if (cmd === "dream" || cmd === "dreaming") {
+      if (sub === "status" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.status"),
+          (d) => Promise.resolve(d.getDreamingStatus()),
+        );
+        const st = result as { enabled: boolean; localOnly: boolean; running: boolean; lastCheckedAt: string | null };
+        out.write(
+          asJson
+            ? `${JSON.stringify(st, null, 2)}\n`
+            : `enabled=${st.enabled} localOnly=${st.localOnly} running=${st.running} lastCheckedAt=${st.lastCheckedAt ?? "never"}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "enable" || sub === "disable") {
+        const enabled = sub === "enable";
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.setEnabled", { enabled }),
+          (d) => d.setDreamingEnabled(enabled),
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Idle dreaming: ${enabled ? "ENABLED" : "DISABLED"} (local-only)\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "run") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.run", {}),
+          (d) => d.runDreamingNow(),
+        );
+        const report = result as { ran: boolean; reason: string; localOnly?: boolean };
+        out.write(
+          asJson
+            ? `${JSON.stringify(report, null, 2)}\n`
+            : `ran=${report.ran} localOnly=${report.localOnly ?? true} reason="${report.reason}"\n`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown dream subcommand: ${sub}`);
     }
 
     if (cmd === "workflow") {

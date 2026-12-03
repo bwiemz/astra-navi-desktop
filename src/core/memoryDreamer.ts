@@ -5,6 +5,7 @@ import {
   inferProvenanceClass,
   isActiveMemory,
   isTrustedProvenance,
+  isUntrustedOrLocalOnlyMemory,
   searchableText,
   type Memory,
   type MemoryStore,
@@ -29,9 +30,15 @@ import { unpackVector, type HerStore } from "./store.ts";
 export const DEFAULT_DREAM_MIN_IDLE_MINUTES = 15;
 export const DEFAULT_DREAM_DEDUPE_COSINE = 0.92;
 export const MAX_DREAM_GPU_TEMP_C = 72;
+export const DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT = 60;
+export const DEFAULT_DREAM_MIN_FREE_VRAM_RATIO = 0.25;
 
 export interface DreamingWindowState {
   enabled?: boolean;
+  /** Strictly local-only: dreaming MUST NEVER run on cloud/off-machine inference. */
+  localOnly?: boolean;
+  /** True when the active inference target leaves the machine; dreaming must refuse. */
+  inferenceLocalityLeavesMachine?: boolean;
   /** Must be true: dreaming runs ONLY when the user is away. */
   userAway: boolean;
   /** Must be false: dreaming NEVER runs while a game is active. */
@@ -45,6 +52,13 @@ export interface DreamingWindowState {
   onAcPower?: boolean;
   gpuTempC?: number | null;
   cpuThrottled?: boolean;
+  /** Optional GPU / VRAM yield guards. */
+  vramYielded?: boolean;
+  vramFreeBytes?: number | null;
+  vramTotalBytes?: number | null;
+  gpuBusyPercent?: number | null;
+  minFreeVramRatio?: number;
+  maxGpuBusyPercent?: number;
 }
 
 export interface DreamingGateDecision {
@@ -83,6 +97,7 @@ export interface DreamingRunDeps {
 
 export interface DreamingReport {
   ran: boolean;
+  localOnly: true;
   reason: string;
   episodeId: number | null;
   mergedGroups: DreamMergeGroup[];
@@ -104,11 +119,20 @@ export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDe
   if (state.enabled === false) {
     return { allowed: false, reason: "Deferred: idle memory dreaming is disabled." };
   }
+  if (state.inferenceLocalityLeavesMachine === true || state.localOnly === false) {
+    return {
+      allowed: false,
+      reason: "Deferred: idle dreaming is strictly local-only and never runs on cloud inference.",
+    };
+  }
   if (!state.userAway) {
     return { allowed: false, reason: "Deferred: user is currently present (not away)." };
   }
   if (state.gameActive) {
     return { allowed: false, reason: "Deferred: a game is active." };
+  }
+  if (state.vramYielded === true) {
+    return { allowed: false, reason: "Deferred: GPU VRAM is currently yielded." };
   }
   if (state.conversationActive) {
     return { allowed: false, reason: "Deferred: a conversation turn is actively running." };
@@ -127,6 +151,32 @@ export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDe
     return {
       allowed: false,
       reason: `Deferred: GPU temperature (${state.gpuTempC}°C) is at or above ${MAX_DREAM_GPU_TEMP_C}°C.`,
+    };
+  }
+  const maxGpuBusy = state.maxGpuBusyPercent ?? DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT;
+  if (
+    typeof state.gpuBusyPercent === "number" &&
+    Number.isFinite(state.gpuBusyPercent) &&
+    state.gpuBusyPercent >= maxGpuBusy
+  ) {
+    return {
+      allowed: false,
+      reason: `Deferred: GPU utilization (${state.gpuBusyPercent}%) is at or above ${maxGpuBusy}%.`,
+    };
+  }
+  const minFreeVramRatio = state.minFreeVramRatio ?? DEFAULT_DREAM_MIN_FREE_VRAM_RATIO;
+  if (
+    typeof state.vramFreeBytes === "number" &&
+    typeof state.vramTotalBytes === "number" &&
+    Number.isFinite(state.vramFreeBytes) &&
+    Number.isFinite(state.vramTotalBytes) &&
+    state.vramTotalBytes > 0 &&
+    state.vramFreeBytes / state.vramTotalBytes < minFreeVramRatio
+  ) {
+    const pct = Math.round((state.vramFreeBytes / state.vramTotalBytes) * 100);
+    return {
+      allowed: false,
+      reason: `Deferred: free GPU VRAM (${pct}%) is below dreaming VRAM yield budget (${Math.round(minFreeVramRatio * 100)}%).`,
     };
   }
   const minIdle = Math.max(0, state.minIdleMinutes ?? DEFAULT_DREAM_MIN_IDLE_MINUTES);
@@ -204,6 +254,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   if (!gate.allowed) {
     return {
       ran: false,
+      localOnly: true,
       reason: gate.reason,
       episodeId: null,
       mergedGroups: [],
@@ -289,6 +340,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         deps.recall?.drop([item.id]);
         quarantinedIds.push(item.id);
       }
+      continue;
+    }
+    if (isUntrustedOrLocalOnlyMemory(item)) {
+      skippedOutsideTaintedIds.push(item.id);
       continue;
     }
     if (!isActiveMemory(item)) continue;
@@ -536,6 +591,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
   return {
     ran: true,
+    localOnly: true,
     reason: gate.reason,
     episodeId,
     mergedGroups,

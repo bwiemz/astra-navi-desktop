@@ -23,6 +23,7 @@ import {
   type DataRoutingRule,
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
+import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
@@ -53,6 +54,11 @@ import {
   type ConnectorOptInState,
 } from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
+import {
+  MemoryDreamer,
+  type DreamingReport,
+  type DreamingWindowState,
+} from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
 import {
   describeFrom,
@@ -306,6 +312,7 @@ export interface AstraDaemonOptions {
   skipBackgroundTimers?: boolean;
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
+  dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   engineOverrides?: {
     lean: boolean;
     gameOnCard?: () => Promise<string | null>;
@@ -426,6 +433,12 @@ export class AstraDaemon {
   private ipcServer: DaemonIpcServer | null = null;
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
+  private memoryDreamer: MemoryDreamer | null = null;
+  private dreamingTimer: NodeJS.Timeout | null = null;
+  private dreamingRunning = false;
+  private lastDreamingCheckedAt: string | null = null;
+  private lastDreamingWindow: DreamingWindowState | null = null;
+  private lastTurnEndedAtMs = 0;
   private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
@@ -496,6 +509,29 @@ export class AstraDaemon {
   }
   getScreenTimeline(): ScreenTimelineConnector | null {
     return this.screenTimeline;
+  }
+  getMemoryDreamer(): MemoryDreamer | null {
+    return this.memoryDreamer;
+  }
+  isDreamingEnabled(): boolean {
+    return this.config.value.tier10.nightlyHygiene === true;
+  }
+  getDreamingStatus(): {
+    enabled: boolean;
+    localOnly: true;
+    running: boolean;
+    lastCheckedAt: string | null;
+    lastReport: DreamingReport | null;
+    lastWindow: DreamingWindowState | null;
+  } {
+    return {
+      enabled: this.isDreamingEnabled(),
+      localOnly: true,
+      running: this.dreamingRunning,
+      lastCheckedAt: this.lastDreamingCheckedAt,
+      lastReport: this.memoryDreamer?.latestReport ?? null,
+      lastWindow: this.lastDreamingWindow,
+    };
   }
   getActionLog(): ActionLog | null {
     return this.actions;
@@ -1269,7 +1305,108 @@ export class AstraDaemon {
       this.clearOffMachineSessionConsent();
     }
     this.lastEffectiveConsentTarget = nextKey;
+    this.syncDreamingTimer();
     this.uiBridge.onRouteChanged?.();
+  }
+
+  private syncDreamingTimer(): void {
+    if (this.dreamingTimer) {
+      clearInterval(this.dreamingTimer);
+      this.dreamingTimer = null;
+    }
+    if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
+    if (!this.isDreamingEnabled()) return;
+    this.dreamingTimer = setInterval(() => {
+      void this.runDreamingNow().catch(() => undefined);
+    }, 10 * 60_000);
+    this.dreamingTimer.unref();
+  }
+
+  async setDreamingEnabled(enabled: boolean): Promise<ReturnType<AstraDaemon["getDreamingStatus"]>> {
+    await this.config.update({
+      tier10: {
+        ...this.config.value.tier10,
+        nightlyHygiene: enabled,
+      },
+    });
+    this.syncDreamingTimer();
+    return this.getDreamingStatus();
+  }
+
+  async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
+    if (!this.memoryDreamer) {
+      return {
+        ran: false,
+        localOnly: true,
+        reason: "MemoryDreamer is not initialized.",
+        episodeId: null,
+        mergedGroups: [],
+        supersededIds: [],
+        invalidatedIds: [],
+        skippedOutsideTaintedIds: [],
+        quarantinedIds: [],
+        conflictsForOwner: [],
+        edgesConsolidated: 0,
+        vacuumed: false,
+      };
+    }
+    if (this.dreamingRunning) {
+      return {
+        ran: false,
+        localOnly: true,
+        reason: "Deferred: an idle dreaming pass is already running.",
+        episodeId: null,
+        mergedGroups: [],
+        supersededIds: [],
+        invalidatedIds: [],
+        skippedOutsideTaintedIds: [],
+        quarantinedIds: [],
+        conflictsForOwner: [],
+        edgesConsolidated: 0,
+        vacuumed: false,
+      };
+    }
+    this.dreamingRunning = true;
+    try {
+      const enabled = overrideWindow?.enabled ?? this.isDreamingEnabled();
+      this.lastDreamingCheckedAt = new Date().toISOString();
+      if (!enabled && !overrideWindow) {
+        const disabledWindow: DreamingWindowState = {
+          enabled: false,
+          localOnly: true,
+          inferenceLocalityLeavesMachine: false,
+          userAway: false,
+          gameActive: (this.gameWatch?.current()?.game ?? null) !== null,
+        };
+        this.lastDreamingWindow = disabledWindow;
+        return await this.memoryDreamer.dream(disabledWindow);
+      }
+      const probed = await probeDreamingWindow({
+        enabled,
+        yieldToGames: this.config.value.yieldToGames,
+        gameActive: (this.gameWatch?.current()?.game ?? null) !== null,
+        conversationActive: this.brain?.isTurnActive() ?? false,
+        lastTurnEndedAtMs: this.lastTurnEndedAtMs,
+        platformAdapter: this.platformAdapter,
+        engineFreeVramBytesFn: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+      });
+      const customProbe = this.options.dreamingProbe ? await this.options.dreamingProbe() : {};
+      const windowState: DreamingWindowState = {
+        ...probed,
+        ...customProbe,
+        ...(overrideWindow ?? {}),
+        enabled,
+        localOnly: overrideWindow?.localOnly ?? customProbe.localOnly ?? true,
+        inferenceLocalityLeavesMachine:
+          overrideWindow?.inferenceLocalityLeavesMachine ??
+          customProbe.inferenceLocalityLeavesMachine ??
+          false,
+      };
+      this.lastDreamingWindow = windowState;
+      return await this.memoryDreamer.dream(windowState);
+    } finally {
+      this.dreamingRunning = false;
+    }
   }
 
   private connectorStatesFromConfig(
@@ -1439,6 +1576,11 @@ export class AstraDaemon {
       throw error;
     }
     this.memoryStore = memory;
+    this.memoryDreamer = new MemoryDreamer({
+      memory,
+      db: store,
+      episodic: this.episodicGraph,
+    });
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
@@ -1542,6 +1684,12 @@ export class AstraDaemon {
     this.routines = new RoutineWatch(routinesFile(this.dataPath));
     await this.routines.load();
     this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
+    this.memoryDreamer = new MemoryDreamer({
+      memory,
+      db: store,
+      episodic: this.episodicGraph,
+      recall: this.recall,
+    });
     this.learner = new Learner({
       memory,
       recall: this.recall,
@@ -2066,6 +2214,7 @@ export class AstraDaemon {
     addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
+    this.syncDreamingTimer();
   }
 
   private startShipServices(workspace: string): void {
@@ -2705,6 +2854,7 @@ export class AstraDaemon {
           });
           await brain.whenIdle();
         } finally {
+          this.lastTurnEndedAtMs = Date.now();
           this.brainEventListeners.delete(listener);
         }
         if (turnError !== null) {
@@ -3082,6 +3232,21 @@ export class AstraDaemon {
         this.screenTimeline?.clear();
         return { ok: true, ramEntries: 0 };
       },
+      "dreaming.status": () => this.getDreamingStatus(),
+      "dreaming.setEnabled": async (params) => {
+        if (typeof params["enabled"] !== "boolean") {
+          throw new Error('dreaming.setEnabled requires boolean "enabled".');
+        }
+        return this.setDreamingEnabled(params["enabled"]);
+      },
+      "dreaming.run": async (params) => {
+        const rawWindow = params["window"];
+        const windowOverride =
+          typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)
+            ? (rawWindow as Partial<DreamingWindowState>)
+            : undefined;
+        return this.runDreamingNow(windowOverride);
+      },
     };
   }
 
@@ -3106,6 +3271,11 @@ export class AstraDaemon {
       clearInterval(this.watchTimer);
       this.watchTimer = null;
     }
+    if (this.dreamingTimer) {
+      clearInterval(this.dreamingTimer);
+      this.dreamingTimer = null;
+    }
+    this.memoryDreamer = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();

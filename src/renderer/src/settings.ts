@@ -13,7 +13,7 @@ import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
 import { showListeners, wireListeners } from "./settings/listeners.ts";
 import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
 import { showConnectors, wireConnectors } from "./settings/connectors.ts";
-import { refreshMemoryManager, wireMemoryManager } from "./settings/memory.ts";
+import { refreshMemoryManager, showDreamingStatus, wireMemoryManager } from "./settings/memory.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { wireTraces } from "./settings/traces.ts";
 import { showSystem, wireSystem } from "./settings/system.ts";
@@ -136,6 +136,7 @@ function show(view: SettingsView): void {
   showMcpServers(view, show);
   showListeners(view);
   showConnectors(view, show);
+  showDreamingStatus(view);
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);

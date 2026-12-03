@@ -37,6 +37,7 @@ import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
   CONNECTOR_KINDS,
   CONNECTOR_SCOPE_PROMPTS,
@@ -93,6 +94,7 @@ import type {
   ConnectorScopePrompt,
   ConnectorStatusView,
   DiskSpaceCheckView,
+  DreamingStatusView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   ListenerTargetId,
@@ -197,6 +199,9 @@ export interface SettingsIpcDeps {
   listenersStatus?(): ListenersRuntimeStatus;
   connectorManager?(): MemoryConnectorManager | null;
   onConnectorsChanged?(): Promise<void>;
+  dreamingStatus?(): DreamingStatusView;
+  onDreamingChanged?(): void;
+  runDreamingNow?(): Promise<DreamingReport>;
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
@@ -668,6 +673,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         };
       })(),
       connectors: connectorsViewNow(),
+      dreaming: deps.dreamingStatus?.() ?? {
+        enabled: config.value.tier10.nightlyHygiene === true,
+        localOnly: true,
+        running: false,
+        lastCheckedAt: null,
+        lastReport: null,
+      },
       tier10: { ...config.value.tier10 },
     };
   }
@@ -1124,6 +1136,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await attempt(async () => {
         await deps.onConnectorsChanged?.();
       });
+    }
+    if (patch.tier10?.nightlyHygiene !== undefined) {
+      deps.onDreamingChanged?.();
     }
     if (patch.startAtLogin !== undefined) {
       await setStartAtLogin(patch.startAtLogin);
@@ -2349,6 +2364,28 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
         deps.connectorManager?.()?.getScreenTimeline()?.clear();
         return { ok: true, view: settingsView() };
+      },
+    );
+    ipcMain.handle(
+      "settings:run-dreaming",
+      async (
+        event,
+      ): Promise<
+        { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!deps.runDreamingNow) {
+          return { ok: false, error: "Idle dreaming runtime is not initialized." };
+        }
+        try {
+          const report = await deps.runDreamingNow();
+          return { ok: true, report, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
       },
     );
   }

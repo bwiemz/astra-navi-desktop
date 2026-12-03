@@ -990,6 +990,21 @@
         </div>
         <p id="connectors-status" class="why" role="status" aria-live="polite"></p>
         <ul id="connectors-list" class="machines"></ul>
+        <h3>Idle dreaming (Off by default)</h3>
+        <p class="note">
+          Consolidates verified local notes while you are away using local embeddings only — never
+          cloud models. Automatically defers when a game is running, GPU VRAM is yielded, GPU
+          temperature exceeds 72°C, or the PC is on battery power.
+        </p>
+        <label class="row switch">
+          <input id="nightlyHygiene" type="checkbox" />
+          <span class="what">Enable idle memory dreaming</span>
+          <span id="dreaming-status" class="why" role="status" aria-live="polite">Off · local-only</span>
+        </label>
+        <div class="row">
+          <span class="what">Manual dreaming check</span>
+          <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
+        </div>
       </section>
 
       <section id="sec-search" class="panel advanced-only">

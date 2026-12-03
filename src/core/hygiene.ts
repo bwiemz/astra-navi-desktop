@@ -17,13 +17,23 @@ import type { HerStore } from "./store.ts";
 export const DEDUPE_COSINE_THRESHOLD = 0.92;
 export const MAX_HYGIENE_GPU_TEMP_C = 72;
 export const MIN_HYGIENE_IDLE_MINUTES = 20;
+export const DEFAULT_HYGIENE_MAX_GPU_BUSY_PERCENT = 60;
+export const DEFAULT_HYGIENE_MIN_FREE_VRAM_RATIO = 0.25;
 
 export interface HygieneWindowInput {
   enabled: boolean;
+  localOnly?: boolean;
+  inferenceLocalityLeavesMachine?: boolean;
   onAcPower: boolean;
   gpuTempC?: number | null;
   cpuThrottled?: boolean;
   gameActive: boolean;
+  vramYielded?: boolean;
+  vramFreeBytes?: number | null;
+  vramTotalBytes?: number | null;
+  gpuBusyPercent?: number | null;
+  minFreeVramRatio?: number;
+  maxGpuBusyPercent?: number;
   idleMinutes: number;
   hour: number;
 }
@@ -95,11 +105,20 @@ export function canRunHygieneWindow(input: HygieneWindowInput): {
   if (!input.enabled) {
     return { allowed: false, reason: "Nightly hygiene is disabled in Experimental options." };
   }
+  if (input.inferenceLocalityLeavesMachine === true || input.localOnly === false) {
+    return {
+      allowed: false,
+      reason: "Deferred: nightly hygiene is strictly local-only and never runs on cloud inference.",
+    };
+  }
   if (!input.onAcPower) {
     return { allowed: false, reason: "Deferred: system is on battery/UPS power." };
   }
   if (input.gameActive) {
     return { allowed: false, reason: "Deferred: a game holds the GPU." };
+  }
+  if (input.vramYielded === true) {
+    return { allowed: false, reason: "Deferred: GPU VRAM is currently yielded." };
   }
   if (input.cpuThrottled) {
     return { allowed: false, reason: "Deferred: CPU package is thermally throttled." };
@@ -112,6 +131,31 @@ export function canRunHygieneWindow(input: HygieneWindowInput): {
     return {
       allowed: false,
       reason: `Deferred: GPU temperature (${input.gpuTempC}°C) is at or above ${MAX_HYGIENE_GPU_TEMP_C}°C.`,
+    };
+  }
+  const maxGpuBusy = input.maxGpuBusyPercent ?? DEFAULT_HYGIENE_MAX_GPU_BUSY_PERCENT;
+  if (
+    typeof input.gpuBusyPercent === "number" &&
+    Number.isFinite(input.gpuBusyPercent) &&
+    input.gpuBusyPercent >= maxGpuBusy
+  ) {
+    return {
+      allowed: false,
+      reason: `Deferred: GPU utilization (${input.gpuBusyPercent}%) is at or above ${maxGpuBusy}%.`,
+    };
+  }
+  const minFreeVramRatio = input.minFreeVramRatio ?? DEFAULT_HYGIENE_MIN_FREE_VRAM_RATIO;
+  if (
+    typeof input.vramFreeBytes === "number" &&
+    typeof input.vramTotalBytes === "number" &&
+    Number.isFinite(input.vramFreeBytes) &&
+    Number.isFinite(input.vramTotalBytes) &&
+    input.vramTotalBytes > 0 &&
+    input.vramFreeBytes / input.vramTotalBytes < minFreeVramRatio
+  ) {
+    return {
+      allowed: false,
+      reason: "Deferred: free GPU VRAM is below hygiene yield budget.",
     };
   }
   if (input.idleMinutes < MIN_HYGIENE_IDLE_MINUTES) {

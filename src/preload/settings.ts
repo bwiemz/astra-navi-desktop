@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { MemoryKind } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
 import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
@@ -220,6 +221,10 @@ const bridge: SettingsBridge = {
     >,
   clearScreenTimeline: () =>
     ipcRenderer.invoke("settings:clear-screen-timeline") as Promise<{ ok: true; view: SettingsView }>,
+  runDreamingNow: () =>
+    ipcRenderer.invoke("settings:run-dreaming") as Promise<
+      { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+    >,
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

@@ -1,6 +1,7 @@
 import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
 import type {
   ConnectorConfigKey,
   ConnectorIngestResult,
@@ -170,8 +171,18 @@ export interface SettingsView {
   listeners: ListenersSettingsView;
   /** Default-off opt-in memory connectors with per-connector scope status. */
   connectors: ConnectorStatusView[];
+  /** Idle memory dreaming status (default-off, local-only, gated on AC/game/VRAM). */
+  dreaming?: DreamingStatusView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
+}
+
+export interface DreamingStatusView {
+  enabled: boolean;
+  localOnly: true;
+  running: boolean;
+  lastCheckedAt: string | null;
+  lastReport: DreamingReport | null;
 }
 
 export interface ConnectorSinglePatch {
@@ -680,6 +691,9 @@ export interface SettingsBridge {
     kind: ConnectorKind | string,
   ): Promise<{ ok: true; result: ConnectorIngestResult } | { ok: false; error: string }>;
   clearScreenTimeline(): Promise<{ ok: true; view: SettingsView }>;
+  runDreamingNow(): Promise<
+    { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+  >;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
