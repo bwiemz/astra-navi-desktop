@@ -461,4 +461,65 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
     await expect(dWrong.start()).rejects.toThrow();
     expect((await readdir(dataDir)).sort()).toEqual(["her.db", "her.db-wal"]);
   });
+
+  it("prefers open store/memory EncryptedStore over mismatched deps.encryptedStore in registerMemorySubsystem memory.export and exportMemoryBundle", async () => {
+    const root = await makeTempDir("astra-export-prec-");
+    const dataDir = join(root, "data");
+    const wsDir = join(root, "workspace");
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: wsDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "daemon-real-passphrase",
+    });
+    closers.push(() => daemon.stop());
+
+    const mismatchedEncryptedStore = new EncryptedStore({
+      dataDir,
+      passphrase: "wrong-deps-passphrase",
+    });
+
+    const { registerMemorySubsystem, exportMemoryBundle } = await import(
+      "../src/core/memoryExport.ts"
+    );
+    registerMemorySubsystem(daemon, { encryptedStore: mismatchedEncryptedStore });
+    await daemon.start();
+
+    const mem = daemon.getMemoryStore();
+    const store = daemon.getStore();
+    expect(mem).not.toBeNull();
+    expect(store).not.toBeNull();
+    if (!mem || !store) return;
+
+    await mem.save({
+      kind: "fact",
+      text: "Precedence fact encrypted with daemon real passphrase",
+      provenanceClass: "owner_direct",
+    });
+
+    const exportHandler = daemon.getRegisteredRpcHandler("memory.export");
+    expect(exportHandler).toBeDefined();
+    const rpcBundle = (await exportHandler?.(
+      { format: "jsonld" },
+      { emitEvent: () => undefined, principal: "local-user" },
+    )) as { memories?: { text?: string }[] };
+    expect(
+      rpcBundle.memories?.some((m) => m.text?.includes("Precedence fact encrypted with daemon")),
+    ).toBe(true);
+
+    const directBundle = (await exportMemoryBundle({
+      dataDir,
+      format: "jsonld",
+      store,
+      memoryStore: mem,
+      encryptedStore: mismatchedEncryptedStore,
+    })) as { memories?: { text?: string }[] };
+    expect(
+      directBundle.memories?.some((m) => m.text?.includes("Precedence fact encrypted with daemon")),
+    ).toBe(true);
+
+    await daemon.stop();
+  });
 });

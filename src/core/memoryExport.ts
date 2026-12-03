@@ -195,9 +195,9 @@ export async function exportMemoryBundle(
   const memPath = join(dataDir, "memory.json");
 
   let resolvedEncryptedStore =
-    options.encryptedStore ??
     options.store?.getEncryptedStore() ??
     options.memoryStore?.getEncryptedStore() ??
+    options.encryptedStore ??
     undefined;
   if (!resolvedEncryptedStore && detectExistingCiphertextSync(dataDir).length > 0) {
     resolvedEncryptedStore = new EncryptedStore(
@@ -608,9 +608,9 @@ export async function importMemoryBundle(
   const memPath = join(dataDir, "memory.json");
 
   let resolvedEncryptedStore =
-    options.encryptedStore ??
     options.store?.getEncryptedStore() ??
     options.memoryStore?.getEncryptedStore() ??
+    options.encryptedStore ??
     undefined;
   if (!resolvedEncryptedStore && !options.store && !options.memoryStore) {
     resolvedEncryptedStore = new EncryptedStore(
@@ -893,7 +893,11 @@ export function registerMemorySubsystem(
           memoryStore: memory,
           episodicGraph: getEpisodic(daemon, store),
           exclusionPolicy: deps.exclusionPolicy,
-          encryptedStore: deps.encryptedStore ?? store.getEncryptedStore() ?? undefined,
+          encryptedStore:
+            store.getEncryptedStore() ??
+            memory.getEncryptedStore() ??
+            deps.encryptedStore ??
+            undefined,
         });
       },
 
