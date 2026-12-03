@@ -660,10 +660,7 @@ export async function runCli(
       const stdinStream = deps.stdin ?? process.stdin;
       const canPromptConsent =
         !asJson &&
-        Boolean(
-          (stdinStream as NodeJS.ReadStream & { isTTY?: boolean }).isTTY ||
-            (deps.stdin && process.stdin.isTTY),
-        );
+        Boolean((stdinStream as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
 
       if (cmd === "run" && !messageText) {
         throw new Error("Usage: astra run <prompt>");

@@ -368,4 +368,72 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       await daemon.stop();
     }
   });
+
+  it("respects deps.stdin.isTTY === false even when process.stdin.isTTY is true", async () => {
+    const dir = await makeTempDir("astra-cli-nontty-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const sockPath = join(dir, "nontty.sock");
+    const tokenFile = join(dir, "nontty.token");
+
+    let remoteFetches = 0;
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      socketPath: sockPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+      fetchImpl: async () => {
+        remoteFetches += 1;
+        return sseReply("[[neutral]] Should not be sent.");
+      },
+    });
+    await daemon.start();
+
+    const prevDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    try {
+      await daemon.getConfigStore().update({
+        providers: {
+          ...daemon.getConfigStore().value.providers,
+          openai: {
+            enabled: true,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-cli-nontty-1234567890",
+          },
+        },
+        routing: {
+          ...daemon.getConfigStore().value.routing,
+          bindings: {
+            default: { provider: "openai", modelId: "gpt-4.1" },
+          },
+        },
+      });
+      daemon.syncRoutingAndOfflineFromConfig();
+
+      const out = captureStream();
+      const err = captureStream();
+      const nonTtyStdin = Object.assign(Readable.from([]), { isTTY: false });
+
+      const code = await runCli(["chat", "hello"], {
+        stdout: out.stream,
+        stderr: err.stream,
+        stdin: nonTtyStdin,
+        createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+      });
+
+      expect(code).toBe(1);
+      expect(remoteFetches).toBe(0);
+      expect(err.text()).toContain("Off-machine inference consent required");
+    } finally {
+      if (prevDescriptor) {
+        Object.defineProperty(process.stdin, "isTTY", prevDescriptor);
+      } else {
+        delete (process.stdin as { isTTY?: boolean }).isTTY;
+      }
+      await daemon.stop();
+    }
+  });
 });
