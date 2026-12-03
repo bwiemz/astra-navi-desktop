@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import { EncryptedStore } from "./encryptedStore.ts";
+import {
+  createEncryptedPreMigrationBackup,
+  EncryptedStore,
+  readFileNoFollow,
+} from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
@@ -889,7 +893,12 @@ export class MemoryStore {
         // Backward-compatible migration from legacy plaintext memory.json
         let legacyRaw: string;
         try {
-          legacyRaw = await readFile(this.file, "utf8");
+          const { sourceBytes } = await createEncryptedPreMigrationBackup(
+            "memory",
+            this.file,
+            this.encryptedStore,
+          );
+          legacyRaw = sourceBytes.toString("utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
             this.loaded = true;
@@ -911,8 +920,16 @@ export class MemoryStore {
         this.loaded = true;
         this.loadError = null;
         await this.persist();
-        if (this.encryptedEntryName() !== basename(this.file)) {
-          await rm(this.file, { force: true }).catch(() => undefined);
+        const verifiedBuf = await this.encryptedStore.readEncrypted(encName);
+        const verifiedParsed = FileSchema.safeParse(JSON.parse(verifiedBuf.toString("utf8")));
+        if (!verifiedParsed.success) {
+          throw new Error(
+            `Encrypted memory verification failed for ${encName}: ${verifiedParsed.error.message}`,
+          );
+        }
+        this.db?.vacuum({ strict: true });
+        if (encName !== basename(this.file)) {
+          await rm(this.file, { force: true });
         }
         return;
       } catch (error) {
@@ -925,7 +942,7 @@ export class MemoryStore {
     try {
       let raw: string;
       try {
-        raw = await readFile(this.file, "utf8");
+        raw = (await readFileNoFollow(this.file)).toString("utf8");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           this.loaded = true;

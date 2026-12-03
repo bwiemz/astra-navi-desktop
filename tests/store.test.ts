@@ -251,7 +251,7 @@ describe("her records in one database", () => {
       CREATE VIRTUAL TABLE turn_words USING fts5(words, tokenize = "unicode61 remove_diacritics 0");
       CREATE TABLE actions (id INTEGER PRIMARY KEY, at TEXT NOT NULL, tool TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL, asked INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL DEFAULT 'her');
       CREATE TABLE brought_over (what TEXT PRIMARY KEY, at TEXT NOT NULL);
-      PRAGMA user_version = 1;
+      PRAGMA user_version = ${LAYOUT_VERSION};
     `);
     for (let i = 0; i < 60; i += 1) {
       seed

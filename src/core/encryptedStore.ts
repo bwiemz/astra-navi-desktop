@@ -1,6 +1,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   createHmac,
   hkdfSync,
   randomBytes,
@@ -8,13 +9,18 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import {
   chmod,
@@ -28,7 +34,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
@@ -636,6 +642,84 @@ function validateRelativeName(name: string): string {
     throw new Error(`Unsafe encrypted store entry name "${name}".`);
   }
   return trimmed;
+}
+
+function assertNotSymlinkSync(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink target "${basename(path)}".`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+export async function readFileNoFollow(filePath: string): Promise<Buffer> {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refused symlink target "${basename(filePath)}".`);
+  }
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
+  try {
+    return await handle.readFile();
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export function readFileNoFollowSync(filePath: string): Buffer {
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refused symlink target "${basename(filePath)}".`);
+  }
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buffer): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlinkSync(targetPath);
+  const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | null = null;
+  try {
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+      0o600,
+    );
+    writeFileSync(fd, bytes);
+    closeSync(fd);
+    fd = null;
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore chmod errors on unsupported filesystems
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors during cleanup
+      }
+    }
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1388,11 +1472,25 @@ export class EncryptedStore {
     await this.writeAtomicPrivate(targetPath, encoded);
   }
 
+  /** Synchronously encrypts and atomically writes `name` inside `dataDir` with mode `0o600`. */
+  writeEncryptedSync(name: string, plaintext: Buffer | string): void {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    const envelope = this.seal(plaintext, safeName);
+    const encoded = Buffer.from(JSON.stringify(envelope, null, 2), "utf8");
+    writeAtomicPrivateFileSync(this.dataDir, targetPath, encoded);
+  }
+
   /** Reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
   async readEncrypted(name: string): Promise<Buffer> {
     const { safeName, targetPath } = this.resolveSafeTarget(name);
-    await this.assertNotSymlink(targetPath);
-    const raw = await readFile(targetPath, "utf8");
+    const raw = (await readFileNoFollow(targetPath)).toString("utf8");
+    return this.unseal(raw, safeName);
+  }
+
+  /** Synchronously reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
+  readEncryptedSync(name: string): Buffer {
+    const { safeName, targetPath } = this.resolveSafeTarget(name);
+    const raw = readFileNoFollowSync(targetPath).toString("utf8");
     return this.unseal(raw, safeName);
   }
 
@@ -1937,4 +2035,853 @@ export class EncryptedStore {
       }
     }
   }
+}
+
+const BLIND_TOKEN_RE = /^bt_[0-9a-f]{24}$/;
+
+function migrationTimestamp(): string {
+  const iso = new Date().toISOString().replace(/[:.]/g, "-");
+  return `${iso}-${randomBytes(4).toString("hex")}`;
+}
+
+function isRowFtsUnblinded(words: unknown): boolean {
+  if (typeof words !== "string") return false;
+  const trimmed = words.trim();
+  if (!trimmed) return false;
+  for (const tok of trimmed.split(/\s+/)) {
+    if (tok && !BLIND_TOKEN_RE.test(tok)) return true;
+  }
+  return false;
+}
+
+function hasUnblindedFtsRows(db: DatabaseSync, table: string, column: string): boolean {
+  const rows = db.prepare(`SELECT ${column} AS w FROM ${table}`).all() as { w?: unknown }[];
+  for (const row of rows) {
+    if (isRowFtsUnblinded(row.w)) return true;
+  }
+  return false;
+}
+
+function listDatabaseTables(db: DatabaseSync): Set<string> {
+  return new Set(
+    (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name?: unknown }[]
+    )
+      .map((row) => (typeof row.name === "string" ? row.name : ""))
+      .filter(Boolean),
+  );
+}
+
+export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
+  const tables = listDatabaseTables(db);
+
+  if (
+    tables.has("turns") &&
+    db
+      .prepare("SELECT 1 AS hit FROM turns WHERE said NOT LIKE 'enc:v1:%' OR reply NOT LIKE 'enc:v1:%' LIMIT 1")
+      .get() !== undefined
+  ) {
+    return true;
+  }
+  if (tables.has("turn_words") && hasUnblindedFtsRows(db, "turn_words", "words")) {
+    return true;
+  }
+
+  if (
+    tables.has("memory_facts") &&
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM memory_facts
+         WHERE text NOT LIKE 'enc:v1:%'
+            OR (subject != '' AND subject NOT LIKE 'enc:v1:%')
+            OR (field != '' AND field NOT LIKE 'enc:v1:%')
+            OR (value != '' AND value NOT LIKE 'enc:v1:%')
+            OR (quarantine_reason IS NOT NULL AND quarantine_reason != '' AND quarantine_reason NOT LIKE 'enc:v1:%')
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  ) {
+    return true;
+  }
+  if (tables.has("memory_words") && hasUnblindedFtsRows(db, "memory_words", "words")) {
+    return true;
+  }
+  if (
+    tables.has("memory_trigrams") &&
+    db.prepare("SELECT 1 AS hit FROM memory_trigrams LIMIT 1").get() !== undefined
+  ) {
+    return true;
+  }
+
+  if (
+    tables.has("memory_edges") &&
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM memory_edges
+         WHERE source_entity NOT LIKE 'enc:v1:%'
+            OR relation NOT LIKE 'enc:v1:%'
+            OR target_entity NOT LIKE 'enc:v1:%'
+            OR (namespace != '' AND namespace NOT LIKE 'enc:v1:%')
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  ) {
+    return true;
+  }
+
+  if (
+    tables.has("owner_rules") &&
+    db.prepare("SELECT 1 AS hit FROM owner_rules WHERE text NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
+      undefined
+  ) {
+    return true;
+  }
+
+  if (
+    tables.has("episodes") &&
+    db.prepare("SELECT 1 AS hit FROM episodes WHERE summary NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
+      undefined
+  ) {
+    return true;
+  }
+  if (
+    tables.has("episode_contexts") &&
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM episode_contexts
+         WHERE (window_title != '' AND window_title NOT LIKE 'enc:v1:%')
+            OR (file_uri != '' AND file_uri NOT LIKE 'enc:v1:%')
+            OR (calendar_event != '' AND calendar_event NOT LIKE 'enc:v1:%')
+            OR (participants_json != '' AND participants_json NOT LIKE 'enc:v1:%')
+            OR (transcript_excerpt != '' AND transcript_excerpt NOT LIKE 'enc:v1:%')
+            OR (url != '' AND url NOT LIKE 'enc:v1:%')
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  ) {
+    return true;
+  }
+  if (tables.has("episode_words") && hasUnblindedFtsRows(db, "episode_words", "words")) {
+    return true;
+  }
+
+  if (
+    tables.has("connector_items") &&
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM connector_items
+         WHERE source_uri NOT LIKE 'enc:v1:%'
+            OR (title != '' AND title NOT LIKE 'enc:v1:%')
+            OR text NOT LIKE 'enc:v1:%'
+            OR tags_json NOT LIKE 'enc:v1:%'
+            OR metadata_json NOT LIKE 'enc:v1:%'
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  ) {
+    return true;
+  }
+  if (tables.has("connector_words") && hasUnblindedFtsRows(db, "connector_words", "words")) {
+    return true;
+  }
+
+  if (
+    tables.has("screen_timeline") &&
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM screen_timeline
+         WHERE app NOT LIKE 'enc:v1:%'
+            OR (title != '' AND title NOT LIKE 'enc:v1:%')
+            OR (url != '' AND url NOT LIKE 'enc:v1:%')
+            OR (path != '' AND path NOT LIKE 'enc:v1:%')
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  ) {
+    return true;
+  }
+
+  if (
+    tables.has("actions") &&
+    db.prepare("SELECT 1 AS hit FROM actions WHERE detail NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
+      undefined
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function probeSqliteMigrationNeedSync(
+  dbPath: string,
+  layoutVersion: number,
+  enc: EncryptedStore | null,
+): { foundVersion: number; needsSchemaUpgrade: boolean; needsSealMigration: boolean } {
+  const probe = withSqliteProbeHandle(dbPath, (db) => {
+    const foundVersion = Number(db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    const needsSchemaUpgrade = foundVersion > 0 && foundVersion < layoutVersion;
+    const needsSealMigration = enc !== null && hasUnsealedDataInDatabase(db);
+    return { foundVersion, needsSchemaUpgrade, needsSealMigration };
+  });
+
+  if (!probe.ok && probe.symlinkRefused) {
+    throw probe.error;
+  }
+  if (probe.empty) {
+    return { foundVersion: 0, needsSchemaUpgrade: false, needsSealMigration: false };
+  }
+  if (!probe.ok) {
+    return { foundVersion: 0, needsSchemaUpgrade: false, needsSealMigration: false };
+  }
+  return probe.value;
+}
+
+export async function createEncryptedPreMigrationBackup(
+  tag: string,
+  sourcePath: string,
+  enc: EncryptedStore,
+): Promise<{ backupName: string; sourceBytes: Buffer }> {
+  const sourceBytes = await readFileNoFollow(sourcePath);
+  const backupName = `pre-migration.${tag}.${migrationTimestamp()}.enc`;
+  await enc.writeEncrypted(backupName, sourceBytes);
+  const verified = await enc.readEncrypted(backupName);
+  if (!verified.equals(sourceBytes)) {
+    throw new Error(`Pre-migration encrypted backup verification failed for "${backupName}".`);
+  }
+  return { backupName, sourceBytes };
+}
+
+export function createSqlitePreMigrationBackupSync(
+  dbPath: string,
+  foundVersion: number,
+  enc: EncryptedStore | null,
+): { backupPath: string } {
+  const symErr = checkSqliteSymlinkError(dbPath);
+  if (symErr) throw symErr;
+
+  const walPath = `${dbPath}-wal`;
+  let walSize = 0;
+  try {
+    const walSt = lstatSync(walPath);
+    if (walSt.isSymbolicLink()) {
+      throw new Error(`Refused symlink WAL file "${basename(walPath)}".`);
+    }
+    walSize = walSt.size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+
+  let sourceBytes: Buffer;
+  if (walSize > 0) {
+    let bakDir: string | null = null;
+    let tmpDb: DatabaseSync | null = null;
+    try {
+      bakDir = mkdtempSync(join(tmpdir(), "astra-db-bak-"));
+      chmodSync(bakDir, 0o700);
+      const tmpDbPath = join(bakDir, "her.db");
+      const tmpWalPath = `${tmpDbPath}-wal`;
+      copyFileSync(dbPath, tmpDbPath);
+      copyFileSync(walPath, tmpWalPath);
+      tmpDb = new DatabaseSync(tmpDbPath);
+      tmpDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      tmpDb.close();
+      tmpDb = null;
+      sourceBytes = readFileSync(tmpDbPath);
+    } finally {
+      if (tmpDb) {
+        try {
+          tmpDb.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      if (bakDir) {
+        try {
+          rmSync(bakDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup errors
+        }
+      }
+    }
+  } else {
+    sourceBytes = readFileNoFollowSync(dbPath);
+  }
+
+  const stamp = migrationTimestamp();
+  if (enc !== null) {
+    const backupName = `pre-migration.her-db.${stamp}.enc`;
+    enc.writeEncryptedSync(backupName, sourceBytes);
+    const verified = enc.readEncryptedSync(backupName);
+    if (!verified.equals(sourceBytes)) {
+      throw new Error(`Pre-migration encrypted backup verification failed for "${backupName}".`);
+    }
+    return { backupPath: join(enc.dataDir, backupName) };
+  }
+
+  const dir = dirname(dbPath);
+  const backupName = `${basename(dbPath)}.pre-v${foundVersion}.${stamp}.bak`;
+  const backupPath = join(dir, backupName);
+  writeAtomicPrivateFileSync(dir, backupPath, sourceBytes);
+  const expectedHash = createHash("sha256").update(sourceBytes).digest("hex");
+  const actualHash = createHash("sha256").update(readFileNoFollowSync(backupPath)).digest("hex");
+  if (actualHash !== expectedHash) {
+    throw new Error(`Pre-migration backup SHA-256 verification failed for "${backupName}".`);
+  }
+  return { backupPath };
+}
+
+function verifyAllSealedRowsInStore(store: HerStore, enc: EncryptedStore): void {
+  const unsealOrThrow = (val: string, ctx: string): void => {
+    if (!enc.isSealedField(val)) {
+      throw new Error(`Expected sealed field for "${ctx}" after migration.`);
+    }
+    enc.unsealField(val, ctx);
+  };
+
+  if (store.hasTable("turns")) {
+    for (const row of store.all<{ id: number; said: string; reply: string }>("SELECT id, said, reply FROM turns")) {
+      unsealOrThrow(row.said, "turn:said");
+      unsealOrThrow(row.reply, "turn:reply");
+    }
+  }
+
+  if (store.hasTable("memory_facts")) {
+    for (const row of store.all<{
+      id: string;
+      subject: string;
+      field: string;
+      value: string;
+      text: string;
+      quarantine_reason: string | null;
+    }>("SELECT id, subject, field, value, text, quarantine_reason FROM memory_facts")) {
+      unsealOrThrow(row.text, `fact:${row.id}:text`);
+      if (row.subject) unsealOrThrow(row.subject, `fact:${row.id}:subject`);
+      if (row.field) unsealOrThrow(row.field, `fact:${row.id}:field`);
+      if (row.value) unsealOrThrow(row.value, `fact:${row.id}:value`);
+      if (row.quarantine_reason) unsealOrThrow(row.quarantine_reason, `fact:${row.id}:quarantine_reason`);
+    }
+  }
+
+  if (store.hasTable("memory_edges")) {
+    for (const row of store.all<{
+      id: string;
+      source_entity: string;
+      relation: string;
+      target_entity: string;
+      namespace: string;
+    }>("SELECT id, source_entity, relation, target_entity, namespace FROM memory_edges")) {
+      unsealOrThrow(row.source_entity, `edge:${row.id}:source`);
+      unsealOrThrow(row.relation, `edge:${row.id}:relation`);
+      unsealOrThrow(row.target_entity, `edge:${row.id}:target`);
+      if (row.namespace) unsealOrThrow(row.namespace, `edge:${row.id}:namespace`);
+    }
+  }
+
+  if (store.hasTable("owner_rules")) {
+    for (const row of store.all<{ id: string; text: string }>("SELECT id, text FROM owner_rules")) {
+      unsealOrThrow(row.text, `owner_rule:${row.id}:text`);
+    }
+  }
+
+  if (store.hasTable("episodes")) {
+    for (const row of store.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes")) {
+      unsealOrThrow(row.summary, `ep:${row.id}:summary`);
+    }
+  }
+
+  if (store.hasTable("episode_contexts")) {
+    for (const row of store.all<{
+      episode_id: number;
+      window_title: string;
+      file_uri: string;
+      calendar_event: string;
+      participants_json: string;
+      transcript_excerpt: string;
+      url: string;
+    }>(
+      "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts",
+    )) {
+      if (row.window_title) unsealOrThrow(row.window_title, `ep:${row.episode_id}:window_title`);
+      if (row.file_uri) unsealOrThrow(row.file_uri, `ep:${row.episode_id}:file_uri`);
+      if (row.calendar_event) unsealOrThrow(row.calendar_event, `ep:${row.episode_id}:calendar_event`);
+      if (row.participants_json) unsealOrThrow(row.participants_json, `ep:${row.episode_id}:participants`);
+      if (row.transcript_excerpt) unsealOrThrow(row.transcript_excerpt, `ep:${row.episode_id}:transcript`);
+      if (row.url) unsealOrThrow(row.url, `ep:${row.episode_id}:url`);
+    }
+  }
+
+  if (store.hasTable("connector_items")) {
+    for (const row of store.all<{
+      id: string;
+      source_uri: string;
+      title: string;
+      text: string;
+      tags_json: string;
+      metadata_json: string;
+    }>("SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items")) {
+      unsealOrThrow(row.source_uri, `conn:${row.id}:source_uri`);
+      if (row.title) unsealOrThrow(row.title, `conn:${row.id}:title`);
+      unsealOrThrow(row.text, `conn:${row.id}:text`);
+      unsealOrThrow(row.tags_json, `conn:${row.id}:tags`);
+      unsealOrThrow(row.metadata_json, `conn:${row.id}:metadata`);
+    }
+  }
+
+  if (store.hasTable("screen_timeline")) {
+    for (const row of store.all<{ id: number; app: string; title: string; url: string; path: string }>(
+      "SELECT id, app, title, url, path FROM screen_timeline",
+    )) {
+      unsealOrThrow(row.app, `st:${row.id}:app`);
+      if (row.title) unsealOrThrow(row.title, `st:${row.id}:title`);
+      if (row.url) unsealOrThrow(row.url, `st:${row.id}:url`);
+      if (row.path) unsealOrThrow(row.path, `st:${row.id}:path`);
+    }
+  }
+
+  if (store.hasTable("actions")) {
+    for (const row of store.all<{ id: number; detail: string }>("SELECT id, detail FROM actions")) {
+      unsealOrThrow(row.detail, `action:${row.id}:detail`);
+    }
+  }
+}
+
+export function migrateStorePlaintextToSealedSync(
+  store: HerStore,
+  db: DatabaseSync,
+  enc: EncryptedStore,
+): boolean {
+  if (!hasUnsealedDataInDatabase(db)) {
+    return false;
+  }
+
+  const decode = (val: string, ctx: string): string =>
+    enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
+
+  store.together(() => {
+    // 1. turns + turn_words
+    if (store.hasTable("turns")) {
+      const hasTurnWords = store.hasTable("turn_words");
+      const turnWordsMap = new Map<number, string>();
+      if (hasTurnWords) {
+        for (const row of store.all<{ rowid: number; words: string }>("SELECT rowid, words FROM turn_words")) {
+          turnWordsMap.set(row.rowid, row.words);
+        }
+      }
+      for (const row of store.all<{ id: number; said: string; reply: string }>(
+        "SELECT id, said, reply FROM turns",
+      )) {
+        const saidSealed = enc.isSealedField(row.said);
+        const replySealed = enc.isSealedField(row.reply);
+        const plainSaid = saidSealed ? enc.unsealField(row.said, "turn:said") : row.said;
+        const plainReply = replySealed ? enc.unsealField(row.reply, "turn:reply") : row.reply;
+        if (!saidSealed || !replySealed) {
+          store.run(
+            "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
+            saidSealed ? row.said : enc.sealField(plainSaid, "turn:said"),
+            replySealed ? row.reply : enc.sealField(plainReply, "turn:reply"),
+            row.id,
+          );
+        }
+        if (hasTurnWords) {
+          const existingFts = turnWordsMap.get(row.id);
+          if (!saidSealed || !replySealed || isRowFtsUnblinded(existingFts)) {
+            store.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
+            const blinded = tokenize(`${plainSaid} ${plainReply}`)
+              .map((t) => enc.blindToken(t))
+              .filter(Boolean)
+              .join(" ");
+            if (blinded) {
+              store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", row.id, blinded);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. memory_facts + memory_words + memory_trigrams
+    if (store.hasTable("memory_facts")) {
+      const hasMemoryWords = store.hasTable("memory_words");
+      const memWordsMap = new Map<string, string>();
+      if (hasMemoryWords) {
+        for (const row of store.all<{ id: string; words: string }>("SELECT id, words FROM memory_words")) {
+          memWordsMap.set(row.id, row.words);
+        }
+      }
+      for (const row of store.all<{
+        id: string;
+        subject: string;
+        field: string;
+        value: string;
+        text: string;
+        quarantine_reason: string | null;
+        valid_until: string | null;
+        quarantined: number;
+        provenance_class: string;
+      }>(
+        "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
+      )) {
+        const textSealed = enc.isSealedField(row.text);
+        const subjSealed = !row.subject || enc.isSealedField(row.subject);
+        const fieldSealed = !row.field || enc.isSealedField(row.field);
+        const valSealed = !row.value || enc.isSealedField(row.value);
+        const qReasonSealed =
+          row.quarantine_reason === null ||
+          row.quarantine_reason === "" ||
+          enc.isSealedField(row.quarantine_reason);
+
+        const plainText = decode(row.text, `fact:${row.id}:text`);
+        const plainSubj = row.subject ? decode(row.subject, `fact:${row.id}:subject`) : "";
+        const plainField = row.field ? decode(row.field, `fact:${row.id}:field`) : "";
+        const plainVal = row.value ? decode(row.value, `fact:${row.id}:value`) : "";
+        const plainQReason =
+          row.quarantine_reason && row.quarantine_reason !== ""
+            ? decode(row.quarantine_reason, `fact:${row.id}:quarantine_reason`)
+            : row.quarantine_reason;
+
+        if (!textSealed || !subjSealed || !fieldSealed || !valSealed || !qReasonSealed) {
+          store.run(
+            "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
+            plainSubj ? (subjSealed ? row.subject : enc.sealField(plainSubj, `fact:${row.id}:subject`)) : "",
+            plainField ? (fieldSealed ? row.field : enc.sealField(plainField, `fact:${row.id}:field`)) : "",
+            plainVal ? (valSealed ? row.value : enc.sealField(plainVal, `fact:${row.id}:value`)) : "",
+            textSealed ? row.text : enc.sealField(plainText, `fact:${row.id}:text`),
+            plainQReason
+              ? qReasonSealed && row.quarantine_reason !== null
+                ? row.quarantine_reason
+                : enc.sealField(plainQReason, `fact:${row.id}:quarantine_reason`)
+              : plainQReason,
+            row.id,
+          );
+        }
+
+        if (hasMemoryWords) {
+          const existingFts = memWordsMap.get(row.id);
+          if (
+            !textSealed ||
+            !subjSealed ||
+            !fieldSealed ||
+            !valSealed ||
+            isRowFtsUnblinded(existingFts)
+          ) {
+            store.run("DELETE FROM memory_words WHERE id = ?", row.id);
+            const active =
+              row.valid_until === null &&
+              row.quarantined === 0 &&
+              row.provenance_class !== "outside_tainted";
+            if (active) {
+              const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");
+              const blinded = tokenize(rawText)
+                .map((t) => enc.blindToken(t))
+                .filter(Boolean)
+                .join(" ");
+              if (blinded) {
+                store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", row.id, blinded);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (store.hasTable("memory_trigrams")) {
+      store.run("DELETE FROM memory_trigrams");
+    }
+
+    // 3. memory_edges
+    if (store.hasTable("memory_edges")) {
+      for (const row of store.all<{
+        id: string;
+        source_entity: string;
+        relation: string;
+        target_entity: string;
+        namespace: string;
+      }>("SELECT id, source_entity, relation, target_entity, namespace FROM memory_edges")) {
+        const srcOk = enc.isSealedField(row.source_entity);
+        const relOk = enc.isSealedField(row.relation);
+        const tgtOk = enc.isSealedField(row.target_entity);
+        const nsOk = !row.namespace || enc.isSealedField(row.namespace);
+        if (!srcOk || !relOk || !tgtOk || !nsOk) {
+          store.run(
+            "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
+            srcOk ? row.source_entity : enc.sealField(row.source_entity, `edge:${row.id}:source`),
+            relOk ? row.relation : enc.sealField(row.relation, `edge:${row.id}:relation`),
+            tgtOk ? row.target_entity : enc.sealField(row.target_entity, `edge:${row.id}:target`),
+            row.namespace
+              ? nsOk
+                ? row.namespace
+                : enc.sealField(row.namespace, `edge:${row.id}:namespace`)
+              : "",
+            row.id,
+          );
+        }
+      }
+    }
+
+    // 4. owner_rules
+    if (store.hasTable("owner_rules")) {
+      for (const row of store.all<{ id: string; text: string }>("SELECT id, text FROM owner_rules")) {
+        if (!enc.isSealedField(row.text)) {
+          store.run(
+            "UPDATE owner_rules SET text = ? WHERE id = ?",
+            enc.sealField(row.text, `owner_rule:${row.id}:text`),
+            row.id,
+          );
+        }
+      }
+    }
+
+    // 5. episode_contexts + episodes + episode_words
+    const ctxPlainMap = new Map<
+      number,
+      {
+        windowTitle: string;
+        fileUri: string;
+        calendarEvent: string;
+        participants: string[];
+        transcriptExcerpt: string;
+        url: string;
+        wasUnsealed: boolean;
+      }
+    >();
+    if (store.hasTable("episode_contexts")) {
+      for (const row of store.all<{
+        episode_id: number;
+        window_title: string;
+        file_uri: string;
+        calendar_event: string;
+        participants_json: string;
+        transcript_excerpt: string;
+        url: string;
+      }>(
+        "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts",
+      )) {
+        const wtOk = !row.window_title || enc.isSealedField(row.window_title);
+        const fuOk = !row.file_uri || enc.isSealedField(row.file_uri);
+        const ceOk = !row.calendar_event || enc.isSealedField(row.calendar_event);
+        const pjOk = !row.participants_json || enc.isSealedField(row.participants_json);
+        const teOk = !row.transcript_excerpt || enc.isSealedField(row.transcript_excerpt);
+        const urlOk = !row.url || enc.isSealedField(row.url);
+
+        const windowTitle = row.window_title
+          ? decode(row.window_title, `ep:${row.episode_id}:window_title`)
+          : "";
+        const fileUri = row.file_uri ? decode(row.file_uri, `ep:${row.episode_id}:file_uri`) : "";
+        const calendarEvent = row.calendar_event
+          ? decode(row.calendar_event, `ep:${row.episode_id}:calendar_event`)
+          : "";
+        const participantsJson = row.participants_json
+          ? decode(row.participants_json, `ep:${row.episode_id}:participants`)
+          : "[]";
+        const transcriptExcerpt = row.transcript_excerpt
+          ? decode(row.transcript_excerpt, `ep:${row.episode_id}:transcript`)
+          : "";
+        const url = row.url ? decode(row.url, `ep:${row.episode_id}:url`) : "";
+
+        const wasUnsealed = !wtOk || !fuOk || !ceOk || !pjOk || !teOk || !urlOk;
+        if (wasUnsealed) {
+          store.run(
+            `UPDATE episode_contexts
+             SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
+                 transcript_excerpt = ?, url = ?
+             WHERE episode_id = ?`,
+            windowTitle
+              ? wtOk
+                ? row.window_title
+                : enc.sealField(windowTitle, `ep:${row.episode_id}:window_title`)
+              : "",
+            fileUri
+              ? fuOk
+                ? row.file_uri
+                : enc.sealField(fileUri, `ep:${row.episode_id}:file_uri`)
+              : "",
+            calendarEvent
+              ? ceOk
+                ? row.calendar_event
+                : enc.sealField(calendarEvent, `ep:${row.episode_id}:calendar_event`)
+              : "",
+            pjOk
+              ? row.participants_json
+              : enc.sealField(participantsJson, `ep:${row.episode_id}:participants`),
+            transcriptExcerpt
+              ? teOk
+                ? row.transcript_excerpt
+                : enc.sealField(transcriptExcerpt, `ep:${row.episode_id}:transcript`)
+              : "",
+            url ? (urlOk ? row.url : enc.sealField(url, `ep:${row.episode_id}:url`)) : "",
+            row.episode_id,
+          );
+        }
+        ctxPlainMap.set(row.episode_id, {
+          windowTitle,
+          fileUri,
+          calendarEvent,
+          participants: parseStringArrayJson(participantsJson),
+          transcriptExcerpt,
+          url,
+          wasUnsealed,
+        });
+      }
+    }
+
+    if (store.hasTable("episodes")) {
+      const hasEpWords = store.hasTable("episode_words");
+      const epWordsMap = new Map<number, string>();
+      if (hasEpWords) {
+        for (const row of store.all<{ episode_id: number; words: string }>(
+          "SELECT episode_id, words FROM episode_words",
+        )) {
+          epWordsMap.set(row.episode_id, row.words);
+        }
+      }
+      for (const ep of store.all<{ id: number; at: string; active_app: string; summary: string }>(
+        "SELECT id, at, active_app, summary FROM episodes",
+      )) {
+        const sumOk = enc.isSealedField(ep.summary);
+        const plainSummary = sumOk ? enc.unsealField(ep.summary, `ep:${ep.id}:summary`) : ep.summary;
+        if (!sumOk) {
+          store.run(
+            "UPDATE episodes SET summary = ? WHERE id = ?",
+            enc.sealField(plainSummary, `ep:${ep.id}:summary`),
+            ep.id,
+          );
+        }
+        if (hasEpWords) {
+          const ctx = ctxPlainMap.get(ep.id);
+          const existingFts = epWordsMap.get(ep.id);
+          if (!sumOk || ctx?.wasUnsealed || isRowFtsUnblinded(existingFts)) {
+            store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
+            const rawText = [
+              plainSummary,
+              ep.active_app,
+              weekdayToken(ep.at),
+              ctx?.windowTitle ?? "",
+              ctx?.fileUri ?? "",
+              ctx?.calendarEvent ?? "",
+              ...(ctx?.participants ?? []),
+              ctx?.transcriptExcerpt ?? "",
+              ctx?.url ?? "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const blinded = tokenize(rawText)
+              .map((t) => enc.blindToken(t))
+              .filter(Boolean)
+              .join(" ");
+            if (blinded) {
+              store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, blinded);
+            }
+          }
+        }
+      }
+    }
+
+    // 6. connector_items + connector_words
+    if (store.hasTable("connector_items")) {
+      const hasConnWords = store.hasTable("connector_words");
+      const connWordsMap = new Map<string, string>();
+      if (hasConnWords) {
+        for (const row of store.all<{ id: string; words: string }>(
+          "SELECT id, words FROM connector_words",
+        )) {
+          connWordsMap.set(row.id, row.words);
+        }
+      }
+      for (const item of store.all<{
+        id: string;
+        source_uri: string;
+        title: string;
+        text: string;
+        tags_json: string;
+        metadata_json: string;
+      }>("SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items")) {
+        const uriOk = enc.isSealedField(item.source_uri);
+        const titleOk = !item.title || enc.isSealedField(item.title);
+        const textOk = enc.isSealedField(item.text);
+        const tagsOk = enc.isSealedField(item.tags_json);
+        const metaOk = enc.isSealedField(item.metadata_json);
+
+        const plainUri = decode(item.source_uri, `conn:${item.id}:source_uri`);
+        const plainTitle = item.title ? decode(item.title, `conn:${item.id}:title`) : "";
+        const plainText = decode(item.text, `conn:${item.id}:text`);
+        const plainTags = decode(item.tags_json, `conn:${item.id}:tags`);
+        const plainMeta = decode(item.metadata_json, `conn:${item.id}:metadata`);
+
+        if (!uriOk || !titleOk || !textOk || !tagsOk || !metaOk) {
+          store.run(
+            `UPDATE connector_items
+             SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
+             WHERE id = ?`,
+            uriOk ? item.source_uri : enc.sealField(plainUri, `conn:${item.id}:source_uri`),
+            plainTitle
+              ? titleOk
+                ? item.title
+                : enc.sealField(plainTitle, `conn:${item.id}:title`)
+              : "",
+            textOk ? item.text : enc.sealField(plainText, `conn:${item.id}:text`),
+            tagsOk ? item.tags_json : enc.sealField(plainTags, `conn:${item.id}:tags`),
+            metaOk ? item.metadata_json : enc.sealField(plainMeta, `conn:${item.id}:metadata`),
+            item.id,
+          );
+        }
+
+        if (hasConnWords) {
+          const existingFts = connWordsMap.get(item.id);
+          if (!uriOk || !titleOk || !textOk || isRowFtsUnblinded(existingFts)) {
+            store.run("DELETE FROM connector_words WHERE id = ?", item.id);
+            const rawForIndex = `${plainTitle} ${plainText} ${plainUri}`;
+            const blinded = tokenize(rawForIndex)
+              .map((t) => enc.blindToken(t))
+              .filter(Boolean)
+              .join(" ");
+            if (blinded) {
+              store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, blinded);
+            }
+          }
+        }
+      }
+    }
+
+    // 7. screen_timeline
+    if (store.hasTable("screen_timeline")) {
+      for (const row of store.all<{ id: number; app: string; title: string; url: string; path: string }>(
+        "SELECT id, app, title, url, path FROM screen_timeline",
+      )) {
+        const appOk = enc.isSealedField(row.app);
+        const titleOk = !row.title || enc.isSealedField(row.title);
+        const urlOk = !row.url || enc.isSealedField(row.url);
+        const pathOk = !row.path || enc.isSealedField(row.path);
+        if (!appOk || !titleOk || !urlOk || !pathOk) {
+          store.run(
+            "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
+            appOk ? row.app : enc.sealField(row.app, `st:${row.id}:app`),
+            row.title ? (titleOk ? row.title : enc.sealField(row.title, `st:${row.id}:title`)) : "",
+            row.url ? (urlOk ? row.url : enc.sealField(row.url, `st:${row.id}:url`)) : "",
+            row.path ? (pathOk ? row.path : enc.sealField(row.path, `st:${row.id}:path`)) : "",
+            row.id,
+          );
+        }
+      }
+    }
+
+    // 8. actions
+    if (store.hasTable("actions")) {
+      for (const row of store.all<{ id: number; detail: string }>("SELECT id, detail FROM actions")) {
+        if (!enc.isSealedField(row.detail)) {
+          store.run(
+            "UPDATE actions SET detail = ? WHERE id = ?",
+            enc.sealField(row.detail, `action:${row.id}:detail`),
+            row.id,
+          );
+        }
+      }
+    }
+  });
+
+  if (hasUnsealedDataInDatabase(db)) {
+    throw new Error("Plaintext-to-sealed SQLite migration left unsealed rows.");
+  }
+  verifyAllSealedRowsInStore(store, enc);
+  store.vacuum({ strict: true });
+  return true;
 }

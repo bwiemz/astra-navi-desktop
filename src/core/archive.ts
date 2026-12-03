@@ -1,9 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { Embedder } from "./embedder.ts";
-import { EncryptedStore } from "./encryptedStore.ts";
+import {
+  createEncryptedPreMigrationBackup,
+  EncryptedStore,
+  readFileNoFollow,
+} from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
@@ -224,14 +228,53 @@ export class ConversationArchive {
         if (this.encryptedStore) {
           this.encryptedStore.verifyKeyAccess();
         }
-        if (!store.isOpen || store.wasBroughtOver("conversations.jsonl")) {
+        if (!store.isOpen) {
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        }
+        if (this.encryptedStore) {
+          store.migratePlaintextToSealedIfNeeded();
+          let legacyRaw: string | null = null;
+          let legacyExists = false;
+          try {
+            const { sourceBytes } = await createEncryptedPreMigrationBackup(
+              "conversations",
+              this.file,
+              this.encryptedStore,
+            );
+            legacyRaw = sourceBytes.toString("utf8");
+            legacyExists = true;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw error;
+            }
+          }
+
+          if (!store.wasBroughtOver("conversations.jsonl")) {
+            const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
+            store.together(() => {
+              for (const turn of imported) this.insertTurnInStore(store, turn);
+              store.noteBroughtOver("conversations.jsonl", new Date());
+            });
+          }
+          if (legacyExists) {
+            store.migratePlaintextToSealedIfNeeded();
+            store.vacuum({ strict: true });
+            await rm(this.file, { force: true });
+          }
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        }
+        if (store.wasBroughtOver("conversations.jsonl")) {
           this.loaded = true;
           this.loadError = null;
           return;
         }
         let raw: string | null = null;
         try {
-          raw = await readFile(this.file, "utf8");
+          raw = (await readFileNoFollow(this.file)).toString("utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[archive] could not read past conversations:", error);
@@ -245,9 +288,6 @@ export class ConversationArchive {
           for (const turn of imported) this.insertTurnInStore(store, turn);
           store.noteBroughtOver("conversations.jsonl", new Date());
         });
-        if (raw && this.encryptedStore) {
-          await rm(this.file, { force: true }).catch(() => undefined);
-        }
         this.loaded = true;
         this.loadError = null;
         return;
@@ -290,7 +330,12 @@ export class ConversationArchive {
         // Migrate legacy plaintext conversations.jsonl to encrypted conversations.enc
         let legacyRaw: string;
         try {
-          legacyRaw = await readFile(this.file, "utf8");
+          const { sourceBytes } = await createEncryptedPreMigrationBackup(
+            "conversations",
+            this.file,
+            this.encryptedStore,
+          );
+          legacyRaw = sourceBytes.toString("utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") {
             this.loaded = true;
@@ -304,8 +349,9 @@ export class ConversationArchive {
         this.loaded = true;
         this.loadError = null;
         await this.rewrite();
+        await this.encryptedStore.readEncrypted(encName);
         if (encName !== basename(this.file)) {
-          await rm(this.file, { force: true }).catch(() => undefined);
+          await rm(this.file, { force: true });
         }
         return;
       } catch (error) {
@@ -317,7 +363,7 @@ export class ConversationArchive {
 
     let raw: string;
     try {
-      raw = await readFile(this.file, "utf8");
+      raw = (await readFileNoFollow(this.file)).toString("utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn("[archive] could not read past conversations:", error);

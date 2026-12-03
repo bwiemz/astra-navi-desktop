@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  createEncryptedPreMigrationBackup,
+  readFileNoFollow,
+  type EncryptedStore,
+} from "./encryptedStore.ts";
 import { saveReplayBundle, type ReplaySnapshot } from "./replay.ts";
 import type { HerStore } from "./store.ts";
 
@@ -322,10 +326,60 @@ export class ActionLog {
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return;
-      if (!store.wasBroughtOver("actions.jsonl")) {
+      const enc = store.getEncryptedStore();
+      if (enc) {
+        store.migratePlaintextToSealedIfNeeded();
+        let legacyRaw: string | null = null;
+        let legacyExists = false;
+        try {
+          const { sourceBytes } = await createEncryptedPreMigrationBackup(
+            "actions",
+            this.file,
+            enc,
+          );
+          legacyRaw = sourceBytes.toString("utf8");
+          legacyExists = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        if (!store.wasBroughtOver("actions.jsonl")) {
+          const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
+          store.together(() => {
+            for (const entry of imported) {
+              const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
+              const id = store.run(
+                "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                entry.at,
+                entry.tool,
+                "",
+                entry.outcome,
+                entry.asked ? 1 : 0,
+                entry.by,
+                entry.seq ?? null,
+                entry.prevHash ?? null,
+                entry.entryHash ?? null,
+                entry.approvalSig ?? null,
+              );
+              store.run(
+                "UPDATE actions SET detail = ? WHERE id = ?",
+                enc.sealField(cleanDetail, `action:${id}:detail`),
+                id,
+              );
+            }
+            store.noteBroughtOver("actions.jsonl", new Date());
+          });
+        }
+        if (legacyExists) {
+          store.migratePlaintextToSealedIfNeeded();
+          store.vacuum({ strict: true });
+          await rm(this.file, { force: true });
+        }
+      } else if (!store.wasBroughtOver("actions.jsonl")) {
         let raw: string | null = null;
         try {
-          raw = await readFile(this.file, "utf8");
+          raw = (await readFileNoFollow(this.file)).toString("utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[actions] could not read the record of what she did:", error);
@@ -333,15 +387,14 @@ export class ActionLog {
           }
         }
         const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
-        const enc = store.getEncryptedStore();
         store.together(() => {
           for (const entry of imported) {
             const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
-            const id = store.run(
+            store.run(
               "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
               entry.at,
               entry.tool,
-              enc ? "" : cleanDetail,
+              cleanDetail,
               entry.outcome,
               entry.asked ? 1 : 0,
               entry.by,
@@ -350,13 +403,6 @@ export class ActionLog {
               entry.entryHash ?? null,
               entry.approvalSig ?? null,
             );
-            if (enc) {
-              store.run(
-                "UPDATE actions SET detail = ? WHERE id = ?",
-                enc.sealField(cleanDetail, `action:${id}:detail`),
-                id,
-              );
-            }
           }
           store.noteBroughtOver("actions.jsonl", new Date());
         });

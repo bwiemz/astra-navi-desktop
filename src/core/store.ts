@@ -1,7 +1,13 @@
-import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
-import { detectExistingCiphertextSync, EncryptedStore } from "./encryptedStore.ts";
+import {
+  createSqlitePreMigrationBackupSync,
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  migrateStorePlaintextToSealedSync,
+  probeSqliteMigrationNeedSync,
+} from "./encryptedStore.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 
 /**
@@ -274,6 +280,15 @@ export class HerStore {
     }
     this.encryptedStoreRef = resolvedEncryptedStore;
     this.encryptedStoreRef?.verifyKeyAccess();
+    if (onDisk && existsSync(file)) {
+      const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
+      if (probe.foundVersion > LAYOUT_VERSION) {
+        throw new StoreFromTheFuture(probe.foundVersion);
+      }
+      if (probe.needsSchemaUpgrade || probe.needsSealMigration) {
+        createSqlitePreMigrationBackupSync(file, probe.foundVersion, this.encryptedStoreRef);
+      }
+    }
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }
@@ -287,11 +302,18 @@ export class HerStore {
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
+      this.migratePlaintextToSealedIfNeeded();
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  /** Seals any remaining plaintext SQLite rows/FTS5 tables and vacuums when `EncryptedStore` is active. */
+  migratePlaintextToSealedIfNeeded(): boolean {
+    if (this.closed || !this.encryptedStoreRef) return false;
+    return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
   }
 
   private bringUpToDate(): void {
