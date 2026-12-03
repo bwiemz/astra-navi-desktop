@@ -8,6 +8,7 @@ import {
   validateMcpStdioLauncher,
 } from "./mcpClient.ts";
 import { canonical, isInside } from "./riskRules.ts";
+import { PRIVATE_KEY_HEADER_RE } from "./secrets.ts";
 
 /**
  * `agentskills.io` `SKILL.md` Progressive Loader & Built-In OWASP MCP / ClawHavoc
@@ -65,7 +66,7 @@ const SECRET_TOKEN_PATTERNS: readonly { label: string; re: RegExp }[] = [
   { label: "AWS Access Key ID (AKIA/ASIA)", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { label: "Slack API token", re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g },
   { label: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { label: "Embedded private key block", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g },
+  { label: "Embedded private key block", re: PRIVATE_KEY_HEADER_RE },
 ];
 
 const SHELL_WRAPPER_LINE_RE =

@@ -8,6 +8,7 @@ import {
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { sanitizeHandoff } from "./continuity.ts";
+import { PRIVATE_KEY_BLOCK_RE } from "./secrets.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
@@ -72,7 +73,7 @@ export function scrubSecretsForSync(text: string): string {
       /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["']?)[^\s"',}]{8,}(["']?)/gi,
       "$1[redacted-secret]$2",
     )
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted-key]");
+    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-key]");
 }
 
 /** Generates an Ed25519 node signing identity for encrypted LAN P2P sync. */

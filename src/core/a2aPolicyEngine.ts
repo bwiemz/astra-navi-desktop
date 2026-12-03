@@ -9,7 +9,7 @@ import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import { extractMemoryPathRefs, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { decodeFileUriInput, isPrivatePath, isSensitivePath, safePercentDecode } from "./riskRules.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
 
 export type A2aTrustTier = "trusted" | "household" | "colleague" | "limited" | "untrusted";
 export type A2aDisclosureMode = "free_busy_only" | "full_calendar" | "custom";
@@ -113,7 +113,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{12,}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{16,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  PRIVATE_KEY_HEADER_TEST_RE,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:password|passwd|api[_-]?key|secret[_-]?token|auth[_-]?token)\s*[:=]\s*["']?[^\s"']{6,}/i,
 ];

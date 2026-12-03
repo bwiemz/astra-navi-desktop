@@ -2,7 +2,14 @@ import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
-import { withoutSecrets } from "./secrets.ts";
+import {
+  PRIVATE_KEY_BLOCK_RE,
+  PRIVATE_KEY_END_TEST_RE,
+  PRIVATE_KEY_HEADER_RE,
+  PRIVATE_KEY_HEADER_TEST_RE,
+  PRIVATE_KEY_TRUNCATED_RE,
+  withoutSecrets,
+} from "./secrets.ts";
 
 export interface SupportBundleInput {
   appVersion: string;
@@ -368,11 +375,8 @@ function shouldRedactIdentifierLiteral(secret: string): boolean {
 /** Scrubs credentials, API keys (`AIza`, `AKIA`/`ASIA`, `sk-`, etc.), and PEM private keys without altering benign paths or recipient addresses. */
 export function scrubCredentialTokens(text: string): string {
   return withoutSecrets(text)
-    .replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-      "[redacted-private-key]",
-    )
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]")
+    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
+    .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
 }
@@ -536,21 +540,20 @@ export function redactSupportText(
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
-  collectFullSpans(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[redacted-private-key]",
-    3,
-  );
-  collectFullSpans(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted-private-key]", 3);
+  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 3);
+  collectFullSpans(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]", 3);
   collectFullSpans(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]", 3);
 
   // Pass 1 structural scrubbers (priority 2)
-  collectFullSpans(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[redacted-private-key]",
-    2,
-  );
-  collectFullSpans(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]", 2);
+  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 2);
+  collectRegexSpans(PRIVATE_KEY_TRUNCATED_RE, 2, (m) => {
+    if (PRIVATE_KEY_END_TEST_RE.test(m[0])) return null;
+    return {
+      start: m.index,
+      end: m.index + m[0].length,
+      replacement: "[redacted-private-key]",
+    };
+  });
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]", 2);
   collectFullSpans(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]", 2);
   collectFullSpans(/ssh-(?:ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{16,}(?:\s+\S+)?/g, "[redacted-ssh-key]", 2);
@@ -796,7 +799,7 @@ export function assertSupportBundleSafe(jsonText: string): void {
   if (hit) {
     throw new Error(`Unsafe support bundle: forbidden field "${hit}" present.`);
   }
-  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(jsonText)) {
+  if (PRIVATE_KEY_HEADER_TEST_RE.test(jsonText)) {
     throw new Error("Unsafe support bundle: private key material detected.");
   }
   if (

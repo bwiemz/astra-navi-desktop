@@ -6,7 +6,7 @@ import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { ProviderAdapter, ProviderResponse } from "./providers/types.ts";
 import type { Recall } from "./recall.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { PRIVATE_KEY_BLOCK_RE, withoutSecrets } from "./secrets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
 
@@ -72,10 +72,7 @@ export function scrubTextForCloud(
   homeDir: string = homedir(),
   userName?: string,
 ): string {
-  let out = raw.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[hidden-private-key]",
-  );
+  let out = raw.replace(PRIVATE_KEY_BLOCK_RE, "[hidden-private-key]");
   out = scrubCredentialTokens(out);
   out = withoutSecrets(out);
   // Mask AWS access keys, Bearer/API/Gemini/Anthropic tokens, and emails.

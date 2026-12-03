@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
+import { withoutSecrets } from "../src/core/secrets.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -9,6 +10,7 @@ import {
   collectMcpRedactionLists,
   formatSupportBundleJson,
   redactSupportText,
+  scrubCredentialTokens,
 } from "../src/core/supportBundle.ts";
 
 describe("redacted support bundle", () => {
@@ -553,5 +555,39 @@ describe("redacted support bundle", () => {
     expect(scrubbed).not.toContain("alice.owner@company.example");
     expect(scrubbed).not.toContain("MOCKSECRET");
     expect(scrubbed).not.toMatch(/\bAlice\b/i);
+  });
+
+  it("redacts and rejects PGP private key blocks while leaving PGP public key blocks untouched", () => {
+    const pgpPriv =
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGSecretKeyDataHere\n-----END PGP PRIVATE KEY BLOCK-----";
+    const pgpPub =
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBFMockPublicKeyDataHere\n-----END PGP PUBLIC KEY BLOCK-----";
+
+    const combined = `${pgpPriv}\n${pgpPub}`;
+
+    const ws = withoutSecrets(combined);
+    expect(ws).not.toContain("SecretKeyDataHere");
+    expect(ws).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(ws).toContain(pgpPub);
+
+    const sc = scrubTextForCloud(combined);
+    expect(sc).not.toContain("SecretKeyDataHere");
+    expect(sc).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(sc).toContain(pgpPub);
+
+    const sct = scrubCredentialTokens(combined);
+    expect(sct).not.toContain("SecretKeyDataHere");
+    expect(sct).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(sct).toContain(pgpPub);
+
+    const rst = redactSupportText(combined);
+    expect(rst.text).not.toContain("SecretKeyDataHere");
+    expect(rst.text).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(rst.text).toContain(pgpPub);
+
+    expect(() => assertSupportBundleSafe(JSON.stringify({ detail: pgpPriv }))).toThrow(
+      /private key material detected/i,
+    );
+    expect(() => assertSupportBundleSafe(JSON.stringify({ detail: pgpPub }))).not.toThrow();
   });
 });
