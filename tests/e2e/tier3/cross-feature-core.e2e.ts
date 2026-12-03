@@ -1004,11 +1004,23 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     });
 
     const recall = new recallMod.Recall(memory, null, store, { connectorManager: manager });
-    const hits = await recall.relevant("Offline Architecture Review Dana", {
+    const localHits = await recall.relevant("Offline emergency checklist", {
       allowLexicalFallback: true,
     });
-    expect(hits.length).toBeGreaterThan(0);
-    expect(hits.some((h) => h.memory.text.includes("Dana"))).toBe(true);
+    expect(localHits.length).toBeGreaterThan(0);
+    expect(localHits.some((h) => h.memory.text.includes("Offline emergency checklist"))).toBe(true);
+
+    // M5 F18b isolation: connector records stay out of MemoryStore auto-recall and surface via unifiedSearch/connectorHits.
+    const autoHits = await recall.relevant("Offline Architecture Review Dana", {
+      allowLexicalFallback: true,
+    });
+    expect(autoHits.some((h) => h.memory.text.includes("Dana"))).toBe(false);
+
+    const unified = await recall.unifiedSearch("Offline Architecture Review Dana", {
+      allowLexicalFallback: true,
+    });
+    expect(unified.connectorHits.length).toBeGreaterThan(0);
+    expect(unified.connectorHits.some((h) => h.text.includes("Dana"))).toBe(true);
     assertZeroAiCalls(cloudSrv);
   });
 

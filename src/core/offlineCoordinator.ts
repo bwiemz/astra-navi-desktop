@@ -57,7 +57,8 @@ export interface DeferredOutboxJob {
   attempts: number;
 }
 
-export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<boolean>;
+export type OutboxReplayResult = boolean | "skip";
+export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<OutboxReplayResult>;
 
 export interface OfflineCoordinatorOptions {
   outboxFile?: string;
@@ -331,14 +332,16 @@ export class OfflineCoordinator {
     let failed = 0;
     const remaining: DeferredOutboxJob[] = [];
     for (const job of this.outbox) {
-      let ok: boolean;
+      let outcome: OutboxReplayResult;
       try {
-        ok = await fn(job);
+        outcome = await fn(job);
       } catch {
-        ok = false;
+        outcome = false;
       }
-      if (ok) {
+      if (outcome === true) {
         replayed += 1;
+      } else if (outcome === "skip") {
+        remaining.push(job);
       } else {
         failed += 1;
         remaining.push({ ...job, attempts: job.attempts + 1 });

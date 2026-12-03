@@ -1552,7 +1552,7 @@ export class AstraDaemon {
     }
   }
 
-  private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean> {
+  private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean | "skip"> {
     if (job.kind === "remote_mcp") {
       const activeMcpServers = this.config.value.mcp.servers.filter(
         (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
@@ -1561,16 +1561,16 @@ export class AstraDaemon {
         await this.mcpHub.syncServers(activeMcpServers);
         return true;
       }
-      return false;
+      return "skip";
     }
     if (job.kind === "cloud_sync") {
       if (this.config.value.wave2.lanPeers.length === 0) {
-        return false;
+        return "skip";
       }
       const res = await this.syncWithPairedPeers();
       return res.syncedPeers > 0;
     }
-    return false;
+    return "skip";
   }
 
   private syncOfflineTimer(): void {

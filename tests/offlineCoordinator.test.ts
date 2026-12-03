@@ -312,4 +312,27 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     expect(code).toBe(0);
     expect(JSON.parse(cliOut)).toMatchObject({ autoDetect: false });
   });
+
+  it("leaves 'skip' outbox jobs queued with failed=0 and preserves attempts while counting false as failed", async () => {
+    const dir = await makeTempDir();
+    const outboxFile = join(dir, "skip-outbox.json");
+    const coord = new OfflineCoordinator({
+      outboxFile,
+      initialOnline: true,
+      onReplayJob: async (job) => {
+        if (job.kind === "web_request") return "skip";
+        if (job.kind === "remote_mcp") return false;
+        return true;
+      },
+    });
+    await coord.enqueueDeferredJob({ kind: "web_request", idempotencyKey: "skip-1", payload: {} });
+    await coord.enqueueDeferredJob({ kind: "remote_mcp", idempotencyKey: "fail-1", payload: {} });
+    await coord.enqueueDeferredJob({ kind: "cloud_sync", idempotencyKey: "ok-1", payload: {} });
+
+    const res = await coord.replayOutbox();
+    expect(res).toEqual({ replayed: 1, failed: 1, remaining: 2, skippedOffline: false });
+    const list = await coord.listOutbox();
+    expect(list.find((j) => j.idempotencyKey === "skip-1")?.attempts).toBe(0);
+    expect(list.find((j) => j.idempotencyKey === "fail-1")?.attempts).toBe(1);
+  });
 });

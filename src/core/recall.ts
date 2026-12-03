@@ -533,7 +533,9 @@ export class Recall {
     const pool = rawPool.filter(
       (m) =>
         !skip.has(m.kind) &&
-        !isUntrustedOrLocalOnlyMemory(m) &&
+        (options.includeQuarantined === true || m.quarantined !== true) &&
+        (options.includeOutsideTainted === true ||
+          !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
         !activeExclusion?.isMemoryExcluded(m),
     );
     const filteredOutCount = Math.max(0, historyPool.length - pool.length);
