@@ -108,6 +108,10 @@ const MemorySchema = z.object({
   sourceExcerpt: z.string().max(240).optional(),
   /** Optional household vault namespace isolating one family member's notes from another's. */
   namespace: z.string().optional(),
+  /** Optional access visibility tier for scoped external listener filtering. */
+  visibility: z.enum(["public", "shared", "private"]).optional(),
+  /** Optional sensitivity classification ("sensitive" blocks non-private listener scopes). */
+  sensitivity: z.enum(["normal", "sensitive"]).optional(),
   /** Optional typed-mutation subject entity (e.g. "owner", "proxmox", "workstation"). */
   subject: z.string().max(120).optional(),
   /** Optional typed-mutation attribute/field (e.g. "city", "editor", "os"). */
@@ -544,6 +548,8 @@ export interface SaveInput {
   points?: string[];
   tags?: string[];
   namespace?: string;
+  visibility?: "public" | "shared" | "private";
+  sensitivity?: "normal" | "sensitive";
   pinned?: boolean;
   source?: MemorySource;
   provenanceClass?: ProvenanceClass;
@@ -1381,6 +1387,8 @@ export class MemoryStore {
         existing.sourceExcerpt = oneLine(input.sourceExcerpt).slice(0, 240);
       }
       if (input.sourceTurnId && !existing.sourceTurnId) existing.sourceTurnId = input.sourceTurnId;
+      if (input.visibility !== undefined) existing.visibility = input.visibility;
+      if (input.sensitivity !== undefined) existing.sensitivity = input.sensitivity;
       existing.updatedAt = input.updatedAt ?? now;
       this.syncSingleMemory(existing);
       await this.persist();
@@ -1418,6 +1426,8 @@ export class MemoryStore {
       ...(cleanReason ? { reason: cleanReason } : {}),
       ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
       ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+      ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
+      ...(input.sensitivity !== undefined ? { sensitivity: input.sensitivity } : {}),
       ...(normSubject ? { subject: normSubject } : {}),
       ...(normField ? { field: normField } : {}),
       ...(cleanValue ? { value: cleanValue } : {}),
