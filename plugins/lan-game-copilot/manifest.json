@@ -9,7 +9,7 @@
   "bridges": [
     "game_telemetry"
   ],
-  "entry": "index.ts",
+  "entry": "index.mjs",
   "permissions": [
     "read_workspace",
     "read_active_window",
@@ -119,6 +119,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "2a74ee301793950aa30acaf47fea2759e6cb809eb2bef763f80cf3cb474b26ae",
+  "sha256": "838a8f885f5dbe153715c92e9c33af9edf98ee7f3d22b791b7ea9c424d883d69",
   "evalCasesCount": 8
 }

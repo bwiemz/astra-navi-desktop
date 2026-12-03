@@ -54,7 +54,8 @@ extraResources:
     to: plugins
     filter:
       - "**/manifest.json"
-      - "**/index.ts"
+      - "**/manifest.sig"
+      - "**/index.mjs"
 linux:
   target:
     - AppImage

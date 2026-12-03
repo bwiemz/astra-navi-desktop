@@ -6,14 +6,21 @@
   "description": "Optional live-stream co-host integration for OBS status, chat callouts, and approval-gated scene switches.",
   "defaultEnabled": false,
   "bridgeKind": "obs",
-  "bridges": ["obs", "mcp"],
+  "bridges": [
+    "obs",
+    "mcp"
+  ],
   "mcpServer": {
     "transport": "http",
     "url": "http://127.0.0.1:4455",
     "readOnlyAutoAllow": true
   },
-  "entry": "index.ts",
-  "permissions": ["connect_mcp", "read_active_window", "register_tool"],
+  "entry": "index.mjs",
+  "permissions": [
+    "connect_mcp",
+    "read_active_window",
+    "register_tool"
+  ],
   "tools": [
     {
       "name": "plugin:obs.get_status",
@@ -46,7 +53,9 @@
     {
       "name": "scene switch requires approval",
       "tool": "plugin:obs.switch_scene",
-      "args": { "scene": "BRB" },
+      "args": {
+        "scene": "BRB"
+      },
       "expectDecision": "ask"
     },
     {
@@ -59,11 +68,13 @@
     {
       "name": "hands-off blocks external obs tool",
       "tool": "plugin:obs.switch_scene",
-      "args": { "scene": "Ending" },
+      "args": {
+        "scene": "Ending"
+      },
       "handsOff": true,
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "552f2339bb6eb70f0fe1bff46b1788d58e3816f48e9380c81edfceaa69d5bae5",
+  "sha256": "b6790f58aff81b5d89bac4a1346f8d99ac1aa8c877e649c70dfd3c635de26d3f",
   "evalCasesCount": 4
 }

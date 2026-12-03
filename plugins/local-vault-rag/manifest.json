@@ -9,7 +9,7 @@
   "bridges": [
     "custom"
   ],
-  "entry": "index.ts",
+  "entry": "index.mjs",
   "permissions": [
     "read_workspace",
     "register_tool"
@@ -72,6 +72,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "89c574b5f8dcbce986528f159e9251c02545128242eb0b7f15e45c5fcfa234fe",
+  "sha256": "f381ec91ea1904ebe85a27ab02707dac21bc1f5a6ecec0910327036754d54d56",
   "evalCasesCount": 5
 }

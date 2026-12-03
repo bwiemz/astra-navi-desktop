@@ -9,7 +9,7 @@
   "bridges": [
     "blender"
   ],
-  "entry": "index.ts",
+  "entry": "index.mjs",
   "permissions": [
     "read_workspace",
     "write_workspace"
@@ -77,6 +77,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "3bce8b3b0669695dff2ebaf5cec368c628d7fe3a18d1e1893acbfd364d26c539",
+  "sha256": "78854062e9f4fa8ad3d24e4e9028f183c5df893d324a0f8aa989425d32901793",
   "evalCasesCount": 5
 }

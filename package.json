@@ -20,6 +20,8 @@
   "scripts": {
     "start": "env -u ELECTRON_RUN_AS_NODE electron-vite preview",
     "build": "electron-vite build",
+    "build:plugins": "node scripts/build-plugins.ts",
+    "verify:plugins": "node scripts/sign-plugins.ts --verify",
     "chat": "node scripts/chat.ts",
     "eval": "node scripts/eval.ts",
     "benchmark:catalog": "node scripts/benchmark-catalog.ts",
