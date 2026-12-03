@@ -182,13 +182,13 @@ export function renderPolicyReplayPanel(
   const skillCard = el("div", "card");
   const skillHead = el("div", "list-row-top");
   skillHead.appendChild(el("h2", "card-title", `Compiled Skills (${skills.length})`));
-  skillHead.appendChild(el("span", "badge warn", "Preview Only — Not Wired to Chat"));
+  skillHead.appendChild(el("span", "badge warn", "Ratification-Gated"));
   skillCard.appendChild(skillHead);
   skillCard.appendChild(
     el(
       "p",
       "muted",
-      "Experimental preview: automatic skill compilation and live chat tool injection are not wired into the runtime yet.",
+      "Compiled skills stay blocked while proposed or untrusted. Once explicitly ratified, active skills expose skill:<slug> tools to live chat with per-step approval.",
     ),
   );
   if (skills.length === 0) {

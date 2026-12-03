@@ -19,15 +19,15 @@ export function renderWorkbenchWave2Panel(
   const previewBanner = el("div", "card stack");
   const bannerTop = el("div", "row-between");
   bannerTop.append(
-    el("strong", undefined, "Experimental Preview — Not Connected to Live Chat Yet"),
-    el("span", "badge warn", "Preview Only"),
+    el("strong", undefined, "Linux-Only Sandboxed Plugins (Live) & M5 Previews"),
+    el("span", "badge ok", "Plugins Live on Linux"),
   );
   previewBanner.append(
     bannerTop,
     el(
       "p",
       "muted",
-      "Vault RAG indexing, LAN Peer Sync, and Wave 2 plugin toggles on this tab are staging previews. None of these give the chat model live tools yet, and LAN sync does not expose an inbound sync listener or persist node keys across restarts. For live external tools today, use Settings → External Tools (MCP).",
+      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG auto-recall and inbound LAN Peer Sync (/sync listener) remain M5 previews.",
     ),
   );
   wrap.append(previewBanner);
@@ -37,11 +37,11 @@ export function renderWorkbenchWave2Panel(
   const vaultHead = el("div", "card-header");
   const vaultTitle = el("div");
   vaultTitle.append(
-    el("h2", undefined, "Local Vault & Codebase RAG Folders (Preview Only)"),
+    el("h2", undefined, "Local Vault & Codebase RAG Folders (M5 Chat Preview)"),
     el(
       "p",
       "muted",
-      "Preview only (not wired to chat tools yet): approve and locally index Markdown, code, or PDF folders. Symlink escapes, .env, SSH keys, and broad home directories are always blocked.",
+      "M5 preview (indexed locally for memory.search RPC; not auto-injected into live chat prompts yet): approve and locally index Markdown, code, or PDF folders. Symlink escapes, .env, SSH keys, and broad home directories are always blocked.",
     ),
   );
   const reindexBtn = el("button", undefined, "Reindex All Approved");
@@ -113,11 +113,11 @@ export function renderWorkbenchWave2Panel(
   const syncHead = el("div", "card-header");
   const syncTitle = el("div");
   syncTitle.append(
-    el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (Preview Only)"),
+    el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (M5 Preview)"),
     el(
       "p",
       "muted",
-      `Preview only (no inbound /sync listener yet; node identity resets on restart) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
+      `M5 preview (no inbound /sync listener yet; node identity persists locally) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
     ),
   );
   syncHead.append(syncTitle);
@@ -206,11 +206,11 @@ export function renderWorkbenchWave2Panel(
   const pluginsHead = el("div", "card-header");
   const pluginsTitle = el("div");
   pluginsTitle.append(
-    el("h2", undefined, "Opt-In Plugins & Declared Permission Scopes (Preview Only)"),
+    el("h2", undefined, "Opt-In Signed Plugins & Declared Permission Scopes"),
     el(
       "p",
       "muted",
-      "Preview only (manifests & scopes are not wired into live chat tools yet; use Settings → External Tools (MCP) for live tools today). Every Wave 2 plugin ships defaultEnabled=false.",
+      "All bundled plugins ship defaultEnabled=false (Off by default) and require Ed25519 release signature verification plus explicit per-plugin approval. Approved plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat tools & daemon RPCs (failing closed on macOS/Windows or when bwrap is unavailable).",
     ),
   );
   pluginsHead.append(pluginsTitle);

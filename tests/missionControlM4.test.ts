@@ -753,4 +753,79 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(noRunnerRes.message).toMatch(/Task runner unavailable/i);
     expect(await agentQueue.get("q-task-no-runner")).toBeUndefined();
   });
+
+  it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
+    (globalThis as Record<string, unknown>)["document"] = {
+      createElement: (tag: string) => new FakeElement(tag),
+      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+    };
+
+    const policyReplayPath = "../src/renderer/src/mission-control/policyReplay.ts";
+    const { renderPolicyReplayPanel } = (await import(policyReplayPath)) as {
+      renderPolicyReplayPanel: (
+        container: FakeElement,
+        policyGraph: {
+          ok: boolean;
+          counts: { critical: number; warning: number; info: number };
+          nodes: unknown[];
+          edges: unknown[];
+          findings: unknown[];
+        },
+        orders: unknown[],
+        skills: unknown[],
+        turns: unknown[],
+        handlers: {
+          onVerifyPolicies: () => Promise<unknown>;
+          onCancelOrder: (id: string) => Promise<void>;
+          onSkillAction: (id: string, action: "ratify" | "revoke") => Promise<void>;
+          onRunReplay: (bundlePath?: string) => Promise<unknown>;
+        },
+      ) => void;
+    };
+
+    const root = new FakeElement("div");
+    renderPolicyReplayPanel(
+      root,
+      {
+        ok: true,
+        counts: { critical: 0, warning: 0, info: 0 },
+        nodes: [],
+        edges: [],
+        findings: [],
+      },
+      [],
+      [
+        {
+          id: "sk-1",
+          slug: "deploy-check",
+          name: "Deploy Check",
+          status: "active",
+          stepCount: 2,
+          requiredCapabilities: ["read_files"],
+        },
+      ],
+      [],
+      {
+        onVerifyPolicies: async () => ({
+          ok: true,
+          counts: { critical: 0, warning: 0, info: 0 },
+          nodes: [],
+          edges: [],
+          findings: [],
+        }),
+        onCancelOrder: async () => undefined,
+        onSkillAction: async () => undefined,
+        onRunReplay: async () => ({ ok: true, message: "ok" }),
+      },
+    );
+
+    const collectText = (el: FakeElement): string =>
+      [el.textContent, ...el.children.map((c) => collectText(c))].join("\n");
+    const text = collectText(root);
+    expect(text).toContain("Compiled Skills (1)");
+    expect(text).toContain("Ratification-Gated");
+    expect(text).toContain("skill:<slug>");
+    expect(text).not.toContain("Preview Only — Not Wired to Chat");
+    expect(text).not.toContain("not wired into the runtime yet");
+  });
 });

@@ -1,13 +1,15 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConfigStore } from "../src/core/config.ts";
+import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
+import { TraceKeeper } from "../src/core/trace.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -85,6 +87,7 @@ function buildCompressedFlatePdfBuffer(lines: readonly string[]): Buffer {
 
 afterEach(async () => {
   ipcHandlers.clear();
+  delete (globalThis as Record<string, unknown>)["document"];
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -447,5 +450,328 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(revokeRes.ok).toBe(true);
     expect(cfgOk.value.wave2.enabledPlugins).toEqual([]);
     expect(changedCalls).toBe(2);
+  });
+
+  it("syncs tier10.signedPlugins and AstraDaemon plugin registration when wave2:plugin-toggle enables or studio:policy-set-flag toggles signedPlugins", async () => {
+    const dir = await makeTempDir();
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      pluginSandboxOptions: {
+        platform: "linux",
+        probeBwrap: async () => true,
+      },
+    });
+    await daemon.start();
+    try {
+      const cfg = daemon.getConfigStore();
+      const { buildWave2Snapshot, createWave2Ipc } = await import("../src/main/wave2Ipc.ts");
+      const { createStudioToolsIpc } = await import("../src/main/studioToolsIpc.ts");
+
+      const authSender = { id: 105 };
+      const authEvent = { sender: authSender };
+      const onPluginsChanged = async () => {
+        await daemon.syncPluginsFromConfig();
+      };
+
+      createWave2Ipc({
+        config: cfg,
+        workspaceDir: dir,
+        pluginsDir: join(process.cwd(), "plugins"),
+        platform: "linux",
+        probeBwrap: async () => true,
+        onPluginsChanged,
+        isAuthorizedSender: (ev) => ev.sender === authSender,
+      }).registerIpc();
+
+      createStudioToolsIpc({
+        appOrigin: "astranavi://app",
+        config: cfg,
+        memoryStore: () => daemon.getMemoryStore(),
+        orders: () => daemon.getStandingOrders(),
+        skills: () => daemon.getCompiledSkills(),
+        traces: new TraceKeeper(5),
+        onPluginsChanged,
+        isAuthorizedSender: (ev) => ev.sender === authSender,
+      }).registerIpc();
+
+      const toggleHandler = ipcHandlers.get("wave2:plugin-toggle");
+      const flagHandler = ipcHandlers.get("studio:policy-set-flag");
+      if (!toggleHandler || !flagHandler) {
+        throw new Error("Missing wave2:plugin-toggle or studio:policy-set-flag");
+      }
+
+      // Even if wave2.enabledPlugins contains an ID while tier10.signedPlugins=false,
+      // buildWave2Snapshot must report enabled:false & approved:false (matching AstraDaemon.listPlugins).
+      await cfg.update({
+        tier10: { ...cfg.value.tier10, signedPlugins: false },
+        wave2: { ...cfg.value.wave2, enabledPlugins: ["obs-cohost"] },
+      });
+      const disabledSnap = await buildWave2Snapshot({
+        config: cfg,
+        workspaceDir: dir,
+        pluginsDir: join(process.cwd(), "plugins"),
+        platform: "linux",
+        probeBwrap: async () => true,
+      });
+      const disabledObs = disabledSnap.plugins.find((p) => p.id === "obs-cohost");
+      expect(disabledObs?.enabled).toBe(false);
+      expect(disabledObs?.approved).toBe(false);
+      expect(disabledObs?.signedPluginsEnabled).toBe(false);
+      expect(disabledObs?.verificationError).toMatch(/signedPlugins/i);
+
+      // Reset and enable via wave2:plugin-toggle from default off state
+      await cfg.update({
+        tier10: { ...cfg.value.tier10, signedPlugins: false },
+        wave2: { ...cfg.value.wave2, enabledPlugins: [] },
+      });
+      const toggleOnRes = (await toggleHandler(authEvent, "obs-cohost", true)) as { ok: boolean };
+      expect(toggleOnRes.ok).toBe(true);
+      expect(cfg.value.tier10.signedPlugins).toBe(true);
+      expect(cfg.value.wave2.enabledPlugins).toEqual(["obs-cohost"]);
+      expect(daemon.getPluginRegistry()?.enabled).toBe(true);
+      expect(daemon.getPluginRegistry()?.isPluginApproved("obs-cohost")).toBe(true);
+      expect(daemon.getPluginExecutors().has("plugin:obs.highlight_chat")).toBe(true);
+
+      // Toggling signedPlugins off in Policy Composer immediately disables daemon plugins + snapshot
+      const flagOffRes = (await flagHandler(authEvent, "signedPlugins", false)) as { ok: boolean };
+      expect(flagOffRes.ok).toBe(true);
+      expect(cfg.value.tier10.signedPlugins).toBe(false);
+      expect(daemon.getPluginRegistry()?.enabled).toBe(false);
+      expect(daemon.getPluginExecutors().size).toBe(0);
+
+      const postFlagOffSnap = await buildWave2Snapshot({
+        config: cfg,
+        workspaceDir: dir,
+        pluginsDir: join(process.cwd(), "plugins"),
+        platform: "linux",
+        probeBwrap: async () => true,
+      });
+      const postFlagOffObs = postFlagOffSnap.plugins.find((p) => p.id === "obs-cohost");
+      expect(postFlagOffObs?.enabled).toBe(false);
+      expect(postFlagOffObs?.approved).toBe(false);
+      expect(postFlagOffObs?.verificationError).toMatch(/signedPlugins/i);
+
+      // Re-enabling via wave2:plugin-toggle turns signedPlugins back on, and revoking preserves signedPlugins
+      expect(((await toggleHandler(authEvent, "obs-cohost", true)) as { ok: boolean }).ok).toBe(true);
+      expect(cfg.value.tier10.signedPlugins).toBe(true);
+      expect(daemon.getPluginRegistry()?.isPluginApproved("obs-cohost")).toBe(true);
+
+      expect(((await toggleHandler(authEvent, "obs-cohost", false)) as { ok: boolean }).ok).toBe(true);
+      expect(cfg.value.wave2.enabledPlugins).toEqual([]);
+      expect(cfg.value.tier10.signedPlugins).toBe(true);
+      expect(daemon.getPluginRegistry()?.isPluginApproved("obs-cohost")).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("accepts dotted and underscored plugin IDs in ConfigSchema wave2.enabledPlugins across ConfigStore.load() round-trip", async () => {
+    const dir = await makeTempDir();
+    const valid = ConfigSchema.safeParse({
+      wave2: { enabledPlugins: ["com.astra.unit_plugin-1", "obs-cohost"] },
+    });
+    expect(valid.success).toBe(true);
+    expect(ConfigSchema.safeParse({ wave2: { enabledPlugins: ["../escape"] } }).success).toBe(false);
+    expect(ConfigSchema.safeParse({ wave2: { enabledPlugins: ["BadUpper"] } }).success).toBe(false);
+
+    const cfgPath = join(dir, "config.json");
+    const store1 = new ConfigStore(cfgPath);
+    await store1.load();
+    await store1.update({
+      wave2: { ...store1.value.wave2, enabledPlugins: ["com.astra.unit_plugin-1"] },
+    });
+
+    const store2 = new ConfigStore(cfgPath);
+    const reloaded = await store2.load();
+    expect(reloaded.wave2.enabledPlugins).toEqual(["com.astra.unit_plugin-1"]);
+  });
+
+  it("renders Workbench Wave 2 panel with honest Linux-only bwrap plugin copy, M5 previews, and disabled states (F16d)", async () => {
+    class FakeDomElement {
+      readonly tagName: string;
+      className = "";
+      textContent = "";
+      dataset: Record<string, string> = {};
+      children: FakeDomElement[] = [];
+      listeners = new Map<string, ((ev: unknown) => void)[]>();
+      attributes = new Map<string, string>();
+      type = "";
+      value = "";
+      placeholder = "";
+      rows = 0;
+      disabled = false;
+      title = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+
+      append(...nodes: FakeDomElement[]): void {
+        this.children.push(...nodes);
+      }
+
+      replaceChildren(...nodes: FakeDomElement[]): void {
+        this.children = [...nodes];
+      }
+
+      setAttribute(name: string, val: string): void {
+        this.attributes.set(name, val);
+      }
+
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      findAll(predicate: (el: FakeDomElement) => boolean): FakeDomElement[] {
+        const out: FakeDomElement[] = [];
+        if (predicate(this)) out.push(this);
+        for (const child of this.children) {
+          out.push(...child.findAll(predicate));
+        }
+        return out;
+      }
+
+      allText(): string {
+        return [this.textContent, ...this.children.map((c) => c.allText())].join("\n");
+      }
+    }
+
+    (globalThis as Record<string, unknown>)["document"] = {
+      createElement: (tag: string) => new FakeDomElement(tag),
+    };
+
+    const wave2PanelPath = "../src/renderer/src/workbench/wave2Panel.ts";
+    const { renderWorkbenchWave2Panel } = (await import(wave2PanelPath)) as {
+      renderWorkbenchWave2Panel: (
+        container: FakeDomElement,
+        snapshot: unknown,
+        ops: unknown,
+      ) => void;
+    };
+
+    const root = new FakeDomElement("div");
+    renderWorkbenchWave2Panel(
+      root,
+      {
+        generatedAt: "2026-12-03T14:00:00Z",
+        vaultRoots: [],
+        localNode: {
+          nodeId: "desktop-test",
+          publicKeyFingerprint: "abcdef0123456789",
+          publicKeyPem: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----",
+          recordCount: 2,
+          protections: ["AES-256-GCM AEAD + Ed25519 sender signatures"],
+        },
+        lanPeers: [],
+        plugins: [
+          {
+            id: "plugin-win",
+            name: "Win Blocked",
+            version: "1.0.0",
+            description: "Blocked on non-Linux",
+            defaultEnabled: false,
+            enabled: false,
+            platformSupported: false,
+            bwrapAvailable: false,
+            verifiedSignature: true,
+            verificationError: "Linux-only bwrap required",
+            isWave2: true,
+            permissions: ["register_tool"],
+            tools: [],
+          },
+          {
+            id: "plugin-nobwrap",
+            name: "No Bwrap",
+            version: "1.0.0",
+            description: "Blocked without bwrap",
+            defaultEnabled: false,
+            enabled: false,
+            platformSupported: true,
+            bwrapAvailable: false,
+            verifiedSignature: true,
+            verificationError: "bwrap unavailable",
+            isWave2: true,
+            permissions: ["register_tool"],
+            tools: [],
+          },
+          {
+            id: "plugin-badsig",
+            name: "Bad Sig",
+            version: "1.0.0",
+            description: "Tampered signature",
+            defaultEnabled: false,
+            enabled: false,
+            platformSupported: true,
+            bwrapAvailable: true,
+            verifiedSignature: false,
+            verificationError: "Invalid signature",
+            isWave2: true,
+            permissions: ["register_tool"],
+            tools: [],
+          },
+          {
+            id: "plugin-live",
+            name: "Live Linux Plugin",
+            version: "1.0.0",
+            description: "Approved plugin",
+            defaultEnabled: false,
+            enabled: true,
+            approved: true,
+            signedPluginsEnabled: true,
+            platformSupported: true,
+            bwrapAvailable: true,
+            verifiedSignature: true,
+            isWave2: true,
+            permissions: ["register_tool"],
+            tools: [],
+          },
+        ],
+      },
+      {
+        wave2: {
+          getSnapshot: async () => {
+            throw new Error("unused");
+          },
+          addVaultRoot: async () => ({ ok: true, message: "" }),
+          removeVaultRoot: async () => ({ ok: true, message: "" }),
+          reindexVault: async () => ({ ok: true, message: "" }),
+          pairLanPeer: async () => ({ ok: true, message: "" }),
+          removeLanPeer: async () => ({ ok: true, message: "" }),
+          probeLanPeer: async () => ({ ok: true, message: "" }),
+          togglePlugin: async () => ({ ok: true, message: "" }),
+        },
+        setStatus: () => undefined,
+        refresh: async () => undefined,
+      },
+    );
+
+    const renderedText = root.allText();
+    expect(renderedText).toContain("Plugins Live on Linux");
+    expect(renderedText).toContain("rootless Linux bubblewrap (bwrap)");
+    expect(renderedText).toContain("M5 Chat Preview");
+    expect(renderedText).toContain("M5 Preview");
+    expect(renderedText).not.toContain("Experimental Preview — Not Connected to Live Chat Yet");
+    expect(renderedText).not.toContain("not wired into live chat tools yet");
+    expect(renderedText).not.toContain("node identity resets on restart");
+
+    expect(renderedText).toContain("Linux-only (bwrap required)");
+    expect(renderedText).toContain("bwrap Unavailable");
+    expect(renderedText).toContain("Signature Invalid");
+
+    const buttons = root.findAll((el) => el.tagName === "button" && Boolean(el.dataset.pluginId));
+    expect(buttons.find((b) => b.dataset.pluginId === "plugin-win")?.disabled).toBe(true);
+    expect(buttons.find((b) => b.dataset.pluginId === "plugin-nobwrap")?.disabled).toBe(true);
+    expect(buttons.find((b) => b.dataset.pluginId === "plugin-badsig")?.disabled).toBe(true);
+    const liveBtn = buttons.find((b) => b.dataset.pluginId === "plugin-live");
+    expect(liveBtn?.disabled).toBe(false);
+    expect(liveBtn?.textContent).toBe("Disable");
+
+    const wbHtml = await readFile(join(process.cwd(), "src/renderer/workbench.html"), "utf8");
+    expect(wbHtml).not.toContain("Preview only · not wired to chat");
+    expect(wbHtml).toContain("Linux bwrap plugins, Vault &amp; sync preview");
   });
 });
