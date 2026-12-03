@@ -264,14 +264,18 @@ export class ActionLog {
     this.file = file;
     this.limit = limit;
     this.store = store ?? null;
+    this.ensureSnapshotTable();
   }
 
   private ensureSnapshotTable(): boolean {
     if (!this.store || !this.store.isOpen) return false;
     if (this.snapshotTableReady) return true;
-    this.store.run(
-      "CREATE TABLE IF NOT EXISTS action_snapshots (seq INTEGER PRIMARY KEY, snapshot_id TEXT, dry_run INTEGER NOT NULL DEFAULT 0)",
-    );
+    if (!this.store.hasTable("action_snapshots")) {
+      this.store.run(
+        "CREATE TABLE IF NOT EXISTS action_snapshots (seq INTEGER PRIMARY KEY, snapshot_id TEXT, dry_run INTEGER NOT NULL DEFAULT 0)",
+      );
+      this.store.settle();
+    }
     this.snapshotTableReady = true;
     return true;
   }

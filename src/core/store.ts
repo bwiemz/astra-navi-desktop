@@ -307,6 +307,38 @@ export class HerStore {
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
       this.migratePlaintextToSealedIfNeeded();
+      if (onDisk && this.encryptedStoreRef) {
+        let walSize = 0;
+        try {
+          walSize = lstatSync(`${file}-wal`).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        if (walSize > 0) {
+          const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+            | { busy?: number }
+            | undefined;
+          if (Number(ckpt?.busy ?? 0) !== 0) {
+            throw new Error(
+              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+            );
+          }
+          try {
+            const remainingWalSize = lstatSync(`${file}-wal`).size;
+            if (remainingWalSize > 0) {
+              throw new Error(
+                `HerStore open WAL checkpoint failed to truncate "${basename(file)}-wal" (${remainingWalSize} bytes remain).`,
+              );
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw error;
+            }
+          }
+        }
+      }
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
