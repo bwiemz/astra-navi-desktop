@@ -92,6 +92,12 @@ export interface MicroSandboxDeps {
 }
 
 const DEFAULT_SYSTEM_RO_DIRS = ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"];
+const CLEAN_BWRAP_HOST_PATH = "/usr/local/bin:/usr/bin:/bin";
+
+/** Minimal scrubbed environment for spawning `bwrap` so host secrets are never inherited. */
+export function buildCleanBwrapHostEnv(): Record<string, string> {
+  return { PATH: CLEAN_BWRAP_HOST_PATH };
+}
 
 function clipOutput(text: string, maxChars = MAX_OUTPUT_CHARS): string {
   const scrubbed = withoutSecrets(text);
@@ -243,7 +249,7 @@ function defaultProbeBwrap(): Promise<boolean> {
     "true",
   ];
   return new Promise((resolveProbe) => {
-    execFile("bwrap", args, { timeout: 2500 }, (error) => {
+    execFile("bwrap", args, { timeout: 2500, env: buildCleanBwrapHostEnv() }, (error) => {
       resolveProbe(!error);
     });
   });
@@ -264,6 +270,7 @@ function defaultRunBwrap(
   return new Promise((resolveExec) => {
     const child = spawn("bwrap", args, {
       cwd: options.scratchDir,
+      env: buildCleanBwrapHostEnv(),
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -286,6 +293,11 @@ function defaultRunBwrap(
       if (child.pid === undefined) return;
       try {
         process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // process group may already be gone
+      }
+      try {
+        child.kill("SIGKILL");
       } catch {
         // already exited
       }

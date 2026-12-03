@@ -96,15 +96,14 @@ describe("Tier 5 Adversarial — PluginSandbox DNS Query & Exfiltration Blocking
 
     const caps = await probeCapabilities();
     const backends: Array<{ name: string; sandbox: PluginSandboxLike }> = [];
-    const workerSandbox = new sboxMod.PluginSandbox({
+    const noBwrapSandbox = new sboxMod.PluginSandbox({
       trustedPublicKeysPem: [publicKey],
       workspaceDir: sb.workspaceDir,
       homeDir: sb.homeDir,
       preferBwrap: false,
       probeBwrap: async () => false,
     });
-    sb.onDispose(async () => workerSandbox.dispose?.());
-    backends.push({ name: "worker_threads", sandbox: workerSandbox });
+    sb.onDispose(async () => noBwrapSandbox.dispose?.());
 
     if (caps.hasBwrap) {
       const bwrapSandbox = new sboxMod.PluginSandbox({
@@ -144,6 +143,18 @@ describe("Tier 5 Adversarial — PluginSandbox DNS Query & Exfiltration Blocking
         entryBytes,
       });
     };
+
+    // Unavailable bwrap MUST fail closed (isolated: false, sandboxBackend: "none"), never falling back to worker_threads
+    const noBwrapRes = await runSigned(
+      noBwrapSandbox,
+      "com.astra.t5.no-bwrap-dns-fail-closed",
+      [],
+      `export default async () => ({ ok: true });`,
+    );
+    expect(noBwrapRes.ok).toBe(false);
+    expect(noBwrapRes.blocked).toBe(true);
+    expect(noBwrapRes.isolated).toBe(false);
+    expect(noBwrapRes.sandboxBackend).toBe("none");
 
     for (const { name, sandbox } of backends) {
       const packetsBefore = udpPackets.length;

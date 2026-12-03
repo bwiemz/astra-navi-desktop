@@ -122,14 +122,13 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
 
     const caps = await probeCapabilities();
     const backends: Array<{ name: string; sandbox: PluginSandboxLike }> = [];
-    const workerSandbox = new sboxMod.PluginSandbox({
+    const noBwrapSandbox = new sboxMod.PluginSandbox({
       trustedPublicKeysPem: [publicKey],
       workspaceDir: sb.workspaceDir,
       homeDir: sb.homeDir,
       probeBwrap: async () => false,
     });
-    sb.onDispose(async () => workerSandbox.dispose?.());
-    backends.push({ name: "worker_threads", sandbox: workerSandbox });
+    sb.onDispose(async () => noBwrapSandbox.dispose?.());
 
     if (caps.hasBwrap) {
       const bwrapSandbox = new sboxMod.PluginSandbox({
@@ -188,6 +187,18 @@ export default async function run() {
   }
 }
 `;
+
+    // Unavailable bwrap MUST fail closed (isolated: false, sandboxBackend: "none"), never falling back to worker_threads
+    const noBwrapRes = await runSigned(
+      noBwrapSandbox,
+      "com.astra.t5.no-bwrap-fail-closed",
+      [],
+      `export default async () => ({ ok: true });`,
+    );
+    expect(noBwrapRes.ok).toBe(false);
+    expect(noBwrapRes.blocked).toBe(true);
+    expect(noBwrapRes.isolated).toBe(false);
+    expect(noBwrapRes.sandboxBackend).toBe("none");
 
     for (const { name, sandbox } of backends) {
       const hitsBefore = receivedConnections.length;

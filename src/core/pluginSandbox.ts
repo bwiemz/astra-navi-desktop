@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { Worker } from "node:worker_threads";
 import type { CostAuditLog } from "./costAudit.ts";
 import {
   buildBwrapArgs,
@@ -58,7 +57,7 @@ export interface PluginSandboxResult {
   blocked: boolean;
   timedOut: boolean;
   isolated: boolean;
-  sandboxBackend: "bwrap" | "worker_threads" | "none";
+  sandboxBackend: "bwrap" | "none";
   result?: unknown;
   output?: unknown;
   stdout?: string;
@@ -72,7 +71,6 @@ const MAX_TIMEOUT_MS = 30_000;
 const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_CPU_SECONDS = 15;
 const MAX_PLUGIN_BYTES = 2 * 1024 * 1024;
-const WORKER_SUPPORTS_ALLOW_NET = process.allowedNodeEnvironmentFlags?.has("--allow-net") ?? false;
 
 export type ProbeExecFileFn = (
   file: string,
@@ -995,12 +993,11 @@ export class PluginSandbox {
   private readonly memoryMb: number;
   private readonly cpuSeconds: number;
   private readonly costAudit?: CostAuditLog | (() => CostAuditLog | undefined);
-  private readonly preferBwrap: boolean;
-  private readonly requireBwrap: boolean;
+  private readonly platform: NodeJS.Platform;
   private readonly probeBwrap: () => Promise<boolean>;
   private readonly policyContext?: PolicyContext;
-  private readonly activeWorkers = new Set<Worker>();
   private readonly activeAbortControllers = new Set<AbortController>();
+  private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
   private disposed = false;
 
@@ -1021,8 +1018,7 @@ export class PluginSandbox {
       Math.min(30, Math.trunc(options.cpuSeconds ?? DEFAULT_CPU_SECONDS)),
     );
     this.costAudit = options.costAudit;
-    this.preferBwrap = options.preferBwrap ?? process.platform === "linux";
-    this.requireBwrap = options.requireBwrap ?? false;
+    this.platform = options.platform ?? process.platform;
     this.probeBwrap = options.probeBwrap ?? probeBwrapAvailable;
     this.policyContext = options.policyContext;
   }
@@ -1094,6 +1090,12 @@ export class PluginSandbox {
       return this.blockedResult("PluginSandbox has been disposed.");
     }
 
+    if (this.platform !== "linux") {
+      return this.blockedResult(
+        `Sandboxed plugins are Linux-only (require rootless bubblewrap \`bwrap\`; unsupported on ${this.platform}).`,
+      );
+    }
+
     const ctx = this.buildPolicyContext(request.evalContext);
     if (ctx.handsOff === true) {
       return this.blockedResult("Hands-off mode blocks plugin execution.");
@@ -1136,6 +1138,12 @@ export class PluginSandbox {
       .map((t) => t.endpointHost)
       .filter((h): h is string => typeof h === "string" && h.length > 0);
 
+    if (!(await this.probeBwrap())) {
+      return this.blockedResult(
+        "Rootless bubblewrap (`bwrap`) sandbox is unavailable; refusing unsandboxed execution.",
+      );
+    }
+
     const timeoutMs = Math.max(
       100,
       Math.min(MAX_TIMEOUT_MS, Math.trunc(request.timeoutMs ?? this.timeoutMs)),
@@ -1143,6 +1151,12 @@ export class PluginSandbox {
 
     const scratchDir = await mkdtemp(join(tmpdir(), "astra-plugin-sbox-"));
     this.tempDirs.add(scratchDir);
+
+    let markExecDone!: () => void;
+    const execTracker = new Promise<void>((resolveDone) => {
+      markExecDone = resolveDone;
+    });
+    this.activeExecutions.add(execTracker);
 
     try {
       const entryFilename = "__plugin_entry__.mjs";
@@ -1157,341 +1171,194 @@ export class PluginSandbox {
         allowedLanHosts,
       });
 
-      const useBwrap = this.preferBwrap && (await this.probeBwrap());
-      if (!useBwrap && this.requireBwrap) {
-        return this.blockedResult(
-          "Bubblewrap sandbox is required but unavailable on this host.",
-        );
-      }
-
       this.recordAudit(verifiedManifest, request);
 
-      if (useBwrap) {
-        const runnerSrc = [
-          guardSrc,
-          `import { writeFileSync } from "node:fs";`,
-          `const payload = ${JSON.stringify({
-            action: request.action ?? "run",
-            input: request.input ?? {},
-          })};`,
-          `try {`,
-          `  const mod = await import(${JSON.stringify(`/work/${entryFilename}`)});`,
-          `  const fn = typeof mod.execute === "function" ? mod.execute : typeof mod.run === "function" ? mod.run : typeof mod.default === "function" ? mod.default : null;`,
-          `  if (!fn) throw new Error("Plugin module does not export an execute/run/default function.");`,
-          `  const out = await fn(payload.input, { action: payload.action });`,
-          `  writeFileSync(${JSON.stringify(`/work/${resultFilename}`)}, JSON.stringify({ ok: true, result: out }), "utf8");`,
-          `} catch (err) {`,
-          `  const baseMsg = err instanceof Error ? (err.message || (Array.isArray(err.errors) ? err.errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ") : "") || err.code || err.name) : String(err);`,
-          `  const msg = err instanceof Error && err.cause instanceof Error && !baseMsg.includes(err.cause.message) ? \`\${baseMsg}: \${err.cause.message}\` : baseMsg;`,
-          `  writeFileSync(${JSON.stringify(`/work/${resultFilename}`)}, JSON.stringify({ ok: false, error: msg }), "utf8");`,
-          `  process.exitCode = 1;`,
-          `}`,
-        ].join("\n");
-        await writeFile(join(scratchDir, runnerFilename), runnerSrc, {
-          encoding: "utf8",
-          mode: 0o600,
-        });
-
-        const extraBinds: SandboxExtraBind[] = [];
-        const allowFsRead: string[] = ["/work"];
-        const allowFsWrite: string[] = ["/work"];
-
-        if (allowWeb || allowMcp) {
-          for (const etcFile of ["/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf"]) {
-            if (existsSync(etcFile)) {
-              const resolvedEtc = await realpath(etcFile).catch(() => etcFile);
-              extraBinds.push({
-                hostPath: resolvedEtc,
-                containerPath: etcFile,
-                readOnly: true,
-              });
-            }
-          }
-          for (const etcDir of ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"]) {
-            if (existsSync(etcDir)) {
-              extraBinds.push({
-                hostPath: etcDir,
-                containerPath: etcDir,
-                readOnly: true,
-              });
-            }
-          }
-        }
-
-        if (allowReadWs && this.workspaceDir && existsSync(this.workspaceDir)) {
-          const resolvedWs = resolve(this.workspaceDir);
-          const realWs = await realpath(resolvedWs).catch(() => resolvedWs);
-          extraBinds.push({
-            hostPath: realWs,
-            containerPath: resolvedWs,
-            readOnly: !allowWriteWs,
-          });
-          allowFsRead.push(resolvedWs);
-          if (realWs !== resolvedWs) {
-            extraBinds.push({
-              hostPath: realWs,
-              containerPath: realWs,
-              readOnly: !allowWriteWs,
-            });
-            allowFsRead.push(realWs);
-          }
-          if (allowWriteWs) {
-            allowFsWrite.push(resolvedWs);
-            if (realWs !== resolvedWs) allowFsWrite.push(realWs);
-          }
-        }
-
-        const allowNetInBwrap = (allowWeb || allowMcp) && (await probeBwrapNodeAllowsNet());
-        const nodeExecArgs = [
-          "--permission",
-          ...(allowNetInBwrap ? ["--allow-net"] : []),
-          ...allowFsRead.map((p) => `--allow-fs-read=${p}`),
-          ...allowFsWrite.map((p) => `--allow-fs-write=${p}`),
-        ];
-
-        const args = buildBwrapArgs({
-          runtime: "node",
-          scratchDir,
-          scriptFilename: runnerFilename,
-          inputMounts: [],
-          extraBinds,
-          allowNetwork: allowWeb || allowMcp,
-          nodeExecArgs,
-          cpuSeconds: this.cpuSeconds,
-          memoryMb: this.memoryMb,
-        });
-
-        const ac = new AbortController();
-        this.activeAbortControllers.add(ac);
-        let outcome;
-        try {
-          outcome = await runBwrapCommand(args, {
-            scratchDir,
-            wallMs: timeoutMs,
-            signal: ac.signal,
-          });
-        } finally {
-          this.activeAbortControllers.delete(ac);
-        }
-
-        const stdout = withoutSecrets(outcome.stdout);
-        const stderr = withoutSecrets(outcome.stderr);
-
-        if (outcome.timedOut) {
-          return {
-            ok: false,
-            blocked: false,
-            timedOut: true,
-            isolated: true,
-            sandboxBackend: "bwrap",
-            stdout,
-            stderr,
-            reason: `Plugin execution timed out after ${timeoutMs}ms.`,
-            error: `Plugin execution timed out after ${timeoutMs}ms.`,
-          };
-        }
-
-        const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(
-          () => null,
-        );
-        if (rawResult !== null) {
-          try {
-            const parsed = JSON.parse(rawResult) as {
-              ok?: boolean;
-              result?: unknown;
-              error?: string;
-            };
-            if (parsed.ok) {
-              const clean = scrubUnknown(parsed.result);
-              return {
-                ok: true,
-                blocked: false,
-                timedOut: false,
-                isolated: true,
-                sandboxBackend: "bwrap",
-                result: clean,
-                output: clean,
-                stdout,
-                stderr,
-              };
-            }
-            const errMsg = withoutSecrets(
-              parsed.error || stderr || `Plugin exited with status ${String(outcome.exitCode)}.`,
-            );
-            return {
-              ok: false,
-              blocked: /ERR_ACCESS_DENIED|denied|permission/i.test(errMsg),
-              timedOut: false,
-              isolated: true,
-              sandboxBackend: "bwrap",
-              stdout,
-              stderr,
-              reason: errMsg,
-              error: errMsg,
-            };
-          } catch {
-            // fall through to generic non-zero exit handling
-          }
-        }
-
-        const fallbackErr = withoutSecrets(
-          stderr || `Plugin exited with status ${String(outcome.exitCode)}.`,
-        );
-        return {
-          ok: false,
-          blocked: /ERR_ACCESS_DENIED|denied|permission/i.test(fallbackErr),
-          timedOut: false,
-          isolated: true,
-          sandboxBackend: "bwrap",
-          stdout,
-          stderr,
-          reason: fallbackErr,
-          error: fallbackErr,
-        };
-      }
-
-      // Fallback: worker_threads with Node --permission + resourceLimits + JS network lock
-      const workerBootstrap = [
+      const runnerSrc = [
         guardSrc,
-        `import { parentPort, workerData } from "node:worker_threads";`,
-        `import { pathToFileURL } from "node:url";`,
+        `import { writeFileSync } from "node:fs";`,
+        `const payload = ${JSON.stringify({
+          action: request.action ?? "run",
+          input: request.input ?? {},
+        })};`,
         `try {`,
-        `  const mod = await import(pathToFileURL(workerData.entryFile).href);`,
+        `  const mod = await import(${JSON.stringify(`/work/${entryFilename}`)});`,
         `  const fn = typeof mod.execute === "function" ? mod.execute : typeof mod.run === "function" ? mod.run : typeof mod.default === "function" ? mod.default : null;`,
         `  if (!fn) throw new Error("Plugin module does not export an execute/run/default function.");`,
-        `  const res = await fn(workerData.input, { action: workerData.action });`,
-        `  parentPort?.postMessage({ ok: true, result: res });`,
+        `  const out = await fn(payload.input, { action: payload.action });`,
+        `  writeFileSync(${JSON.stringify(`/work/${resultFilename}`)}, JSON.stringify({ ok: true, result: out }), "utf8");`,
         `} catch (err) {`,
         `  const baseMsg = err instanceof Error ? (err.message || (Array.isArray(err.errors) ? err.errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ") : "") || err.code || err.name) : String(err);`,
         `  const msg = err instanceof Error && err.cause instanceof Error && !baseMsg.includes(err.cause.message) ? \`\${baseMsg}: \${err.cause.message}\` : baseMsg;`,
-        `  parentPort?.postMessage({ ok: false, error: msg });`,
+        `  writeFileSync(${JSON.stringify(`/work/${resultFilename}`)}, JSON.stringify({ ok: false, error: msg }), "utf8");`,
+        `  process.exitCode = 1;`,
         `}`,
       ].join("\n");
-      const realScratch = await realpath(scratchDir).catch(() => scratchDir);
-      const workerRunnerFile = join(realScratch, runnerFilename);
-      await writeFile(workerRunnerFile, workerBootstrap, { encoding: "utf8", mode: 0o600 });
+      await writeFile(join(scratchDir, runnerFilename), runnerSrc, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
 
-      const allowFsRead: string[] = [scratchDir];
-      if (realScratch !== scratchDir) allowFsRead.push(realScratch);
-      const allowFsWrite: string[] = [];
+      const extraBinds: SandboxExtraBind[] = [];
+      const allowFsRead: string[] = ["/work"];
+      const allowFsWrite: string[] = ["/work"];
+
+      if (allowWeb || allowMcp) {
+        for (const etcFile of ["/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf"]) {
+          if (existsSync(etcFile)) {
+            const resolvedEtc = await realpath(etcFile).catch(() => etcFile);
+            extraBinds.push({
+              hostPath: resolvedEtc,
+              containerPath: etcFile,
+              readOnly: true,
+            });
+          }
+        }
+        for (const etcDir of ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"]) {
+          if (existsSync(etcDir)) {
+            extraBinds.push({
+              hostPath: etcDir,
+              containerPath: etcDir,
+              readOnly: true,
+            });
+          }
+        }
+      }
+
       if (allowReadWs && this.workspaceDir && existsSync(this.workspaceDir)) {
         const resolvedWs = resolve(this.workspaceDir);
         const realWs = await realpath(resolvedWs).catch(() => resolvedWs);
+        extraBinds.push({
+          hostPath: realWs,
+          containerPath: resolvedWs,
+          readOnly: !allowWriteWs,
+        });
         allowFsRead.push(resolvedWs);
-        if (realWs !== resolvedWs) allowFsRead.push(realWs);
+        if (realWs !== resolvedWs) {
+          extraBinds.push({
+            hostPath: realWs,
+            containerPath: realWs,
+            readOnly: !allowWriteWs,
+          });
+          allowFsRead.push(realWs);
+        }
         if (allowWriteWs) {
           allowFsWrite.push(resolvedWs);
           if (realWs !== resolvedWs) allowFsWrite.push(realWs);
         }
       }
 
-      const execArgv = [
+      const allowNetInBwrap = (allowWeb || allowMcp) && (await probeBwrapNodeAllowsNet());
+      const nodeExecArgs = [
         "--permission",
-        ...((allowWeb || allowMcp) && WORKER_SUPPORTS_ALLOW_NET ? ["--allow-net"] : []),
+        ...(allowNetInBwrap ? ["--allow-net"] : []),
         ...allowFsRead.map((p) => `--allow-fs-read=${p}`),
         ...allowFsWrite.map((p) => `--allow-fs-write=${p}`),
       ];
 
-      return await new Promise<PluginSandboxResult>((resolveWorker) => {
-        let settled = false;
-        let timedOut = false;
+      const args = buildBwrapArgs({
+        runtime: "node",
+        scratchDir,
+        scriptFilename: runnerFilename,
+        inputMounts: [],
+        extraBinds,
+        allowNetwork: allowWeb || allowMcp,
+        nodeExecArgs,
+        cpuSeconds: this.cpuSeconds,
+        memoryMb: this.memoryMb,
+      });
 
-        const worker = new Worker(workerRunnerFile, {
-          execArgv,
-          workerData: {
-            entryFile: join(realScratch, entryFilename),
-            action: request.action ?? "run",
-            input: request.input ?? {},
-          },
-          resourceLimits: {
-            maxOldGenerationSizeMb: this.memoryMb,
-            maxYoungGenerationSizeMb: Math.max(16, Math.floor(this.memoryMb / 4)),
-          },
+      const ac = new AbortController();
+      this.activeAbortControllers.add(ac);
+      let outcome;
+      try {
+        outcome = await runBwrapCommand(args, {
+          scratchDir,
+          wallMs: timeoutMs,
+          signal: ac.signal,
         });
-        this.activeWorkers.add(worker);
+      } finally {
+        this.activeAbortControllers.delete(ac);
+      }
 
-        const finish = (res: PluginSandboxResult): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          this.activeWorkers.delete(worker);
-          resolveWorker(res);
+      const stdout = withoutSecrets(outcome.stdout);
+      const stderr = withoutSecrets(outcome.stderr);
+
+      if (outcome.timedOut) {
+        return {
+          ok: false,
+          blocked: false,
+          timedOut: true,
+          isolated: true,
+          sandboxBackend: "bwrap",
+          stdout,
+          stderr,
+          reason: `Plugin execution timed out after ${timeoutMs}ms.`,
+          error: `Plugin execution timed out after ${timeoutMs}ms.`,
         };
+      }
 
-        const timer = setTimeout(() => {
-          timedOut = true;
-          void worker.terminate();
-          finish({
-            ok: false,
-            blocked: false,
-            timedOut: true,
-            isolated: true,
-            sandboxBackend: "worker_threads",
-            reason: `Plugin execution timed out after ${timeoutMs}ms.`,
-            error: `Plugin execution timed out after ${timeoutMs}ms.`,
-          });
-        }, timeoutMs);
-
-        worker.once("message", (msg: { ok?: boolean; result?: unknown; error?: string }) => {
-          void worker.terminate();
-          if (msg.ok) {
-            const clean = scrubUnknown(msg.result);
-            finish({
+      const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(
+        () => null,
+      );
+      if (rawResult !== null) {
+        try {
+          const parsed = JSON.parse(rawResult) as {
+            ok?: boolean;
+            result?: unknown;
+            error?: string;
+          };
+          if (parsed.ok) {
+            const clean = scrubUnknown(parsed.result);
+            return {
               ok: true,
               blocked: false,
               timedOut: false,
               isolated: true,
-              sandboxBackend: "worker_threads",
+              sandboxBackend: "bwrap",
               result: clean,
               output: clean,
-            });
-          } else {
-            const errMsg = withoutSecrets(msg.error ?? "Plugin execution failed.");
-            finish({
-              ok: false,
-              blocked: /ERR_ACCESS_DENIED|denied|permission/i.test(errMsg),
-              timedOut: false,
-              isolated: true,
-              sandboxBackend: "worker_threads",
-              reason: errMsg,
-              error: errMsg,
-            });
+              stdout,
+              stderr,
+            };
           }
-        });
-
-        worker.once("error", (err: unknown) => {
-          const errMsg = withoutSecrets(err instanceof Error ? err.message : String(err));
-          finish({
+          const errMsg = withoutSecrets(
+            parsed.error || stderr || `Plugin exited with status ${String(outcome.exitCode)}.`,
+          );
+          return {
             ok: false,
             blocked: /ERR_ACCESS_DENIED|denied|permission/i.test(errMsg),
-            timedOut,
+            timedOut: false,
             isolated: true,
-            sandboxBackend: "worker_threads",
+            sandboxBackend: "bwrap",
+            stdout,
+            stderr,
             reason: errMsg,
             error: errMsg,
-          });
-        });
+          };
+        } catch {
+          // fall through to generic non-zero exit handling
+        }
+      }
 
-        worker.once("exit", (code) => {
-          if (!settled) {
-            const msg = timedOut
-              ? `Plugin execution timed out after ${timeoutMs}ms.`
-              : `Plugin worker exited with code ${String(code)}.`;
-            finish({
-              ok: false,
-              blocked: false,
-              timedOut,
-              isolated: true,
-              sandboxBackend: "worker_threads",
-              reason: msg,
-              error: msg,
-            });
-          }
-        });
-      });
+      const fallbackErr = withoutSecrets(
+        stderr || `Plugin exited with status ${String(outcome.exitCode)}.`,
+      );
+      return {
+        ok: false,
+        blocked: /ERR_ACCESS_DENIED|denied|permission/i.test(fallbackErr),
+        timedOut: false,
+        isolated: true,
+        sandboxBackend: "bwrap",
+        stdout,
+        stderr,
+        reason: fallbackErr,
+        error: fallbackErr,
+      };
     } finally {
       this.tempDirs.delete(scratchDir);
       await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+      this.activeExecutions.delete(execTracker);
+      markExecDone();
     }
   }
 
@@ -1501,9 +1368,7 @@ export class PluginSandbox {
       ac.abort();
     }
     this.activeAbortControllers.clear();
-    const terminations = [...this.activeWorkers].map((w) => w.terminate().catch(() => 0));
-    this.activeWorkers.clear();
-    await Promise.all(terminations);
+    await Promise.allSettled([...this.activeExecutions]);
     const dirs = [...this.tempDirs];
     this.tempDirs.clear();
     await Promise.all(dirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)));

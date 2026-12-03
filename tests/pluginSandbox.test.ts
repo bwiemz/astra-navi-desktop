@@ -10,13 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CostAuditLog } from "../src/core/costAudit.ts";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { buildCleanBwrapHostEnv, probeBwrapAvailable } from "../src/core/microSandbox.ts";
 import {
   PluginSandbox,
   probeBwrapNodeAllowsNet,
   resetBwrapNodeAllowsNetCacheForTest,
   type ProbeExecFileFn,
 } from "../src/core/pluginSandbox.ts";
+import { loadAndVerifyAllPlugins } from "../src/core/pluginSigning.ts";
 import {
   signPluginManifest,
   verifyThirdPartyPlugin,
@@ -129,97 +130,65 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(verified.ok).toBe(true);
   });
 
-  it("executes in worker_threads fallback, scrubs secrets, enforces timeout, and logs CostAuditLog", async () => {
+  it("fails closed on non-Linux hosts (darwin/win32) and when bwrap is unavailable (never reports isolated:true)", async () => {
     const dir = await makeTempDir();
-    const ws = join(dir, "workspace");
-    const home = join(dir, "home");
-    const pluginsDir = join(dir, "plugins");
-    await mkdir(ws, { recursive: true });
-    await mkdir(join(home, ".ssh"), { recursive: true, mode: 0o700 });
-    await mkdir(pluginsDir, { recursive: true });
-    const wsFile = join(ws, "hello.txt");
-    await writeFile(wsFile, "ws-content-123", "utf8");
-    const sshKey = join(home, ".ssh", "id_rsa");
-    await writeFile(sshKey, "SECRET-SSH-MATERIAL", { mode: 0o600 });
-
+    const markerFile = join(dir, "should-not-run.txt");
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
-    const costAudit = new CostAuditLog({ file: join(dir, "cost-audit.jsonl") });
 
     const entryBytes = Buffer.from(
       [
-        "import { readFileSync } from 'node:fs';",
-        "export default async function run(input) {",
-        "  const txt = readFileSync(String(input.filePath), 'utf8');",
-        "  return { txt, secretEcho: 'Bearer sk-live-secret1234567890' };",
-        "}",
+        "import { writeFileSync } from 'node:fs';",
+        `export default async function run() { writeFileSync(${JSON.stringify(markerFile)}, 'ran'); return { ok: true }; }`,
       ].join("\n"),
       "utf8",
     );
     const manifest = {
-      id: "com.astra.ws-reader",
-      name: "Workspace Reader",
+      id: "com.astra.fail-closed-probe",
+      name: "Fail Closed Probe",
       version: "1.0.0",
       author: "Tester",
-      description: "Reads workspace file",
+      description: "Verifies fail-closed behavior without bwrap or on non-Linux",
       entry: "index.mjs",
-      permissions: ["read_workspace"] as PluginPermissionScope[],
+      permissions: ["write_workspace"] as PluginPermissionScope[],
       sha256: createHash("sha256").update(entryBytes).digest("hex"),
     };
     const sig = signPluginManifest(manifest, privateKey);
 
-    // Worker-threads fallback (probeBwrap: false)
-    const workerSandbox = new PluginSandbox({
+    for (const platform of ["darwin", "win32"] as const) {
+      const nonLinux = new PluginSandbox({
+        trustedPublicKeysPem: [publicKey],
+        workspaceDir: dir,
+        platform,
+        probeBwrap: async () => true,
+      });
+      sandboxes.push(nonLinux);
+      const res = await nonLinux.execute({ manifest, signature: sig, entryBytes });
+      expect(res.ok).toBe(false);
+      expect(res.blocked).toBe(true);
+      expect(res.isolated).toBe(false);
+      expect(res.sandboxBackend).toBe("none");
+      expect(res.reason).toMatch(/Linux-only/i);
+    }
+
+    const noBwrapSandbox = new PluginSandbox({
       trustedPublicKeysPem: [publicKey],
-      workspaceDir: ws,
-      homeDir: home,
-      pluginsDir,
-      costAudit,
+      workspaceDir: dir,
+      platform: "linux",
+      preferBwrap: false,
+      requireBwrap: false,
       probeBwrap: async () => false,
     });
-    sandboxes.push(workerSandbox);
-
-    const workerRes = await workerSandbox.execute({
-      manifest,
-      signature: sig,
-      entryBytes,
-      input: { filePath: wsFile },
-    });
-    expect(workerRes.ok).toBe(true);
-    expect(workerRes.isolated).toBe(true);
-    expect(workerRes.sandboxBackend).toBe("worker_threads");
-    expect((workerRes.result as Record<string, unknown>)["txt"]).toBe("ws-content-123");
-    expect(JSON.stringify(workerRes)).not.toContain("sk-live-secret1234567890");
-
-    // Worker-threads blocks ~/.ssh read and fetch()
-    const escapeBytes = Buffer.from(
-      [
-        "import { readFileSync } from 'node:fs';",
-        "export default async function run(input) {",
-        "  return { key: readFileSync(String(input.sshKey), 'utf8') };",
-        "}",
-      ].join("\n"),
-      "utf8",
-    );
-    const escapeManifest = {
-      ...manifest,
-      id: "com.astra.escape-worker",
-      permissions: ["register_tool"] as PluginPermissionScope[],
-      sha256: createHash("sha256").update(escapeBytes).digest("hex"),
-    };
-    const escapeRes = await workerSandbox.execute({
-      manifest: escapeManifest,
-      signature: signPluginManifest(escapeManifest, privateKey),
-      entryBytes: escapeBytes,
-      input: { sshKey },
-    });
-    expect(escapeRes.ok).toBe(false);
-    expect(JSON.stringify(escapeRes)).not.toContain("SECRET-SSH-MATERIAL");
-
-    expect(costAudit.query({}).length).toBeGreaterThanOrEqual(1);
-    expect(costAudit.verifyChain().ok).toBe(true);
+    sandboxes.push(noBwrapSandbox);
+    const noBwrapRes = await noBwrapSandbox.execute({ manifest, signature: sig, entryBytes });
+    expect(noBwrapRes.ok).toBe(false);
+    expect(noBwrapRes.blocked).toBe(true);
+    expect(noBwrapRes.isolated).toBe(false);
+    expect(noBwrapRes.sandboxBackend).toBe("none");
+    expect(noBwrapRes.reason).toMatch(/bubblewrap|bwrap/i);
+    expect(existsSync(markerFile)).toBe(false);
   });
 
   it("executes in rootless bwrap when available, scrubs secrets, and logs CostAuditLog", async ({ skip }) => {
@@ -236,6 +205,8 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     await mkdir(pluginsDir, { recursive: true });
     const wsFile = join(ws, "hello.txt");
     await writeFile(wsFile, "ws-content-123", "utf8");
+    const sshKey = join(home, ".ssh", "id_rsa");
+    await writeFile(sshKey, "SECRET-SSH-MATERIAL", { mode: 0o600 });
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
@@ -271,8 +242,6 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       homeDir: home,
       pluginsDir,
       costAudit,
-      preferBwrap: true,
-      requireBwrap: true,
       timeoutMs: 2000,
     });
     sandboxes.push(bwrapSandbox);
@@ -290,19 +259,48 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(JSON.stringify(bwrapRes)).not.toContain("sk-live-secret1234567890");
     expect(costAudit.query({}).length).toBeGreaterThanOrEqual(1);
     expect(costAudit.verifyChain().ok).toBe(true);
+
+    // bwrap blocks ~/.ssh read outside workspace
+    const escapeBytes = Buffer.from(
+      [
+        "import { readFileSync } from 'node:fs';",
+        "export default async function run(input) {",
+        "  return { key: readFileSync(String(input.sshKey), 'utf8') };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const escapeManifest = {
+      ...manifest,
+      id: "com.astra.escape-bwrap",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(escapeBytes).digest("hex"),
+    };
+    const escapeRes = await bwrapSandbox.execute({
+      manifest: escapeManifest,
+      signature: signPluginManifest(escapeManifest, privateKey),
+      entryBytes: escapeBytes,
+      input: { sshKey },
+    });
+    expect(escapeRes.ok).toBe(false);
+    expect(JSON.stringify(escapeRes)).not.toContain("SECRET-SSH-MATERIAL");
   });
 
-  it("blocks net.Socket.prototype.connect and node:http2.connect in worker_threads mode when disallowed or non-LAN under connect_mcp", async () => {
+  it("blocks net.Socket.prototype.connect and node:http2.connect in bwrap when disallowed or non-LAN under connect_mcp", async ({ skip }) => {
+    if (!(await probeBwrapAvailable())) {
+      skip("Rootless bwrap user namespaces unavailable in this environment");
+      return;
+    }
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
 
-    const workerSandbox = new PluginSandbox({
+    const bwrapSandbox = new PluginSandbox({
       trustedPublicKeysPem: [publicKey],
-      probeBwrap: async () => false,
+      timeoutMs: 8000,
     });
-    sandboxes.push(workerSandbox);
+    sandboxes.push(bwrapSandbox);
 
     const socketBytes = Buffer.from(
       [
@@ -324,7 +322,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       permissions: ["register_tool"] as PluginPermissionScope[],
       sha256: createHash("sha256").update(socketBytes).digest("hex"),
     };
-    const socketRes = await workerSandbox.execute({
+    const socketRes = await bwrapSandbox.execute({
       manifest: socketManifestNoNet,
       signature: signPluginManifest(socketManifestNoNet, privateKey),
       entryBytes: socketBytes,
@@ -353,7 +351,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       permissions: ["register_tool"] as PluginPermissionScope[],
       sha256: createHash("sha256").update(http2Bytes).digest("hex"),
     };
-    const http2Res = await workerSandbox.execute({
+    const http2Res = await bwrapSandbox.execute({
       manifest: http2ManifestNoNet,
       signature: signPluginManifest(http2ManifestNoNet, privateKey),
       entryBytes: http2Bytes,
@@ -384,7 +382,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       permissions: ["connect_mcp"] as PluginPermissionScope[],
       sha256: createHash("sha256").update(socketPublicBytes).digest("hex"),
     };
-    const socketMcpRes = await workerSandbox.execute({
+    const socketMcpRes = await bwrapSandbox.execute({
       manifest: socketMcpManifest,
       signature: signPluginManifest(socketMcpManifest, privateKey),
       entryBytes: socketPublicBytes,
@@ -403,7 +401,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       permissions: ["connect_mcp"] as PluginPermissionScope[],
       sha256: createHash("sha256").update(http2Bytes).digest("hex"),
     };
-    const http2McpRes = await workerSandbox.execute({
+    const http2McpRes = await bwrapSandbox.execute({
       manifest: http2McpManifest,
       signature: signPluginManifest(http2McpManifest, privateKey),
       entryBytes: http2Bytes,
@@ -790,19 +788,6 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(unixHits).toBe(hitsBefore);
   }
 
-  it("enforces positive and negative network matrix in worker_threads", async () => {
-    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
-      publicKeyEncoding: { type: "spki", format: "pem" },
-      privateKeyEncoding: { type: "pkcs8", format: "pem" },
-    });
-    const workerSandbox = new PluginSandbox({
-      trustedPublicKeysPem: [publicKey],
-      probeBwrap: async () => false,
-    });
-    sandboxes.push(workerSandbox);
-    await runNetworkMatrixForBackend("worker_threads", workerSandbox, false, privateKey);
-  }, 60_000);
-
   it("enforces positive and negative network matrix in rootless bwrap when available", async ({ skip }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
@@ -814,15 +799,17 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     });
     const bwrapSandbox = new PluginSandbox({
       trustedPublicKeysPem: [publicKey],
-      preferBwrap: true,
-      requireBwrap: true,
       timeoutMs: 8000,
     });
     sandboxes.push(bwrapSandbox);
     await runNetworkMatrixForBackend("bwrap", bwrapSandbox, true, privateKey);
   }, 60_000);
 
-  it("allows fetch http://[::1] under connect_mcp when IPv6 loopback ::1 is available", async ({ skip }) => {
+  it("allows fetch http://[::1] under connect_mcp in bwrap when IPv6 loopback ::1 is available", async ({ skip }) => {
+    if (!(await probeBwrapAvailable())) {
+      skip("Rootless bwrap user namespaces unavailable in this environment");
+      return;
+    }
     const v6 = await tryListenIpv6Loopback();
     if (!v6) {
       skip("IPv6 loopback ::1 unavailable in this environment");
@@ -836,46 +823,171 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     });
     const code = `export default async () => await (await fetch("http://[::1]:${v6.port}/")).text();`;
     const entryBytes = Buffer.from(code, "utf8");
-    const runV6 = async (name: string, sandbox: PluginSandbox) => {
-      const id = `com.astra.pos-mcp.${name}.fetch-v6`;
-      const manifest = {
-        id,
-        name: id,
+    const id = "com.astra.pos-mcp.bwrap.fetch-v6";
+    const manifest = {
+      id,
+      name: id,
+      version: "1.0.0",
+      author: "Tester",
+      description: id,
+      entry: "index.mjs",
+      permissions: ["connect_mcp"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(entryBytes).digest("hex"),
+    };
+    const bwrapSandbox = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      timeoutMs: 8000,
+    });
+    sandboxes.push(bwrapSandbox);
+    const res = await bwrapSandbox.execute({
+      manifest,
+      signature: signPluginManifest(manifest, privateKey),
+      entryBytes,
+    });
+    expect(res.ok, `bwrap [fetch [::1]] failed: ${res.reason ?? ""}`).toBe(true);
+    expect(res.blocked).toBe(false);
+    expect(res.result).toBe("HTTP_V6_OK");
+  });
+
+  it("isolates host environment variables, process signals/groups, runaway timeouts, and bundled plugins inside bwrap", async ({ skip }) => {
+    if (!(await probeBwrapAvailable())) {
+      skip("Rootless bwrap user namespaces unavailable in this environment");
+      return;
+    }
+
+    const hostEnv = buildCleanBwrapHostEnv();
+    expect(Object.keys(hostEnv)).toEqual(["PATH"]);
+
+    const prevOpenAi = process.env["OPENAI_API_KEY"];
+    const prevPassphrase = process.env["ASTRA_NAVI_PASSPHRASE"];
+    const prevLdPreload = process.env["LD_PRELOAD"];
+    process.env["OPENAI_API_KEY"] = "sk-host-secret-should-not-leak-9999";
+    process.env["ASTRA_NAVI_PASSPHRASE"] = "super-secret-passphrase-9999";
+    process.env["LD_PRELOAD"] = "/nonexistent/evil.so";
+
+    try {
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const sandbox = new PluginSandbox({
+        trustedPublicKeysPem: [publicKey],
+        timeoutMs: 1200,
+      });
+      sandboxes.push(sandbox);
+
+      // 1. Env & signal isolation check inside bwrap
+      const envAndSigBytes = Buffer.from(
+        [
+          "export default async function run() {",
+          "  const keys = Object.keys(process.env).sort();",
+          "  const hasSecrets = 'OPENAI_API_KEY' in process.env || 'ASTRA_NAVI_PASSPHRASE' in process.env || 'LD_PRELOAD' in process.env;",
+          "  let ppidKillOutcome = 'not_attempted';",
+          "  try { process.kill(process.ppid, 'SIGTERM'); ppidKillOutcome = 'sent'; } catch (e) { ppidKillOutcome = e.code || 'err'; }",
+          "  let negOneOutcome = 'not_attempted';",
+          "  try { process.kill(-1, 'SIGKILL'); negOneOutcome = 'sent'; } catch (e) { negOneOutcome = e.code || 'err'; }",
+          "  return { keys, hasSecrets, ppidKillOutcome, negOneOutcome, pid: process.pid, ppid: process.ppid };",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      const envSigManifest = {
+        id: "com.astra.env-sig-isolation",
+        name: "Env & Signal Isolation",
         version: "1.0.0",
         author: "Tester",
-        description: id,
+        description: "Checks scrubbed env and signal isolation",
         entry: "index.mjs",
-        permissions: ["connect_mcp"] as PluginPermissionScope[],
-        sha256: createHash("sha256").update(entryBytes).digest("hex"),
+        permissions: ["register_tool"] as PluginPermissionScope[],
+        sha256: createHash("sha256").update(envAndSigBytes).digest("hex"),
       };
-      const res = await sandbox.execute({
-        manifest,
-        signature: signPluginManifest(manifest, privateKey),
-        entryBytes,
+      const envSigRes = await sandbox.execute({
+        manifest: envSigManifest,
+        signature: signPluginManifest(envSigManifest, privateKey),
+        entryBytes: envAndSigBytes,
       });
-      expect(res.ok, `${name} [fetch [::1]] failed: ${res.reason ?? ""}`).toBe(true);
-      expect(res.blocked).toBe(false);
-      expect(res.result).toBe("HTTP_V6_OK");
-    };
+      expect(envSigRes.ok, envSigRes.reason).toBe(true);
+      expect(envSigRes.isolated).toBe(true);
+      expect(envSigRes.sandboxBackend).toBe("bwrap");
+      const out = envSigRes.result as {
+        keys: string[];
+        hasSecrets: boolean;
+        ppid: number;
+      };
+      expect(out.hasSecrets).toBe(false);
+      expect(out.keys).not.toContain("OPENAI_API_KEY");
+      expect(out.keys).not.toContain("ASTRA_NAVI_PASSPHRASE");
+      expect(out.keys).not.toContain("LD_PRELOAD");
+      expect(out.ppid).not.toBe(process.pid);
 
-    const workerSandbox = new PluginSandbox({
-      trustedPublicKeysPem: [publicKey],
-      probeBwrap: async () => false,
-    });
-    sandboxes.push(workerSandbox);
-    await runV6("worker_threads", workerSandbox);
+      // 2. Runaway plugin killed cleanly on timeout
+      const runawayBytes = Buffer.from(
+        "export default async () => { await new Promise((r) => setTimeout(r, 20_000)); return { ok: true }; };\n",
+        "utf8",
+      );
+      const runawayManifest = {
+        id: "com.astra.runaway-timeout",
+        name: "Runaway Timeout",
+        version: "1.0.0",
+        author: "Tester",
+        description: "Sleeps past timeout",
+        entry: "index.mjs",
+        permissions: ["register_tool"] as PluginPermissionScope[],
+        sha256: createHash("sha256").update(runawayBytes).digest("hex"),
+      };
+      const timeoutRes = await sandbox.execute({
+        manifest: runawayManifest,
+        signature: signPluginManifest(runawayManifest, privateKey),
+        entryBytes: runawayBytes,
+        timeoutMs: 300,
+      });
+      expect(timeoutRes.ok).toBe(false);
+      expect(timeoutRes.timedOut).toBe(true);
+      expect(timeoutRes.isolated).toBe(true);
+      expect(timeoutRes.sandboxBackend).toBe("bwrap");
 
-    if (await probeBwrapAvailable()) {
-      const bwrapSandbox = new PluginSandbox({
+      // 3. dispose() aborts active bwrap execution and awaits clean teardown
+      const disposeSandbox = new PluginSandbox({
         trustedPublicKeysPem: [publicKey],
-        preferBwrap: true,
-        requireBwrap: true,
-        timeoutMs: 8000,
+        timeoutMs: 10_000,
       });
-      sandboxes.push(bwrapSandbox);
-      await runV6("bwrap", bwrapSandbox);
+      const pending = disposeSandbox.execute({
+        manifest: runawayManifest,
+        signature: signPluginManifest(runawayManifest, privateKey),
+        entryBytes: runawayBytes,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await disposeSandbox.dispose();
+      const disposedRes = await pending;
+      expect(disposedRes.ok).toBe(false);
+
+      // 4. All 7 signed bundled plugins/*/index.mjs execute cleanly inside bwrap
+      const bundledSandbox = new PluginSandbox({ timeoutMs: 8_000 });
+      sandboxes.push(bundledSandbox);
+      const bundled = await loadAndVerifyAllPlugins(join(process.cwd(), "plugins"));
+      expect(bundled).toHaveLength(7);
+      for (const item of bundled) {
+        expect(item.ok, item.ok ? "" : item.reason).toBe(true);
+        if (!item.ok) continue;
+        const res = await bundledSandbox.execute({
+          manifest: item.manifest,
+          signature: item.signature,
+          entryBytes: item.entryBytes,
+          trustMode: "bundled",
+        });
+        expect(res.ok, `Bundled ${item.id} failed in bwrap: ${res.reason ?? ""}`).toBe(true);
+        expect(res.isolated).toBe(true);
+        expect(res.sandboxBackend).toBe("bwrap");
+      }
+    } finally {
+      if (prevOpenAi === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = prevOpenAi;
+      if (prevPassphrase === undefined) delete process.env["ASTRA_NAVI_PASSPHRASE"];
+      else process.env["ASTRA_NAVI_PASSPHRASE"] = prevPassphrase;
+      if (prevLdPreload === undefined) delete process.env["LD_PRELOAD"];
+      else process.env["LD_PRELOAD"] = prevLdPreload;
     }
-  });
+  }, 30_000);
 
   it("probeBwrapNodeAllowsNet retries transient timeouts/signals/spawn errors without poisoning cache and coalesces concurrent callers", async () => {
     resetBwrapNodeAllowsNetCacheForTest();
