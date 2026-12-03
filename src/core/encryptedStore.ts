@@ -12,6 +12,7 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -183,8 +184,12 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
   ];
   for (const [candidate, label] of targets) {
     try {
-      if (lstatSync(candidate).isSymbolicLink()) {
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink()) {
         return new Error(`Refused symlink ${label} "${basename(candidate)}".`);
+      }
+      if (!st.isFile()) {
+        return new Error(`Refused non-regular ${label} "${basename(candidate)}".`);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -200,14 +205,22 @@ function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   try {
     const entries = readdirSync(dataDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(dataDir, entry.name);
-      if (lstatSync(targetPath).isSymbolicLink()) {
-        throw new Error(`Refused symlink target "${entry.name}".`);
+      const st = lstatSync(targetPath);
+      if (entry.name.endsWith(".enc")) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refused symlink target "${entry.name}".`);
+        }
+        if (!st.isFile()) {
+          throw new Error(`Refused non-regular file "${entry.name}".`);
+        }
+      } else if (!st.isDirectory() && !st.isFile() && !st.isSymbolicLink()) {
+        throw new Error(`Refused non-regular file "${entry.name}".`);
       }
     }
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Refused symlink ")) {
+    if (error instanceof Error && error.message.startsWith("Refused ")) {
       throw error;
     }
     // Non-directory or unreadable; let normal callers handle.
@@ -224,7 +237,7 @@ function extractSealedEnvelopesFromWal(
   let buf: Buffer;
   try {
     const st = lstatSync(walPath);
-    if (st.isSymbolicLink() || st.size === 0) return [];
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return [];
     buf = readFileSync(walPath);
   } catch {
     return [];
@@ -323,7 +336,7 @@ function extractSealedEnvelopesFromWal(
 function walContainsSealedMarker(walPath: string): boolean {
   try {
     const st = lstatSync(walPath);
-    if (st.isSymbolicLink() || st.size === 0) return false;
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return false;
     const buf = readFileSync(walPath);
     return buf.includes(Buffer.from(SEALED_FIELD_PREFIX, "utf8"));
   } catch {
@@ -333,7 +346,8 @@ function walContainsSealedMarker(walPath: string): boolean {
 
 function hasSqliteWalHeader(walPath: string): boolean {
   try {
-    if (lstatSync(walPath).isSymbolicLink()) return false;
+    const st = lstatSync(walPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
     const buf = readFileSync(walPath);
     if (buf.length < 4) return false;
     const magic = buf.readUInt32BE(0);
@@ -361,13 +375,23 @@ function withSqliteProbeHandle<T>(
         symlinkRefused: true,
       };
     }
+    if (!st.isFile()) {
+      return {
+        ok: false,
+        error: new Error(`Refused non-regular SQLite database "${basename(dbPath)}".`),
+        hadWal: false,
+        empty: false,
+        symlinkRefused: true,
+      };
+    }
     stSize = st.size;
   } catch (error) {
     const sidecarSymErr = checkSqliteSymlinkError(dbPath);
     if (sidecarSymErr) {
       let walPresent: boolean;
       try {
-        walPresent = lstatSync(`${dbPath}-wal`).isSymbolicLink();
+        const wst = lstatSync(`${dbPath}-wal`);
+        walPresent = wst.isSymbolicLink() || !wst.isFile();
       } catch {
         walPresent = false;
       }
@@ -395,6 +419,15 @@ function withSqliteProbeHandle<T>(
         symlinkRefused: true,
       };
     }
+    if (!walSt.isFile()) {
+      return {
+        ok: false,
+        error: new Error(`Refused non-regular WAL file "${basename(walPath)}".`),
+        hadWal: true,
+        empty: false,
+        symlinkRefused: true,
+      };
+    }
     walSize = walSt.size;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -410,6 +443,15 @@ function withSqliteProbeHandle<T>(
       return {
         ok: false,
         error: new Error(`Refused symlink SHM file "${basename(shmPath)}".`),
+        hadWal: walSize > 0,
+        empty: false,
+        symlinkRefused: true,
+      };
+    }
+    if (!shmSt.isFile()) {
+      return {
+        ok: false,
+        error: new Error(`Refused non-regular SHM file "${basename(shmPath)}".`),
         hadWal: walSize > 0,
         empty: false,
         symlinkRefused: true,
@@ -653,6 +695,9 @@ function assertNotSymlinkSync(path: string): void {
     if (st.isSymbolicLink()) {
       throw new Error(`Refused symlink target "${basename(path)}".`);
     }
+    if (!st.isFile()) {
+      throw new Error(`Refused non-regular file "${basename(path)}".`);
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
@@ -664,9 +709,17 @@ export async function readFileNoFollow(filePath: string): Promise<Buffer> {
   if (st.isSymbolicLink()) {
     throw new Error(`Refused symlink target "${basename(filePath)}".`);
   }
+  if (!st.isFile()) {
+    throw new Error(`Refused non-regular file "${basename(filePath)}".`);
+  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
   try {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile()) {
+      throw new Error(`Refused non-regular file "${basename(filePath)}".`);
+    }
     return await handle.readFile();
   } finally {
     await handle.close().catch(() => undefined);
@@ -678,9 +731,17 @@ export function readFileNoFollowSync(filePath: string): Buffer {
   if (st.isSymbolicLink()) {
     throw new Error(`Refused symlink target "${basename(filePath)}".`);
   }
+  if (!st.isFile()) {
+    throw new Error(`Refused non-regular file "${basename(filePath)}".`);
+  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+  const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
   try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new Error(`Refused non-regular file "${basename(filePath)}".`);
+    }
     return readFileSync(fd);
   } finally {
     closeSync(fd);
@@ -867,12 +928,7 @@ export class EncryptedStore {
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
       const targetPath = join(this.dataDir, entry.name);
-      const st = lstatSync(targetPath);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Refused symlink target "${entry.name}".`);
-      }
-      if (!st.isFile()) continue;
-      const raw = readFileSync(targetPath, "utf8");
+      const raw = readFileNoFollowSync(targetPath).toString("utf8");
       this.unseal(raw, entry.name);
     }
 
@@ -1434,6 +1490,9 @@ export class EncryptedStore {
       const st = await lstat(path);
       if (st.isSymbolicLink()) {
         throw new Error(`Refused symlink target "${basename(path)}".`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`Refused non-regular file "${basename(path)}".`);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -2268,6 +2327,9 @@ export function createSqlitePreMigrationBackupSync(
     const walSt = lstatSync(walPath);
     if (walSt.isSymbolicLink()) {
       throw new Error(`Refused symlink WAL file "${basename(walPath)}".`);
+    }
+    if (!walSt.isFile()) {
+      throw new Error(`Refused non-regular WAL file "${basename(walPath)}".`);
     }
     walSize = walSt.size;
   } catch (error) {

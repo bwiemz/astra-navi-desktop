@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
 import {
@@ -382,7 +382,14 @@ export class ActionLog {
         try {
           raw = (await readFileNoFollow(this.file)).toString("utf8");
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            code === "ELOOP" ||
+            (error instanceof Error && error.message.startsWith("Refused "))
+          ) {
+            throw error;
+          }
+          if (code !== "ENOENT") {
             console.warn("[actions] could not read the record of what she did:", error);
             return;
           }
@@ -423,11 +430,18 @@ export class ActionLog {
     }
 
     try {
-      const raw = await readFile(this.file, "utf8");
+      const raw = (await readFileNoFollow(this.file)).toString("utf8");
       this.entries = this.parseLegacy(raw).slice(-this.limit);
       this.syncChainHead(this.entries);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        code === "ELOOP" ||
+        (error instanceof Error && error.message.startsWith("Refused "))
+      ) {
+        throw error;
+      }
+      if (code !== "ENOENT") {
         console.warn("[actions] could not read the record of what she did:", error);
       }
     }

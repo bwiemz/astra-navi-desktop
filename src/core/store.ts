@@ -258,8 +258,12 @@ export class HerStore {
         [`${file}-shm`, "SHM file"],
       ] as const) {
         try {
-          if (lstatSync(candidate).isSymbolicLink()) {
+          const st = lstatSync(candidate);
+          if (st.isSymbolicLink()) {
             throw new Error(`Refused symlink ${label} "${basename(candidate)}".`);
+          }
+          if (!st.isFile()) {
+            throw new Error(`Refused non-regular ${label} "${basename(candidate)}".`);
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
