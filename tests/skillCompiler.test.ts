@@ -6,6 +6,7 @@ import type { Embedder } from "../src/core/embedder.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import {
   CompiledSkillStore,
+  dryRunValidateSkill,
   renderSkillSteps,
   synthesizeSkillFromTrajectories,
   type ObservedTrajectory,
@@ -214,5 +215,64 @@ describe("Compiled Reusable Skill Synthesis (Tier 10 §5.2)", () => {
     const reloaded = new CompiledSkillStore(storeFile);
     await reloaded.load();
     expect(reloaded.get(out.skill.id)?.status).toBe("proposed");
+  });
+
+  it("rejects ReDoS patterns across propose, evolveMacro, recalibrate, renderSkillSteps, and dryRunValidateSkill (F17e)", async () => {
+    const dir = await makeTempDir();
+    const storeFile = join(dir, "skills-redos.json");
+    const store = new CompiledSkillStore(storeFile);
+    const out = synthesizeSkillFromTrajectories(sampleTrajectories());
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+
+    const badStepSkill = structuredClone(out.skill);
+    if (badStepSkill.steps[0]) {
+      badStepSkill.steps[0].expectedOutputPattern = "(a+)+$";
+    }
+    await expect(store.propose(badStepSkill)).rejects.toThrow(/Unsafe regular expression/i);
+
+    const badParamSkill = structuredClone(out.skill);
+    if (badParamSkill.params[0]) {
+      badParamSkill.params[0].pattern = "(a|ab)+";
+    }
+    await expect(store.propose(badParamSkill)).rejects.toThrow(/Unsafe regular expression/i);
+    expect(() => renderSkillSteps(badParamSkill, { path: "a".repeat(30) + "!" })).toThrow(
+      /Unsafe regular expression/i,
+    );
+
+    const report = await dryRunValidateSkill(badStepSkill, {
+      cases: [
+        {
+          name: "redos-case",
+          params: { path: "notes/day4.txt" },
+          policyContext: { workspace: dir, home: dir },
+          simulateStep: async () => ({ ok: true, output: "a".repeat(30) + "!" }),
+        },
+      ],
+    });
+    expect(report.passed).toBe(false);
+    expect(report.failures.join("\n")).toMatch(/Unsafe regular expression/i);
+
+    const proposed = await store.propose(out.skill);
+    const badEvolvedSteps = structuredClone(proposed.steps);
+    if (badEvolvedSteps[0]) {
+      badEvolvedSteps[0].expectedOutputPattern = "([a-z]+)*";
+    }
+    await expect(
+      store.evolveMacro(proposed.id, badEvolvedSteps, proposed.requiredCapabilities, {
+        cases: [
+          {
+            name: "ok",
+            params: { path: "notes/day4.txt" },
+            policyContext: { workspace: dir, home: dir },
+            simulateStep: async () => ({ ok: true, output: "ok" }),
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Unsafe regular expression/i);
+
+    await expect(
+      store.recalibrate(proposed.id, badEvolvedSteps, proposed.requiredCapabilities),
+    ).rejects.toThrow(/Unsafe regular expression/i);
   });
 });

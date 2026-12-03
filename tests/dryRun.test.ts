@@ -310,4 +310,29 @@ describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
     expect(result.steps[0]?.ok).toBe(false);
     expect(result.steps[0]?.exitCode).toBeNull();
   });
+
+  it("rejects ReDoS patterns in dryRunShellPipeline output_matches and file_contains postConditions (F17e)", async () => {
+    const src = await makeTempDir("ai-chan-dry-f17e-redos-");
+    await writeFile(join(src, "payload.txt"), "a".repeat(35) + "!\n", "utf8");
+    const runner = new CausalDryRunner({
+      exec: async () => ({ stdout: "ext4 /dev/sda1\n", stderr: "" }),
+    });
+
+    const t0 = Date.now();
+    const res = await runner.dryRunShellPipeline({
+      targetDir: src,
+      isolatedOnly: false,
+      steps: [{ title: "Emit string", command: "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'" }],
+      postConditions: [
+        { kind: "output_matches", pattern: "(a+)+$" },
+        { kind: "file_contains", path: "payload.txt", pattern: "([a-z]+)*$" },
+      ],
+    });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(res.ok).toBe(false);
+    expect(res.postConditions[0]?.passed).toBe(false);
+    expect(res.postConditions[0]?.detail).toMatch(/Unsafe regular expression/i);
+    expect(res.postConditions[1]?.passed).toBe(false);
+    expect(res.postConditions[1]?.detail).toMatch(/Unsafe regular expression/i);
+  });
 });

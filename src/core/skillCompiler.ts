@@ -11,6 +11,7 @@ import {
 } from "./memory.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { compileSafeRegex } from "./safeRegex.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -550,7 +551,10 @@ export function renderSkillSteps(
       if (hasUnseen(raw)) {
         throw new Error(`Parameter "${param.name}" contains forbidden invisible characters.`);
       }
-      if (param.pattern && !new RegExp(param.pattern).test(raw)) {
+      if (
+        param.pattern &&
+        !compileSafeRegex(param.pattern, `parameter "${param.name}"`).test(raw)
+      ) {
         throw new Error(`Parameter "${param.name}" failed format validation.`);
       }
     }
@@ -692,7 +696,10 @@ export async function dryRunValidateSkill(
         const sim = await testCase.simulateStep(step);
         const output = sim.output ?? "";
         const patternOk = step.expectedOutputPattern
-          ? new RegExp(step.expectedOutputPattern).test(output)
+          ? compileSafeRegex(
+              step.expectedOutputPattern,
+              `step ${step.index + 1} expectedOutputPattern`,
+            ).test(output)
           : true;
         const postOk = sim.ok && sim.postConditionMet !== false && patternOk;
         const errMsg = !sim.ok
@@ -803,6 +810,17 @@ export class CompiledSkillStore {
         throw new Error(
           `Skill "${parsed.slug}" declares undeclared capability "${step.capability}".`,
         );
+      }
+      if (step.expectedOutputPattern) {
+        compileSafeRegex(
+          step.expectedOutputPattern,
+          `skill "${parsed.slug}" expectedOutputPattern`,
+        );
+      }
+    }
+    for (const param of parsed.params) {
+      if (param.pattern) {
+        compileSafeRegex(param.pattern, `skill "${parsed.slug}" parameter "${param.name}"`);
       }
     }
     const stored = structuredClone(parsed);
@@ -915,6 +933,12 @@ export class CompiledSkillStore {
       if (!grantedCapabilities.includes(step.capability)) {
         throw new Error(
           `Evolved step ${idx + 1} capability "${step.capability}" exceeds granted capabilities.`,
+        );
+      }
+      if (step.expectedOutputPattern) {
+        compileSafeRegex(
+          step.expectedOutputPattern,
+          `evolved step ${idx + 1} expectedOutputPattern`,
         );
       }
       for (const [k, v] of Object.entries(step.argsTemplate)) {
@@ -1030,6 +1054,12 @@ export class CompiledSkillStore {
       if (!grantedCapabilities.includes(step.capability)) {
         throw new Error(
           `Recalibrated step ${idx + 1} capability "${step.capability}" exceeds granted capabilities.`,
+        );
+      }
+      if (step.expectedOutputPattern) {
+        compileSafeRegex(
+          step.expectedOutputPattern,
+          `recalibrated step ${idx + 1} expectedOutputPattern`,
         );
       }
       for (const [k, v] of Object.entries(step.argsTemplate)) {

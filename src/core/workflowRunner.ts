@@ -403,6 +403,40 @@ function validateAndSubstituteArgs(
   return rendered;
 }
 
+function validateWorkflowPatterns(spec: WorkflowSpec): void {
+  for (const step of spec.steps) {
+    if (step.expectedOutputPattern) {
+      compileSafeRegex(step.expectedOutputPattern, `step "${step.id}" expectedOutputPattern`);
+    }
+  }
+  for (const rev of spec.revisions) {
+    for (const step of rev.steps) {
+      if (step.expectedOutputPattern) {
+        compileSafeRegex(
+          step.expectedOutputPattern,
+          `revision ${rev.version} step "${step.id}" expectedOutputPattern`,
+        );
+      }
+    }
+  }
+  for (const param of spec.params) {
+    if (param.pattern) {
+      compileSafeRegex(param.pattern, `parameter "${param.name}"`);
+    }
+  }
+  const schemaProps = (spec.paramsSchema as { properties?: Record<string, unknown> })?.properties;
+  if (schemaProps && typeof schemaProps === "object" && !Array.isArray(schemaProps)) {
+    for (const [k, rawProp] of Object.entries(schemaProps)) {
+      if (typeof rawProp === "object" && rawProp !== null) {
+        const pattern = (rawProp as Record<string, unknown>)["pattern"];
+        if (typeof pattern === "string") {
+          compileSafeRegex(pattern, `paramsSchema.properties.${k}.pattern`);
+        }
+      }
+    }
+  }
+}
+
 function validateWorkflowParams(
   workflow: WorkflowSpec,
   params: Readonly<Record<string, unknown>>,
@@ -419,6 +453,9 @@ function validateWorkflowParams(
     if (FORBIDDEN_PARAM_NAMES.has(p.name)) {
       throw new Error(`Forbidden workflow parameter name "${p.name}".`);
     }
+    const compiledParamRegex = p.pattern
+      ? compileSafeRegex(p.pattern, `parameter "${p.name}"`)
+      : null;
     const rawVal = Object.hasOwn(params, p.name) ? params[p.name] : undefined;
     const val = rawVal !== undefined ? rawVal : p.defaultValue;
     if (val === undefined) {
@@ -432,7 +469,7 @@ function validateWorkflowParams(
       if (hasUnseen(val)) {
         throw new Error(`Workflow parameter "${p.name}" contains invisible characters.`);
       }
-      if (p.pattern && !compileSafeRegex(p.pattern, `parameter "${p.name}"`).test(val)) {
+      if (compiledParamRegex && !compiledParamRegex.test(val)) {
         throw new Error(`Workflow parameter "${p.name}" failed format validation.`);
       }
     } else if (p.type === "number") {
@@ -467,6 +504,10 @@ function validateWorkflowParams(
       if (FORBIDDEN_PARAM_NAMES.has(k)) {
         throw new Error(`Forbidden workflow parameter name "${k}".`);
       }
+      const compiledSchemaRegex =
+        typeof prop?.pattern === "string"
+          ? compileSafeRegex(prop.pattern, `parameter "${k}"`)
+          : null;
       const val = Object.hasOwn(params, k) ? params[k] : undefined;
       if (val === undefined) continue;
       if (prop?.type === "string" && typeof val !== "string") {
@@ -482,10 +523,7 @@ function validateWorkflowParams(
         if (hasUnseen(val)) {
           throw new Error(`Workflow parameter "${k}" contains invisible characters.`);
         }
-        if (
-          typeof prop?.pattern === "string" &&
-          !compileSafeRegex(prop.pattern, `parameter "${k}"`).test(val)
-        ) {
+        if (compiledSchemaRegex && !compiledSchemaRegex.test(val)) {
           throw new Error(`Workflow parameter "${k}" failed format validation.`);
         }
       }
@@ -1885,6 +1923,7 @@ export class WorkflowRunner {
       ratifiedAt: null,
       signature: bundle.signature,
     });
+    validateWorkflowPatterns(validatedSpec);
     if (this.dataDir) {
       await this.recorder.save(validatedSpec);
     }
@@ -1900,6 +1939,7 @@ export class WorkflowRunner {
       throw new Error(`Workflow "${workflowId}" is revoked and cannot be ratified.`);
     }
     assertBundleClean(existing, "workflow");
+    validateWorkflowPatterns(existing);
     const nowIso = this.now().toISOString();
     const updated: WorkflowSpec = {
       ...existing,
