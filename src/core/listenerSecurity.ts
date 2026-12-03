@@ -955,7 +955,7 @@ export function applyHardenedHttpServerTimeouts(
   server.requestTimeout = built.requestTimeout;
   server.keepAliveTimeout = built.keepAliveTimeout;
   server.maxHeadersCount = built.maxHeadersCount;
-  server.maxConnections = Math.max(4, options.maxConnections ?? 64);
+  server.maxConnections = Math.max(1, Math.trunc(options.maxConnections ?? 64));
 }
 
 /** Disables per-request inactivity timeouts once an HTTP stream upgrades to SSE. */

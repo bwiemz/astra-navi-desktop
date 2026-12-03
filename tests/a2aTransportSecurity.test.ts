@@ -684,4 +684,106 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
       await daemon.stop();
     }
   });
+
+  it("honors explicit maxConnections: 2 (rejecting a 3rd concurrent socket) and defaults to 64 when omitted", async () => {
+    const kpServer = genEd25519();
+    const certServer = genCert("a2a-conn-srv");
+    const certClient = genCert("a2a-conn-cli");
+    const tok = "astra_tok_a2a_conn_cap_1234";
+
+    const defaultServer = new A2aTransport({
+      nodeId: "srv-default-cap",
+      bearerToken: tok,
+      tls: {
+        keyPem: certServer.keyPem,
+        certPem: certServer.certPem,
+        caPem: certClient.certPem,
+      },
+      privateKeyPem: kpServer.privateKey,
+      publicKeyPem: kpServer.publicKey,
+    });
+    closers.push(() => defaultServer.close());
+    await defaultServer.start();
+    const defaultHttpsServer = (defaultServer as unknown as { server: { maxConnections: number } }).server;
+    expect(defaultHttpsServer.maxConnections).toBe(64);
+
+    const cappedServer = new A2aTransport({
+      nodeId: "srv-capped-2",
+      bearerToken: tok,
+      maxConnections: 2,
+      tls: {
+        keyPem: certServer.keyPem,
+        certPem: certServer.certPem,
+        caPem: certClient.certPem,
+      },
+      privateKeyPem: kpServer.privateKey,
+      publicKeyPem: kpServer.publicKey,
+    });
+    closers.push(() => cappedServer.close());
+    const started = await cappedServer.start();
+    const cappedHttpsServer = (cappedServer as unknown as { server: { maxConnections: number } }).server;
+    expect(cappedHttpsServer.maxConnections).toBe(2);
+
+    const target = new URL(started.url);
+    const heldSockets: ReturnType<typeof tlsConnect>[] = [];
+    closers.push(async () => {
+      for (const s of heldSockets) s.destroy();
+      heldSockets.length = 0;
+    });
+
+    const openHeldTls = () =>
+      new Promise<ReturnType<typeof tlsConnect>>((resolveSock, rejectSock) => {
+        const sock = tlsConnect({
+          host: "127.0.0.1",
+          port: Number(target.port),
+          ca: certServer.certPem,
+          cert: certClient.certPem,
+          key: certClient.keyPem,
+          rejectUnauthorized: true,
+        });
+        sock.once("secureConnect", () => resolveSock(sock));
+        sock.once("error", rejectSock);
+      });
+
+    heldSockets.push(await openHeldTls());
+    heldSockets.push(await openHeldTls());
+
+    let thirdRejected = false;
+    try {
+      const status = await new Promise<number>((resolveRes, rejectRes) => {
+        const req = httpsRequest(
+          {
+            hostname: "127.0.0.1",
+            port: Number(target.port),
+            path: "/a2a",
+            method: "POST",
+            ca: certServer.certPem,
+            cert: certClient.certPem,
+            key: certClient.keyPem,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": "2",
+              Authorization: `Bearer ${tok}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            resolveRes(res.statusCode ?? 0);
+          },
+        );
+        req.setTimeout(800, () => {
+          req.destroy(new Error("Timed out waiting on 3rd connection"));
+        });
+        req.on("error", rejectRes);
+        req.write("{}");
+        req.end();
+      });
+      if (status === 429 || status === 503) {
+        thirdRejected = true;
+      }
+    } catch {
+      thirdRejected = true;
+    }
+    expect(thirdRejected).toBe(true);
+  });
 });

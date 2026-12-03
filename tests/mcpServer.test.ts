@@ -540,6 +540,153 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(aliceDelete.status).toBe(204);
   });
 
+  it("F04: rejects client-supplied taskId in tools/call, resources/read, and resources/list on both HTTP and stdio without consuming unbound grants", async () => {
+    const dir = await makeTempDir("astra-mcp-f04-spoof-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const saved = await memory.save({
+      kind: "fact",
+      text: "Project codename is Helios",
+      provenanceClass: "owner_direct",
+    });
+
+    const grants = new CapabilityGrantStore({ home: dir });
+    const victimGrant = grants.issue({
+      taskId: "victim-task",
+      tools: ["memory_search", "memory_read"],
+      maxInvocations: 10,
+      home: dir,
+      workspace: dir,
+    });
+
+    const bearerToken = "mcp-unbound-auth-token";
+    const srv = await createMcpServer({
+      transport: "http",
+      dataDir: dir,
+      memory,
+      grants,
+      bearerToken,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const initRes = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearerToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get("mcp-session-id") ?? "";
+    expect(sessionId.length).toBeGreaterThan(0);
+
+    const postRpc = async (id: number, method: string, params: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+          "Mcp-Session-Id": sessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+      return (await res.json()) as { error?: { code: number; message: string }; result?: unknown };
+    };
+
+    // HTTP tools/call with params.taskId, _meta.taskId, and arguments.taskId
+    const httpToolSpoof = await postRpc(2, "tools/call", {
+      name: "memory_search",
+      taskId: "victim-task",
+      _meta: { taskId: "victim-task" },
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    expect(httpToolSpoof.error?.code).toBe(-32602);
+    expect(httpToolSpoof.result).toBeUndefined();
+
+    // HTTP tools/call with ONLY arguments.taskId (schema does not declare taskId)
+    const httpArgsTaskId = await postRpc(3, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    expect(httpArgsTaskId.error?.code).toBe(-32602);
+    expect(httpArgsTaskId.result).toBeUndefined();
+
+    // HTTP resources/read and resources/list with taskId / _meta.taskId
+    const httpResReadSpoof = await postRpc(4, "resources/read", {
+      uri: `astra://memory/${saved.memory.id}`,
+      taskId: "victim-task",
+    });
+    expect(httpResReadSpoof.error?.code).toBe(-32602);
+
+    const httpResListSpoof = await postRpc(5, "resources/list", {
+      _meta: { taskId: "victim-task" },
+    });
+    expect(httpResListSpoof.error?.code).toBe(-32602);
+
+    // Stdio transport must also reject spoofed taskId in tools/call & resources/read
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const responses: Record<string, unknown>[] = [];
+    let outBuf = "";
+    stdout.on("data", (chunk: Buffer) => {
+      outBuf += chunk.toString("utf8");
+      let nl = outBuf.indexOf("\n");
+      while (nl >= 0) {
+        const line = outBuf.slice(0, nl).trim();
+        outBuf = outBuf.slice(nl + 1);
+        if (line) responses.push(JSON.parse(line) as Record<string, unknown>);
+        nl = outBuf.indexOf("\n");
+      }
+    });
+
+    const stdioSrv = new McpServer({
+      transport: "stdio",
+      memory,
+      grants,
+      policyContext: { workspace: dir, home: dir },
+      stdin,
+      stdout,
+    });
+    closers.push(() => stdioSrv.close());
+    const servePromise = stdioSrv.serveStdio();
+
+    const sendStdio = (id: number, method: string, params: Record<string, unknown> = {}) => {
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    };
+    sendStdio(10, "initialize", {});
+    sendStdio(11, "tools/call", {
+      name: "memory_search",
+      taskId: "victim-task",
+      _meta: { taskId: "victim-task" },
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    sendStdio(12, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    sendStdio(13, "resources/read", {
+      uri: `astra://memory/${saved.memory.id}`,
+      _meta: { taskId: "victim-task" },
+    });
+    sendStdio(14, "resources/list", {
+      taskId: "victim-task",
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    stdin.end();
+    await servePromise;
+
+    const byId = new Map(responses.map((r) => [r["id"], r]));
+    expect((byId.get(11)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(12)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(13)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(14)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect(grants.get(victimGrant.grantId)?.remainingInvocations).toBe(10);
+  });
+
   it("F14b: enforces Host/Origin/OPTIONS checks, raw-TCP duplicate header checks, scoped token permissions, and MemoryAccessScope isolation", async () => {
     const dir = await makeTempDir("astra-mcp-f14b-scope-");
     const store = new HerStore(join(dir, "her.db"));

@@ -761,10 +761,15 @@ export class McpServer {
     const ctxTaskId = ctx.taskId?.trim() || undefined;
     const sessionTaskId = session?.taskId?.trim() || authIdentity?.taskId?.trim() || undefined;
     const reqTaskId = requestTaskId?.trim() || undefined;
+    if (reqTaskId) {
+      return {
+        ok: false,
+        reason: "Client-supplied taskId is not permitted for MCP CapabilityGrant.",
+      };
+    }
     if (
       this.transport === "http" &&
       !sessionId &&
-      !reqTaskId &&
       !optionsTaskId &&
       !ctxTaskId &&
       !sessionTaskId &&
@@ -782,7 +787,7 @@ export class McpServer {
       return { ok: true };
     }
 
-    const providedTaskIds = [optionsTaskId, ctxTaskId, sessionTaskId, reqTaskId].filter(
+    const providedTaskIds = [optionsTaskId, ctxTaskId, sessionTaskId].filter(
       (t): t is string => typeof t === "string" && t.length > 0,
     );
     if (new Set(providedTaskIds).size > 1) {
@@ -1090,6 +1095,19 @@ export class McpServer {
     }
 
     if (method === "resources/list") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in resources/list.",
+            },
+          },
+        };
+      }
       const ctx = this.resolvePolicyContext();
       const blockReason = this.getRpcBlockReason(ctx);
       if (blockReason) {
@@ -1188,6 +1206,19 @@ export class McpServer {
     }
 
     if (method === "resources/read") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in resources/read.",
+            },
+          },
+        };
+      }
       const uri = typeof params["uri"] === "string" ? params["uri"].trim() : "";
       const ctx = this.resolvePolicyContext();
       const blockReason = this.getRpcBlockReason(ctx);
@@ -1357,6 +1388,19 @@ export class McpServer {
     }
 
     if (method === "tools/call") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in tools/call.",
+            },
+          },
+        };
+      }
       const toolName = typeof params["name"] === "string" ? params["name"].trim() : "";
       const args =
         typeof params["arguments"] === "object" &&
@@ -1376,6 +1420,30 @@ export class McpServer {
             error: {
               code: -32601,
               message: `Tool "${toolName}" is not exposed by Astra McpServer.`,
+            },
+          },
+        };
+      }
+      const exposedProps =
+        typeof exposed.inputSchema["properties"] === "object" &&
+        exposed.inputSchema["properties"] !== null &&
+        !Array.isArray(exposed.inputSchema["properties"])
+          ? (exposed.inputSchema["properties"] as Record<string, unknown>)
+          : {};
+      if (
+        !Object.prototype.hasOwnProperty.call(exposedProps, "taskId") &&
+        Object.prototype.hasOwnProperty.call(args, "taskId") &&
+        args["taskId"] !== undefined
+      ) {
+        this.recordAudit(`mcp_server:${toolName}`, "Client-supplied arguments.taskId rejected", "refused");
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Invalid params: client-supplied arguments.taskId is not permitted for "${toolName}".`,
             },
           },
         };
