@@ -34,6 +34,7 @@ import {
   offMachineConsentKey,
   type BeforeModelStepContext,
   type BeforeModelStepResult,
+  type InferenceScope,
 } from "./openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
@@ -1519,7 +1520,7 @@ export class Brain {
           );
           if (!sameAsInitialTarget) {
             await ensureOffMachineConsent({
-              provider: targetProvider ?? ctx.provider ?? "remote",
+              provider: targetProvider ?? ctx.provider ?? "openai-compatible",
               scope: targetLocality,
               host: ctx.host ?? null,
             });
@@ -1536,10 +1537,11 @@ export class Brain {
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         const effectiveSystem = !activeLocality?.leavesMachine
           ? this.instructions({
-              provider: targetProvider ?? "remote",
+              provider: targetProvider ?? "openai-compatible",
               scope: targetLocality,
               host: ctx.host ?? null,
               leavesMachine: true,
+              label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
             })
           : ctx.systemPrompt;
         return {

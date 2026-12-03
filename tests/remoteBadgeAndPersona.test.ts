@@ -273,11 +273,11 @@ describe("Off-Machine Badge Locality, Dynamic Persona Prompt & Settings Disclosu
       });
       const audits =
         daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind: "model_call" }) ?? [];
-      const compatAudit = audits[0]!;
-      expect(compatAudit.provider).toBe("openai");
-      expect(compatAudit.modelId).toBe("qwen3.5:27b");
-      expect(compatAudit.locality).toBe("remote-internet");
-      expect(compatAudit.disclosedTargets).toEqual(["openai:qwen3.5:27b"]);
+      const compatAudit = audits[0];
+      expect(compatAudit?.provider).toBe("openai");
+      expect(compatAudit?.modelId).toBe("qwen3.5:27b");
+      expect(compatAudit?.locality).toBe("remote-internet");
+      expect(compatAudit?.disclosedTargets).toEqual(["openai:qwen3.5:27b"]);
 
       // 4. modelOverride "local-llama:auto" under remote openai-compatible routes to nativeLocalSession (NOT remote-llm.example.com)
       const remoteCountBeforeLocalOverride = seenUrls.filter((u) =>
@@ -290,7 +290,9 @@ describe("Off-Machine Badge Locality, Dynamic Persona Prompt & Settings Disclosu
         dryRun: true,
       });
       expect(dryLocalRes.dryRun).toBe(true);
-      const engine = daemon.getEngine()! as unknown as {
+      const rawEngine = daemon.getEngine();
+      if (!rawEngine) throw new Error("Expected daemon engine");
+      const engine = rawEngine as unknown as {
         nativeLocalSession: (s: string) => Promise<never>;
       };
       const origNative = engine.nativeLocalSession.bind(engine);

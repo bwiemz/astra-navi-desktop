@@ -512,7 +512,12 @@ async function isFile(path: string): Promise<boolean> {
 
 /** A separate conversation with the model for work done beside the main one. */
 export interface EngineWorker {
-  session: LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike;
+  session:
+    | LlamaChatSession
+    | OpenAiCompatibleSession
+    | (ChatSessionLike & {
+        meter(): { input: number; output: number; held: number; size: number; kept: number };
+      });
   /** Fires when the work must stop: the model is being let go. */
   signal: AbortSignal;
   /** Frees the worker's memory. Must always be called, however the work ended. */
@@ -1622,7 +1627,8 @@ export class LocalEngine {
     if (clean.length === 0) return [];
     const groups: ChatHistoryItem[][] = [];
     for (let i = 0; i < clean.length; i += 1) {
-      const item = clean[i]!;
+      const item = clean[i];
+      if (!item) continue;
       const next = clean[i + 1];
       if (item.type === "user" && next && next.type === "model") {
         groups.push([item, next]);
@@ -2337,61 +2343,66 @@ export class LocalEngine {
     const remote = this.activeRemoteConfig();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
-      const leavesMachine = checked.ok && checked.leavesMachine && checked.scope !== "local-loopback";
-      if (leavesMachine) {
-        await this.assertOffMachinePayloadAllowed(checked.scope, [instructions]);
+      const leavesScope =
+        checked.ok && checked.leavesMachine && checked.scope !== "local-loopback"
+          ? checked.scope
+          : null;
+      if (leavesScope) {
+        await this.assertOffMachinePayloadAllowed(leavesScope, [instructions]);
       }
       const scrub = (raw: string): string =>
         scrubTextForCloud(raw, new Map(), this.options.home, this.options.userName);
-      const outInstructions = leavesMachine ? scrub(instructions) : instructions;
+      const outInstructions = leavesScope ? scrub(instructions) : instructions;
       const stop = new AbortController();
       let finish: () => void = () => undefined;
       const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
       this.sideWorks.add(entry);
       const rawSession = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
-      const session: ChatSessionLike =
-        leavesMachine && checked.ok && checked.scope !== "local-loopback"
-          ? (() => {
-              const scope = checked.scope;
-              const mergeBeforeModelStep = (
-                callerHook?: BeforeModelStepHook,
-              ): BeforeModelStepHook => {
-                return async (ctx) => {
-                  await this.assertOffMachinePayloadAllowed(scope, [ctx.systemPrompt, ctx.messages]);
-                  const baseRes: BeforeModelStepResult = {
-                    systemPrompt: scrub(ctx.systemPrompt),
-                    scrubText: scrub,
-                  };
-                  if (!callerHook) return baseRes;
-                  const callerRes = await callerHook(ctx);
-                  if (!callerRes) return baseRes;
-                  const callerScrub = callerRes.scrubText;
-                  return {
-                    systemPrompt: scrub(callerRes.systemPrompt ?? ctx.systemPrompt),
-                    scrubText: callerScrub ? (s: string) => callerScrub(scrub(s)) : scrub,
-                  };
+      const session: EngineWorker["session"] = leavesScope
+        ? (() => {
+            const mergeBeforeModelStep = (
+              callerHook?: BeforeModelStepHook,
+            ): BeforeModelStepHook => {
+              return async (ctx) => {
+                await this.assertOffMachinePayloadAllowed(leavesScope, [ctx.systemPrompt, ctx.messages]);
+                const baseRes: BeforeModelStepResult = {
+                  systemPrompt: scrub(ctx.systemPrompt),
+                  scrubText: scrub,
+                };
+                if (!callerHook) return baseRes;
+                const callerRes = await callerHook(ctx);
+                if (!callerRes) return baseRes;
+                const callerScrub = callerRes.scrubText;
+                return {
+                  systemPrompt: scrub(callerRes.systemPrompt ?? ctx.systemPrompt),
+                  scrubText: callerScrub ? (s: string) => callerScrub(scrub(s)) : scrub,
                 };
               };
-              return {
-                getChatHistory: () => rawSession.getChatHistory(),
-                setChatHistory: (items) => rawSession.setChatHistory(items),
-                dispose: () => rawSession.dispose(),
-                prompt: async (text, options = {}) => {
-                  await this.assertOffMachinePayloadAllowed(scope, [text]);
-                  const safeText = scrub(text);
-                  return await rawSession.prompt(safeText, {
-                    ...options,
-                    beforeModelStep: mergeBeforeModelStep(options.beforeModelStep),
-                  });
-                },
-                decide: async (checkSpec, extra) =>
-                  await rawSession.decide(checkSpec, {
-                    ...extra,
-                    beforeModelStep: mergeBeforeModelStep(extra?.beforeModelStep),
-                  }),
-              };
-            })()
-          : rawSession;
+            };
+            const wrapped: ChatSessionLike & {
+              meter(): { input: number; output: number; held: number; size: number; kept: number };
+            } = {
+              getChatHistory: () => rawSession.getChatHistory(),
+              setChatHistory: (items) => rawSession.setChatHistory(items),
+              meter: () => rawSession.meter(),
+              dispose: () => rawSession.dispose(),
+              prompt: async (text, options = {}) => {
+                await this.assertOffMachinePayloadAllowed(leavesScope, [text]);
+                const safeText = scrub(text);
+                return await rawSession.prompt(safeText, {
+                  ...options,
+                  beforeModelStep: mergeBeforeModelStep(options.beforeModelStep),
+                });
+              },
+              decide: async (checkSpec, extra) =>
+                await rawSession.decide(checkSpec, {
+                  ...extra,
+                  beforeModelStep: mergeBeforeModelStep(extra?.beforeModelStep),
+                }),
+            };
+            return wrapped;
+          })()
+        : rawSession;
       let closed = false;
       return {
         session,

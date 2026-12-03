@@ -669,11 +669,12 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     expect(openAiBodies[1]).not.toContain(secret);
     expect(openAiBodies[1]).not.toContain("C:\\\\Users\\\\Alice");
     expect(openAiBodies[1]).not.toContain(home);
-    const oaParsed = JSON.parse(openAiBodies[1]!) as {
+    const oaParsed = JSON.parse(openAiBodies[1] ?? "{}") as {
       messages: Array<{ role: string; tool_calls?: Array<{ function: { arguments: string } }> }>;
     };
     const oaToolMsg = oaParsed.messages.find((m) => m.role === "assistant" && m.tool_calls?.length);
-    const oaArgsParsed = JSON.parse(oaToolMsg!.tool_calls![0]!.function.arguments) as Record<string, unknown>;
+    const oaArgsRaw = oaToolMsg?.tool_calls?.[0]?.function.arguments ?? "{}";
+    const oaArgsParsed = JSON.parse(oaArgsRaw) as Record<string, unknown>;
     expect(oaArgsParsed["count"]).toBe(3);
     expect(oaArgsParsed["flag"]).toBe(true);
     expect(oaArgsParsed["query"]).toBe("[hidden]");
@@ -973,7 +974,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     });
     await brain.whenIdle();
     expect(cloudPayloads.length).toBe(1);
-    const parsedCloud = JSON.parse(cloudPayloads[0]!) as {
+    const parsedCloud = JSON.parse(cloudPayloads[0] ?? "{}") as {
       messages: Array<{ role: string; content: string }>;
     };
     const userPayload = parsedCloud.messages.find((m) => m.role === "user")?.content ?? "";
@@ -1223,12 +1224,15 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       mode: "local-only",
       reason: "Internal payroll",
     });
-    const ruleSnapshot = policy.getRules().find((r) => r.id === "custom-url-title-clone")!;
-    ruleSnapshot.urls!.push("https://mutated.example.com/*");
-    ruleSnapshot.titles!.push("Mutated Title");
-    const ruleAfter = policy.getRules().find((r) => r.id === "custom-url-title-clone")!;
-    expect(ruleAfter.urls).toEqual(["https://internal.example.com/*"]);
-    expect(ruleAfter.titles).toEqual(["Payroll Portal"]);
+    const ruleSnapshot = policy.getRules().find((r) => r.id === "custom-url-title-clone");
+    if (!ruleSnapshot?.urls || !ruleSnapshot.titles) {
+      throw new Error("Expected cloned rule urls and titles");
+    }
+    ruleSnapshot.urls.push("https://mutated.example.com/*");
+    ruleSnapshot.titles.push("Mutated Title");
+    const ruleAfter = policy.getRules().find((r) => r.id === "custom-url-title-clone");
+    expect(ruleAfter?.urls).toEqual(["https://internal.example.com/*"]);
+    expect(ruleAfter?.titles).toEqual(["Payroll Portal"]);
 
     const config = new ConfigStore(join(dir, "config.json"));
     await config.load();
@@ -1387,7 +1391,12 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       {
         type: "model",
         response: [
-          { type: "functionCall", name: "read_file", params: { path: `${home}/finance/w2.pdf` } },
+          {
+            type: "functionCall",
+            name: "read_file",
+            params: { path: `${home}/finance/w2.pdf` },
+            result: "W2=150000",
+          },
           "W2 summary secret $150k",
         ],
       },
