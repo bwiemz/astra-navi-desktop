@@ -656,4 +656,106 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     expect(benignReply).toBe("cloud-escalated");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("blocks half-encoded protocol-relative prefixes with encoded userinfo delimiters across DataRoutingPolicy and ModelRouter while allowing benign POSIX controls", async () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+    const cloudFetchSpy = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: "cloud-escalated" }],
+          usage: { input_tokens: 5, output_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-half-enc-1234",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-reply",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-side",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: policy,
+      initialBindings: [
+        { taskId: "default", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    const halfEncodedVectors = [
+      "/%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f/user%2Fname:p%40ss@chase.com%2faccounts",
+      "/%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%252f/user%2Fname:p%40ss@chase.com%2faccounts",
+      "/%5cuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%5c/user%2Fname:p%40ss@chase.com%2faccounts",
+      "\\%5cuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%5c\\user%2Fname:p%40ss@chase.com%2faccounts",
+    ];
+
+    for (const [i, url] of halfEncodedVectors.entries()) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Visit ${url}`, buckets);
+      const decision = policy.evaluate({
+        urls: [...buckets.urls],
+        paths: [...buckets.paths],
+        targetLocality: "remote-internet",
+      });
+      expect(decision.allowed, `drp:${url}`).toBe(false);
+      expect(decision.matchedRuleId, `rule:${url}`).toBe("default-banking-sites");
+
+      const { session } = router.createSessionForTask({ taskId: `cascade-half-enc-${i}`, systemPrompt: "sys" });
+      await session.prompt(`First inspect ${url} and then summarize`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Benign POSIX controls remain allowed and escalate cleanly
+    const benignBuckets = {
+      paths: new Set<string>(),
+      urls: new Set<string>(),
+      apps: new Set<string>(),
+      titles: new Set<string>(),
+      dataKinds: new Set<string>(),
+    };
+    collectPrivacySignalsFromValue(
+      "See //usr/bin/env, /%2fusr/bin/env, %2f/var/www/README.md, /var/www/README.md, and // TODO: fix",
+      benignBuckets,
+    );
+    expect(
+      policy.evaluate({
+        urls: [...benignBuckets.urls],
+        paths: [...benignBuckets.paths],
+        targetLocality: "remote-internet",
+      }).allowed,
+    ).toBe(true);
+
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "cascade-benign-i11",
+      systemPrompt: "sys",
+    });
+    const benignReply = await benignSession.prompt(
+      "First inspect /%2fusr/bin/env and %2f/var/www/README.md and then summarize",
+    );
+    expect(benignReply).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
 });

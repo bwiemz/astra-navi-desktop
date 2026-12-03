@@ -448,11 +448,14 @@ function urlGlobToRegExp(rawGlob: string): RegExp {
   // Allow `https://host/*` to match `https://host`, `https://host/foo`, `https://host/foo/bar`.
   const wildcardTail = clean.endsWith("/*");
   const core = wildcardTail ? clean.slice(0, -2) : clean;
+  const schemeIdx = clean.indexOf("://");
+  const schemePrefixLen = schemeIdx >= 0 ? schemeIdx + 3 : 0;
+  const firstPathSlash = clean.indexOf("/", schemePrefixLen);
   let regexStr = "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     if (ch === "*") {
-      regexStr += ".*";
+      regexStr += firstPathSlash >= 0 && i < firstPathSlash ? "[^/]*" : ".*";
     } else if (ch === "?") {
       regexStr += ".";
     } else if (".+^${}()|[]\\".includes(ch)) {
@@ -512,7 +515,10 @@ function normalizeLeadingEncodedUrlPrefix(raw: string): string {
       /^([a-z][a-z0-9+.-]*)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/i,
       "$1://",
     )
-    .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
+    .replace(
+      /^(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/i,
+      "//",
+    );
 }
 
 function normalizeEncodedUrlPrefixesInText(raw: string): string {
@@ -522,7 +528,7 @@ function normalizeEncodedUrlPrefixesInText(raw: string): string {
       "$1$2://",
     )
     .replace(
-      /(^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(?:%(?:25)*(?:2f|5c)){2}/gi,
+      /(^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/gi,
       "$1//",
     );
 }
@@ -864,7 +870,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: false,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
           isUrl: false,
         },
       ];
@@ -1090,7 +1096,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
 function urlPatternHasExplicitPort(pattern: string): boolean {
   const afterScheme = pattern.trim().replace(/^[a-z*][a-z0-9+.-]*:\/\//i, "");
-  const authority = afterScheme.split("/", 1)[0] ?? "";
+  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
   return /:\d+$|:\*$/.test(authority);
 }
 
@@ -1346,6 +1352,15 @@ export class ExclusionPolicy {
     }
 
     const hostCandidates = new Set<string>();
+    const hostPortCandidates: Array<{ host: string; port: string }> = [];
+    const seenHostPort = new Set<string>();
+    const addHostPort = (host: string, port: string): void => {
+      if (!host || !port) return;
+      const key = `${host}|${port}`;
+      if (seenHostPort.has(key)) return;
+      seenHostPort.add(key);
+      hostPortCandidates.push({ host, port });
+    };
     const withPortCandidates = new Set<string>();
     const portlessCandidates = new Set<string>();
 
@@ -1384,6 +1399,11 @@ export class ExclusionPolicy {
             }
           }
         }
+        if (explicitPort) {
+          for (const h of hosts) {
+            addHostPort(h, explicitPort);
+          }
+        }
         const authorities = new Set<string>([rawAuthority].filter(Boolean));
         for (const h of hosts) {
           authorities.add(`${h}${portSuffix}`);
@@ -1410,13 +1430,21 @@ export class ExclusionPolicy {
           const sLower = sVar.toLowerCase();
           if (hasScheme) {
             for (const authority of authorities) {
-              withPortCandidates.add(`${scheme}//${authority}${pClean}`);
-              withPortCandidates.add(`${scheme}//${authority}${pLower}${sLower}`);
+              const oap = `${authority}${pClean}`;
+              const full = `${authority}${pLower}${sLower}`;
+              withPortCandidates.add(`${scheme}//${oap}`);
+              withPortCandidates.add(`${scheme}//${full}`);
+              withPortCandidates.add(oap);
+              withPortCandidates.add(full);
             }
-            if (parsed.port) {
+            if (parsed.port || explicitPort) {
               for (const h of hosts) {
-                portlessCandidates.add(`${scheme}//${h}${pClean}`);
-                portlessCandidates.add(`${scheme}//${h}${pLower}${sLower}`);
+                const pOap = `${h}${pClean}`;
+                const pFull = `${h}${pLower}${sLower}`;
+                portlessCandidates.add(`${scheme}//${pOap}`);
+                portlessCandidates.add(`${scheme}//${pFull}`);
+                portlessCandidates.add(pOap);
+                portlessCandidates.add(pFull);
               }
             }
           } else {
@@ -1430,7 +1458,7 @@ export class ExclusionPolicy {
               withPortCandidates.add(`https://${full}`);
               withPortCandidates.add(`http://${full}`);
             }
-            if (parsed.port) {
+            if (parsed.port || explicitPort) {
               for (const h of hosts) {
                 const pOap = `${h}${pClean}`;
                 const pFull = `${h}${pLower}${sLower}`;
@@ -1486,6 +1514,9 @@ export class ExclusionPolicy {
                   : [cleanHost];
               for (const h of expandedHosts) {
                 hostCandidates.add(h);
+                if (cleanPort) {
+                  addHostPort(h, cleanPort);
+                }
               }
               const splitTail = (t: string): [string, string] => {
                 const qIdx = t.search(/[?#]/);
@@ -1513,9 +1544,13 @@ export class ExclusionPolicy {
                   if (hasSchemeNow) {
                     withPortCandidates.add(`${schemePrefix}${normAuth}${pClean}`);
                     withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}${qLower}`);
+                    withPortCandidates.add(`${normAuth}${pClean}`);
+                    withPortCandidates.add(`${normAuth}${pLower}${qLower}`);
                     if (cleanPort) {
                       portlessCandidates.add(`${schemePrefix}${h}${pClean}`);
                       portlessCandidates.add(`${schemePrefix}${h}${pLower}${qLower}`);
+                      portlessCandidates.add(`${h}${pClean}`);
+                      portlessCandidates.add(`${h}${pLower}${qLower}`);
                     }
                   } else {
                     withPortCandidates.add(`${normAuth}${pClean}`);
@@ -1551,7 +1586,34 @@ export class ExclusionPolicy {
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pat of rule.urls) {
         const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
-        if (!cleanPat.includes("://") && !cleanPat.includes("/")) {
+        if (
+          !cleanPat.includes("://") &&
+          !cleanPat.includes("/") &&
+          !cleanPat.includes("?") &&
+          !cleanPat.includes("#")
+        ) {
+          const portRuleMatch = /^(\[[^\]]+\]|[^:/?#@]+):(\d+|\*)$/.exec(cleanPat);
+          if (portRuleMatch) {
+            const patHost = (portRuleMatch[1] ?? "").replace(/\.+$/, "");
+            const patPort = portRuleMatch[2] ?? "";
+            const patForms =
+              patHost.startsWith("[") && patHost.endsWith("]")
+                ? expandBracketedIpv6HostForms(patHost)
+                : [patHost];
+            for (const { host: hostLower, port: inputPort } of hostPortCandidates) {
+              if (patPort !== "*" && inputPort !== patPort) continue;
+              if (patHost.startsWith("*.")) {
+                const suffix = patHost.slice(1);
+                if (hostLower === patHost.slice(2) || hostLower.endsWith(suffix)) return true;
+              } else if (
+                patForms.some((p) => hostLower === p) ||
+                (!patHost.startsWith("[") && hostLower.endsWith(`.${patHost}`))
+              ) {
+                return true;
+              }
+            }
+            continue;
+          }
           // Domain-level rule e.g. `bank.example.com`, `*.bank.example.com`, or `[::1]`
           const patForms =
             cleanPat.startsWith("[") && cleanPat.endsWith("]")

@@ -931,4 +931,163 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
     expect(performance.now() - encRedosStart).toBeLessThan(1500);
   });
+
+  it("blocks half-encoded protocol-relative prefixes and schemeless path-scoped / host:port IPv6 and domain rules without ReDoS", async () => {
+    const root = await makeTempDir("astra-excl-i11-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const defaultPolicy = new ExclusionPolicy({ home, workspace: home });
+
+    // 1. Half-encoded protocol-relative prefixes (/%2f, %2f/, /%252f, %252f/, /%5c, %5c/, \%5c, %5c\)
+    const halfEncUrls = [
+      "/%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f/user%2Fname:p%40ss@chase.com%2faccounts",
+      "/%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%252f/user%2Fname:p%40ss@chase.com%2faccounts",
+      "/%5cuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%5c/user%2Fname:p%40ss@chase.com%2faccounts",
+      "\\%5cuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%5c\\user%2Fname:p%40ss@chase.com%2faccounts",
+    ];
+    for (const url of halfEncUrls) {
+      expect(isBankingUrl(url), `bank:${url}`).toBe(true);
+      expect(defaultPolicy.isExcluded({ url }), `excl:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: url }), `src:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ tags: [`uri:${url}`] }), `tag:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${url}` }), `exc:${url}`).toBe(true);
+
+      const refs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${url}`, tags: [`uri:${url}`] });
+      expect(
+        refs.some(
+          (r) =>
+            r.isUrlField &&
+            r.ref.includes("chase.com%2faccounts") &&
+            r.ref.startsWith("//"),
+        ),
+        `intactRef:${url}`,
+      ).toBe(true);
+
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Visit ${url}`, buckets);
+      expect(
+        [...buckets.urls].some((u) => extractHostnameFromUrlLike(u) === "chase.com"),
+        `collectHost:${url}`,
+      ).toBe(true);
+    }
+
+    // Benign POSIX controls remain unblocked & non-URL
+    for (const benign of [
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "%2f/usr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+      "/%2fvar/www/README.md",
+      "// TODO: fix",
+    ]) {
+      expect(isBankingUrl(benign), `benignBank:${benign}`).toBe(false);
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `See ${benign}` }), `benignExc:${benign}`).toBe(false);
+      expect(
+        extractMemoryPathRefs({ sourceExcerpt: `See ${benign}` }).filter((r) => r.isUrlField),
+        `benignUrlRefs:${benign}`,
+      ).toEqual([]);
+    }
+
+    // 2. Schemeless path-scoped & host:port IPv6/domain rules
+    const v6NoScheme = new ExclusionPolicy({ home, workspace: home, urls: ["[::ffff:127.0.0.1]/login*"] });
+    const v6NoSchemeHex = new ExclusionPolicy({ home, workspace: home, urls: ["[::ffff:7f00:1]/login*"] });
+    const v62001 = new ExclusionPolicy({ home, workspace: home, urls: ["[2001:db8:0:0::1]/login*"] });
+    const v6PortPath = new ExclusionPolicy({ home, workspace: home, urls: ["[::ffff:127.0.0.1]:8443/login*"] });
+    const v6HostPort = new ExclusionPolicy({ home, workspace: home, urls: ["[::ffff:127.0.0.1]:8443"] });
+    const domPath = new ExclusionPolicy({ home, workspace: home, urls: ["example.com/login*"] });
+    const domHostPort = new ExclusionPolicy({ home, workspace: home, urls: ["example.com:8443"] });
+    const wildDomPath = new ExclusionPolicy({ home, workspace: home, urls: ["*.example.com/login*"] });
+
+    for (const target of [
+      "https://[::ffff:7f00:1]/login",
+      "http://[::ffff:7f00:1]/login",
+      "https://[::ffff:127.0.0.1]/login",
+      "//[::ffff:7f00:1]/login",
+      "/%2fuser%2Fname:p%40ss@[::ffff:7f00:1]%2flogin",
+    ]) {
+      expect(v6NoScheme.isExcluded({ url: target }), `v6NoScheme:${target}`).toBe(true);
+      expect(v6NoSchemeHex.isExcluded({ url: target }), `v6NoSchemeHex:${target}`).toBe(true);
+    }
+    expect(v6NoScheme.isExcluded({ url: "https://[::ffff:7f00:1]/public" })).toBe(false);
+    expect(v6NoScheme.isExcluded({ url: "https://[::1]/login" })).toBe(false);
+
+    expect(v62001.isExcluded({ url: "https://[2001:db8::1]/login" })).toBe(true);
+    expect(v62001.isExcluded({ url: "https://[2001:db8::1]/public" })).toBe(false);
+
+    expect(v6PortPath.isExcluded({ url: "https://[::ffff:7f00:1]:8443/login" })).toBe(true);
+    expect(v6PortPath.isExcluded({ url: "https://[::ffff:7f00:1]:9443/login" })).toBe(false);
+    expect(v6PortPath.isExcluded({ url: "https://[::ffff:7f00:1]/login" })).toBe(false);
+
+    expect(v6HostPort.isExcluded({ url: "https://[::ffff:7f00:1]:8443/login" })).toBe(true);
+    expect(v6HostPort.isExcluded({ url: "//[::ffff:7f00:1]:8443/login" })).toBe(true);
+    expect(v6HostPort.isExcluded({ url: "https://[::ffff:127.0.0.1]:8443" })).toBe(true);
+    expect(v6HostPort.isExcluded({ url: "https://[::ffff:7f00:1]:9443/login" })).toBe(false);
+    expect(v6HostPort.isExcluded({ url: "https://[::ffff:7f00:1]/login" })).toBe(false);
+    expect(v6HostPort.isExcluded({ url: "https://[::1]:8443/login" })).toBe(false);
+
+    expect(domPath.isExcluded({ url: "https://example.com/login" })).toBe(true);
+    expect(domPath.isExcluded({ url: "http://example.com/login" })).toBe(true);
+    expect(domPath.isExcluded({ url: "https://example.com/public" })).toBe(false);
+    expect(domPath.isExcluded({ url: "https://evil-example.com/login" })).toBe(false);
+
+    expect(domHostPort.isExcluded({ url: "https://example.com:8443/login" })).toBe(true);
+    expect(domHostPort.isExcluded({ url: "https://sub.example.com:8443/login" })).toBe(true);
+    expect(domHostPort.isExcluded({ url: "https://example.com:9443/login" })).toBe(false);
+    expect(domHostPort.isExcluded({ url: "https://example.com/login" })).toBe(false);
+    expect(domHostPort.isExcluded({ url: "https://evil-example.com:8443/login" })).toBe(false);
+
+    expect(wildDomPath.isExcluded({ url: "https://sub.example.com/login" })).toBe(true);
+    expect(wildDomPath.isExcluded({ url: "https://evil.com/a.example.com/login" })).toBe(false);
+
+    // MemoryStore.save & retroactive Recall suppression with schemeless IPv6 path/host:port rules
+    const mem = new MemoryStore(join(root, "i11-v6.json"), undefined, { exclusionPolicy: v6NoScheme });
+    await mem.load();
+    await expect(
+      mem.save({
+        kind: "fact",
+        text: "Schemeless IPv6 secret",
+        tags: ["uri:https://[::ffff:7f00:1]/login"],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    const retroPolicy = new ExclusionPolicy({ home, workspace: home });
+    const retroMem = new MemoryStore(join(root, "i11-retro.json"), undefined, { exclusionPolicy: retroPolicy });
+    await retroMem.load();
+    await retroMem.save({
+      kind: "fact",
+      text: "RETRO_I11_NOSCHEME_V6 secret",
+      tags: ["uri:https://[::ffff:7f00:1]/login"],
+    });
+    await retroMem.save({
+      kind: "fact",
+      text: "RETRO_I11_HOSTPORT_V6 secret",
+      tags: ["uri:https://[::ffff:7f00:1]:8443/api"],
+    });
+    retroPolicy.addRule({ urls: ["[::ffff:127.0.0.1]/login*", "[::ffff:127.0.0.1]:8443"] });
+    const retroRecall = new Recall(retroMem, dummyEmbedder, undefined, { exclusionPolicy: retroPolicy });
+    expect((await retroRecall.unifiedSearch("RETRO_I11_NOSCHEME_V6")).memories).toEqual([]);
+    expect((await retroRecall.unifiedSearch("RETRO_I11_HOSTPORT_V6")).memories).toEqual([]);
+
+    // 3. O(n) linear timing for TEXT_REF_PATTERNS[6] on long uninterrupted [A-Za-z0-9_.-] runs after https://
+    const t6Start = performance.now();
+    for (const payload of [
+      `https%3a%2f%2f${"a".repeat(20000)}@chase.com`,
+      `https://${"a".repeat(20000)}@chase.com`,
+      `/%2f${"a".repeat(20000)}@chase.com`,
+    ]) {
+      expect(extractMemoryPathRefs({ sourceExcerpt: payload }).some((r) => r.isUrlField)).toBe(true);
+    }
+    expect(performance.now() - t6Start).toBeLessThan(250);
+  });
 });

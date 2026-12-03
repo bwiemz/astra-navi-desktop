@@ -2273,4 +2273,218 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
     expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I10");
   });
+
+  it("blocks half-encoded protocol-relative prefixes and schemeless IPv6 path/host:port ExclusionPolicy rules across HybridPipeline while allowing benign controls", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(vaultRoot, { recursive: true });
+
+    const halfEncVectors = [
+      ["v-half-slash-pct", "/%2fuser%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_SLASH_PCT"],
+      ["v-half-pct-slash", "%2f/user%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_PCT_SLASH"],
+      ["v-half-dbl-slash-pct", "/%252fuser%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_DBL_SLASH_PCT"],
+      ["v-half-dbl-pct-slash", "%252f/user%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_DBL_PCT_SLASH"],
+      ["v-half-slash-5c", "/%5cuser%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_SLASH_5C"],
+      ["v-half-5c-slash", "%5c/user%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_5C_SLASH"],
+      ["v-half-bslash-5c", "\\%5cuser%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_BSLASH_5C"],
+      ["v-half-5c-bslash", "%5c\\user%2Fname:p%40ss@chase.com%2faccounts", "TOK_HALF_5C_BSLASH"],
+    ] as const;
+
+    for (const [name, url, tok] of halfEncVectors) {
+      await writeFile(join(vaultRoot, `${name}.md`), `Visit ${url}\n${tok}\n`, "utf8");
+    }
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      "# Public\n// TODO: fix\nSee /%2fusr/bin/env, /var/www/README.md, %2fvar%2fwww%2fREADME.md\nTOK_BENIGN_I11\n",
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    expect((await vaultRag.reindex()).filesIndexed).toBe(halfEncVectors.length + 1);
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i11 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i11-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    for (const [name, , tok] of halfEncVectors) {
+      expect((await pipe.run({ taskId: `v-${name}`, query: tok, useVault: true })).usedCloud, name).toBe(false);
+    }
+    for (const [name, url] of halfEncVectors) {
+      const sPipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ text: `Visit ${url}` }),
+        home: dir,
+      });
+      expect((await sPipe.run({ taskId: `s-${name}`, query: "summarize", useScreen: true })).usedCloud, `s-${name}`).toBe(
+        false,
+      );
+      expect(
+        (
+          await pipe.run({
+            taskId: `i-${name}`,
+            query: "summarize",
+            items: [{ id: `it-${name}`, sourceKind: "document", text: `Visit ${url}` }],
+          })
+        ).usedCloud,
+        `i-${name}`,
+      ).toBe(false);
+    }
+
+    const db = new HerStore(join(dir, "recall-i11.db"));
+    const mem = new MemoryStore(join(dir, "recall-i11.json"), db);
+    await mem.load();
+    for (const [, url, tok] of halfEncVectors) {
+      await mem.save({
+        kind: "fact",
+        text: `${tok}_MEM note`,
+        sourceExcerpt: `Visit ${url}`,
+        provenanceClass: "owner_direct",
+      });
+    }
+    const recallPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem, offlineEmbedder, db),
+      home: dir,
+    });
+    for (const [name, , tok] of halfEncVectors) {
+      expect((await recallPipe.run({ taskId: `r-${name}`, query: `${tok}_MEM`, useRecall: true })).usedCloud, `r-${name}`).toBe(
+        false,
+      );
+    }
+    expect(cloudCalls).toBe(0);
+
+    // Schemeless path-scoped & host:port IPv6 rules across MemoryStore.save, Recall, and HybridPipeline
+    const v6NoSchemeExcl = new ExclusionPolicy({
+      home: dir,
+      workspace: dir,
+      urls: ["[::ffff:127.0.0.1]/login*", "[::ffff:127.0.0.1]:8443"],
+    });
+    const v6Mem = new MemoryStore(join(dir, "v6-i11.json"), db, { exclusionPolicy: v6NoSchemeExcl });
+    await v6Mem.load();
+    await expect(
+      v6Mem.save({
+        kind: "fact",
+        text: "TOK_V6_NOSCHEME_BLOCKED secret",
+        tags: ["uri:https://[::ffff:7f00:1]/login"],
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      v6Mem.save({
+        kind: "fact",
+        text: "TOK_V6_HOSTPORT_BLOCKED secret",
+        tags: ["uri:https://[::ffff:7f00:1]:8443/api"],
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await v6Mem.save({
+      kind: "fact",
+      text: "TOK_V6_NOSCHEME_PUBLIC public note",
+      tags: ["uri:https://[::ffff:7f00:1]/public"],
+      provenanceClass: "owner_direct",
+    });
+
+    const retroV6Excl = new ExclusionPolicy({ home: dir, workspace: dir });
+    const retroV6Mem = new MemoryStore(join(dir, "retro-v6-i11.json"), db, { exclusionPolicy: retroV6Excl });
+    await retroV6Mem.load();
+    await retroV6Mem.save({
+      kind: "fact",
+      text: "TOK_RETRO_V6_NOSCHEME secret_noscheme_token",
+      tags: ["uri:https://[::ffff:7f00:1]/login"],
+      provenanceClass: "owner_direct",
+    });
+    await retroV6Mem.save({
+      kind: "fact",
+      text: "TOK_RETRO_V6_HOSTPORT secret_hostport_token",
+      tags: ["uri:https://[::ffff:7f00:1]:8443/api"],
+      provenanceClass: "owner_direct",
+    });
+    retroV6Excl.addRule({ urls: ["[::ffff:127.0.0.1]/login*", "[::ffff:127.0.0.1]:8443"] });
+
+    const retroV6Pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(retroV6Mem, offlineEmbedder, db, { exclusionPolicy: retroV6Excl }),
+      home: dir,
+    });
+    const rRetroNoScheme = await retroV6Pipe.run({
+      taskId: "retro-v6-noscheme",
+      query: "TOK_RETRO_V6_NOSCHEME",
+      useRecall: true,
+    });
+    expect(rRetroNoScheme.scrubbedBrief).not.toContain("secret_noscheme_token");
+    const rRetroHostPort = await retroV6Pipe.run({
+      taskId: "retro-v6-hostport",
+      query: "TOK_RETRO_V6_HOSTPORT",
+      useRecall: true,
+    });
+    expect(rRetroHostPort.scrubbedBrief).not.toContain("secret_hostport_token");
+
+    // Non-matching /public path on the same IPv4-mapped IPv6 host remains unblocked
+    const publicV6Pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(v6Mem, offlineEmbedder, db, { exclusionPolicy: v6NoSchemeExcl }),
+      home: dir,
+    });
+    const rPublicV6 = await publicV6Pipe.run({ taskId: "public-v6-i11", query: "TOK_V6_NOSCHEME_PUBLIC", useRecall: true });
+    expect(rPublicV6.usedCloud).toBe(true);
+    expect(rPublicV6.scrubbedBrief).toContain("public note");
+    db.close();
+
+    // Benign vault README with /%2fusr/bin/env & %2fvar%2fwww%2fREADME.md routes cleanly to cloud
+    const rBenign = await pipe.run({ taskId: "v-benign-i11", query: "TOK_BENIGN_I11", useVault: true });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
+    expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I11");
+  });
 });
