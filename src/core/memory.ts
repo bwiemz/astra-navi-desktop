@@ -809,18 +809,16 @@ export class MemoryStore {
         cause: this.loadError,
       });
     }
-    if (!this.loaded) {
-      const encPath = this.encryptedFilePath();
-      if (this.encryptedStore && existsSync(encPath)) {
-        throw new Error(
-          `Refusing to overwrite existing encrypted memory "${this.encryptedEntryName()}" before load() has succeeded.`,
-        );
-      }
-      if (!this.encryptedStore && existsSync(encPath)) {
-        throw new Error(
-          `Refusing to write MemoryStore while encrypted memory "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
-        );
-      }
+    const encPath = this.encryptedFilePath();
+    if (!this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to write MemoryStore while encrypted memory "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+      );
+    }
+    if (!this.loaded && this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to overwrite existing encrypted memory "${this.encryptedEntryName()}" before load() has succeeded.`,
+      );
     }
   }
 
@@ -843,10 +841,23 @@ export class MemoryStore {
   }
 
   async load(): Promise<void> {
-    if (!this.encryptedStore && !this.db && existsSync(join(dirname(this.file), this.encryptedEntryName()))) {
-      this.encryptedStore = new EncryptedStore(
-        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
-      );
+    if (
+      !this.encryptedStore &&
+      !this.db?.getEncryptedStore() &&
+      existsSync(join(dirname(this.file), this.encryptedEntryName()))
+    ) {
+      try {
+        this.encryptedStore = new EncryptedStore(
+          resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
+        );
+        if (this.db) {
+          this.encryptedStore.registerAttachedStore(this.db);
+        }
+      } catch (error) {
+        this.loaded = false;
+        this.loadError = error;
+        throw error;
+      }
     }
 
     if (this.encryptedStore) {
@@ -2715,6 +2726,11 @@ export class MemoryStore {
           await enc.writeEncrypted(encName, payload);
           this.loaded = true;
           return;
+        }
+        if (existsSync(this.encryptedFilePath())) {
+          throw new Error(
+            `Refusing to write MemoryStore while encrypted memory "${encName}" exists on disk without an EncryptedStore.`,
+          );
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
         const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;

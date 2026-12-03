@@ -138,16 +138,16 @@ export class ConversationArchive {
         cause: this.loadError,
       });
     }
-    if (!this.store && !this.loaded) {
+    if (!this.store) {
       const encPath = this.encryptedFilePath();
-      if (this.encryptedStore && existsSync(encPath)) {
-        throw new Error(
-          `Refusing to overwrite existing encrypted archive "${this.encryptedEntryName()}" before load() has succeeded.`,
-        );
-      }
       if (!this.encryptedStore && existsSync(encPath)) {
         throw new Error(
           `Refusing to write ConversationArchive while encrypted archive "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+        );
+      }
+      if (!this.loaded && this.encryptedStore && existsSync(encPath)) {
+        throw new Error(
+          `Refusing to overwrite existing encrypted archive "${this.encryptedEntryName()}" before load() has succeeded.`,
         );
       }
     }
@@ -261,9 +261,15 @@ export class ConversationArchive {
     }
 
     if (!this.encryptedStore && existsSync(join(dirname(this.file), this.encryptedEntryName()))) {
-      this.encryptedStore = new EncryptedStore(
-        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
-      );
+      try {
+        this.encryptedStore = new EncryptedStore(
+          resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
+        );
+      } catch (error) {
+        this.loaded = false;
+        this.loadError = error;
+        throw error;
+      }
     }
 
     if (this.encryptedStore) {
@@ -510,6 +516,7 @@ export class ConversationArchive {
 
   /** Forgets every past conversation. */
   async clear(): Promise<void> {
+    this.assertWritable();
     if (this.store) {
       const store = this.store;
       if (store.isOpen) {
