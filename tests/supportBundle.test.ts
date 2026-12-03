@@ -590,4 +590,52 @@ describe("redacted support bundle", () => {
     );
     expect(() => assertSupportBundleSafe(JSON.stringify({ detail: pgpPub }))).not.toThrow();
   });
+
+  it("scrubs all listener bearer tokens, PSKs, and astra_tok_* patterns from support bundles", () => {
+    const localTok = "astra_tok_local_api_super_secret_1234567890";
+    const mcpTok = "astra_tok_mcp_super_secret_1234567890";
+    const a2aTok = "a2a-short-key";
+    const wyomingPsk = "wyoming-psk-99";
+    const lists = collectConfigRedactionLists({
+      listeners: {
+        localApi: { bearerToken: localTok },
+        mcpServer: { bearerToken: mcpTok },
+        a2a: { bearerToken: a2aTok },
+        wyoming: { psk: wyomingPsk },
+      },
+    });
+    expect(lists.credentials).toContain(localTok);
+    expect(lists.credentials).toContain(mcpTok);
+    expect(lists.credentials).toContain(a2aTok);
+    expect(lists.credentials).toContain(wyomingPsk);
+
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: "v24.0.0",
+      credentialLiterals: lists.credentials,
+      recentErrors: [
+        `localApi failed ${localTok}`,
+        `mcp failed ${mcpTok}`,
+        `a2a failed ${a2aTok}`,
+        `wyoming failed ${wyomingPsk}`,
+        `ephemeral astra_tok_unconfigured_token_abcdefghij123456`,
+      ],
+    });
+    const json = formatSupportBundleJson(bundle);
+    expect(json).not.toContain(localTok);
+    expect(json).not.toContain(mcpTok);
+    expect(json).not.toContain(a2aTok);
+    expect(json).not.toContain(wyomingPsk);
+    expect(json).not.toContain("astra_tok_unconfigured_token_abcdefghij123456");
+
+    expect(() =>
+      assertSupportBundleSafe(JSON.stringify({ detail: "astra_tok_leaked_token_1234567890abcdef" })),
+    ).toThrow(/unredacted API token/i);
+    expect(() =>
+      assertSupportBundleSafe(JSON.stringify({ bearerToken: "abc" })),
+    ).toThrow(/forbidden field/i);
+  });
 });

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID, timingSafeEqual } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -14,7 +14,25 @@ import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
 import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
-import { formatHostForUrl, validateListenerBindHost } from "./listenerSecurity.ts";
+import {
+  ALL_LOCAL_API_SCOPES,
+  ListenerTokenRegistry,
+  PerClientRateLimiter,
+  SseClientRegistry,
+  applyHardenedHttpServerTimeouts,
+  disableSocketTimeoutForSse,
+  extractBearerToken,
+  formatHostForUrl,
+  isMemoryInAccessScope,
+  normalizeClientIp,
+  validateHttpHostHeader,
+  validateHttpOriginHeader,
+  validateListenerBindHost,
+  type ListenerTokenInput,
+  type LocalApiScope,
+  type MemoryAccessScope,
+  type VerifiedListenerToken,
+} from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { extractMemoryPathRefs, McpServer, type McpServerOptions } from "./mcpServer.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
@@ -35,7 +53,12 @@ import type { WorkflowRunner } from "./workflowRunner.ts";
 export interface LocalApiServerOptions {
   host?: string;
   port?: number;
-  bearerToken: string;
+  bearerToken?: string;
+  bearerTokenScopes?: readonly LocalApiScope[];
+  bearerTokenMemoryScope?: MemoryAccessScope;
+  tokens?: readonly ListenerTokenInput[];
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
   dataDir?: string;
   encryptedStore?: EncryptedStore;
   keyring?: KeyringSecretBackend;
@@ -58,7 +81,14 @@ export interface LocalApiServerOptions {
   a2aPolicy?: A2aPolicyEngine;
   a2aTransport?: A2aTransport;
   rateLimitPerMinute?: number;
+  rateLimitNow?: () => number;
   maxBodyBytes?: number;
+  maxSseClients?: number;
+  maxSseClientsPerClient?: number;
+  sseHeartbeatMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
 }
 
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
@@ -73,16 +103,6 @@ function safeDecodePathParam(raw: string): string | null {
     }
     throw err;
   }
-}
-
-function bearerTokensMatch(authHeader: string | undefined, expectedToken: string): boolean {
-  if (!authHeader || !expectedToken) return false;
-  const prefix = "Bearer ";
-  if (!authHeader.startsWith(prefix)) return false;
-  const presented = Buffer.from(authHeader.slice(prefix.length), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (presented.length !== expected.length) return false;
-  return timingSafeEqual(presented, expected);
 }
 
 function scrubUnknown(value: unknown, depth = 0): unknown {
@@ -103,21 +123,37 @@ export class LocalApiServer {
   private readonly options: LocalApiServerOptions;
   private readonly host: string;
   private readonly requestedPort: number;
+  private boundPort = 0;
   private readonly rateLimitPerMinute: number;
   private readonly maxBodyBytes: number;
+  private readonly tokenRegistry: ListenerTokenRegistry;
+  private readonly preAuthLimiter: PerClientRateLimiter;
+  private readonly clientLimiter: PerClientRateLimiter;
+  private readonly sseClients: SseClientRegistry<VerifiedListenerToken>;
   private memory: MemoryStore | null;
   private episodicGraph: EpisodicGraph | null;
   private ownedStore: HerStore | null = null;
   private server: Server | null = null;
   private listenBaseUrl = "";
-  private readonly sseClients = new Set<ServerResponse>();
-  private readonly requestTimestamps: number[] = [];
   private unsubscribeBus: (() => void) | null = null;
 
   constructor(options: LocalApiServerOptions) {
-    if (!options.bearerToken || !options.bearerToken.trim()) {
-      throw new Error("LocalApiServer requires a non-empty bearerToken.");
+    const tokenEntries: ListenerTokenInput[] = [...(options.tokens ?? [])];
+    if (options.bearerToken && options.bearerToken.trim()) {
+      tokenEntries.push({
+        id: "primary",
+        label: "Primary Local API Token",
+        token: options.bearerToken.trim(),
+        scopes: options.bearerTokenScopes ?? ALL_LOCAL_API_SCOPES,
+        memoryScope: options.bearerTokenMemoryScope,
+      });
     }
+    if (tokenEntries.length === 0) {
+      throw new Error("LocalApiServer requires a non-empty bearerToken or tokens list.");
+    }
+    this.tokenRegistry = new ListenerTokenRegistry(tokenEntries, {
+      defaultScopes: ["read:health"],
+    });
     this.options = options;
     const rawHost = (options.host ?? "127.0.0.1").trim();
     const bindCheck = validateListenerBindHost("localApi", rawHost);
@@ -130,6 +166,21 @@ export class LocalApiServer {
       1,
       Math.trunc(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MIN),
     );
+    this.preAuthLimiter = new PerClientRateLimiter({
+      limit: Math.max(this.rateLimitPerMinute * 2, 60),
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.clientLimiter = new PerClientRateLimiter({
+      limit: this.rateLimitPerMinute,
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.sseClients = new SseClientRegistry<VerifiedListenerToken>({
+      maxClients: options.maxSseClients ?? 16,
+      maxPerClient: options.maxSseClientsPerClient ?? 4,
+      heartbeatMs: options.sseHeartbeatMs ?? 25_000,
+    });
     this.maxBodyBytes = Math.max(1024, Math.trunc(options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES));
     this.memory = options.memory ?? null;
     this.episodicGraph = options.episodicGraph ?? null;
@@ -182,8 +233,13 @@ export class LocalApiServer {
     }
   }
 
-  private isMemoryAllowed(m: Memory, ctx: PolicyContext = this.resolvePolicyContext()): boolean {
+  private isMemoryAllowed(
+    m: Memory,
+    ctx: PolicyContext = this.resolvePolicyContext(),
+    identity?: VerifiedListenerToken,
+  ): boolean {
     if (!isActiveMemory(m)) return false;
+    if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
     if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
       if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) {
@@ -316,6 +372,84 @@ export class LocalApiServer {
     return true;
   }
 
+  private getExternalReadBlockReason(ctx: PolicyContext): string | null {
+    if (ctx.handsOff === true) {
+      return "Hands-off mode blocks external API reads.";
+    }
+    if (
+      ctx.visualTaint === true ||
+      ctx.sight?.isVisuallyTainted() === true ||
+      ctx.readOutsideText === true
+    ) {
+      return "Active taint latch blocks external API reads.";
+    }
+    return null;
+  }
+
+  private isRecordPayloadAllowed(
+    value: unknown,
+    ctx: PolicyContext,
+    depth = 0,
+  ): boolean {
+    if (depth > 8 || value === null || value === undefined) return true;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return true;
+      for (const { ref, isUrlField } of extractMemoryPathRefs({ sourceExcerpt: trimmed })) {
+        if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) return false;
+      }
+      return true;
+    }
+    if (Array.isArray(value)) {
+      return value.every((item) => this.isRecordPayloadAllowed(item, ctx, depth + 1));
+    }
+    if (typeof value === "object") {
+      const obj = value as Record<string, unknown>;
+      if (obj["tainted"] === true || obj["provenanceClass"] === "outside_tainted") {
+        return false;
+      }
+      for (const v of Object.values(obj)) {
+        if (!this.isRecordPayloadAllowed(v, ctx, depth + 1)) return false;
+      }
+    }
+    return true;
+  }
+
+  private isEventVisibleToClient(
+    eventName: string,
+    data: Record<string, unknown>,
+    identity: VerifiedListenerToken,
+  ): boolean {
+    if (eventName.startsWith("memory.")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:memory")) return false;
+      const ns = typeof data["namespace"] === "string" ? data["namespace"].trim() : "";
+      if (
+        !identity.memoryScope.allowAllNamespaces &&
+        !identity.memoryScope.namespaces.includes(ns)
+      ) {
+        return false;
+      }
+      const vis = data["visibility"];
+      const sens = data["sensitivity"];
+      if (
+        (vis === "private" || sens === "sensitive") &&
+        !identity.memoryScope.visibilities.includes("private")
+      ) {
+        return false;
+      }
+    }
+    if (eventName.startsWith("task.") && !this.tokenRegistry.hasScope(identity, "read:tasks")) {
+      return false;
+    }
+    if (
+      eventName.startsWith("workflow.") &&
+      !this.tokenRegistry.hasScope(identity, "read:workflows")
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   private sanitizeMemory(m: Memory): Record<string, unknown> {
     return {
       id: m.id,
@@ -323,6 +457,8 @@ export class LocalApiServer {
       text: withoutSecrets(m.text),
       provenanceClass: inferProvenanceClass(m),
       tags: m.tags.map((t) => withoutSecrets(t)),
+      ...(m.namespace ? { namespace: m.namespace } : {}),
+      ...(m.visibility ? { visibility: m.visibility } : {}),
       createdAt: m.createdAt,
       updatedAt: m.updatedAt,
     };
@@ -330,6 +466,13 @@ export class LocalApiServer {
 
   emitEvent(eventName: string, data: Record<string, unknown> = {}): void {
     const cleanName = eventName.replace(/[\r\n]/g, "").trim() || "message";
+    const ctx = this.resolvePolicyContext();
+    if (this.getExternalReadBlockReason(ctx) !== null) {
+      return;
+    }
+    if (!this.isRecordPayloadAllowed(data, ctx)) {
+      return;
+    }
     const scrubbedData = scrubUnknown(data) as Record<string, unknown>;
     const envelope = {
       event: cleanName,
@@ -337,12 +480,11 @@ export class LocalApiServer {
       at: new Date().toISOString(),
     };
     const serialized = `event: ${cleanName}\ndata: ${JSON.stringify(envelope)}\n\n`;
-    for (const client of this.sseClients) {
-      if (client.writableEnded || client.destroyed) {
-        this.sseClients.delete(client);
+    for (const client of this.sseClients.entries()) {
+      if (!this.isEventVisibleToClient(cleanName, data, client.identity)) {
         continue;
       }
-      client.write(serialized);
+      this.sseClients.writeFrame(client, serialized);
     }
     if (this.options.eventBus?.isEnabled()) {
       this.options.eventBus.emit({
@@ -355,19 +497,6 @@ export class LocalApiServer {
 
   publish(eventName: string, data: Record<string, unknown> = {}): void {
     this.emitEvent(eventName, data);
-  }
-
-  private checkRateLimit(): boolean {
-    const now = Date.now();
-    const cutoff = now - 60_000;
-    while (this.requestTimestamps.length > 0 && (this.requestTimestamps[0] ?? 0) <= cutoff) {
-      this.requestTimestamps.shift();
-    }
-    if (this.requestTimestamps.length >= this.rateLimitPerMinute) {
-      return false;
-    }
-    this.requestTimestamps.push(now);
-    return true;
   }
 
   private readJsonBody(req: IncomingMessage): Promise<
@@ -437,20 +566,70 @@ export class LocalApiServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!bearerTokensMatch(req.headers.authorization, this.options.bearerToken)) {
-      this.sendJson(res, 401, { error: "Unauthorized" });
+    const hostCheck = validateHttpHostHeader(req, {
+      mode: "loopback",
+      expectedPort: this.boundPort || undefined,
+      allowedHosts: this.options.allowedHosts,
+    });
+    if (!hostCheck.ok) {
+      this.sendJson(res, 403, { error: hostCheck.reason });
       return;
     }
 
-    if (!this.checkRateLimit()) {
-      this.sendJson(res, 429, { error: "Rate limit exceeded" });
+    const originCheck = validateHttpOriginHeader(req, {
+      expectedPort: this.boundPort || undefined,
+      allowedOrigins: this.options.allowedOrigins,
+      boundHost: this.host,
+    });
+    if (!originCheck.ok) {
+      this.sendJson(res, 403, { error: originCheck.reason });
       return;
     }
 
     const method = (req.method ?? "GET").toUpperCase();
+    if (method === "OPTIONS") {
+      this.sendJson(res, 403, { error: "Cross-origin preflight requests are disabled." });
+      return;
+    }
+
+    const clientIp = normalizeClientIp(req.socket?.remoteAddress);
+    const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+    if (!preAuthRate.allowed) {
+      this.sendJson(
+        res,
+        429,
+        { error: "Rate limit exceeded" },
+        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+      );
+      return;
+    }
+
+    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+    if (!identity) {
+      this.sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    const clientKey = `ip:${clientIp}|tok:${identity.id}`;
+    const rate = this.clientLimiter.consume(clientKey);
+    if (!rate.allowed) {
+      this.sendJson(
+        res,
+        429,
+        { error: "Rate limit exceeded" },
+        { "Retry-After": String(rate.retryAfterSeconds) },
+      );
+      return;
+    }
+
     const pathname = (req.url ?? "/").split("?")[0] ?? "/";
 
     if (method === "GET" && pathname === "/v1/health") {
+      if (!this.tokenRegistry.hasScope(identity, "read:health")) {
+        this.sendJson(res, 403, { error: "Insufficient token scope." });
+        return;
+      }
+      const ctx = this.resolvePolicyContext();
       const offline = this.options.offlineCoordinator?.getState() ?? {
         online: true,
         mode: "normal" as const,
@@ -463,142 +642,8 @@ export class LocalApiServer {
         ok: true,
         mode: offline.mode,
         offline,
+        handsOff: ctx.handsOff === true,
         version: "1.0.0",
-      });
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/events") {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      });
-      res.write(": connected\n\n");
-      this.sseClients.add(res);
-      req.on("close", () => {
-        this.sseClients.delete(res);
-      });
-      return;
-    }
-
-    if (method === "POST" && pathname === "/v1/memory/search") {
-      const body = await this.readJsonBody(req);
-      if (!body.ok) {
-        this.sendJson(res, body.status, { error: body.error });
-        return;
-      }
-      const query = body.data["query"];
-      if (typeof query !== "string" || !query.trim()) {
-        this.sendJson(res, 400, { error: "Missing required string field: query" });
-        return;
-      }
-      const limit =
-        typeof body.data["limit"] === "number" && Number.isFinite(body.data["limit"])
-          ? Math.max(1, Math.min(50, Math.trunc(body.data["limit"])))
-          : 10;
-
-      const ctx = this.resolvePolicyContext();
-      const seenIds = new Set<string>();
-      const results: Record<string, unknown>[] = [];
-      if (this.memory) {
-        for (const hit of this.memory.search(query, limit * 2)) {
-          if (!this.isMemoryAllowed(hit, ctx) || seenIds.has(hit.id)) continue;
-          seenIds.add(hit.id);
-          results.push(this.sanitizeMemory(hit));
-        }
-        const lowerQ = query.trim().toLowerCase();
-        for (const candidate of this.memory.all()) {
-          if (results.length >= limit) break;
-          if (!this.isMemoryAllowed(candidate, ctx) || seenIds.has(candidate.id)) continue;
-          if (
-            candidate.text.toLowerCase().includes(lowerQ) ||
-            candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
-          ) {
-            seenIds.add(candidate.id);
-            results.push(this.sanitizeMemory(candidate));
-          }
-        }
-      }
-
-      const episodes = this.episodicGraph
-        ? this.episodicGraph
-            .queryEpisodes({
-              query,
-              limit: Math.min(200, limit * 5),
-              includeInvalidated: false,
-              includeOutsideTainted: false,
-              exclusionPolicy: this.options.exclusionPolicy,
-            })
-            .filter((ep) => this.isEpisodeAllowed(ep, ctx))
-            .slice(0, limit)
-            .map((ep) => ({
-              id: ep.id,
-              kind: ep.kind,
-              at: ep.at,
-              activeApp: ep.activeApp,
-              summary: withoutSecrets(ep.summary),
-            }))
-        : [];
-
-      this.sendJson(res, 200, { results: results.slice(0, limit), episodes });
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/memory") {
-      const ctx = this.resolvePolicyContext();
-      const memories = (this.memory?.all() ?? [])
-        .filter((m) => this.isMemoryAllowed(m, ctx))
-        .map((m) => this.sanitizeMemory(m));
-      this.sendJson(res, 200, { memories });
-      return;
-    }
-
-    if (method === "GET" && pathname.startsWith("/v1/memory/")) {
-      const memId = safeDecodePathParam(pathname.slice("/v1/memory/".length));
-      if (memId === null) {
-        this.sendJson(res, 400, { error: "Invalid URL encoding" });
-        return;
-      }
-      const ctx = this.resolvePolicyContext();
-      const found = memId ? this.memory?.get(memId) : undefined;
-      if (!found || !this.isMemoryAllowed(found, ctx)) {
-        this.sendJson(res, 404, { error: "Memory not found" });
-        return;
-      }
-      this.sendJson(res, 200, { memory: this.sanitizeMemory(found) });
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/tasks") {
-      const tasks = this.options.agentQueue ? this.options.agentQueue.listSync() : [];
-      this.sendJson(res, 200, { tasks });
-      return;
-    }
-
-    if (pathname === "/v1/tasks") {
-      this.sendJson(
-        res,
-        405,
-        { error: "LocalApiServer is strictly read-only; POST /v1/tasks is disabled." },
-        { Allow: "GET" },
-      );
-      return;
-    }
-
-    if (method === "GET" && pathname === "/v1/workflows") {
-      const workflows = this.options.workflowRecorder
-        ? await this.options.workflowRecorder.list()
-        : [];
-      this.sendJson(res, 200, {
-        workflows: workflows.map((w) => ({
-          id: w.id,
-          name: w.name,
-          version: w.version,
-          status: w.status,
-          stepCount: w.steps.length,
-          updatedAt: w.updatedAt,
-        })),
       });
       return;
     }
@@ -622,7 +667,181 @@ export class LocalApiServer {
       return;
     }
 
+    if (pathname === "/v1/tasks" && method !== "GET") {
+      this.sendJson(
+        res,
+        405,
+        { error: "LocalApiServer is strictly read-only; POST /v1/tasks is disabled." },
+        { Allow: "GET" },
+      );
+      return;
+    }
+
+    const requireActiveReadAccess = (requiredScope: LocalApiScope): PolicyContext | null => {
+      if (!this.tokenRegistry.hasScope(identity, requiredScope)) {
+        this.sendJson(res, 403, { error: "Insufficient token scope." });
+        return null;
+      }
+      const ctx = this.resolvePolicyContext();
+      const blockReason = this.getExternalReadBlockReason(ctx);
+      if (blockReason) {
+        this.sendJson(res, 403, { error: blockReason });
+        return null;
+      }
+      return ctx;
+    };
+
+    if (method === "GET" && pathname === "/v1/events") {
+      const ctx = requireActiveReadAccess("read:events");
+      if (!ctx) return;
+      const added = this.sseClients.tryAdd(req, res, clientKey, identity);
+      if (!added.ok) {
+        this.sendJson(res, added.status, { error: added.reason });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      disableSocketTimeoutForSse(req, res);
+      this.sseClients.writeFrame(added.entry, ": connected\n\n");
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/memory/search") {
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
+      const body = await this.readJsonBody(req);
+      if (!body.ok) {
+        this.sendJson(res, body.status, { error: body.error });
+        return;
+      }
+      const query = body.data["query"];
+      if (typeof query !== "string" || !query.trim()) {
+        this.sendJson(res, 400, { error: "Missing required string field: query" });
+        return;
+      }
+      const limit =
+        typeof body.data["limit"] === "number" && Number.isFinite(body.data["limit"])
+          ? Math.max(1, Math.min(50, Math.trunc(body.data["limit"])))
+          : 10;
+
+      const seenIds = new Set<string>();
+      const results: Record<string, unknown>[] = [];
+      if (this.memory) {
+        for (const hit of this.memory.search(query, limit * 2)) {
+          if (!this.isMemoryAllowed(hit, ctx, identity) || seenIds.has(hit.id)) continue;
+          seenIds.add(hit.id);
+          results.push(this.sanitizeMemory(hit));
+        }
+        const lowerQ = query.trim().toLowerCase();
+        for (const candidate of this.memory.all()) {
+          if (results.length >= limit) break;
+          if (!this.isMemoryAllowed(candidate, ctx, identity) || seenIds.has(candidate.id)) {
+            continue;
+          }
+          if (
+            candidate.text.toLowerCase().includes(lowerQ) ||
+            candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+          ) {
+            seenIds.add(candidate.id);
+            results.push(this.sanitizeMemory(candidate));
+          }
+        }
+      }
+
+      const episodes =
+        this.episodicGraph && identity.memoryScope.allowEpisodes
+          ? this.episodicGraph
+              .queryEpisodes({
+                query,
+                limit: Math.min(200, limit * 5),
+                includeInvalidated: false,
+                includeOutsideTainted: false,
+                exclusionPolicy: this.options.exclusionPolicy,
+              })
+              .filter((ep) => this.isEpisodeAllowed(ep, ctx))
+              .slice(0, limit)
+              .map((ep) => ({
+                id: ep.id,
+                kind: ep.kind,
+                at: ep.at,
+                activeApp: ep.activeApp,
+                summary: withoutSecrets(ep.summary),
+              }))
+          : [];
+
+      this.sendJson(res, 200, { results: results.slice(0, limit), episodes });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/memory") {
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
+      const memories = (this.memory?.all() ?? [])
+        .filter((m) => this.isMemoryAllowed(m, ctx, identity))
+        .map((m) => this.sanitizeMemory(m));
+      this.sendJson(res, 200, { memories });
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/v1/memory/")) {
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
+      const memId = safeDecodePathParam(pathname.slice("/v1/memory/".length));
+      if (memId === null) {
+        this.sendJson(res, 400, { error: "Invalid URL encoding" });
+        return;
+      }
+      const found = memId ? this.memory?.get(memId) : undefined;
+      if (!found || !this.isMemoryAllowed(found, ctx, identity)) {
+        this.sendJson(res, 404, { error: "Memory not found" });
+        return;
+      }
+      this.sendJson(res, 200, { memory: this.sanitizeMemory(found) });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/tasks") {
+      const ctx = requireActiveReadAccess("read:tasks");
+      if (!ctx) return;
+      const tasks = (this.options.agentQueue ? this.options.agentQueue.listSync() : []).filter(
+        (job) => this.isRecordPayloadAllowed(job, ctx),
+      );
+      this.sendJson(res, 200, { tasks });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/workflows") {
+      const ctx = requireActiveReadAccess("read:workflows");
+      if (!ctx) return;
+      const workflows = this.options.workflowRecorder
+        ? await this.options.workflowRecorder.list()
+        : [];
+      this.sendJson(res, 200, {
+        workflows: workflows
+          .filter(
+            (w) =>
+              w.provenanceClass !== "outside_tainted" &&
+              w.status !== "revoked" &&
+              this.isRecordPayloadAllowed(w.name, ctx),
+          )
+          .map((w) => ({
+            id: w.id,
+            name: withoutSecrets(w.name),
+            version: w.version,
+            status: w.status,
+            stepCount: w.steps.length,
+            updatedAt: w.updatedAt,
+          })),
+      });
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/mcp") {
+      const ctx = requireActiveReadAccess("read:mcp");
+      if (!ctx) return;
       const inboundTools = this.options.mcpHub
         ? this.options.mcpHub.listPrefixedTools().map((t) => ({
             fullName: t.fullName,
@@ -641,6 +860,8 @@ export class LocalApiServer {
     }
 
     if (method === "GET" && pathname === "/v1/a2a") {
+      const ctx = requireActiveReadAccess("read:a2a");
+      if (!ctx) return;
       const peers = this.options.a2aPolicy ? this.options.a2aPolicy.listPeers() : {};
       const rulesCount = this.options.a2aPolicy ? this.options.a2aPolicy.listRules().length : 0;
       const transport = this.options.a2aTransport
@@ -699,6 +920,12 @@ export class LocalApiServer {
         }
       });
     });
+    applyHardenedHttpServerTimeouts(server, {
+      headersTimeoutMs: this.options.headersTimeoutMs,
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      keepAliveTimeoutMs: this.options.keepAliveTimeoutMs,
+    });
+    server.on("clientError", (_err, socket) => socket.destroy());
 
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
@@ -710,6 +937,7 @@ export class LocalApiServer {
 
     this.server = server;
     const addr = server.address() as AddressInfo;
+    this.boundPort = addr.port;
     const formattedHost = this.host.includes(":") && !this.host.startsWith("[")
       ? `[${this.host}]`
       : this.host;
@@ -721,17 +949,14 @@ export class LocalApiServer {
       this.unsubscribeBus();
       this.unsubscribeBus = null;
     }
-    for (const client of this.sseClients) {
-      if (!client.writableEnded) {
-        client.end();
-      }
-    }
-    this.sseClients.clear();
+    this.sseClients.closeAll();
 
     if (this.server) {
       const srv = this.server;
       this.server = null;
+      this.boundPort = 0;
       this.listenBaseUrl = "";
+      srv.closeAllConnections?.();
       await new Promise<void>((resolveClose) => {
         srv.close(() => resolveClose());
       });
@@ -1070,6 +1295,10 @@ export function registerEcosystemSubsystem(
               host: bindCheck.host,
               port: lc.port,
               bearerToken: lc.bearerToken.trim(),
+              bearerTokenMemoryScope: {
+                namespaces: lc.allowedNamespaces,
+                visibilities: lc.allowedVisibilities,
+              },
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,

@@ -36,6 +36,7 @@ export function withoutSecrets(text: string): string {
       .replace(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "$1[hidden]")
       .replace(/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[hidden]@")
       .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
+      .replace(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]")
       .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]")
       .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]")
       .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")

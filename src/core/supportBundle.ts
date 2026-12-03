@@ -96,6 +96,18 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "credentialLiterals",
   "extraSecretLiterals",
   "mcpEnvLiterals",
+  "bearerToken",
+  "token",
+  "tokenHash",
+  "tokens",
+  "tokenBindings",
+  "psk",
+  "wyomingPsk",
+  "sharedSecret",
+  "authToken",
+  "listeners",
+  "localApi",
+  "mcpServer",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -553,6 +565,7 @@ export function redactSupportText(
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
   collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 3);
@@ -819,6 +832,7 @@ export function assertSupportBundleSafe(jsonText: string): void {
   }
   if (
     /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
+    /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bAIza[0-9A-Za-z_-]{20,}\b/.test(jsonText) ||
     /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.test(jsonText)
   ) {
