@@ -7,12 +7,7 @@ import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { AgentQueueManager } from "./agentQueue.ts";
-import {
-  canonicalizeGrantPathSync,
-  extractPolicyRequestPaths,
-  RequestPathDepthError,
-  type CapabilityGrantStore,
-} from "./capabilityGrants.ts";
+import { canonicalizeGrantPathSync, type CapabilityGrantStore } from "./capabilityGrants.ts";
 import type { Config } from "./config.ts";
 import type { CostAuditLog } from "./costAudit.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
@@ -66,15 +61,6 @@ export interface LocalApiServerOptions {
   maxBodyBytes?: number;
 }
 
-interface LocalTaskFallback {
-  id: string;
-  title: string;
-  task: string;
-  priority: number;
-  status: string;
-  createdAt: string;
-}
-
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 
@@ -126,7 +112,6 @@ export class LocalApiServer {
   private listenBaseUrl = "";
   private readonly sseClients = new Set<ServerResponse>();
   private readonly requestTimestamps: number[] = [];
-  private readonly fallbackTasks: LocalTaskFallback[] = [];
   private unsubscribeBus: (() => void) | null = null;
 
   constructor(options: LocalApiServerOptions) {
@@ -331,112 +316,6 @@ export class LocalApiServer {
     return true;
   }
 
-  private extractRequestPaths(
-    bodyData: Record<string, unknown>,
-    nested?: Record<string, unknown>,
-  ): string[] {
-    return extractPolicyRequestPaths([bodyData, nested]);
-  }
-
-  private async extractWorkflowPaths(
-    wfId: string,
-    params: Readonly<Record<string, unknown>>,
-  ): Promise<string[]> {
-    const wfSpec =
-      (await this.options.workflowRecorder?.load(wfId)) ??
-      (await this.options.workflowRunner?.getWorkflow?.(wfId)) ??
-      null;
-    if (!wfSpec) return [];
-    const subst = (raw: string): string =>
-      raw.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (match, name: string) => {
-        if (!Object.hasOwn(params, name)) return match;
-        const val = params[name];
-        if (val === undefined || val === null) return match;
-        return String(val);
-      });
-    const sources: unknown[] = [];
-    for (const step of wfSpec.steps) {
-      const renderedArgs: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(step.args)) {
-        renderedArgs[k] = typeof v === "string" ? subst(v) : v;
-      }
-      sources.push(renderedArgs);
-      if (typeof step.command === "string") {
-        sources.push({ command: subst(step.command) });
-      }
-      if (typeof step.action === "string") {
-        sources.push({ action: subst(step.action) });
-      }
-      if (typeof step.selector === "string") {
-        sources.push({ selector: subst(step.selector) });
-      } else if (step.selector !== undefined) {
-        sources.push({ selector: step.selector });
-      }
-      if (step.preCheck && "path" in step.preCheck && typeof step.preCheck.path === "string") {
-        sources.push({ path: subst(step.preCheck.path) });
-      }
-      if (step.postCheck && "path" in step.postCheck && typeof step.postCheck.path === "string") {
-        sources.push({ path: subst(step.postCheck.path) });
-      }
-    }
-    return extractPolicyRequestPaths(sources);
-  }
-
-  private checkAndConsumeGrant(
-    toolCandidates: readonly string[],
-    ctx: PolicyContext,
-    bodyData: Record<string, unknown>,
-    paths: readonly string[] = [],
-  ): { ok: true; grantId?: string; pathGlobs?: readonly string[] } | { ok: false; reason: string } {
-    const grants = this.options.capabilityGrants;
-    if (!grants) {
-      return { ok: true };
-    }
-    const reqTaskId =
-      typeof bodyData["taskId"] === "string" && bodyData["taskId"].trim()
-        ? bodyData["taskId"].trim()
-        : undefined;
-    const ctxTaskId = ctx.taskId?.trim() || undefined;
-    if (reqTaskId && ctxTaskId && reqTaskId !== ctxTaskId) {
-      return { ok: false, reason: "Mismatched taskId for CapabilityGrant." };
-    }
-    const effectiveTaskId = reqTaskId ?? ctxTaskId;
-    if (!effectiveTaskId) {
-      return {
-        ok: false,
-        reason: "Local API execution requires an explicit taskId bound to a CapabilityGrant.",
-      };
-    }
-
-    const now = Date.now();
-    for (const toolName of toolCandidates) {
-      const matched = grants.match({
-        taskId: effectiveTaskId,
-        toolName,
-        paths,
-        requiresPathMatch: true,
-        readOutsideText: ctx.readOutsideText,
-        home: ctx.home,
-        workspace: ctx.workspace,
-        now,
-      });
-      if (matched) {
-        if (!grants.consume(matched.grantId, now)) {
-          return { ok: false, reason: "CapabilityGrant invocation quota exhausted." };
-        }
-        return {
-          ok: true,
-          grantId: matched.grantId,
-          ...(matched.pathGlobs ? { pathGlobs: matched.pathGlobs } : {}),
-        };
-      }
-    }
-    return {
-      ok: false,
-      reason: `No active CapabilityGrant permits "${toolCandidates[0] ?? "action"}".`,
-    };
-  }
-
   private sanitizeMemory(m: Memory): Record<string, unknown> {
     return {
       id: m.id,
@@ -540,12 +419,18 @@ export class LocalApiServer {
     });
   }
 
-  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+  private sendJson(
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+    extraHeaders: Record<string, string> = {},
+  ): void {
     const scrubbed = scrubUnknown(body);
     const json = JSON.stringify(scrubbed);
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": String(Buffer.byteLength(json)),
+      ...extraHeaders,
       ...(status === 413 ? { Connection: "close" } : {}),
     });
     res.end(json);
@@ -686,84 +571,18 @@ export class LocalApiServer {
     }
 
     if (method === "GET" && pathname === "/v1/tasks") {
-      const tasks = this.options.agentQueue
-        ? this.options.agentQueue.listSync()
-        : [...this.fallbackTasks];
+      const tasks = this.options.agentQueue ? this.options.agentQueue.listSync() : [];
       this.sendJson(res, 200, { tasks });
       return;
     }
 
-    if (method === "POST" && pathname === "/v1/tasks") {
-      const body = await this.readJsonBody(req);
-      if (!body.ok) {
-        this.sendJson(res, body.status, { error: body.error });
-        return;
-      }
-      const title = body.data["title"];
-      if (typeof title !== "string" || !title.trim()) {
-        this.sendJson(res, 400, { error: "Missing required string field: title" });
-        return;
-      }
-      const ctx = this.resolvePolicyContext();
-      if (ctx.handsOff === true) {
-        this.sendJson(res, 403, { error: "Hands-off mode blocks task creation." });
-        return;
-      }
-      const taskGrantTools =
-        typeof body.data["workflowId"] === "string" && body.data["workflowId"].trim()
-          ? [`workflow:${body.data["workflowId"].trim()}`, "task.create", "tasks.enqueue", "agent_queue"]
-          : ["task.create", "tasks.enqueue", "agent_queue"];
-      let taskPaths: string[];
-      try {
-        taskPaths = this.extractRequestPaths(body.data);
-      } catch (err) {
-        if (err instanceof RequestPathDepthError) {
-          this.sendJson(res, 403, { error: err.message });
-          return;
-        }
-        throw err;
-      }
-      const taskGrantCheck = this.checkAndConsumeGrant(
-        taskGrantTools,
-        ctx,
-        body.data,
-        taskPaths,
+    if (pathname === "/v1/tasks") {
+      this.sendJson(
+        res,
+        405,
+        { error: "LocalApiServer is strictly read-only; POST /v1/tasks is disabled." },
+        { Allow: "GET" },
       );
-      if (!taskGrantCheck.ok) {
-        this.sendJson(res, 403, { error: taskGrantCheck.reason });
-        return;
-      }
-
-      if (this.options.agentQueue) {
-        const job = await this.options.agentQueue.enqueue({
-          title: title.trim(),
-          ...(typeof body.data["task"] === "string" ? { task: body.data["task"] } : {}),
-          ...(typeof body.data["priority"] === "number"
-            ? { priority: body.data["priority"] }
-            : {}),
-          ...(typeof body.data["workspaceId"] === "string"
-            ? { workspaceId: body.data["workspaceId"] }
-            : {}),
-          ...(typeof body.data["workflowId"] === "string"
-            ? { workflowId: body.data["workflowId"] }
-            : {}),
-        });
-        this.emitEvent("task.created", { id: job.id, title: job.title, state: job.state });
-        this.sendJson(res, 201, { task: job });
-        return;
-      }
-
-      const taskRecord: LocalTaskFallback = {
-        id: `task_${randomUUID()}`,
-        title: title.trim(),
-        task: typeof body.data["task"] === "string" ? body.data["task"] : title.trim(),
-        priority: typeof body.data["priority"] === "number" ? body.data["priority"] : 0,
-        status: "queued",
-        createdAt: new Date().toISOString(),
-      };
-      this.fallbackTasks.push(taskRecord);
-      this.emitEvent("task.created", { id: taskRecord.id, title: taskRecord.title, status: taskRecord.status });
-      this.sendJson(res, 201, { task: taskRecord });
       return;
     }
 
@@ -784,73 +603,22 @@ export class LocalApiServer {
       return;
     }
 
-    const wfRunMatch = /^\/v1\/workflows\/([^/]+)\/run$/.exec(pathname);
-    if (method === "POST" && wfRunMatch?.[1]) {
-      const wfId = safeDecodePathParam(wfRunMatch[1]);
-      if (wfId === null) {
-        this.sendJson(res, 400, { error: "Invalid URL encoding" });
-        return;
-      }
-      const body = await this.readJsonBody(req);
-      if (!body.ok) {
-        this.sendJson(res, body.status, { error: body.error });
-        return;
-      }
-      const ctx = this.resolvePolicyContext();
-      if (ctx.handsOff === true) {
-        this.sendJson(res, 403, { error: "Hands-off mode blocks workflow execution." });
-        return;
-      }
-      const params =
-        typeof body.data["params"] === "object" &&
-        body.data["params"] !== null &&
-        !Array.isArray(body.data["params"])
-          ? (body.data["params"] as Record<string, unknown>)
-          : {};
-      let wfCombinedPaths: string[];
-      try {
-        const reqPaths = this.extractRequestPaths(body.data, params);
-        const stepPaths = this.options.capabilityGrants
-          ? await this.extractWorkflowPaths(wfId, params)
-          : [];
-        wfCombinedPaths = [...new Set([...reqPaths, ...stepPaths])];
-      } catch (err) {
-        if (err instanceof RequestPathDepthError) {
-          this.sendJson(res, 403, { error: err.message });
-          return;
-        }
-        throw err;
-      }
-      const wfGrantCheck = this.checkAndConsumeGrant(
-        [`workflow:${wfId}`, "workflow.run", "workflow_run"],
-        ctx,
-        body.data,
-        wfCombinedPaths,
-      );
-      if (!wfGrantCheck.ok) {
-        this.sendJson(res, 403, { error: wfGrantCheck.reason });
-        return;
-      }
-      if (!this.options.workflowRunner) {
-        this.sendJson(res, 404, { error: "WorkflowRunner is not configured." });
-        return;
-      }
-      try {
-        const result =
-          wfGrantCheck.pathGlobs && wfGrantCheck.pathGlobs.length > 0
-            ? await this.options.workflowRunner.execute(wfId, params, {
-                enforcedPathGlobs: wfGrantCheck.pathGlobs,
-                enforcedHome: ctx.home,
-                enforcedWorkspace: ctx.workspace,
-              })
-            : await this.options.workflowRunner.execute(wfId, params);
-        this.emitEvent("workflow.executed", { workflowId: wfId, ok: result.ok });
-        this.sendJson(res, 200, { result });
-      } catch (err) {
-        this.sendJson(res, 404, {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+    if (/^\/v1\/workflows\/[^/]+\/run$/.test(pathname)) {
+      this.sendJson(res, 404, {
+        error: "LocalApiServer is strictly read-only; workflow execution is disabled.",
+      });
+      return;
+    }
+
+    if (
+      pathname === "/v1/run_command" ||
+      pathname === "/v1/operate" ||
+      pathname === "/v1/commands" ||
+      pathname.startsWith("/v1/tools/")
+    ) {
+      this.sendJson(res, 404, {
+        error: "LocalApiServer is strictly read-only; command and tool execution routes are disabled.",
+      });
       return;
     }
 
@@ -883,6 +651,24 @@ export class LocalApiServer {
           }
         : null;
       this.sendJson(res, 200, { peers, rulesCount, transport });
+      return;
+    }
+
+    if (
+      pathname === "/v1/health" ||
+      pathname === "/v1/events" ||
+      pathname === "/v1/memory" ||
+      pathname.startsWith("/v1/memory/") ||
+      pathname === "/v1/workflows" ||
+      pathname === "/v1/mcp" ||
+      pathname === "/v1/a2a"
+    ) {
+      this.sendJson(
+        res,
+        405,
+        { error: `Method ${method} is not allowed on read-only endpoint.` },
+        { Allow: "GET" },
+      );
       return;
     }
 

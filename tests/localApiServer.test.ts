@@ -120,7 +120,7 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     expect(badMemUri.status).toBe(400);
     expect(await badMemUri.json()).toEqual({ error: "Invalid URL encoding" });
 
-    const badWfUri = await fetch(`${api.baseUrl}/v1/workflows/%ZZ/run`, {
+    const disabledWfRun = await fetch(`${api.baseUrl}/v1/workflows/%ZZ/run`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -128,8 +128,7 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
       },
       body: "{}",
     });
-    expect(badWfUri.status).toBe(400);
-    expect(await badWfUri.json()).toEqual({ error: "Invalid URL encoding" });
+    expect(disabledWfRun.status).toBe(404);
 
     // 413 oversized payload
     const oversized = await fetch(`${api.baseUrl}/v1/memory/search`, {
@@ -142,7 +141,7 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     });
     expect(oversized.status).toBe(413);
 
-    // Tasks POST + GET
+    // Strictly read-only: mutating/execution routes are disabled (F13b)
     const taskCreate = await fetch(`${api.baseUrl}/v1/tasks`, {
       method: "POST",
       headers: {
@@ -151,12 +150,52 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
       },
       body: JSON.stringify({ title: "Unit test task" }),
     });
-    expect(taskCreate.status).toBe(201);
+    expect(taskCreate.status).toBe(405);
+    expect(taskCreate.headers.get("allow")).toBe("GET");
+
+    const wfRun = await fetch(`${api.baseUrl}/v1/workflows/wf-1/run`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(wfRun.status).toBe(404);
+
+    for (const forbiddenRoute of [
+      "/v1/run_command",
+      "/v1/operate",
+      "/v1/commands",
+      "/v1/tools/run_command",
+    ]) {
+      const forbiddenRes = await fetch(`${api.baseUrl}${forbiddenRoute}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ command: "whoami" }),
+      });
+      expect(forbiddenRes.status).toBe(404);
+    }
+
+    const memMutate = await fetch(`${api.baseUrl}/v1/memory`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ text: "should not write" }),
+    });
+    expect(memMutate.status).toBe(405);
+    expect(memMutate.headers.get("allow")).toBe("GET");
 
     const taskList = await fetch(`${api.baseUrl}/v1/tasks`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    expect(await taskList.text()).toContain("Unit test task");
+    expect(taskList.status).toBe(200);
+    expect(await taskList.json()).toEqual({ tasks: [] });
 
     // OpenAPI + OPEN_SPEC docs exist and match v1 routes
     const rootDir = resolve(import.meta.dirname, "..");
