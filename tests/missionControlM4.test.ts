@@ -638,4 +638,119 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     ratifyBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     expect(ratifiedIds).toEqual(["wf-prop-ui"]);
   });
+
+  it("wires mc:queue-action req.task to runTask and fails closed when workflow/task runtime is missing (F17a)", async () => {
+    const dir = await makeTempDir("astra-mc-queue-task-");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+
+    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
+
+    const {
+      attachMissionControlRuntime,
+      createMissionControlIpc,
+    } = await import("../src/main/missionControlIpc.ts");
+
+    const taskCalls: Array<{ task: string; jobId: string }> = [];
+    attachMissionControlRuntime({
+      workspaces,
+      agentQueue,
+      workflows: null,
+      runTask: async (task, _signal, jobId) => {
+        taskCalls.push({ task, jobId });
+        if (task === "fail-me") throw new Error("Simulated task failure");
+        return `completed:${task}`;
+      },
+    });
+    cleanups.push(async () => {
+      attachMissionControlRuntime(null);
+      await agentQueue.dispose();
+      await workspaces.dispose();
+    });
+
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: cfg,
+      dataDir: () => dir,
+      workspaceDir: dir,
+      board: () => null,
+      approvalDesk: () => null,
+      memoryStore: () => null,
+      episodic: () => null,
+      orders: () => null,
+      skills: () => null,
+      traces: new TraceKeeper(5),
+      recall: () => null,
+      brain: () => null,
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 99,
+    });
+    ctrl.registerIpc();
+
+    const queueActionFn = ipcHandlers.get("mc:queue-action");
+    if (!queueActionFn) throw new Error("Expected mc:queue-action handler");
+    const authEv = { sender: { id: 99 } };
+
+    // 1. req.workflowId without workflow runtime fails closed
+    const noWfRt = (await queueActionFn(authEv, {
+      action: "enqueue",
+      id: "q-missing-wf",
+      title: "Missing WF",
+      workflowId: "wf-does-not-exist",
+    })) as { ok: boolean; message: string };
+    expect(noWfRt.ok).toBe(false);
+    expect(noWfRt.message).toMatch(/Workflow runtime unavailable/i);
+    expect(await agentQueue.get("q-missing-wf")).toBeUndefined();
+
+    // 2. req.task executes runTask to "done" and "failed"
+    const okTaskRes = (await queueActionFn(authEv, {
+      action: "enqueue",
+      id: "q-task-ok",
+      title: "Run Task OK",
+      task: "summarize repo",
+    })) as { ok: boolean };
+    expect(okTaskRes.ok).toBe(true);
+
+    const failTaskRes = (await queueActionFn(authEv, {
+      action: "enqueue",
+      id: "q-task-fail",
+      title: "Run Task Fail",
+      task: "fail-me",
+    })) as { ok: boolean };
+    expect(failTaskRes.ok).toBe(true);
+
+    let okJob = await agentQueue.get("q-task-ok");
+    let failJob = await agentQueue.get("q-task-fail");
+    for (let i = 0; i < 40; i += 1) {
+      okJob = await agentQueue.get("q-task-ok");
+      failJob = await agentQueue.get("q-task-fail");
+      if (okJob?.state === "done" && failJob?.state === "failed") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(okJob?.state).toBe("done");
+    expect(okJob?.output).toBe("completed:summarize repo");
+    expect(failJob?.state).toBe("failed");
+    expect(failJob?.error).toContain("Simulated task failure");
+    expect(taskCalls).toEqual([
+      { task: "summarize repo", jobId: "q-task-ok" },
+      { task: "fail-me", jobId: "q-task-fail" },
+    ]);
+
+    // 3. req.task without runTask fails closed without enqueueing a stuck placeholder
+    attachMissionControlRuntime({
+      workspaces,
+      agentQueue,
+      workflows: null,
+      runTask: null,
+    });
+    const noRunnerRes = (await queueActionFn(authEv, {
+      action: "enqueue",
+      id: "q-task-no-runner",
+      title: "No Runner",
+      task: "orphan task",
+    })) as { ok: boolean; message: string };
+    expect(noRunnerRes.ok).toBe(false);
+    expect(noRunnerRes.message).toMatch(/Task runner unavailable/i);
+    expect(await agentQueue.get("q-task-no-runner")).toBeUndefined();
+  });
 });

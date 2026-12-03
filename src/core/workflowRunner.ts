@@ -21,6 +21,7 @@ import {
   arePathsAllowedByGlobs,
   extractPolicyRequestPaths,
 } from "./capabilityGrants.ts";
+import { desktopLayout } from "./desktop.ts";
 import { createDesktopTools } from "./desktopTools.ts";
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
@@ -122,6 +123,8 @@ export type WorkflowStepExecutor = (ctx: {
   renderedArgs: Record<string, string | number | boolean>;
   params: Readonly<Record<string, unknown>>;
   dryRun: boolean;
+  policyContext?: PolicyContext;
+  onOutsideText?: () => void;
 }) => Promise<{ ok: boolean; output?: string; error?: string }>;
 
 export interface WorkflowWindowInfo {
@@ -198,6 +201,8 @@ export interface ExecuteWorkflowOptions {
   enforcedPathGlobs?: readonly string[];
   enforcedHome?: string;
   enforcedWorkspace?: string;
+  policyContext?: PolicyContext | (() => PolicyContext);
+  onOutsideText?: () => void;
 }
 
 export const AstraWorkflowBundleSchema = z.object({
@@ -222,6 +227,173 @@ function normalizeDigestHex(digest: string): string {
 }
 
 const OPERATE_ACTION_SET: ReadonlySet<string> = new Set(OPERATE_ACTIONS);
+
+function normalizeOperateStepInput(
+  step: WorkflowStep,
+  renderedArgs: Readonly<Record<string, unknown>>,
+  action: string,
+): Record<string, unknown> {
+  const selStr = typeof step.selector === "string" ? step.selector.trim() : "";
+  const selObj: Record<string, unknown> =
+    typeof step.selector === "object" && step.selector !== null
+      ? (step.selector as Record<string, unknown>)
+      : {};
+
+  const pickStr = (...candidates: unknown[]): string | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim().length > 0) {
+        return c.trim();
+      }
+    }
+    return undefined;
+  };
+  const pickRawStr = (...candidates: unknown[]): string | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.length > 0) {
+        return c;
+      }
+    }
+    return undefined;
+  };
+  const pickNum = (...candidates: unknown[]): number | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "number" && Number.isFinite(c)) {
+        return Math.trunc(c);
+      }
+    }
+    return undefined;
+  };
+
+  const windowFromSel = selStr.startsWith("win:") ? selStr.slice(4).trim() : undefined;
+  const nameFromSel =
+    selStr && !selStr.startsWith("win:") && !selStr.startsWith("mcp:") ? selStr : undefined;
+
+  const windowVal = pickStr(
+    renderedArgs["window"],
+    selObj["window"],
+    selObj["app"],
+    selObj["title"],
+    windowFromSel,
+  );
+  const nameVal = pickStr(
+    renderedArgs["name"],
+    selObj["name"],
+    selObj["label"],
+    selObj["text"],
+    selObj["targetId"],
+    selObj["id"],
+    renderedArgs["targetId"],
+    nameFromSel,
+  );
+  const whichVal = pickNum(renderedArgs["which"], selObj["which"]);
+  const keysVal = pickStr(renderedArgs["keys"], selObj["keys"]);
+  const amountVal = pickNum(renderedArgs["amount"], selObj["amount"]);
+  const howVal = pickStr(renderedArgs["how"], selObj["how"]);
+
+  let textVal = pickRawStr(renderedArgs["text"]);
+  if (textVal === undefined && (action === "fill" || action === "type")) {
+    const metadataKeys = new Set([
+      "action",
+      "window",
+      "name",
+      "which",
+      "keys",
+      "amount",
+      "how",
+      "targetId",
+      "x",
+      "y",
+      "value",
+    ]);
+    if (textVal === undefined) {
+      for (const [k, v] of Object.entries(renderedArgs)) {
+        if (metadataKeys.has(k)) continue;
+        if (typeof v === "string" && v.length > 0) {
+          textVal = v;
+          break;
+        }
+        if (typeof v === "number" || typeof v === "boolean") {
+          textVal = String(v);
+          break;
+        }
+      }
+    }
+    if (textVal === undefined) {
+      textVal = pickRawStr(renderedArgs["value"], selObj["value"]);
+    }
+  }
+
+  return {
+    action,
+    ...(windowVal !== undefined ? { window: windowVal } : {}),
+    ...(nameVal !== undefined ? { name: nameVal } : {}),
+    ...(whichVal !== undefined ? { which: whichVal } : {}),
+    ...(textVal !== undefined ? { text: textVal } : {}),
+    ...(keysVal !== undefined ? { keys: keysVal } : {}),
+    ...(amountVal !== undefined ? { amount: amountVal } : {}),
+    ...(howVal !== undefined ? { how: howVal } : {}),
+  };
+}
+
+function mergeStringArrayUnion(
+  a?: readonly string[],
+  b?: readonly string[],
+): string[] | undefined {
+  if (!a && !b) return undefined;
+  return [...new Set([...(a ?? []), ...(b ?? [])])];
+}
+
+function mergePolicyContext(
+  base: PolicyContext,
+  override?: PolicyContext,
+  extraReadOutsideText = false,
+  fallbackWorkspace?: string,
+): PolicyContext {
+  const handsOff = Boolean(base.handsOff || override?.handsOff);
+  const readOutsideText = Boolean(
+    base.readOutsideText || override?.readOutsideText || extraReadOutsideText,
+  );
+  const visualTaint = Boolean(base.visualTaint || override?.visualTaint);
+  const away = Boolean(base.away || override?.away);
+  const mcpSchemasOffered = Boolean(base.mcpSchemasOffered || override?.mcpSchemasOffered);
+  const maySeeScreen = away
+    ? false
+    : override?.maySeeScreen !== undefined && base.maySeeScreen !== undefined
+      ? base.maySeeScreen && override.maySeeScreen
+      : (override?.maySeeScreen ?? base.maySeeScreen);
+  const privateDirs = mergeStringArrayUnion(base.privateDirs, override?.privateDirs);
+  const protectedFiles = mergeStringArrayUnion(base.protectedFiles, override?.protectedFiles);
+  const ownApps = mergeStringArrayUnion(base.ownApps, override?.ownApps);
+  const isKnownAddress =
+    base.isKnownAddress && override?.isKnownAddress
+      ? (url: string) => Boolean(base.isKnownAddress?.(url) && override.isKnownAddress?.(url))
+      : (override?.isKnownAddress ?? base.isKnownAddress);
+  const sight =
+    base.sight && override?.sight
+      ? {
+          isVisuallyTainted: () =>
+            Boolean(base.sight?.isVisuallyTainted() || override.sight?.isVisuallyTainted()),
+        }
+      : (override?.sight ?? base.sight);
+
+  return {
+    ...base,
+    ...override,
+    workspace: base.workspace || override?.workspace || fallbackWorkspace || "",
+    home: override?.home ?? base.home,
+    handsOff,
+    readOutsideText,
+    visualTaint,
+    away,
+    mcpSchemasOffered,
+    ...(maySeeScreen !== undefined ? { maySeeScreen } : {}),
+    ...(privateDirs ? { privateDirs } : {}),
+    ...(protectedFiles ? { protectedFiles } : {}),
+    ...(ownApps ? { ownApps } : {}),
+    ...(isKnownAddress ? { isKnownAddress } : {}),
+    ...(sight ? { sight } : {}),
+  };
+}
 
 const FORBIDDEN_SECRET_KEYS = new Set([
   "token",
@@ -1259,6 +1431,7 @@ export class WorkflowRunner {
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
     repairApprovalContext?: { originalStep: WorkflowStep },
+    turnState?: { readonly outsideText: boolean; noteOutsideText: () => void },
   ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
     const renderedArgs = validateAndSubstituteArgs(step, params);
     const renderedAction = step.action
@@ -1268,11 +1441,18 @@ export class WorkflowRunner {
       ? substituteTemplateString(step.command, step.id, params)
       : undefined;
     const basePolicy = this.policyContext();
+    const overridePolicy =
+      typeof options.policyContext === "function"
+        ? options.policyContext()
+        : options.policyContext;
     const isImportedWorkflow =
       workflow.imported === true || workflow.provenanceClass === "imported";
-    const policy: PolicyContext = isImportedWorkflow
-      ? { ...basePolicy, readOutsideText: true }
-      : basePolicy;
+    const policy = mergePolicyContext(
+      basePolicy,
+      overridePolicy,
+      isImportedWorkflow || Boolean(turnState?.outsideText),
+      this.workspaceDir,
+    );
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
         renderedArgs,
@@ -1307,8 +1487,18 @@ export class WorkflowRunner {
         : undefined;
 
     if (policy.handsOff === true) {
+      const effectiveOperateAction =
+        renderedAction && OPERATE_ACTION_SET.has(renderedAction)
+          ? renderedAction
+          : argAction && OPERATE_ACTION_SET.has(argAction)
+            ? argAction
+            : undefined;
       const toolInputForChange =
-        renderedAction && !argAction ? { ...renderedArgs, action: renderedAction } : renderedArgs;
+        step.tool === TOOLS.operate && effectiveOperateAction
+          ? normalizeOperateStepInput(step, renderedArgs, effectiveOperateAction)
+          : renderedAction && !argAction
+            ? { ...renderedArgs, action: renderedAction }
+            : renderedArgs;
       const blockedByHandsOff =
         step.tool === TOOLS.runCommand ||
         step.tool === TOOLS.startMission ||
@@ -1396,11 +1586,11 @@ export class WorkflowRunner {
       const isExtTool = step.tool.startsWith("mcp:") || step.tool.startsWith("plugin:");
       if (!isExtTool && renderedAction !== undefined) {
         if (!argAction) {
-          const verdict = await toolVerdict(
-            step.tool,
-            { ...renderedArgs, action: renderedAction },
-            policy,
-          );
+          const inputForTool =
+            step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
+              ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
+              : { ...renderedArgs, action: renderedAction };
+          const verdict = await toolVerdict(step.tool, inputForTool, policy);
           const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
             return {
@@ -1410,7 +1600,11 @@ export class WorkflowRunner {
             };
           }
         } else {
-          const verdict = await toolVerdict(step.tool, renderedArgs, policy);
+          const inputForTool =
+            step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(argAction)
+              ? normalizeOperateStepInput(step, renderedArgs, argAction)
+              : renderedArgs;
+          const verdict = await toolVerdict(step.tool, inputForTool, policy);
           const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
             return {
@@ -1420,11 +1614,11 @@ export class WorkflowRunner {
             };
           }
           if (argAction !== renderedAction) {
-            const actionVerdict = await toolVerdict(
-              step.tool,
-              { ...renderedArgs, action: renderedAction },
-              policy,
-            );
+            const actionInputForTool =
+              step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
+                ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
+                : { ...renderedArgs, action: renderedAction };
+            const actionVerdict = await toolVerdict(step.tool, actionInputForTool, policy);
             const actionDenied = await verdictDenied(actionVerdict, step.tool);
             if (actionDenied !== null) {
               return {
@@ -1436,7 +1630,11 @@ export class WorkflowRunner {
           }
         }
       } else {
-        const verdict = await toolVerdict(step.tool, renderedArgs, policy);
+        const inputForTool =
+          step.tool === TOOLS.operate && argAction && OPERATE_ACTION_SET.has(argAction)
+            ? normalizeOperateStepInput(step, renderedArgs, argAction)
+            : renderedArgs;
+        const verdict = await toolVerdict(step.tool, inputForTool, policy);
         const deniedReason = await verdictDenied(verdict, step.tool);
         if (deniedReason !== null) {
           return {
@@ -1452,7 +1650,7 @@ export class WorkflowRunner {
       if (renderedAction && OPERATE_ACTION_SET.has(renderedAction)) {
         const actionVerdict = await toolVerdict(
           TOOLS.operate,
-          { ...renderedArgs, action: renderedAction },
+          normalizeOperateStepInput(step, renderedArgs, renderedAction),
           policy,
         );
         const actionDenied = await verdictDenied(actionVerdict, TOOLS.operate);
@@ -1466,7 +1664,11 @@ export class WorkflowRunner {
       }
       if (!step.tool?.startsWith("mcp:") && !step.tool?.startsWith("plugin:")) {
         if (argAction && argAction !== renderedAction && OPERATE_ACTION_SET.has(argAction)) {
-          const argVerdict = await toolVerdict(TOOLS.operate, renderedArgs, policy);
+          const argVerdict = await toolVerdict(
+            TOOLS.operate,
+            normalizeOperateStepInput(step, renderedArgs, argAction),
+            policy,
+          );
           const argDenied = await verdictDenied(argVerdict, TOOLS.operate);
           if (argDenied !== null) {
             return {
@@ -1531,6 +1733,8 @@ export class WorkflowRunner {
       renderedArgs,
       params,
       dryRun: Boolean(options.dryRun),
+      policyContext: policy,
+      onOutsideText: turnState?.noteOutsideText ?? options.onOutsideText,
     });
     if (!execRes.ok) {
       return { ok: false, reason: execRes.error ?? `Step "${step.id}" failed.` };
@@ -1615,6 +1819,16 @@ export class WorkflowRunner {
     let activeWorkflow = structuredClone(loaded);
     let llmCalls = 0;
     let repairedAny = false;
+    let turnOutsideText = false;
+    const turnState = {
+      get outsideText(): boolean {
+        return turnOutsideText;
+      },
+      noteOutsideText: (): void => {
+        turnOutsideText = true;
+        options.onOutsideText?.();
+      },
+    };
     const stepResults: WorkflowStepExecutionResult[] = [];
     const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
     const maxAttempts = Math.min(
@@ -1626,7 +1840,15 @@ export class WorkflowRunner {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
 
-      const firstTry = await this.runSingleStep(activeWorkflow, step, idx, params, options);
+      const firstTry = await this.runSingleStep(
+        activeWorkflow,
+        step,
+        idx,
+        params,
+        options,
+        undefined,
+        turnState,
+      );
       if (firstTry.ok) {
         stepResults.push({
           stepId: step.id,
@@ -1681,6 +1903,7 @@ export class WorkflowRunner {
             params,
             { ...options, approveStep: undefined },
             { originalStep: step },
+            turnState,
           );
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
@@ -1991,6 +2214,8 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   const fleet = daemon.getFleet();
   const mcpHub = daemon.getMcpHub();
   const safety = daemon.getSafetyHandle();
+  const adapter = daemon.getPlatformAdapter();
+  const reach = daemon.getReach();
   const principal = principalContextStore.getStore()?.principal;
   const workspace = daemon.getWorkspaceDir();
   const home = env?.home ?? homedir();
@@ -2005,6 +2230,12 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     maySeeScreen: cfg.sight.withoutAsking,
     userAddress: cfg.character.userAddress,
     protectedFiles: [deckLogFile(workspace)],
+    ...(adapter
+      ? { windows: async () => (await adapter.windowManager.layout()).windows }
+      : reach
+        ? { windows: async () => (await desktopLayout(reach.handsServices.scriptDir)).windows }
+        : {}),
+    ownApps: reach?.handsServices.ownApps ?? ["Astra Navi", "astra-navi-desktop", "ai-chan-desktop"],
     ...(fleet
       ? {
           findMachine: (name: string) => fleet.find(name) as Machine,
@@ -2013,11 +2244,19 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
       : {}),
     ...(mcpHub
       ? {
-          mcpPolicy: (toolName: string) =>
-            mcpHub.verdictForTool(toolName, {
-              workspace,
-              handsOff,
-            }),
+          mcpPolicy: (toolName: string, input: unknown) =>
+            mcpHub.verdictForTool(
+              toolName,
+              {
+                workspace,
+                handsOff,
+                ...(principal ? { principal } : {}),
+                ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
+              },
+              typeof input === "object" && input !== null
+                ? (input as Record<string, unknown>)
+                : {},
+            ),
         }
       : {}),
     ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
@@ -2066,8 +2305,14 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
  * `CostAuditLog`, and `ActionLog`.
  */
 export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowStepExecutor {
-  return async ({ workflow, step, renderedArgs, dryRun }) => {
-    const policy = () => buildDaemonPolicyContext(daemon);
+  return async ({ workflow, step, renderedArgs, params, dryRun, policyContext, onOutsideText }) => {
+    let localOutsideText = false;
+    const policy = (): PolicyContext => {
+      const base = policyContext ?? buildDaemonPolicyContext(daemon);
+      return localOutsideText && !base.readOutsideText
+        ? { ...base, readOutsideText: true }
+        : base;
+    };
     const toolName = step.tool;
 
     if (toolName?.startsWith("mcp:")) {
@@ -2144,10 +2389,14 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     let stepsCount = 0;
 
     const host: ToolHost = {
-      policy: () => ({
-        ...policy(),
-        isKnownAddress: (url) => knownAddresses.has(url),
-      }),
+      policy: () => {
+        const eff = policy();
+        return {
+          ...eff,
+          isKnownAddress: (url) =>
+            knownAddresses.has(url) || Boolean(eff.isKnownAddress?.(url)),
+        };
+      },
       memory,
       recall: daemon.getRecall() ?? undefined,
       archive: cfg.keepConversations ? (daemon.getArchive() ?? undefined) : undefined,
@@ -2176,7 +2425,10 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       learnAddresses: (urls) => {
         for (const u of urls) knownAddresses.add(u);
       },
-      noteOutsideText: () => undefined,
+      noteOutsideText: () => {
+        localOutsideText = true;
+        onOutsideText?.();
+      },
       noteChange: () => undefined,
       signal: () => undefined,
       activity: () => undefined,
@@ -2255,6 +2507,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       ...(reach
         ? createHandsTools(host, {
             ...reach.handsServices,
+            ...(adapter ? { adapter } : {}),
             ...(semanticResolver ? { semanticResolver } : {}),
           })
         : {}),
@@ -2293,25 +2546,41 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       return { ok: true, output: text };
     };
 
+    const renderedAction = step.action
+      ? substituteTemplateString(step.action, step.id, params)
+      : undefined;
+    const renderedCommand = step.command
+      ? substituteTemplateString(step.command, step.id, params)
+      : undefined;
+
     if (toolName) {
       const input: Record<string, unknown> = { ...renderedArgs };
       if (toolName === TOOLS.runCommand) {
-        if (typeof input["command"] !== "string" && step.command) {
-          input["command"] = step.command;
+        if (typeof input["command"] !== "string" && renderedCommand) {
+          input["command"] = renderedCommand;
         }
         if (typeof input["why"] !== "string" || !input["why"].trim()) {
           input["why"] = `workflow:${workflow.id}:${step.id}`;
         }
-      } else if (step.action && typeof input["action"] !== "string") {
-        input["action"] = step.action;
+      } else if (toolName === TOOLS.operate) {
+        const actionStr =
+          typeof input["action"] === "string" && input["action"].trim()
+            ? input["action"].trim()
+            : renderedAction;
+        if (actionStr) {
+          const normalized = normalizeOperateStepInput(step, input, actionStr);
+          return invokeToolFn(TOOLS.operate, { ...normalized, ...input, action: actionStr });
+        }
+      } else if (renderedAction && typeof input["action"] !== "string") {
+        input["action"] = renderedAction;
       }
       return invokeToolFn(toolName, input);
     }
 
-    if (step.command) {
+    if (renderedCommand && renderedCommand.trim().length > 0) {
       return invokeToolFn(TOOLS.runCommand, {
         ...renderedArgs,
-        command: step.command,
+        command: renderedCommand,
         why:
           typeof renderedArgs["why"] === "string" && renderedArgs["why"].trim()
             ? renderedArgs["why"]
@@ -2319,28 +2588,21 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       });
     }
 
-    if (step.action && (renderedArgs["targetId"] !== undefined || renderedArgs["x"] !== undefined)) {
-      const operateFn = (toolMap as Record<string, { handler?: (arg: unknown) => Promise<unknown> }>)[
-        TOOLS.operate
-      ];
-      if (operateFn && typeof operateFn.handler === "function") {
-        return invokeToolFn(TOOLS.operate, {
-          ...renderedArgs,
-          action: step.action,
-        });
-      }
+    const effectiveAction = renderedAction?.trim();
+    if (effectiveAction && OPERATE_ACTION_SET.has(effectiveAction)) {
+      const operateInput = normalizeOperateStepInput(step, renderedArgs, effectiveAction);
+      return invokeToolFn(TOOLS.operate, operateInput);
+    }
+    if (effectiveAction) {
+      return {
+        ok: false,
+        error: `Workflow step "${step.id}" cannot execute: unsupported action "${effectiveAction}" without a tool or command.`,
+      };
     }
 
     return {
-      ok: true,
-      output: JSON.stringify({
-        stepId: step.id,
-        tier: step.tier,
-        tool: step.action ?? "selector",
-        selector: step.selector,
-        args: renderedArgs,
-        dryRun,
-      }),
+      ok: false,
+      error: `Workflow step "${step.id}" cannot execute: missing tool, command, or supported UI action.`,
     };
   };
 }
@@ -2475,6 +2737,7 @@ export function registerWorkspaceWorkflowSubsystem(
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
+        runTask: (task, signal, jobId) => daemon.runQueuedTask(task, signal, jobId),
       });
     },
     stop: async () => {

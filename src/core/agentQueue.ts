@@ -420,6 +420,7 @@ export interface WorkspaceWorkflowRuntimeRef {
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;
   };
+  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
 }
 
 let activeWorkspaceWorkflowRuntime: WorkspaceWorkflowRuntimeRef | null = null;

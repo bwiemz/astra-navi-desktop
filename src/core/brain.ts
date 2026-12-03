@@ -2242,6 +2242,8 @@ export class Brain {
               const res = await fallbackRunner.execute(spec, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(skill.name),
+                policyContext: () => host.policy(),
+                onOutsideText: () => host.noteOutsideText(),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
@@ -2285,14 +2287,16 @@ export class Brain {
           handler: async (input: Record<string, unknown>) => {
             host.ran(toolKey);
             host.activity(`Running workflow ${wf.name}`);
+            if (wf.imported === true || wf.provenanceClass === "imported") {
+              host.noteOutsideText();
+            }
             try {
               const res = await activeRunner.execute(wf.id, input ?? {}, {
                 dryRun: Boolean(host.dryRun),
                 approveStep: makeApproveStep(wf.name),
+                policyContext: () => host.policy(),
+                onOutsideText: () => host.noteOutsideText(),
               });
-              if (wf.imported === true || wf.provenanceClass === "imported") {
-                host.noteOutsideText();
-              }
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
               }

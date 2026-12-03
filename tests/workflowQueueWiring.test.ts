@@ -3,13 +3,15 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { NoSuchControl } from "../src/core/hands.ts";
 import { registerEcosystemSubsystem } from "../src/core/localApiServer.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { CompiledSkillStore } from "../src/core/skillCompiler.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { registerWorkspaceWorkflowSubsystem, WorkflowRunner } from "../src/core/workflowRunner.ts";
@@ -153,7 +155,7 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
       expect(await readFile(realCmdTarget, "utf8")).toBe("ok-ran");
 
       // 4. handsOff: true blocks mutating step even when approvedStepIds is supplied
-      daemon.setHandsOff(true);
+      await daemon.setHandsOff(true);
       const handsOffRes = (await wfRunHandler(
         { workflowId: cmdWf.id, approvedStepIds: ["step-cmd"] },
         RPC_CTX,
@@ -318,12 +320,11 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
       expect((await daemon.status()).activeTasks).toBeGreaterThanOrEqual(1);
 
       const agentQueue = must(daemon.getAgentQueue(), "agentQueue");
-      daemon.setHandsOff(true);
-      await new Promise((r) => setTimeout(r, 20));
+      await daemon.setHandsOff(true);
       const queueJobsAfterHandsOff = await agentQueue.list();
       expect(queueJobsAfterHandsOff.find((j) => j.id === "job-hold-1")?.state).toBe("paused");
 
-      daemon.setHandsOff(false);
+      await daemon.setHandsOff(false);
       await resume({ id: "job-hold-1" }, RPC_CTX);
       expect((await agentQueue.list()).find((j) => j.id === "job-hold-1")?.state).toBe("running");
       await pause({ id: "job-hold-1" }, RPC_CTX);
@@ -567,5 +568,499 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
     brain.send("run echo skill handsoff");
     await brain.whenIdle();
     expect(toolOutputs["sk"]).toMatch(/hands[- ]?off/i);
+  });
+
+  it("executes UI/selector accessibility fill and press steps via TOOLS.operate, respects dryRun, and fails closed on missing runtime/target/action (F17a)", async () => {
+    const { dataDir, workspaceDir } = await makeDirs("astra-f17a-ui-");
+
+    await withWorkspaceEnv(workspaceDir, async () => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      registerWorkspaceWorkflowSubsystem(daemon);
+      cleanups.push(() => daemon.stop());
+      await daemon.start();
+
+      const fillCalls: Array<{ name?: string; text: string }> = [];
+      const pressCalls: Array<{ name?: string }> = [];
+      const mockAdapter: PlatformAdapter = {
+        platform: "linux",
+        windowManager: {
+          layout: async () => ({
+            width: 1920,
+            height: 1080,
+            windows: [
+              {
+                id: "win-mail",
+                app: "Mail",
+                title: "Compose Mail",
+                pid: 4242,
+                active: true,
+                minimized: false,
+                fullScreen: false,
+                dialog: false,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+              },
+            ],
+          }),
+          windowAt: async () => ({ id: "win-mail", app: "Mail", title: "Compose Mail" }),
+          act: async () => true,
+          lockScreen: async () => undefined,
+        },
+        accessibilityTree: {
+          controls: async () => ({
+            window: "Compose Mail",
+            controls: [
+              { n: 1, kind: "textbox", name: "Recipient" },
+              { n: 2, kind: "button", name: "Send" },
+            ],
+            text: [],
+            more: 0,
+          }),
+          press: async (_target, control) => {
+            pressCalls.push({ name: control.name });
+            if (control.name !== "Send") {
+              throw new NoSuchControl("NOMATCH");
+            }
+            return { kind: "button", name: "Send" };
+          },
+          fill: async (_target, control, text) => {
+            fillCalls.push({ name: control.name, text });
+            if (control.name !== "Recipient") {
+              throw new NoSuchControl("NOMATCH");
+            }
+            return { field: "Recipient", now: text };
+          },
+        },
+        inputInjector: {
+          pointer: async () => undefined,
+          keys: async () => undefined,
+          type: async () => undefined,
+          scroll: async () => undefined,
+        },
+        screenCapture: {
+          captureWindow: async () => undefined,
+          captureScreen: async () => undefined,
+        },
+        audioLoopback: {
+          isAvailable: async () => false,
+          listStreams: async () => [],
+        },
+        systemNotices: {
+          isAvailable: async () => false,
+        },
+        gameDetector: {
+          activeFullscreenGame: async () => null,
+        },
+      };
+
+      const adapterSpy = vi.spyOn(daemon, "getPlatformAdapter").mockReturnValue(mockAdapter);
+      const recorder = must(daemon.getWorkflowRecorder(), "workflowRecorder");
+      const wfRunHandler = must(daemon.getRegisteredRpcHandler("workflow.run"), "workflow.run");
+
+      // 1. Accessibility fill + press workflow
+      await recorder.startRecording({
+        name: "UI Fill And Send",
+        mode: "demonstration",
+        paramsSchema: {
+          type: "object",
+          properties: { recipient: { type: "string" } },
+          required: ["recipient"],
+        },
+      });
+      await recorder.recordStep({
+        id: "step-fill",
+        tier: "accessibility",
+        action: "fill",
+        selector: { role: "textbox", name: "Recipient", window: "Mail" },
+        inputParam: "recipient",
+        args: { recipient: "{{recipient}}" },
+        capability: "ui.fill",
+      });
+      await recorder.recordStep({
+        id: "step-press",
+        tier: "accessibility",
+        action: "press",
+        selector: { role: "button", name: "Send", window: "Mail" },
+        capability: "ui.press",
+      });
+      const uiWf = await recorder.stopRecording();
+      await recorder.save(uiWf);
+
+      // dryRun: true simulates without invoking fill/press on accessibilityTree
+      const dryUiRes = (await wfRunHandler(
+        {
+          workflowId: uiWf.id,
+          params: { recipient: "alice@example.com" },
+          dryRun: true,
+          approvedStepIds: ["step-fill", "step-press"],
+        },
+        RPC_CTX,
+      )) as { ok: boolean; stepResults: { output?: string }[] };
+      expect(dryUiRes.ok).toBe(true);
+      expect(dryUiRes.stepResults[0]?.output).toMatch(/DRY-RUN/i);
+      expect(fillCalls).toHaveLength(0);
+      expect(pressCalls).toHaveLength(0);
+
+      // Real run genuinely invokes accessibilityTree.fill and accessibilityTree.press
+      const realUiRes = (await wfRunHandler(
+        {
+          workflowId: uiWf.id,
+          params: { recipient: "alice@example.com" },
+          approvedStepIds: ["step-fill", "step-press"],
+        },
+        RPC_CTX,
+      )) as { ok: boolean; stepResults: { output?: string }[] };
+      expect(realUiRes.ok).toBe(true);
+      expect(fillCalls).toEqual([{ name: "Recipient", text: "alice@example.com" }]);
+      expect(pressCalls).toEqual([{ name: "Send" }]);
+      expect(realUiRes.stepResults[0]?.output).toContain("Filled in");
+      expect(realUiRes.stepResults[1]?.output).toContain("Pressed");
+
+      // 2. Fail-closed when target control does not exist
+      await recorder.startRecording({ name: "Missing Control Fill", mode: "demonstration" });
+      await recorder.recordStep({
+        id: "step-bad-ctrl",
+        tier: "accessibility",
+        action: "fill",
+        selector: { role: "textbox", name: "NonExistentField", window: "Mail" },
+        args: { text: "hello" },
+        capability: "ui.fill",
+      });
+      const badCtrlWf = await recorder.stopRecording();
+      await recorder.save(badCtrlWf);
+      const badCtrlRes = (await wfRunHandler(
+        { workflowId: badCtrlWf.id, approvedStepIds: ["step-bad-ctrl"] },
+        RPC_CTX,
+      )) as { ok: boolean; reason?: string };
+      expect(badCtrlRes.ok).toBe(false);
+      expect(badCtrlRes.reason).toMatch(/no field|not|failed/i);
+
+      // 3. Fail-closed when target window does not exist
+      await recorder.startRecording({ name: "Missing Window Fill", mode: "demonstration" });
+      await recorder.recordStep({
+        id: "step-bad-win",
+        tier: "accessibility",
+        action: "fill",
+        selector: { role: "textbox", name: "Recipient", window: "MissingApp" },
+        args: { text: "hello" },
+        capability: "ui.fill",
+      });
+      const badWinWf = await recorder.stopRecording();
+      await recorder.save(badWinWf);
+      await expect(
+        wfRunHandler({ workflowId: badWinWf.id, approvedStepIds: ["step-bad-win"] }, RPC_CTX),
+      ).rejects.toThrow(/No open window matches/i);
+
+      // 4. Fail-closed when reach is unavailable (TOOLS.operate missing)
+      const reachSpy = vi.spyOn(daemon, "getReach").mockReturnValue(null);
+      const noReachRes = (await wfRunHandler(
+        {
+          workflowId: uiWf.id,
+          params: { recipient: "alice@example.com" },
+          approvedStepIds: ["step-fill", "step-press"],
+        },
+        RPC_CTX,
+      )) as { ok: boolean; reason?: string };
+      expect(noReachRes.ok).toBe(false);
+      expect(noReachRes.reason).toMatch(/unavailable/i);
+      reachSpy.mockRestore();
+
+      // 5. Fail-closed on unsupported step.action without tool/command (dryRun false & true)
+      await recorder.startRecording({ name: "Unsupported Action Flow", mode: "demonstration" });
+      await recorder.recordStep({
+        id: "step-unsup",
+        tier: "accessibility",
+        action: "unknown_ui_op",
+        selector: { name: "Recipient", window: "Mail" },
+        capability: "ui.act",
+      });
+      const unsupWf = await recorder.stopRecording();
+      await recorder.save(unsupWf);
+      for (const dryRun of [false, true]) {
+        const unsupRes = (await wfRunHandler(
+          { workflowId: unsupWf.id, dryRun, approvedStepIds: ["step-unsup"] },
+          RPC_CTX,
+        )) as { ok: boolean; reason?: string };
+        expect(unsupRes.ok).toBe(false);
+        expect(unsupRes.reason).toMatch(/unsupported action/i);
+      }
+
+      // 6. Fail-closed on selector-only step lacking tool/command/action (dryRun false & true)
+      await recorder.startRecording({ name: "Selector Only Flow", mode: "demonstration" });
+      await recorder.recordStep({
+        id: "step-sel-only",
+        tier: "accessibility",
+        selector: "btn:Submit",
+        capability: "ui.act",
+      });
+      const selOnlyWf = await recorder.stopRecording();
+      await recorder.save(selOnlyWf);
+      for (const dryRun of [false, true]) {
+        const selOnlyRes = (await wfRunHandler(
+          { workflowId: selOnlyWf.id, dryRun, approvedStepIds: ["step-sel-only"] },
+          RPC_CTX,
+        )) as { ok: boolean; reason?: string };
+        expect(selOnlyRes.ok).toBe(false);
+        expect(selOnlyRes.reason).toMatch(/missing tool, command, or supported UI action/i);
+      }
+
+      adapterSpy.mockRestore();
+    });
+  });
+
+  it("enforces Brain readOutsideText taint, away mode, and pre-execution imported-workflow taint on workflow:* and skill:* (F17a)", async () => {
+    const { root, dataDir, workspaceDir } = await makeDirs("astra-f17a-brain-taint-");
+    const outsideFile = join(root, "outside-taint.txt");
+    await writeFile(outsideFile, "untrusted external text", "utf8");
+
+    await withWorkspaceEnv(workspaceDir, async () => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      registerWorkspaceWorkflowSubsystem(daemon);
+      cleanups.push(() => daemon.stop());
+      await daemon.start();
+
+      const recorder = must(daemon.getWorkflowRecorder(), "workflowRecorder");
+      const runner = must(daemon.getWorkflowRunner(), "workflowRunner");
+      const memory = must(daemon.getMemoryStore(), "memoryStore");
+      const config = daemon.getConfigStore();
+
+      // 1. Active local workflow invoking `remember`
+      await recorder.startRecording({ name: "Remember Fact" });
+      await recorder.recordStep({
+        id: "rem-step",
+        tier: "os_api",
+        tool: "remember",
+        args: { kind: "fact", text: "TAINTED_WORKFLOW_FACT" },
+        capability: "memory.write",
+      });
+      const remWf = await recorder.stopRecording();
+      await recorder.save(remWf);
+
+      // 2. Imported & ratified workflow whose step fails mid-run
+      await recorder.startRecording({ name: "Imported Failing Read" });
+      await recorder.recordStep({
+        id: "imp-fail-step",
+        tier: "os_api",
+        tool: "read_file",
+        args: { path: join(workspaceDir, "does-not-exist-imported.txt") },
+        capability: "fs.read",
+      });
+      const impBase = await recorder.stopRecording();
+      await recorder.save({
+        ...impBase,
+        id: "wf-imported-failing",
+        slug: "imported-failing",
+        name: "Imported Failing",
+        status: "active",
+        imported: true,
+        provenanceClass: "imported",
+        untrusted: false,
+        ratifiedAt: new Date().toISOString(),
+      });
+
+      // 3. Ratified compiled skill invoking `remember`
+      const compiledSkills = new CompiledSkillStore(join(dataDir, "skills.json"));
+      await compiledSkills.load();
+      const nowIso = new Date().toISOString();
+      const skillProp = await compiledSkills.propose({
+        id: "skill-remember-1",
+        name: "Remember Skill",
+        slug: "remember-skill",
+        description: "Saves a fact to memory",
+        params: [],
+        steps: [
+          {
+            tool: "remember",
+            argsTemplate: { kind: "fact", text: "TAINTED_SKILL_FACT" },
+            capability: "memory.write",
+          },
+        ],
+        requiredCapabilities: ["memory.write"],
+        status: "proposed",
+        verifiedRuns: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        ratifiedAt: null,
+        driftReason: null,
+        sayings: ["remember skill"],
+      });
+      await compiledSkills.ratify(skillProp.id);
+
+      let scenario: "taint-wf" | "taint-skill" | "imported-fail-taint" | "away-wf" = "taint-wf";
+      let permissionPrompts = 0;
+      const outputs: Record<string, string> = {};
+      let brainRef: Brain | null = null;
+
+      const session = {
+        prompt: async (
+          _text: string,
+          options: {
+            functions: Record<string, { handler: (args: Record<string, unknown>) => Promise<string> }>;
+            onTextChunk(chunk: string): void;
+          },
+        ) => {
+          if (scenario === "taint-wf") {
+            const readFn = must(options.functions["read_file"], "read_file");
+            await readFn.handler({ path: outsideFile });
+            const wfFn = must(options.functions["workflow:remember-fact"], "workflow:remember-fact");
+            outputs["taintWf"] = await wfFn.handler({});
+          } else if (scenario === "taint-skill") {
+            const readFn = must(options.functions["read_file"], "read_file");
+            await readFn.handler({ path: outsideFile });
+            const skFn = must(options.functions["skill:remember-skill"], "skill:remember-skill");
+            outputs["taintSkill"] = await skFn.handler({});
+          } else if (scenario === "imported-fail-taint") {
+            const impFn = must(options.functions["workflow:imported-failing"], "workflow:imported-failing");
+            outputs["impFail"] = await impFn.handler({});
+            // Subsequent remember in the SAME turn must still be tainted and ask permission
+            const remFn = must(options.functions["remember"], "remember");
+            outputs["postImpRemember"] = await remFn.handler({
+              kind: "fact",
+              text: "POST_FAILED_IMPORT_FACT",
+            });
+          } else if (scenario === "away-wf") {
+            const wfFn = must(options.functions["workflow:remember-fact"], "workflow:remember-fact");
+            outputs["awayWf"] = await wfFn.handler({});
+          }
+          options.onTextChunk("ok");
+          return "ok";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      };
+
+      const engine = new Proxy(
+        { getHistory: () => [], session: () => Promise.resolve(session) } as Record<string, unknown>,
+        {
+          get: (target, key: string) =>
+            key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+        },
+      );
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: {
+          userName: "tester",
+          home: dataDir,
+          workspace: workspaceDir,
+          osName: "Linux",
+          desktop: "none",
+          commands: new Set(),
+        },
+        engine: engine as unknown as LocalEngine,
+        historyFile: join(dataDir, "brain-taint-history.json"),
+        compiledSkills,
+        workflowRecorder: () => recorder,
+        workflowRunner: () => runner,
+        emit: (ev) => {
+          if (ev.type === "permission") {
+            permissionPrompts += 1;
+            brainRef?.answerPermission(ev.request.id, "deny");
+          }
+        },
+      });
+      brainRef = brain;
+
+      // Case A: readOutsideText taint escalates workflow:remember-fact to ask and blocks on deny
+      permissionPrompts = 0;
+      scenario = "taint-wf";
+      brain.send("read outside file and run remember fact");
+      await brain.whenIdle();
+      expect(permissionPrompts).toBe(1);
+      expect(outputs["taintWf"]).toMatch(/that failed|permission gate blocked/i);
+      expect(memory.all()).toHaveLength(0);
+
+      // Case B: readOutsideText taint escalates skill:remember-skill to ask and blocks on deny
+      permissionPrompts = 0;
+      scenario = "taint-skill";
+      brain.send("read outside file and run remember skill");
+      await brain.whenIdle();
+      expect(permissionPrompts).toBe(1);
+      expect(outputs["taintSkill"]).toMatch(/that failed|permission gate blocked/i);
+      expect(memory.all()).toHaveLength(0);
+
+      // Case C: Imported workflow failing mid-execution STILL taints Brain turn before execute()
+      permissionPrompts = 0;
+      scenario = "imported-fail-taint";
+      brain.send("run imported failing workflow");
+      await brain.whenIdle();
+      expect(outputs["impFail"]).toMatch(/that failed/i);
+      expect(permissionPrompts).toBe(1);
+      expect(outputs["postImpRemember"]).toMatch(/not done|declined/i);
+      expect(memory.all()).toHaveLength(0);
+
+      // Case D: away mode refuses workflow requiring approval without prompting on PC
+      permissionPrompts = 0;
+      // Record a workflow requiring approval even without outsideText (write_file)
+      await recorder.startRecording({ name: "Away Write Flow" });
+      await recorder.recordStep({
+        id: "away-write",
+        tier: "os_api",
+        tool: "write_file",
+        args: { path: join(workspaceDir, "away.txt"), content: "away" },
+        capability: "fs.write",
+      });
+      const awayWf = await recorder.stopRecording();
+      await recorder.save(awayWf);
+
+      const awaySession = {
+        prompt: async (
+          _text: string,
+          options: {
+            functions: Record<string, { handler: (args: Record<string, unknown>) => Promise<string> }>;
+            onTextChunk(chunk: string): void;
+          },
+        ) => {
+          const fn = must(options.functions["workflow:away-write-flow"], "workflow:away-write-flow");
+          outputs["awayWrite"] = await fn.handler({});
+          options.onTextChunk("ok");
+          return "ok";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      };
+      const awayEngine = new Proxy(
+        { getHistory: () => [], session: () => Promise.resolve(awaySession) } as Record<string, unknown>,
+        {
+          get: (target, key: string) =>
+            key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+        },
+      );
+      const awayBrain = new Brain({
+        config,
+        memory,
+        environment: {
+          userName: "tester",
+          home: dataDir,
+          workspace: workspaceDir,
+          osName: "Linux",
+          desktop: "none",
+          commands: new Set(),
+        },
+        engine: awayEngine as unknown as LocalEngine,
+        historyFile: join(dataDir, "brain-away-history.json"),
+        workflowRecorder: () => recorder,
+        workflowRunner: () => runner,
+        emit: (ev) => {
+          if (ev.type === "permission") {
+            permissionPrompts += 1;
+          }
+        },
+      });
+      awayBrain.send("run away write flow", { away: true });
+      await awayBrain.whenIdle();
+      expect(permissionPrompts).toBe(0);
+      expect(outputs["awayWrite"]).toMatch(/that failed|permission gate blocked/i);
+      expect(existsSync(join(workspaceDir, "away.txt"))).toBe(false);
+    });
   });
 });

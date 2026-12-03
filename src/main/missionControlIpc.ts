@@ -116,6 +116,7 @@ export interface MissionControlRuntimeBridge {
   agentQueue?: AgentQueueManager | null;
   workspaces?: IsolatedWorkspaceManager | null;
   workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
+  runTask?: ((task: string, signal: AbortSignal, jobId: string) => Promise<string>) | null;
 }
 
 let attachedRuntime: MissionControlRuntimeBridge | null = null;
@@ -204,6 +205,7 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   workspaceDir: string;
   recall(): Recall | null;
   brain(): Brain | null;
+  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
@@ -542,6 +544,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       deps.workflows?.() ??
       attachedRuntime?.workflows ??
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
+      null;
+    const resolveTaskRunner = ():
+      | ((task: string, signal: AbortSignal, jobId: string) => Promise<string>)
+      | null =>
+      deps.runTask ??
+      attachedRuntime?.runTask ??
+      getDefaultWorkspaceWorkflowRuntime()?.runTask ??
       null;
 
     ipcMain.handle("mc:snapshot", (event): MissionControlM4Snapshot => {
@@ -908,6 +917,20 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           if (req.action === "enqueue") {
             const wfRt = resolveWorkflowRt();
             const workflowId = req.workflowId?.trim();
+            const taskStr = req.task?.trim();
+            if (workflowId && !wfRt) {
+              return {
+                ok: false,
+                message: `Workflow runtime unavailable for "${workflowId}".`,
+              };
+            }
+            const taskRunner = taskStr && !workflowId ? resolveTaskRunner() : null;
+            if (taskStr && !workflowId && !taskRunner) {
+              return {
+                ok: false,
+                message: "Task runner unavailable for queued task.",
+              };
+            }
             const run =
               workflowId && wfRt
                 ? async () => {
@@ -920,11 +943,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                     }
                     return res;
                   }
-                : undefined;
+                : taskStr && taskRunner
+                  ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
+                      taskRunner(taskStr, signal, job.id)
+                  : undefined;
             const job = await q.enqueue({
               ...(req.id ? { id: req.id } : {}),
               title: req.title ?? "",
-              ...(req.task ? { task: req.task } : {}),
+              ...(taskStr ? { task: taskStr } : {}),
               ...(workflowId ? { workflowId } : {}),
               ...(req.priority !== undefined ? { priority: req.priority } : {}),
               ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),

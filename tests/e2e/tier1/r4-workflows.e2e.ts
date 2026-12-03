@@ -556,7 +556,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       await daemon.rpc("workflow.recordStart", { name: "Daemon Stored Workflow" });
       await daemon.rpc("workflow.recordStep", {
         tier: "os_api",
-        selector: "btn:Run",
+        tool: "read_file",
+        args: { path: markerFile },
         preCheck: { kind: "file_exists", path: markerFile },
         capability: "fs.read",
       });
