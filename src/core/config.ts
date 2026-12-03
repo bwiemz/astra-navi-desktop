@@ -488,6 +488,13 @@ const ConfigSchema = z.object({
           port: z.number().int().min(0).max(65535).default(47824),
           bearerToken: z.string().max(512).default(""),
           allowPublicRelay: z.boolean().default(false),
+          caPem: z.string().max(16_384).optional(),
+          certPem: z.string().max(16_384).optional(),
+          keyPem: z.string().max(16_384).optional(),
+          allowedClientCertSha256: z
+            .array(z.string().regex(/^[0-9a-fA-F]{64}$/))
+            .max(32)
+            .optional(),
         })
         .prefault({})
         .superRefine((val, ctx) => {

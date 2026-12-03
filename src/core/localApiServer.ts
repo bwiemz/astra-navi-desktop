@@ -1,4 +1,6 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -51,7 +53,7 @@ import {
   withoutSecrets,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
-import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
+import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -1264,7 +1266,17 @@ export function registerEcosystemSubsystem(
         activeA2aSig = "";
         listenerErrors.a2a = null;
       } else {
-        const sig = JSON.stringify([ac.lanOptIn, ac.host, ac.port, ac.bearerToken, ac.allowPublicRelay]);
+        const sig = JSON.stringify([
+          ac.lanOptIn,
+          ac.host,
+          ac.port,
+          ac.bearerToken,
+          ac.allowPublicRelay,
+          ac.caPem ?? "",
+          ac.certPem ?? "",
+          ac.keyPem ?? "",
+          ac.allowedClientCertSha256 ?? [],
+        ]);
         if (!a2aTransport || sig !== activeA2aSig) {
           if (a2aTransport) {
             await a2aTransport.close().catch(() => undefined);
@@ -1293,11 +1305,26 @@ export function registerEcosystemSubsystem(
                 publicKeyEncoding: { type: "spki", format: "pem" },
                 privateKeyEncoding: { type: "pkcs8", format: "pem" },
               });
-              const tlsCert = generateSelfSignedCertPem({
-                commonName: "astra-a2a",
-                ipAddresses: [bindCheck.host],
-                days: 30,
-              });
+              let tlsCert: { keyPem: string; certPem: string };
+              if (ac.certPem?.trim() && ac.keyPem?.trim()) {
+                tlsCert = { keyPem: ac.keyPem.trim(), certPem: ac.certPem.trim() };
+              } else {
+                const keyFile = join(ctx.dataDir, "a2a", "key.pem");
+                const certFile = join(ctx.dataDir, "a2a", "cert.pem");
+                if (existsSync(keyFile) && existsSync(certFile)) {
+                  tlsCert = {
+                    keyPem: await readFile(keyFile, "utf8"),
+                    certPem: await readFile(certFile, "utf8"),
+                  };
+                } else {
+                  tlsCert = await writeSelfSignedCertFiles(keyFile, certFile, {
+                    commonName: "astra-a2a",
+                    ipAddresses: [bindCheck.host],
+                    days: 30,
+                  });
+                }
+              }
+              const caPem = ac.caPem?.trim() || tlsCert.certPem;
               nextA2a = new A2aTransport({
                 nodeId: "astra-local",
                 host: bindCheck.host,
@@ -1305,13 +1332,20 @@ export function registerEcosystemSubsystem(
                 lanOptIn: ac.lanOptIn,
                 allowPublicRelay: ac.allowPublicRelay,
                 mode: "https",
+                bearerToken: ac.bearerToken.trim(),
+                nonceStorePath: join(ctx.dataDir, "a2a-nonces.json"),
+                ...(ac.allowedClientCertSha256?.length
+                  ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
+                  : {}),
                 tls: {
                   keyPem: tlsCert.keyPem,
                   certPem: tlsCert.certPem,
+                  caPem,
                   requestCert: true,
                 },
                 privateKeyPem: kp.privateKey,
                 publicKeyPem: kp.publicKey,
+                policyContext: livePolicyContext(ctx),
                 policyEngine: deps.a2aPolicy,
               });
             }

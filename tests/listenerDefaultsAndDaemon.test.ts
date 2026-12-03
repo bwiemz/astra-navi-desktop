@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { A2aTransport } from "../src/core/a2aTransport.ts";
 import { LocalApiServer } from "../src/core/localApiServer.ts";
 import { McpServer } from "../src/core/mcpServer.ts";
+import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { WyomingBridgeServer } from "../plugins/home-assistant-mqtt/wyoming.ts";
 
@@ -36,6 +37,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
+    const testCert = generateSelfSignedCertPem({ commonName: "test-a2a", ipAddresses: ["127.0.0.1", "192.168.1.40"] });
+    const testTls = { keyPem: testCert.keyPem, certPem: testCert.certPem, caPem: testCert.certPem };
 
     // LAN bind fails closed unless lanOptIn === true
     expect(
@@ -43,6 +46,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
         new A2aTransport({
           nodeId: "n1",
           host: "192.168.1.40",
+          bearerToken: "tok-a2a",
+          tls: testTls,
           privateKeyPem: kp.privateKey,
           publicKeyPem: kp.publicKey,
         }),
@@ -55,6 +60,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
           nodeId: "n1",
           host: "0.0.0.0",
           lanOptIn: true,
+          bearerToken: "tok-a2a",
+          tls: testTls,
           privateKeyPem: kp.privateKey,
           publicKeyPem: kp.publicKey,
         }),
@@ -65,6 +72,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
           nodeId: "n1",
           host: "8.8.8.8",
           lanOptIn: true,
+          bearerToken: "tok-a2a",
+          tls: testTls,
           privateKeyPem: kp.privateKey,
           publicKeyPem: kp.publicKey,
         }),
@@ -77,6 +86,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
           nodeId: "n1",
           host: "192.168.1.40",
           lanOptIn: true,
+          bearerToken: "tok-a2a",
+          tls: testTls,
           privateKeyPem: kp.privateKey,
           publicKeyPem: kp.publicKey,
         }),

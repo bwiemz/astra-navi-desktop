@@ -105,6 +105,8 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "wyomingPsk",
   "sharedSecret",
   "authToken",
+  "keyPem",
+  "privateKeyPem",
   "listeners",
   "localApi",
   "mcpServer",
@@ -272,7 +274,7 @@ export interface ConfigRedactionSource {
   listeners?: {
     localApi?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
     mcpServer?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
-    a2a?: { bearerToken?: string | null; privateKeyPem?: string | null };
+    a2a?: { bearerToken?: string | null; privateKeyPem?: string | null; keyPem?: string | null };
     wyoming?: { authToken?: string | null; psk?: string | null; bearerToken?: string | null };
   };
 }
@@ -305,6 +307,7 @@ export function collectConfigRedactionLists(
     ...(config.listeners?.mcpServer?.tokens ?? []).map((t) => t?.token),
     config.listeners?.a2a?.bearerToken,
     config.listeners?.a2a?.privateKeyPem,
+    config.listeners?.a2a?.keyPem,
     config.listeners?.wyoming?.authToken,
     config.listeners?.wyoming?.psk,
     config.listeners?.wyoming?.bearerToken,

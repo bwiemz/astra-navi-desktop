@@ -142,26 +142,41 @@ describe("Rule-Governed Inter-Person A2A Ecosystem (F8.2)", () => {
         trustedRelays: ["relay.example.com"],
       }).ok,
     ).toBe(true);
-    expect(validateA2aPeerUrl("http://127.0.0.1:47910/a2a").ok).toBe(true);
+    expect(validateA2aPeerUrl("http://127.0.0.1:47910/a2a").ok).toBe(false);
+    expect(validateA2aPeerUrl("https://127.0.0.1:47910/a2a").ok).toBe(true);
   });
 
-  it("executes mutually authenticated Ed25519 transport, rejects skew/replay, supports offline local outbox, and integrates with A2aTaskBroker", async () => {
+  it("executes mutually authenticated Ed25519 + mTLS + bearer transport, rejects skew/replay, supports offline local outbox, and integrates with A2aTaskBroker", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-a2a-eco-"));
+    tempDirs.push(dir);
+    const certA = await generateSelfSignedCert(dir, "alice-eco");
+    const certB = await generateSelfSignedCert(dir, "bob-eco");
     const kpA = genEd25519();
     const kpB = genEd25519();
+    const tokenA = "astra_tok_a2a_alice_eco_1234";
+    const tokenB = "astra_tok_a2a_bob_eco_1234";
 
     const clockMs = 1_700_000_000_000;
     const transportA = new A2aTransport({
       nodeId: "alice",
+      bearerToken: tokenA,
+      peerBearerTokens: { bob: tokenB },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { bob: kpB.publicKey },
+      trustedPeerCerts: { bob: certB.sha256 },
       now: () => clockMs,
     });
     const transportB = new A2aTransport({
       nodeId: "bob",
+      bearerToken: tokenB,
+      peerBearerTokens: { alice: tokenA },
+      tls: { keyPem: certB.keyPem, certPem: certB.certPem },
       privateKeyPem: kpB.privateKey,
       publicKeyPem: kpB.publicKey,
       trustedPeers: { alice: kpA.publicKey },
+      trustedPeerCerts: { alice: certA.sha256 },
       now: () => clockMs,
       onMessage: async (msg) => ({
         accepted: true,
@@ -276,8 +291,13 @@ describe("Rule-Governed Inter-Person A2A Ecosystem (F8.2)", () => {
     const kpA = genEd25519();
     const kpB = genEd25519();
 
+    const tokenA = "astra_tok_a2a_pinned_a_1234";
+    const tokenB = "astra_tok_a2a_pinned_b_1234";
+
     const transportA = new A2aTransport({
       nodeId: "alice",
+      bearerToken: tokenA,
+      peerBearerTokens: { bob: tokenB },
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { bob: kpB.publicKey },
@@ -286,6 +306,8 @@ describe("Rule-Governed Inter-Person A2A Ecosystem (F8.2)", () => {
     });
     const transportB = new A2aTransport({
       nodeId: "bob",
+      bearerToken: tokenB,
+      peerBearerTokens: { alice: tokenA },
       privateKeyPem: kpB.privateKey,
       publicKeyPem: kpB.publicKey,
       trustedPeers: { alice: kpA.publicKey },
