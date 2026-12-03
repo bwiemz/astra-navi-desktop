@@ -419,6 +419,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       tools: ["memory_search"],
       maxInvocations: 2,
     });
+    const costAudit = new CostAuditLog({ file: join(dir, "audit.jsonl"), store });
     const tokenAlice = "tok-alice-secret";
     const tokenBob = "tok-bob-secret";
 
@@ -426,6 +427,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       dataDir: dir,
       memory,
       grants,
+      costAudit,
       tokenBindings: {
         [tokenAlice]: { principal: "mcp:alice", taskId: "task-A" },
         [tokenBob]: { principal: "mcp:bob", taskId: "task-B" },
@@ -499,6 +501,31 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(aliceJson.error).toBeUndefined();
     expect(JSON.stringify(aliceJson.result)).toContain("Principal scoped fact");
     expect(grants.get(grantA.grantId)?.remainingInvocations).toBe(1);
+
+    // CostAudit records the matched grant's taskId ("task-A") rather than falling back to "mcp-server"
+    const aliceAuditEntries = costAudit.query({ taskId: "task-A" });
+    expect(aliceAuditEntries.length).toBeGreaterThanOrEqual(1);
+    expect(aliceAuditEntries[0]?.grantId).toBe(grantA.grantId);
+    expect(aliceAuditEntries[0]?.taskId).toBe("task-A");
+
+    // Bob cannot reuse Alice's Mcp-Session-Id on tools/list
+    const bobToolsListHijack = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenBob}`,
+        "Mcp-Session-Id": aliceSid,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 501, method: "tools/list", params: {} }),
+    });
+    expect(bobToolsListHijack.headers.get("mcp-session-id")).toBeNull();
+    const bobToolsListJson = (await bobToolsListHijack.json()) as {
+      error?: { code: number; message: string };
+      result?: unknown;
+    };
+    expect(bobToolsListJson.error?.code).toBe(-32003);
+    expect(bobToolsListJson.error?.message).toMatch(/session principal mismatch/i);
+    expect(bobToolsListJson.result).toBeUndefined();
 
     // DELETE session is scoped to matching token + principal
     const bobDelete = await fetch(srv.baseUrl, {

@@ -1032,6 +1032,32 @@ export class McpServer {
     }
 
     if (method === "tools/list") {
+      if (sessionId !== undefined) {
+        const session = this.sessionAuth.get(sessionId);
+        if (!session) {
+          return {
+            hasResponse: true,
+            response: {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32003, message: "Unknown or expired MCP session." },
+            },
+          };
+        }
+        if (
+          authIdentity &&
+          (session.principal !== authIdentity.principal || session.tokenId !== authIdentity.tokenId)
+        ) {
+          return {
+            hasResponse: true,
+            response: {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32003, message: "MCP session principal mismatch." },
+            },
+          };
+        }
+      }
       const identity = authIdentity ?? this.resolveStdioIdentity();
       const visibleTools = EXPOSED_TOOLS.filter((tool) => {
         if (tool.name === "memory_search" || tool.name === "memory_get") {
@@ -1267,7 +1293,7 @@ export class McpServer {
             ),
           ].join("\n"),
         );
-        this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId);
+        this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
           response: {
@@ -1284,7 +1310,13 @@ export class McpServer {
         const memId = uri.slice("astra://memory/".length);
         const found = this.memory?.get(memId);
         if (!found || !this.isMemoryAllowed(found, ctx, grantCheck.pathGlobs, identity)) {
-          this.recordAudit("mcp_server:resources/read", `Denied or missing resource ${uri}`, "refused");
+          this.recordAudit(
+            "mcp_server:resources/read",
+            `Denied or missing resource ${uri}`,
+            "refused",
+            grantCheck.grantId,
+            grantCheck.taskId,
+          );
           return {
             hasResponse: true,
             response: {
@@ -1295,7 +1327,7 @@ export class McpServer {
           };
         }
         const payload = JSON.stringify(this.sanitizeMemoryRecord(found));
-        this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId);
+        this.recordAudit("mcp_server:resources/read", `Read ${uri}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
           response: {
@@ -1522,7 +1554,13 @@ export class McpServer {
           memories: matches.slice(0, limit),
           episodes: episodeMatches,
         };
-        this.recordAudit(`mcp_server:${toolName}`, `query=${query.slice(0, 80)}`, "done", grantCheck.grantId);
+        this.recordAudit(
+          `mcp_server:${toolName}`,
+          `query=${query.slice(0, 80)}`,
+          "done",
+          grantCheck.grantId,
+          grantCheck.taskId,
+        );
         return {
           hasResponse: true,
           response: {
@@ -1540,7 +1578,13 @@ export class McpServer {
         const memId = typeof args["id"] === "string" ? args["id"].trim() : "";
         const found = memId ? this.memory?.get(memId) : undefined;
         if (!found || !this.isMemoryAllowed(found, ctx, grantCheck.pathGlobs, identity)) {
-          this.recordAudit(`mcp_server:${toolName}`, `Denied or missing id=${memId}`, "refused", grantCheck.grantId);
+          this.recordAudit(
+            `mcp_server:${toolName}`,
+            `Denied or missing id=${memId}`,
+            "refused",
+            grantCheck.grantId,
+            grantCheck.taskId,
+          );
           return {
             hasResponse: true,
             response: {
@@ -1551,7 +1595,7 @@ export class McpServer {
           };
         }
         const clean = this.sanitizeMemoryRecord(found);
-        this.recordAudit(`mcp_server:${toolName}`, `id=${memId}`, "done", grantCheck.grantId);
+        this.recordAudit(`mcp_server:${toolName}`, `id=${memId}`, "done", grantCheck.grantId, grantCheck.taskId);
         return {
           hasResponse: true,
           response: {
@@ -1604,7 +1648,13 @@ export class McpServer {
             mode: ep.mode,
             summary: withoutSecrets(ep.summary),
           }));
-        this.recordAudit(`mcp_server:${toolName}`, `episodes=${episodes.length}`, "done", grantCheck.grantId);
+        this.recordAudit(
+          `mcp_server:${toolName}`,
+          `episodes=${episodes.length}`,
+          "done",
+          grantCheck.grantId,
+          grantCheck.taskId,
+        );
         return {
           hasResponse: true,
           response: {
@@ -1973,7 +2023,11 @@ export class McpServer {
       const extraHeaders: Record<string, string> = {};
       if (out.issuedSessionId) {
         extraHeaders["Mcp-Session-Id"] = out.issuedSessionId;
-      } else if (incomingSessionId && this.sessionAuth.has(incomingSessionId)) {
+      } else if (
+        incomingSessionId &&
+        this.sessionAuth.has(incomingSessionId) &&
+        !(out.response as { error?: unknown }).error
+      ) {
         extraHeaders["Mcp-Session-Id"] = incomingSessionId;
       }
 
