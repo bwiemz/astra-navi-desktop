@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -886,5 +887,132 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
 
     // Touch tokenize so import is verified used cleanly
     expect(tokenize("canary").length).toBe(1);
+  });
+
+  it("refuses FIFOs and symlinked actions.jsonl without blocking and cleans up crash-window leftover legacy files", async () => {
+    // 1. Crash-window leftover legacy plaintext cleanup in MemoryStore.load() & file-only ConversationArchive.load()
+    const crashMemDir = await makeTempDir("astra-canary-crash-mem-");
+    const crashMemEnc = new EncryptedStore({ dataDir: crashMemDir, passphrase: "crash-mem-pass" });
+    const crashMemPath = join(crashMemDir, "memory.json");
+    const seededMem = new MemoryStore(crashMemPath, undefined, { encryptedStore: crashMemEnc });
+    await seededMem.load();
+    const crashMemCanary = "CrashWindowMemoryCanary_4411";
+    await seededMem.save({ kind: "fact", text: crashMemCanary, provenanceClass: "owner_direct" });
+    // Simulate crash between persist() (memory.enc written) and rm(memory.json)
+    const leftoverMemRaw = JSON.stringify({
+      version: 1,
+      memories: [
+        {
+          id: "leftover-mem-1",
+          kind: "fact",
+          text: crashMemCanary,
+          points: [],
+          tags: [],
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+          hits: 0,
+        },
+      ],
+    });
+    await writeFile(crashMemPath, leftoverMemRaw, "utf8");
+
+    const reloadedMem = new MemoryStore(crashMemPath, undefined, { encryptedStore: crashMemEnc });
+    await reloadedMem.load();
+    expect(existsSync(crashMemPath)).toBe(false);
+    const memBackup = readdirSync(crashMemDir).find(
+      (f) => f.startsWith("pre-migration.memory.") && f.endsWith(".enc"),
+    );
+    expect(memBackup).toBeDefined();
+    if (memBackup) {
+      expect((await crashMemEnc.readEncrypted(memBackup)).toString("utf8")).toBe(leftoverMemRaw);
+    }
+    assertZeroPlaintextInDataDir(crashMemDir, [crashMemCanary], {
+      forbidLegacyFiles: ["memory.json"],
+    });
+
+    const crashArcDir = await makeTempDir("astra-canary-crash-arc-");
+    const crashArcEnc = new EncryptedStore({ dataDir: crashArcDir, passphrase: "crash-arc-pass" });
+    const crashArcPath = join(crashArcDir, "conversations.jsonl");
+    const seededArc = new ConversationArchive(crashArcPath, makeStubEmbedder(), 100, undefined, {
+      encryptedStore: crashArcEnc,
+    });
+    await seededArc.load();
+    const crashArcCanary = "CrashWindowArchiveCanary_5522";
+    await seededArc.add({
+      at: "2026-01-01T00:00:00Z",
+      said: crashArcCanary,
+      reply: "ack",
+      outside: false,
+    });
+    const leftoverArcRaw = `${JSON.stringify({ at: "2026-01-01T00:00:00Z", said: crashArcCanary, reply: "ack" })}\n`;
+    await writeFile(crashArcPath, leftoverArcRaw, "utf8");
+
+    const reloadedArc = new ConversationArchive(crashArcPath, makeStubEmbedder(), 100, undefined, {
+      encryptedStore: crashArcEnc,
+    });
+    await reloadedArc.load();
+    expect(existsSync(crashArcPath)).toBe(false);
+    const arcBackup = readdirSync(crashArcDir).find(
+      (f) => f.startsWith("pre-migration.conversations.") && f.endsWith(".enc"),
+    );
+    expect(arcBackup).toBeDefined();
+    if (arcBackup) {
+      expect((await crashArcEnc.readEncrypted(arcBackup)).toString("utf8")).toBe(leftoverArcRaw);
+    }
+    assertZeroPlaintextInDataDir(crashArcDir, [crashArcCanary], {
+      forbidLegacyFiles: ["conversations.jsonl"],
+    });
+
+    if (process.platform !== "win32") {
+      // Crash-window leftover symlink is refused fail-closed even when memory.enc already exists
+      const symCrashTarget = join(crashMemDir, "outside-secret.txt");
+      await writeFile(symCrashTarget, "secret-outside", "utf8");
+      symlinkSync(symCrashTarget, crashMemPath);
+      await expect(
+        new MemoryStore(crashMemPath, undefined, { encryptedStore: crashMemEnc }).load(),
+      ).rejects.toThrow(/Refused symlink/i);
+
+      // 2. P2a-act: Symlinked actions.jsonl in file-only ActionLog.load() fails closed
+      const symActDir = await makeTempDir("astra-canary-sym-act-");
+      const symActTarget = join(symActDir, "real-actions.jsonl");
+      await writeFile(
+        symActTarget,
+        `${JSON.stringify({ at: "2026-01-01T00:00:00Z", tool: "read", detail: "secret", outcome: "done", asked: false, by: "her" })}\n`,
+        "utf8",
+      );
+      const symActPath = join(symActDir, "actions.jsonl");
+      symlinkSync(symActTarget, symActPath);
+      await expect(new ActionLog(symActPath, 100).load()).rejects.toThrow(/Refused symlink/i);
+
+      // 3. P2b: FIFO traps fail closed immediately without hanging
+      const fifoMemDir = await makeTempDir("astra-canary-fifo-mem-");
+      const fifoMemPath = join(fifoMemDir, "memory.json");
+      execFileSync("mkfifo", [fifoMemPath]);
+      await expect(
+        new MemoryStore(fifoMemPath, undefined, {
+          encryptedStore: new EncryptedStore({ dataDir: fifoMemDir, passphrase: "fifo-pass-1" }),
+        }).load(),
+      ).rejects.toThrow(/Refused non-regular/i);
+
+      const fifoArcDir = await makeTempDir("astra-canary-fifo-arc-");
+      const fifoArcPath = join(fifoArcDir, "conversations.jsonl");
+      execFileSync("mkfifo", [fifoArcPath]);
+      await expect(
+        new ConversationArchive(fifoArcPath, makeStubEmbedder(), 100, undefined, {
+          encryptedStore: new EncryptedStore({ dataDir: fifoArcDir, passphrase: "fifo-pass-2" }),
+        }).load(),
+      ).rejects.toThrow(/Refused non-regular/i);
+
+      const fifoEncDir = await makeTempDir("astra-canary-fifo-enc-");
+      execFileSync("mkfifo", [join(fifoEncDir, "memory.enc")]);
+      const fifoEnc = new EncryptedStore({ dataDir: fifoEncDir, passphrase: "fifo-pass-3" });
+      await expect(fifoEnc.readEncrypted("memory.enc")).rejects.toThrow(/Refused non-regular/i);
+      expect(() => fifoEnc.verifyKeyAccess()).toThrow(/Refused non-regular/i);
+
+      const fifoActDir = await makeTempDir("astra-canary-fifo-act-");
+      const fifoActPath = join(fifoActDir, "actions.jsonl");
+      execFileSync("mkfifo", [fifoActPath]);
+      await expect(new ActionLog(fifoActPath, 100).load()).rejects.toThrow(/Refused non-regular/i);
+    }
   });
 });

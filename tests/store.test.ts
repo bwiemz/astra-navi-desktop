@@ -1,4 +1,5 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ActionLog } from "../src/core/actionLog.ts";
 import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -617,5 +619,104 @@ describe("records backed by HerStore", () => {
       readFileSync(join(dir, "kept", name)).includes(secret),
     );
     expect(holdsSecret).toBe(false);
+  });
+
+  it("truncates uncommitted plaintext WAL frames immediately on encrypted HerStore open, fails closed on busy reader/FIFO, and keeps WAL at 0B on ActionLog read queries", async () => {
+    // 1. P1c: Uncommitted plaintext WAL frames spilled to her.db-wal are purged immediately on HerStore open
+    const p1cDir = join(dir, "p1c");
+    mkdirSync(p1cDir, { recursive: true });
+    const p1cDbPath = join(p1cDir, "her.db");
+    const enc = new EncryptedStore({ dataDir: p1cDir, passphrase: "p1c-wal-passphrase" });
+    const seed = new HerStore(p1cDbPath, { encryptedStore: enc });
+    seed.close();
+
+    // Simulate a prior/crashed writer spilling uncommitted plaintext pages to her.db-wal
+    const canary = "P1C_UNCOMMITTED_WAL_CANARY_777";
+    const snapDb = join(dir, "snap.db");
+    const snapWal = `${snapDb}-wal`;
+    copyFileSync(p1cDbPath, snapDb);
+    const writer = new DatabaseSync(snapDb);
+    writer.exec("PRAGMA journal_mode = WAL; PRAGMA cache_size = 1; BEGIN IMMEDIATE;");
+    for (let i = 0; i < 40; i += 1) {
+      writer
+        .prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)")
+        .run("2026-12-03T07:00:00Z", `${canary}_${i}`, "P1C_UNCOMMITTED_PAD_".repeat(20));
+    }
+    copyFileSync(snapDb, p1cDbPath);
+    copyFileSync(snapWal, `${p1cDbPath}-wal`);
+    writer.exec("ROLLBACK;");
+    writer.close();
+
+    expect(statSync(`${p1cDbPath}-wal`).size).toBeGreaterThan(0);
+    expect(readFileSync(`${p1cDbPath}-wal`).includes(Buffer.from(canary, "utf8"))).toBe(true);
+
+    // HerStore open immediately truncates uncommitted plaintext WAL frames to 0 bytes while open
+    const opened = new HerStore(p1cDbPath, { encryptedStore: enc });
+    try {
+      expect(statSync(`${p1cDbPath}-wal`).size).toBe(0);
+      for (const name of readdirSync(p1cDir)) {
+        expect(readFileSync(join(p1cDir, name)).includes(Buffer.from(canary, "utf8"))).toBe(false);
+      }
+
+      // 2. ActionLog constructor initializes action_snapshots cleanly; read-only queries leave her.db-wal at 0B
+      const log = new ActionLog(join(p1cDir, "actions.jsonl"), 100, opened);
+      await log.load();
+      log.add({
+        at: "2026-12-03T07:01:00Z",
+        tool: "status",
+        detail: "HostCanaryP1C: ok",
+        outcome: "done",
+        asked: false,
+        by: "her",
+      });
+      expect(opened.vacuum({ strict: true })).toBe(true);
+      expect(statSync(`${p1cDbPath}-wal`).size).toBe(0);
+      opened.close();
+
+      const reopened = new HerStore(p1cDbPath, { encryptedStore: enc });
+      try {
+        const reopenedLog = new ActionLog(join(p1cDir, "actions.jsonl"), 100, reopened);
+        await reopenedLog.load();
+        expect(reopenedLog.verifyChain().ok).toBe(true);
+        expect(reopenedLog.recent(10)).toHaveLength(1);
+        expect(reopenedLog.query({ host: "HostCanaryP1C" })).toHaveLength(1);
+        expect(statSync(`${p1cDbPath}-wal`).size).toBe(0);
+
+        // 3. Busy reader blocking WAL truncation on HerStore open fails closed
+        reopened.run(
+          "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
+          "2026-12-03T07:02:00Z",
+          enc.sealField("hi", "turn:said"),
+          enc.sealField("ok", "turn:reply"),
+        );
+        const busyReader = new DatabaseSync(p1cDbPath, { readOnly: true });
+        busyReader.exec("BEGIN; SELECT COUNT(*) FROM turns;");
+        reopened.close();
+        try {
+          expect(statSync(`${p1cDbPath}-wal`).size).toBeGreaterThan(0);
+          expect(() => new HerStore(p1cDbPath, { encryptedStore: enc })).toThrow(/busy reader/i);
+        } finally {
+          busyReader.exec("ROLLBACK;");
+          busyReader.close();
+        }
+        const afterUnblock = new HerStore(p1cDbPath, { encryptedStore: enc });
+        expect(statSync(`${p1cDbPath}-wal`).size).toBe(0);
+        afterUnblock.close();
+      } finally {
+        if (reopened.isOpen) reopened.close();
+      }
+    } finally {
+      if (opened.isOpen) opened.close();
+    }
+
+    // 3. P2b-her.db-wal: FIFO at her.db-wal is refused without hanging
+    if (process.platform !== "win32") {
+      const fifoDir = join(dir, "fifo-wal");
+      mkdirSync(fifoDir, { recursive: true });
+      const fifoDb = join(fifoDir, "her.db");
+      new HerStore(fifoDb).close();
+      execFileSync("mkfifo", [`${fifoDb}-wal`]);
+      expect(() => new HerStore(fifoDb)).toThrow(/Refused non-regular WAL file/i);
+    }
   });
 });

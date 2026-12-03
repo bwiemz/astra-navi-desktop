@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, statSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
@@ -1311,6 +1312,163 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     );
     await expect(freshWithStore.clear()).resolves.toBeUndefined();
     freshHerDb.close();
+  });
+
+  it("rotateKey() rolls back cleanly without split-brain on write failure, keyring failure, busy reader, and refuses symlinks", async () => {
+    // 1. P3c: OS keyring + HerStore + MemoryStore rollback on 0o500 dataDir write failure
+    const dirWriteFail = await makeTempDir("astra-rot-p3c-");
+    const keyringMap = new Map<string, Buffer>();
+    const oldKey = Buffer.alloc(32, 0x11);
+    const newKey = Buffer.alloc(32, 0x22);
+    const makeKeyringEnc = (failNextSetSecret = false) => {
+      let setCalls = 0;
+      return new EncryptedStore({
+        dataDir: dirWriteFail,
+        key: oldKey,
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+        keyring: {
+          getSecret: (id) => keyringMap.get(id) ?? null,
+          setSecret: (id, sec) => {
+            setCalls += 1;
+            if (failNextSetSecret && setCalls >= 1) {
+              throw new Error("Simulated keyring write failure during rotation");
+            }
+            keyringMap.set(id, Buffer.from(sec));
+          },
+        },
+      });
+    };
+
+    const encSeed = makeKeyringEnc(false);
+    // Seed keyring entry directly so getSecret returns oldKey
+    keyringMap.set(
+      `astra-navi:encrypted-store:${dirWriteFail}`,
+      Buffer.from(oldKey),
+    );
+    const db1 = new HerStore(join(dirWriteFail, "her.db"), { encryptedStore: encSeed });
+    const mem1 = new MemoryStore(join(dirWriteFail, "memory.json"), db1, {
+      encryptedStore: encSeed,
+    });
+    await mem1.load();
+    await mem1.save({ kind: "fact", text: "P3C_ROLLBACK_CANARY_FACT_1", provenanceClass: "owner_direct" });
+    const ep1 = new EpisodicGraph(db1);
+    ep1.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "rot:test",
+      activeApp: "editor",
+      mode: "coding",
+      summary: "P3C_ROLLBACK_EPISODE_1",
+    });
+    db1.vacuum({ strict: true });
+
+    // 1a. Keyring setSecret failure after SQLite re-seal rolls back SQLite + .enc + memory state
+    const encKeyFail = new EncryptedStore({
+      dataDir: dirWriteFail,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      keyring: {
+        getSecret: () => Buffer.from(oldKey),
+        setSecret: () => {
+          throw new Error("Simulated keyring lock during rotation");
+        },
+      },
+    });
+    // Attach via HerStore check
+    db1.close();
+    await expect(encKeyFail.rotateKey(newKey)).rejects.toThrow(/keyring/i);
+    expect((await readdir(dirWriteFail)).some((f) => f.endsWith(".tmp"))).toBe(false);
+
+    // Verify oldKey still reads BOTH her.db and memory.enc, and newKey fails
+    const checkOldAfterKeyFail = new EncryptedStore({ dataDir: dirWriteFail, key: oldKey });
+    expect((await checkOldAfterKeyFail.readEncrypted("memory.enc")).toString("utf8")).toContain(
+      "P3C_ROLLBACK_CANARY_FACT_1",
+    );
+    const dbCheckOld = new HerStore(join(dirWriteFail, "her.db"), {
+      encryptedStore: checkOldAfterKeyFail,
+    });
+    expect(new EpisodicGraph(dbCheckOld).queryEpisodes({ query: "P3C_ROLLBACK_EPISODE_1" })).toHaveLength(
+      1,
+    );
+    dbCheckOld.close();
+    expect(() =>
+      new HerStore(join(dirWriteFail, "her.db"), {
+        encryptedStore: new EncryptedStore({ dataDir: dirWriteFail, key: newKey }),
+      }),
+    ).toThrow();
+
+    // 1b. Read-only dataDir (0o500) write failure rolls back without mutating keyring or her.db
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      let mutSetSecretCalls = 0;
+      const encPerm = new EncryptedStore({
+        dataDir: dirWriteFail,
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+        keyring: {
+          getSecret: () => Buffer.from(oldKey),
+          setSecret: (id, sec) => {
+            mutSetSecretCalls += 1;
+            keyringMap.set(id, Buffer.from(sec));
+          },
+        },
+      });
+      await chmod(dirWriteFail, 0o500);
+      try {
+        await expect(encPerm.rotateKey(newKey)).rejects.toThrow();
+      } finally {
+        await chmod(dirWriteFail, 0o700);
+      }
+      expect(mutSetSecretCalls).toBe(0);
+      expect((await readdir(dirWriteFail)).some((f) => f.endsWith(".tmp"))).toBe(false);
+      const checkOldAfterChmod = new EncryptedStore({ dataDir: dirWriteFail, key: oldKey });
+      expect((await checkOldAfterChmod.readEncrypted("memory.enc")).toString("utf8")).toContain(
+        "P3C_ROLLBACK_CANARY_FACT_1",
+      );
+      const dbAfterChmod = new HerStore(join(dirWriteFail, "her.db"), {
+        encryptedStore: checkOldAfterChmod,
+      });
+      expect(
+        new EpisodicGraph(dbAfterChmod).queryEpisodes({ query: "P3C_ROLLBACK_EPISODE_1" }),
+      ).toHaveLength(1);
+      dbAfterChmod.close();
+    }
+
+    // 2. rot-busy: Concurrent readOnly reader holding BEGIN blocks rotateKey() cleanly with rollback
+    const dirBusy = await makeTempDir("astra-rot-busy-");
+    const busyOldEnc = new EncryptedStore({ dataDir: dirBusy, passphrase: "busy-old-passphrase" });
+    const busyDbPath = join(dirBusy, "her.db");
+    const busyDb = new HerStore(busyDbPath, { encryptedStore: busyOldEnc });
+    const busyMem = new MemoryStore(join(dirBusy, "memory.json"), busyDb, {
+      encryptedStore: busyOldEnc,
+    });
+    await busyMem.load();
+    await busyMem.save({ kind: "fact", text: "ROT_BUSY_CANARY_FACT", provenanceClass: "owner_direct" });
+    busyDb.vacuum({ strict: true });
+
+    const reader = new DatabaseSync(busyDbPath, { readOnly: true });
+    reader.exec("BEGIN; SELECT COUNT(*) FROM memory_facts;");
+    try {
+      await expect(busyOldEnc.rotateKey("busy-new-passphrase")).rejects.toThrow(/busy reader/i);
+    } finally {
+      reader.exec("ROLLBACK;");
+      reader.close();
+    }
+    expect((await readdir(dirBusy)).some((f) => f.endsWith(".tmp"))).toBe(false);
+    busyDb.close();
+
+    const verifyBusyOld = new EncryptedStore({ dataDir: dirBusy, passphrase: "busy-old-passphrase" });
+    expect((await verifyBusyOld.readEncrypted("memory.enc")).toString("utf8")).toContain(
+      "ROT_BUSY_CANARY_FACT",
+    );
+    const verifyBusyNew = new EncryptedStore({ dataDir: dirBusy, passphrase: "busy-new-passphrase" });
+    await expect(verifyBusyNew.readEncrypted("memory.enc")).rejects.toThrow();
+
+    // 3. P2a-rot: Symlinked pre-migration.*.enc in dataDir is refused by rotateKey()
+    if (process.platform !== "win32") {
+      const symTarget = join(dirBusy, "outside.txt");
+      await writeFile(symTarget, "not-an-envelope", "utf8");
+      await symlink(symTarget, join(dirBusy, "pre-migration.evil.enc"));
+      await expect(verifyBusyOld.rotateKey("busy-new-passphrase-2")).rejects.toThrow(
+        /Refused symlink/i,
+      );
+    }
   });
 });
 
