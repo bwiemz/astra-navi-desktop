@@ -1031,6 +1031,26 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(enabledView.listeners.localApi.port).toBe(47955);
     expect(listenerSyncCalls).toBeGreaterThanOrEqual(1);
 
+    // Patch and load mcpServer allowedNamespaces & allowedVisibilities without exposing tokens
+    const mcpGen = (await genTokenHandler(validEvent, "mcpServer")) as {
+      ok: boolean;
+      token: string;
+    };
+    expect(mcpGen.ok).toBe(true);
+    const mcpScopedView = (await saveHandler(validEvent, {
+      listeners: {
+        mcpServer: {
+          enabled: true,
+          allowedNamespaces: ["work"],
+          allowedVisibilities: ["shared"],
+        },
+      },
+    })) as SettingsView;
+    expect(mcpScopedView.listeners.mcpServer.enabled).toBe(true);
+    expect(mcpScopedView.listeners.mcpServer.allowedNamespaces).toEqual(["work"]);
+    expect(mcpScopedView.listeners.mcpServer.allowedVisibilities).toEqual(["shared"]);
+    expect(JSON.stringify(mcpScopedView)).not.toContain(mcpGen.token);
+
     const wyomingGen = (await genTokenHandler(validEvent, "wyoming")) as {
       ok: boolean;
       token: string;

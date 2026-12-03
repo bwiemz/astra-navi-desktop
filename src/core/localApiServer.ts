@@ -27,6 +27,7 @@ import {
   formatHostForUrl,
   isMemoryInAccessScope,
   normalizeClientIp,
+  scrubSecretsRecursive,
   validateHttpHostHeader,
   validateHttpOriginHeader,
   validateListenerBindHost,
@@ -133,18 +134,8 @@ function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandi
   };
 }
 
-function scrubUnknown(value: unknown, depth = 0): unknown {
-  if (depth > 16) return "[truncated]";
-  if (typeof value === "string") return withoutSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => scrubUnknown(item, depth + 1));
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubUnknown(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
+function scrubUnknown(value: unknown): unknown {
+  return scrubSecretsRecursive(value, withoutSecrets);
 }
 
 export class LocalApiServer {
@@ -1210,30 +1201,43 @@ export function registerEcosystemSubsystem(
         activeMcpSig = "";
         listenerErrors.mcpServer = null;
       } else {
-        const sig = JSON.stringify([mc.transport, mc.host, mc.port, mc.bearerToken]);
+        const sig = JSON.stringify([
+          mc.transport,
+          mc.host,
+          mc.port,
+          mc.bearerToken,
+          mc.allowedNamespaces,
+          mc.allowedVisibilities,
+        ]);
         if (!mcpServer || sig !== activeMcpSig) {
           if (mcpServer) {
             await mcpServer.stop().catch(() => undefined);
             mcpServer = null;
           }
           try {
+            let normalizedHost = mc.host;
             if (mc.transport === "http") {
               const bindCheck = validateListenerBindHost("mcpServer", mc.host);
               if (!bindCheck.ok) throw new Error(bindCheck.reason);
+              normalizedHost = bindCheck.host;
               if (!mc.bearerToken.trim()) {
                 throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
               }
             }
             const nextMcp = new McpServer({
               transport: mc.transport,
-              host: mc.host,
+              host: normalizedHost,
               port: mc.port,
               ...(mc.transport === "http" ? { bearerToken: mc.bearerToken.trim() } : {}),
+              bearerTokenMemoryScope: {
+                namespaces: mc.allowedNamespaces,
+                visibilities: mc.allowedVisibilities,
+              },
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
               episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-              exclusionPolicy: deps.exclusionPolicy,
+              exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
               policyContext: livePolicyContext(ctx),
             });
             await nextMcp.start();
@@ -1420,7 +1424,7 @@ export function registerEcosystemSubsystem(
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
               episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-              exclusionPolicy: deps.exclusionPolicy,
+              exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
               offlineCoordinator: ctx.offlineCoordinator,
               mcpHub: ctx.mcpHub,
               mcpServer: () => mcpServer,
@@ -1497,8 +1501,12 @@ export function registerEcosystemSubsystem(
       ctxRef = ctx;
       if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
         const mcpTransport = deps.mcpServerOptions?.transport ?? "http";
+        const hasMcpAuth =
+          deps.mcpServerOptions?.bearerToken !== undefined ||
+          Boolean(deps.mcpServerOptions?.tokens?.length) ||
+          Boolean(deps.mcpServerOptions?.tokenBindings);
         const mcpToken =
-          deps.mcpServerOptions?.bearerToken === undefined && mcpTransport === "http"
+          !hasMcpAuth && mcpTransport === "http"
             ? randomUUID()
             : deps.mcpServerOptions?.bearerToken;
         mcpServer = new McpServer({
@@ -1507,23 +1515,26 @@ export function registerEcosystemSubsystem(
           encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-          exclusionPolicy: deps.exclusionPolicy,
+          exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
           policyContext: livePolicyContext(ctx),
           ...deps.mcpServerOptions,
-          ...(mcpTransport === "http" ? { bearerToken: mcpToken } : {}),
+          ...(mcpTransport === "http" && mcpToken !== undefined ? { bearerToken: mcpToken } : {}),
         });
         await mcpServer.start();
       }
       if (!localApiServer && (deps.startLocalApi || deps.localApiOptions)) {
-        const token = deps.localApiOptions?.bearerToken ?? randomUUID();
+        const hasApiAuth =
+          deps.localApiOptions?.bearerToken !== undefined ||
+          Boolean(deps.localApiOptions?.tokens?.length);
+        const token = !hasApiAuth ? randomUUID() : deps.localApiOptions?.bearerToken;
         localApiServer = new LocalApiServer({
           ...deps.localApiOptions,
-          bearerToken: token,
+          ...(token !== undefined ? { bearerToken: token } : {}),
           dataDir: ctx.dataDir,
           encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-          exclusionPolicy: deps.exclusionPolicy,
+          exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,
           mcpServer: () => mcpServer,

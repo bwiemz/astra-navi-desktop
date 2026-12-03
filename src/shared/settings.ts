@@ -185,6 +185,8 @@ export interface ListenersSettingsView {
   };
   mcpServer: ListenerStatusView & {
     transport: "http" | "stdio";
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
   };
   a2a: ListenerStatusView & {
     allowPublicRelay: boolean;
@@ -205,6 +207,8 @@ export interface ListenersSettingsPatch {
     transport: "http" | "stdio";
     host: string;
     port: number;
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
   }>;
   a2a?: Partial<{
     enabled: boolean;

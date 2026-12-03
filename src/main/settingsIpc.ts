@@ -602,6 +602,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             hasToken: lc.mcpServer.bearerToken.trim().length > 0,
             error: rt?.mcpServer.error ?? null,
             transport: lc.mcpServer.transport,
+            allowedNamespaces: [...lc.mcpServer.allowedNamespaces],
+            allowedVisibilities: [...lc.mcpServer.allowedVisibilities],
           },
           a2a: {
             enabled: lc.a2a.enabled,

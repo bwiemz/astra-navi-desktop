@@ -26,6 +26,15 @@ export const ALL_LOCAL_API_SCOPES: readonly LocalApiScope[] = [
   "read:a2a",
 ] as const;
 
+export type McpServerScope = "read:memory" | "read:episodes" | "read:coach" | "read:events";
+
+export const ALL_MCP_SERVER_SCOPES: readonly McpServerScope[] = [
+  "read:memory",
+  "read:episodes",
+  "read:coach",
+  "read:events",
+] as const;
+
 export type MemoryVisibility = "public" | "shared" | "private";
 export type MemorySensitivity = "normal" | "sensitive";
 
@@ -958,4 +967,25 @@ export function disableSocketTimeoutForSse(req: IncomingMessage, res: ServerResp
   } catch {
     // Ignore on mock/synthetic sockets
   }
+}
+
+/** Recursively scrubs string values in JSON-serializable payloads using the supplied scrubber. */
+export function scrubSecretsRecursive(
+  value: unknown,
+  scrubber: (text: string) => string,
+  depth = 0,
+): unknown {
+  if (depth > 16) return "[truncated]";
+  if (typeof value === "string") return scrubber(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubSecretsRecursive(item, scrubber, depth + 1));
+  }
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubSecretsRecursive(v, scrubber, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }

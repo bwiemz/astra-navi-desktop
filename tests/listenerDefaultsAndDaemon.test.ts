@@ -138,6 +138,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             host: "127.0.0.1",
             port: 0,
             bearerToken: "astra_tok_mcp_secret_1234567890",
+            allowedNamespaces: [""],
+            allowedVisibilities: ["public", "shared"],
           },
           a2a: {
             enabled: true,
@@ -243,6 +245,8 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             host: "127.0.0.1",
             port: 0,
             bearerToken: "astra_tok_mcp_sibling_1234567890",
+            allowedNamespaces: [""],
+            allowedVisibilities: ["public", "shared"],
           },
           a2a: {
             enabled: true,
@@ -270,6 +274,107 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
         })
       ).json()) as { transport: { nodeId: string; url: string | null } | null };
       expect(a2aAfter.transport?.url).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("F14b: wires mcpServer allowedNamespaces, allowedVisibilities, and MemoryStore ExclusionPolicy through AstraDaemon", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-daemon-mcp-scope-"));
+    tempDirs.push(dir);
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      const memStore = daemon.getMemoryStore();
+      if (!memStore) throw new Error("Expected daemon MemoryStore");
+      await memStore.save({
+        kind: "fact",
+        text: "DAEMON_MCP_DEFAULT_NS_SECRET",
+        provenanceClass: "owner_direct",
+        visibility: "shared",
+      });
+      await memStore.save({
+        kind: "fact",
+        text: "DAEMON_MCP_WORK_PRIVATE_SECRET",
+        provenanceClass: "owner_direct",
+        namespace: "work",
+        visibility: "private",
+      });
+      await memStore.save({
+        kind: "fact",
+        text: "DAEMON_MCP_WORK_SHARED_FACT",
+        provenanceClass: "owner_direct",
+        namespace: "work",
+        visibility: "shared",
+      });
+      daemon.getEpisodicGraph()?.recordEpisode({
+        kind: "contextual_event",
+        contextBucket: "personal:notes",
+        activeApp: "Notes",
+        mode: "active",
+        summary: "DAEMON_MCP_GLOBAL_EPISODE_SECRET",
+      });
+
+      const mcpToken = "astra_tok_daemon_mcp_scoped_1234567890";
+      await daemon.getConfigStore().update({
+        listeners: {
+          ...daemon.getConfigStore().value.listeners,
+          mcpServer: {
+            enabled: true,
+            transport: "http",
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: mcpToken,
+            allowedNamespaces: ["work"],
+            allowedVisibilities: ["shared"],
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig();
+
+      const mcpUrl = daemon.getListenersStatus().mcpServer.baseUrl;
+      expect(mcpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      if (!mcpUrl) throw new Error("Missing mcpUrl");
+
+      const searchRes = await fetch(mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${mcpToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "DAEMON_MCP_" } },
+        }),
+      });
+      expect(searchRes.status).toBe(200);
+      const searchText = await searchRes.text();
+      expect(searchText).toContain("DAEMON_MCP_WORK_SHARED_FACT");
+      expect(searchText).not.toContain("DAEMON_MCP_DEFAULT_NS_SECRET");
+      expect(searchText).not.toContain("DAEMON_MCP_WORK_PRIVATE_SECRET");
+      expect(searchText).not.toContain("DAEMON_MCP_GLOBAL_EPISODE_SECRET");
+
+      const epRes = await fetch(mcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${mcpToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "episodic_search", arguments: { query: "DAEMON_MCP_" } },
+        }),
+      });
+      expect(((await epRes.json()) as { error?: { code: number } }).error?.code).toBe(-32003);
     } finally {
       await daemon.stop();
     }

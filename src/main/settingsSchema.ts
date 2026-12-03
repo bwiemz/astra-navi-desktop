@@ -153,6 +153,8 @@ export const SettingsPatchSchema = z
                 message: "MCP Server host must be strict loopback (127.0.0.1, ::1, or localhost).",
               }),
             port: z.number().int().min(0).max(65535),
+            allowedNamespaces: z.array(z.string().max(64)).max(16),
+            allowedVisibilities: z.array(z.enum(["public", "shared", "private"])).max(3),
           })
           .partial()
           .strict(),

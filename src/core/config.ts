@@ -473,6 +473,11 @@ const ConfigSchema = z.object({
             }),
           port: z.number().int().min(0).max(65535).default(47823),
           bearerToken: z.string().max(512).default(""),
+          allowedNamespaces: z.array(z.string().max(64)).max(16).default([""]),
+          allowedVisibilities: z
+            .array(z.enum(["public", "shared", "private"]))
+            .max(3)
+            .default(["public", "shared"]),
         })
         .prefault({}),
       a2a: z
