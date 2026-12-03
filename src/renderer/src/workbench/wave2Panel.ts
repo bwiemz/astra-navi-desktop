@@ -19,7 +19,7 @@ export function renderWorkbenchWave2Panel(
   const previewBanner = el("div", "card stack");
   const bannerTop = el("div", "row-between");
   bannerTop.append(
-    el("strong", undefined, "Linux-Only Sandboxed Plugins (Live) & M5 Previews"),
+    el("strong", undefined, "Linux-Only Sandboxed Plugins, Vault RAG & LAN Sync (Live)"),
     el("span", "badge ok", "Plugins Live on Linux"),
   );
   previewBanner.append(

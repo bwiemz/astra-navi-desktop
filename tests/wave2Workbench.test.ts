@@ -593,7 +593,7 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(reloaded.wave2.enabledPlugins).toEqual(["com.astra.unit_plugin-1"]);
   });
 
-  it("renders Workbench Wave 2 panel with honest Linux-only bwrap plugin copy, M5 previews, and disabled states (F16d)", async () => {
+  it("renders Workbench Wave 2 panel with honest Linux-only bwrap plugin copy, live Vault RAG & LAN sync, and disabled states (F16d)", async () => {
     class FakeDomElement {
       readonly tagName: string;
       className = "";
@@ -760,6 +760,7 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(renderedText).toContain("M5 Live Integration");
     expect(renderedText).toContain("Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)");
     expect(renderedText).toContain("sync-identity.enc");
+    expect(renderedText).not.toContain("M5 Previews");
     expect(renderedText).not.toContain("Experimental Preview — Not Connected to Live Chat Yet");
     expect(renderedText).not.toContain("not wired into live chat tools yet");
     expect(renderedText).not.toContain("node identity resets on restart");
@@ -779,7 +780,8 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
 
     const wbHtml = await readFile(join(process.cwd(), "src/renderer/workbench.html"), "utf8");
     expect(wbHtml).not.toContain("Preview only · not wired to chat");
-    expect(wbHtml).toContain("Linux bwrap plugins, Vault &amp; sync preview");
+    expect(wbHtml).not.toContain("sync preview");
+    expect(wbHtml).toContain("Linux bwrap plugins, Vault RAG &amp; LAN sync");
   });
 
   it("routes wave2Ipc identity/sync through dataDir + EncryptedStore + MemorySyncBridge (never workspace .astra-sync)", async () => {
