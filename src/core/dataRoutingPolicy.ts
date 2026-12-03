@@ -145,6 +145,8 @@ function cloneRule(rule: DataRoutingRule): DataRoutingRule {
     ...rule,
     ...(rule.pathGlobs ? { pathGlobs: [...rule.pathGlobs] } : {}),
     ...(rule.appNames ? { appNames: [...rule.appNames] } : {}),
+    ...(rule.urls ? { urls: [...rule.urls] } : {}),
+    ...(rule.titles ? { titles: [...rule.titles] } : {}),
     ...(rule.provenanceClasses ? { provenanceClasses: [...rule.provenanceClasses] } : {}),
     ...(rule.dataKinds ? { dataKinds: [...rule.dataKinds] } : {}),
   };

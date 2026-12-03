@@ -1207,4 +1207,197 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       engine.sideQuestion("Summarize notes", "See https://bank.example.com/account"),
     ).rejects.toThrow(DataRoutingPolicyViolationError);
   });
+
+  it("excludes restricted ~/finance/** turns before allowHistoryTransfer scrubbing, truncates isolated sessions in forgetLastTurn, and deep-clones rule urls/titles", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const policy = new DataRoutingPolicy({ home, workspace });
+    policy.addRule({
+      id: "custom-url-title-clone",
+      priority: 100,
+      urls: ["https://internal.example.com/*"],
+      titles: ["Payroll Portal"],
+      mode: "local-only",
+      reason: "Internal payroll",
+    });
+    const ruleSnapshot = policy.getRules().find((r) => r.id === "custom-url-title-clone")!;
+    ruleSnapshot.urls!.push("https://mutated.example.com/*");
+    ruleSnapshot.titles!.push("Mutated Title");
+    const ruleAfter = policy.getRules().find((r) => r.id === "custom-url-title-clone")!;
+    expect(ruleAfter.urls).toEqual(["https://internal.example.com/*"]);
+    expect(ruleAfter.titles).toEqual(["Payroll Portal"]);
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-history-test-1234567890",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const cloudBodies: string[] = [];
+    const router = new ModelRouter({ dataRoutingPolicy: policy });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-history-test-1234567890",
+        fetchImpl: async (_input, init) => {
+          const body = typeof init?.body === "string" ? init.body : "";
+          if (body.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          cloudBodies.push(body);
+          return sseJsonResponse({
+            choices: [{ delta: { content: `[[neutral]] Cloud reply ${cloudBodies.length}.` } }],
+          });
+        },
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: router,
+      exclusionPolicy: new ExclusionPolicy({ home, workspace, dataDir: dir }),
+      dataRoutingPolicy: policy,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    // Seed local history (persisted in history.json so Brain.loadHistory loads it on turn 1):
+    // Turn 1 touched ~/finance/tax.csv (reply doesn't even repeat path!); Turn 2 is benign coding.
+    const seededHistory = [
+      { type: "user", text: "What was my reported AGI?" },
+      {
+        type: "model",
+        response: [
+          {
+            type: "functionCall",
+            name: "read_file",
+            params: { path: `${home}/finance/tax.csv` },
+            result: "AGI=200000",
+          },
+          "Your reported AGI is $200k.",
+        ],
+      },
+      { type: "user", text: `Help with TypeScript in ${home}/workspace/app.ts` },
+      {
+        type: "model",
+        response: [`Enable strict mode in ${home}/workspace/app.ts.`],
+      },
+    ];
+    await writeFile(join(dir, "history.json"), JSON.stringify(seededHistory), "utf8");
+
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine,
+      historyFile: join(dir, "history.json"),
+      canPromptOffMachineConsent: false,
+      emit: () => undefined,
+    });
+
+    // 1. allowHistoryTransfer: true excludes the ~/finance/** turn group while transferring the safe coding turn scrubbed
+    brain.send("Continue helping with my code", {
+      cloudConsent: true,
+      allowHistoryTransfer: true,
+    });
+    await brain.whenIdle();
+    expect(cloudBodies.length).toBe(1);
+    expect(cloudBodies[0]).not.toContain("200k");
+    expect(cloudBodies[0]).not.toContain("reported AGI");
+    expect(cloudBodies[0]).toContain("Help with TypeScript");
+    expect(cloudBodies[0]).toContain("[HOME]/workspace/app.ts");
+    expect(cloudBodies[0]).not.toContain(home);
+    // Local history preserves Turn 1 + Turn 2 + Cloud Turn 1 (6 items total)
+    expect(engine.getHistory().length).toBe(6);
+
+    // 2. Send second cloud turn (8 items total), then forgetLastTurn() twice cleanly without duplicating
+    brain.send("Second cloud question", { cloudConsent: true });
+    await brain.whenIdle();
+    expect(engine.getHistory().length).toBe(8);
+
+    const forget1 = await brain.forgetLastTurn();
+    expect(forget1.removed).toBe(true);
+    expect(engine.getHistory().length).toBe(6);
+    const activeAfterForget1 = await engine.session("Sys");
+    const activeMsgs1 = activeAfterForget1.getChatHistory().filter((m) => m.type !== "system");
+    expect(JSON.stringify(activeMsgs1)).not.toContain("Second cloud question");
+    expect(JSON.stringify(activeMsgs1)).toContain("Continue helping with my code");
+
+    const forget2 = await brain.forgetLastTurn();
+    expect(forget2.removed).toBe(true);
+    expect(engine.getHistory().length).toBe(4);
+    const activeAfterForget2 = await engine.session("Sys");
+    const activeMsgs2 = activeAfterForget2.getChatHistory().filter((m) => m.type !== "system");
+    expect(JSON.stringify(activeMsgs2)).not.toContain("Continue helping with my code");
+    // Transferred safe coding turn remains, and local finance turn is still preserved in engine.getHistory()
+    expect(JSON.stringify(engine.getHistory())).toContain("reported AGI");
+
+    // 3. Also verify remoteSession (inference.provider === "openai-compatible") honors filterHistoryForCloud & setHistory
+    const remoteEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-hist.example.com/v1",
+        model: "qwen3.5:27b",
+        apiKey: "sk-remote-hist-1234567890",
+      },
+      exclusionPolicy: new ExclusionPolicy({ home, workspace, dataDir: dir }),
+      dataRoutingPolicy: policy,
+      home,
+      userName: "AliceOwner",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        cloudBodies.push(body);
+        return sseJsonResponse({ choices: [{ delta: { content: "Remote hist ok." } }] });
+      },
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+    remoteEngine.setHistory([
+      { type: "user", text: "Check tax" },
+      {
+        type: "model",
+        response: [
+          { type: "functionCall", name: "read_file", params: { path: `${home}/finance/w2.pdf` } },
+          "W2 summary secret $150k",
+        ],
+      },
+      { type: "user", text: "Hello safe turn" },
+      { type: "model", response: ["Safe reply"] },
+    ]);
+    const remoteSess = await remoteEngine.session("Sys", { allowHistoryTransfer: true });
+    const remoteHistJson = JSON.stringify(remoteSess.getChatHistory());
+    expect(remoteHistJson).not.toContain("150k");
+    expect(remoteHistJson).not.toContain("Check tax");
+    expect(remoteHistJson).toContain("Hello safe turn");
+  });
 });

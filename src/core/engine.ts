@@ -53,7 +53,7 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { isLocalOnlyLocality } from "./providers/types.ts";
+import { isLocalOnlyLocality, type ProviderKind, type ProviderLocality } from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
@@ -1418,7 +1418,8 @@ export class LocalEngine {
   }
 
   setHistory(items: ChatHistoryItem[]): void {
-    this.history = items.filter((item) => item.type !== "system");
+    const prevLocalCount = this.history.length;
+    const cleanNext = items.filter((item) => item.type !== "system");
     if (this.routedSession && !this.routedStale) {
       const system = this.routedSession.session
         .getChatHistory()
@@ -1427,32 +1428,79 @@ export class LocalEngine {
         const current = this.routedSession.session
           .getChatHistory()
           .filter((item) => item.type !== "system");
-        const sanitized = sanitizeHistoryForCloud(
-          current,
-          this.options.home,
-          this.options.userName,
-        );
-        this.routedSession.session.setChatHistory([...system, ...sanitized]);
-        this.routedSessionSyncedCount = sanitized.length;
+        if (cleanNext.length <= prevLocalCount) {
+          this.history = cleanNext;
+          if (cleanNext.length === prevLocalCount && this.routedSessionSyncedCount > 0) {
+            const transferredPrefix = current.slice(0, this.routedSessionSyncedCount);
+            this.routedSession.session.setChatHistory([...system, ...transferredPrefix]);
+            this.routedSessionSyncedCount = transferredPrefix.length;
+          } else {
+            this.routedSession.session.setChatHistory([...system]);
+            if (cleanNext.length > 0 && this.routedSessionSyncedCount > 0) {
+              this.routedStale = true;
+            }
+            this.routedSessionSyncedCount = 0;
+          }
+        } else {
+          this.history = cleanNext.slice(0, prevLocalCount);
+          const cloudTail = cleanNext.slice(prevLocalCount);
+          const transferredPrefix = current.slice(0, this.routedSessionSyncedCount);
+          this.routedSession.session.setChatHistory([
+            ...system,
+            ...transferredPrefix,
+            ...cloudTail,
+          ]);
+          this.routedSessionSyncedCount = transferredPrefix.length;
+        }
       } else {
+        this.history = cleanNext;
         this.routedSession.session.setChatHistory([...system, ...this.history]);
       }
+      if (this.loaded && !this.loaded.stale) {
+        const loadedSystem = this.loaded.session
+          .getChatHistory()
+          .filter((item) => item.type === "system");
+        this.loaded.session.setChatHistory([...loadedSystem, ...this.history]);
+      }
+      return;
     }
     if (this.remoteSession && !this.remoteStale) {
       const system = this.remoteSession.getChatHistory().filter((item) => item.type === "system");
       if (this.remoteSessionWasIsolated) {
         const current = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
-        const sanitized = sanitizeHistoryForCloud(
-          current,
-          this.options.home,
-          this.options.userName,
-        );
-        this.remoteSession.setChatHistory([...system, ...sanitized]);
-        this.remoteSessionSyncedCount = sanitized.length;
+        if (cleanNext.length <= prevLocalCount) {
+          this.history = cleanNext;
+          if (cleanNext.length === prevLocalCount && this.remoteSessionSyncedCount > 0) {
+            const transferredPrefix = current.slice(0, this.remoteSessionSyncedCount);
+            this.remoteSession.setChatHistory([...system, ...transferredPrefix]);
+            this.remoteSessionSyncedCount = transferredPrefix.length;
+          } else {
+            this.remoteSession.setChatHistory([...system]);
+            if (cleanNext.length > 0 && this.remoteSessionSyncedCount > 0) {
+              this.remoteStale = true;
+            }
+            this.remoteSessionSyncedCount = 0;
+          }
+        } else {
+          this.history = cleanNext.slice(0, prevLocalCount);
+          const cloudTail = cleanNext.slice(prevLocalCount);
+          const transferredPrefix = current.slice(0, this.remoteSessionSyncedCount);
+          this.remoteSession.setChatHistory([...system, ...transferredPrefix, ...cloudTail]);
+          this.remoteSessionSyncedCount = transferredPrefix.length;
+        }
       } else {
+        this.history = cleanNext;
         this.remoteSession.setChatHistory([...system, ...this.history]);
       }
+      if (this.loaded && !this.loaded.stale) {
+        const loadedSystem = this.loaded.session
+          .getChatHistory()
+          .filter((item) => item.type === "system");
+        this.loaded.session.setChatHistory([...loadedSystem, ...this.history]);
+      }
+      return;
     }
+    this.history = cleanNext;
     if (this.loaded && !this.loaded.stale) {
       const system = this.loaded.session.getChatHistory().filter((item) => item.type === "system");
       this.loaded.session.setChatHistory([...system, ...this.history]);
@@ -1565,6 +1613,101 @@ export class LocalEngine {
     };
   }
 
+  private async filterHistoryForCloud(
+    history: readonly ChatHistoryItem[],
+    targetProvider: ProviderKind,
+    targetLocality: ProviderLocality,
+  ): Promise<ChatHistoryItem[]> {
+    const clean = history.filter((item) => item.type !== "system");
+    if (clean.length === 0) return [];
+    const groups: ChatHistoryItem[][] = [];
+    for (let i = 0; i < clean.length; i += 1) {
+      const item = clean[i]!;
+      const next = clean[i + 1];
+      if (item.type === "user" && next && next.type === "model") {
+        groups.push([item, next]);
+        i += 1;
+      } else {
+        groups.push([item]);
+      }
+    }
+    const policy = this.dataRoutingPolicy ?? this.modelRouter?.getDataRoutingPolicy();
+    const kept: ChatHistoryItem[] = [];
+    for (const group of groups) {
+      const buckets = {
+        paths: new Set<string>(this.activeTaskContext.paths ?? []),
+        urls: new Set<string>(),
+        apps: new Set<string>(this.activeTaskContext.apps ?? []),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>([...(this.activeTaskContext.dataKinds ?? []), "history"]),
+      };
+      for (const item of group) {
+        if (item.type === "user") {
+          collectPrivacySignalsFromValue(item.text, buckets, { scanAppsInStrings: true });
+        } else if (item.type === "model") {
+          for (const part of item.response) {
+            if (typeof part === "string") {
+              collectPrivacySignalsFromValue(part, buckets, { scanAppsInStrings: true });
+            } else if (typeof part === "object" && part.type === "functionCall") {
+              collectPrivacySignalsFromValue(part.params, buckets, { scanAppsInStrings: true });
+              collectPrivacySignalsFromValue(part.result, buckets, { scanAppsInStrings: true });
+            }
+          }
+        }
+      }
+      let blocked = false;
+      if (this.exclusionPolicy) {
+        for (const p of buckets.paths) {
+          if (this.exclusionPolicy.isExcluded({ path: p })) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          for (const u of buckets.urls) {
+            if (this.exclusionPolicy.isExcluded({ url: u })) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (!blocked) {
+          for (const app of buckets.apps) {
+            if (this.exclusionPolicy.isExcluded({ app })) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (!blocked) {
+          for (const title of buckets.titles) {
+            if (this.exclusionPolicy.isExcluded({ title })) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!blocked && policy) {
+        const decision = await policy.evaluateAsync({
+          paths: [...buckets.paths],
+          urls: [...buckets.urls],
+          apps: [...buckets.apps],
+          titles: [...buckets.titles],
+          provenance: this.activeTaskContext.provenance,
+          dataKinds: [...buckets.dataKinds],
+          targetProvider,
+          targetLocality,
+        });
+        if (!decision.allowed) blocked = true;
+      }
+      if (!blocked) {
+        kept.push(...group);
+      }
+    }
+    return kept;
+  }
+
   /**
    * Returns a chat session, loading (and if necessary downloading) the model first,
    * or routing through the configured OpenAI-compatible server when selected.
@@ -1625,8 +1768,13 @@ export class LocalEngine {
           if (routeLeavesMachine) {
             this.routedSessionWasIsolated = true;
             if (allowHistoryTransfer && this.history.length > 0) {
-              const sanitized = sanitizeHistoryForCloud(
+              const allowedHistory = await this.filterHistoryForCloud(
                 this.history,
+                created.route.adapter.id,
+                created.route.adapter.locality,
+              );
+              const sanitized = sanitizeHistoryForCloud(
+                allowedHistory,
                 this.options.home,
                 this.options.userName,
               );
@@ -1717,9 +1865,14 @@ export class LocalEngine {
         this.remoteStale = false;
         if (remoteLeavesMachine) {
           this.remoteSessionWasIsolated = true;
-          if (allowHistoryTransfer && this.history.length > 0) {
-            const sanitized = sanitizeHistoryForCloud(
+          if (allowHistoryTransfer && this.history.length > 0 && checked.ok) {
+            const allowedHistory = await this.filterHistoryForCloud(
               this.history,
+              "openai",
+              checked.scope,
+            );
+            const sanitized = sanitizeHistoryForCloud(
+              allowedHistory,
               this.options.home,
               this.options.userName,
             );
