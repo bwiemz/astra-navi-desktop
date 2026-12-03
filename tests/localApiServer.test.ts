@@ -1062,6 +1062,249 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     }
   });
 
+  it("filters hyphenated, underscored, and plural LocalEventBus topics plus case-insensitive SSE visibility/sensitivity and data.memories[] batches", async () => {
+    const eventBus = new LocalEventBus({ enabled: true });
+    const eventsOnlyToken = generateListenerToken();
+    const defaultMemToken = generateListenerToken();
+    const publicMemToken = generateListenerToken();
+    const workMemToken = generateListenerToken();
+
+    const api = new LocalApiServer({
+      eventBus,
+      tokens: [
+        {
+          id: "tok-r3-events-only",
+          token: eventsOnlyToken,
+          scopes: ["read:events"],
+        },
+        {
+          id: "tok-r3-default-mem",
+          token: defaultMemToken,
+          scopes: ["read:events", "read:memory"],
+        },
+        {
+          id: "tok-r3-public-mem",
+          token: publicMemToken,
+          scopes: ["read:events", "read:memory"],
+          memoryScope: { visibilities: ["public"] },
+        },
+        {
+          id: "tok-r3-work-mem",
+          token: workMemToken,
+          scopes: ["read:events", "read:memory"],
+          memoryScope: { namespaces: ["work"], visibilities: ["public", "shared"] },
+        },
+      ],
+    });
+    closers.push(() => api.stop());
+    await api.start();
+
+    const openSse = async (token: string): Promise<{ controller: AbortController; getText: () => string }> => {
+      const controller = new AbortController();
+      const res = await fetch(`${api.baseUrl}/v1/events`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Missing SSE body reader");
+      const decoder = new TextDecoder();
+      let buf = "";
+      void (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) buf += decoder.decode(value, { stream: true });
+          }
+        } catch {
+          // Abort closes stream
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 30));
+      return { controller, getText: () => buf };
+    };
+
+    const eventsOnlyStream = await openSse(eventsOnlyToken);
+    const defaultMemStream = await openSse(defaultMemToken);
+    const publicMemStream = await openSse(publicMemToken);
+    const workMemStream = await openSse(workMemToken);
+
+    try {
+      // 1. Hyphenated, underscored, plural, and multi-domain LocalEventBus topics
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memory-saved",
+        payload: { namespace: "personal", tags: ["private"], text: "HYPHEN_MEM_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memory_saved",
+        payload: { namespace: "personal", tags: ["private"], text: "UNDERSCORE_MEM_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memories.saved",
+        payload: { namespace: "personal", tags: ["private"], text: "PLURAL_MEMORIES_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "mcp-called",
+        payload: { tool: "HYPHEN_MCP_LEAK" },
+      });
+      eventBus.emit({
+        source: "webhook",
+        topic: "a2a-message",
+        payload: { peer: "HYPHEN_A2A_LEAK" },
+      });
+      eventBus.emit({
+        source: "dbus",
+        topic: "health-changed",
+        payload: { ok: false, tag: "HYPHEN_HEALTH_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "task-created",
+        payload: { id: "HYPHEN_TASK_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "workflow-started",
+        payload: { id: "HYPHEN_WORKFLOW_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "mcp-memory-saved",
+        payload: { namespace: "work", visibility: "shared", tool: "t1", text: "HYPHEN_MULTI_DOMAIN_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "system.ping",
+        payload: { msg: "R3_BUS_PING_ALLOWED" },
+      });
+
+      // 2. Case-insensitive SSE visibility/sensitivity + monotonic visibility:shared escalation
+      api.emitEvent("memory.saved", {
+        visibility: "PRIVATE",
+        tags: ["visibility:public"],
+        text: "UPPER_PRIV_WITH_PUB_TAG",
+      });
+      api.emitEvent("memory.saved", {
+        sensitivity: "SENSITIVE",
+        text: "UPPER_SENSITIVE",
+      });
+      api.emitEvent("memory.saved", {
+        visibility: "public",
+        tags: ["visibility:shared"],
+        text: "SSE_PUB_SHARED_ESCALATED",
+      });
+      api.emitEvent("memory.saved", {
+        visibility: "PUBLIC",
+        text: "SSE_UPPER_PUB_ALLOWED",
+      });
+
+      // 3. Batch data.memories[] payloads
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memory.saved",
+        payload: {
+          memories: [
+            { visibility: "public", text: "BATCH_PUB_OK" },
+            { namespace: "personal", visibility: "private", text: "BATCH_PRIV_MEM_LEAK" },
+          ],
+        },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memory.saved",
+        payload: {
+          memories: [
+            { visibility: "private", text: "BATCH_DEFAULT_NS_PRIV_LEAK" },
+          ],
+        },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memories.saved",
+        payload: {
+          visibility: "public",
+          memories: [
+            { visibility: "PUBLIC", text: "BATCH_ALL_PUB_ALLOWED" },
+          ],
+        },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memories-synced",
+        payload: {
+          namespace: "work",
+          visibility: "shared",
+          memories: [
+            { namespace: "work", visibility: "shared", text: "BATCH_WORK_ALLOWED" },
+          ],
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 60));
+
+      const eventsOnlyText = eventsOnlyStream.getText();
+      for (const secret of [
+        "HYPHEN_MEM_LEAK",
+        "UNDERSCORE_MEM_LEAK",
+        "PLURAL_MEMORIES_LEAK",
+        "HYPHEN_MCP_LEAK",
+        "HYPHEN_A2A_LEAK",
+        "HYPHEN_HEALTH_LEAK",
+        "HYPHEN_TASK_LEAK",
+        "HYPHEN_WORKFLOW_LEAK",
+        "HYPHEN_MULTI_DOMAIN_LEAK",
+        "UPPER_PRIV_WITH_PUB_TAG",
+        "UPPER_SENSITIVE",
+        "SSE_PUB_SHARED_ESCALATED",
+        "SSE_UPPER_PUB_ALLOWED",
+        "BATCH_PRIV_MEM_LEAK",
+        "BATCH_DEFAULT_NS_PRIV_LEAK",
+        "BATCH_ALL_PUB_ALLOWED",
+        "BATCH_WORK_ALLOWED",
+      ]) {
+        expect(eventsOnlyText).not.toContain(secret);
+      }
+      expect(eventsOnlyText).toContain("R3_BUS_PING_ALLOWED");
+
+      const defaultMemText = defaultMemStream.getText();
+      expect(defaultMemText).not.toContain("HYPHEN_MULTI_DOMAIN_LEAK");
+      expect(defaultMemText).not.toContain("UPPER_PRIV_WITH_PUB_TAG");
+      expect(defaultMemText).not.toContain("UPPER_SENSITIVE");
+      expect(defaultMemText).not.toContain("BATCH_PRIV_MEM_LEAK");
+      expect(defaultMemText).not.toContain("BATCH_DEFAULT_NS_PRIV_LEAK");
+      expect(defaultMemText).not.toContain("BATCH_WORK_ALLOWED");
+      expect(defaultMemText).toContain("SSE_PUB_SHARED_ESCALATED");
+      expect(defaultMemText).toContain("SSE_UPPER_PUB_ALLOWED");
+      expect(defaultMemText).toContain("BATCH_ALL_PUB_ALLOWED");
+      expect(defaultMemText).toContain("R3_BUS_PING_ALLOWED");
+
+      const publicMemText = publicMemStream.getText();
+      expect(publicMemText).not.toContain("UPPER_PRIV_WITH_PUB_TAG");
+      expect(publicMemText).not.toContain("UPPER_SENSITIVE");
+      expect(publicMemText).not.toContain("SSE_PUB_SHARED_ESCALATED");
+      expect(publicMemText).not.toContain("BATCH_PRIV_MEM_LEAK");
+      expect(publicMemText).not.toContain("BATCH_DEFAULT_NS_PRIV_LEAK");
+      expect(publicMemText).toContain("SSE_UPPER_PUB_ALLOWED");
+      expect(publicMemText).toContain("BATCH_ALL_PUB_ALLOWED");
+      expect(publicMemText).toContain("R3_BUS_PING_ALLOWED");
+
+      const workMemText = workMemStream.getText();
+      expect(workMemText).not.toContain("HYPHEN_MULTI_DOMAIN_LEAK");
+      expect(workMemText).not.toContain("BATCH_PRIV_MEM_LEAK");
+      expect(workMemText).toContain("BATCH_WORK_ALLOWED");
+    } finally {
+      eventsOnlyStream.controller.abort();
+      defaultMemStream.controller.abort();
+      publicMemStream.controller.abort();
+      workMemStream.controller.abort();
+    }
+  });
+
   it("enforces Slowloris and Slow-POST timeouts promptly while keeping SSE streams open", async () => {
     const token = generateListenerToken();
     const api = new LocalApiServer({

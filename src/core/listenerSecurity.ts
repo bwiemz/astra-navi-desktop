@@ -589,6 +589,9 @@ export function isMemoryInAccessScope(
   } else if (memory.visibility === undefined && tagsLower.has("visibility:public")) {
     effectiveVisibility = "public";
   }
+  if (effectiveVisibility === "public" && tagsLower.has("visibility:shared")) {
+    effectiveVisibility = "shared";
+  }
 
   return scope.visibilities.includes(effectiveVisibility);
 }

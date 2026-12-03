@@ -326,13 +326,37 @@ describe("listenerSecurity", () => {
         ),
       ).toBe(true);
 
-      // Undefined visibility can still adopt visibility:public unless private/sensitive escalates it
+      // Undefined visibility can still adopt visibility:public unless private/sensitive/shared escalates it
       expect(
         isMemoryInAccessScope(
           { kind: "fact", tags: ["visibility:public"] },
           publicOnlyScope,
         ),
       ).toBe(true);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "public", tags: ["visibility:shared"] },
+          publicOnlyScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "public", tags: ["Visibility:Shared"] },
+          sharedOnlyScope,
+        ),
+      ).toBe(true);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", tags: ["visibility:public", "visibility:shared"] },
+          publicOnlyScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "private", tags: ["visibility:shared"] },
+          sharedOnlyScope,
+        ),
+      ).toBe(false);
       expect(
         isMemoryInAccessScope(
           { kind: "fact", visibility: "public", tags: ["private"] },

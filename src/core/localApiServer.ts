@@ -112,10 +112,12 @@ function safeDecodePathParam(raw: string): string | null {
 
 function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandidate {
   const namespace = typeof data["namespace"] === "string" ? data["namespace"] : undefined;
-  const rawVis = data["visibility"];
+  const rawVis =
+    typeof data["visibility"] === "string" ? data["visibility"].trim().toLowerCase() : undefined;
   const visibility: MemoryVisibility | undefined =
     rawVis === "public" || rawVis === "shared" || rawVis === "private" ? rawVis : undefined;
-  const rawSens = data["sensitivity"];
+  const rawSens =
+    typeof data["sensitivity"] === "string" ? data["sensitivity"].trim().toLowerCase() : undefined;
   const sensitivity: MemorySensitivity | undefined =
     rawSens === "normal" || rawSens === "sensitive" ? rawSens : undefined;
   const kind = typeof data["kind"] === "string" ? (data["kind"] as Memory["kind"]) : undefined;
@@ -458,11 +460,11 @@ export class LocalApiServer {
     const segments = eventName
       .trim()
       .toLowerCase()
-      .split(/[./:]/)
+      .split(/[./:_-]/)
       .map((s) => s.trim())
       .filter(Boolean);
 
-    if (segments.includes("memory")) {
+    if (segments.includes("memory") || segments.includes("memories")) {
       if (!this.tokenRegistry.hasScope(identity, "read:memory")) return false;
       if (!isMemoryInAccessScope(toMemoryScopeCandidate(data), identity.memoryScope)) {
         return false;
@@ -478,6 +480,22 @@ export class LocalApiServer {
         )
       ) {
         return false;
+      }
+      const batch = data["memories"];
+      if (Array.isArray(batch)) {
+        for (const item of batch) {
+          if (
+            typeof item === "object" &&
+            item !== null &&
+            !Array.isArray(item) &&
+            !isMemoryInAccessScope(
+              toMemoryScopeCandidate(item as Record<string, unknown>),
+              identity.memoryScope,
+            )
+          ) {
+            return false;
+          }
+        }
       }
     }
     if (segments.includes("task") || segments.includes("tasks")) {
