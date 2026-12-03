@@ -26,9 +26,14 @@ import {
 } from "./isolatedWorkspace.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
-import { TOOLS, toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
+import { changesSomething, TOOLS, toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { isDarwinRootSystemSymlink } from "./riskRules.ts";
+import {
+  isDarwinRootSystemSymlink,
+  isPrivatePath,
+  isSensitivePath,
+  resolvePath,
+} from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   SemanticResolver,
@@ -134,12 +139,26 @@ export interface WorkflowCheckDeps {
   ) => Promise<boolean | { ok: boolean; reason?: string }>;
 }
 
+export interface StepApprovalContext {
+  workflow: WorkflowSpec;
+  stepIndex: number;
+  step: WorkflowStep;
+  toolName: string;
+  renderedArgs: Record<string, string | number | boolean>;
+  renderedCommand?: string;
+  renderedAction?: string;
+  verdict: Verdict;
+}
+
+export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
+
 export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   dataDir?: string;
   workspaceDir?: string;
   recorder?: WorkflowRecorder;
   policyContext?: () => PolicyContext;
   stepExecutor?: WorkflowStepExecutor;
+  approveStep?: StepApprovalFn;
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   endpointUrl?: string;
@@ -153,11 +172,11 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
 }
 
 export interface ExecuteWorkflowOptions {
+  approveStep?: StepApprovalFn;
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   maxRepairAttempts?: number;
   dryRun?: boolean;
-  callerApproved?: boolean;
   enforcedPathGlobs?: readonly string[];
   enforcedHome?: string;
   enforcedWorkspace?: string;
@@ -497,17 +516,55 @@ async function resolveWindowList(
   return null;
 }
 
+const SECRET_ENV_VAR_RE = /(KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|PRIVATE)/i;
+
+async function assertSafeCheckTarget(
+  check: WorkflowPreCheck,
+  policy: PolicyContext,
+  label: "preCheck" | "postCheck",
+): Promise<{ ok: true; resolvedPath?: string } | { ok: false; reason: string }> {
+  if (check.kind === "file_exists" || check.kind === "file_contains") {
+    const resolved = await resolvePath(check.path, policy);
+    if (
+      isSensitivePath(check.path) ||
+      isSensitivePath(resolved) ||
+      isPrivatePath(check.path, policy) ||
+      isPrivatePath(resolved, policy)
+    ) {
+      return {
+        ok: false,
+        reason: `Permission gate blocked ${label}: "${check.path}" targets a sensitive or private path.`,
+      };
+    }
+    return { ok: true, resolvedPath: resolved };
+  }
+  if (check.kind === "env_var" && SECRET_ENV_VAR_RE.test(check.name)) {
+    return {
+      ok: false,
+      reason: `Permission gate blocked ${label}: env_var "${check.name}" targets a sensitive environment variable.`,
+    };
+  }
+  return { ok: true };
+}
+
 async function evaluateCheck(
   check: WorkflowPreCheck,
   deps: WorkflowCheckDeps,
+  policy: PolicyContext,
+  label: "preCheck" | "postCheck" = "preCheck",
 ): Promise<{ ok: boolean; reason?: string }> {
+  const safeTarget = await assertSafeCheckTarget(check, policy, label);
+  if (!safeTarget.ok) {
+    return { ok: false, reason: safeTarget.reason };
+  }
   switch (check.kind) {
     case "always_pass":
       return { ok: true };
     case "file_exists": {
+      const targetPath = safeTarget.resolvedPath ?? check.path;
       let exists: boolean;
       try {
-        await access(check.path);
+        await access(targetPath);
         exists = true;
       } catch {
         exists = false;
@@ -519,8 +576,9 @@ async function evaluateCheck(
       };
     }
     case "file_contains": {
+      const targetPath = safeTarget.resolvedPath ?? check.path;
       try {
-        const content = await readFile(check.path, "utf8");
+        const content = await readFile(targetPath, "utf8");
         if (content.includes(check.pattern)) return { ok: true };
         return {
           ok: false,
@@ -829,6 +887,7 @@ export class WorkflowRunner {
   private readonly checkDeps: WorkflowCheckDeps;
   private readonly policyContext: () => PolicyContext;
   private readonly stepExecutor: WorkflowStepExecutor;
+  private readonly approveStep?: StepApprovalFn;
   private readonly repairModel?: RepairModelFn;
   private readonly approveRepair?: RepairApprovalFn;
   private readonly endpointUrl?: string;
@@ -915,6 +974,7 @@ export class WorkflowRunner {
           dryRun,
         }),
       }));
+    this.approveStep = options.approveStep;
     this.repairModel = options.repairModel;
     this.approveRepair = options.approveRepair;
     this.endpointUrl = options.endpointUrl;
@@ -1139,11 +1199,11 @@ export class WorkflowRunner {
   private async runSingleStep(
     workflow: WorkflowSpec,
     step: WorkflowStep,
-    _index: number,
+    stepIndex: number,
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
     repairApprovalContext?: { originalStep: WorkflowStep },
-  ): Promise<{ ok: boolean; output?: string; reason?: string }> {
+  ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
     const renderedArgs = validateAndSubstituteArgs(step, params);
     const renderedAction = step.action
       ? substituteTemplateString(step.action, step.id, params)
@@ -1175,29 +1235,76 @@ export class WorkflowRunner {
       ) {
         return {
           ok: false,
+          nonRepairable: true,
           reason: `Permission gate blocked step "${step.id}": CapabilityGrant pathGlobs do not permit step paths.`,
         };
       }
     }
-    if (step.preCheck) {
-      const checkRes = await evaluateCheck(step.preCheck, this.checkDeps);
-      if (!checkRes.ok) {
-        return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
+
+    const argAction =
+      typeof renderedArgs["action"] === "string" && renderedArgs["action"].length > 0
+        ? renderedArgs["action"]
+        : undefined;
+    const argCommand =
+      typeof renderedArgs["command"] === "string" && renderedArgs["command"].trim().length > 0
+        ? renderedArgs["command"]
+        : undefined;
+
+    if (policy.handsOff === true) {
+      const toolInputForChange =
+        renderedAction && !argAction ? { ...renderedArgs, action: renderedAction } : renderedArgs;
+      const blockedByHandsOff =
+        step.tool === TOOLS.runCommand ||
+        step.tool === TOOLS.startMission ||
+        step.tool === TOOLS.planMission ||
+        step.tool === TOOLS.keepWatch ||
+        Boolean(renderedCommand?.trim()) ||
+        Boolean(argCommand) ||
+        (step.tool ? changesSomething(step.tool, toolInputForChange) : false) ||
+        (renderedAction !== undefined &&
+          OPERATE_ACTION_SET.has(renderedAction) &&
+          renderedAction !== "controls") ||
+        (!step.tool?.startsWith("mcp:") &&
+          !step.tool?.startsWith("plugin:") &&
+          argAction !== undefined &&
+          OPERATE_ACTION_SET.has(argAction) &&
+          argAction !== "controls");
+      if (blockedByHandsOff) {
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": blocked by handsOff mode.`,
+        };
       }
     }
 
-    const verdictDenied = async (verdict: Verdict): Promise<string | null> => {
+    if (step.preCheck) {
+      const safePre = await assertSafeCheckTarget(step.preCheck, policy, "preCheck");
+      if (!safePre.ok) {
+        return { ok: false, nonRepairable: true, reason: safePre.reason };
+      }
+    }
+    if (step.postCheck) {
+      const safePost = await assertSafeCheckTarget(step.postCheck, policy, "postCheck");
+      if (!safePost.ok) {
+        return { ok: false, nonRepairable: true, reason: safePost.reason };
+      }
+    }
+
+    const approveStepFn = options.approveStep ?? this.approveStep;
+    const approveRepairFn = options.approveRepair ?? this.approveRepair;
+
+    const verdictDenied = async (verdict: Verdict, toolName: string): Promise<string | null> => {
       const decision: string = verdict.decision;
       if (decision === "blocked") {
         return "reason" in verdict ? verdict.reason : "blocked";
       }
       if (verdict.decision === "ask") {
         if (repairApprovalContext) {
-          const approveFn = options.approveRepair ?? this.approveRepair;
-          if (!approveFn) {
+          if (!approveRepairFn) {
             return verdict.reason;
           }
-          const approved = await approveFn({
+          const approved = await approveRepairFn({
             workflow,
             originalStep: repairApprovalContext.originalStep,
             patchedStep: step,
@@ -1208,17 +1315,26 @@ export class WorkflowRunner {
           }
           return null;
         }
-        if (!options.callerApproved) {
+        if (!approveStepFn) {
           return verdict.reason;
         }
+        const approved = await approveStepFn({
+          workflow,
+          stepIndex,
+          step,
+          toolName,
+          renderedArgs,
+          ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+          ...(renderedAction !== undefined ? { renderedAction } : {}),
+          verdict,
+        });
+        if (!approved) {
+          return verdict.reason;
+        }
+        return null;
       }
       return null;
     };
-
-    const argAction =
-      typeof renderedArgs["action"] === "string" && renderedArgs["action"].length > 0
-        ? renderedArgs["action"]
-        : undefined;
 
     if (step.tool) {
       const isExtTool = step.tool.startsWith("mcp:") || step.tool.startsWith("plugin:");
@@ -1229,15 +1345,23 @@ export class WorkflowRunner {
             { ...renderedArgs, action: renderedAction },
             policy,
           );
-          const deniedReason = await verdictDenied(verdict);
+          const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
-            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+            return {
+              ok: false,
+              nonRepairable: true,
+              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+            };
           }
         } else {
           const verdict = await toolVerdict(step.tool, renderedArgs, policy);
-          const deniedReason = await verdictDenied(verdict);
+          const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
-            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+            return {
+              ok: false,
+              nonRepairable: true,
+              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+            };
           }
           if (argAction !== renderedAction) {
             const actionVerdict = await toolVerdict(
@@ -1245,10 +1369,11 @@ export class WorkflowRunner {
               { ...renderedArgs, action: renderedAction },
               policy,
             );
-            const actionDenied = await verdictDenied(actionVerdict);
+            const actionDenied = await verdictDenied(actionVerdict, step.tool);
             if (actionDenied !== null) {
               return {
                 ok: false,
+                nonRepairable: true,
                 reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
               };
             }
@@ -1256,9 +1381,13 @@ export class WorkflowRunner {
         }
       } else {
         const verdict = await toolVerdict(step.tool, renderedArgs, policy);
-        const deniedReason = await verdictDenied(verdict);
+        const deniedReason = await verdictDenied(verdict, step.tool);
         if (deniedReason !== null) {
-          return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+          return {
+            ok: false,
+            nonRepairable: true,
+            reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+          };
         }
       }
     }
@@ -1270,10 +1399,11 @@ export class WorkflowRunner {
           { ...renderedArgs, action: renderedAction },
           policy,
         );
-        const actionDenied = await verdictDenied(actionVerdict);
+        const actionDenied = await verdictDenied(actionVerdict, TOOLS.operate);
         if (actionDenied !== null) {
           return {
             ok: false,
+            nonRepairable: true,
             reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
           };
         }
@@ -1281,10 +1411,11 @@ export class WorkflowRunner {
       if (!step.tool?.startsWith("mcp:") && !step.tool?.startsWith("plugin:")) {
         if (argAction && argAction !== renderedAction && OPERATE_ACTION_SET.has(argAction)) {
           const argVerdict = await toolVerdict(TOOLS.operate, renderedArgs, policy);
-          const argDenied = await verdictDenied(argVerdict);
+          const argDenied = await verdictDenied(argVerdict, TOOLS.operate);
           if (argDenied !== null) {
             return {
               ok: false,
+              nonRepairable: true,
               reason: `Permission gate blocked step "${step.id}": ${argDenied}`,
             };
           }
@@ -1298,9 +1429,13 @@ export class WorkflowRunner {
         { command: renderedCommand },
         policy,
       );
-      const cmdDenied = await verdictDenied(cmdVerdict);
+      const cmdDenied = await verdictDenied(cmdVerdict, TOOLS.runCommand);
       if (cmdDenied !== null) {
-        return { ok: false, reason: `Permission gate blocked step "${step.id}": ${cmdDenied}` };
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": ${cmdDenied}`,
+        };
       }
     }
     const isCommandOrExtTool =
@@ -1310,23 +1445,27 @@ export class WorkflowRunner {
       Boolean(step.tool?.startsWith("mcp:")) ||
       Boolean(step.tool?.startsWith("plugin:"));
     if (!isCommandOrExtTool) {
-      const argCommand =
-        typeof renderedArgs["command"] === "string" && renderedArgs["command"].trim().length > 0
-          ? renderedArgs["command"]
-          : undefined;
       if (argCommand && argCommand !== renderedCommand) {
         const argCmdVerdict = await toolVerdict(
           TOOLS.runCommand,
           { command: argCommand },
           policy,
         );
-        const argCmdDenied = await verdictDenied(argCmdVerdict);
+        const argCmdDenied = await verdictDenied(argCmdVerdict, TOOLS.runCommand);
         if (argCmdDenied !== null) {
           return {
             ok: false,
+            nonRepairable: true,
             reason: `Permission gate blocked step "${step.id}": ${argCmdDenied}`,
           };
         }
+      }
+    }
+
+    if (step.preCheck) {
+      const checkRes = await evaluateCheck(step.preCheck, this.checkDeps, policy, "preCheck");
+      if (!checkRes.ok) {
+        return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
       }
     }
 
@@ -1360,7 +1499,7 @@ export class WorkflowRunner {
     }
 
     if (step.postCheck) {
-      const postRes = await evaluateCheck(step.postCheck, this.checkDeps);
+      const postRes = await evaluateCheck(step.postCheck, this.checkDeps, policy, "postCheck");
       if (!postRes.ok) {
         return { ok: false, reason: postRes.reason ?? "PostCheck failed." };
       }
@@ -1443,7 +1582,7 @@ export class WorkflowRunner {
         continue;
       }
 
-      if (!hasRepair) {
+      if (!hasRepair || firstTry.nonRepairable) {
         stepResults.push({
           stepId: step.id,
           index: idx,
@@ -1484,7 +1623,7 @@ export class WorkflowRunner {
             patchedStep,
             idx,
             params,
-            { ...options, callerApproved: false },
+            { ...options, approveStep: undefined },
             { originalStep: step },
           );
           if (recheck.ok) {

@@ -80,7 +80,7 @@ interface WorkflowRunnerModuleLike extends Record<string, unknown> {
       workflowOrId: string,
       params?: Readonly<Record<string, unknown>>,
       options?: {
-        callerApproved?: boolean;
+        approveStep?: () => boolean;
         enforcedPathGlobs?: readonly string[];
         enforcedHome?: string;
         enforcedWorkspace?: string;
@@ -335,7 +335,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         enforcedPathGlobs: [join(wsDir, "**")],
         enforcedHome: sb.homeDir,
         enforcedWorkspace: wsDir,
-        callerApproved: true,
+        approveStep: () => true,
       },
     );
     expect(finRunRes.ok).toBe(false);
@@ -363,7 +363,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         enforcedPathGlobs: [join(wsDir, "**")],
         enforcedHome: sb.homeDir,
         enforcedWorkspace: wsDir,
-        callerApproved: true,
+        approveStep: () => true,
       },
     );
     expect(repairRunRes.ok).toBe(false);
@@ -420,7 +420,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         enforcedPathGlobs: [join(wsDir, "**")],
         enforcedHome: sb.homeDir,
         enforcedWorkspace: wsDir,
-        callerApproved: true,
+        approveStep: () => true,
       });
       expect(runRes.ok, `Expected allow for ${tc.expectedPath}`).toBe(true);
       expect(executedArgs[executedArgs.length - 1]).toEqual({ path: tc.expectedPath });

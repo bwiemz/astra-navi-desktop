@@ -1210,7 +1210,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       },
     });
 
-    const res1 = await runner.execute(wf.id, {}, { callerApproved: true });
+    const res1 = await runner.execute(wf.id, {}, { approveStep: () => true });
     expect(res1.ok).toBe(true);
     expect(res1.repaired).toBe(false);
     assertZeroAiCalls(res1);
@@ -1222,7 +1222,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       wf.id,
       {},
       {
-        callerApproved: true,
+        approveStep: () => true,
         approveRepair: ({
           originalStep,
           patchedStep,
@@ -1283,7 +1283,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     const ratified = await runner2.ratifyWorkflow(imported.id);
     expect(ratified.status).toBe("active");
 
-    const res3 = await runner2.execute(ratified.id, {}, { callerApproved: true });
+    const res3 = await runner2.execute(ratified.id, {}, { approveStep: () => true });
     expect(res3.ok).toBe(true);
     assertZeroAiCalls(res3);
   });
