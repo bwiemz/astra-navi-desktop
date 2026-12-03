@@ -1622,4 +1622,201 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
     expect(cloudPayloads[0]).toContain("TOK_BENIGN_I7");
   });
+
+  it("blocks protocol-relative URLs with @ in userinfo (literal or %40) and custom domains across HybridPipeline while allowing benign controls", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(vaultRoot, { recursive: true });
+
+    const vectors = [
+      ["v-at-pct-slash", "//user:p%40ss@chase.com%2faccounts", "TOK_AT_PCT_SLASH"],
+      ["v-at-pct-host", "//user:p%40ss@ch%61se.com/accounts", "TOK_AT_PCT_HOST"],
+      ["v-at-pct-both", "//user:p%40ss@ch%61se.com%2faccounts", "TOK_AT_PCT_BOTH"],
+      ["v-at-literal", "//user:p@ss@chase.com/accounts", "TOK_AT_LITERAL"],
+      ["v-at-bare", "//user:p@ss@chase.com", "TOK_AT_BARE"],
+      ["v-at-custom-bank", "//user:p%40ss@custom-bank.internal%2faccounts", "TOK_AT_CUSTOM_BANK"],
+    ] as const;
+
+    for (const [name, url, tok] of vectors) {
+      await writeFile(join(vaultRoot, `${name}.md`), `Visit ${url}\n${tok}\n`, "utf8");
+    }
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      "# Public\n// TODO: fix\nSee //user:p@ss@example.com:99999/docs, /var/www/README.md, docs.astranavi.local\nTOK_BENIGN_I8\n",
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    const stats = await vaultRag.reindex();
+    expect(stats.filesIndexed).toBe(vectors.length + 1);
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i8 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i8-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    // 1. useVault blocks all userinfo-@ banking vectors
+    for (const [name, , tok] of vectors) {
+      const res = await pipe.run({ taskId: name, query: tok, useVault: true });
+      expect(res.usedCloud, name).toBe(false);
+    }
+
+    // 2. useScreen blocks all userinfo-@ vectors (url field & screen text)
+    for (const [name, url] of vectors) {
+      const sUrlPipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ url, text: "account summary" }),
+        home: dir,
+      });
+      expect((await sUrlPipe.run({ taskId: `su-${name}`, query: "summarize", useScreen: true })).usedCloud, `su-${name}`).toBe(
+        false,
+      );
+
+      const sTextPipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ text: `Visit ${url} now` }),
+        home: dir,
+      });
+      expect((await sTextPipe.run({ taskId: `st-${name}`, query: "summarize", useScreen: true })).usedCloud, `st-${name}`).toBe(
+        false,
+      );
+    }
+
+    // 3. useRecall blocks tags:["uri:..."] and text/sourceExcerpt for all userinfo-@ vectors
+    const db = new HerStore(join(dir, "recall-i8.db"));
+    const mem = new MemoryStore(join(dir, "recall-i8.json"), db);
+    await mem.load();
+    for (const [, url, tok] of vectors) {
+      await mem.save({
+        kind: "fact",
+        text: `${tok}_TAG note`,
+        tags: [`uri:${url}`],
+        provenanceClass: "owner_direct",
+      });
+      await mem.save({
+        kind: "fact",
+        text: `${tok}_TEXT Visit ${url}`,
+        provenanceClass: "owner_direct",
+      });
+    }
+    const recallPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem, offlineEmbedder, db),
+      home: dir,
+    });
+    for (const [name, , tok] of vectors) {
+      expect((await recallPipe.run({ taskId: `rt-${name}`, query: `${tok}_TAG`, useRecall: true })).usedCloud, `rt-${name}`).toBe(
+        false,
+      );
+      expect((await recallPipe.run({ taskId: `rx-${name}`, query: `${tok}_TEXT`, useRecall: true })).usedCloud, `rx-${name}`).toBe(
+        false,
+      );
+    }
+    db.close();
+
+    // 4. req.items blocks urls & text for all userinfo-@ vectors
+    for (const [name, url] of vectors) {
+      const rUrl = await pipe.run({
+        taskId: `iu-${name}`,
+        query: "summarize",
+        items: [{ id: `u-${name}`, sourceKind: "document", urls: [url], text: "notes" }],
+      });
+      expect(rUrl.usedCloud, `iu-${name}`).toBe(false);
+
+      const rTxt = await pipe.run({
+        taskId: `it-${name}`,
+        query: "summarize",
+        items: [{ id: `t-${name}`, sourceKind: "document", text: `Visit ${url}` }],
+      });
+      expect(rTxt.usedCloud, `it-${name}`).toBe(false);
+    }
+
+    expect(cloudCalls).toBe(0);
+
+    // 5. Custom ExclusionPolicy URL rule retroactively suppresses //user:p%40ss@custom-portal.internal%2faccounts in Recall + HybridPipeline
+    const customExcl = new ExclusionPolicy({ home: dir, workspace: dir });
+    const customDb = new HerStore(join(dir, "custom-i8.db"));
+    const customMem = new MemoryStore(join(dir, "custom-i8.json"), customDb, { exclusionPolicy: customExcl });
+    await customMem.load();
+    await customMem.save({
+      kind: "fact",
+      text: "TOK_CUSTOM_PORTAL_AT account record",
+      tags: ["uri://user:p%40ss@custom-portal.internal%2faccounts"],
+      provenanceClass: "owner_direct",
+    });
+    customExcl.addRule({ urls: ["custom-portal.internal"] });
+    const customRecall = new Recall(customMem, offlineEmbedder, customDb, { exclusionPolicy: customExcl });
+    const customPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: customRecall,
+      home: dir,
+    });
+    const rCustom = await customPipe.run({
+      taskId: "custom-at-url",
+      query: "TOK_CUSTOM_PORTAL_AT",
+      useRecall: true,
+    });
+    expect(rCustom.scrubbedBrief).not.toContain("account record");
+    expect(rCustom.scrubbedBrief).not.toContain("custom-portal.internal");
+    expect(cloudPayloads.join("\n")).not.toContain("custom-portal.internal");
+    customDb.close();
+
+    // 6. Benign controls (including //user:p@ss@example.com:99999/docs and // TODO: fix) route cleanly to cloud
+    const callsBeforeBenign = cloudCalls;
+    const rBenign = await pipe.run({ taskId: "v-benign-i8", query: "TOK_BENIGN_I8", useVault: true });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(callsBeforeBenign + 1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
+    expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I8");
+  });
 });

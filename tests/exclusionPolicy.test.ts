@@ -490,4 +490,105 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       expect(policy.isMemoryExcluded({ sourceUri: benign }), `benign:${benign}`).toBe(false);
     }
   });
+
+  it("classifies and blocks protocol-relative URLs containing @ in userinfo (literal or %40) without ReDoS", async () => {
+    const root = await makeTempDir("astra-excl-i8-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({ home, workspace: home });
+    const customPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["custom-bank.internal", "custom-portal.internal"],
+    });
+
+    const bankingVectors = [
+      "//user:p%40ss@chase.com%2faccounts",
+      "//user:p%40ss@ch%61se.com/accounts",
+      "//user:p%40ss@ch%61se.com%2faccounts",
+      "//user:p@ss@chase.com/accounts",
+      "//user:p@ss@chase.com",
+    ];
+
+    for (const url of bankingVectors) {
+      expect(isBankingUrl(url), url).toBe(true);
+      expect(policy.isExcluded({ url }), url).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceUri: url }), `sourceUri:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [`uri:${url}`] }), `tagUri:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [url] }), `tag:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceExcerpt: `Visit ${url}` }), `excerpt:${url}`).toBe(true);
+
+      const refs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${url}` });
+      expect(refs.some((r) => r.isUrlField && r.ref.includes("chase.com")), `refs:${url}`).toBe(true);
+    }
+
+    // Bare protocol-relative host without trailing slash
+    const bareRefs = extractMemoryPathRefs({
+      tags: ["uri://user:p@ss@chase.com"],
+      sourceExcerpt: "Visit //user:p@ss@chase.com",
+    });
+    expect(bareRefs.some((r) => r.isUrlField && r.ref === "//user:p@ss@chase.com")).toBe(true);
+    expect(bareRefs.some((r) => !r.isUrlField && r.ref.includes("chase.com"))).toBe(false);
+
+    // Custom domain exclusions with literal or %40 userinfo and %2f path
+    expect(policy.isMemoryExcluded({ sourceUri: "//user:p%40ss@custom-portal.internal%2faccounts" })).toBe(false);
+    for (const customUrl of [
+      "//user:p%40ss@custom-bank.internal%2faccounts",
+      "//user:p@ss@custom-bank.internal/accounts",
+      "//user:p@ss@custom-bank.internal",
+      "//user:p%40ss@custom-portal.internal%2faccounts",
+      "//user:p@ss@custom-portal.internal/accounts",
+    ]) {
+      expect(customPolicy.isExcluded({ url: customUrl }), customUrl).toBe(true);
+      expect(customPolicy.isMemoryExcluded({ sourceUri: customUrl }), `customSourceUri:${customUrl}`).toBe(true);
+      expect(customPolicy.isMemoryExcluded({ tags: [`uri:${customUrl}`] }), `customTagUri:${customUrl}`).toBe(true);
+      expect(
+        customPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${customUrl}` }),
+        `customExcerpt:${customUrl}`,
+      ).toBe(true);
+      const customRefs = extractMemoryPathRefs({
+        tags: [`uri:${customUrl}`],
+        sourceExcerpt: `Visit ${customUrl}`,
+      });
+      const expectedHost = customUrl.includes("custom-bank.internal")
+        ? "custom-bank.internal"
+        : "custom-portal.internal";
+      expect(
+        customRefs.some((r) => r.isUrlField && r.ref.includes(expectedHost)),
+        `customRefs:${customUrl}`,
+      ).toBe(true);
+    }
+
+    // Benign controls remain unblocked across sourceUri, uri: tags, and sourceExcerpt
+    for (const benign of [
+      "//user:p@ss@example.com:99999/docs",
+      "// TODO: fix",
+      "/var/www/README.md",
+      "//example.com:99999/docs",
+      "docs.astranavi.local",
+      "${env:LOCALAPPDATA}\\MyApp\\README.md",
+      "",
+      "%ZZ",
+      "//%ZZ/foo",
+    ]) {
+      expect(policy.isMemoryExcluded({ sourceUri: benign }), `benignSourceUri:${benign}`).toBe(false);
+      expect(customPolicy.isMemoryExcluded({ sourceUri: benign }), `customBenignSourceUri:${benign}`).toBe(false);
+      if (benign) {
+        expect(policy.isMemoryExcluded({ tags: [`uri:${benign}`] }), `benignTagUri:${benign}`).toBe(false);
+        expect(policy.isMemoryExcluded({ sourceExcerpt: `See ${benign}` }), `benignExcerpt:${benign}`).toBe(false);
+      }
+    }
+
+    // Pathological @-repeat inputs stay linear (no ReDoS)
+    const t0 = performance.now();
+    for (const bad of [
+      `//${"a@".repeat(5000)}!`,
+      `//${"a.b@".repeat(5000)}b`,
+      `//${"a".repeat(10000)}`,
+    ]) {
+      expect(policy.isMemoryExcluded({ sourceUri: bad })).toBe(false);
+      extractMemoryPathRefs({ sourceExcerpt: `See ${bad}` });
+    }
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
 });

@@ -483,7 +483,7 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
 }
 
 const PROTOCOL_RELATIVE_URL_RE =
-  /^\/\/(?:[^\s/@?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
+  /^\/\/(?:[^\s/?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
 
 const WINDOWS_ENV_PATH_PREFIX_RE =
   /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]/i;
@@ -751,7 +751,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: true,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/@?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#][^\s"'`()<>[\]{},;]*)?)/gi,
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#][^\s"'`()<>[\]{},;]*)?)/gi,
           isUrl: true,
         },
         {
