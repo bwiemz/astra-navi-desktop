@@ -15,6 +15,7 @@ import {
   type CapabilityGrantStore,
 } from "./capabilityGrants.ts";
 import type { CostAuditLog } from "./costAudit.ts";
+import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import {
   extractMemoryPathRefs,
@@ -26,7 +27,11 @@ import type { GuidedCoach } from "./guidedCoach.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
 import { isPrivatePath, isSensitivePath, type PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, safePercentDecode, type ToolSequenceGuard } from "./riskRules.ts";
-import { withoutSecrets } from "./secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  withoutSecrets,
+  type LocalSecretBackendProbe,
+} from "./secrets.ts";
 import { HerStore } from "./store.ts";
 
 export const MCP_SERVER_PROTOCOL_VERSION = "2026-07-28" as const;
@@ -43,6 +48,10 @@ export interface McpServerOptions {
   host?: string;
   port?: number;
   dataDir?: string;
+  encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   bearerToken?: string;
   /** Server-side mapping of bearer tokens to authenticated principals and optional bound taskIds. */
   tokenBindings?: Readonly<Record<string, McpTokenBinding>>;
@@ -243,14 +252,32 @@ export class McpServer {
     if (this.memory) return;
     if (!this.options.dataDir) return;
 
-    const store = new HerStore(join(this.options.dataDir, "her.db"));
-    store.ensureM2Tables();
-    const memory = new MemoryStore(join(this.options.dataDir, "memory.json"), store);
-    await memory.load();
-    this.ownedStore = store;
-    this.memory = memory;
-    if (!this.episodicGraph) {
-      this.episodicGraph = new EpisodicGraph(store);
+    const encryptedStore =
+      this.options.encryptedStore ??
+      new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({
+          dataDir: this.options.dataDir,
+          keyring: this.options.keyring,
+          secretBackend: this.options.secretBackend,
+          passphrase: this.options.passphrase,
+        }),
+      );
+    encryptedStore.verifyKeyAccess();
+    const store = new HerStore(join(this.options.dataDir, "her.db"), { encryptedStore });
+    try {
+      store.ensureM2Tables();
+      const memory = new MemoryStore(join(this.options.dataDir, "memory.json"), store, {
+        encryptedStore,
+      });
+      await memory.load();
+      this.ownedStore = store;
+      this.memory = memory;
+      if (!this.episodicGraph) {
+        this.episodicGraph = new EpisodicGraph(store);
+      }
+    } catch (error) {
+      store.close();
+      throw error;
     }
   }
 

@@ -14,6 +14,7 @@ import {
   type CapabilityGrantStore,
 } from "./capabilityGrants.ts";
 import type { CostAuditLog } from "./costAudit.ts";
+import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
 import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -24,7 +25,11 @@ import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
 import { decodeFileUriInput, isPrivatePath, isSensitivePath, safePercentDecode } from "./riskRules.ts";
-import { withoutSecrets } from "./secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  withoutSecrets,
+  type LocalSecretBackendProbe,
+} from "./secrets.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -34,6 +39,10 @@ export interface LocalApiServerOptions {
   port?: number;
   bearerToken: string;
   dataDir?: string;
+  encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   memory?: MemoryStore;
   episodicGraph?: EpisodicGraph;
   exclusionPolicy?: ExclusionPolicy;
@@ -156,14 +165,32 @@ export class LocalApiServer {
   private async ensureStoresLoaded(): Promise<void> {
     if (this.memory) return;
     if (!this.options.dataDir) return;
-    const store = new HerStore(join(this.options.dataDir, "her.db"));
-    store.ensureM2Tables();
-    const memory = new MemoryStore(join(this.options.dataDir, "memory.json"), store);
-    await memory.load();
-    this.ownedStore = store;
-    this.memory = memory;
-    if (!this.episodicGraph) {
-      this.episodicGraph = new EpisodicGraph(store);
+    const encryptedStore =
+      this.options.encryptedStore ??
+      new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({
+          dataDir: this.options.dataDir,
+          keyring: this.options.keyring,
+          secretBackend: this.options.secretBackend,
+          passphrase: this.options.passphrase,
+        }),
+      );
+    encryptedStore.verifyKeyAccess();
+    const store = new HerStore(join(this.options.dataDir, "her.db"), { encryptedStore });
+    try {
+      store.ensureM2Tables();
+      const memory = new MemoryStore(join(this.options.dataDir, "memory.json"), store, {
+        encryptedStore,
+      });
+      await memory.load();
+      this.ownedStore = store;
+      this.memory = memory;
+      if (!this.episodicGraph) {
+        this.episodicGraph = new EpisodicGraph(store);
+      }
+    } catch (error) {
+      store.close();
+      throw error;
     }
   }
 
@@ -981,7 +1008,9 @@ export function registerEcosystemSubsystem(
         mcpServer = new McpServer({
           transport: mcpTransport,
           dataDir: ctx.dataDir,
+          encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
+          episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
           exclusionPolicy: deps.exclusionPolicy,
           policyContext: {
             workspace: ctx.workspaceDir,
@@ -999,7 +1028,9 @@ export function registerEcosystemSubsystem(
           ...deps.localApiOptions,
           bearerToken: token,
           dataDir: ctx.dataDir,
+          encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
+          episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
           exclusionPolicy: deps.exclusionPolicy,
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,

@@ -313,7 +313,9 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     const overrideEntries = await readdir(overrideDir);
     expect(overrideEntries).toContain("config.json");
     expect(overrideEntries).toContain("her.db");
-    expect(overrideEntries).toContain("memory.json");
+    expect(overrideEntries).toContain("memory.enc");
+    expect(overrideEntries).not.toContain("memory.json");
+    expect(overrideEntries).not.toContain(".memory.key");
     expect(overrideEntries).toContain("reminders.json");
     expect(overrideEntries).toContain("agenda.json");
     expect(overrideEntries).toContain("missions.json");

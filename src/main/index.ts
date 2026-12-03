@@ -9,6 +9,7 @@ import {
   Notification,
   powerMonitor,
   protocol,
+  safeStorage,
   screen,
   session,
 } from "electron";
@@ -19,6 +20,7 @@ import type { AgendaWatch } from "../core/agendaWatch.ts";
 import type { Brain } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
+import { KeyUnavailableError } from "../core/encryptedStore.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
@@ -72,6 +74,10 @@ import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createReports } from "./reports.ts";
+import {
+  createElectronSafeStorageKeyring,
+  probeElectronSafeStorage,
+} from "./safeStorageKeyring.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
@@ -998,11 +1004,17 @@ async function main(): Promise<void> {
     isQuitting: () => quitting,
   });
 
+  const keystoreDir = join(app.getPath("userData"), "keystore");
+  const safeStorageBackend = probeElectronSafeStorage(safeStorage);
+  const safeStorageKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
+
   daemon = new AstraDaemon({
     appRoot: app.getAppPath(),
     appName: app.getName(),
     bundledRoot: resolveBundledRoot(app.getAppPath()),
     config,
+    keyring: safeStorageKeyring,
+    secretBackend: safeStorageBackend,
     companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
     engineOverrides: {
       lean: config.value.leanMemory,
@@ -1132,10 +1144,21 @@ async function main(): Promise<void> {
   try {
     await daemon.start();
   } catch (error) {
-    dialog.showErrorBox(
-      "Astra Navi could not start",
-      error instanceof Error ? error.message : String(error),
-    );
+    if (error instanceof KeyUnavailableError) {
+      const existingNotice =
+        error.existingCiphertextFiles.length > 0
+          ? `Existing encrypted memory and store files (${error.existingCiphertextFiles.join(", ")}) in "${error.dataDir}" were preserved untouched.`
+          : `Encrypted storage in "${error.dataDir}" could not be unlocked.`;
+      dialog.showErrorBox(
+        "Astra Navi encryption key unavailable",
+        `${error.message}\n\n${existingNotice}\n\nUnlock your OS keyring or provide your recovery passphrase before restarting.`,
+      );
+    } else {
+      dialog.showErrorBox(
+        "Astra Navi could not start",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     app.quit();
     return;
   }
