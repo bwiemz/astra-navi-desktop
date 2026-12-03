@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -238,6 +238,63 @@ describe("her records in one database", () => {
     expect(unpackVector(null)).toBeNull();
     expect(unpackVector(new Uint8Array(0))).toBeNull();
     expect(unpackVector(new Uint8Array(3))).toBeNull();
+  });
+
+  it("clears legacy freelist plaintext and truncates her.db-wal on vacuum(), respects txDepth, and refuses symlinks", async () => {
+    // Seed a DB without PRAGMA secure_delete = ON so deleted rows leave freelist plaintext
+    mkdirSync(dirname(file), { recursive: true });
+    const legacyCanary = "LEGACY_FREELIST_VACUUM_CANARY_98765";
+    const seed = new DatabaseSync(file);
+    seed.exec(`
+      PRAGMA secure_delete = OFF;
+      CREATE TABLE turns (id INTEGER PRIMARY KEY, at TEXT NOT NULL, said TEXT NOT NULL, reply TEXT NOT NULL, outside INTEGER NOT NULL DEFAULT 0, vector BLOB);
+      CREATE VIRTUAL TABLE turn_words USING fts5(words, tokenize = "unicode61 remove_diacritics 0");
+      CREATE TABLE actions (id INTEGER PRIMARY KEY, at TEXT NOT NULL, tool TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL, asked INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL DEFAULT 'her');
+      CREATE TABLE brought_over (what TEXT PRIMARY KEY, at TEXT NOT NULL);
+      PRAGMA user_version = 1;
+    `);
+    for (let i = 0; i < 60; i += 1) {
+      seed
+        .prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)")
+        .run("2026-01-01T00:00:00Z", `${legacyCanary}_${i}`, `reply_${legacyCanary}`);
+    }
+    seed.exec("DELETE FROM turns;");
+    seed.close();
+    expect(readFileSync(file).includes(Buffer.from(legacyCanary, "utf8"))).toBe(true);
+
+    const store = new HerStore(file);
+    try {
+      // Inside together(), vacuum() returns false and strict mode throws
+      store.together(() => {
+        expect(store.vacuum()).toBe(false);
+        expect(() => store.vacuum({ strict: true })).toThrow(/active HerStore transaction/i);
+      });
+
+      // Outside transaction, vacuum() purges freelist plaintext and truncates -wal to 0 bytes while open
+      expect(store.vacuum({ strict: true })).toBe(true);
+      expect(statSync(`${file}-wal`).size).toBe(0);
+      for (const name of readdirSync(dirname(file))) {
+        expect(readFileSync(join(dirname(file), name)).includes(Buffer.from(legacyCanary, "utf8"))).toBe(
+          false,
+        );
+      }
+    } finally {
+      store.close();
+    }
+
+    // Symlink refusal even without EncryptedStore
+    if (process.platform !== "win32") {
+      const symDir = await mkdtemp(join(tmpdir(), "aichan-store-sym-"));
+      try {
+        const realTarget = join(symDir, "real.db");
+        await writeFile(realTarget, "");
+        const symDb = join(symDir, "her.db");
+        symlinkSync(realTarget, symDb);
+        expect(() => new HerStore(symDb)).toThrow(/Refused symlink/i);
+      } finally {
+        await rm(symDir, { recursive: true, force: true });
+      }
+    }
   });
 });
 

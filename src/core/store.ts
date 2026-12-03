@@ -1,5 +1,5 @@
-import { chmodSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 import { detectExistingCiphertextSync, EncryptedStore } from "./encryptedStore.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
@@ -238,12 +238,30 @@ export class HerStore {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private readonly encryptedStoreRef: EncryptedStore | null;
+  private txDepth = 0;
   private closed = false;
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
     this.filePath = file;
     const onDisk = file !== ":memory:";
+    if (onDisk) {
+      for (const [candidate, label] of [
+        [file, "SQLite database"],
+        [`${file}-wal`, "WAL file"],
+        [`${file}-shm`, "SHM file"],
+      ] as const) {
+        try {
+          if (lstatSync(candidate).isSymbolicLink()) {
+            throw new Error(`Refused symlink ${label} "${basename(candidate)}".`);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+    }
     let resolvedEncryptedStore = options.encryptedStore ?? null;
     if (
       !resolvedEncryptedStore &&
@@ -283,6 +301,7 @@ export class HerStore {
       const step = LAYOUT[version];
       if (step === undefined) break;
       this.db.exec("BEGIN IMMEDIATE");
+      this.txDepth += 1;
       try {
         this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
@@ -290,6 +309,8 @@ export class HerStore {
       } catch (error) {
         this.db.exec("ROLLBACK");
         throw error;
+      } finally {
+        this.txDepth = Math.max(0, this.txDepth - 1);
       }
     }
   }
@@ -321,14 +342,28 @@ export class HerStore {
 
   /** Does all of `work` or none of it. */
   together<Result>(work: () => Result): Result {
-    this.db.exec("BEGIN IMMEDIATE");
+    const nested = this.txDepth > 0;
+    const savepoint = nested ? `sp_${this.txDepth}` : null;
+    this.db.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    this.txDepth += 1;
     try {
       const result = work();
-      this.db.exec("COMMIT");
+      this.db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        if (savepoint) {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } else {
+          this.db.exec("ROLLBACK");
+        }
+      } catch {
+        // ignore rollback error if SQLite already rolled back
+      }
       throw error;
+    } finally {
+      this.txDepth = Math.max(0, this.txDepth - 1);
     }
   }
 
@@ -358,14 +393,37 @@ export class HerStore {
     }
   }
 
-  /** Reclaims unused pages during idle/nightly hygiene without failing when closed or busy. */
-  vacuum(): void {
-    if (this.closed) return;
+  /**
+   * Reclaims unused pages and truncates the WAL to zero bytes.
+   * When `options.strict` is true, throws if closed, inside a transaction, or if the
+   * trailing WAL checkpoint reports a busy reader.
+   */
+  vacuum(options?: { strict?: boolean }): boolean {
+    const strict = options?.strict === true;
+    if (this.closed) {
+      if (strict) throw new Error("Cannot VACUUM a closed HerStore.");
+      return false;
+    }
+    if (this.txDepth > 0) {
+      if (strict) throw new Error("Cannot VACUUM inside an active HerStore transaction.");
+      return false;
+    }
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       this.db.exec("VACUUM");
-    } catch {
-      // Skipped cleanly when in-memory/busy.
+      const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+        | { busy?: number }
+        | undefined;
+      if (this.filePath !== ":memory:" && Number(ckpt?.busy ?? 0) !== 0) {
+        if (strict) {
+          throw new Error("HerStore.vacuum() trailing WAL checkpoint was blocked by a busy reader.");
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (strict) throw error;
+      return false;
     }
   }
 
