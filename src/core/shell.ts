@@ -294,6 +294,15 @@ const PACKAGE_WORDS = [/^--(?:quiet|color=\w+|noconfirm)$/, "-q"] as const;
 const PS_NON_FILE_PROVIDER_RE =
   /^(?:-[A-Za-z][A-Za-z0-9_-]*:)?(?:[A-Za-z][A-Za-z0-9_.-]+:|(?:[\w][\w.-]*[\\/])?[\w][\w.-]*::)/i;
 
+function hasPsNonFileProvider(arg: string): boolean {
+  if (PS_NON_FILE_PROVIDER_RE.test(arg)) return true;
+  const valuePart = arg.replace(/^-[A-Za-z][A-Za-z0-9_-]*:/, "");
+  if (!valuePart.includes(",")) return false;
+  return valuePart
+    .split(",")
+    .some((item) => PS_NON_FILE_PROVIDER_RE.test(item.trim()));
+}
+
 const GIT_SAFE_GLOBAL_FLAGS = new Set([
   "--no-pager",
   "-P",
@@ -501,12 +510,12 @@ const PS_GCI_BOOL_FLAGS = new Set([
 const getChildItemRule: Rule = (args) => {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
-    if (PS_NON_FILE_PROVIDER_RE.test(arg)) return false;
+    if (hasPsNonFileProvider(arg)) return false;
     if (isOption(arg)) {
       const lower = arg.toLowerCase();
       if (PS_GCI_VALUE_FLAGS.has(lower)) {
         const next = args[i + 1];
-        if (!next || next.startsWith("-") || PS_NON_FILE_PROVIDER_RE.test(next)) return false;
+        if (!next || next.startsWith("-") || hasPsNonFileProvider(next)) return false;
         i += 1;
         continue;
       }
@@ -559,7 +568,7 @@ const dirRule: Rule = (args) => {
   if (getChildItemRule(args)) return true;
   return args.every(
     (arg) =>
-      !PS_NON_FILE_PROVIDER_RE.test(arg) &&
+      !hasPsNonFileProvider(arg) &&
       (!isOption(arg) || GNU_DIR_BOOL_FLAGS.has(arg) || GNU_DIR_SHORT_BUNDLED_RE.test(arg)),
   );
 };

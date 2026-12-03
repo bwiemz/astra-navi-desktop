@@ -646,6 +646,16 @@ const KEYCHAIN_SECURITY_SUBCOMMANDS = new Set([
 const PS_SECRET_DRIVE_RE =
   /^(?:-[A-Za-z][A-Za-z0-9_-]*:)?(?:(?:[\w][\w.-]*[\\/])?(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|registry|certificate|environment|variable|alias|function|wsman)::?|[\w][\w.-]*(?:[\\/][\w][\w.-]*)?::)/i;
 
+function hasPsSecretDrive(rawToken: string): boolean {
+  const trimmed = rawToken.trim();
+  if (PS_SECRET_DRIVE_RE.test(trimmed)) return true;
+  const valuePart = trimmed.replace(/^-[A-Za-z][A-Za-z0-9_-]*:/, "");
+  if (!valuePart.includes(",")) return false;
+  return valuePart
+    .split(",")
+    .some((item) => PS_SECRET_DRIVE_RE.test(item.trim()));
+}
+
 function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
   if (tokens.length === 0) return false;
   const verb = (tokens[0]?.value ?? "").replace(/^.*[/\\]/, "").toLowerCase();
@@ -678,7 +688,7 @@ function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
     base === "dir" ||
     base === "cat"
   ) {
-    return tokens.slice(1).some((t) => PS_SECRET_DRIVE_RE.test(t.value.trim()));
+    return tokens.slice(1).some((t) => hasPsSecretDrive(t.value));
   }
   return false;
 }
