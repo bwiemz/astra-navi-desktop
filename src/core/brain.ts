@@ -828,6 +828,7 @@ export class Brain {
       daysAboard(deps.config.value.firstMetAt, new Date()),
       this.abilities(),
       characterOverrideFromConfig(deps.config.value.character),
+      locality,
     );
   }
 
@@ -1225,7 +1226,14 @@ export class Brain {
       const abilities = JSON.stringify({
         abilities: this.abilities(),
         character: characterOverride ?? null,
-        leavesMachine: activeLocality?.leavesMachine ?? false,
+        locality: activeLocality
+          ? {
+              leavesMachine: activeLocality.leavesMachine,
+              scope: activeLocality.scope,
+              provider: activeLocality.provider,
+              host: activeLocality.host,
+            }
+          : null,
       });
       if (
         this.instructionsDirty ||

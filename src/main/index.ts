@@ -25,7 +25,7 @@ import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
 import type { NoticeWatch } from "../core/notices.ts";
-import { describeInferenceLocality } from "../core/openaiBackend.ts";
+import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
   configFile,
   dataDir,
@@ -202,7 +202,13 @@ function appState(showNotice: boolean): AppState {
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
     clickThrough,
-    inferenceBackend: describeInferenceLocality(config.value.inference),
+    inferenceBackend:
+      daemon?.getEffectiveInferenceLocality() ??
+      describeEffectiveInferenceLocality({
+        inference: config.value.inference,
+        binding: config.value.routing.bindings["default"] ?? null,
+        providers: config.value.providers,
+      }),
   };
 }
 
@@ -1227,16 +1233,24 @@ async function main(): Promise<void> {
     importModel,
     importModelFile,
     aiReportContext: () => {
-      const loc = describeInferenceLocality(config.value.inference);
+      const loc =
+        daemon?.getEffectiveInferenceLocality() ??
+        describeEffectiveInferenceLocality({
+          inference: config.value.inference,
+          binding: config.value.routing.bindings["default"] ?? null,
+          providers: config.value.providers,
+        });
       const rawBrain = config.value.brain;
       const localBrainLabel =
         rawBrain in BRAIN_MODELS
           ? BRAIN_MODELS[rawBrain as BrainModel["id"]].label
           : (findCatalogEntry(rawBrain)?.model.label ?? safeBrainLabel(rawBrain));
       const brainLabel =
-        config.value.inference.provider === "openai-compatible"
+        loc.provider === "openai-compatible"
           ? `${config.value.inference.model.trim() || "OpenAI-compatible model"} (${loc.scope})`
-          : localBrainLabel;
+          : loc.provider !== "local" && loc.provider !== "local-llama"
+            ? loc.label
+            : localBrainLabel;
       const redaction = collectConfigRedactionLists(config.value, {
         stationUsername: settings.stationUsername(),
       });
