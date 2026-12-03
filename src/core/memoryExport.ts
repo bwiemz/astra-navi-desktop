@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
-import { detectExistingCiphertextSync, EncryptedStore } from "./encryptedStore.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  type KeyringSecretBackend,
+} from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeContext, type EpisodeKind, type EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { describeLearned, inspectMemoryItem } from "./learned.ts";
@@ -21,7 +25,11 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
-import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  withoutSecrets,
+  type LocalSecretBackendProbe,
+} from "./secrets.ts";
 import { HerStore } from "./store.ts";
 import type { MemorySyncBridge } from "./sync/memorySyncBridge.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
@@ -38,6 +46,9 @@ export interface ExportMemoryBundleOptions {
   episodicGraph?: EpisodicGraph;
   exclusionPolicy?: ExclusionPolicy;
   encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   includeInvalidated?: boolean;
 }
 
@@ -48,6 +59,9 @@ export interface ImportMemoryBundleOptions {
   memoryStore?: MemoryStore;
   episodicGraph?: EpisodicGraph;
   encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   exclusionPolicy?: ExclusionPolicy;
   preserveProvenance?: boolean;
 }
@@ -181,11 +195,21 @@ export async function exportMemoryBundle(
   const memPath = join(dataDir, "memory.json");
 
   let resolvedEncryptedStore =
-    options.encryptedStore ?? options.store?.getEncryptedStore() ?? undefined;
+    options.encryptedStore ??
+    options.store?.getEncryptedStore() ??
+    options.memoryStore?.getEncryptedStore() ??
+    undefined;
   if (!resolvedEncryptedStore && detectExistingCiphertextSync(dataDir).length > 0) {
-    resolvedEncryptedStore = new EncryptedStore(resolveDefaultEncryptedStoreOptions({ dataDir }));
-    resolvedEncryptedStore.verifyKeyAccess();
+    resolvedEncryptedStore = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir,
+        keyring: options.keyring,
+        secretBackend: options.secretBackend,
+        passphrase: options.passphrase,
+      }),
+    );
   }
+  resolvedEncryptedStore?.verifyKeyAccess();
 
   let localStore: HerStore | null = null;
   const store =
@@ -584,11 +608,21 @@ export async function importMemoryBundle(
   const memPath = join(dataDir, "memory.json");
 
   let resolvedEncryptedStore =
-    options.encryptedStore ?? options.store?.getEncryptedStore() ?? undefined;
-  if (!resolvedEncryptedStore && detectExistingCiphertextSync(dataDir).length > 0) {
-    resolvedEncryptedStore = new EncryptedStore(resolveDefaultEncryptedStoreOptions({ dataDir }));
-    resolvedEncryptedStore.verifyKeyAccess();
+    options.encryptedStore ??
+    options.store?.getEncryptedStore() ??
+    options.memoryStore?.getEncryptedStore() ??
+    undefined;
+  if (!resolvedEncryptedStore && !options.store && !options.memoryStore) {
+    resolvedEncryptedStore = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir,
+        keyring: options.keyring,
+        secretBackend: options.secretBackend,
+        passphrase: options.passphrase,
+      }),
+    );
   }
+  resolvedEncryptedStore?.verifyKeyAccess();
 
   let localStore: HerStore | null = null;
   const store =

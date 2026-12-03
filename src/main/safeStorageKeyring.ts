@@ -3,15 +3,18 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
+  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import {
   KeyUnavailableError,
   type KeyringSecretBackend,
@@ -101,10 +104,59 @@ function assertNotSymlinkSync(targetPath: string): void {
   }
 }
 
+function assertSafeKeystoreDirSync(dirPath: string): void {
+  const resolved = resolve(dirPath);
+  try {
+    const st = lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink inside Electron keystore: "${resolved}".`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Invalid Electron keystore directory "${resolved}".`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+
+  const stopRoots = new Set<string>([
+    resolve("/"),
+    resolve(tmpdir()),
+    resolve(homedir()),
+    "/tmp",
+    "/var",
+    "/private/tmp",
+    "/private/var",
+  ]);
+  let cur = dirname(resolved);
+  while (cur && !stopRoots.has(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlink inside Electron keystore: "${cur}".`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`Invalid Electron keystore directory "${cur}".`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
+    cur = parent;
+  }
+}
+
 function writePrivateBytesAtomicSync(dirPath: string, targetPath: string, bytes: Buffer): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  assertSafeKeystoreDirSync(dirPath);
+  if (!existsSync(dirPath)) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  }
+  assertSafeKeystoreDirSync(dirPath);
   chmodSync(dirPath, 0o700);
-  assertNotSymlinkSync(dirPath);
   assertNotSymlinkSync(targetPath);
 
   const tmpPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
@@ -153,7 +205,9 @@ export function createElectronSafeStorageKeyring(
 
   return {
     getSecret(keyId: string): Buffer | null {
-      const blobPath = join(resolvedDir, keyBlobFilename(keyId));
+      assertSafeKeystoreDirSync(resolvedDir);
+      const blobName = keyBlobFilename(keyId);
+      const blobPath = join(resolvedDir, blobName);
       let st: ReturnType<typeof lstatSync>;
       try {
         st = lstatSync(blobPath);
@@ -176,6 +230,12 @@ export function createElectronSafeStorageKeyring(
         throw new Error(`Invalid keystore entry "${blobPath}".`);
       }
 
+      const realDir = realpathSync(resolvedDir);
+      const realBlob = realpathSync(blobPath);
+      if (realBlob !== join(realDir, blobName)) {
+        throw new Error(`Refused symlink inside Electron keystore: "${blobPath}".`);
+      }
+
       const usability = isSafeStorageUsable(safeStorage, platform);
       if (!usability.available) {
         throw new KeyUnavailableError({
@@ -187,10 +247,22 @@ export function createElectronSafeStorageKeyring(
 
       let rawEncrypted: Buffer;
       let plainB64: string;
+      const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+      let fd: number | null = null;
       try {
-        rawEncrypted = readFileSync(blobPath);
+        fd = openSync(blobPath, fsConstants.O_RDONLY | noFollow);
+        rawEncrypted = readFileSync(fd);
+        closeSync(fd);
+        fd = null;
         plainB64 = safeStorage.decryptString(rawEncrypted);
       } catch (error) {
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore close error
+          }
+        }
         throw new KeyUnavailableError({
           reason: "keyring_locked",
           dataDir: resolvedDir,
