@@ -6,7 +6,7 @@ import {
   randomBytes,
   scryptSync,
 } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import {
   chmod,
   constants as fsConstants,
@@ -19,6 +19,8 @@ import {
   rm,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
@@ -35,7 +37,177 @@ const SALT_LENGTH = 32;
 const KEY_LENGTH = 32;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const SEALED_FIELD_PREFIX = "enc:v1:";
-const DEFAULT_KEY_FILE = ".memory.key";
+const DEFAULT_KEY_SLOT = "master-key";
+
+export type KeyUnavailableReason =
+  | "keyring_unavailable"
+  | "keyring_locked"
+  | "key_missing_for_existing_ciphertext"
+  | "passphrase_required";
+
+export interface KeyUnavailableErrorOptions {
+  reason: KeyUnavailableReason;
+  dataDir: string;
+  existingCiphertextFiles: readonly string[];
+  recoverySupported?: boolean;
+  message?: string;
+  cause?: unknown;
+}
+
+function buildKeyUnavailableMessage(
+  reason: KeyUnavailableReason,
+  dataDir: string,
+  existingCiphertextFiles: readonly string[],
+): string {
+  const existing =
+    existingCiphertextFiles.length > 0
+      ? ` Existing encrypted data (${existingCiphertextFiles.join(", ")}) in "${dataDir}" was left untouched.`
+      : "";
+  switch (reason) {
+    case "key_missing_for_existing_ciphertext":
+      return `Encryption key is missing from the OS keyring for existing encrypted data in "${dataDir}". Refusing to generate a new key.${existing}`;
+    case "keyring_locked":
+      return `OS keyring is locked or failed to decrypt the master key for "${dataDir}".${existing}`;
+    case "keyring_unavailable":
+      return `No OS keyring or Electron safeStorage backend is available for "${dataDir}".${existing}`;
+    case "passphrase_required":
+      return `An explicit passphrase, key, or OS keyring is required to access encrypted storage in "${dataDir}".${existing}`;
+  }
+}
+
+export class KeyUnavailableError extends Error {
+  readonly code = "KEY_UNAVAILABLE" as const;
+  readonly reason: KeyUnavailableReason;
+  readonly dataDir: string;
+  readonly existingCiphertextFiles: string[];
+  readonly ciphertextDetected: boolean;
+  readonly recoverySupported: boolean;
+
+  constructor(options: KeyUnavailableErrorOptions) {
+    const existing = [...options.existingCiphertextFiles];
+    super(
+      options.message ?? buildKeyUnavailableMessage(options.reason, options.dataDir, existing),
+      options.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = "KeyUnavailableError";
+    this.reason = options.reason;
+    this.dataDir = options.dataDir;
+    this.existingCiphertextFiles = existing;
+    this.ciphertextDetected = existing.length > 0;
+    this.recoverySupported = options.recoverySupported ?? true;
+  }
+}
+
+export interface KeyAvailabilityStatus {
+  available: boolean;
+  reason: KeyUnavailableReason | null;
+  mode: "passphrase" | "raw-key" | "os-keyring" | "unavailable";
+  dataDir: string;
+  existingCiphertextFiles: string[];
+  ciphertextDetected: boolean;
+  recoverySupported: boolean;
+  message: string | null;
+}
+
+const SEALED_SQLITE_CHECKS: readonly { table: string; sql: string }[] = [
+  {
+    table: "turns",
+    sql: "SELECT 1 AS hit FROM turns WHERE said LIKE 'enc:v1:%' OR reply LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "memory_facts",
+    sql: "SELECT 1 AS hit FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "episodes",
+    sql: "SELECT 1 AS hit FROM episodes WHERE summary LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "episode_contexts",
+    sql: "SELECT 1 AS hit FROM episode_contexts WHERE window_title LIKE 'enc:v1:%' OR file_uri LIKE 'enc:v1:%' OR calendar_event LIKE 'enc:v1:%' OR participants_json LIKE 'enc:v1:%' OR transcript_excerpt LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "connector_items",
+    sql: "SELECT 1 AS hit FROM connector_items WHERE source_uri LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR text LIKE 'enc:v1:%' OR tags_json LIKE 'enc:v1:%' OR metadata_json LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "screen_timeline",
+    sql: "SELECT 1 AS hit FROM screen_timeline WHERE app LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' OR path LIKE 'enc:v1:%' LIMIT 1",
+  },
+];
+
+function hasSealedRowsInSqlite(dbPath: string): boolean {
+  let stSize: number;
+  try {
+    stSize = statSync(dbPath).size;
+  } catch {
+    return false;
+  }
+  if (stSize === 0) return false;
+
+  const hasWal = existsSync(`${dbPath}-wal`);
+  const target = hasWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(target, { readOnly: true });
+    const tables = new Set(
+      (
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as { name?: unknown }[]
+      )
+        .map((row) => (typeof row.name === "string" ? row.name : ""))
+        .filter(Boolean),
+    );
+    for (const check of SEALED_SQLITE_CHECKS) {
+      if (!tables.has(check.table)) continue;
+      if (db.prepare(check.sql).get() !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors during read-only probe
+    }
+  }
+}
+
+/**
+ * Scans `dataDir` read-only for existing encrypted artifacts (`memory.enc`, `conversations.enc`,
+ * any `*.enc` envelope files, and `enc:v1:` sealed rows in `her.db`) without mutating files
+ * or creating WAL/SHM sidecars.
+ */
+export function detectExistingCiphertextSync(dataDir: string): string[] {
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return [];
+  const resolvedDir = resolve(dataDir);
+  if (!existsSync(resolvedDir)) return [];
+
+  const found: string[] = [];
+  try {
+    const entries = readdirSync(resolvedDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith(".tmp")) continue;
+      if (entry.name.endsWith(".enc")) {
+        found.push(entry.name);
+      }
+    }
+  } catch {
+    // Non-directory or unreadable; fall through cleanly.
+  }
+
+  const dbPath = join(resolvedDir, "her.db");
+  if (existsSync(dbPath) && hasSealedRowsInSqlite(dbPath)) {
+    found.push("her.db");
+  }
+
+  return found.sort();
+}
 
 export interface EncryptedEnvelope {
   version: 1;
@@ -136,8 +308,8 @@ function validateRelativeName(name: string): string {
 
 /**
  * Authenticated AES-256-GCM at-rest store for Astra Navi memory, conversations,
- * and backups. Supports explicit user passphrases (`scryptSync`) or OS keyring /
- * `0o600` owner-only local key fallback (`hkdfSync` via `resolveLocalSecretBackend`).
+ * and backups. Requires explicit passphrases (`scryptSync`), raw keys, or an active
+ * OS keyring (`hkdfSync`) and fails closed without creating sibling plaintext key files.
  */
 export class EncryptedStore {
   readonly dataDir: string;
@@ -147,6 +319,7 @@ export class EncryptedStore {
   private rawMasterKey: Buffer | null = null;
   private readonly keyFileName: string;
   private readonly keyring?: KeyringSecretBackend;
+  private readonly hasExplicitSecretBackendProbe: boolean;
   private readonly scryptCache = new Map<string, Buffer>();
   private readonly attachedStores = new Set<HerStore>();
   private blindKeyCache: Buffer | null = null;
@@ -172,8 +345,9 @@ export class EncryptedStore {
       this.rawMasterKey = Buffer.from(options.key);
     }
 
-    this.keyFileName = validateRelativeName(options.keyFileName ?? DEFAULT_KEY_FILE);
+    this.keyFileName = validateRelativeName(options.keyFileName ?? DEFAULT_KEY_SLOT);
     this.keyring = options.keyring;
+    this.hasExplicitSecretBackendProbe = options.secretBackend !== undefined;
     this.secretBackendResolution = resolveLocalSecretBackend(
       options.secretBackend ?? {
         platform: process.platform,
@@ -181,6 +355,29 @@ export class EncryptedStore {
         hasSecretService: Boolean(options.keyring),
       },
     );
+  }
+
+  private keyringId(): string {
+    return `astranavi:${this.dataDir}:${this.keyFileName}`;
+  }
+
+  private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
+    if (error instanceof KeyUnavailableError) {
+      return new KeyUnavailableError({
+        reason: error.reason,
+        dataDir: this.dataDir,
+        existingCiphertextFiles,
+        recoverySupported: error.recoverySupported,
+        message: error.message,
+        cause: error,
+      });
+    }
+    return new KeyUnavailableError({
+      reason: "keyring_locked",
+      dataDir: this.dataDir,
+      existingCiphertextFiles,
+      cause: error,
+    });
   }
 
   private ensureKeyMaterial(): { mode: "scrypt" | "hkdf"; secret: string | Buffer } {
@@ -191,39 +388,164 @@ export class EncryptedStore {
       return { mode: "hkdf", secret: this.rawMasterKey };
     }
 
-    const keyringId = `astranavi:${this.dataDir}:${this.keyFileName}`;
-    if (
-      this.secretBackendResolution.backend === "os-keyring" &&
-      this.keyring
-    ) {
-      const existing = this.keyring.getSecret(keyringId);
+    const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
+    if (this.secretBackendResolution.backend === "os-keyring" && this.keyring) {
+      const id = this.keyringId();
+      let existing: Buffer | null;
+      try {
+        existing = this.keyring.getSecret(id);
+      } catch (error) {
+        throw this.wrapKeyringError(error, existingCiphertextFiles);
+      }
+
       if (existing && existing.length === KEY_LENGTH) {
         this.rawMasterKey = Buffer.from(existing);
         return { mode: "hkdf", secret: this.rawMasterKey };
       }
+
+      if (existingCiphertextFiles.length > 0) {
+        throw new KeyUnavailableError({
+          reason: "key_missing_for_existing_ciphertext",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+        });
+      }
+
       const generated = randomBytes(KEY_LENGTH);
-      this.keyring.setSecret(keyringId, generated);
+      try {
+        this.keyring.setSecret(id, generated);
+      } catch (error) {
+        throw this.wrapKeyringError(error, existingCiphertextFiles);
+      }
       this.rawMasterKey = generated;
       return { mode: "hkdf", secret: this.rawMasterKey };
     }
 
-    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
-    const keyPath = join(this.dataDir, this.keyFileName);
-    if (existsSync(keyPath)) {
-      const bytes = readFileSync(keyPath);
-      if (bytes.length !== KEY_LENGTH) {
-        throw new Error(`EncryptedStore key file "${this.keyFileName}" is corrupted.`);
-      }
-      chmodSync(keyPath, 0o600);
-      this.rawMasterKey = bytes;
-      return { mode: "hkdf", secret: this.rawMasterKey };
+    const reason: KeyUnavailableReason =
+      this.hasExplicitSecretBackendProbe || this.keyring !== undefined
+        ? "keyring_unavailable"
+        : existingCiphertextFiles.length > 0
+          ? "key_missing_for_existing_ciphertext"
+          : "passphrase_required";
+    throw new KeyUnavailableError({
+      reason,
+      dataDir: this.dataDir,
+      existingCiphertextFiles,
+    });
+  }
+
+  /**
+   * Probes key availability without creating sibling key files or overwriting
+   * keys when ciphertext already exists. Throws `KeyUnavailableError` on failure.
+   */
+  verifyKeyAccess(): KeyAvailabilityStatus {
+    this.ensureKeyMaterial();
+    return this.getKeyStatus();
+  }
+
+  /** Non-throwing inspection of key material availability and existing ciphertext. */
+  getKeyStatus(): KeyAvailabilityStatus {
+    const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
+    const ciphertextDetected = existingCiphertextFiles.length > 0;
+
+    if (this.passphrase !== null) {
+      return {
+        available: true,
+        reason: null,
+        mode: "passphrase",
+        dataDir: this.dataDir,
+        existingCiphertextFiles,
+        ciphertextDetected,
+        recoverySupported: true,
+        message: null,
+      };
     }
 
-    const generated = randomBytes(KEY_LENGTH);
-    writeFileSync(keyPath, generated, { mode: 0o600, flag: "wx" });
-    chmodSync(keyPath, 0o600);
-    this.rawMasterKey = generated;
-    return { mode: "hkdf", secret: this.rawMasterKey };
+    if (this.rawMasterKey !== null) {
+      return {
+        available: true,
+        reason: null,
+        mode:
+          this.keyring && this.secretBackendResolution.backend === "os-keyring"
+            ? "os-keyring"
+            : "raw-key",
+        dataDir: this.dataDir,
+        existingCiphertextFiles,
+        ciphertextDetected,
+        recoverySupported: true,
+        message: null,
+      };
+    }
+
+    if (this.secretBackendResolution.backend === "os-keyring" && this.keyring) {
+      try {
+        const existing = this.keyring.getSecret(this.keyringId());
+        if (existing && existing.length === KEY_LENGTH) {
+          return {
+            available: true,
+            reason: null,
+            mode: "os-keyring",
+            dataDir: this.dataDir,
+            existingCiphertextFiles,
+            ciphertextDetected,
+            recoverySupported: true,
+            message: null,
+          };
+        }
+        if (ciphertextDetected) {
+          const reason: KeyUnavailableReason = "key_missing_for_existing_ciphertext";
+          return {
+            available: false,
+            reason,
+            mode: "unavailable",
+            dataDir: this.dataDir,
+            existingCiphertextFiles,
+            ciphertextDetected,
+            recoverySupported: true,
+            message: buildKeyUnavailableMessage(reason, this.dataDir, existingCiphertextFiles),
+          };
+        }
+        return {
+          available: true,
+          reason: null,
+          mode: "os-keyring",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          ciphertextDetected: false,
+          recoverySupported: true,
+          message: null,
+        };
+      } catch (error) {
+        const wrapped = this.wrapKeyringError(error, existingCiphertextFiles);
+        return {
+          available: false,
+          reason: wrapped.reason,
+          mode: "unavailable",
+          dataDir: this.dataDir,
+          existingCiphertextFiles,
+          ciphertextDetected,
+          recoverySupported: wrapped.recoverySupported,
+          message: wrapped.message,
+        };
+      }
+    }
+
+    const reason: KeyUnavailableReason =
+      this.hasExplicitSecretBackendProbe || this.keyring !== undefined
+        ? "keyring_unavailable"
+        : ciphertextDetected
+          ? "key_missing_for_existing_ciphertext"
+          : "passphrase_required";
+    return {
+      available: false,
+      reason,
+      mode: "unavailable",
+      dataDir: this.dataDir,
+      existingCiphertextFiles,
+      ciphertextDetected,
+      recoverySupported: true,
+      message: buildKeyUnavailableMessage(reason, this.dataDir, existingCiphertextFiles),
+    };
   }
 
   private deriveEnvelopeKey(
@@ -234,7 +556,9 @@ export class EncryptedStore {
     const material = this.ensureKeyMaterial();
     if (kdf === "scrypt") {
       if (material.mode !== "scrypt" || typeof material.secret !== "string") {
-        throw new Error("Encrypted payload requires a passphrase, but store is using key-file mode.");
+        throw new Error(
+          "Encrypted payload requires a passphrase, but store is using keyring/raw-key mode.",
+        );
       }
       const cacheKey = `${salt.toString("hex")}:${material.secret}`;
       let master = this.scryptCache.get(cacheKey);
@@ -443,6 +767,8 @@ export class EncryptedStore {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
 
+    this.ensureKeyMaterial();
+
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     const entries = await readdir(this.dataDir, { withFileTypes: true });
     const pending: { name: string; targetPath: string; plaintext: Buffer }[] = [];
@@ -450,7 +776,7 @@ export class EncryptedStore {
 
     for (const entry of entries) {
       if (!entry.isFile()) continue;
-      if (entry.name === this.keyFileName || entry.name.endsWith(".tmp")) continue;
+      if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(this.dataDir, entry.name);
       let raw: string;
       try {
@@ -686,20 +1012,26 @@ export class EncryptedStore {
       }
 
       // Switch active key material ONLY after all existing files and SQLite rows verified cleanly.
-      this.scryptCache.clear();
-      this.blindKeyCache = null;
-      this.fieldSalt = null;
-      if (typeof newKeyOrPassphrase === "string") {
+      if (typeof newKeyOrPassphrase !== "string") {
+        const nextKey = Buffer.from(newKeyOrPassphrase);
+        if (this.keyring && this.secretBackendResolution.backend === "os-keyring") {
+          try {
+            this.keyring.setSecret(this.keyringId(), nextKey);
+          } catch (error) {
+            throw this.wrapKeyringError(error, detectExistingCiphertextSync(this.dataDir));
+          }
+        }
+        this.scryptCache.clear();
+        this.blindKeyCache = null;
+        this.fieldSalt = null;
+        this.passphrase = null;
+        this.rawMasterKey = nextKey;
+      } else {
+        this.scryptCache.clear();
+        this.blindKeyCache = null;
+        this.fieldSalt = null;
         this.passphrase = newKeyOrPassphrase;
         this.rawMasterKey = null;
-      } else {
-        this.passphrase = null;
-        this.rawMasterKey = Buffer.from(newKeyOrPassphrase);
-        if (this.secretBackendResolution.backend === "owner-file-0600") {
-          await this.writeAtomicPrivate(join(this.dataDir, this.keyFileName), this.rawMasterKey);
-        } else if (this.keyring) {
-          this.keyring.setSecret(`astranavi:${this.dataDir}:${this.keyFileName}`, this.rawMasterKey);
-        }
       }
 
       for (const snap of storeSnapshots) {

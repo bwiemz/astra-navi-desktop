@@ -243,6 +243,7 @@ export class HerStore {
   constructor(file: string, options: HerStoreOptions = {}) {
     this.filePath = file;
     this.encryptedStoreRef = options.encryptedStore ?? null;
+    this.encryptedStoreRef?.verifyKeyAccess();
     const onDisk = file !== ":memory:";
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });

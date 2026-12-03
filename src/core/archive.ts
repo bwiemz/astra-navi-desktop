@@ -184,6 +184,9 @@ export class ConversationArchive {
   async load(): Promise<void> {
     if (this.store) {
       const store = this.store;
+      if (this.encryptedStore) {
+        this.encryptedStore.verifyKeyAccess();
+      }
       if (!store.isOpen || store.wasBroughtOver("conversations.jsonl")) return;
       let raw: string | null = null;
       try {
@@ -206,6 +209,7 @@ export class ConversationArchive {
     }
 
     if (this.encryptedStore) {
+      this.encryptedStore.verifyKeyAccess();
       const encName = this.encryptedEntryName();
       try {
         const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
@@ -215,8 +219,7 @@ export class ConversationArchive {
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          console.warn("[archive] could not read encrypted conversations:", error);
-          return;
+          throw error;
         }
       }
       // Migrate legacy plaintext conversations.jsonl to encrypted conversations.enc
@@ -484,7 +487,8 @@ export class ConversationArchive {
     const body = this.turns.map((turn) => JSON.stringify(this.pack(turn))).join("\n");
     const enc = this.encryptedStore;
     const encName = this.encryptedEntryName();
-    this.writeChain = this.writeChain
+    const nextWrite = this.writeChain
+      .catch(() => undefined)
       .then(async () => {
         if (enc) {
           await enc.writeEncrypted(encName, body ? `${body}\n` : "");
@@ -500,11 +504,13 @@ export class ConversationArchive {
           await rm(tmp, { force: true }).catch(() => undefined);
           throw error;
         }
-      })
-      .catch((error: unknown) =>
-        console.warn("[archive] could not tidy past conversations:", error),
-      );
-    return this.writeChain;
+      });
+    this.writeChain = nextWrite.catch((error: unknown) => {
+      if (!enc) {
+        console.warn("[archive] could not tidy past conversations:", error);
+      }
+    });
+    return enc ? nextWrite : this.writeChain;
   }
 }
 

@@ -807,6 +807,7 @@ export class MemoryStore {
 
   async load(): Promise<void> {
     if (this.encryptedStore) {
+      this.encryptedStore.verifyKeyAccess();
       const encName = this.encryptedEntryName();
       try {
         const rawBuf = await this.encryptedStore.readEncrypted(encName);

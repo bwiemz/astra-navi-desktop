@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
-import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  KeyUnavailableError,
+} from "../src/core/encryptedStore.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import {
@@ -122,19 +126,27 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     expect(files.some((f) => f.endsWith(".tmp"))).toBe(false);
   });
 
-  it("supports OS keyring callback and 0o600 key-file fallback without explicit passphrase", async () => {
-    const dirFileMode = await makeTempDir("astra-keyfile-");
-    const encFile = new EncryptedStore({
-      dataDir: dirFileMode,
+  it("refuses sibling .memory.key default and fails closed with KeyUnavailableError when keyring is unavailable", async () => {
+    const dirNoKeyring = await makeTempDir("astra-nokeyring-");
+    const encUnavailable = new EncryptedStore({
+      dataDir: dirNoKeyring,
       secretBackend: { platform: "linux", safeStorageAvailable: false, hasSecretService: false },
     });
-    expect(encFile.secretBackendResolution.backend).toBe("owner-file-0600");
-    expect(encFile.secretBackendResolution.degraded).toBe(true);
-    await encFile.writeEncrypted("state.enc", "keyfile-secret-alpha");
-    expect((await encFile.readEncrypted("state.enc")).toString("utf8")).toBe(
-      "keyfile-secret-alpha",
-    );
-    expect(statSync(join(dirFileMode, ".memory.key")).mode & 0o777).toBe(0o600);
+    expect(encUnavailable.secretBackendResolution.backend).toBe("owner-file-0600");
+    expect(encUnavailable.secretBackendResolution.degraded).toBe(true);
+    expect(() => encUnavailable.verifyKeyAccess()).toThrow(KeyUnavailableError);
+    await expect(encUnavailable.writeEncrypted("state.enc", "secret")).rejects.toMatchObject({
+      code: "KEY_UNAVAILABLE",
+      reason: "keyring_unavailable",
+      ciphertextDetected: false,
+      recoverySupported: true,
+    });
+    expect(existsSync(join(dirNoKeyring, ".memory.key"))).toBe(false);
+    expect(existsSync(join(dirNoKeyring, "state.enc"))).toBe(false);
+
+    const encNoCreds = new EncryptedStore({ dataDir: dirNoKeyring });
+    expect(() => encNoCreds.verifyKeyAccess()).toThrow(KeyUnavailableError);
+    expect(existsSync(join(dirNoKeyring, ".memory.key"))).toBe(false);
 
     const keyringMap = new Map<string, Buffer>();
     const dirKeyring = await makeTempDir("astra-keyring-");
@@ -149,12 +161,128 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       },
     });
     expect(encRing.secretBackendResolution.backend).toBe("os-keyring");
+    expect(encRing.verifyKeyAccess().available).toBe(true);
     await encRing.writeEncrypted("state.enc", "keyring-secret-beta");
     expect(keyringMap.size).toBe(1);
     expect(existsSync(join(dirKeyring, ".memory.key"))).toBe(false);
     expect((await encRing.readEncrypted("state.enc")).toString("utf8")).toBe(
       "keyring-secret-beta",
     );
+  });
+
+  it("never generates or overwrites a key when existing ciphertext is present (memory.enc, conversations.enc, sealed her.db) and fails closed in ConversationArchive.load()", async () => {
+    const dir = await makeTempDir("astra-existing-cipher-");
+    const keyringMap = new Map<string, Buffer>();
+    const makeRingStore = (locked = false) =>
+      new EncryptedStore({
+        dataDir: dir,
+        secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+        keyring: {
+          getSecret: (id) => {
+            if (locked) throw new Error("Secret Service collection locked");
+            return keyringMap.get(id) ?? null;
+          },
+          setSecret: (id, sec) => {
+            if (locked) throw new Error("Secret Service collection locked");
+            keyringMap.set(id, Buffer.from(sec));
+          },
+        },
+      });
+
+    // Seed memory.enc, conversations.enc, and sealed her.db
+    const initial = makeRingStore(false);
+    const db = new HerStore(join(dir, "her.db"), { encryptedStore: initial });
+    const mem = new MemoryStore(join(dir, "memory.json"), db, { encryptedStore: initial });
+    await mem.load();
+    await mem.save({ kind: "fact", text: "Vault key must never be overwritten" });
+    const ep = new EpisodicGraph(db);
+    ep.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "test",
+      activeApp: "editor",
+      mode: "coding",
+      summary: "Sealed episode summary",
+    });
+    db.settle();
+    db.close();
+
+    const fileArchive = new ConversationArchive(join(dir, "conversations.jsonl"), makeStubEmbedder(), 50, undefined, {
+      encryptedStore: initial,
+    });
+    await fileArchive.load();
+    await fileArchive.add({
+      at: "2026-12-01T12:00:00.000Z",
+      said: "Keep my conversation encrypted",
+      reply: "Stored inside conversations.enc",
+      outside: false,
+    });
+
+    const detected = detectExistingCiphertextSync(dir);
+    expect(detected).toEqual(["conversations.enc", "her.db", "memory.enc"]);
+    // Probing her.db read-only must not create WAL/SHM if none existed after close()
+    const diskEntries = await readdir(dir);
+    expect(diskEntries).not.toContain("her.db-wal");
+    expect(diskEntries).not.toContain("her.db-shm");
+
+    // Simulate keyring wiped/missing key -> must NOT generate a new key or call setSecret
+    keyringMap.clear();
+    let setSecretCalls = 0;
+    const missingKeyEnc = new EncryptedStore({
+      dataDir: dir,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      keyring: {
+        getSecret: () => null,
+        setSecret: () => {
+          setSecretCalls += 1;
+        },
+      },
+    });
+    const statusMissing = missingKeyEnc.getKeyStatus();
+    expect(statusMissing.available).toBe(false);
+    expect(statusMissing.reason).toBe("key_missing_for_existing_ciphertext");
+    expect(statusMissing.existingCiphertextFiles).toEqual(["conversations.enc", "her.db", "memory.enc"]);
+
+    expect(() => missingKeyEnc.verifyKeyAccess()).toThrow(KeyUnavailableError);
+    expect(setSecretCalls).toBe(0);
+    expect(existsSync(join(dir, ".memory.key"))).toBe(false);
+
+    // HerStore, MemoryStore, and ConversationArchive must fail closed instead of opening/overwriting
+    expect(() => new HerStore(join(dir, "her.db"), { encryptedStore: missingKeyEnc })).toThrow(
+      KeyUnavailableError,
+    );
+    const closedMem = new MemoryStore(join(dir, "memory.json"), undefined, {
+      encryptedStore: missingKeyEnc,
+    });
+    await expect(closedMem.load()).rejects.toThrow(KeyUnavailableError);
+    const closedArchive = new ConversationArchive(
+      join(dir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: missingKeyEnc },
+    );
+    await expect(closedArchive.load()).rejects.toThrow(KeyUnavailableError);
+    expect(setSecretCalls).toBe(0);
+
+    // Locked keyring throws KeyUnavailableError("keyring_locked")
+    const lockedEnc = makeRingStore(true);
+    expect(lockedEnc.getKeyStatus().reason).toBe("keyring_locked");
+    await expect(lockedEnc.readEncrypted("memory.enc")).rejects.toMatchObject({
+      code: "KEY_UNAVAILABLE",
+      reason: "keyring_locked",
+      ciphertextDetected: true,
+    });
+
+    // Wrong passphrase on ConversationArchive file-only mode must also throw instead of swallowing
+    const wrongArchiveEnc = new EncryptedStore({ dataDir: dir, passphrase: "wrong-archive-pass" });
+    const wrongArchive = new ConversationArchive(
+      join(dir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: wrongArchiveEnc },
+    );
+    await expect(wrongArchive.load()).rejects.toThrow();
   });
 
   it("migrates MemoryStore, ConversationArchive, and HerStore to encrypted storage preserving search & LAYOUT_VERSION 5", async () => {
