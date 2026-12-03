@@ -242,34 +242,17 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures M4–M5 unimplemented capabilities remain marked planned/downgraded while M2–M3 are verified", () => {
+  it("ensures M5 unimplemented capabilities remain marked planned (M5) while M2–M4 are verified and zero planned (M4) rows remain", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
+
+    expect(rows.filter((r) => r.status === "planned (M4)")).toEqual([]);
 
     const requiredNonVerifiedBuckets: Array<{
       label: string;
       expectedStatus: string;
       matcher: (row: ClaimRow) => boolean;
     }> = [
-      {
-        label: "M4 Linux-only bwrap decoupled signed plugins",
-        expectedStatus: "planned (M4)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/pluginSandbox.ts") &&
-          r.summary.includes("Linux `bwrap`"),
-      },
-      {
-        label: "M4 WorkflowRunner preCheck gating, ReDoS & dryRun isolatedOnly",
-        expectedStatus: "planned (M4)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/workflowRunner.ts") &&
-          r.summary.includes("preCheck"),
-      },
-      {
-        label: "M4 AgentQueueManager real job execution",
-        expectedStatus: "planned (M4)",
-        matcher: (r) => r.codeLocations.includes("src/core/agentQueue.ts"),
-      },
       {
         label: "M5 MemoryConnectorManager opt-in daemon wiring",
         expectedStatus: "planned (M5)",
@@ -309,7 +292,7 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures every M1 F01–F08b, M2 F10–F12, and M3 F13–F15 fix has a verified claim in docs/CLAIMS.md", () => {
+  it("ensures every M1 F01–F08b, M2 F10–F12, M3 F13–F15, and M4 F16–F17 fix has a verified claim in docs/CLAIMS.md", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
@@ -334,6 +317,19 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       { label: "F14b outbound McpServer hardening", testFile: "tests/mcpServer.test.ts" },
       { label: "F14c WyomingBridgeServer auth, caps & rate limits", testFile: "tests/wyomingSecurity.test.ts" },
       { label: "F14d A2aTransport mTLS, HTTPS-only, bearer & nonces", testFile: "tests/a2aTransportSecurity.test.ts" },
+      { label: "F16a decoupled plugin build & Wyoming preservation", testFile: "tests/pluginBuildAndDecoupling.test.ts" },
+      { label: "F16b release Ed25519 signing & bundled verification", testFile: "tests/pluginSigning.test.ts" },
+      { label: "F16b default-off per-plugin approval wiring", testFile: "tests/pluginApprovalWiring.test.ts" },
+      { label: "F16c Linux-only fail-closed bwrap PluginSandbox", testFile: "tests/pluginSandbox.test.ts" },
+      { label: "F16d Workbench Wave 2 UI & signedPlugins sync", testFile: "tests/wave2Workbench.test.ts" },
+      { label: "F17a real WorkflowRunner & AgentQueueManager wiring", testFile: "tests/workflowQueueWiring.test.ts" },
+      { label: "F17a daemon workspace-workflow IPC & AgentQueueManager", testFile: "tests/agentQueue.test.ts" },
+      { label: "F17a/F17f Mission Control M4 IPC & panels", testFile: "tests/missionControlM4.test.ts" },
+      { label: "F17a CLI workflow & queue commands", testFile: "tests/cliDaemon.test.ts" },
+      { label: "F17b dryRunShellPipeline isolatedOnly: true fail-closed", testFile: "tests/dryRun.test.ts" },
+      { label: "F17c/F17d/F17e workflow import, preCheck approval & ReDoS", testFile: "tests/workflows.test.ts" },
+      { label: "F17e compileSafeRegex ReDoS defense", testFile: "tests/safeRegex.test.ts" },
+      { label: "F17e CompiledSkillStore ReDoS defense", testFile: "tests/skillCompiler.test.ts" },
     ];
 
     for (const check of requiredVerifiedChecks) {
