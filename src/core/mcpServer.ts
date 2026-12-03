@@ -1043,6 +1043,19 @@ export class McpServer {
     }
 
     if (method === "tools/list") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in tools/list.",
+            },
+          },
+        };
+      }
       if (sessionId !== undefined) {
         const session = this.sessionAuth.get(sessionId);
         if (!session) {

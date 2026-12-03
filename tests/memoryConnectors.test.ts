@@ -426,4 +426,99 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
     expect(validateLocalSourcePath(internalLink, { workspaceDir }).ok).toBe(true);
     expect(validateLocalSourcePath(outsideSecret, { workspaceDir }).ok).toBe(true);
   });
+
+  it("rejects directory symlinks escaping workspaceDir (relative, absolute, symlinked workspace parent, and via MemoryConnectorManager + FilesConnector) while keeping outside regular files allowed", async () => {
+    const root = await makeTempDir("astra-conn-dir-symlink-");
+    const realParent = join(root, "real-parent");
+    const symParent = join(root, "sym-parent");
+    const realWorkspace = join(realParent, "ws");
+    const symWorkspace = join(symParent, "ws");
+    const outsideDir = join(root, "outside");
+    await mkdir(realWorkspace, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await symlink(realParent, symParent);
+
+    const insideNote = join(realWorkspace, "note.txt");
+    const outsideSecret = join(outsideDir, "secret.txt");
+    await writeFile(insideNote, "Inside workspace regular note.", "utf8");
+    await writeFile(outsideSecret, "OUTSIDE_DIR_SYMLINK_SECRET_9988", "utf8");
+
+    const dirLink = join(realWorkspace, "subdir_link");
+    await symlink(outsideDir, dirLink);
+
+    // 1. Directory symlink escape rejected via relative and absolute paths
+    const relEscape = validateLocalSourcePath("subdir_link/secret.txt", { workspaceDir: realWorkspace });
+    expect(relEscape.ok).toBe(false);
+    if (!relEscape.ok) {
+      expect(relEscape.reason).toMatch(/escapes workspaceDir/i);
+    }
+
+    const absEscape = validateLocalSourcePath(join(realWorkspace, "subdir_link", "secret.txt"), {
+      workspaceDir: realWorkspace,
+    });
+    expect(absEscape.ok).toBe(false);
+    if (!absEscape.ok) {
+      expect(absEscape.reason).toMatch(/escapes workspaceDir/i);
+    }
+
+    // 2. Symlinked workspaceDir parent: legitimate internal file allowed, directory-symlink escape rejected
+    expect(validateLocalSourcePath(join(symWorkspace, "note.txt"), { workspaceDir: symWorkspace }).ok).toBe(
+      true,
+    );
+    expect(validateLocalSourcePath("note.txt", { workspaceDir: symWorkspace }).ok).toBe(true);
+    const symParentEscape = validateLocalSourcePath(join(symWorkspace, "subdir_link", "secret.txt"), {
+      workspaceDir: symWorkspace,
+    });
+    expect(symParentEscape.ok).toBe(false);
+    if (!symParentEscape.ok) {
+      expect(symParentEscape.reason).toMatch(/escapes workspaceDir/i);
+    }
+    const symParentRelEscape = validateLocalSourcePath("subdir_link/secret.txt", {
+      workspaceDir: symWorkspace,
+    });
+    expect(symParentRelEscape.ok).toBe(false);
+
+    // 3. approvedRoots with symlinked parent allows internal file and rejects directory-symlink escape
+    expect(
+      validateLocalSourcePath(join(symWorkspace, "note.txt"), {
+        workspaceDir: symWorkspace,
+        approvedRoots: [symWorkspace],
+      }).ok,
+    ).toBe(true);
+    const approvedRootEscape = validateLocalSourcePath(join(symWorkspace, "subdir_link", "secret.txt"), {
+      workspaceDir: symWorkspace,
+      approvedRoots: [symWorkspace],
+    });
+    expect(approvedRootEscape.ok).toBe(false);
+
+    // 4. Regular non-symlink file outside workspaceDir remains allowed when approvedRoots is omitted
+    expect(validateLocalSourcePath(outsideSecret, { workspaceDir: symWorkspace }).ok).toBe(true);
+
+    // 5. End-to-end MemoryConnectorManager + FilesConnector blocks directory-symlink escape
+    const dataDir = join(root, "data");
+    const store = new HerStore(join(dataDir, "her.db"));
+    const memory = new MemoryStore(join(dataDir, "memory.json"), store);
+    await memory.load();
+    const manager = new MemoryConnectorManager({
+      dataDir,
+      memoryStore: memory,
+      store,
+      workspaceDir: symWorkspace,
+      connectors: [
+        new FilesConnector({
+          sources: [
+            "subdir_link/secret.txt",
+            join(symWorkspace, "subdir_link", "secret.txt"),
+            join(realWorkspace, "subdir_link", "secret.txt"),
+          ],
+        }),
+      ],
+    });
+    const res = await manager.ingestAll();
+    expect(res.ingested).toBe(0);
+    expect(res.skipped).toBe(3);
+    expect(res.errors.every((e) => /escapes workspaceDir/i.test(e))).toBe(true);
+    expect(JSON.stringify(memory.allHistory())).not.toContain("OUTSIDE_DIR_SYMLINK_SECRET_9988");
+    store.close();
+  });
 });

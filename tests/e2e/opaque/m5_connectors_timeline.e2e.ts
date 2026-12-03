@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { lstat, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
@@ -951,8 +951,29 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     await symlink(outsideEmail, symlinkEmail);
     await symlink(outsideTxt, symlinkTxt);
 
+    const outsideSubdir = join(env.tmpDir, "outside-subdir");
+    await mkdir(outsideSubdir, { recursive: true });
+    const outsideDirTxt = join(outsideSubdir, "dir-secret.txt");
+    const outsideDirEmail = join(outsideSubdir, "dir-secret.eml");
+    await writeFile(outsideDirTxt, "OUTSIDE_DIR_SYMLINK_FILE_LEAK_7743\n", "utf8");
+    await writeFile(
+      outsideDirEmail,
+      [
+        "From: secret@outside.example",
+        "To: user@local.example",
+        "Subject: Outside Dir Secret",
+        "Date: Tue, 02 Dec 2026 10:00:00 GMT",
+        "",
+        "OUTSIDE_DIR_SYMLINK_EMAIL_LEAK_7744",
+      ].join("\n"),
+      "utf8",
+    );
+    const subdirLink = join(env.workspaceDir, "subdir-link");
+    await symlink(outsideSubdir, subdirLink);
+
     const symlinkInfo = await lstat(symlinkEmail);
     expect(symlinkInfo.isSymbolicLink()).toBe(true);
+    expect((await lstat(subdirLink)).isSymbolicLink()).toBe(true);
 
     const badBrowserJson = join(env.workspaceDir, "bad-urls.json");
     await writeFile(
@@ -980,6 +1001,7 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
         new EmailConnector({
           sources: [
             symlinkEmail,
+            "subdir-link/dir-secret.eml",
             "../outside-secret.eml",
             "file://../../etc/passwd",
             "%2e%2e/outside-secret.eml",
@@ -989,7 +1011,11 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
           sources: ["%2e%2e/chat.jsonl", "file:///etc/shadow"],
         }),
         new FilesConnector({
-          sources: [symlinkTxt, join(env.workspaceDir, "%2e%2e", "outside-secret.txt")],
+          sources: [
+            symlinkTxt,
+            join(env.workspaceDir, "subdir-link", "dir-secret.txt"),
+            join(env.workspaceDir, "%2e%2e", "outside-secret.txt"),
+          ],
         }),
         new BrowserHistoryConnector({
           sources: [badBrowserJson],
@@ -999,7 +1025,7 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
 
     const res = await manager.ingestAll();
     expect(res.ingested).toBe(0);
-    expect(res.skipped).toBeGreaterThanOrEqual(8);
+    expect(res.skipped).toBeGreaterThanOrEqual(10);
 
     const allStoredText = memStore
       .allHistory()
@@ -1007,5 +1033,7 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
       .join("\n");
     expect(allStoredText).not.toContain("OUTSIDE_SYMLINK_LEAK_7741");
     expect(allStoredText).not.toContain("OUTSIDE_SYMLINK_FILE_LEAK_7742");
+    expect(allStoredText).not.toContain("OUTSIDE_DIR_SYMLINK_FILE_LEAK_7743");
+    expect(allStoredText).not.toContain("OUTSIDE_DIR_SYMLINK_EMAIL_LEAK_7744");
   });
 });

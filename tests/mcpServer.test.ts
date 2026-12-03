@@ -626,6 +626,16 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     });
     expect(httpResListSpoof.error?.code).toBe(-32602);
 
+    const httpToolsListSpoof = await postRpc(6, "tools/list", {
+      taskId: "victim-task",
+    });
+    expect(httpToolsListSpoof.error?.code).toBe(-32602);
+
+    const httpToolsListMetaSpoof = await postRpc(7, "tools/list", {
+      _meta: { taskId: "victim-task" },
+    });
+    expect(httpToolsListMetaSpoof.error?.code).toBe(-32602);
+
     // Stdio transport must also reject spoofed taskId in tools/call & resources/read
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -674,6 +684,9 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     sendStdio(14, "resources/list", {
       taskId: "victim-task",
     });
+    sendStdio(15, "tools/list", {
+      taskId: "victim-task",
+    });
 
     await new Promise((r) => setTimeout(r, 60));
     stdin.end();
@@ -684,6 +697,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect((byId.get(12)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
     expect((byId.get(13)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
     expect((byId.get(14)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(15)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
     expect(grants.get(victimGrant.grantId)?.remainingInvocations).toBe(10);
   });
 
