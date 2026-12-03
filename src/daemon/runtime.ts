@@ -779,7 +779,6 @@ export class AstraDaemon {
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
-    await this.config.load();
 
     const encryptedStore =
       this.options.encryptedStore ??
@@ -793,6 +792,8 @@ export class AstraDaemon {
       );
     encryptedStore.verifyKeyAccess();
     this.encryptedStore = encryptedStore;
+
+    await this.config.load();
 
     this.startupGuard = new StartupGuard(this.dataPath, 2);
     this.safeModeBoot = await this.startupGuard.recordBootStart();

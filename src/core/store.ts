@@ -1,7 +1,8 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { detectExistingCiphertextSync, EncryptedStore } from "./encryptedStore.ts";
+import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -242,9 +243,19 @@ export class HerStore {
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
     this.filePath = file;
-    this.encryptedStoreRef = options.encryptedStore ?? null;
-    this.encryptedStoreRef?.verifyKeyAccess();
     const onDisk = file !== ":memory:";
+    let resolvedEncryptedStore = options.encryptedStore ?? null;
+    if (
+      !resolvedEncryptedStore &&
+      onDisk &&
+      detectExistingCiphertextSync(dirname(file)).length > 0
+    ) {
+      resolvedEncryptedStore = new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(file) }),
+      );
+    }
+    this.encryptedStoreRef = resolvedEncryptedStore;
+    this.encryptedStoreRef?.verifyKeyAccess();
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }

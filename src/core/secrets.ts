@@ -455,32 +455,10 @@ export function resolveDefaultEncryptedStoreOptions(
       safeStorageAvailable: true,
       hasSecretService: true,
     };
-    if (resolveLocalSecretBackend(probe).backend === "os-keyring") {
-      return {
-        dataDir: options.dataDir,
-        keyring: options.keyring,
-        secretBackend: probe,
-      };
-    }
-    if (validEnvPassphrase) {
-      return {
-        dataDir: options.dataDir,
-        passphrase: validEnvPassphrase,
-        secretBackend: probe,
-      };
-    }
     return {
       dataDir: options.dataDir,
       keyring: options.keyring,
       secretBackend: probe,
-    };
-  }
-
-  if (validEnvPassphrase) {
-    return {
-      dataDir: options.dataDir,
-      passphrase: validEnvPassphrase,
-      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
     };
   }
 
@@ -491,6 +469,14 @@ export function resolveDefaultEncryptedStoreOptions(
     return {
       dataDir: options.dataDir,
       secretBackend: options.secretBackend,
+    };
+  }
+
+  if (validEnvPassphrase) {
+    return {
+      dataDir: options.dataDir,
+      passphrase: validEnvPassphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
     };
   }
 

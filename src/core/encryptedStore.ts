@@ -6,7 +6,7 @@ import {
   randomBytes,
   scryptSync,
 } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
   constants as fsConstants,
@@ -136,6 +136,116 @@ const SEALED_SQLITE_CHECKS: readonly { table: string; sql: string }[] = [
   },
 ];
 
+function isBase64Byte(b: number): boolean {
+  return (
+    (b >= 0x41 && b <= 0x5a) || // A-Z
+    (b >= 0x61 && b <= 0x7a) || // a-z
+    (b >= 0x30 && b <= 0x39) || // 0-9
+    b === 0x2b || // +
+    b === 0x2f || // /
+    b === 0x3d // =
+  );
+}
+
+function extractSealedEnvelopesFromWal(
+  walPath: string,
+): { rawJson: string; context?: string }[] {
+  let buf: Buffer;
+  try {
+    if (statSync(walPath).size === 0) return [];
+    buf = readFileSync(walPath);
+  } catch {
+    return [];
+  }
+
+  const prefix = Buffer.from(SEALED_FIELD_PREFIX, "utf8");
+  const found: { rawJson: string; context?: string }[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < buf.length) {
+    const idx = buf.indexOf(prefix, searchFrom);
+    if (idx === -1) break;
+    const start = idx + prefix.length;
+    searchFrom = start;
+
+    let pos = start;
+    let decoded = "";
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedAt = -1;
+    let invalid = false;
+    const maxEnd = Math.min(buf.length, start + 64 * 1024);
+
+    while (pos + 4 <= maxEnd) {
+      const b0 = buf[pos] ?? -1;
+      const b1 = buf[pos + 1] ?? -1;
+      const b2 = buf[pos + 2] ?? -1;
+      const b3 = buf[pos + 3] ?? -1;
+      if (!isBase64Byte(b0) || !isBase64Byte(b1) || !isBase64Byte(b2) || !isBase64Byte(b3)) {
+        break;
+      }
+      const chunkStr = buf.subarray(pos, pos + 4).toString("ascii");
+      const chunkText = Buffer.from(chunkStr, "base64").toString("utf8");
+      if (pos === start && !chunkText.startsWith("{")) {
+        invalid = true;
+        break;
+      }
+      const baseLen = decoded.length;
+      decoded += chunkText;
+
+      for (let i = 0; i < chunkText.length; i += 1) {
+        const ch = chunkText[i] ?? "";
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (inString) {
+          if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            closedAt = baseLen + i + 1;
+            break;
+          }
+          if (depth < 0) {
+            invalid = true;
+            break;
+          }
+        }
+      }
+
+      pos += 4;
+      if (invalid || closedAt !== -1 || chunkStr.includes("=")) {
+        break;
+      }
+    }
+
+    if (!invalid && closedAt !== -1) {
+      const rawJson = decoded.slice(0, closedAt);
+      try {
+        const env = parseEnvelope(rawJson);
+        found.push({ rawJson, ...(env.context ? { context: env.context } : {}) });
+        searchFrom = pos;
+      } catch {
+        // Not a valid sealed envelope; keep scanning.
+      }
+    }
+  }
+
+  return found;
+}
+
 function hasSealedRowsInSqlite(dbPath: string): boolean {
   let stSize: number;
   try {
@@ -143,38 +253,51 @@ function hasSealedRowsInSqlite(dbPath: string): boolean {
   } catch {
     return false;
   }
-  if (stSize === 0) return false;
-
-  const hasWal = existsSync(`${dbPath}-wal`);
-  const target = hasWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
-  let db: DatabaseSync | null = null;
+  const walPath = `${dbPath}-wal`;
+  let walSize: number;
   try {
-    db = new DatabaseSync(target, { readOnly: true });
-    const tables = new Set(
-      (
-        db
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all() as { name?: unknown }[]
-      )
-        .map((row) => (typeof row.name === "string" ? row.name : ""))
-        .filter(Boolean),
-    );
-    for (const check of SEALED_SQLITE_CHECKS) {
-      if (!tables.has(check.table)) continue;
-      if (db.prepare(check.sql).get() !== undefined) {
-        return true;
+    walSize = existsSync(walPath) ? statSync(walPath).size : 0;
+  } catch {
+    walSize = 0;
+  }
+  if (stSize === 0 && walSize === 0) return false;
+
+  if (stSize > 0) {
+    // Always use ?immutable=1 so read-only probing never creates her.db-wal or her.db-shm.
+    const target = `${pathToFileURL(dbPath).href}?immutable=1`;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(target, { readOnly: true });
+      const tables = new Set(
+        (
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as { name?: unknown }[]
+        )
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean),
+      );
+      for (const check of SEALED_SQLITE_CHECKS) {
+        if (!tables.has(check.table)) continue;
+        if (db.prepare(check.sql).get() !== undefined) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to read-only WAL inspection if any.
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close errors during read-only probe
       }
     }
-    return false;
-  } catch {
-    return false;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore close errors during read-only probe
-    }
   }
+
+  if (walSize > 0) {
+    return extractSealedEnvelopesFromWal(walPath).length > 0;
+  }
+  return false;
 }
 
 /**
@@ -332,8 +455,13 @@ export class EncryptedStore {
     this.dataDir = resolve(options.dataDir);
 
     if (options.passphrase !== undefined) {
-      if (typeof options.passphrase !== "string" || options.passphrase.length === 0) {
-        throw new Error("EncryptedStore passphrase cannot be empty.");
+      if (typeof options.passphrase !== "string" || options.passphrase.trim().length === 0) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+          message: "EncryptedStore passphrase cannot be empty or whitespace-only.",
+        });
       }
       this.passphrase = options.passphrase;
     }
@@ -434,9 +562,224 @@ export class EncryptedStore {
     });
   }
 
+  private verifyExistingCiphertextAccess(): void {
+    if (!existsSync(this.dataDir)) return;
+
+    const entries = readdirSync(this.dataDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      const targetPath = join(this.dataDir, entry.name);
+      const st = lstatSync(targetPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlink target "${entry.name}".`);
+      }
+      if (!st.isFile()) continue;
+      const raw = readFileSync(targetPath, "utf8");
+      this.unseal(raw, entry.name);
+    }
+
+    const dbPath = join(this.dataDir, "her.db");
+    if (!existsSync(dbPath)) return;
+
+    const verifiedPrefixes = new Set<string>();
+    let dbSize: number;
+    try {
+      dbSize = statSync(dbPath).size;
+    } catch {
+      dbSize = 0;
+    }
+
+    if (dbSize > 0) {
+      const target = `${pathToFileURL(dbPath).href}?immutable=1`;
+      let db: DatabaseSync | null = null;
+      try {
+        db = new DatabaseSync(target, { readOnly: true });
+        const tables = new Set(
+          (
+            db
+              .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+              .all() as { name?: unknown }[]
+          )
+            .map((row) => (typeof row.name === "string" ? row.name : ""))
+            .filter(Boolean),
+        );
+
+        if (tables.has("turns")) {
+          const row = db
+            .prepare(
+              "SELECT id, said, reply FROM turns WHERE said LIKE 'enc:v1:%' OR reply LIKE 'enc:v1:%' LIMIT 1",
+            )
+            .get() as { id: number; said: string; reply: string } | undefined;
+          if (row) {
+            if (typeof row.said === "string" && this.isSealedField(row.said)) {
+              this.unsealField(row.said, "turn:said");
+            }
+            if (typeof row.reply === "string" && this.isSealedField(row.reply)) {
+              this.unsealField(row.reply, "turn:reply");
+            }
+            verifiedPrefixes.add("turn");
+          }
+        }
+
+        if (tables.has("memory_facts")) {
+          const row = db
+            .prepare(
+              "SELECT id, subject, field, value, text FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
+            )
+            .get() as
+            | { id: string; subject: string; field: string; value: string; text: string }
+            | undefined;
+          if (row) {
+            if (typeof row.text === "string" && this.isSealedField(row.text)) {
+              this.unsealField(row.text, `fact:${row.id}:text`);
+            }
+            if (typeof row.subject === "string" && this.isSealedField(row.subject)) {
+              this.unsealField(row.subject, `fact:${row.id}:subject`);
+            }
+            if (typeof row.field === "string" && this.isSealedField(row.field)) {
+              this.unsealField(row.field, `fact:${row.id}:field`);
+            }
+            if (typeof row.value === "string" && this.isSealedField(row.value)) {
+              this.unsealField(row.value, `fact:${row.id}:value`);
+            }
+            verifiedPrefixes.add("fact");
+          }
+        }
+
+        if (tables.has("episodes")) {
+          const row = db
+            .prepare("SELECT id, summary FROM episodes WHERE summary LIKE 'enc:v1:%' LIMIT 1")
+            .get() as { id: number; summary: string } | undefined;
+          if (row && typeof row.summary === "string" && this.isSealedField(row.summary)) {
+            this.unsealField(row.summary, `ep:${row.id}:summary`);
+            verifiedPrefixes.add("ep_summary");
+          }
+        }
+
+        if (tables.has("episode_contexts")) {
+          const row = db
+            .prepare(
+              "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts WHERE window_title LIKE 'enc:v1:%' OR file_uri LIKE 'enc:v1:%' OR calendar_event LIKE 'enc:v1:%' OR participants_json LIKE 'enc:v1:%' OR transcript_excerpt LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' LIMIT 1",
+            )
+            .get() as
+            | {
+                episode_id: number;
+                window_title: string;
+                file_uri: string;
+                calendar_event: string;
+                participants_json: string;
+                transcript_excerpt: string;
+                url: string;
+              }
+            | undefined;
+          if (row) {
+            const fields: readonly [string, string][] = [
+              [row.window_title, `ep:${row.episode_id}:window_title`],
+              [row.file_uri, `ep:${row.episode_id}:file_uri`],
+              [row.calendar_event, `ep:${row.episode_id}:calendar_event`],
+              [row.participants_json, `ep:${row.episode_id}:participants`],
+              [row.transcript_excerpt, `ep:${row.episode_id}:transcript`],
+              [row.url, `ep:${row.episode_id}:url`],
+            ];
+            for (const [val, ctx] of fields) {
+              if (typeof val === "string" && this.isSealedField(val)) {
+                this.unsealField(val, ctx);
+              }
+            }
+            verifiedPrefixes.add("ep_ctx");
+          }
+        }
+
+        if (tables.has("connector_items")) {
+          const row = db
+            .prepare(
+              "SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items WHERE source_uri LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR text LIKE 'enc:v1:%' OR tags_json LIKE 'enc:v1:%' OR metadata_json LIKE 'enc:v1:%' LIMIT 1",
+            )
+            .get() as
+            | {
+                id: string;
+                source_uri: string;
+                title: string;
+                text: string;
+                tags_json: string;
+                metadata_json: string;
+              }
+            | undefined;
+          if (row) {
+            const fields: readonly [string, string][] = [
+              [row.source_uri, `conn:${row.id}:source_uri`],
+              [row.title, `conn:${row.id}:title`],
+              [row.text, `conn:${row.id}:text`],
+              [row.tags_json, `conn:${row.id}:tags`],
+              [row.metadata_json, `conn:${row.id}:metadata`],
+            ];
+            for (const [val, ctx] of fields) {
+              if (typeof val === "string" && this.isSealedField(val)) {
+                this.unsealField(val, ctx);
+              }
+            }
+            verifiedPrefixes.add("conn");
+          }
+        }
+
+        if (tables.has("screen_timeline")) {
+          const row = db
+            .prepare(
+              "SELECT id, app, title, url, path FROM screen_timeline WHERE app LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' OR path LIKE 'enc:v1:%' LIMIT 1",
+            )
+            .get() as
+            | { id: number; app: string; title: string; url: string; path: string }
+            | undefined;
+          if (row) {
+            const fields: readonly [string, string][] = [
+              [row.app, `st:${row.id}:app`],
+              [row.title, `st:${row.id}:title`],
+              [row.url, `st:${row.id}:url`],
+              [row.path, `st:${row.id}:path`],
+            ];
+            for (const [val, ctx] of fields) {
+              if (typeof val === "string" && this.isSealedField(val)) {
+                this.unsealField(val, ctx);
+              }
+            }
+            verifiedPrefixes.add("st");
+          }
+        }
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore close errors during read-only verification
+        }
+      }
+    }
+
+    const walPath = `${dbPath}-wal`;
+    if (existsSync(walPath)) {
+      const walEnvelopes = extractSealedEnvelopesFromWal(walPath);
+      const latestByPrefix = new Map<string, { rawJson: string; context?: string }>();
+      for (const env of walEnvelopes) {
+        const prefix = env.context?.split(":")[0] ?? "field";
+        latestByPrefix.set(prefix, env);
+      }
+      for (const [prefix, env] of latestByPrefix.entries()) {
+        if (
+          (prefix === "turn" && verifiedPrefixes.has("turn")) ||
+          (prefix === "fact" && verifiedPrefixes.has("fact")) ||
+          (prefix === "conn" && verifiedPrefixes.has("conn")) ||
+          (prefix === "st" && verifiedPrefixes.has("st")) ||
+          (prefix === "ep" && verifiedPrefixes.has("ep_summary") && verifiedPrefixes.has("ep_ctx"))
+        ) {
+          continue;
+        }
+        this.unseal(env.rawJson, env.context);
+      }
+    }
+  }
+
   /**
-   * Probes key availability without creating sibling key files or overwriting
-   * keys when ciphertext already exists. Throws `KeyUnavailableError` on failure.
+   * Probes key availability and authenticates existing ciphertext (`.enc` envelopes and
+   * sealed `her.db` rows) without creating sibling key files or WAL/SHM sidecars.
    */
   verifyKeyAccess(): KeyAvailabilityStatus {
     const material = this.ensureKeyMaterial();
@@ -445,6 +788,7 @@ export class EncryptedStore {
       this.deriveEnvelopeKey("scrypt", this.fieldSalt, "field");
       this.getBlindKey();
     }
+    this.verifyExistingCiphertextAccess();
     return this.getKeyStatus();
   }
 
@@ -765,8 +1109,8 @@ export class EncryptedStore {
     options: { store?: HerStore } = {},
   ): Promise<{ rotatedFiles: number; rotatedStores: number }> {
     if (typeof newKeyOrPassphrase === "string") {
-      if (newKeyOrPassphrase.length === 0) {
-        throw new Error("EncryptedStore new passphrase cannot be empty.");
+      if (newKeyOrPassphrase.trim().length === 0) {
+        throw new Error("EncryptedStore new passphrase cannot be empty or whitespace-only.");
       }
     } else if (newKeyOrPassphrase.length !== KEY_LENGTH) {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
