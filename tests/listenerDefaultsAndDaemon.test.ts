@@ -82,11 +82,12 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
         }),
     ).not.toThrow();
 
-    // WyomingBridgeServer LAN bind fails closed unless lanOptIn === true
-    expect(() => new WyomingBridgeServer({ host: "192.168.1.50" })).toThrow(/lanOptIn/i);
-    expect(() => new WyomingBridgeServer({ host: "0.0.0.0", lanOptIn: true })).toThrow();
-    expect(() => new WyomingBridgeServer({ host: "8.8.8.8", lanOptIn: true })).toThrow();
-    expect(() => new WyomingBridgeServer({ host: "192.168.1.50", lanOptIn: true })).not.toThrow();
+    // WyomingBridgeServer LAN bind fails closed unless lanOptIn === true, and requires authToken
+    expect(() => new WyomingBridgeServer({ host: "127.0.0.1" })).toThrow(/authToken/i);
+    expect(() => new WyomingBridgeServer({ host: "192.168.1.50", authToken: "tok" })).toThrow(/lanOptIn/i);
+    expect(() => new WyomingBridgeServer({ host: "0.0.0.0", lanOptIn: true, authToken: "tok" })).toThrow();
+    expect(() => new WyomingBridgeServer({ host: "8.8.8.8", lanOptIn: true, authToken: "tok" })).toThrow();
+    expect(() => new WyomingBridgeServer({ host: "192.168.1.50", lanOptIn: true, authToken: "tok" })).not.toThrow();
   });
 
   it("starts zero listeners on default daemon boot and dynamically starts/stops opt-in listeners via syncListenersFromConfig()", async () => {

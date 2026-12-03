@@ -1367,6 +1367,7 @@ export function registerEcosystemSubsystem(
                     host: bindCheck.host,
                     port: wc.port,
                     lanOptIn: wc.lanOptIn,
+                    authToken: wc.authToken.trim(),
                     bus: eventBus,
                   });
                 })();

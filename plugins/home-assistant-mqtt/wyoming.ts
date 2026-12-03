@@ -6,7 +6,18 @@ import {
   type Socket,
 } from "node:net";
 import type { LocalEventBus } from "../../src/core/eventBus.ts";
-import { validateListenerBindHost } from "../../src/core/listenerSecurity.ts";
+import {
+  ListenerTokenRegistry,
+  PerClientRateLimiter,
+  extractBearerToken,
+  isStrictLoopbackHost,
+  normalizeClientIp,
+  scrubSecretsRecursive,
+  validateListenerBindHost,
+  type ListenerTokenInput,
+  type VerifiedListenerToken,
+} from "../../src/core/listenerSecurity.ts";
+import { withoutSecrets } from "../../src/core/secrets.ts";
 import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
 
 /**
@@ -19,10 +30,12 @@ import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
  *   `<optional payload_length bytes of binary payload (e.g. 16-bit PCM audio)>`
  *
  * Security boundaries:
- * - Binds strictly to a private LAN or loopback address (`isPrivateLanHost`).
- * - Immediately closes any TCP socket whose `remoteAddress` is not a private LAN/loopback host.
- * - Caps header line length, JSON data length, binary chunk length, and buffered audio bytes
- *   to prevent memory exhaustion from malformed satellite traffic.
+ * - Binds strictly to loopback by default (`lanOptIn: false`), or private LAN (`lanOptIn: true`).
+ * - Rejects TCP sockets whose `remoteAddress` violates the active loopback/LAN policy.
+ * - Requires explicit pre-auth `auth` handshake verified via `ListenerTokenRegistry` before
+ *   accepting any operational frame or emitting onto `LocalEventBus`.
+ * - Enforces frame/buffer/response size caps, auth/idle/request timeouts, connection limits,
+ *   and bounded per-client rate limiting.
  */
 
 export const WYOMING_PROTOCOL_VERSION = "1.5.2";
@@ -31,6 +44,20 @@ const MAX_HEADER_LINE_BYTES = 16 * 1024;
 const MAX_DATA_BYTES = 64 * 1024;
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_UTTERANCE_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_TYPE_LENGTH = 64;
+const MAX_PARSER_BUFFER_BYTES = MAX_HEADER_LINE_BYTES + MAX_DATA_BYTES + MAX_PAYLOAD_BYTES;
+const DEFAULT_MAX_CONNECTIONS = 16;
+const DEFAULT_MAX_CONNECTIONS_PER_IP = 4;
+const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_RATE_LIMIT_PER_MIN = 120;
+const DEFAULT_MAX_FRAMES_PER_MIN = 600;
+const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_TTS_AUDIO_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_TRANSCRIPT_BYTES = 32 * 1024;
+const DEFAULT_MAX_BACKPRESSURE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_PENDING_FRAMES = 64;
 
 export interface WyomingEvent {
   type: string;
@@ -61,6 +88,24 @@ export interface WyomingBridgeOptions {
   lanOptIn?: boolean;
   /** TCP listen port (default `10700`; pass `0` for ephemeral test port). */
   port?: number;
+  /** Required authentication token / pre-shared key for satellite connections. */
+  authToken?: string;
+  /** Alias for `authToken` (pre-shared key). */
+  psk?: string;
+  /** Optional list of scoped/labeled authentication tokens. */
+  tokens?: readonly (string | ListenerTokenInput)[];
+  maxConnections?: number;
+  maxConnectionsPerIp?: number;
+  authTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  rateLimitPerMinute?: number;
+  maxFramesPerMinute?: number;
+  rateLimitNow?: () => number;
+  maxResponseBytes?: number;
+  maxTtsAudioBytes?: number;
+  maxTranscriptBytes?: number;
+  maxSocketBackpressureBytes?: number;
   bus?: LocalEventBus;
   info?: Partial<WyomingServiceInfo>;
   /** Handles satellite ASR utterance audio (`pcm16le` buffer + audio format) -> transcript text. */
@@ -78,9 +123,23 @@ export interface WyomingBridgeOptions {
   onSatelliteEvent?: (event: WyomingEvent, remoteAddress: string) => void;
 }
 
-function normalizeRemoteIp(raw: string | undefined): string {
-  if (!raw) return "";
-  return raw.trim().replace(/^::ffff:/i, "");
+function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Encodes a Wyoming protocol event into JSON-line + optional data + binary payload bytes. */
@@ -116,6 +175,10 @@ export class WyomingFrameParser {
 
   push(chunk: Buffer): WyomingEvent[] {
     if (chunk.length === 0) return [];
+    if (this.buffer.length + chunk.length > MAX_PARSER_BUFFER_BYTES) {
+      this.reset();
+      throw new Error("Wyoming parser buffer exceeded maximum allowed size.");
+    }
     this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, chunk]) : Buffer.from(chunk);
     const events: WyomingEvent[] = [];
 
@@ -144,6 +207,10 @@ export class WyomingFrameParser {
         if (typeof parsed["type"] !== "string" || parsed["type"].trim().length === 0) {
           throw new Error("Wyoming event header missing required string \"type\".");
         }
+        const frameType = parsed["type"].trim();
+        if (frameType.length > MAX_TYPE_LENGTH) {
+          throw new Error("Wyoming event type exceeded maximum allowed length.");
+        }
         const dataLength =
           typeof parsed["data_length"] === "number" && Number.isInteger(parsed["data_length"])
             ? parsed["data_length"]
@@ -165,8 +232,11 @@ export class WyomingFrameParser {
           !Array.isArray(parsed["data"])
             ? { ...(parsed["data"] as Record<string, unknown>) }
             : {};
+        if (Buffer.byteLength(JSON.stringify(inlineData), "utf8") + dataLength > MAX_DATA_BYTES) {
+          throw new Error("Wyoming combined data payload exceeded maximum allowed size.");
+        }
         this.pending = {
-          type: parsed["type"].trim(),
+          type: frameType,
           ...(typeof parsed["version"] === "string" ? { version: parsed["version"] } : {}),
           inlineData,
           dataLength,
@@ -190,6 +260,9 @@ export class WyomingFrameParser {
         }
         if (typeof extraData === "object" && extraData !== null && !Array.isArray(extraData)) {
           mergedData = { ...mergedData, ...(extraData as Record<string, unknown>) };
+          if (Buffer.byteLength(JSON.stringify(mergedData), "utf8") > MAX_DATA_BYTES) {
+            throw new Error("Wyoming merged data payload exceeded maximum allowed size.");
+          }
         }
       }
 
@@ -218,8 +291,8 @@ export class WyomingFrameParser {
 }
 
 /**
- * LAN-only Wyoming Protocol TCP server bridging ESP32 / Raspberry Pi voice satellites
- * to Astra Navi's ASR, TTS, and `LocalEventBus`.
+ * Authenticated, loopback/LAN-only Wyoming Protocol TCP server bridging ESP32 / Raspberry Pi
+ * voice satellites to Astra Navi's ASR, TTS, and `LocalEventBus`.
  */
 export class WyomingBridgeServer {
   private readonly host: string;
@@ -227,11 +300,25 @@ export class WyomingBridgeServer {
   private readonly requestedPort: number;
   private readonly bus?: LocalEventBus;
   private readonly info: WyomingServiceInfo;
+  private readonly tokenRegistry: ListenerTokenRegistry;
+  private readonly maxConnections: number;
+  private readonly maxConnectionsPerIp: number;
+  private readonly authTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly maxTtsAudioBytes: number;
+  private readonly maxTranscriptBytes: number;
+  private readonly maxSocketBackpressureBytes: number;
+  private readonly preAuthLimiter: PerClientRateLimiter;
+  private readonly controlLimiter: PerClientRateLimiter;
+  private readonly frameLimiter: PerClientRateLimiter;
   private readonly onTranscribe?: WyomingBridgeOptions["onTranscribe"];
   private readonly onSynthesize?: WyomingBridgeOptions["onSynthesize"];
   private readonly onSatelliteEvent?: WyomingBridgeOptions["onSatelliteEvent"];
   private server: Server | null = null;
   private readonly sockets = new Set<Socket>();
+  private readonly socketIps = new Map<Socket, string>();
 
   constructor(options: WyomingBridgeOptions = {}) {
     const rawHost = (options.host ?? "127.0.0.1").trim();
@@ -246,6 +333,85 @@ export class WyomingBridgeServer {
     }
     this.host = bindCheck.host;
     this.requestedPort = options.port ?? 10_700;
+
+    const tokenEntries: ListenerTokenInput[] = [];
+    for (const entry of options.tokens ?? []) {
+      if (typeof entry === "string") {
+        tokenEntries.push({ token: entry });
+      } else {
+        tokenEntries.push(entry);
+      }
+    }
+    if (options.authToken && options.authToken.trim()) {
+      tokenEntries.push({
+        id: "wyoming_primary",
+        label: "Wyoming Auth Token",
+        token: options.authToken.trim(),
+      });
+    }
+    if (options.psk && options.psk.trim()) {
+      tokenEntries.push({
+        id: "wyoming_psk",
+        label: "Wyoming PSK",
+        token: options.psk.trim(),
+      });
+    }
+    if (tokenEntries.length === 0) {
+      throw new Error("WyomingBridgeServer requires an explicit non-empty authToken, psk, or tokens list.");
+    }
+    this.tokenRegistry = new ListenerTokenRegistry(tokenEntries, {
+      defaultScopes: ["wyoming:satellite"],
+    });
+
+    this.maxConnections = Math.max(1, Math.trunc(options.maxConnections ?? DEFAULT_MAX_CONNECTIONS));
+    this.maxConnectionsPerIp = Math.max(
+      1,
+      Math.trunc(options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP),
+    );
+    this.authTimeoutMs = Math.max(50, Math.trunc(options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS));
+    this.idleTimeoutMs = Math.max(50, Math.trunc(options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS));
+    this.requestTimeoutMs = Math.max(50, Math.trunc(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+    this.maxResponseBytes = Math.max(
+      1024,
+      Math.trunc(options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES),
+    );
+    this.maxTtsAudioBytes = Math.max(
+      1024,
+      Math.trunc(options.maxTtsAudioBytes ?? DEFAULT_MAX_TTS_AUDIO_BYTES),
+    );
+    this.maxTranscriptBytes = Math.max(
+      256,
+      Math.trunc(options.maxTranscriptBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES),
+    );
+    this.maxSocketBackpressureBytes = Math.max(
+      1024,
+      Math.trunc(options.maxSocketBackpressureBytes ?? DEFAULT_MAX_BACKPRESSURE_BYTES),
+    );
+
+    const rateLimitPerMinute = Math.max(
+      1,
+      Math.trunc(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MIN),
+    );
+    const maxFramesPerMinute = Math.max(
+      rateLimitPerMinute,
+      Math.trunc(options.maxFramesPerMinute ?? DEFAULT_MAX_FRAMES_PER_MIN),
+    );
+    this.preAuthLimiter = new PerClientRateLimiter({
+      limit: Math.max(rateLimitPerMinute, 30),
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.controlLimiter = new PerClientRateLimiter({
+      limit: rateLimitPerMinute,
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.frameLimiter = new PerClientRateLimiter({
+      limit: maxFramesPerMinute,
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+
     this.bus = options.bus;
     this.info = {
       name: options.info?.name ?? "Astra Navi Wyoming Bridge",
@@ -264,10 +430,22 @@ export class WyomingBridgeServer {
     this.onSatelliteEvent = options.onSatelliteEvent;
   }
 
+  isRemoteAddressAllowed(rawAddress: string | undefined): boolean {
+    const remoteIp = normalizeClientIp(rawAddress);
+    if (!remoteIp || remoteIp === "unknown") return false;
+    if (!this.lanOptIn) {
+      return isStrictLoopbackHost(remoteIp);
+    }
+    return isStrictLoopbackHost(remoteIp) || isPrivateLanHost(remoteIp);
+  }
+
   async start(): Promise<{ host: string; port: number }> {
     if (this.server) {
       const addr = this.server.address() as AddressInfo | null;
       return { host: this.host, port: addr?.port ?? this.requestedPort };
+    }
+    if (this.tokenRegistry.size === 0) {
+      throw new Error("WyomingBridgeServer requires an explicit non-empty authToken, psk, or tokens list.");
     }
     const bindCheck = validateListenerBindHost("wyoming", this.host, {
       lanOptIn: this.lanOptIn,
@@ -276,6 +454,7 @@ export class WyomingBridgeServer {
       throw new Error(`Refused Wyoming bind host "${this.host}": ${bindCheck.reason}`);
     }
     const server = createServer((socket) => this.handleConnection(socket));
+    server.maxConnections = this.maxConnections;
     this.server = server;
 
     await new Promise<void>((resolve, reject) => {
@@ -303,6 +482,7 @@ export class WyomingBridgeServer {
       socket.destroy();
     }
     this.sockets.clear();
+    this.socketIps.clear();
     if (!server) return;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -367,27 +547,179 @@ export class WyomingBridgeServer {
   }
 
   private handleConnection(socket: Socket): void {
-    const remoteIp = normalizeRemoteIp(socket.remoteAddress);
-    if (!remoteIp || !isPrivateLanHost(remoteIp)) {
+    const remoteIp = normalizeClientIp(socket.remoteAddress);
+    if (!this.isRemoteAddressAllowed(socket.remoteAddress)) {
+      socket.destroy();
+      return;
+    }
+
+    if (this.sockets.size >= this.maxConnections) {
+      socket.destroy();
+      return;
+    }
+    let ipConnCount = 0;
+    for (const ip of this.socketIps.values()) {
+      if (ip === remoteIp) ipConnCount += 1;
+    }
+    if (ipConnCount >= this.maxConnectionsPerIp) {
       socket.destroy();
       return;
     }
 
     this.sockets.add(socket);
+    this.socketIps.set(socket, remoteIp);
+
+    const connRate = this.preAuthLimiter.consume(`ip:${remoteIp}`);
+    if (!connRate.allowed) {
+      try {
+        socket.end(
+          encodeWyomingEvent({
+            type: "error",
+            data: { code: "rate_limited", text: "Wyoming connection rate limit exceeded." },
+          }),
+        );
+      } catch {
+        socket.destroy();
+      }
+      return;
+    }
+
     const parser = new WyomingFrameParser();
     let audioChunks: Buffer[] = [];
     let audioBytes = 0;
     let audioFormat: WyomingAudioFormat = { rate: 16_000, width: 2, channels: 1 };
     let pendingLanguage: string | undefined;
     let chain: Promise<void> = Promise.resolve();
+    let authenticated = false;
+    let verifiedToken: VerifiedListenerToken | null = null;
+    let closed = false;
+    let pendingFrames = 0;
 
-    const writeEvent = (ev: WyomingEvent): void => {
+    const writeEvent = (ev: WyomingEvent): boolean => {
+      if (socket.destroyed || !socket.writable) return false;
+      if (socket.writableLength > this.maxSocketBackpressureBytes) {
+        closed = true;
+        socket.destroy();
+        return false;
+      }
+      const encoded = encodeWyomingEvent(ev);
+      if (encoded.length > this.maxResponseBytes) {
+        if (ev.type !== "error") {
+          const errBuf = encodeWyomingEvent({
+            type: "error",
+            data: { code: "response_too_large", text: "Wyoming response exceeded maximum size." },
+          });
+          if (errBuf.length <= this.maxResponseBytes) {
+            socket.write(errBuf);
+          }
+        }
+        return false;
+      }
+      socket.write(encoded);
+      return true;
+    };
+
+    const closeSocketWithFrame = (ev: WyomingEvent): void => {
+      closed = true;
       if (!socket.destroyed && socket.writable) {
-        socket.write(encodeWyomingEvent(ev));
+        try {
+          socket.end(encodeWyomingEvent(ev));
+        } catch {
+          socket.destroy();
+        }
+      } else {
+        socket.destroy();
       }
     };
 
+    const authTimer = setTimeout(() => {
+      if (!authenticated && !closed) {
+        closeSocketWithFrame({
+          type: "error",
+          data: { code: "auth_timeout", text: "Wyoming authentication timed out." },
+        });
+      }
+    }, this.authTimeoutMs);
+    authTimer.unref?.();
+
+    socket.setTimeout(this.idleTimeoutMs);
+    socket.on("timeout", () => {
+      closed = true;
+      socket.destroy();
+    });
+
+    const extractAuthCandidate = (data?: Record<string, unknown>): string | null => {
+      if (!data) return null;
+      for (const field of ["token", "authToken", "psk", "bearerToken"]) {
+        const val = data[field];
+        if (typeof val === "string" && val.trim().length > 0) {
+          return val.trim();
+        }
+      }
+      const authz = data["authorization"];
+      if (typeof authz === "string") {
+        return extractBearerToken(authz);
+      }
+      return null;
+    };
+
     const processEvent = async (ev: WyomingEvent): Promise<void> => {
+      if (closed) return;
+
+      if (!authenticated) {
+        const preAuthRate = this.preAuthLimiter.consume(`ip:${remoteIp}`);
+        if (!preAuthRate.allowed) {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "rate_limited", text: "Wyoming authentication rate limit exceeded." },
+          });
+          return;
+        }
+        if (ev.type !== "auth" && ev.type !== "authenticate") {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "unauthorized", text: "Wyoming authentication required." },
+          });
+          return;
+        }
+        const candidate = extractAuthCandidate(ev.data);
+        const verified = this.tokenRegistry.verify(candidate);
+        if (!verified) {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "unauthorized", text: "Invalid Wyoming authentication credentials." },
+          });
+          return;
+        }
+        clearTimeout(authTimer);
+        authenticated = true;
+        verifiedToken = verified;
+        writeEvent({
+          type: "auth-ok",
+          data: { authenticated: true, tokenId: verified.id },
+        });
+        return;
+      }
+
+      if (ev.type === "auth" || ev.type === "authenticate") {
+        writeEvent({
+          type: "auth-ok",
+          data: { authenticated: true, tokenId: verifiedToken?.id ?? "unknown" },
+        });
+        return;
+      }
+
+      const clientKey = `ip:${remoteIp}|tok:${verifiedToken?.id ?? "unknown"}`;
+      const limiter = ev.type === "audio-chunk" ? this.frameLimiter : this.controlLimiter;
+      const rate = limiter.consume(clientKey);
+      if (!rate.allowed) {
+        closeSocketWithFrame({
+          type: "error",
+          data: { code: "rate_limited", text: "Wyoming rate limit exceeded." },
+        });
+        return;
+      }
+
       this.onSatelliteEvent?.(ev, remoteIp);
       if (this.bus) {
         this.bus.emit({
@@ -396,7 +728,7 @@ export class WyomingBridgeServer {
           payload: {
             type: ev.type,
             remoteIp,
-            data: ev.data ?? {},
+            data: scrubSecretsRecursive(ev.data ?? {}, withoutSecrets),
             payloadBytes: ev.payload?.length ?? 0,
           },
         });
@@ -454,12 +786,39 @@ export class WyomingBridgeServer {
           const combined = Buffer.concat(audioChunks);
           audioChunks = [];
           audioBytes = 0;
-          const result = this.onTranscribe
-            ? await this.onTranscribe(combined, audioFormat, {
-                language: pendingLanguage,
-                remoteAddress: remoteIp,
-              })
-            : { text: "" };
+          let result: { text: string; language?: string };
+          try {
+            result = this.onTranscribe
+              ? await withDeadline(
+                  this.onTranscribe(combined, audioFormat, {
+                    language: pendingLanguage,
+                    remoteAddress: remoteIp,
+                  }),
+                  this.requestTimeoutMs,
+                  "Wyoming transcribe request timed out.",
+                )
+              : { text: "" };
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            writeEvent({
+              type: "error",
+              data: {
+                code: msg.includes("timed out") ? "request_timeout" : "handler_error",
+                text: msg,
+              },
+            });
+            return;
+          }
+          if (Buffer.byteLength(result.text, "utf8") > this.maxTranscriptBytes) {
+            writeEvent({
+              type: "error",
+              data: {
+                code: "response_too_large",
+                text: "Transcript exceeded maximum response size.",
+              },
+            });
+            return;
+          }
           writeEvent({
             type: "transcript",
             data: {
@@ -479,16 +838,43 @@ export class WyomingBridgeServer {
             });
             return;
           }
-          const synth = this.onSynthesize
-            ? await this.onSynthesize(text, {
-                voice: typeof voiceData?.name === "string" ? voiceData.name : undefined,
-                language: typeof voiceData?.language === "string" ? voiceData.language : undefined,
-                remoteAddress: remoteIp,
-              })
-            : {
-                audioPcm: Buffer.alloc(0),
-                format: { rate: 24_000, width: 2, channels: 1 },
-              };
+          let synth: { audioPcm: Buffer; format: WyomingAudioFormat };
+          try {
+            synth = this.onSynthesize
+              ? await withDeadline(
+                  this.onSynthesize(text, {
+                    voice: typeof voiceData?.name === "string" ? voiceData.name : undefined,
+                    language: typeof voiceData?.language === "string" ? voiceData.language : undefined,
+                    remoteAddress: remoteIp,
+                  }),
+                  this.requestTimeoutMs,
+                  "Wyoming synthesize request timed out.",
+                )
+              : {
+                  audioPcm: Buffer.alloc(0),
+                  format: { rate: 24_000, width: 2, channels: 1 },
+                };
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            writeEvent({
+              type: "error",
+              data: {
+                code: msg.includes("timed out") ? "request_timeout" : "handler_error",
+                text: msg,
+              },
+            });
+            return;
+          }
+          if (synth.audioPcm.length > this.maxTtsAudioBytes || synth.audioPcm.length > this.maxResponseBytes) {
+            writeEvent({
+              type: "error",
+              data: {
+                code: "response_too_large",
+                text: "Synthesized audio exceeded maximum response size.",
+              },
+            });
+            return;
+          }
           writeEvent({
             type: "audio-start",
             data: {
@@ -500,15 +886,19 @@ export class WyomingBridgeServer {
           const chunkSize = 16_384;
           for (let off = 0; off < synth.audioPcm.length; off += chunkSize) {
             const slice = synth.audioPcm.subarray(off, Math.min(synth.audioPcm.length, off + chunkSize));
-            writeEvent({
-              type: "audio-chunk",
-              data: {
-                rate: synth.format.rate,
-                width: synth.format.width,
-                channels: synth.format.channels,
-              },
-              payload: slice,
-            });
+            if (
+              !writeEvent({
+                type: "audio-chunk",
+                data: {
+                  rate: synth.format.rate,
+                  width: synth.format.width,
+                  channels: synth.format.channels,
+                },
+                payload: slice,
+              })
+            ) {
+              return;
+            }
           }
           writeEvent({ type: "audio-stop" });
           return;
@@ -519,21 +909,30 @@ export class WyomingBridgeServer {
     };
 
     socket.on("data", (chunk: Buffer) => {
+      if (closed) return;
       let events: WyomingEvent[];
       try {
         events = parser.push(chunk);
       } catch (err) {
-        writeEvent({
+        closeSocketWithFrame({
           type: "error",
           data: {
             code: "protocol_error",
-            text: err instanceof Error ? err.message : "Invalid Wyoming frame.",
+            text: withoutSecrets(err instanceof Error ? err.message : "Invalid Wyoming frame."),
           },
         });
-        socket.end();
         return;
       }
       for (const ev of events) {
+        if (closed) break;
+        if (pendingFrames >= DEFAULT_MAX_PENDING_FRAMES) {
+          closeSocketWithFrame({
+            type: "error",
+            data: { code: "rate_limited", text: "Too many queued Wyoming frames." },
+          });
+          return;
+        }
+        pendingFrames += 1;
         chain = chain
           .then(() => processEvent(ev))
           .catch((err: unknown) => {
@@ -541,40 +940,72 @@ export class WyomingBridgeServer {
               type: "error",
               data: {
                 code: "handler_error",
-                text: err instanceof Error ? err.message : String(err),
+                text: withoutSecrets(err instanceof Error ? err.message : String(err)),
               },
             });
+          })
+          .finally(() => {
+            pendingFrames = Math.max(0, pendingFrames - 1);
           });
       }
     });
 
     const cleanup = (): void => {
+      closed = true;
+      clearTimeout(authTimer);
       this.sockets.delete(socket);
+      this.socketIps.delete(socket);
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   }
 }
 
-/** Lightweight LAN-only Wyoming TCP client for satellites and integration verification. */
+export interface WyomingTcpClientOptions {
+  authToken?: string;
+  psk?: string;
+  maxResponseAudioBytes?: number;
+  maxQueueSize?: number;
+}
+
+/** Lightweight loopback/LAN-only Wyoming TCP client for satellites and integration verification. */
 export class WyomingTcpClient {
   private readonly host: string;
   private readonly port: number;
+  private readonly authToken?: string;
+  private readonly maxResponseAudioBytes: number;
+  private readonly maxQueueSize: number;
   private socket: Socket | null = null;
   private readonly parser = new WyomingFrameParser();
   private readonly queue: WyomingEvent[] = [];
-  private readonly waiters: ((ev: WyomingEvent) => void)[] = [];
+  private readonly waiters: { resolve: (ev: WyomingEvent) => void; reject: (err: Error) => void }[] = [];
+  private streamError: Error | null = null;
 
-  constructor(host: string, port: number) {
-    if (!isPrivateLanHost(host)) {
+  constructor(host: string, port: number, options: WyomingTcpClientOptions = {}) {
+    if (!isStrictLoopbackHost(host) && !isPrivateLanHost(host)) {
       throw new Error(`Refused non-LAN Wyoming server host "${host}".`);
     }
     this.host = host;
     this.port = port;
+    this.authToken = options.authToken?.trim() || options.psk?.trim() || undefined;
+    this.maxResponseAudioBytes = Math.max(
+      1024,
+      Math.trunc(options.maxResponseAudioBytes ?? DEFAULT_MAX_TTS_AUDIO_BYTES),
+    );
+    this.maxQueueSize = Math.max(8, Math.trunc(options.maxQueueSize ?? 512));
+  }
+
+  private rejectAllWaiters(err: Error): void {
+    this.streamError = err;
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift();
+      w?.reject(err);
+    }
   }
 
   async connect(timeoutMs = 5_000): Promise<void> {
     if (this.socket) return;
+    this.streamError = null;
     await new Promise<void>((resolve, reject) => {
       const socket = createConnection({ host: this.host, port: this.port });
       const timer = setTimeout(() => {
@@ -585,11 +1016,33 @@ export class WyomingTcpClient {
         clearTimeout(timer);
         this.socket = socket;
         socket.on("data", (chunk: Buffer) => {
-          for (const ev of this.parser.push(chunk)) {
-            const waiter = this.waiters.shift();
-            if (waiter) waiter(ev);
-            else this.queue.push(ev);
+          let events: WyomingEvent[];
+          try {
+            events = this.parser.push(chunk);
+          } catch (err) {
+            const parseErr = err instanceof Error ? err : new Error(String(err));
+            this.rejectAllWaiters(parseErr);
+            socket.destroy();
+            return;
           }
+          for (const ev of events) {
+            const waiter = this.waiters.shift();
+            if (waiter) {
+              waiter.resolve(ev);
+            } else if (this.queue.length < this.maxQueueSize) {
+              this.queue.push(ev);
+            } else {
+              this.rejectAllWaiters(new Error("WyomingTcpClient receive queue overflow."));
+              socket.destroy();
+              return;
+            }
+          }
+        });
+        socket.on("close", () => {
+          this.rejectAllWaiters(new Error("Wyoming connection closed."));
+        });
+        socket.on("error", (err) => {
+          this.rejectAllWaiters(err instanceof Error ? err : new Error(String(err)));
         });
         resolve();
       });
@@ -598,27 +1051,49 @@ export class WyomingTcpClient {
         reject(err);
       });
     });
+
+    if (this.authToken) {
+      await this.authenticate(this.authToken);
+    }
+  }
+
+  async authenticate(token?: string): Promise<WyomingEvent> {
+    const secret = token?.trim() || this.authToken;
+    if (!secret) {
+      throw new Error("WyomingTcpClient.authenticate requires a non-empty authToken.");
+    }
+    this.send({ type: "auth", data: { token: secret } });
+    const reply = await this.nextEvent();
+    if (reply.type === "error") {
+      throw new Error(`Wyoming auth failed: ${String(reply.data?.["text"] ?? "unauthorized")}`);
+    }
+    return reply;
   }
 
   send(event: WyomingEvent): void {
-    if (!this.socket) throw new Error("WyomingTcpClient is not connected.");
+    if (!this.socket || this.socket.destroyed) throw new Error("WyomingTcpClient is not connected.");
     this.socket.write(encodeWyomingEvent(event));
   }
 
   async nextEvent(timeoutMs = 5_000): Promise<WyomingEvent> {
     const queued = this.queue.shift();
     if (queued) return queued;
+    if (this.streamError) throw this.streamError;
     return new Promise<WyomingEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const idx = this.waiters.indexOf(onEvent);
+        const idx = this.waiters.findIndex((w) => w.resolve === onResolve);
         if (idx >= 0) this.waiters.splice(idx, 1);
         reject(new Error("Timed out waiting for Wyoming response event."));
       }, timeoutMs);
-      const onEvent = (ev: WyomingEvent): void => {
+      const onResolve = (ev: WyomingEvent): void => {
         clearTimeout(timer);
         resolve(ev);
       };
-      this.waiters.push(onEvent);
+      const onReject = (err: Error): void => {
+        clearTimeout(timer);
+        reject(err);
+      };
+      this.waiters.push({ resolve: onResolve, reject: onReject });
     });
   }
 
@@ -652,6 +1127,7 @@ export class WyomingTcpClient {
     });
     let format: WyomingAudioFormat = { rate: 24_000, width: 2, channels: 1 };
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     for (;;) {
       const ev = await this.nextEvent();
       if (ev.type === "error") {
@@ -664,6 +1140,10 @@ export class WyomingTcpClient {
           channels: Number(ev.data?.["channels"] ?? 1),
         };
       } else if (ev.type === "audio-chunk" && ev.payload) {
+        totalBytes += ev.payload.length;
+        if (totalBytes > this.maxResponseAudioBytes) {
+          throw new Error("Wyoming synthesize audio response exceeded maximum allowed bytes.");
+        }
         chunks.push(ev.payload);
       } else if (ev.type === "audio-stop") {
         return { format, audioPcm: Buffer.concat(chunks) };
@@ -675,6 +1155,7 @@ export class WyomingTcpClient {
     const socket = this.socket;
     this.socket = null;
     if (!socket) return;
+    if (socket.destroyed) return;
     await new Promise<void>((resolve) => {
       socket.once("close", () => resolve());
       socket.end();
