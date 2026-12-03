@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -509,12 +510,8 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
 
     // Re-open closed DB with fresh EncryptedStore under old vs new passphrase
     const staleEnc = new EncryptedStore({ dataDir: dir, passphrase: "pass-one-initial" });
-    const staleDb = new HerStore(dbPath, { encryptedStore: staleEnc });
-    const staleArc = new ConversationArchive(join(dir, "conversations.jsonl"), embedder, 100, staleDb);
-    const staleEp = new EpisodicGraph(staleDb);
-    expect(() => staleArc.latest(1)).toThrow();
-    expect(() => staleEp.getEpisode(epId)).toThrow();
-    staleDb.close();
+    expect(() => staleEnc.verifyKeyAccess()).toThrow();
+    expect(() => new HerStore(dbPath, { encryptedStore: staleEnc })).toThrow();
 
     const freshEnc = new EncryptedStore({ dataDir: dir, passphrase: "pass-two-rotated" });
     const freshDb = new HerStore(dbPath, { encryptedStore: freshEnc });
@@ -599,4 +596,349 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     expect((await enc.readEncrypted("ring.enc")).toString("utf8")).toBe("keyring-v1-secret");
     expect([...keyring.values()][0]?.equals(Buffer.from(key2))).toBe(true);
   });
+
+  it("refuses to overwrite existing .enc ciphertext after failed load() or un-loaded writes in ConversationArchive & MemoryStore", async () => {
+    const sha256 = async (path: string) =>
+      createHash("sha256").update(await readFile(path)).digest("hex");
+
+    // 1. ConversationArchive (file-only): failed load() (corrupt & wrong passphrase) and un-loaded add()/removeLast()
+    const arcDir = await makeTempDir("astra-arc-guard-");
+    const arcEnc = new EncryptedStore({ dataDir: arcDir, passphrase: "correct-arc-passphrase" });
+    const arcSeed = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: arcEnc },
+    );
+    await arcSeed.load();
+    await arcSeed.add({
+      at: "2026-12-03T01:00:00.000Z",
+      said: "original turn one",
+      reply: "original reply one",
+      outside: false,
+    });
+    const arcEncPath = join(arcDir, "conversations.enc");
+    const arcHashBefore = await sha256(arcEncPath);
+
+    // Wrong key -> load() throws -> subsequent add() must throw and preserve conversations.enc
+    const wrongArcEnc = new EncryptedStore({ dataDir: arcDir, passphrase: "wrong-arc-passphrase" });
+    const wrongArc = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: wrongArcEnc },
+    );
+    await expect(wrongArc.load()).rejects.toThrow();
+    await expect(
+      wrongArc.add({
+        at: "2026-12-03T02:00:00.000Z",
+        said: "overwrite attempt",
+        reply: "should fail",
+        outside: false,
+      }),
+    ).rejects.toThrow();
+    expect(await sha256(arcEncPath)).toBe(arcHashBefore);
+
+    // Un-loaded ConversationArchive when conversations.enc already exists -> add() & removeLast() must throw
+    const unloadedArc = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: arcEnc },
+    );
+    await expect(
+      unloadedArc.add({
+        at: "2026-12-03T03:00:00.000Z",
+        said: "unloaded overwrite",
+        reply: "should fail",
+        outside: false,
+      }),
+    ).rejects.toThrow(/before load\(\)/i);
+    await expect(unloadedArc.removeLast()).rejects.toThrow(/before load\(\)/i);
+    expect(await sha256(arcEncPath)).toBe(arcHashBefore);
+
+    // Corrupt conversations.enc -> load() throws -> add() throws and preserves file
+    const corruptArcDir = await makeTempDir("astra-arc-corrupt-");
+    const corruptArcEnc = new EncryptedStore({ dataDir: corruptArcDir, passphrase: "arc-pass" });
+    const cSeed = new ConversationArchive(
+      join(corruptArcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: corruptArcEnc },
+    );
+    await cSeed.load();
+    await cSeed.add({
+      at: "2026-12-03T01:00:00.000Z",
+      said: "keep me",
+      reply: "intact",
+      outside: false,
+    });
+    const cEncPath = join(corruptArcDir, "conversations.enc");
+    const cRaw = Buffer.from(await readFile(cEncPath));
+    cRaw[cRaw.length - 10] = (cRaw[cRaw.length - 10] ?? 0) ^ 0xff;
+    await writeFile(cEncPath, cRaw);
+    const cHash = await sha256(cEncPath);
+
+    const cReload = new ConversationArchive(
+      join(corruptArcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: corruptArcEnc },
+    );
+    await expect(cReload.load()).rejects.toThrow();
+    await expect(
+      cReload.add({
+        at: "2026-12-03T02:00:00.000Z",
+        said: "clobber",
+        reply: "nope",
+        outside: false,
+      }),
+    ).rejects.toThrow();
+    expect(await sha256(cEncPath)).toBe(cHash);
+
+    // Fresh non-existent .enc store still supports multi-add without explicit load()
+    const freshArcDir = await makeTempDir("astra-arc-fresh-");
+    const freshArc = new ConversationArchive(
+      join(freshArcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: new EncryptedStore({ dataDir: freshArcDir, passphrase: "fresh-pass" }) },
+    );
+    await freshArc.add({ at: "2026-12-03T01:00:00.000Z", said: "first", reply: "r1", outside: false });
+    await freshArc.add({ at: "2026-12-03T01:01:00.000Z", said: "second", reply: "r2", outside: false });
+    expect(freshArc.count).toBe(2);
+
+    // 2. MemoryStore: failed load() and un-loaded mutating calls refuse to overwrite memory.enc
+    const memDir = await makeTempDir("astra-mem-guard-");
+    const memEnc = new EncryptedStore({ dataDir: memDir, passphrase: "correct-mem-passphrase" });
+    const memSeed = new MemoryStore(join(memDir, "memory.json"), undefined, {
+      encryptedStore: memEnc,
+    });
+    await memSeed.load();
+    await memSeed.save({ kind: "fact", text: "original memory fact", provenanceClass: "owner_direct" });
+    const memEncPath = join(memDir, "memory.enc");
+    const memHashBefore = await sha256(memEncPath);
+
+    const wrongMemEnc = new EncryptedStore({ dataDir: memDir, passphrase: "wrong-mem-passphrase" });
+    const wrongMem = new MemoryStore(join(memDir, "memory.json"), undefined, {
+      encryptedStore: wrongMemEnc,
+    });
+    await expect(wrongMem.load()).rejects.toThrow();
+    await expect(
+      wrongMem.save({ kind: "fact", text: "overwrite", provenanceClass: "owner_direct" }),
+    ).rejects.toThrow();
+    await expect(
+      wrongMem.applyPreferenceMutation({
+        subject: "ui",
+        field: "theme",
+        value: "dark",
+        source_event: {},
+      }),
+    ).rejects.toThrow();
+    await expect(
+      wrongMem.addGraphEdge({
+        sourceEntity: "a",
+        relation: "b",
+        targetEntity: "c",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toThrow();
+    await expect(wrongMem.invalidateFact("nonexistent")).rejects.toThrow();
+    expect(await sha256(memEncPath)).toBe(memHashBefore);
+
+    const unloadedMem = new MemoryStore(join(memDir, "memory.json"), undefined, {
+      encryptedStore: memEnc,
+    });
+    await expect(
+      unloadedMem.save({ kind: "fact", text: "unloaded overwrite", provenanceClass: "owner_direct" }),
+    ).rejects.toThrow(/before load\(\)/i);
+    await expect(
+      unloadedMem.applyPreferenceMutation({
+        subject: "ui",
+        field: "theme",
+        value: "light",
+        source_event: {},
+      }),
+    ).rejects.toThrow(/before load\(\)/i);
+    expect(await sha256(memEncPath)).toBe(memHashBefore);
+  });
+
+  it("verifies sealed her.db rows per table, detects her.db-wal without creating her.db-shm, and rejects whitespace-only passphrases", async () => {
+    // 1. Whitespace-only passphrases rejected in constructor & rotateKey()
+    const wsDir = await makeTempDir("astra-ws-pass-");
+    expect(() => new EncryptedStore({ dataDir: wsDir, passphrase: "   " })).toThrow(
+      KeyUnavailableError,
+    );
+    expect(() => new EncryptedStore({ dataDir: wsDir, passphrase: "\t\n" })).toThrow(/empty/i);
+    const validEnc = new EncryptedStore({ dataDir: wsDir, passphrase: "valid-passphrase-1" });
+    await expect(validEnc.rotateKey("   ")).rejects.toThrow(/empty/i);
+
+    // 2. Sealed her.db ONLY (no memory.enc) + wrong passphrase fails closed across all 6 sealed tables
+    const tableBuilders: {
+      name: string;
+      seed: (db: HerStore, enc: EncryptedStore) => Promise<void> | void;
+    }[] = [
+      {
+        name: "turns",
+        seed: async (db, enc) => {
+          const arc = new ConversationArchive(
+            join(dirnamePlaceholder(db.filePath), "conversations.jsonl"),
+            makeStubEmbedder(),
+            50,
+            db,
+            { encryptedStore: enc },
+          );
+          await arc.load();
+          await arc.add({ at: "2026-12-03T01:00:00.000Z", said: "q", reply: "a", outside: false });
+        },
+      },
+      {
+        name: "memory_facts",
+        seed: (db, enc) => {
+          db.run(
+            `INSERT INTO memory_facts (id, kind, subject, field, value, text, valid_from, ingested_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            "f1",
+            "fact",
+            enc.sealField("subj", "fact:f1:subject"),
+            enc.sealField("fld", "fact:f1:field"),
+            enc.sealField("val", "fact:f1:value"),
+            enc.sealField("sealed fact text", "fact:f1:text"),
+            "2026-12-03T01:00:00.000Z",
+            "2026-12-03T01:00:00.000Z",
+          );
+        },
+      },
+      {
+        name: "episodes",
+        seed: (db) => {
+          new EpisodicGraph(db).recordEpisode({
+            kind: "contextual_event",
+            contextBucket: "test",
+            activeApp: "kate",
+            mode: "coding",
+            summary: "sealed episode only",
+          });
+        },
+      },
+      {
+        name: "episode_contexts",
+        seed: (db) => {
+          db.ensureM2Tables();
+          new EpisodicGraph(db).recordEpisode({
+            kind: "contextual_event",
+            contextBucket: "test",
+            activeApp: "kate",
+            mode: "coding",
+            summary: "ep with context",
+            context: { windowTitle: "secret-doc.md", url: "https://internal.local/doc" },
+          });
+        },
+      },
+      {
+        name: "connector_items",
+        seed: async (db, enc) => {
+          db.ensureM2Tables();
+          const srcDir = await makeTempDir("astra-conn-src-");
+          const eml = join(srcDir, "msg.eml");
+          await writeFile(eml, "From: a@b.test\r\nSubject: Secret\r\n\r\nHidden body.", "utf8");
+          const mem = new MemoryStore(join(dirnamePlaceholder(db.filePath), "memory.json"), db, {
+            encryptedStore: enc,
+          });
+          const mgr = new MemoryConnectorManager({
+            dataDir: dirnamePlaceholder(db.filePath),
+            memoryStore: mem,
+            store: db,
+            encryptedStore: enc,
+            connectors: [new EmailConnector({ sources: [eml] })],
+          });
+          await mgr.ingestAll();
+          db.run("DELETE FROM memory_facts");
+          await rm(join(dirnamePlaceholder(db.filePath), "memory.enc"), { force: true });
+        },
+      },
+      {
+        name: "screen_timeline",
+        seed: async (db, enc) => {
+          db.ensureM2Tables();
+          const mem = new MemoryStore(join(dirnamePlaceholder(db.filePath), "memory.json"), db, {
+            encryptedStore: enc,
+          });
+          const tl = new ScreenTimelineConnector({
+            dataDir: dirnamePlaceholder(db.filePath),
+            memoryStore: mem,
+            store: db,
+            encryptedStore: enc,
+            enabled: true,
+          });
+          await tl.start();
+          await tl.recordActivity({
+            app: "kate",
+            title: "secret.ts",
+            url: "https://local.test",
+            path: "/tmp/secret.ts",
+            timestamp: "2026-12-03T01:00:00.000Z",
+          });
+          db.run("DELETE FROM memory_facts");
+          await rm(join(dirnamePlaceholder(db.filePath), "memory.enc"), { force: true });
+        },
+      },
+    ];
+
+    for (const tc of tableBuilders) {
+      const tDir = await makeTempDir(`astra-sealed-${tc.name}-`);
+      const rightEnc = new EncryptedStore({ dataDir: tDir, passphrase: "right-table-pass" });
+      const dbPath = join(tDir, "her.db");
+      const db = new HerStore(dbPath, { encryptedStore: rightEnc });
+      await tc.seed(db, rightEnc);
+      db.close();
+
+      // Ensure NO memory.enc exists; only her.db is present
+      expect(existsSync(join(tDir, "memory.enc"))).toBe(false);
+      expect(detectExistingCiphertextSync(tDir)).toEqual(["her.db"]);
+
+      const wrongEnc = new EncryptedStore({ dataDir: tDir, passphrase: "wrong-table-pass" });
+      expect(() => wrongEnc.verifyKeyAccess()).toThrow();
+      expect(() => new HerStore(dbPath, { encryptedStore: wrongEnc })).toThrow();
+      // Probing / failing must not create WAL/SHM sidecars
+      expect(existsSync(`${dbPath}-wal`)).toBe(false);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+    }
+
+    // 3. detectExistingCiphertextSync with her.db + her.db-wal (NO her.db-shm) must NOT create her.db-shm
+    const walDir = await makeTempDir("astra-wal-probe-");
+    const walEnc = new EncryptedStore({ dataDir: walDir, passphrase: "wal-probe-pass" });
+    const walDbPath = join(walDir, "her.db");
+    const walDb = new HerStore(walDbPath, { encryptedStore: walEnc });
+    new EpisodicGraph(walDb).recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "wal",
+      activeApp: "kate",
+      mode: "coding",
+      summary: "uncheckpointed wal secret",
+    });
+    // Close without settling or remove -shm after open so -wal exists without -shm
+    // (simulate torn/uncheckpointed WAL without SHM)
+    walDb.close();
+    // Write a synthetic valid WAL containing an enc:v1: token without -shm
+    const sealedToken = walEnc.sealField("wal-only-secret", "ep:99:summary");
+    await writeFile(`${walDbPath}-wal`, Buffer.from(`WALHDR\0${sealedToken}\0`, "utf8"));
+    expect(existsSync(`${walDbPath}-shm`)).toBe(false);
+
+    expect(detectExistingCiphertextSync(walDir)).toEqual(["her.db"]);
+    expect(existsSync(`${walDbPath}-shm`)).toBe(false);
+    const wrongWalEnc = new EncryptedStore({ dataDir: walDir, passphrase: "wrong-wal-pass" });
+    expect(() => wrongWalEnc.verifyKeyAccess()).toThrow();
+    expect(existsSync(`${walDbPath}-shm`)).toBe(false);
+  });
 });
+
+function dirnamePlaceholder(filePath: string): string {
+  return join(filePath, "..");
+}

@@ -1,5 +1,5 @@
 import { existsSync, statSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -280,5 +280,63 @@ describe("M2.1 Electron safeStorage Keyring & OS Keychain Adapters", () => {
     });
     const envStore = new EncryptedStore(withEnv);
     expect(envStore.verifyKeyAccess().mode).toBe("passphrase");
+
+    // Explicit unavailable secretBackend (e.g. Linux basic_text) must fail closed even if ASTRA_NAVI_PASSPHRASE is set
+    const basicTextRing = createElectronSafeStorageKeyring(
+      makeMockSafeStorage({ available: true, backend: "basic_text" }),
+      join(dir, "ks"),
+      { platform: "linux" },
+    );
+    const explicitUnavailable = resolveDefaultEncryptedStoreOptions({
+      dataDir: dir,
+      keyring: basicTextRing,
+      secretBackend: { platform: "linux", safeStorageAvailable: false, hasSecretService: false },
+      env: { ASTRA_NAVI_PASSPHRASE: "should-not-bypass-basic-text" },
+    });
+    expect(() => new EncryptedStore(explicitUnavailable).verifyKeyAccess()).toThrow(
+      KeyUnavailableError,
+    );
+  });
+
+  it("rejects symlinked keystoreDir and symlinked parent segments before chmodSync or reading", async () => {
+    const root = await makeTempDir("astra-safe-symdir-");
+    const victimDir = join(root, "victim");
+    await mkdir(victimDir, { mode: 0o755 });
+    await chmod(victimDir, 0o755);
+
+    const safeStorage = makeMockSafeStorage({ available: true, backend: "gnome_libsecret" });
+    // Seed a valid .safe file inside victimDir for a known keyId to ensure getSecret does not read through symlink
+    const directRing = createElectronSafeStorageKeyring(safeStorage, victimDir, { platform: "linux" });
+    directRing.setSecret("astranavi:victim:master-key", Buffer.alloc(32, 7));
+    await chmod(victimDir, 0o755);
+
+    const symKeystoreDir = join(root, "keystore_link");
+    await symlink(victimDir, symKeystoreDir);
+
+    const symRing = createElectronSafeStorageKeyring(safeStorage, symKeystoreDir, {
+      platform: "linux",
+    });
+    expect(() => symRing.getSecret("astranavi:victim:master-key")).toThrow(/Refused symlink/i);
+    expect(() => symRing.setSecret("astranavi:victim:master-key", Buffer.alloc(32, 9))).toThrow(
+      /Refused symlink/i,
+    );
+    // Target directory permissions must remain untouched (0o755, NOT 0o700)
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+
+    // Symlinked parent segment (e.g. userData -> victimParent) is also rejected before mkdir/chmod
+    const victimParent = join(root, "victim_parent");
+    await mkdir(victimParent, { mode: 0o755 });
+    await chmod(victimParent, 0o755);
+    const symParent = join(root, "userData_link");
+    await symlink(victimParent, symParent);
+    const nestedUnderSym = createElectronSafeStorageKeyring(
+      safeStorage,
+      join(symParent, "keystore"),
+      { platform: "linux" },
+    );
+    expect(() => nestedUnderSym.getSecret("k1")).toThrow(/Refused symlink/i);
+    expect(() => nestedUnderSym.setSecret("k1", Buffer.alloc(32, 3))).toThrow(/Refused symlink/i);
+    expect(existsSync(join(victimParent, "keystore"))).toBe(false);
+    expect(statSync(victimParent).mode & 0o777).toBe(0o755);
   });
 });

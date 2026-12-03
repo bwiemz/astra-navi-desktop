@@ -1,11 +1,19 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { KeyUnavailableError, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
+import {
+  EncryptedStore,
+  KeyUnavailableError,
+  type KeyringSecretBackend,
+} from "../src/core/encryptedStore.ts";
+import { EpisodicGraph } from "../src/core/episodic.ts";
 import { LocalApiServer } from "../src/core/localApiServer.ts";
 import { createMcpServer } from "../src/core/mcpServer.ts";
+import { importMemoryBundle } from "../src/core/memoryExport.ts";
+import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -284,5 +292,112 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
     ).rejects.toThrow(KeyUnavailableError);
 
     expect(existsSync(join(dataDir, ".memory.key"))).toBe(false);
+  });
+
+  it("fails closed on sealed her.db-only wrong passphrase across AstraDaemon, LocalApiServer, and McpServer without mutating dataDir, and rejects whitespace-only daemon passphrase", async () => {
+    const sha256 = async (path: string) =>
+      createHash("sha256").update(await readFile(path)).digest("hex");
+
+    const dir = await makeTempDir("astra-sealed-db-only-");
+    const dbPath = join(dir, "her.db");
+    const rightEnc = new EncryptedStore({ dataDir: dir, passphrase: "right-db-only-pass" });
+    const seedDb = new HerStore(dbPath, { encryptedStore: rightEnc });
+    new EpisodicGraph(seedDb).recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "test",
+      activeApp: "kate",
+      mode: "coding",
+      summary: "sealed-her-db-only-episode",
+    });
+    seedDb.close();
+
+    expect(existsSync(join(dir, "memory.enc"))).toBe(false);
+    const filesBefore = (await readdir(dir)).sort();
+    expect(filesBefore).toEqual(["her.db"]);
+    const hashBefore = await sha256(dbPath);
+
+    // 1. AstraDaemon with wrong passphrase must fail BEFORE creating config.json, startup-state.json, or WAL/SHM
+    const dWrong = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "wrong-db-only-pass",
+    });
+    await expect(dWrong.start()).rejects.toThrow();
+    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect(await sha256(dbPath)).toBe(hashBefore);
+
+    // 2. LocalApiServer with wrong passphrase must fail closed
+    const apiWrong = new LocalApiServer({
+      bearerToken: "tok",
+      dataDir: dir,
+      passphrase: "wrong-db-only-pass",
+    });
+    await expect(apiWrong.start()).rejects.toThrow();
+    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect(await sha256(dbPath)).toBe(hashBefore);
+
+    // 3. McpServer with wrong passphrase must fail closed
+    await expect(
+      createMcpServer({
+        bearerToken: "tok",
+        dataDir: dir,
+        passphrase: "wrong-db-only-pass",
+      }),
+    ).rejects.toThrow();
+    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect(await sha256(dbPath)).toBe(hashBefore);
+
+    // 4. AstraDaemon with whitespace-only passphrase fails closed
+    const freshDir = await makeTempDir("astra-ws-daemon-");
+    const dSpace = new AstraDaemon({
+      dataDirOverride: freshDir,
+      workspaceDirOverride: freshDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "   ",
+    });
+    await expect(dSpace.start()).rejects.toThrow(KeyUnavailableError);
+    expect(await readdir(freshDir)).toEqual([]);
+  });
+
+  it("encrypts fresh importMemoryBundle() targets into memory.enc + sealed her.db and fails closed when credentials are unavailable", async () => {
+    const freshEncryptedDir = await makeTempDir("astra-imp-enc-");
+    const bundle = {
+      schema: "astra.memory.v1",
+      "@context": "https://schema.org",
+      memories: [
+        {
+          id: "imp-secret-1",
+          kind: "fact",
+          text: "fresh-import-secret-payload-xyz",
+          provenanceClass: "owner_direct",
+        },
+      ],
+    };
+
+    // With Vitest ASTRA_NAVI_PASSPHRASE active, fresh import writes memory.enc + sealed her.db (never memory.json)
+    const imported = await importMemoryBundle({ dataDir: freshEncryptedDir, bundle });
+    expect(imported.importedMemories).toBe(1);
+    const entries = await readdir(freshEncryptedDir);
+    expect(entries).toContain("memory.enc");
+    expect(entries).not.toContain("memory.json");
+    expect(entries).not.toContain(".memory.key");
+    const rawMemEnc = await readFile(join(freshEncryptedDir, "memory.enc"), "utf8");
+    expect(rawMemEnc).not.toContain("fresh-import-secret-payload-xyz");
+    const rawDb = await readFile(join(freshEncryptedDir, "her.db"));
+    expect(rawDb.includes(Buffer.from("fresh-import-secret-payload-xyz", "utf8"))).toBe(false);
+
+    // Without credentials / unavailable keyring, importMemoryBundle fails closed before touching disk
+    const noCredsDir = await makeTempDir("astra-imp-nocreds-");
+    await expect(
+      importMemoryBundle({
+        dataDir: noCredsDir,
+        bundle,
+        secretBackend: { platform: "linux", safeStorageAvailable: false, hasSecretService: false },
+      }),
+    ).rejects.toThrow(KeyUnavailableError);
+    expect(await readdir(noCredsDir)).toEqual([]);
   });
 });
