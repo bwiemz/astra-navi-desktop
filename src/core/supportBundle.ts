@@ -291,8 +291,9 @@ export function collectConfigRedactionLists(
     ...mcpRedaction.identifiers,
   ]);
 
-  // Also include origin+pathname for URLs that carry query/credential components so Pass 1
-  // query stripping cannot prevent Pass 3 from scrubbing private URL paths (e.g., calendar feeds).
+  // Also include userinfo-stripped URLs, origin+pathname, origin, and non-loopback host/path
+  // variants so Pass 1 URL/userinfo/query stripping or embedded secrets cannot leave private
+  // hosts or paths exposed.
   const identifiers: string[] = [];
   const seenId = new Set<string>();
   const addId = (val: string): void => {
@@ -300,13 +301,41 @@ export function collectConfigRedactionLists(
     seenId.add(val);
     identifiers.push(val);
   };
+  const isLoopbackHostname = (host: string): boolean => {
+    const h = host.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
+  };
   for (const item of rawIdentifiers) {
     addId(item);
     if (/^https?:\/\//i.test(item)) {
       try {
         const parsed = new URL(item);
+        if (parsed.password) {
+          credentials.push(parsed.password);
+          try {
+            const decodedPw = decodeURIComponent(parsed.password);
+            if (decodedPw && decodedPw !== parsed.password) credentials.push(decodedPw);
+          } catch {
+            // Keep raw password if percent-decoding fails.
+          }
+        }
+        const stripped = new URL(parsed.toString());
+        stripped.username = "";
+        stripped.password = "";
+        const strippedStr = stripped.toString();
+        if (strippedStr && strippedStr !== item) addId(strippedStr);
         const withoutQuery = `${parsed.origin}${parsed.pathname}`;
         if (withoutQuery && withoutQuery !== item) addId(withoutQuery);
+        if (parsed.origin && parsed.origin !== item) addId(parsed.origin);
+        if (!isLoopbackHostname(parsed.hostname)) {
+          if (parsed.pathname && parsed.pathname !== "/") {
+            addId(`${parsed.host}${parsed.pathname}`);
+          }
+          if (parsed.host) addId(parsed.host);
+          if (parsed.hostname && !COMMON_IDENTIFIER_DICTIONARY_WORDS.has(parsed.hostname.toLowerCase())) {
+            addId(parsed.hostname);
+          }
+        }
       } catch {
         // Not a parseable URL; keep raw item.
       }
@@ -367,8 +396,8 @@ export function redactSupportText(
   credentialSecrets: readonly string[] = [],
   strictCredentialSecrets: readonly string[] = [],
 ): { text: string; count: number } {
-  let out = withoutSecrets(text);
-  let count = out === text ? 0 : 1;
+  let out = text;
+  let count = 0;
 
   const replaceCount = (pattern: RegExp, replacement: string | ((m: string, ...args: string[]) => string)): void => {
     const next =
@@ -381,7 +410,67 @@ export function redactSupportText(
     }
   };
 
-  // --- Pass 1: Structural scrubbers FIRST (paths, keys, emails, URLs, IPv4, IPv6) ---
+  // --- Helper for longest-first literal redaction ---
+  const dedupeLongestFirst = (
+    rawList: readonly string[],
+    predicate: (s: string) => boolean,
+  ): string[] => {
+    const seenExact = new Set<string>();
+    const ordered: string[] = [];
+    for (const raw of rawList) {
+      const secret = raw.trim();
+      if (!predicate(secret)) continue;
+      if (seenExact.has(secret)) continue;
+      seenExact.add(secret);
+      ordered.push(secret);
+    }
+    ordered.sort((a, b) => b.length - a.length);
+    return ordered;
+  };
+
+  const scrubOrderedLiterals = (ordered: readonly string[]): void => {
+    for (const secret of ordered) {
+      if (secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)) {
+        replaceCount(
+          new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi"),
+          "[redacted]",
+        );
+      } else {
+        replaceCount(new RegExp(escapeRegexLiteral(secret), "gi"), "[redacted]");
+      }
+    }
+  };
+
+  // Build combined longest-first literal list across strict credentials, non-exempt MCP credentials,
+  // and non-dictionary identifiers so short credentials (e.g. "nas") never fracture longer URLs/FQDNs.
+  const combinedRaw = [
+    ...strictCredentialSecrets.map((s) => s.trim()).filter((s) => s.length >= 2),
+    ...credentialSecrets.map((s) => s.trim()).filter(shouldRedactCredentialLiteral),
+    ...identifierSecrets.map((s) => s.trim()).filter(shouldRedactIdentifierLiteral),
+  ];
+  const seenLowerCombined = new Set<string>();
+  const combinedOrdered = dedupeLongestFirst(combinedRaw, (s) => s.length >= 2).filter((secret) => {
+    const lower = secret.toLowerCase();
+    if (seenLowerCombined.has(lower)) return false;
+    seenLowerCombined.add(lower);
+    return true;
+  });
+
+  // Pass 0: Configured literals containing URL/query/assignment/special characters (anything outside
+  // [A-Za-z0-9_.-]) MUST run longest-first BEFORE `withoutSecrets` and Pass 1 URL/query scrubbers
+  // so embedded `user:pass@`, `token=...`, and `?` inside API keys/URLs never break full URL matching.
+  const preStructuralLiterals = combinedOrdered.filter((s) => !/^[A-Za-z0-9_.-]+$/.test(s));
+  const postStructuralLiterals = combinedOrdered.filter((s) => /^[A-Za-z0-9_.-]+$/.test(s));
+
+  scrubOrderedLiterals(preStructuralLiterals);
+
+  const afterWithoutSecrets = withoutSecrets(out);
+  if (afterWithoutSecrets !== out) {
+    count += 1;
+    out = afterWithoutSecrets;
+  }
+
+  // --- Pass 1: Structural scrubbers (paths, keys, emails, URLs, IPv4, IPv6) ---
   const currentHome = homedir();
   if (currentHome && currentHome.length > 1 && out.includes(currentHome)) {
     out = out.split(currentHome).join("~");
@@ -438,56 +527,8 @@ export function redactSupportText(
     "[redacted-ip]",
   );
 
-  // --- Helper for longest-first literal redaction ---
-  const dedupeLongestFirst = (
-    rawList: readonly string[],
-    predicate: (s: string) => boolean,
-  ): string[] => {
-    const seenExact = new Set<string>();
-    const ordered: string[] = [];
-    for (const raw of rawList) {
-      const secret = raw.trim();
-      if (!predicate(secret)) continue;
-      if (seenExact.has(secret)) continue;
-      seenExact.add(secret);
-      ordered.push(secret);
-    }
-    ordered.sort((a, b) => b.length - a.length);
-    return ordered;
-  };
-
-  const scrubLiteralList = (rawList: readonly string[], predicate: (s: string) => boolean): void => {
-    const seenLower = new Set<string>();
-    const ordered = dedupeLongestFirst(rawList, predicate).filter((secret) => {
-      const lower = secret.toLowerCase();
-      if (seenLower.has(lower)) return false;
-      seenLower.add(lower);
-      return true;
-    });
-
-    for (const secret of ordered) {
-      if (secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)) {
-        replaceCount(
-          new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi"),
-          "[redacted]",
-        );
-      } else {
-        replaceCount(new RegExp(escapeRegexLiteral(secret), "gi"), "[redacted]");
-      }
-    }
-  };
-
-  // --- Pass 2: Credentials ALWAYS (longest-first, case-insensitive) ---
-  // Strict credentials (explicit API keys/passwords/PINs) are NEVER exempted by COMMON_NON_SECRET_LITERALS;
-  // legacy/MCP env credentials (`credentialSecrets`) retain COMMON_NON_SECRET_LITERALS exemptions for DEBUG=true / LOG_LEVEL=info.
-  const combinedCredentials = [
-    ...strictCredentialSecrets.map((s) => s.trim()).filter((s) => s.length >= 2),
-    ...credentialSecrets.map((s) => s.trim()).filter(shouldRedactCredentialLiteral),
-  ];
-  scrubLiteralList(combinedCredentials, (s) => s.length >= 2);
-
-  // --- Pass 3a: Non-dictionary identifiers (longest-first, case-insensitive) ---
-  scrubLiteralList(identifierSecrets, shouldRedactIdentifierLiteral);
+  // --- Pass 2: Remaining combined credentials & non-dictionary identifiers (longest-first, case-insensitive) ---
+  scrubOrderedLiterals(postStructuralLiterals);
 
   // --- Pass 3b: Dictionary-word identifiers (`home`, `Mark`, `Will`, etc.) ---
   // Redact exact-case matches when configured with uppercase (e.g. `Mark`, `Home`, `Will`)

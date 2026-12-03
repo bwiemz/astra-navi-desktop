@@ -365,4 +365,60 @@ describe("redacted support bundle", () => {
     expect(json).toContain("log=info");
     expect(json).not.toContain("Explicit cred true");
   });
+
+  it("scrubs userinfo URLs, token=-embedded URLs, ?-containing API keys, and credential-overlapping URLs longest-first (F05b)", () => {
+    const lists = collectConfigRedactionLists({
+      providers: {
+        openai: {
+          apiKey: "nas",
+          baseUrl: "https://user:pass@my-openai-proxy.internal:8443/v1",
+        },
+        anthropic: {
+          apiKey: "a+b*c?12",
+          baseUrl: "https://secret-proxy.internal/token=abc123/v1",
+        },
+        gemini: {
+          apiKey: "gem-key-1",
+          baseUrl: "https://nas.tail1234.ts.net/v1",
+        },
+      },
+      agenda: {
+        calendars: [{ source: "https://alice:calpass@private-cal.internal/feed.ics?token=tok1" }],
+      },
+      mcp: {
+        servers: [{ url: "https://tok:sec@mcp-secret.internal:9443/sse?k=1" }],
+      },
+    });
+
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: "24.0.0",
+      recentErrors: [
+        "Calendar error at https://alice:calpass@private-cal.internal/feed.ics?token=tok1",
+        "Calendar variant at https://alice:calpass@private-cal.internal/feed.ics?other=2",
+        "MCP error at https://tok:sec@mcp-secret.internal:9443/sse?k=1",
+        "Proxy error at https://user:pass@my-openai-proxy.internal:8443/v1",
+        "Failed connecting to https://secret-proxy.internal/token=abc123/v1",
+        "URL embedded key https://api.example.com/v1/a+b*c?12/chat",
+        "Failed connecting to https://nas.tail1234.ts.net/v1 with key nas",
+      ],
+      credentialLiterals: lists.credentials,
+      mcpEnvLiterals: lists.mcpCredentials,
+      extraSecretLiterals: lists.identifiers,
+    });
+
+    const json = formatSupportBundleJson(bundle);
+    expect(json).not.toContain("private-cal.internal");
+    expect(json).not.toContain("calpass");
+    expect(json).not.toContain("mcp-secret.internal");
+    expect(json).not.toContain("my-openai-proxy.internal");
+    expect(json).not.toContain("secret-proxy.internal");
+    expect(json).not.toContain("abc123");
+    expect(json).not.toContain("a+b*c");
+    expect(json).not.toContain("tail1234.ts.net");
+    expect(json).not.toMatch(/\bnas\b/i);
+  });
 });
