@@ -188,4 +188,90 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
       await daemon.stop();
     }
   });
+
+  it("reflects sibling mcpServer and a2a status dynamically on LocalApiServer when enabled after localApi", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-daemon-sibling-refs-"));
+    tempDirs.push(dir);
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      const apiToken = "astra_tok_local_api_sibling_1234567890";
+      await daemon.getConfigStore().update({
+        listeners: {
+          ...daemon.getConfigStore().value.listeners,
+          localApi: {
+            enabled: true,
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: apiToken,
+            allowedNamespaces: [""],
+            allowedVisibilities: ["public", "shared"],
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig();
+
+      const apiUrl = daemon.getListenersStatus().localApi.baseUrl;
+      expect(apiUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const mcpBefore = (await (
+        await fetch(`${apiUrl}/v1/mcp`, {
+          headers: { Authorization: `Bearer ${apiToken}` },
+        })
+      ).json()) as { outboundServer: unknown };
+      expect(mcpBefore.outboundServer).toBeNull();
+
+      const a2aBefore = (await (
+        await fetch(`${apiUrl}/v1/a2a`, {
+          headers: { Authorization: `Bearer ${apiToken}` },
+        })
+      ).json()) as { transport: unknown };
+      expect(a2aBefore.transport).toBeNull();
+
+      // Enable mcpServer and a2a without modifying localApi config
+      await daemon.getConfigStore().update({
+        listeners: {
+          ...daemon.getConfigStore().value.listeners,
+          mcpServer: {
+            enabled: true,
+            transport: "http",
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: "astra_tok_mcp_sibling_1234567890",
+          },
+          a2a: {
+            enabled: true,
+            lanOptIn: false,
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: "astra_tok_a2a_sibling_1234567890",
+            allowPublicRelay: false,
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig();
+
+      const mcpAfter = (await (
+        await fetch(`${apiUrl}/v1/mcp`, {
+          headers: { Authorization: `Bearer ${apiToken}` },
+        })
+      ).json()) as { outboundServer: { running: boolean; baseUrl: string | null } | null };
+      expect(mcpAfter.outboundServer?.running).toBe(true);
+      expect(mcpAfter.outboundServer?.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const a2aAfter = (await (
+        await fetch(`${apiUrl}/v1/a2a`, {
+          headers: { Authorization: `Bearer ${apiToken}` },
+        })
+      ).json()) as { transport: { nodeId: string; url: string | null } | null };
+      expect(a2aAfter.transport?.url).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

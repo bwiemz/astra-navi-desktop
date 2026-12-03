@@ -1,8 +1,10 @@
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { EpisodicGraph } from "../src/core/episodic.ts";
 import { LocalEventBus } from "../src/core/eventBus.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { generateListenerToken } from "../src/core/listenerSecurity.ts";
@@ -483,5 +485,386 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     });
     expect(sse2.status).toBe(429);
     sseController1.abort();
+  });
+
+  it("rejects duplicate Host and Origin headers over raw TCP with 403", async () => {
+    const token = generateListenerToken();
+    const api = new LocalApiServer({ bearerToken: token });
+    closers.push(() => api.stop());
+    await api.start();
+
+    const port = Number(new URL(api.baseUrl).port);
+
+    const sendRaw = (rawRequest: string): Promise<string> =>
+      new Promise((resolveRaw, rejectRaw) => {
+        const chunks: Buffer[] = [];
+        const sock = createConnection({ host: "127.0.0.1", port }, () => {
+          sock.write(rawRequest);
+        });
+        sock.on("data", (chunk: Buffer | string) =>
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk),
+        );
+        sock.on("end", () => resolveRaw(Buffer.concat(chunks).toString("utf8")));
+        sock.on("close", () => resolveRaw(Buffer.concat(chunks).toString("utf8")));
+        sock.on("error", rejectRaw);
+      });
+
+    const dupHostValidFirst = await sendRaw(
+      `GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.com:${port}\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(dupHostValidFirst).toMatch(/^HTTP\/1\.1 403\b/);
+
+    const dupHostSame = await sendRaw(
+      `GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(dupHostSame).toMatch(/^HTTP\/1\.1 403\b/);
+
+    const dupOrigin = await sendRaw(
+      `GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(dupOrigin).toMatch(/^HTTP\/1\.1 403\b/);
+  });
+
+  it("withholds global episodes from namespace- or visibility-scoped tokens in direct LocalApiServer and AstraDaemon", async () => {
+    const dir = await makeTempDir("astra-local-api-ep-scope-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "personal:notes",
+      activeApp: "Notes",
+      mode: "active",
+      summary: "alpha personal medical episode",
+    });
+
+    const defaultToken = generateListenerToken();
+    const workScopedToken = generateListenerToken();
+    const publicOnlyToken = generateListenerToken();
+
+    const api = new LocalApiServer({
+      memory,
+      episodicGraph: episodic,
+      tokens: [
+        {
+          id: "tok-default",
+          token: defaultToken,
+          scopes: ["read:health", "read:memory"],
+        },
+        {
+          id: "tok-work",
+          token: workScopedToken,
+          scopes: ["read:health", "read:memory"],
+          memoryScope: { namespaces: ["work"] },
+        },
+        {
+          id: "tok-public",
+          token: publicOnlyToken,
+          scopes: ["read:health", "read:memory"],
+          memoryScope: { visibilities: ["public"] },
+        },
+      ],
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const defaultRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${defaultToken}`,
+      },
+      body: JSON.stringify({ query: "alpha" }),
+    });
+    expect(defaultRes.status).toBe(200);
+    const defaultJson = (await defaultRes.json()) as { episodes: Array<{ summary: string }> };
+    expect(defaultJson.episodes.map((e) => e.summary)).toContain("alpha personal medical episode");
+
+    for (const scopedToken of [workScopedToken, publicOnlyToken]) {
+      const scopedRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({ query: "alpha" }),
+      });
+      expect(scopedRes.status).toBe(200);
+      const scopedJson = (await scopedRes.json()) as { episodes: unknown[] };
+      expect(scopedJson.episodes).toEqual([]);
+    }
+
+    // Also verify live AstraDaemon with allowedNamespaces: ["work"] does not leak global episodes
+    const daemonDir = await makeTempDir("astra-daemon-ep-scope-");
+    const daemonToken = generateListenerToken();
+    const daemon = new AstraDaemon({
+      dataDirOverride: daemonDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    closers.push(() => daemon.stop());
+    await daemon.start();
+
+    daemon.getEpisodicGraph()?.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "personal:calendar",
+      activeApp: "Calendar",
+      mode: "active",
+      summary: "Personal dinner reservation note",
+    });
+
+    await daemon.getConfigStore().update({
+      listeners: {
+        ...daemon.getConfigStore().value.listeners,
+        localApi: {
+          enabled: true,
+          host: "127.0.0.1",
+          port: 0,
+          bearerToken: daemonToken,
+          allowedNamespaces: ["work"],
+          allowedVisibilities: ["shared"],
+        },
+      },
+    });
+    await daemon.syncListenersFromConfig();
+
+    const daemonBaseUrl = daemon.getListenersStatus().localApi.baseUrl;
+    expect(daemonBaseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const daemonSearchRes = await fetch(`${daemonBaseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${daemonToken}`,
+      },
+      body: JSON.stringify({ query: "Personal dinner" }),
+    });
+    expect(daemonSearchRes.status).toBe(200);
+    const daemonJson = (await daemonSearchRes.json()) as { episodes: unknown[] };
+    expect(daemonJson.episodes).toEqual([]);
+  });
+
+  it("filters SSE memory.* tags/kinds via isMemoryInAccessScope and enforces mcp.*/a2a.*/health.* scopes", async () => {
+    const workToken = generateListenerToken();
+    const eventsOnlyToken = generateListenerToken();
+    const api = new LocalApiServer({
+      tokens: [
+        {
+          id: "tok-work-sse",
+          token: workToken,
+          scopes: ["read:events", "read:memory"],
+          memoryScope: {
+            namespaces: ["work"],
+            visibilities: ["public", "shared"],
+            kinds: ["fact"],
+          },
+        },
+        {
+          id: "tok-events-only",
+          token: eventsOnlyToken,
+          scopes: ["read:events"],
+        },
+      ],
+    });
+    closers.push(() => api.stop());
+    await api.start();
+
+    const readStreamChunks = async (token: string): Promise<{ controller: AbortController; getText: () => string }> => {
+      const controller = new AbortController();
+      const res = await fetch(`${api.baseUrl}/v1/events`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Missing SSE body reader");
+      const decoder = new TextDecoder();
+      let buf = "";
+      void (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) buf += decoder.decode(value, { stream: true });
+          }
+        } catch {
+          // Abort closes stream
+        }
+      })();
+      // Wait briefly for initial ": connected\n\n"
+      await new Promise((r) => setTimeout(r, 30));
+      return { controller, getText: () => buf };
+    };
+
+    const workStream = await readStreamChunks(workToken);
+    const eventsOnlyStream = await readStreamChunks(eventsOnlyToken);
+    try {
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        tags: ["private"],
+        text: "WORK_TAG_PRIVATE_SECRET",
+      });
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        tags: ["visibility:private"],
+        text: "WORK_VIS_PRIVATE_SECRET",
+      });
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        tags: ["sensitive"],
+        text: "WORK_TAG_SENSITIVE_SECRET",
+      });
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        tags: ["sensitivity:sensitive"],
+        text: "WORK_SENS_TAG_SECRET",
+      });
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        kind: "preference",
+        visibility: "shared",
+        text: "WORK_WRONG_KIND_SECRET",
+      });
+      api.emitEvent("memory.saved", {
+        namespace: "work",
+        kind: "fact",
+        visibility: "shared",
+        text: "WORK_ALLOWED_PUBLIC_FACT",
+      });
+
+      api.emitEvent("mcp.called", { tool: "MCP_SECRET_EVENT" });
+      api.emitEvent("MCP.called", { tool: "MCP_UPPER_SECRET_EVENT" });
+      api.emitEvent("a2a.message", { peer: "A2A_SECRET_EVENT" });
+      api.emitEvent("health.changed", { ok: false, secretFlag: "HEALTH_SECRET_EVENT" });
+      api.emitEvent("system.notice", { msg: "GENERAL_ALLOWED_EVENT" });
+
+      await new Promise((r) => setTimeout(r, 60));
+
+      const workText = workStream.getText();
+      expect(workText).not.toContain("WORK_TAG_PRIVATE_SECRET");
+      expect(workText).not.toContain("WORK_VIS_PRIVATE_SECRET");
+      expect(workText).not.toContain("WORK_TAG_SENSITIVE_SECRET");
+      expect(workText).not.toContain("WORK_SENS_TAG_SECRET");
+      expect(workText).not.toContain("WORK_WRONG_KIND_SECRET");
+      expect(workText).toContain("WORK_ALLOWED_PUBLIC_FACT");
+      // workToken lacks read:mcp / read:a2a / read:health
+      expect(workText).not.toContain("MCP_SECRET_EVENT");
+      expect(workText).not.toContain("A2A_SECRET_EVENT");
+      expect(workText).not.toContain("HEALTH_SECRET_EVENT");
+
+      const eventsOnlyText = eventsOnlyStream.getText();
+      expect(eventsOnlyText).not.toContain("WORK_ALLOWED_PUBLIC_FACT");
+      expect(eventsOnlyText).not.toContain("MCP_SECRET_EVENT");
+      expect(eventsOnlyText).not.toContain("MCP_UPPER_SECRET_EVENT");
+      expect(eventsOnlyText).not.toContain("A2A_SECRET_EVENT");
+      expect(eventsOnlyText).not.toContain("HEALTH_SECRET_EVENT");
+      expect(eventsOnlyText).toContain("GENERAL_ALLOWED_EVENT");
+    } finally {
+      workStream.controller.abort();
+      eventsOnlyStream.controller.abort();
+    }
+  });
+
+  it("enforces Slowloris and Slow-POST timeouts promptly while keeping SSE streams open", async () => {
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      bearerToken: token,
+      headersTimeoutMs: 150,
+      requestTimeoutMs: 200,
+    });
+    closers.push(() => api.stop());
+    await api.start();
+
+    const port = Number(new URL(api.baseUrl).port);
+
+    // 1. Slowloris partial HTTP headers must be closed promptly (< 1500ms)
+    const slowlorisResult = await new Promise<{ elapsedMs: number; data: string }>((resolveTest, rejectTest) => {
+      const startMs = Date.now();
+      const chunks: Buffer[] = [];
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(`GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`);
+      });
+      const failTimer = setTimeout(() => {
+        sock.destroy();
+        rejectTest(new Error("Slowloris socket stayed open beyond 1500ms"));
+      }, 1500);
+      sock.on("data", (c: Buffer | string) =>
+        chunks.push(typeof c === "string" ? Buffer.from(c) : c),
+      );
+      sock.on("close", () => {
+        clearTimeout(failTimer);
+        resolveTest({
+          elapsedMs: Date.now() - startMs,
+          data: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+      sock.on("error", () => {
+        // ECONNRESET after server destroy is acceptable on close
+      });
+    });
+    expect(slowlorisResult.elapsedMs).toBeLessThan(1500);
+
+    // 2. Slow-POST incomplete body must return 408 and close promptly (< 1500ms)
+    const slowPostResult = await new Promise<{ elapsedMs: number; data: string }>((resolveTest, rejectTest) => {
+      const startMs = Date.now();
+      const chunks: Buffer[] = [];
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(
+          `POST /v1/memory/search HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"query":`,
+        );
+      });
+      const failTimer = setTimeout(() => {
+        sock.destroy();
+        rejectTest(new Error("Slow-POST socket stayed open beyond 1500ms"));
+      }, 1500);
+      sock.on("data", (c: Buffer | string) =>
+        chunks.push(typeof c === "string" ? Buffer.from(c) : c),
+      );
+      sock.on("close", () => {
+        clearTimeout(failTimer);
+        resolveTest({
+          elapsedMs: Date.now() - startMs,
+          data: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+      sock.on("error", () => {
+        // Ignore reset on teardown
+      });
+    });
+    expect(slowPostResult.elapsedMs).toBeLessThan(1500);
+    expect(slowPostResult.data).toMatch(/^HTTP\/1\.1 408\b/);
+
+    // 3. Legitimate SSE stream stays open past requestTimeoutMs (200ms)
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${api.baseUrl}/v1/events`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: sseController.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    if (!reader) throw new Error("Missing SSE body reader");
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    void (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) sseBuf += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // Abort closes stream
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 350));
+    api.emitEvent("system.keepalive", { alive: true });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sseBuf).toContain("system.keepalive");
+    sseController.abort();
   });
 });

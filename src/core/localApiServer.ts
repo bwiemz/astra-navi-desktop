@@ -16,10 +16,12 @@ import { LocalEventBus } from "./eventBus.ts";
 import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   ALL_LOCAL_API_SCOPES,
+  DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   ListenerTokenRegistry,
   PerClientRateLimiter,
   SseClientRegistry,
   applyHardenedHttpServerTimeouts,
+  buildHardenedHttpServerOptions,
   disableSocketTimeoutForSse,
   extractBearerToken,
   formatHostForUrl,
@@ -31,6 +33,9 @@ import {
   type ListenerTokenInput,
   type LocalApiScope,
   type MemoryAccessScope,
+  type MemoryScopeCandidate,
+  type MemorySensitivity,
+  type MemoryVisibility,
   type VerifiedListenerToken,
 } from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
@@ -77,9 +82,9 @@ export interface LocalApiServerOptions {
   workflowRecorder?: WorkflowRecorder;
   workflowRunner?: WorkflowRunner;
   mcpHub?: McpHub;
-  mcpServer?: McpServer;
+  mcpServer?: McpServer | (() => McpServer | null | undefined);
   a2aPolicy?: A2aPolicyEngine;
-  a2aTransport?: A2aTransport;
+  a2aTransport?: A2aTransport | (() => A2aTransport | null | undefined);
   rateLimitPerMinute?: number;
   rateLimitNow?: () => number;
   maxBodyBytes?: number;
@@ -103,6 +108,27 @@ function safeDecodePathParam(raw: string): string | null {
     }
     throw err;
   }
+}
+
+function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandidate {
+  const namespace = typeof data["namespace"] === "string" ? data["namespace"] : undefined;
+  const rawVis = data["visibility"];
+  const visibility: MemoryVisibility | undefined =
+    rawVis === "public" || rawVis === "shared" || rawVis === "private" ? rawVis : undefined;
+  const rawSens = data["sensitivity"];
+  const sensitivity: MemorySensitivity | undefined =
+    rawSens === "normal" || rawSens === "sensitive" ? rawSens : undefined;
+  const kind = typeof data["kind"] === "string" ? (data["kind"] as Memory["kind"]) : undefined;
+  const tags = Array.isArray(data["tags"])
+    ? data["tags"].filter((t): t is string => typeof t === "string")
+    : undefined;
+  return {
+    ...(namespace !== undefined ? { namespace } : {}),
+    ...(visibility !== undefined ? { visibility } : {}),
+    ...(sensitivity !== undefined ? { sensitivity } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }
 
 function scrubUnknown(value: unknown, depth = 0): unknown {
@@ -339,6 +365,12 @@ export class LocalApiServer {
   }
 
   private isEpisodeAllowed(ep: EpisodeRecord, ctx: PolicyContext): boolean {
+    if (
+      ep.provenanceClass === "outside_tainted" ||
+      (ep.validUntil !== null && ep.validUntil !== undefined)
+    ) {
+      return false;
+    }
     if (this.options.exclusionPolicy?.isEpisodeExcluded(ep)) {
       return false;
     }
@@ -420,32 +452,40 @@ export class LocalApiServer {
     data: Record<string, unknown>,
     identity: VerifiedListenerToken,
   ): boolean {
-    if (eventName.startsWith("memory.")) {
+    const normalized = eventName.trim().toLowerCase();
+    if (normalized.startsWith("memory.")) {
       if (!this.tokenRegistry.hasScope(identity, "read:memory")) return false;
-      const ns = typeof data["namespace"] === "string" ? data["namespace"].trim() : "";
+      if (!isMemoryInAccessScope(toMemoryScopeCandidate(data), identity.memoryScope)) {
+        return false;
+      }
+      const nested = data["memory"];
       if (
-        !identity.memoryScope.allowAllNamespaces &&
-        !identity.memoryScope.namespaces.includes(ns)
+        typeof nested === "object" &&
+        nested !== null &&
+        !Array.isArray(nested) &&
+        !isMemoryInAccessScope(
+          toMemoryScopeCandidate(nested as Record<string, unknown>),
+          identity.memoryScope,
+        )
       ) {
         return false;
       }
-      const vis = data["visibility"];
-      const sens = data["sensitivity"];
-      if (
-        (vis === "private" || sens === "sensitive") &&
-        !identity.memoryScope.visibilities.includes("private")
-      ) {
-        return false;
-      }
+      return true;
     }
-    if (eventName.startsWith("task.") && !this.tokenRegistry.hasScope(identity, "read:tasks")) {
-      return false;
+    if (normalized.startsWith("task.")) {
+      return this.tokenRegistry.hasScope(identity, "read:tasks");
     }
-    if (
-      eventName.startsWith("workflow.") &&
-      !this.tokenRegistry.hasScope(identity, "read:workflows")
-    ) {
-      return false;
+    if (normalized.startsWith("workflow.")) {
+      return this.tokenRegistry.hasScope(identity, "read:workflows");
+    }
+    if (normalized.startsWith("mcp.")) {
+      return this.tokenRegistry.hasScope(identity, "read:mcp");
+    }
+    if (normalized.startsWith("a2a.")) {
+      return this.tokenRegistry.hasScope(identity, "read:a2a");
+    }
+    if (normalized.startsWith("health.")) {
+      return this.tokenRegistry.hasScope(identity, "read:health");
     }
     return true;
   }
@@ -501,28 +541,34 @@ export class LocalApiServer {
 
   private readJsonBody(req: IncomingMessage): Promise<
     | { ok: true; data: Record<string, unknown> }
-    | { ok: false; status: 400 | 413; error: string }
+    | { ok: false; status: 400 | 408 | 413; error: string }
   > {
+    const bodyTimeoutMs = Math.max(
+      100,
+      this.options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    );
     return new Promise((resolveBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
       let done = false;
 
-      req.on("data", (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         if (done) return;
         total += chunk.length;
         if (total > this.maxBodyBytes) {
           done = true;
+          cleanup();
           req.pause();
           resolveBody({ ok: false, status: 413, error: "Payload too large" });
           return;
         }
         chunks.push(chunk);
-      });
+      };
 
-      req.on("end", () => {
+      const onEnd = (): void => {
         if (done) return;
         done = true;
+        cleanup();
         const raw = Buffer.concat(chunks).toString("utf8").trim();
         if (!raw) {
           resolveBody({ ok: true, data: {} });
@@ -538,13 +584,43 @@ export class LocalApiServer {
         } catch {
           resolveBody({ ok: false, status: 400, error: "Invalid JSON body" });
         }
-      });
+      };
 
-      req.on("error", () => {
+      const onError = (): void => {
         if (done) return;
         done = true;
+        cleanup();
         resolveBody({ ok: false, status: 400, error: "Request stream error" });
-      });
+      };
+
+      const onClose = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolveBody({ ok: false, status: 400, error: "Request stream closed" });
+      };
+
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        req.pause();
+        resolveBody({ ok: false, status: 408, error: "Request body timeout" });
+      }, bodyTimeoutMs);
+      timer.unref?.();
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("close", onClose);
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("close", onClose);
     });
   }
 
@@ -554,15 +630,21 @@ export class LocalApiServer {
     body: unknown,
     extraHeaders: Record<string, string> = {},
   ): void {
+    if (res.destroyed || res.writableEnded) return;
     const scrubbed = scrubUnknown(body);
     const json = JSON.stringify(scrubbed);
+    const shouldClose = status === 408 || status === 413;
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": String(Buffer.byteLength(json)),
       ...extraHeaders,
-      ...(status === 413 ? { Connection: "close" } : {}),
+      ...(shouldClose ? { Connection: "close" } : {}),
     });
-    res.end(json);
+    res.end(json, () => {
+      if (shouldClose) {
+        res.socket?.destroy();
+      }
+    });
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -849,10 +931,14 @@ export class LocalApiServer {
             description: withoutSecrets(t.tool.description ?? ""),
           }))
         : [];
-      const outboundServer = this.options.mcpServer
+      const mcpSrv =
+        typeof this.options.mcpServer === "function"
+          ? this.options.mcpServer()
+          : this.options.mcpServer;
+      const outboundServer = mcpSrv
         ? {
-            running: Boolean(this.options.mcpServer.baseUrl),
-            baseUrl: this.options.mcpServer.baseUrl || null,
+            running: Boolean(mcpSrv.baseUrl),
+            baseUrl: mcpSrv.baseUrl || null,
           }
         : null;
       this.sendJson(res, 200, { inboundTools, outboundServer });
@@ -864,11 +950,15 @@ export class LocalApiServer {
       if (!ctx) return;
       const peers = this.options.a2aPolicy ? this.options.a2aPolicy.listPeers() : {};
       const rulesCount = this.options.a2aPolicy ? this.options.a2aPolicy.listRules().length : 0;
-      const transport = this.options.a2aTransport
+      const a2aTx =
+        typeof this.options.a2aTransport === "function"
+          ? this.options.a2aTransport()
+          : this.options.a2aTransport;
+      const transport = a2aTx
         ? {
-            nodeId: this.options.a2aTransport.nodeId,
-            url: this.options.a2aTransport.url || null,
-            outboxCount: this.options.a2aTransport.getOutbox().length,
+            nodeId: a2aTx.nodeId,
+            url: a2aTx.url || null,
+            outboxCount: a2aTx.getOutbox().length,
           }
         : null;
       this.sendJson(res, 200, { peers, rulesCount, transport });
@@ -911,7 +1001,12 @@ export class LocalApiServer {
       });
     }
 
-    const server = createServer((req, res) => {
+    const timeoutOpts = {
+      headersTimeoutMs: this.options.headersTimeoutMs,
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      keepAliveTimeoutMs: this.options.keepAliveTimeoutMs,
+    };
+    const server = createServer(buildHardenedHttpServerOptions(timeoutOpts), (req, res) => {
       void this.handleRequest(req, res).catch((err: unknown) => {
         if (!res.headersSent) {
           this.sendJson(res, 500, {
@@ -920,11 +1015,7 @@ export class LocalApiServer {
         }
       });
     });
-    applyHardenedHttpServerTimeouts(server, {
-      headersTimeoutMs: this.options.headersTimeoutMs,
-      requestTimeoutMs: this.options.requestTimeoutMs,
-      keepAliveTimeoutMs: this.options.keepAliveTimeoutMs,
-    });
+    applyHardenedHttpServerTimeouts(server, timeoutOpts);
     server.on("clientError", (_err, socket) => socket.destroy());
 
     await new Promise<void>((resolveListen, rejectListen) => {
@@ -1306,9 +1397,9 @@ export function registerEcosystemSubsystem(
               exclusionPolicy: deps.exclusionPolicy,
               offlineCoordinator: ctx.offlineCoordinator,
               mcpHub: ctx.mcpHub,
-              mcpServer: mcpServer ?? undefined,
+              mcpServer: () => mcpServer,
               a2aPolicy: deps.a2aPolicy,
-              a2aTransport: a2aTransport ?? undefined,
+              a2aTransport: () => a2aTransport,
               eventBus,
               policyContext: livePolicyContext(ctx),
             });
@@ -1409,9 +1500,9 @@ export function registerEcosystemSubsystem(
           exclusionPolicy: deps.exclusionPolicy,
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,
-          mcpServer: mcpServer ?? undefined,
+          mcpServer: () => mcpServer,
           a2aPolicy: deps.a2aPolicy,
-          a2aTransport: a2aTransport ?? undefined,
+          a2aTransport: () => a2aTransport,
           eventBus,
           policyContext: livePolicyContext(ctx),
         });
