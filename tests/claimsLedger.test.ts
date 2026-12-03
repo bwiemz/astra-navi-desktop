@@ -242,57 +242,54 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures M5 unimplemented capabilities remain marked planned (M5) while M2–M4 are verified and zero planned (M4) rows remain", () => {
+  it("ensures all M1–M5 capabilities are verified and zero planned rows remain", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
-    expect(rows.filter((r) => r.status === "planned (M4)")).toEqual([]);
+    expect(rows.filter((r) => r.status.startsWith("planned"))).toEqual([]);
 
-    const requiredNonVerifiedBuckets: Array<{
+    const requiredVerifiedM5Buckets: Array<{
       label: string;
-      expectedStatus: string;
       matcher: (row: ClaimRow) => boolean;
     }> = [
       {
+        label: "M5 OfflineCoordinator autoDetect & lexical fallback",
+        matcher: (r) => r.codeLocations.includes("src/core/offlineCoordinator.ts"),
+      },
+      {
         label: "M5 MemoryConnectorManager opt-in daemon wiring",
-        expectedStatus: "planned (M5)",
         matcher: (r) =>
           r.codeLocations.includes("src/core/memoryConnectors/index.ts") &&
           r.summary.includes("connectors"),
       },
       {
         label: "M5 RAM-only ScreenTimelineConnector",
-        expectedStatus: "planned (M5)",
         matcher: (r) => r.codeLocations.includes("src/core/memoryConnectors/screenTimeline.ts"),
       },
       {
         label: "M5 MemoryDreamer & MemorySyncBridge daemon wiring",
-        expectedStatus: "planned (M5)",
         matcher: (r) =>
           r.codeLocations.includes("src/core/memoryDreamer.ts") &&
           r.codeLocations.includes("src/core/sync/memorySyncBridge.ts"),
       },
       {
         label: "M5 OpenClaw/Hermes migration & SKILL.md parity",
-        expectedStatus: "planned (M5)",
         matcher: (r) =>
           r.codeLocations.includes("src/core/migrationImport.ts") &&
           r.codeLocations.includes("src/core/skillMdLoader.ts"),
       },
     ];
 
-    for (const bucket of requiredNonVerifiedBuckets) {
+    for (const bucket of requiredVerifiedM5Buckets) {
       const matching = rows.filter(bucket.matcher);
       expect(matching.length, `Missing ledger row for ${bucket.label}`).toBeGreaterThan(0);
       for (const row of matching) {
-        expect(row.status, `${row.id} (${bucket.label}) must remain ${bucket.expectedStatus}`).toBe(
-          bucket.expectedStatus,
-        );
+        expect(row.status, `${row.id} (${bucket.label}) must be verified`).toBe("verified");
       }
     }
   });
 
-  it("ensures every M1 F01–F08b, M2 F10–F12, M3 F13–F15, and M4 F16–F17 fix has a verified claim in docs/CLAIMS.md", () => {
+  it("ensures every M1 F01–F08b, M2 F10–F12, M3 F13–F15, M4 F16–F17, and M5 F18–F19 fix has a verified claim in docs/CLAIMS.md", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
@@ -330,6 +327,14 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       { label: "F17c/F17d/F17e workflow import, preCheck approval & ReDoS", testFile: "tests/workflows.test.ts" },
       { label: "F17e compileSafeRegex ReDoS defense", testFile: "tests/safeRegex.test.ts" },
       { label: "F17e CompiledSkillStore ReDoS defense", testFile: "tests/skillCompiler.test.ts" },
+      { label: "F18a connector default-off, scope prompts & Settings IPC", testFile: "tests/connectorOptInAndScope.test.ts" },
+      { label: "F18b connector untrusted/tainted/local-only isolation & sync exclusion", testFile: "tests/connectorIsolationAndTaint.test.ts" },
+      { label: "F18c strictly RAM-only ScreenTimelineConnector", testFile: "tests/screenTimelineRamOnly.test.ts" },
+      { label: "F19a default-off local-only idle dreaming & VRAM/AC/game gates", testFile: "tests/idleDreamingWiring.test.ts" },
+      { label: "F19b user-initiated migration, SKILL.md quarantine & loader path alignment", testFile: "tests/migrationDaemonWiring.test.ts" },
+      { label: "F19c-1 passive-NIC offline auto-detect & lexical fallback", testFile: "tests/offlineCoordinator.test.ts" },
+      { label: "F19c-2 sealed sync-identity.enc, daemon sync & hybrid pipeline", testFile: "tests/memorySyncAndExport.test.ts" },
+      { label: "F19c-2 HybridPipeline dynamic adapter/vault & scrubbing", testFile: "tests/hybridPipeline.test.ts" },
     ];
 
     for (const check of requiredVerifiedChecks) {
