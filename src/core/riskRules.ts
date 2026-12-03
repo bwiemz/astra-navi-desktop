@@ -54,9 +54,10 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /^\/private\/var\/db\/SystemKeychain(\/|$)/i,
   /(^|\/)Library\/Messages(\/|$)/i,
   /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
-  // Windows Credentials, Vault, DPAPI Protect, and browser profile stores.
+  // Windows Credentials, Vault, DPAPI Protect, OpenSSH, and browser profile stores.
   /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
   /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)ProgramData\/ssh(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
   /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
   /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -192,7 +193,7 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   return (
     process.platform === "win32" ||
     candidate.includes("\\") ||
-    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(
       candidate.trim(),
     )
   );
@@ -200,11 +201,14 @@ function hasWindowsPathSyntax(candidate: string): boolean {
 
 export function expandWindowsEnvPathPrefix(raw: string): string {
   return raw
-    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=[\\/]|$)/i, "~/AppData/Local")
-    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=[\\/]|$)/i, "~/AppData/Roaming")
-    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=[\\/]|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=[\\/]|$)/i, "/ProgramData")
-    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=[\\/]|$)/i, "/Windows");
+    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=[\\/]|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=[\\/]|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=[\\/]|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=[\\/]|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=[\\/]|$)/i,
+      "/Windows",
+    );
 }
 
 function normalizeWindowsEnvAndPrefixes(raw: string): string {
@@ -1223,7 +1227,7 @@ export async function classifyCommand(
       candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
     }
     const rootMatches = dequotedSeg.matchAll(
-      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
+      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))[^\n;|&<>]*)/gi,
     );
     for (const m of rootMatches) {
       if (m[1]) candidates.push(m[1].trim());

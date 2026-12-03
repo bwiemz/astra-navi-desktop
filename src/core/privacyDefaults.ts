@@ -98,10 +98,34 @@ export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
 export const CANONICAL_BANKING_HOST_LABEL_RE =
   /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
 
+function safePercentDecodeLocal(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 export function isPrivateWindowTitle(title: string): boolean {
   const clean = title.trim();
   if (!clean) return false;
-  return CANONICAL_PRIVATE_WINDOW_TITLE_RE.test(clean);
+  if (CANONICAL_PRIVATE_WINDOW_TITLE_RE.test(clean)) return true;
+  const decoded = safePercentDecodeLocal(clean).trim();
+  return Boolean(decoded && decoded !== clean && CANONICAL_PRIVATE_WINDOW_TITLE_RE.test(decoded));
 }
 
 export function isBankingHostname(rawHost: string): boolean {
@@ -113,26 +137,43 @@ export function isBankingHostname(rawHost: string): boolean {
   );
 }
 
-export function extractHostnameFromUrlLike(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
+function parseHostnameCandidate(candidate: string): string | null {
+  const trimmed = candidate.trim();
   if (!trimmed) return null;
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
   try {
     const parsed = new URL(hasScheme ? trimmed : `https://${trimmed}`);
-    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-    return host || null;
+    const host = safePercentDecodeLocal(parsed.hostname).toLowerCase().replace(/\.+$/, "");
+    return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const withoutScheme = (hasScheme
       ? trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-      : trimmed
+      : trimmed.replace(/^\/\/+/, "")
     ).replace(/\\/g, "/");
-    const authority = (withoutScheme.split("/", 1)[0] ?? "").split("@").pop() ?? "";
+    const authorityWithQuery = (withoutScheme.split("/", 1)[0] ?? "").split(/[?#]/, 1)[0] ?? "";
+    const authority = authorityWithQuery.split("@").pop() ?? "";
     const host = authority.replace(/:\d+$/, "").toLowerCase().replace(/\.+$/, "");
-    return host && !/\s/.test(host) ? host : null;
+    const decodedHost = safePercentDecodeLocal(host).toLowerCase().replace(/\.+$/, "");
+    const finalHost = decodedHost || host;
+    return finalHost && !/[\s/\\?#]/.test(finalHost) ? finalHost : null;
   }
+}
+
+export function extractHostnameFromUrlLike(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const decoded = safePercentDecodeLocal(trimmed).trim();
+  if (decoded && decoded !== trimmed) {
+    const decodedHost = parseHostnameCandidate(decoded);
+    if (decodedHost) return decodedHost;
+  }
+  return parseHostnameCandidate(trimmed);
 }
 
 export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
-  return host !== null && isBankingHostname(host);
+  if (host !== null && isBankingHostname(host)) return true;
+  const trimmed = rawUrl.trim();
+  const rawHost = trimmed ? parseHostnameCandidate(trimmed) : null;
+  return rawHost !== null && isBankingHostname(rawHost);
 }

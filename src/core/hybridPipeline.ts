@@ -385,7 +385,7 @@ export class HybridPipeline {
         if (typeof mem.connectorUri === "string" && mem.connectorUri.trim()) {
           const uri = mem.connectorUri.trim();
           candidateSet.add(uri);
-          if (/^(?:https?|file):/i.test(uri) || /^file%3a/i.test(uri)) {
+          if (/^(?:https?|file):/i.test(uri) || /^file%3a/i.test(uri) || isBankingUrl(uri)) {
             urlSet.add(uri);
           }
           for (const u of extractUrlsFromTextFields([uri])) {
@@ -442,7 +442,7 @@ export class HybridPipeline {
           const trimmedTag = rawTag.trim();
           if (!trimmedTag) continue;
           const decodedTag = safePercentDecode(trimmedTag);
-          const tagVariants = decodedTag !== trimmedTag ? [trimmedTag, decodedTag] : [trimmedTag];
+          const tagVariants = decodedTag !== trimmedTag ? [decodedTag, trimmedTag] : [trimmedTag];
           for (const tagVariant of tagVariants) {
             const lowerTag = tagVariant.toLowerCase();
             if (lowerTag.startsWith("app:") || lowerTag.startsWith("path:")) continue;

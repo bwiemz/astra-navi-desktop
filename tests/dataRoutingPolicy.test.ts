@@ -454,4 +454,54 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     expect(itemRes.excludedPaths).toContain("c-2");
     expect(cloudFetchSpy).not.toHaveBeenCalled();
   });
+
+  it("blocks ProgramData OpenSSH paths, braced ${env:...}, percent-encoded private titles, and percent-encoded/invalid-port banking URLs while allowing benign controls", async () => {
+    const dir = await makeTempDir();
+    const policy = new DataRoutingPolicy({ home: dir, workspace: dir });
+
+    for (const sensitivePath of [
+      "%PROGRAMDATA%\\ssh\\administrators_authorized_keys",
+      "C:\\ProgramData\\ssh\\administrators_authorized_keys",
+      "C:\\ProgramData\\ssh\\ssh_host_ed25519_key",
+      "${env:PROGRAMDATA}\\ssh\\administrators_authorized_keys",
+      "${env:LOCALAPPDATA}\\Google\\Chrome\\User Data\\Default\\Login Data",
+    ]) {
+      const syncDecision = policy.evaluate({ paths: [sensitivePath], targetLocality: "remote-internet" });
+      expect(syncDecision.allowed).toBe(false);
+      expect(syncDecision.mode).toBe("local-only");
+      const asyncDecision = await policy.evaluateAsync({
+        paths: [sensitivePath],
+        targetLocality: "remote-internet",
+      });
+      expect(asyncDecision.allowed).toBe(false);
+      expect(asyncDecision.mode).toBe("local-only");
+    }
+
+    for (const privTitle of ["Private%20Browsing", "%49nPrivate", "Private%2520Browsing"]) {
+      const decision = policy.evaluate({ titles: [privTitle], targetLocality: "remote-internet" });
+      expect(decision.allowed).toBe(false);
+      expect(decision.mode).toBe("local-only");
+      expect(decision.matchedRuleId).toBe("default-private-windows");
+    }
+
+    for (const bankUrl of [
+      "//chase.com%2faccounts",
+      "ch%61se.com/accounts",
+      "//chase.com:99999/accounts",
+    ]) {
+      const decision = policy.evaluate({ urls: [bankUrl], targetLocality: "remote-internet" });
+      expect(decision.allowed).toBe(false);
+      expect(decision.mode).toBe("local-only");
+      expect(decision.matchedRuleId).toBe("default-banking-sites");
+    }
+
+    expect(
+      policy.evaluate({
+        paths: ["C:\\ProgramData\\MyApp\\README.md"],
+        urls: ["https://docs.astranavi.local/guide"],
+        titles: ["Project Architecture Notes"],
+        targetLocality: "remote-internet",
+      }).allowed,
+    ).toBe(true);
+  });
 });

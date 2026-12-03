@@ -486,16 +486,24 @@ const PROTOCOL_RELATIVE_URL_RE =
   /^\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
 
 const WINDOWS_ENV_PATH_PREFIX_RE =
-  /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/]/i;
+  /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]/i;
 
 function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
-  if (/^https?:\/\//i.test(t) || PROTOCOL_RELATIVE_URL_RE.test(t)) return "url";
+  const decoded = safePercentDecode(t).trim();
+  if (
+    /^https?:\/\//i.test(t) ||
+    PROTOCOL_RELATIVE_URL_RE.test(t) ||
+    (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded)))
+  ) {
+    return "url";
+  }
   if (
     FILE_URI_PREFIX_RE.test(t) ||
-    FILE_URI_PREFIX_RE.test(safePercentDecode(t)) ||
+    FILE_URI_PREFIX_RE.test(decoded) ||
     WINDOWS_ENV_PATH_PREFIX_RE.test(t) ||
+    (decoded !== t && WINDOWS_ENV_PATH_PREFIX_RE.test(decoded)) ||
     t.startsWith("/") ||
     t === "~" ||
     t.startsWith("~/") ||
@@ -759,7 +767,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: false,
         },
         {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/][^\s"'`()<>[\]{},;]+)/gi,
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+)/gi,
           isUrl: false,
         },
         {
@@ -781,7 +789,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           const isStdDelim = ":=|?#&!$^*".includes(ch);
           const isAtPlusDelim =
             (ch === "@" || ch === "+") &&
-            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
+            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
               token.slice(k),
             );
           if (!isStdDelim && !isAtPlusDelim) continue;
@@ -1299,7 +1307,9 @@ export class ExclusionPolicy {
         withPortCandidates.add(originAndPathLower);
         const schemePrefix = hasScheme ? `${fullLower.split("://", 1)[0]}://` : "";
         const afterScheme = (
-          hasScheme ? originAndPathLower.slice(schemePrefix.length) : originAndPathLower
+          hasScheme
+            ? originAndPathLower.slice(schemePrefix.length)
+            : originAndPathLower.replace(/^\/\/+/, "")
         ).replace(/\\/g, "/");
         const slashIdx = afterScheme.indexOf("/");
         const rawAuth = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
@@ -1355,9 +1365,7 @@ export class ExclusionPolicy {
     collectUrlForms(trimmed);
     if (decodedTrimmed !== trimmed) {
       withPortCandidates.add(decodedTrimmed.toLowerCase());
-      if (hostCandidates.size === 0) {
-        collectUrlForms(decodedTrimmed);
-      }
+      collectUrlForms(decodedTrimmed);
     }
 
     for (const hostLower of hostCandidates) {
@@ -1398,11 +1406,15 @@ export class ExclusionPolicy {
     const clean = title.trim();
     if (!clean) return false;
     if (isPrivateWindowTitle(clean)) return true;
-    const lower = clean.toLowerCase();
-    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
-      for (const pat of rule.titles ?? []) {
-        const lowerPat = pat.trim().toLowerCase();
-        if (lowerPat && lower.includes(lowerPat)) return true;
+    const decoded = safePercentDecode(clean).trim();
+    const variants = decoded && decoded !== clean ? [clean, decoded] : [clean];
+    for (const variant of variants) {
+      const lower = variant.toLowerCase();
+      for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+        for (const pat of rule.titles ?? []) {
+          const lowerPat = pat.trim().toLowerCase();
+          if (lowerPat && lower.includes(lowerPat)) return true;
+        }
       }
     }
     return false;

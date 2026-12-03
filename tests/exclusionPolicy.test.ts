@@ -10,7 +10,9 @@ import {
   extractMemoryPathRefs,
 } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
 import { Recall } from "../src/core/recall.ts";
+import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { ScreenWatch } from "../src/core/watch.ts";
 
@@ -382,6 +384,44 @@ describe("F2.3 Unified ExclusionPolicy", () => {
 
     expect(policy.isMemoryExcluded({ text: "Key at %USERPROFILE%\\.ssh\\id_rsa" })).toBe(true);
     expect(policy.isMemoryExcluded({ text: "Key at $env:USERPROFILE\\.ssh\\id_rsa" })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Key at ${env:USERPROFILE}\\.ssh\\id_rsa" })).toBe(true);
     expect(policy.isMemoryExcluded({ text: "Sheet at %USERPROFILE%\\finance\\taxes.csv" })).toBe(true);
+  });
+
+  it("detects ProgramData OpenSSH keys, braced PowerShell ${env:...}, percent-encoded private titles, and percent-encoded/invalid-port protocol-relative banking URLs", async () => {
+    const root = await makeTempDir("astra-excl-i6-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({ home, workspace: home, paths: ["~/finance/**"] });
+
+    // 1. Windows ProgramData\ssh and braced ${env:...}
+    expect(isSensitivePath("%PROGRAMDATA%\\ssh\\administrators_authorized_keys")).toBe(true);
+    expect(isSensitivePath("C:\\ProgramData\\ssh\\administrators_authorized_keys")).toBe(true);
+    expect(isSensitivePath("C:\\ProgramData\\ssh\\ssh_host_ed25519_key")).toBe(true);
+    expect(isSensitivePath("${env:PROGRAMDATA}\\ssh\\administrators_authorized_keys")).toBe(true);
+    expect(isSensitivePath("${env:LOCALAPPDATA}\\Google\\Chrome\\User Data\\Default\\Login Data")).toBe(true);
+    expect(isSensitivePath("C:\\ProgramData\\MyApp\\README.md")).toBe(false);
+
+    const bracedRefs = extractMemoryPathRefs({
+      sourceExcerpt: "Read ${env:LOCALAPPDATA}\\Google\\Chrome\\User Data\\Default\\Login Data",
+    });
+    expect(bracedRefs.some((r) => !r.isUrlField && r.ref.startsWith("${env:LOCALAPPDATA}\\"))).toBe(true);
+
+    // 2. Percent-encoded private-window titles
+    expect(isPrivateWindowTitle("Private%20Browsing")).toBe(true);
+    expect(isPrivateWindowTitle("%49nPrivate")).toBe(true);
+    expect(isPrivateWindowTitle("Private%2520Browsing")).toBe(true);
+    expect(policy.isExcluded({ title: "Private%20Browsing" })).toBe(true);
+    expect(policy.isExcluded({ title: "%49nPrivate" })).toBe(true);
+
+    // 3. Percent-encoded & invalid-port protocol-relative banking URLs
+    expect(isBankingUrl("//chase.com%2faccounts")).toBe(true);
+    expect(isBankingUrl("ch%61se.com/accounts")).toBe(true);
+    expect(isBankingUrl("//chase.com:99999/accounts")).toBe(true);
+    expect(isBankingUrl("// TODO: fix")).toBe(false);
+    expect(policy.isMemoryExcluded({ sourceUri: "//chase.com%2faccounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ sourceUri: "ch%61se.com/accounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ sourceUri: "//chase.com:99999/accounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ sourceUri: "// TODO: fix" })).toBe(false);
   });
 });

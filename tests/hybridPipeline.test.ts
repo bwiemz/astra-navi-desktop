@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
-import { HybridPipeline } from "../src/core/hybridPipeline.ts";
+import { HybridPipeline, type HybridContextItem } from "../src/core/hybridPipeline.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
@@ -1307,5 +1307,170 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(cloudPayloads[0]).toContain("// TODO: document adapter boundaries cleanly");
     expect(cloudPayloads[0]).not.toContain("bankofamerica");
     expect(cloudPayloads[0]).not.toContain("Login Data");
+  });
+
+  it("blocks ProgramData OpenSSH keys, braced ${env:...}, percent-encoded private titles, and percent-encoded protocol-relative banking URLs across all HybridPipeline surfaces", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(vaultRoot, { recursive: true });
+    await writeFile(
+      join(vaultRoot, "pct-private.md"),
+      "# Tabs\nWindow title was Private%20Browsing session\n",
+      "utf8",
+    );
+    await writeFile(
+      join(vaultRoot, "progdata-ssh.md"),
+      "# SSH\nCheck %PROGRAMDATA%\\ssh\\administrators_authorized_keys and C:\\ProgramData\\ssh\\ssh_host_ed25519_key\n",
+      "utf8",
+    );
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      "# Public Readme\n// TODO: fix\nSee C:\\ProgramData\\MyApp\\README.md SAFE_PUBLIC_DOC\n",
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    const stats = await vaultRag.reindex();
+    expect(stats.filesIndexed).toBe(3);
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i6 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i6-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    // 1. useVault blocks %PROGRAMDATA%\ssh\administrators_authorized_keys and Private%20Browsing
+    expect(
+      (await pipe.run({ taskId: "v-progdata", query: "administrators_authorized_keys", useVault: true })).usedCloud,
+    ).toBe(false);
+    expect(
+      (await pipe.run({ taskId: "v-pct-priv", query: "Private Browsing session", useVault: true })).usedCloud,
+    ).toBe(false);
+
+    // 2. useScreen blocks ProgramData\ssh, ${env:...}, Private%20Browsing, %49nPrivate, and //chase.com%2faccounts
+    const mkScreen = (screen: { title?: string; url?: string; text: string }) =>
+      new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => screen,
+        home: dir,
+      });
+
+    for (const [label, screen] of [
+      ["s-progdata", { text: "Inspect %PROGRAMDATA%\\ssh\\administrators_authorized_keys" }],
+      ["s-win-progdata", { text: "Inspect C:\\ProgramData\\ssh\\administrators_authorized_keys" }],
+      ["s-braced-env", { text: "Check ${env:LOCALAPPDATA}\\Google\\Chrome\\User Data\\Default\\Login Data" }],
+      ["s-pct-title", { title: "Private%20Browsing", text: "hello" }],
+      ["s-pct-inprivate", { title: "%49nPrivate", text: "hello" }],
+      ["s-pct-body", { text: "Private%20Browsing window" }],
+      ["s-proto-pct-url", { url: "//chase.com%2faccounts", text: "account notes" }],
+    ] as const) {
+      const res = await mkScreen(screen).run({ taskId: label, query: "summarize", useScreen: true });
+      expect(res.usedCloud, label).toBe(false);
+    }
+
+    // 3. useRecall blocks ProgramData\ssh and Private%20Browsing (both text & sourceExcerpt)
+    const db = new HerStore(join(dir, "recall-i6.db"));
+    const mem = new MemoryStore(join(dir, "recall-i6.json"), db);
+    await mem.load();
+    await mem.save({
+      kind: "fact",
+      text: "SSH key at %PROGRAMDATA%\\ssh\\administrators_authorized_keys",
+      provenanceClass: "owner_direct",
+    });
+    await mem.save({
+      kind: "fact",
+      text: "Session note for Private%20Browsing tab",
+      provenanceClass: "owner_direct",
+    });
+    await mem.save({
+      kind: "fact",
+      text: "Tab note token ALPHA_SAFE",
+      sourceExcerpt: "%49nPrivate",
+      provenanceClass: "owner_direct",
+    });
+    const recallPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem, offlineEmbedder, db),
+      home: dir,
+    });
+    expect(
+      (await recallPipe.run({ taskId: "r-progdata", query: "administrators_authorized_keys", useRecall: true })).usedCloud,
+    ).toBe(false);
+    expect(
+      (await recallPipe.run({ taskId: "r-pct-text", query: "Private Browsing", useRecall: true })).usedCloud,
+    ).toBe(false);
+    expect(
+      (await recallPipe.run({ taskId: "r-pct-excerpt", query: "ALPHA_SAFE", useRecall: true })).usedCloud,
+    ).toBe(false);
+    db.close();
+
+    // 4. req.items blocks ProgramData\ssh, ${env:...}, Private%20Browsing titles/text, and //chase.com%2faccounts urls
+    const itemCases: ReadonlyArray<readonly [string, HybridContextItem]> = [
+      ["it-progdata", { id: "1", sourceKind: "document", path: "%PROGRAMDATA%\\ssh\\administrators_authorized_keys", text: "notes" }],
+      ["it-win-progdata", { id: "2", sourceKind: "document", path: "C:\\ProgramData\\ssh\\administrators_authorized_keys", text: "notes" }],
+      ["it-braced", { id: "3", sourceKind: "document", path: "${env:LOCALAPPDATA}\\Google\\Chrome\\User Data\\Default\\Login Data", text: "notes" }],
+      ["it-title-pct", { id: "4", sourceKind: "document", titles: ["Private%20Browsing"], text: "notes" }],
+      ["it-text-pct", { id: "5", sourceKind: "document", text: "Tab: Private%20Browsing" }],
+      ["it-url-pct", { id: "6", sourceKind: "document", urls: ["//chase.com%2faccounts"], text: "notes" }],
+      ["it-url-port", { id: "7", sourceKind: "document", urls: ["//chase.com:99999/accounts"], text: "notes" }],
+    ];
+    for (const [label, item] of itemCases) {
+      const res = await pipe.run({ taskId: label, query: "summarize", items: [item] });
+      expect(res.usedCloud, label).toBe(false);
+    }
+
+    expect(cloudCalls).toBe(0);
+
+    // 5. Benign vault README with C:\ProgramData\MyApp\README.md and // TODO: fix routes to cloud
+    const rBenign = await pipe.run({ taskId: "v-benign-i6", query: "SAFE_PUBLIC_DOC", useVault: true });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
+    expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_DOC");
   });
 });
