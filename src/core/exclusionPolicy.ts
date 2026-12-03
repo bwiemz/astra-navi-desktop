@@ -1652,13 +1652,7 @@ export function collectPrivacySignalsFromValue(
     seen.add(value);
     const nextOptions = options.seen ? options : { ...options, seen };
     if (Array.isArray(value)) {
-      const items =
-        depth <= 1
-          ? value.length <= 200
-            ? value
-            : [...value.slice(0, 50), ...value.slice(-150)]
-          : value.slice(0, 30);
-      for (const item of items) {
+      for (const item of value) {
         collectPrivacySignalsFromValue(item, buckets, { ...nextOptions, depth: depth + 1 });
       }
       return;
