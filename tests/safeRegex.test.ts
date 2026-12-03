@@ -237,6 +237,11 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
         sample: "foo-qux-a-d-e-h-i",
         expected: true,
       },
+      {
+        pattern: `${"(a|aa)".repeat(6)}=`,
+        sample: `${"a".repeat(80)}!`,
+        expected: false,
+      },
     ];
 
     for (const { pattern, sample, expected } of validPatterns) {
@@ -274,6 +279,35 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     }
   });
 
+  it("rejects optional charsets, single-branch optional groups, and variable-repeat branching combinations in < 50ms", () => {
+    const optionalAndVariableRepeatVectors = [
+      `.*${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
+      `.*${"(a)?".repeat(11)}${"(a|aa)".repeat(6)}=`,
+      `.*${"a?".repeat(11)}${"(a|a|a|a|a|a|a|a)".repeat(2)}=`,
+      `a{0,64}${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
+      `${"a?".repeat(12)}${"(a|aa)".repeat(6)}=`,
+      `${"(?:a)?".repeat(12)}${"(?:a|aa)".repeat(6)}=`,
+      `${"(?:aa)?".repeat(12)}${"(?:a|aa)".repeat(6)}=`,
+      `${"a?".repeat(12)}${"(a|a)".repeat(6)}=`,
+      `${"(?i:a|A)".repeat(6)}${"a?".repeat(12)}=`,
+      `${"a?".repeat(12)}${"(a|aa|aaa|aaaa|aaaaa|aaaaaa|aaaaaaa|aaaaaaaa)".repeat(2)}=`,
+      `${"a?".repeat(12)}${"(a|a|a|a|a|a|a|a)".repeat(2)}=`,
+      `${"a?".repeat(12)}(${Array(64).fill("a").join("|")})=`,
+      `${"a?".repeat(12)}${"(?:(?:a|a)|b)".repeat(6)}=`,
+      `${"a?".repeat(12)}=`,
+      `${"(?:a)?".repeat(12)}=`,
+      "(?:.*)a?a?a?a?=",
+    ];
+
+    for (const pattern of optionalAndVariableRepeatVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "optionalAndVariableRepeat"), pattern).toThrow(
+        /Unsafe regular expression/i,
+      );
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+  });
+
   it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");
@@ -291,6 +325,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       `${"(a|a)".repeat(40)}=`,
       `${"(|a)".repeat(40)}=`,
       `${"(a|aa|aaa|aaaa)?".repeat(12)}=`,
+      `.*${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
+      `a{0,64}${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
     ];
     const rec = new WorkflowRecorder({ dataDir });
     await rec.startRecording({ name: "Base Flow", requiredCapabilities: ["fs.read"] });

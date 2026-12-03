@@ -6,6 +6,7 @@ export const MAX_SAFE_REGEX_FIXED_REPEAT = 256;
 export const MAX_SAFE_REGEX_VARIABLE_REPEAT = 64;
 export const MAX_SAFE_REGEX_AMBIGUOUS_ALTERNATIONS = 6;
 export const MAX_SAFE_REGEX_BRANCH_FACTOR = 64;
+export const MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR = 8;
 
 type CharInterval = readonly [number, number];
 
@@ -741,21 +742,55 @@ function computeBranchingFactor(
   atoms: readonly RegexAtom[],
   state: { ambiguousAlternationCount: number },
   label: string,
-): number {
+): { factor: number; hasVariableRepeat: boolean } {
   let seqFactor = 1;
-  for (const atom of atoms) {
-    if (atom.kind !== "group" || atom.max === 0) {
-      continue;
+  let hasVariableRepeat = false;
+
+  const checkLimit = () => {
+    const effectiveLimit = hasVariableRepeat
+      ? MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR
+      : MAX_SAFE_REGEX_BRANCH_FACTOR;
+    if (seqFactor > effectiveLimit) {
+      throw new Error(
+        `Unsafe regular expression in ${label}: alternation branching factor exceeds maximum of ${effectiveLimit}.`,
+      );
     }
-    if (atom.max > 1) {
-      // Repeating groups already disallow inner ambiguous alternations (via validateAlternations)
-      // and inner quantifiers (via groupHasInnerQuantifier).
+  };
+
+  for (const atom of atoms) {
+    if (atom.max === 0 || atom.kind === "anchor") {
       continue;
     }
 
-    const branchFactors = atom.branches.map((branch) =>
+    if (atom.kind === "charset") {
+      if (atom.min === 0 && atom.max === 1) {
+        seqFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, seqFactor * 2);
+        checkLimit();
+      } else if (atom.max > 1 && atom.min !== atom.max) {
+        hasVariableRepeat = true;
+        checkLimit();
+      }
+      continue;
+    }
+
+    if (atom.max > 1) {
+      // Repeating groups already disallow inner ambiguous alternations (via validateAlternations)
+      // and inner quantifiers (via groupHasInnerQuantifier).
+      if (atom.min !== atom.max) {
+        hasVariableRepeat = true;
+        checkLimit();
+      }
+      continue;
+    }
+
+    const branchResults = atom.branches.map((branch) =>
       computeBranchingFactor(branch, state, label),
     );
+    const branchFactors = branchResults.map((r) => r.factor);
+    if (branchResults.some((r) => r.hasVariableRepeat)) {
+      hasVariableRepeat = true;
+    }
+
     const isMultiBranch = atom.branches.length > 1;
     const isOptional = atom.min === 0;
     const isAmbiguousMultiBranch =
@@ -795,9 +830,9 @@ function computeBranchingFactor(
       if (isOptional) {
         const effectiveAlts = countEffectiveGroupAlternatives(atom.branches);
         if (effectiveAlts > 1) {
-          atomFactor = Math.max(innerFactor, effectiveAlts) + 1;
+          atomFactor = Math.max(innerFactor * 2, effectiveAlts + 1);
         } else {
-          atomFactor = innerFactor;
+          atomFactor = innerFactor * 2;
         }
       } else {
         atomFactor = innerFactor;
@@ -806,13 +841,9 @@ function computeBranchingFactor(
 
     atomFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, atomFactor);
     seqFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, seqFactor * atomFactor);
-    if (seqFactor > MAX_SAFE_REGEX_BRANCH_FACTOR) {
-      throw new Error(
-        `Unsafe regular expression in ${label}: alternation branching factor exceeds maximum of ${MAX_SAFE_REGEX_BRANCH_FACTOR}.`,
-      );
-    }
+    checkLimit();
   }
-  return seqFactor;
+  return { factor: seqFactor, hasVariableRepeat };
 }
 
 function validateAlternations(
