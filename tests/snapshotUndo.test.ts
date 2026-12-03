@@ -1200,4 +1200,113 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect((await stat(chainPath)).isDirectory()).toBe(true);
     expect(await readFile(join(chainPath, "a.txt"), "utf8")).toBe("DIR V1\n");
   });
+
+  it("handles POSIX bracket expressions in sed -i, fails closed on positional-before--e, and restores dir->file replacements without EEXIST (F02)", async () => {
+    // 1. POSIX bracket expressions [:...:], [.a.], [=a=] inside sed -i regexes
+    for (const unsafePosixSed of [
+      "sed -i 's/[[:alpha:]/]X/#/; w evil.txt' essay.md",
+      "sed -i 's/[[.a.]/]X/#/; w evil.txt' essay.md",
+      "sed -i 's/[[=a=]/]X/#/; w evil.txt' essay.md",
+      "sed -i 's/[[:alpha:]/]X/#/; e touch evil.txt' essay.md",
+      "sed -i 's/[[:alpha:/]X/#/' essay.md",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(unsafePosixSed).determinable, unsafePosixSed).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: unsafePosixSed });
+      expect(preview.previewPayload["snapshotBacked"], unsafePosixSed).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], unsafePosixSed).toBe(true);
+    }
+    for (const safePosixSed of [
+      "sed -i 's/[[:alpha:]/]X/#/' essay.md",
+      "sed -i 's/[[.a.]/]X/#/' essay.md",
+      "sed -i 's/[[=a=]/]X/#/' essay.md",
+      "sed -i 's:[^[:alpha:]:]X:#:' essay.md",
+    ]) {
+      const analysis = analyzeCommandSnapshotTargets(safePosixSed);
+      expect(analysis.determinable, safePosixSed).toBe(true);
+      expect(analysis.candidates.map((c) => c.path)).toEqual(["essay.md"]);
+    }
+
+    // 2. Positional operand before -e / --expression fails closed (GNU vs BSD option-order ambiguity)
+    for (const posBeforeE of [
+      "sed -i d -e 's/ORIG/PWNED/' essay.md",
+      "sed -i d -es/ORIG/PWNED/ essay.md",
+      "sed -i d --expression='s/ORIG/PWNED/' essay.md",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(posBeforeE).determinable, posBeforeE).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: posBeforeE });
+      expect(preview.previewPayload["snapshotBacked"], posBeforeE).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], posBeforeE).toBe(true);
+    }
+    const validExplicitE = analyzeCommandSnapshotTargets("sed -i -e 's/ORIG/PWNED/' d essay.md");
+    expect(validExplicitE.determinable).toBe(true);
+    expect(validExplicitE.candidates.map((c) => c.path)).toEqual(["d", "essay.md"]);
+
+    const doubleDashE = analyzeCommandSnapshotTargets("sed -i 's/a/b/' -- -e essay.md");
+    expect(doubleDashE.determinable).toBe(true);
+    expect(doubleDashE.candidates.map((c) => c.path)).toEqual(["-e", "essay.md"]);
+
+    // 3. dir -> file replacement when child target precedes ancestor (rm foo/a.txt && rmdir foo && touch foo)
+    const dirToFileCmd = "rm foo/a.txt && rmdir foo && touch foo";
+    const d2fAnalysis = analyzeCommandSnapshotTargets(dirToFileCmd);
+    expect(d2fAnalysis.determinable).toBe(true);
+    expect(d2fAnalysis.candidates.map((c) => c.path)).toEqual(["foo/a.txt", "foo"]);
+
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+    const fooDir = join(workspace, "foo");
+    const fooFile = join(fooDir, "a.txt");
+    await mkdir(fooDir, { recursive: true });
+    await writeFile(fooFile, "IMPORTANT CONTENT\n", "utf8");
+
+    const rec = await mgr.capturePreChange({
+      tool: TOOLS.runCommand,
+      paths: d2fAnalysis.candidates.map((c) => join(workspace, c.path)),
+      workspace,
+      reason: "dir-to-file-replacement",
+    });
+    await rm(fooFile, { force: true });
+    await rm(fooDir, { recursive: true, force: true });
+    await writeFile(fooDir, "", "utf8");
+    await mgr.recordPostChange(rec.snapshotId);
+
+    const undoRes = await mgr.undo(rec.snapshotId);
+    expect(undoRes.ok).toBe(true);
+    expect((await stat(fooDir)).isDirectory()).toBe(true);
+    expect(await readFile(fooFile, "utf8")).toBe("IMPORTANT CONTENT\n");
+    // Deduplicated: foo/a.txt must only be restored once
+    expect(undoRes.restoredPaths.filter((p) => p === fooFile)).toHaveLength(1);
+    expect(undoRes.preUndoSnapshotId).toBeTruthy();
+
+    // Chained preUndoSnapshotId undo restores foo back to the empty regular file
+    const redoRes = await mgr.undo(undoRes.preUndoSnapshotId ?? "");
+    expect(redoRes.ok).toBe(true);
+    expect((await stat(fooDir)).isFile()).toBe(true);
+    expect(await readFile(fooDir, "utf8")).toBe("");
+
+    // External modification conflict on the replacement file foo must fail safely without EEXIST
+    const conflictDir = join(workspace, "bar");
+    const conflictChild = join(conflictDir, "a.txt");
+    await mkdir(conflictDir, { recursive: true });
+    await writeFile(conflictChild, "KEEP ME\n", "utf8");
+    const recConflict = await mgr.capturePreChange({
+      tool: TOOLS.runCommand,
+      paths: [conflictChild, conflictDir],
+      workspace,
+      reason: "dir-to-file-conflict",
+    });
+    await rm(conflictChild, { force: true });
+    await rm(conflictDir, { recursive: true, force: true });
+    await writeFile(conflictDir, "", "utf8");
+    await mgr.recordPostChange(recConflict.snapshotId);
+
+    // User externally edits bar after action
+    await writeFile(conflictDir, "USER EDITED FILE", "utf8");
+    const conflictUndo = await mgr.undo(recConflict.snapshotId);
+    expect(conflictUndo.ok).toBe(false);
+    expect(conflictUndo.conflicts?.length).toBeGreaterThan(0);
+    expect(await readFile(conflictDir, "utf8")).toBe("USER EDITED FILE");
+  });
 });

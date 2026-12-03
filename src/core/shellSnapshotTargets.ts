@@ -1085,6 +1085,23 @@ function isSafeSedInPlaceScript(script: string): boolean {
       const ch = script[i] ?? "";
       if (ch === "\n" || ch === "\r") return false;
       if (inBracket) {
+        if (ch === "[" && (script[i + 1] === ":" || script[i + 1] === "." || script[i + 1] === "=")) {
+          const marker = script[i + 1];
+          i += 2;
+          let closedPosix = false;
+          while (i < n) {
+            const subCh = script[i] ?? "";
+            if (subCh === "\n" || subCh === "\r") return false;
+            if (subCh === marker && script[i + 1] === "]") {
+              i += 2;
+              closedPosix = true;
+              break;
+            }
+            i += 1;
+          }
+          if (!closedPosix) return false;
+          continue;
+        }
         const minCloseIdx = bracketStart + (script[bracketStart + 1] === "^" ? 2 : 1);
         if (ch === "]" && i > minCloseIdx) {
           inBracket = false;
@@ -1282,6 +1299,70 @@ function extractSedInPlaceTargets(args: readonly string[]): {
       !/[\r\n]/.test(suffix)
     );
   };
+
+  // Pre-scan args up to `--` to detect -e/--expression/-f/--file anywhere before `--`.
+  // If any positional operand precedes -e/--expression, fail closed because GNU sed and
+  // BSD sed diverge on positional-before-`-e` option parsing (GNU edits the positional!).
+  let seenPositionalBeforeScriptFlag = false;
+  let preHasExplicitScriptFlag = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--") break;
+    if (arg.startsWith("-") && arg !== "-") {
+      if (
+        arg === "-f" ||
+        arg === "--file" ||
+        arg.startsWith("--file=") ||
+        (!arg.startsWith("--") && /^-[nErszucb]*f/.test(arg))
+      ) {
+        return {
+          determinable: false,
+          targets: [],
+          reason: "sed -f external script files cannot be deterministically snapshotted",
+        };
+      }
+      if (!arg.startsWith("--")) {
+        const bundleInPlace = /^-([nErszucb]*)i(.*)$/.exec(arg);
+        if (bundleInPlace) {
+          if (bundleInPlace[2] === "f") {
+            return {
+              determinable: false,
+              targets: [],
+              reason: "sed -f external script files cannot be deterministically snapshotted",
+            };
+          }
+          continue;
+        }
+      }
+      if (
+        arg === "-e" ||
+        arg === "--expression" ||
+        arg.startsWith("--expression=") ||
+        (!arg.startsWith("--") && /^-[nErszucb]*e/.test(arg))
+      ) {
+        if (seenPositionalBeforeScriptFlag) {
+          return {
+            determinable: false,
+            targets: [],
+            reason: "sed positional operand precedes -e/--expression; option parsing is ambiguous",
+          };
+        }
+        preHasExplicitScriptFlag = true;
+        if (arg === "-e" || arg === "--expression" || /^-[nErszucb]*e$/.test(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      if (arg === "-l" || arg === "--line-length") {
+        i += 1;
+        continue;
+      }
+      continue;
+    }
+    if (!preHasExplicitScriptFlag) {
+      seenPositionalBeforeScriptFlag = true;
+    }
+  }
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";

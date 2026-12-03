@@ -1663,22 +1663,87 @@ export class SnapshotUndoManager {
       }
     }
 
-    const replacedAncestors = plannedOps
+    const dirItemDstSet = new Set(
+      plannedOps
+        .filter((op): op is Extract<PlannedOp, { kind: "restore-dir-item" }> => op.kind === "restore-dir-item")
+        .map((op) => resolve(op.dstPath)),
+    );
+    const prepareDirRemoveNonDirSet = new Set(
+      plannedOps
+        .filter(
+          (op): op is Extract<PlannedOp, { kind: "prepare-dir" }> =>
+            op.kind === "prepare-dir" && op.removeNonDir,
+        )
+        .map((op) => resolve(op.path)),
+    );
+    const blockedAncestorSet = new Set(
+      skippedPaths
+        .map((s) => resolve(s.path))
+        .filter((p) => !prepareDirRemoveNonDirSet.has(p)),
+    );
+
+    const finalPlannedOps: PlannedOp[] = [];
+    const blockedChildPaths = new Set<string>();
+    for (const op of plannedOps) {
+      if (op.kind === "restore-file") {
+        const resTarget = resolve(op.target.path);
+        if (dirItemDstSet.has(resTarget)) {
+          continue;
+        }
+        const hasBlockedAncestor = [...blockedAncestorSet].some(
+          (anc) => anc !== resTarget && isInside(resTarget, anc),
+        );
+        if (hasBlockedAncestor) {
+          blockedChildPaths.add(resTarget);
+          skippedPaths.push({
+            path: op.target.path,
+            reason: "Ancestor directory could not be restored; skipped child file restoration.",
+          });
+          continue;
+        }
+      }
+      finalPlannedOps.push(op);
+    }
+
+    const opPhaseOrder = (op: PlannedOp): number => {
+      switch (op.kind) {
+        case "prepare-dir":
+          return 0;
+        case "remove-file":
+          return 1;
+        case "restore-file":
+          return 2;
+        case "restore-dir-item":
+          return 3;
+      }
+    };
+    finalPlannedOps.sort((a, b) => {
+      const pa = opPhaseOrder(a);
+      const pb = opPhaseOrder(b);
+      if (pa !== pb) return pa - pb;
+      if (a.kind === "prepare-dir" && b.kind === "prepare-dir") {
+        return resolve(a.path).length - resolve(b.path).length;
+      }
+      return 0;
+    });
+
+    const replacedAncestors = finalPlannedOps
       .filter(
         (op): op is Extract<PlannedOp, { kind: "restore-file" | "prepare-dir" }> =>
           (op.kind === "restore-file" && op.curIsDir) ||
           (op.kind === "prepare-dir" && op.removeNonDir),
       )
       .map((op) => (op.kind === "restore-file" ? op.target.path : op.path));
-    const effectivePreUndoPaths =
-      replacedAncestors.length > 0
-        ? preUndoPaths.filter(
-            (p) =>
-              !replacedAncestors.some(
-                (anc) => resolve(p) !== resolve(anc) && isInside(p, anc),
-              ),
-          )
-        : preUndoPaths;
+    const effectivePreUndoPaths = preUndoPaths.filter((p) => {
+      const resP = resolve(p);
+      if (blockedChildPaths.has(resP)) return false;
+      if (
+        replacedAncestors.some((anc) => resP !== resolve(anc) && isInside(resP, anc))
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     // Capture a pre-undo snapshot of all safe mutable targets before touching live disk.
     let preUndoSnapshotId: string | undefined;
@@ -1726,10 +1791,10 @@ export class SnapshotUndoManager {
     }
 
     // Phase 2: Perform atomic restoration & cleanup.
-    for (const op of plannedOps) {
+    for (const op of finalPlannedOps) {
       if (op.kind === "remove-file") {
         if (
-          plannedOps.some(
+          finalPlannedOps.some(
             (other) =>
               other.kind === "restore-file" &&
               other.curIsDir &&
