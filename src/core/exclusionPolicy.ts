@@ -20,7 +20,7 @@ import {
   isBankingHostname,
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
-import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
+import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -313,7 +313,7 @@ function validateUrlPattern(raw: string): string {
 
 function decodeAndNormalizePathInput(rawPath: string, home: string): string {
   const val = decodeFileUrlInput(rawPath);
-  let slashNorm = val
+  let slashNorm = expandWindowsEnvPathPrefix(val)
     .replace(/\\/g, "/")
     .replace(/^\/([a-zA-Z]:\/)/, "$1")
     .replace(/^\/+(?=~(?:\/|$))/, "");
@@ -482,13 +482,20 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
   };
 }
 
+const PROTOCOL_RELATIVE_URL_RE =
+  /^\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
+
+const WINDOWS_ENV_PATH_PREFIX_RE =
+  /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/]/i;
+
 function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
-  if (/^https?:\/\//i.test(t)) return "url";
+  if (/^https?:\/\//i.test(t) || PROTOCOL_RELATIVE_URL_RE.test(t)) return "url";
   if (
     FILE_URI_PREFIX_RE.test(t) ||
     FILE_URI_PREFIX_RE.test(safePercentDecode(t)) ||
+    WINDOWS_ENV_PATH_PREFIX_RE.test(t) ||
     t.startsWith("/") ||
     t === "~" ||
     t.startsWith("~/") ||
@@ -501,7 +508,7 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
 }
 
 const DOMAIN_CANDIDATE_RE =
-  /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:\/[^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@])/gi;
+  /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|(?:url|uri):)\/\/)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@\\])/gi;
 
 export function extractDomainCandidates(text: string): string[] {
   const out: string[] = [];
@@ -511,7 +518,7 @@ export function extractDomainCandidates(text: string): string[] {
     DOMAIN_CANDIDATE_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = DOMAIN_CANDIDATE_RE.exec(line)) !== null) {
-      const candidate = (m[1] ?? "").trim();
+      const candidate = (m[1] ?? "").trim().replace(/\\/g, "/");
       if (!candidate) continue;
       if (!seen.has(candidate)) {
         seen.add(candidate);
@@ -693,6 +700,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         isUrl: boolean,
         skipPathGlobs = false,
       ): void => {
+        if (!isUrl && seenMatches.has(`U:${start}:${tokenEnd}`)) return;
         const mKey = `${isUrl ? "U" : "P"}:${start}:${tokenEnd}`;
         if (seenMatches.has(mKey)) return;
         seenMatches.add(mKey);
@@ -735,6 +743,10 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: true,
         },
         {
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)/gi,
+          isUrl: true,
+        },
+        {
           re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
           isUrl: false,
         },
@@ -744,6 +756,10 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         },
         {
           re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=[A-Za-z]:[\\/])|path:|uri:)([A-Za-z]:[\\/][^\s"'`()<>[\]{},;]+)/gi,
+          isUrl: false,
+        },
+        {
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/][^\s"'`()<>[\]{},;]+)/gi,
           isUrl: false,
         },
         {
@@ -765,7 +781,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           const isStdDelim = ":=|?#&!$^*".includes(ch);
           const isAtPlusDelim =
             (ch === "@" || ch === "+") &&
-            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
+            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
               token.slice(k),
             );
           if (!isStdDelim && !isAtPlusDelim) continue;
@@ -893,11 +909,12 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         extractRefsFromText(payload);
         continue;
       }
-      if (/^https?:\/\//i.test(tag)) {
+      if (/^https?:\/\//i.test(tag) || PROTOCOL_RELATIVE_URL_RE.test(tag)) {
         add(tag, true);
       } else if (FILE_URI_PREFIX_RE.test(tag)) {
         addPathVariant(tag);
       } else if (
+        WINDOWS_ENV_PATH_PREFIX_RE.test(tag) ||
         tag.startsWith("/") ||
         tag === "~" ||
         tag.startsWith("~/") ||
@@ -916,10 +933,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
     const excerptVariants =
       decodedExcerpt !== rawExcerpt ? [rawExcerpt, decodedExcerpt] : [rawExcerpt];
     for (const excerpt of excerptVariants) {
-      if (/^https?:\/\//i.test(excerpt)) {
+      if (/^https?:\/\//i.test(excerpt) || PROTOCOL_RELATIVE_URL_RE.test(excerpt)) {
         add(excerpt, true);
       } else if (
         FILE_URI_PREFIX_RE.test(excerpt) ||
+        WINDOWS_ENV_PATH_PREFIX_RE.test(excerpt) ||
         /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
       ) {
         addPathVariant(excerpt);
@@ -1280,9 +1298,9 @@ export class ExclusionPolicy {
           fullLower.split(/[?#]/, 1)[0]?.replace(/\/+$/, "") ?? fullLower;
         withPortCandidates.add(originAndPathLower);
         const schemePrefix = hasScheme ? `${fullLower.split("://", 1)[0]}://` : "";
-        const afterScheme = hasScheme
-          ? originAndPathLower.slice(schemePrefix.length)
-          : originAndPathLower;
+        const afterScheme = (
+          hasScheme ? originAndPathLower.slice(schemePrefix.length) : originAndPathLower
+        ).replace(/\\/g, "/");
         const slashIdx = afterScheme.indexOf("/");
         const rawAuth = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
         const restPath = slashIdx >= 0 ? afterScheme.slice(slashIdx) : "";
@@ -1465,6 +1483,11 @@ export class ExclusionPolicy {
           if (uriKind === null && this.isExcluded({ path: payload, url: payload })) return true;
           continue;
         }
+        if (lower.startsWith("title:")) {
+          const payload = tag.slice(6).trim();
+          if (payload && this.isExcluded({ title: payload })) return true;
+        }
+        if (this.isExcluded({ title: tag })) return true;
         const kind = isFileOrUrlToken(tag);
         if (kind === "url" && this.isExcluded({ url: tag })) return true;
         if (kind === "path" && this.isExcluded({ path: tag })) return true;
@@ -1492,6 +1515,7 @@ export class ExclusionPolicy {
       if (!trimmed) continue;
       const decoded = safePercentDecode(trimmed);
       for (const variant of decoded !== trimmed ? [trimmed, decoded] : [trimmed]) {
+        if (this.isExcluded({ title: variant })) return true;
         const kind = isFileOrUrlToken(variant);
         if (kind === "url" && this.isExcluded({ url: variant })) return true;
         if (kind === "path" && this.isExcluded({ path: variant })) return true;

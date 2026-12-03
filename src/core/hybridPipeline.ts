@@ -467,6 +467,7 @@ export class HybridPipeline {
               const payload = tagVariant.slice(6).trim();
               if (payload) titleSet.add(payload);
             } else {
+              titleSet.add(tagVariant);
               for (const u of extractUrlsFromTextFields([tagVariant])) {
                 urlSet.add(u);
               }

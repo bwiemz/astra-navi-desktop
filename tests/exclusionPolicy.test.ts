@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
-import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import {
+  ExclusionPolicy,
+  extractDomainCandidates,
+  extractMemoryPathRefs,
+} from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
@@ -331,5 +335,53 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect(policy.isMemoryExcluded(saved.memory)).toBe(true);
     memory.setExclusionPolicy(policy);
     expect(memory.search("Mixed case finance reference")).toEqual([]);
+  });
+
+  it("blocks non-prefixed private-window tags, protocol-relative/backslash banking domains, and Windows env-var sensitive paths while allowing benign negative controls", async () => {
+    const root = await makeTempDir("astra-excl-i5-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({ home, workspace: home, paths: ["~/finance/**"] });
+
+    // 1. Non-prefixed & title:-prefixed private-window tags and memory fields
+    expect(policy.isMemoryExcluded({ text: "Session note", tags: ["My Account - Incognito"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Session note", tags: ["InPrivate"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Session note", tags: ["Private Browsing"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Session note", tags: ["title:My Account - Incognito"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Session note", points: ["Checking InPrivate tab"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Session note", sourceExcerpt: "My Account - Incognito" })).toBe(true);
+
+    // 2. Protocol-relative banking URLs & backslash-separated banking domains
+    expect(extractDomainCandidates("Link //chase.com/accounts")).toContain("chase.com/accounts");
+    expect(extractDomainCandidates("[bank](//bankofamerica.com/login)")).toContain("bankofamerica.com/login");
+    expect(extractDomainCandidates("chase.com\\accounts")).toContain("chase.com/accounts");
+    expect(extractDomainCandidates("// TODO: fix")).toEqual([]);
+    expect(extractDomainCandidates("/var/www/README.md")).toEqual([]);
+
+    expect(policy.isMemoryExcluded({ text: "Check //chase.com/accounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "[bank](//bankofamerica.com/login)" })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "chase.com\\accounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ sourceUri: "//chase.com/accounts" })).toBe(true);
+    expect(policy.isMemoryExcluded({ tags: ["uri://chase.com/accounts"] })).toBe(true);
+    expect(policy.isMemoryExcluded({ tags: ["chase.com\\accounts"] })).toBe(true);
+
+    // Benign negative controls
+    expect(policy.isMemoryExcluded({ text: "// TODO: fix\nSee /var/www/README.md and C:\\project\\README.md" })).toBe(false);
+    expect(policy.isMemoryExcluded({ text: "Notes at C:\\Users\\alice\\docs\\notes.md", tags: ["architecture"] })).toBe(false);
+
+    // 3. Windows env-var paths in extractMemoryPathRefs & isMemoryExcluded
+    const loginDataRefs = extractMemoryPathRefs({
+      sourceExcerpt: "Check %LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data for entries",
+    });
+    expect(loginDataRefs.some((r) => !r.isUrlField && r.ref === "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data")).toBe(true);
+
+    const psLoginRefs = extractMemoryPathRefs({
+      sourceExcerpt: "$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Default\\Login Data",
+    });
+    expect(psLoginRefs.some((r) => !r.isUrlField && r.ref === "$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Default\\Login Data")).toBe(true);
+
+    expect(policy.isMemoryExcluded({ text: "Key at %USERPROFILE%\\.ssh\\id_rsa" })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Key at $env:USERPROFILE\\.ssh\\id_rsa" })).toBe(true);
+    expect(policy.isMemoryExcluded({ text: "Sheet at %USERPROFILE%\\finance\\taxes.csv" })).toBe(true);
   });
 });

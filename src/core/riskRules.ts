@@ -198,6 +198,15 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   );
 }
 
+export function expandWindowsEnvPathPrefix(raw: string): string {
+  return raw
+    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=[\\/]|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=[\\/]|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=[\\/]|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=[\\/]|$)/i, "/ProgramData")
+    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=[\\/]|$)/i, "/Windows");
+}
+
 function normalizeWindowsEnvAndPrefixes(raw: string): string {
   let out = raw.trim();
   // Strip Windows extended-length device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`).
@@ -208,12 +217,7 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   // Normalize common Windows user/system environment variables so cross-OS tests and Windows paths match.
-  out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
-    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
-    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
-    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+  out = expandWindowsEnvPathPrefix(out);
   // Collapse duplicate slashes (while keeping a single leading `/` or `~/`).
   out = out.replace(/\/{2,}/g, "/");
   return out;

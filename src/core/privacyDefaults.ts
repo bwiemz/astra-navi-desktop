@@ -122,9 +122,10 @@ export function extractHostnameFromUrlLike(rawUrl: string): string | null {
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
     return host || null;
   } catch {
-    const withoutScheme = hasScheme
+    const withoutScheme = (hasScheme
       ? trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-      : trimmed;
+      : trimmed
+    ).replace(/\\/g, "/");
     const authority = (withoutScheme.split("/", 1)[0] ?? "").split("@").pop() ?? "";
     const host = authority.replace(/:\d+$/, "").toLowerCase().replace(/\.+$/, "");
     return host && !/\s/.test(host) ? host : null;

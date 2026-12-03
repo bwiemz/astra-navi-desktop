@@ -13,6 +13,7 @@ import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import {
   canonical,
   decodeFileUriInput,
+  expandWindowsEnvPathPrefix,
   isPrivatePath,
   isSensitivePath,
   resolvePath,
@@ -188,7 +189,7 @@ function decodeAndNormalizePathInput(
   if (reDecoded !== val) {
     val = reDecoded;
   }
-  let slashNorm = val
+  let slashNorm = expandWindowsEnvPathPrefix(val)
     .replace(/\\/g, "/")
     .replace(/^\/([A-Za-z]:\/)/, "$1")
     .replace(/^\/+(?=~(?:\/|$))/, "");
@@ -448,7 +449,7 @@ export class DataRoutingPolicy {
     let matchedRule: DataRoutingRule | undefined;
 
     // Built-in sensitive/private path invariant from riskRules.ts always locks to local-only.
-    for (const p of canonicalPaths) {
+    for (const p of [...canonicalPaths, ...(input.paths ?? [])]) {
       const sensitiveHit = this.policyContext
         ? isPrivatePath(p, this.policyContext)
         : isSensitivePath(p);

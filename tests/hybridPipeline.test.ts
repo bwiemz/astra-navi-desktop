@@ -1,14 +1,16 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../src/core/hybridPipeline.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
+import { VaultRagIndex } from "../src/core/vaultRag.ts";
 
 const tempDirs: string[] = [];
 
@@ -1074,5 +1076,236 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.scrubbedBrief).toContain("package.json");
     expect(rBenign.scrubbedBrief).toContain("docs.astranavi.local");
     expect(cloudPayloads[0]).toContain("// TODO: clean up imports");
+  });
+
+  it("blocks non-prefixed private-window mem.tags, protocol-relative/backslash banking domains, and Windows env-var sensitive paths while allowing benign negative controls", async () => {
+    const dir = await makeTempDir();
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i5 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i5-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    // 1. Non-prefixed private-window mem.tags in useRecall
+    for (const privTag of ["My Account - Incognito", "InPrivate", "Private Browsing"]) {
+      const db = new HerStore(join(dir, `tag-${privTag.replace(/\W+/g, "_")}.db`));
+      const mem = new MemoryStore(join(dir, `tag-${privTag.replace(/\W+/g, "_")}.json`), db);
+      await mem.load();
+      await mem.save({
+        kind: "fact",
+        text: "Session note token 1234",
+        tags: [privTag],
+        provenanceClass: "owner_direct",
+      });
+      const res = await new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        recall: new Recall(mem, offlineEmbedder, db),
+        home: dir,
+      }).run({ taskId: `tag-${privTag}`, query: "session", useRecall: true });
+      db.close();
+      expect(res.usedCloud).toBe(false);
+    }
+
+    // 2. Protocol-relative banking URLs & backslash banking domains across useScreen, useRecall, req.items
+    const mkScreen = (text: string) =>
+      new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ text }),
+        home: dir,
+      });
+
+    expect((await mkScreen("Link //chase.com/accounts").run({ taskId: "s-proto", query: "summarize", useScreen: true })).usedCloud).toBe(false);
+    expect((await mkScreen("[bank](//bankofamerica.com/login)").run({ taskId: "s-md-proto", query: "summarize", useScreen: true })).usedCloud).toBe(false);
+    expect((await mkScreen("chase.com\\accounts").run({ taskId: "s-bs", query: "summarize", useScreen: true })).usedCloud).toBe(false);
+
+    const dbProto = new HerStore(join(dir, "recall-proto.db"));
+    const memProto = new MemoryStore(join(dir, "recall-proto.json"), dbProto);
+    await memProto.load();
+    await memProto.save({
+      kind: "fact",
+      text: "Checking //chase.com/accounts and chase.com\\accounts",
+      provenanceClass: "owner_direct",
+    });
+    const rRecallProto = await new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(memProto, offlineEmbedder, dbProto),
+      home: dir,
+    }).run({ taskId: "recall-proto", query: "checking", useRecall: true });
+    dbProto.close();
+    expect(rRecallProto.usedCloud).toBe(false);
+
+    const rItemProto = await new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      home: dir,
+    }).run({
+      taskId: "item-proto",
+      query: "summarize",
+      items: [{ id: "itemProtoRelBank", sourceKind: "document", text: "Visit //chase.com/accounts" }],
+    });
+    expect(rItemProto.usedCloud).toBe(false);
+
+    // 3. Windows env-var sensitive paths (with spaces & without spaces, cmd & PowerShell)
+    expect(
+      (await mkScreen("%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data").run({
+        taskId: "winenv-login-data",
+        query: "summarize",
+        useScreen: true,
+      })).usedCloud,
+    ).toBe(false);
+    expect(
+      (await mkScreen("Inspect %USERPROFILE%\\.ssh\\id_rsa right now").run({
+        taskId: "winenv-ssh",
+        query: "summarize",
+        useScreen: true,
+      })).usedCloud,
+    ).toBe(false);
+    expect(
+      (await mkScreen("Check $env:LOCALAPPDATA\\Microsoft\\Credentials\\DFBE70A7 and README.md").run({
+        taskId: "ps-env-creds",
+        query: "summarize",
+        useScreen: true,
+      })).usedCloud,
+    ).toBe(false);
+    expect(cloudCalls).toBe(0);
+
+    // 4. Benign negative controls pass through to cloud intact
+    const rBenignScreen = await mkScreen(
+      "// TODO: fix\nSee /var/www/README.md, C:\\project\\README.md, and %LOCALAPPDATA%\\MyApp\\README.md",
+    ).run({
+      taskId: "benign-neg-controls",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rBenignScreen.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenignScreen.scrubbedBrief).toContain("// TODO: fix");
+    expect(rBenignScreen.scrubbedBrief).toContain("/var/www/README.md");
+    expect(cloudPayloads[0]).toContain("// TODO: fix");
+  });
+
+  it("exercises real VaultRagIndex indexing on disk with HybridPipeline({ useVault: true }), blocking sensitive chunks and allowing benign README", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(join(vaultRoot, "docs"), { recursive: true });
+    await writeFile(
+      join(vaultRoot, "docs", "bank-notes.md"),
+      "# Bank Notes\nCheck [bank](//bankofamerica.com/login) or %LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data\n",
+      "utf8",
+    );
+    await writeFile(
+      join(vaultRoot, "docs", "private-tab.md"),
+      "# Browser Tab\nSession in My Account - Incognito with chase.com\\accounts\n",
+      "utf8",
+    );
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      "# Project Architecture\n// TODO: document adapter boundaries cleanly\nUses clean TypeScript interfaces.\n",
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    const stats = await vaultRag.reindex();
+    expect(stats.filesIndexed).toBe(3);
+
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only real vault fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-real-vault-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud real vault answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    // Query matching sensitive vault files stays local
+    const rSensitive = await pipeline.run({
+      taskId: "real-vault-sensitive",
+      query: "bankofamerica Login Data Incognito chase",
+      useVault: true,
+    });
+    expect(rSensitive.usedCloud).toBe(false);
+    expect(cloudCalls).toBe(0);
+
+    // Query matching benign README.md succeeds to cloud and preserves // TODO:
+    const rBenign = await pipeline.run({
+      taskId: "real-vault-benign",
+      query: "Project Architecture TypeScript interfaces",
+      useVault: true,
+    });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: document adapter boundaries cleanly");
+    expect(cloudPayloads[0]).toContain("// TODO: document adapter boundaries cleanly");
+    expect(cloudPayloads[0]).not.toContain("bankofamerica");
+    expect(cloudPayloads[0]).not.toContain("Login Data");
   });
 });
