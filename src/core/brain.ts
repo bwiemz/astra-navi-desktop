@@ -1767,8 +1767,22 @@ export class Brain {
       const brainLabel = needsTurnStats
         ? ((await deps.engine.brainInfo?.())?.label ?? "unknown")
         : "";
-      const traceProvider: ProviderKind = routeInfo?.binding?.provider ?? "local-llama";
-      const traceModelId = routeInfo?.binding?.modelId ?? brainLabel;
+      const traceProvider: ProviderKind =
+        routeInfo?.binding?.provider ?? toProviderKind(activeLocality?.provider) ?? "local-llama";
+      const traceModelId =
+        routeInfo?.binding?.modelId ??
+        (activeLocality?.provider === "openai-compatible" &&
+        deps.config.value.inference.model.trim()
+          ? deps.config.value.inference.model.trim()
+          : brainLabel);
+      const traceLocality: ProviderLocality = activeLocality?.scope ?? "local-gguf";
+      const auditDataKinds = new Set<string>(["prompt", ...turnDataKinds]);
+      if (!activeLocality?.leavesMachine) auditDataKinds.add("memory");
+      for (const record of this.turnTools) {
+        for (const k of disclosedKindsForTool(record.tool)) {
+          auditDataKinds.add(k);
+        }
+      }
       const meteredRead =
         meterAfter && meterBefore ? Math.max(0, meterAfter.input - meterBefore.input) : null;
       const meteredWritten =
@@ -1792,9 +1806,9 @@ export class Brain {
           kind: "model_call",
           provider: traceProvider,
           modelId: traceModelId,
-          ...(routeInfo?.binding ? {} : { locality: "local-gguf" }),
+          locality: traceLocality,
           seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}`,
-          disclosedDataKinds: this.turnTools.map((record) => record.tool),
+          disclosedDataKinds: [...auditDataKinds],
           disclosedTargets: [`${traceProvider}:${traceModelId}`],
           inputTokens: auditInputTokens,
           outputTokens: auditOutputTokens,

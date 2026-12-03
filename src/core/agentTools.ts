@@ -7,7 +7,7 @@ import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import type { CostAuditInput } from "./costAudit.ts";
+import { disclosedKindsForTool, type CostAuditInput } from "./costAudit.ts";
 import { isDocument, readDocument } from "./documents.ts";
 import {
   analyzeCommandSnapshotTargets,
@@ -377,7 +377,7 @@ async function quarantineGateResult(
       sourceKind: "notice",
       seenContentHash: sha256Text(rawResult),
       seenSummary: "notifications:desktop",
-      disclosedDataKinds: [],
+      disclosedDataKinds: ["notifications"],
       disclosedTargets: [],
       dryRun: false,
     });
@@ -638,7 +638,7 @@ function gate<Input>(
           kind: "dry_run",
           sourceKind: toolName,
           seenSummary: dryResult.slice(0, 300),
-          disclosedDataKinds: [],
+          disclosedDataKinds: disclosedKindsForTool(toolName),
           disclosedTargets: [toolName],
           dryRun: true,
         });
@@ -691,7 +691,7 @@ function gate<Input>(
           sourceKind: toolName,
           seenContentHash: sha256Text(result),
           seenSummary: `${toolName}: ${String(describeRequest(toolName, input).detail)}`,
-          disclosedDataKinds: [toolName.startsWith("mcp:") ? "mcp" : toolName],
+          disclosedDataKinds: disclosedKindsForTool(toolName),
           disclosedTargets: [toolName],
           dryRun: false,
           ...(callMeta.snapshotId ? { snapshotId: callMeta.snapshotId } : {}),
@@ -905,7 +905,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               sourceKind: "ocr",
               seenContentHash: sha256Text(body),
               seenSummary: `document:${basename(path)}`,
-              disclosedDataKinds: [],
+              disclosedDataKinds: ["files", "ocr"],
               disclosedTargets: [],
               dryRun: false,
             });
@@ -948,7 +948,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             sourceKind: "file",
             seenContentHash: sha256Text(text),
             seenSummary: `file:${basename(path)}`,
-            disclosedDataKinds: [],
+            disclosedDataKinds: ["files"],
             disclosedTargets: [],
             dryRun: false,
           });
@@ -1101,7 +1101,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             sourceKind: "web",
             seenContentHash: sha256Text(page.text),
             seenSummary: `web:${page.url}`,
-            disclosedDataKinds: [],
+            disclosedDataKinds: ["web"],
             disclosedTargets: [],
             dryRun: false,
           });
