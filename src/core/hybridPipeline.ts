@@ -17,6 +17,7 @@ export interface HybridContextItem {
   candidatePaths?: readonly string[];
   app?: string;
   dataKind?: string;
+  dataKinds?: readonly string[];
   provenance?: ProvenanceClass;
   text: string;
 }
@@ -293,6 +294,9 @@ export class HybridPipeline {
       for (const item of recalled) {
         const mem = item.memory;
         const candidateSet = new Set<string>();
+        if (typeof mem.connectorUri === "string" && mem.connectorUri.trim()) {
+          candidateSet.add(mem.connectorUri.trim());
+        }
         for (const r of extractMemoryPathRefs({
           tags: mem.tags,
           sourceExcerpt: mem.sourceExcerpt,
@@ -323,13 +327,45 @@ export class HybridPipeline {
           .filter((t) => t.toLowerCase().startsWith("app:"))
           .map((t) => t.slice(4).trim())
           .filter(Boolean);
+        const itemDataKinds: string[] = [];
+        if (mem.classification === "local-only") {
+          itemDataKinds.push("local-only");
+        }
+        if (mem.connectorKind) {
+          itemDataKinds.push("connector", `connector:${mem.connectorKind}`);
+          if (mem.connectorKind === "screen_timeline") {
+            itemDataKinds.push("screen_timeline");
+          }
+        }
+        if (mem.tainted === true || mem.trust === "untrusted") {
+          itemDataKinds.push("local-only");
+        }
+        for (const tag of mem.tags) {
+          const lower = tag.trim().toLowerCase();
+          if (
+            lower === "connector" ||
+            lower.startsWith("connector:") ||
+            lower === "screen_timeline" ||
+            lower === "local-only" ||
+            lower === "dreaming"
+          ) {
+            itemDataKinds.push(lower);
+          }
+        }
+        const uniqueDataKinds = [...new Set(itemDataKinds)];
+        const itemProvenance: ProvenanceClass =
+          mem.provenanceClass ??
+          (mem.tainted === true || mem.trust === "untrusted" ? "outside_tainted" : "agent_inferred");
         const candidatePaths = [...candidateSet];
         collected.push({
           id: `memory:${mem.id}`,
           sourceKind: "memory",
           ...(candidatePaths.length > 0 ? { candidatePaths } : {}),
           ...(appTags[0] ? { app: appTags[0] } : {}),
-          provenance: mem.provenanceClass ?? "agent_inferred",
+          ...(uniqueDataKinds.length > 0
+            ? { dataKind: uniqueDataKinds[0], dataKinds: uniqueDataKinds }
+            : {}),
+          provenance: itemProvenance,
           text: mem.text,
         });
       }
@@ -372,10 +408,14 @@ export class HybridPipeline {
           : item.path
             ? [item.path]
             : undefined;
+      const evalDataKinds = [
+        ...(item.dataKind ? [item.dataKind] : []),
+        ...(item.dataKinds ?? []),
+      ];
       const itemDecision = await this.policy.evaluateAsync({
         paths: evalPaths,
         apps: item.app ? [item.app] : undefined,
-        dataKinds: item.dataKind ? [item.dataKind] : undefined,
+        dataKinds: evalDataKinds.length > 0 ? [...new Set(evalDataKinds)] : undefined,
         provenance: item.provenance ? [item.provenance] : undefined,
         targetProvider: cloudAdapter.id,
         targetLocality: cloudAdapter.locality,

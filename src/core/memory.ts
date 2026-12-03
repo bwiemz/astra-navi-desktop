@@ -328,6 +328,19 @@ export function isTrustedProvenance(cls: ProvenanceClass): boolean {
   return cls === "owner_direct" || cls === "agent_inferred";
 }
 
+function hasConnectorOrLocalOnlyTag(tags: readonly string[] | undefined): boolean {
+  if (!Array.isArray(tags)) return false;
+  return tags.some((tag) => {
+    const lower = tag.trim().toLowerCase();
+    return (
+      lower === "connector" ||
+      lower.startsWith("connector:") ||
+      lower === "screen_timeline" ||
+      lower === "local-only"
+    );
+  });
+}
+
 /** True for untrusted, tainted, connector-originated, or local-only memories excluded from auto-prompts & sync. */
 export function isUntrustedOrLocalOnlyMemory(
   memory: Pick<
@@ -342,7 +355,7 @@ export function isUntrustedOrLocalOnlyMemory(
     memory.classification === "local-only" ||
     memory.connectorKind !== undefined ||
     inferProvenanceClass({ ...memory, kind: memory.kind ?? "fact" }) === "outside_tainted" ||
-    (Array.isArray(memory.tags) && memory.tags.includes("connector"))
+    hasConnectorOrLocalOnlyTag(memory.tags)
   );
 }
 
@@ -1207,11 +1220,16 @@ export class MemoryStore {
         (memory.tainted === true ||
           memory.trust === "untrusted" ||
           memory.connectorKind !== undefined ||
-          (Array.isArray(memory.tags) && memory.tags.includes("connector")))
+          hasConnectorOrLocalOnlyTag(memory.tags))
       ) {
         return false;
       }
-      if (!options.includeLocalOnly && memory.classification === "local-only") {
+      if (
+        !options.includeLocalOnly &&
+        (memory.classification === "local-only" ||
+          (Array.isArray(memory.tags) &&
+            memory.tags.some((tag) => tag.trim().toLowerCase() === "local-only")))
+      ) {
         return false;
       }
       if (!options.includeExcluded && this.exclusionPolicy?.isMemoryExcluded(memory)) {

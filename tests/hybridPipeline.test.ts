@@ -1,9 +1,29 @@
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
 import { HybridPipeline } from "../src/core/hybridPipeline.ts";
+import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
+import { Recall } from "../src/core/recall.ts";
+import { HerStore } from "../src/core/store.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "astranavi-hybrid-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
 
 describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
   it("excludes ~/finance/** items, scrubs secrets/paths/emails, and sends only sanitized brief to cloud", async () => {
@@ -341,5 +361,233 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(cloudRes.usedCloud).toBe(true);
     expect(cloudPayloads).toHaveLength(1);
     expect(cloudPayloads[0]).not.toContain("alice@example.com");
+  });
+
+  it("blocks cloud dispatch in HybridPipeline.run({ useRecall: true }) and filters tag-only connector/local-only memories in MemoryStore & Recall", async () => {
+    const dir = await makeTempDir();
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+
+    // 1. Tag-only connector:*, screen_timeline, and local-only memories are filtered by isUntrustedOrLocalOnlyMemory, MemoryStore, and Recall
+    const connTagMem = await memory.save({
+      kind: "fact",
+      text: "CONNECTOR_TAG_ONLY_SECRET module boundary",
+      provenanceClass: "imported",
+      tags: ["connector:email"],
+    });
+    const timelineTagMem = await memory.save({
+      kind: "fact",
+      text: "TIMELINE_TAG_ONLY_SECRET module boundary",
+      provenanceClass: "imported",
+      tags: ["screen_timeline"],
+    });
+    const localOnlyTagMem = await memory.save({
+      kind: "fact",
+      text: "LOCAL_ONLY_TAG_SECRET module boundary",
+      provenanceClass: "agent_inferred",
+      tags: ["local-only"],
+    });
+    const fullConnectorMem = await memory.save({
+      kind: "fact",
+      text: "FULL_CONNECTOR_EMAIL_SECRET module boundary",
+      provenanceClass: "imported",
+      trust: "untrusted",
+      tainted: true,
+      classification: "local-only",
+      connectorKind: "email",
+      connectorUri: join(dir, "exports", "secret.eml"),
+      tags: ["connector", "email"],
+    });
+    const safeMem = await memory.save({
+      kind: "fact",
+      text: "SAFE_PUBLIC_FACT module boundary",
+      provenanceClass: "owner_direct",
+      tags: ["architecture"],
+    });
+
+    expect(isUntrustedOrLocalOnlyMemory(connTagMem.memory)).toBe(true);
+    expect(isUntrustedOrLocalOnlyMemory(timelineTagMem.memory)).toBe(true);
+    expect(isUntrustedOrLocalOnlyMemory(localOnlyTagMem.memory)).toBe(true);
+    expect(isUntrustedOrLocalOnlyMemory(fullConnectorMem.memory)).toBe(true);
+    expect(isUntrustedOrLocalOnlyMemory(safeMem.memory)).toBe(false);
+
+    const activeIds = memory.all().map((m) => m.id);
+    expect(activeIds).toEqual([safeMem.memory.id]);
+    expect(memory.all(undefined, { includeUntrusted: true }).map((m) => m.id)).not.toContain(
+      localOnlyTagMem.memory.id,
+    );
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    const recall = new Recall(memory, offlineEmbedder, store);
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local recall answer",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local recall fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-recall-test-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const realPipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
+      recall,
+      home: dir,
+    });
+
+    const realRecallRes = await realPipeline.run({
+      taskId: "real-recall-connector-block",
+      query: "SAFE_PUBLIC_FACT module boundary",
+      useRecall: true,
+    });
+    expect(realRecallRes.usedCloud).toBe(true);
+    expect(cloudPayloads).toHaveLength(1);
+    expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_FACT");
+    expect(cloudPayloads[0]).not.toContain("CONNECTOR_TAG_ONLY_SECRET");
+    expect(cloudPayloads[0]).not.toContain("TIMELINE_TAG_ONLY_SECRET");
+    expect(cloudPayloads[0]).not.toContain("LOCAL_ONLY_TAG_SECRET");
+    expect(cloudPayloads[0]).not.toContain("FULL_CONNECTOR_EMAIL_SECRET");
+
+    // 2. Defense-in-depth: even if a Recall stub returns connector/local-only memories directly,
+    // HybridPipeline propagates classification/connectorKind/tainted/trust/tags/connectorUri into policy evaluation
+    // and blocks cloud dispatch while keeping non-connector outside_tainted cloud-redacted allowed.
+    cloudPayloads.length = 0;
+    const nowIso = "2026-12-03T00:00:00.000Z";
+    const mkStubMem = (partial: Partial<Memory> & { id: string; text: string }): Memory => ({
+      kind: "fact",
+      points: [],
+      tags: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      hits: 0,
+      ...partial,
+    });
+
+    const stubRecall = {
+      relevant: async () => [
+        {
+          memory: mkStubMem({
+            id: "stub-conn-full",
+            text: "STUB_CONN_FULL_SECRET",
+            provenanceClass: "imported",
+            trust: "untrusted",
+            tainted: true,
+            classification: "local-only",
+            connectorKind: "email",
+            connectorUri: join(dir, "mail", "msg.eml"),
+            tags: ["connector", "email"],
+          }),
+          score: 0.99,
+        },
+        {
+          memory: mkStubMem({
+            id: "stub-conn-tag",
+            text: "STUB_CONN_TAG_SECRET",
+            provenanceClass: "imported",
+            tags: ["connector:chat"],
+          }),
+          score: 0.95,
+        },
+        {
+          memory: mkStubMem({
+            id: "stub-local-only",
+            text: "STUB_LOCAL_ONLY_SECRET",
+            classification: "local-only",
+            tags: ["notes"],
+          }),
+          score: 0.92,
+        },
+      ],
+    };
+
+    const stubPipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
+      recall: stubRecall as unknown as Recall,
+      home: dir,
+    });
+
+    const stubBlocked = await stubPipeline.run({
+      taskId: "stub-recall-all-blocked",
+      query: "STUB_CONN_FULL_SECRET STUB_CONN_TAG_SECRET STUB_LOCAL_ONLY_SECRET",
+      useRecall: true,
+    });
+    expect(stubBlocked.usedCloud).toBe(false);
+    expect(cloudPayloads).toHaveLength(0);
+    expect(stubBlocked.excludedPaths).toContain(join(dir, "mail", "msg.eml"));
+    expect(stubBlocked.excludedPaths).toContain("memory:stub-conn-tag");
+    expect(stubBlocked.excludedPaths).toContain("memory:stub-local-only");
+
+    // Non-connector outside_tainted memory remains cloud-redacted (allowed to cloud after scrubbing)
+    const mixedStubRecall = {
+      relevant: async () => [
+        {
+          memory: mkStubMem({
+            id: "stub-outside-web",
+            text: "STUB_WEB_TAINTED_OK sk-secret-token-1234567890abcd",
+            provenanceClass: "outside_tainted",
+            tags: ["web"],
+          }),
+          score: 0.9,
+        },
+        {
+          memory: mkStubMem({
+            id: "stub-conn-uri",
+            text: "STUB_CONN_URI_PAYLOAD sensitive balance $50000",
+            connectorUri: "~/finance/statement.pdf",
+          }),
+          score: 0.85,
+        },
+      ],
+    };
+    const mixedStubPipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
+      recall: mixedStubRecall as unknown as Recall,
+      home: dir,
+    });
+    const mixedRes = await mixedStubPipeline.run({
+      taskId: "stub-recall-mixed",
+      query: "web tainted summary",
+      useRecall: true,
+    });
+    expect(mixedRes.usedCloud).toBe(true);
+    expect(mixedRes.excludedPaths).toContain("~/finance/statement.pdf");
+    expect(cloudPayloads).toHaveLength(1);
+    expect(cloudPayloads[0]).toContain("STUB_WEB_TAINTED_OK");
+    expect(cloudPayloads[0]).not.toContain("sk-secret-token-1234567890abcd");
+    expect(cloudPayloads[0]).not.toContain("STUB_CONN_URI_PAYLOAD");
+
+    store.close();
   });
 });
