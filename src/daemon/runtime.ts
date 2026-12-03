@@ -45,6 +45,13 @@ import {
 } from "../core/localApiServer.ts";
 import { McpHub } from "../core/mcpClient.ts";
 import { MemoryStore } from "../core/memory.ts";
+import {
+  MemoryConnectorManager,
+  ScreenTimelineConnector,
+  requireSingleConnectorKind,
+  type ConnectorKind,
+  type ConnectorOptInState,
+} from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
 import {
@@ -417,6 +424,8 @@ export class AstraDaemon {
   private readonly pluginVerificationErrors = new Map<string, string>();
   private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
+  private screenTimeline: ScreenTimelineConnector | null = null;
+  private connectorManager: MemoryConnectorManager | null = null;
   private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
@@ -481,6 +490,12 @@ export class AstraDaemon {
   }
   getArchive(): ConversationArchive | null {
     return this.archive;
+  }
+  getConnectorManager(): MemoryConnectorManager | null {
+    return this.connectorManager;
+  }
+  getScreenTimeline(): ScreenTimelineConnector | null {
+    return this.screenTimeline;
   }
   getActionLog(): ActionLog | null {
     return this.actions;
@@ -1257,6 +1272,123 @@ export class AstraDaemon {
     this.uiBridge.onRouteChanged?.();
   }
 
+  private connectorStatesFromConfig(
+    cfg: Config,
+  ): Partial<Record<ConnectorKind, Partial<ConnectorOptInState>>> {
+    const c = cfg.connectors;
+    return {
+      files: {
+        enabled: c.files.enabled && c.files.scopeConfirmed,
+        scopeConfirmed: c.files.scopeConfirmed,
+        scopeConfirmedAt: c.files.scopeConfirmedAt,
+        sources: [...c.files.sources],
+        approvedRoots: [...c.files.approvedRoots],
+      },
+      email: {
+        enabled: c.email.enabled && c.email.scopeConfirmed,
+        scopeConfirmed: c.email.scopeConfirmed,
+        scopeConfirmedAt: c.email.scopeConfirmedAt,
+        sources: [...c.email.sources],
+      },
+      chat: {
+        enabled: c.chat.enabled && c.chat.scopeConfirmed,
+        scopeConfirmed: c.chat.scopeConfirmed,
+        scopeConfirmedAt: c.chat.scopeConfirmedAt,
+        sources: [...c.chat.sources],
+      },
+      browser: {
+        enabled: c.browser.enabled && c.browser.scopeConfirmed,
+        scopeConfirmed: c.browser.scopeConfirmed,
+        scopeConfirmedAt: c.browser.scopeConfirmedAt,
+        sources: [...c.browser.sources],
+      },
+      calendar: {
+        enabled: c.calendar.enabled && c.calendar.scopeConfirmed,
+        scopeConfirmed: c.calendar.scopeConfirmed,
+        scopeConfirmedAt: c.calendar.scopeConfirmedAt,
+        sources: [...c.calendar.sources],
+      },
+      transcript: {
+        enabled: c.transcript.enabled && c.transcript.scopeConfirmed,
+        scopeConfirmed: c.transcript.scopeConfirmed,
+        scopeConfirmedAt: c.transcript.scopeConfirmedAt,
+        sources: [...c.transcript.sources],
+      },
+      screen_timeline: {
+        enabled: c.screenTimeline.enabled && c.screenTimeline.scopeConfirmed,
+        scopeConfirmed: c.screenTimeline.scopeConfirmed,
+        scopeConfirmedAt: c.screenTimeline.scopeConfirmedAt,
+        sources: [...c.screenTimeline.sources],
+      },
+    };
+  }
+
+  private async persistConnectorStatesToConfig(
+    states: Record<ConnectorKind, ConnectorOptInState>,
+  ): Promise<void> {
+    await this.config.update({
+      connectors: {
+        files: {
+          enabled: states.files.enabled && states.files.scopeConfirmed,
+          scopeConfirmed: states.files.scopeConfirmed,
+          scopeConfirmedAt: states.files.scopeConfirmedAt,
+          sources: [...states.files.sources],
+          approvedRoots: [...(states.files.approvedRoots ?? [])],
+        },
+        email: {
+          enabled: states.email.enabled && states.email.scopeConfirmed,
+          scopeConfirmed: states.email.scopeConfirmed,
+          scopeConfirmedAt: states.email.scopeConfirmedAt,
+          sources: [...states.email.sources],
+        },
+        chat: {
+          enabled: states.chat.enabled && states.chat.scopeConfirmed,
+          scopeConfirmed: states.chat.scopeConfirmed,
+          scopeConfirmedAt: states.chat.scopeConfirmedAt,
+          sources: [...states.chat.sources],
+        },
+        browser: {
+          enabled: states.browser.enabled && states.browser.scopeConfirmed,
+          scopeConfirmed: states.browser.scopeConfirmed,
+          scopeConfirmedAt: states.browser.scopeConfirmedAt,
+          sources: [...states.browser.sources],
+        },
+        calendar: {
+          enabled: states.calendar.enabled && states.calendar.scopeConfirmed,
+          scopeConfirmed: states.calendar.scopeConfirmed,
+          scopeConfirmedAt: states.calendar.scopeConfirmedAt,
+          sources: [...states.calendar.sources],
+        },
+        transcript: {
+          enabled: states.transcript.enabled && states.transcript.scopeConfirmed,
+          scopeConfirmed: states.transcript.scopeConfirmed,
+          scopeConfirmedAt: states.transcript.scopeConfirmedAt,
+          sources: [...states.transcript.sources],
+        },
+        screenTimeline: {
+          enabled: states.screen_timeline.enabled && states.screen_timeline.scopeConfirmed,
+          scopeConfirmed: states.screen_timeline.scopeConfirmed,
+          scopeConfirmedAt: states.screen_timeline.scopeConfirmedAt,
+          sources: [...states.screen_timeline.sources],
+        },
+      },
+    });
+  }
+
+  async syncConnectorsFromConfig(): Promise<void> {
+    if (!this.connectorManager) return;
+    this.connectorManager.syncStates(this.connectorStatesFromConfig(this.config.value));
+    if (this.screenTimeline) {
+      if (this.connectorManager.isConnectorEnabled("screen_timeline")) {
+        this.screenTimeline.setOptInEnabled(true);
+        await this.screenTimeline.start();
+      } else {
+        await this.screenTimeline.stop();
+        this.screenTimeline.setOptInEnabled(false);
+      }
+    }
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
@@ -1668,6 +1800,34 @@ export class AstraDaemon {
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
 
+    const screenTimelineEnabled = Boolean(
+      this.config.value.connectors.screenTimeline.enabled &&
+        this.config.value.connectors.screenTimeline.scopeConfirmed,
+    );
+    this.screenTimeline = new ScreenTimelineConnector({
+      dataDir: this.dataPath,
+      memoryStore: memory,
+      store,
+      encryptedStore: encryptedStore ?? undefined,
+      exclusionPolicy,
+      enabled: screenTimelineEnabled,
+    });
+    if (screenTimelineEnabled) {
+      await this.screenTimeline.start();
+    }
+    this.connectorManager = new MemoryConnectorManager({
+      dataDir: this.dataPath,
+      memoryStore: memory,
+      store,
+      encryptedStore: encryptedStore ?? undefined,
+      exclusionPolicy,
+      workspaceDir: this.getWorkspaceDir(),
+      enforceOptIn: true,
+      initialStates: this.connectorStatesFromConfig(this.config.value),
+      screenTimeline: this.screenTimeline,
+      onStateChanged: (states) => this.persistConnectorStatesToConfig(states),
+    });
+
     await this.syncPluginsFromConfig();
 
     this.brain = new Brain({
@@ -1810,6 +1970,7 @@ export class AstraDaemon {
       registerMemorySubsystem(this, {
         exclusionPolicy,
         encryptedStore: this.encryptedStore ?? undefined,
+        ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
         ...(vaultRag ? { vaultRag } : {}),
       });
     }
@@ -2835,6 +2996,91 @@ export class AstraDaemon {
         }
         return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
       },
+      "connectors.list": () => {
+        return this.connectorManager?.listConnectors() ?? [];
+      },
+      "connectors.scope": (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.getScopePrompt(kind);
+      },
+      "connectors.enable": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        const sources = Array.isArray(params["sources"])
+          ? params["sources"].filter((s): s is string => typeof s === "string")
+          : undefined;
+        const approvedRoots = Array.isArray(params["approvedRoots"])
+          ? params["approvedRoots"].filter((s): s is string => typeof s === "string")
+          : undefined;
+        return this.connectorManager.enableConnector(kind, {
+          scopePromptConfirmed: params["scopePromptConfirmed"],
+          sources,
+          approvedRoots,
+        });
+      },
+      "connectors.disable": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.disableConnector(kind);
+      },
+      "connectors.ingest": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.ingestConnector(kind);
+      },
+      "connectors.search": (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const query = typeof params["query"] === "string" ? params["query"] : "";
+        const limit = typeof params["limit"] === "number" ? params["limit"] : 10;
+        return {
+          results: this.connectorManager.search(query, limit),
+        };
+      },
+      "connectors.screenTimeline.status": () => {
+        return {
+          enabled: Boolean(
+            this.connectorManager?.isConnectorEnabled("screen_timeline") &&
+              this.screenTimeline?.enabled,
+          ),
+          active: Boolean(this.screenTimeline?.isActive),
+          ramEntries: this.screenTimeline?.entries().length ?? 0,
+          ramOnly: true,
+        };
+      },
+      "connectors.screenTimeline.entries": () => {
+        if (
+          !this.connectorManager?.isConnectorEnabled("screen_timeline") ||
+          !this.screenTimeline?.enabled
+        ) {
+          throw new Error("screen_timeline connector is disabled or lacks scope confirmation.");
+        }
+        return {
+          ramOnly: true,
+          entries: this.screenTimeline.entries(),
+        };
+      },
+      "connectors.screenTimeline.record": async (params) => {
+        if (
+          !this.connectorManager?.isConnectorEnabled("screen_timeline") ||
+          !this.screenTimeline?.enabled
+        ) {
+          throw new Error("screen_timeline connector is disabled or lacks scope confirmation.");
+        }
+        const app = typeof params["app"] === "string" ? params["app"] : "";
+        const title = typeof params["title"] === "string" ? params["title"] : "";
+        const url = typeof params["url"] === "string" ? params["url"] : undefined;
+        const path = typeof params["path"] === "string" ? params["path"] : undefined;
+        const timestamp =
+          typeof params["timestamp"] === "string"
+            ? params["timestamp"]
+            : new Date().toISOString();
+        return this.screenTimeline.recordActivity({ app, title, url, path, timestamp });
+      },
+      "connectors.screenTimeline.clear": () => {
+        this.screenTimeline?.clear();
+        return { ok: true, ramEntries: 0 };
+      },
     };
   }
 
@@ -2910,6 +3156,9 @@ export class AstraDaemon {
       this.verifiedPlugins.clear();
       this.pluginVerificationErrors.clear();
       this.pluginExecutors.clear();
+      await this.screenTimeline?.stop().catch(() => undefined);
+      this.screenTimeline = null;
+      this.connectorManager = null;
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;

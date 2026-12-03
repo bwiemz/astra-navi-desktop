@@ -16,6 +16,7 @@ import {
 export interface TranscriptConnectorOptions {
   sources: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 const VTT_CUE_RE = /\d{2}:\d{2}:\d{2}\.\d{3}\s+-->\s+\d{2}:\d{2}:\d{2}\.\d{3}/;
@@ -69,15 +70,25 @@ function parseSrtCues(raw: string): string[] | null {
 
 export class TranscriptConnector implements MemoryConnector {
   readonly kind = "transcript" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
 
   constructor(options: TranscriptConnectorOptions) {
     this.sources = options.sources;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["transcript connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];

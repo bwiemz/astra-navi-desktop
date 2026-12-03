@@ -19,10 +19,12 @@ export interface FilesConnectorOptions {
   sources?: readonly string[];
   approvedRoots?: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 export class FilesConnector implements MemoryConnector {
   readonly kind = "files" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly approvedRoots: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
@@ -31,9 +33,18 @@ export class FilesConnector implements MemoryConnector {
     this.sources = options.sources ?? [];
     this.approvedRoots = options.approvedRoots ?? [];
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["files connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];

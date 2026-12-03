@@ -24,6 +24,15 @@ const CalendarSchema = z.object({
     .refine((source) => whyNotThisCalendar(source) === null),
 });
 
+const ConnectorConfigEntrySchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    scopeConfirmed: z.boolean().default(false),
+    scopeConfirmedAt: z.string().nullable().default(null),
+    sources: z.array(z.string().max(500)).max(64).default([]),
+  })
+  .prefault({});
+
 export const ConfigSchema = z.object({
   /**
    * Which language model she thinks with: "auto" (picked for this computer), "small",
@@ -523,6 +532,26 @@ export const ConfigSchema = z.object({
             ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
           }
         }),
+    })
+    .prefault({}),
+  /** Opt-in local memory connectors: ALL Off by default and enabled individually after an explicit scope prompt. */
+  connectors: z
+    .object({
+      files: z
+        .object({
+          enabled: z.boolean().default(false),
+          scopeConfirmed: z.boolean().default(false),
+          scopeConfirmedAt: z.string().nullable().default(null),
+          sources: z.array(z.string().max(500)).max(64).default([]),
+          approvedRoots: z.array(z.string().max(500)).max(16).default([]),
+        })
+        .prefault({}),
+      email: ConnectorConfigEntrySchema,
+      chat: ConnectorConfigEntrySchema,
+      browser: ConnectorConfigEntrySchema,
+      calendar: ConnectorConfigEntrySchema,
+      transcript: ConnectorConfigEntrySchema,
+      screenTimeline: ConnectorConfigEntrySchema,
     })
     .prefault({}),
 });

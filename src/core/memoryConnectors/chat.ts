@@ -16,6 +16,7 @@ import {
 export interface ChatConnectorOptions {
   sources: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -24,15 +25,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class ChatConnector implements MemoryConnector {
   readonly kind = "chat" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
 
   constructor(options: ChatConnectorOptions) {
     this.sources = options.sources;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["chat connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];

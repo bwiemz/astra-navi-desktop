@@ -830,6 +830,10 @@ const settings = createSettingsController({
   onListenersChanged: async () => {
     await daemon?.syncListenersFromConfig();
   },
+  connectorManager: () => daemon?.getConnectorManager() ?? null,
+  onConnectorsChanged: async () => {
+    await daemon?.syncConnectorsFromConfig();
+  },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
   sendToWindow,

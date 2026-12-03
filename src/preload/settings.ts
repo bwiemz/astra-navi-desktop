@@ -5,6 +5,9 @@ import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type {
   BootstrapStatusView,
+  ConnectorIngestResult,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
@@ -199,6 +202,24 @@ const bridge: SettingsBridge = {
     >,
   clearListenerToken: (listener: ListenerTargetId) =>
     ipcRenderer.invoke("settings:clear-listener-token", listener) as Promise<SettingsView>,
+  listConnectors: () =>
+    ipcRenderer.invoke("settings:list-connectors") as Promise<ConnectorStatusView[]>,
+  getConnectorScope: (kind: string) =>
+    ipcRenderer.invoke("settings:get-connector-scope", kind) as Promise<ConnectorScopePrompt>,
+  enableConnector: (input) =>
+    ipcRenderer.invoke("settings:enable-connector", input) as Promise<
+      { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+    >,
+  disableConnector: (kind: string) =>
+    ipcRenderer.invoke("settings:disable-connector", kind) as Promise<
+      { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+    >,
+  ingestConnector: (kind: string) =>
+    ipcRenderer.invoke("settings:ingest-connector", kind) as Promise<
+      { ok: true; result: ConnectorIngestResult } | { ok: false; error: string }
+    >,
+  clearScreenTimeline: () =>
+    ipcRenderer.invoke("settings:clear-screen-timeline") as Promise<{ ok: true; view: SettingsView }>,
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

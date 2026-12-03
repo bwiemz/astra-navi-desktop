@@ -16,6 +16,184 @@ export type ConnectorKind =
   | "transcript"
   | "screen_timeline";
 
+export const CONNECTOR_KINDS = [
+  "files",
+  "email",
+  "chat",
+  "browser",
+  "calendar",
+  "transcript",
+  "screen_timeline",
+] as const satisfies readonly ConnectorKind[];
+
+export type ConnectorConfigKey =
+  | "files"
+  | "email"
+  | "chat"
+  | "browser"
+  | "calendar"
+  | "transcript"
+  | "screenTimeline";
+
+export interface ConnectorScopePrompt {
+  readonly kind: ConnectorKind;
+  readonly configKey: ConnectorConfigKey;
+  readonly title: string;
+  readonly scopeSummary: string;
+  readonly inputsAccessed: string;
+  readonly thirdPartyDataNotice: boolean;
+  readonly ramOnly: boolean;
+  readonly localOnly: true;
+  readonly untrustedInput: true;
+}
+
+export const CONNECTOR_SCOPE_PROMPTS: Readonly<Record<ConnectorKind, ConnectorScopePrompt>> = {
+  files: {
+    kind: "files",
+    configKey: "files",
+    title: "Local Files & Vault Notes",
+    scopeSummary:
+      "Reads only the local files and approved folder roots you explicitly configure. Never scans private directories (~/.ssh, ~/.gnupg, keychains) or uploads content to cloud providers.",
+    inputsAccessed: "User-selected local text, markdown, and PDF files within approved roots.",
+    thirdPartyDataNotice: false,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  email: {
+    kind: "email",
+    configKey: "email",
+    title: "Email Exports (.eml / .mbox)",
+    scopeSummary:
+      "Reads only local .eml or .mbox export files you select. Never connects to mail servers or live mail client databases. Emails contain other people's words and are treated as untrusted, local-only data.",
+    inputsAccessed: "User-selected local .eml and .mbox export files.",
+    thirdPartyDataNotice: true,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  chat: {
+    kind: "chat",
+    configKey: "chat",
+    title: "Chat Exports (.json / .jsonl)",
+    scopeSummary:
+      "Reads only local JSON/JSONL chat export files you select. Never accesses live messaging databases (e.g. Messages/chat.db). Messages from others are treated as untrusted, local-only data.",
+    inputsAccessed: "User-selected local chat export files (.json, .jsonl).",
+    thirdPartyDataNotice: true,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  browser: {
+    kind: "browser",
+    configKey: "browser",
+    title: "Browser History Exports (.json / .jsonl)",
+    scopeSummary:
+      "Reads only local browser history export files you provide (http/https entries only). Never reads live browser profiles, cookies, or Login Data, and applies ExclusionPolicy (banking/incognito).",
+    inputsAccessed: "User-selected local browser history export files (.json, .jsonl).",
+    thirdPartyDataNotice: false,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  calendar: {
+    kind: "calendar",
+    configKey: "calendar",
+    title: "Calendar Exports (.ics)",
+    scopeSummary:
+      "Reads only local iCalendar (.ics) export files you select. Calendar invites may contain external attendees and text from other people, and are treated as untrusted, local-only data.",
+    inputsAccessed: "User-selected local .ics calendar export files.",
+    thirdPartyDataNotice: true,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  transcript: {
+    kind: "transcript",
+    configKey: "transcript",
+    title: "Meeting & Media Transcripts (.vtt / .srt / .txt)",
+    scopeSummary:
+      "Reads only local transcript files you select. Transcripts contain spoken words from other participants and are treated as untrusted, local-only data.",
+    inputsAccessed: "User-selected local .vtt, .srt, and .txt transcript files.",
+    thirdPartyDataNotice: true,
+    ramOnly: false,
+    localOnly: true,
+    untrustedInput: true,
+  },
+  screen_timeline: {
+    kind: "screen_timeline",
+    configKey: "screenTimeline",
+    title: "Screen Timeline (RAM-only)",
+    scopeSummary:
+      "Observes active window app/title/URL/path in volatile RAM only while enabled and clears memory when stopped. Zero plaintext titles or URLs are ever written to disk, SQLite, or logs.",
+    inputsAccessed: "Active window metadata in RAM only (respecting ExclusionPolicy and private windows).",
+    thirdPartyDataNotice: false,
+    ramOnly: true,
+    localOnly: true,
+    untrustedInput: true,
+  },
+};
+
+const CONNECTOR_KIND_ALIASES: Readonly<Record<string, ConnectorKind>> = {
+  files: "files",
+  email: "email",
+  chat: "chat",
+  browser: "browser",
+  browserhistory: "browser",
+  browser_history: "browser",
+  calendar: "calendar",
+  transcript: "transcript",
+  transcripts: "transcript",
+  screen_timeline: "screen_timeline",
+  screentimeline: "screen_timeline",
+  "screen-timeline": "screen_timeline",
+};
+
+export function normalizeConnectorKind(raw: string): ConnectorKind | null {
+  const key = raw.trim().toLowerCase();
+  if (!key || key === "all" || key === "*") return null;
+  return CONNECTOR_KIND_ALIASES[key] ?? null;
+}
+
+export function requireSingleConnectorKind(raw: unknown): ConnectorKind {
+  if (typeof raw !== "string") {
+    throw new Error("Connector kind must be a single connector name.");
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "all" || trimmed === "*") {
+    throw new Error(
+      'Bulk connector actions ("all" / "*") are forbidden; enable or manage one connector at a time.',
+    );
+  }
+  const normalized = normalizeConnectorKind(trimmed);
+  if (!normalized) {
+    throw new Error(
+      `Unknown connector "${raw}". Expected one of: ${CONNECTOR_KINDS.join(", ")}.`,
+    );
+  }
+  return normalized;
+}
+
+export function connectorConfigKey(kind: ConnectorKind): ConnectorConfigKey {
+  return CONNECTOR_SCOPE_PROMPTS[kind].configKey;
+}
+
+export interface ConnectorOptInState {
+  kind: ConnectorKind;
+  enabled: boolean;
+  scopeConfirmed: boolean;
+  scopeConfirmedAt: string | null;
+  sources: string[];
+  approvedRoots?: string[];
+}
+
+export interface ConnectorStatusView extends ConnectorOptInState {
+  configKey: ConnectorConfigKey;
+  title: string;
+  ramOnly: boolean;
+  scopePrompt: ConnectorScopePrompt;
+}
+
 export interface MemoryConnectorRecord {
   id: string;
   sourceKind: ConnectorKind;
@@ -43,6 +221,7 @@ export interface ConnectorContext {
 
 export interface MemoryConnector {
   readonly kind: ConnectorKind;
+  readonly enabled?: boolean;
   ingest(context?: ConnectorContext): Promise<ConnectorIngestResult>;
 }
 

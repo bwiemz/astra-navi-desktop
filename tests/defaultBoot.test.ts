@@ -41,6 +41,21 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
     expect(defaults.listeners.wyoming.host).toBe("127.0.0.1");
     expect(defaults.tier10.signedPlugins).toBe(false);
     expect(defaults.wave2.enabledPlugins).toEqual([]);
+    expect(defaults.connectors.files).toEqual({
+      enabled: false,
+      scopeConfirmed: false,
+      scopeConfirmedAt: null,
+      sources: [],
+      approvedRoots: [],
+    });
+    for (const key of ["email", "chat", "browser", "calendar", "transcript", "screenTimeline"] as const) {
+      expect(defaults.connectors[key]).toEqual({
+        enabled: false,
+        scopeConfirmed: false,
+        scopeConfirmedAt: null,
+        sources: [],
+      });
+    }
   });
 
   it("boots AstraDaemon with zero cloud providers registered and local-gguf effective locality", async () => {
@@ -135,6 +150,15 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       )) as Array<{ id: string; approved: boolean; signedPluginsEnabled: boolean }>;
       expect(listedPlugins.length).toBeGreaterThanOrEqual(7);
       expect(listedPlugins.every((p) => !p.approved && !p.signedPluginsEnabled)).toBe(true);
+
+      const connMgr = daemon.getConnectorManager();
+      expect(connMgr).not.toBeNull();
+      const listedConnectors = connMgr?.listConnectors() ?? [];
+      expect(listedConnectors).toHaveLength(7);
+      expect(listedConnectors.every((c) => !c.enabled && !c.scopeConfirmed)).toBe(true);
+      expect(daemon.getScreenTimeline()?.enabled).toBe(false);
+      expect(daemon.getScreenTimeline()?.isActive).toBe(false);
+      expect(await connMgr?.ingestAll()).toMatchObject({ ingested: 0, records: [] });
     } finally {
       await daemon.stop();
     }
@@ -229,6 +253,15 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       )) as Array<{ id: string; approved: boolean; signedPluginsEnabled: boolean }>;
       expect(listedPlugins.length).toBeGreaterThanOrEqual(7);
       expect(listedPlugins.every((p) => !p.approved && !p.signedPluginsEnabled)).toBe(true);
+
+      const connMgr = daemon.getConnectorManager();
+      expect(connMgr).not.toBeNull();
+      const listedConnectors = connMgr?.listConnectors() ?? [];
+      expect(listedConnectors).toHaveLength(7);
+      expect(listedConnectors.every((c) => !c.enabled && !c.scopeConfirmed)).toBe(true);
+      expect(daemon.getScreenTimeline()?.enabled).toBe(false);
+      expect(daemon.getScreenTimeline()?.isActive).toBe(false);
+      expect(await connMgr?.ingestAll()).toMatchObject({ ingested: 0, records: [] });
     } finally {
       await daemon.stop();
     }

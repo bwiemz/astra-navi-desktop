@@ -18,6 +18,7 @@ import {
 export interface BrowserHistoryConnectorOptions {
   sources: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -26,15 +27,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class BrowserHistoryConnector implements MemoryConnector {
   readonly kind = "browser" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
 
   constructor(options: BrowserHistoryConnectorOptions) {
     this.sources = options.sources;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["browser connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];

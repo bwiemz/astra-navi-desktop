@@ -2,6 +2,13 @@ import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
 import type {
+  ConnectorConfigKey,
+  ConnectorIngestResult,
+  ConnectorKind,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
+} from "../core/memoryConnectors/types.ts";
+import type {
   InferenceProvider,
   InferenceScope,
   OpenAiProbeResult,
@@ -161,9 +168,20 @@ export interface SettingsView {
   encryption?: EncryptionRecoveryStatusView;
   /** Default-off external & local listener servers (never includes raw tokens). */
   listeners: ListenersSettingsView;
+  /** Default-off opt-in memory connectors with per-connector scope status. */
+  connectors: ConnectorStatusView[];
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
 }
+
+export interface ConnectorSinglePatch {
+  enabled?: boolean;
+  scopeConfirmed?: boolean;
+  sources?: string[];
+  approvedRoots?: string[];
+}
+
+export type ConnectorsSettingsPatch = Partial<Record<ConnectorConfigKey, ConnectorSinglePatch>>;
 
 export type ListenerTargetId = "localApi" | "mcpServer" | "a2a" | "wyoming";
 
@@ -469,6 +487,7 @@ export interface SettingsPatch {
   }>;
   tier10?: Partial<Tier10Settings>;
   listeners?: ListenersSettingsPatch;
+  connectors?: ConnectorsSettingsPatch;
 }
 
 export type SettingsPage = "learned" | "actions" | "self-check";
@@ -646,6 +665,21 @@ export interface SettingsBridge {
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
   clearListenerToken(listener: ListenerTargetId): Promise<SettingsView>;
+  listConnectors(): Promise<ConnectorStatusView[]>;
+  getConnectorScope(kind: ConnectorKind | string): Promise<ConnectorScopePrompt>;
+  enableConnector(input: {
+    kind: ConnectorKind | string;
+    scopePromptConfirmed: boolean;
+    sources?: string[];
+    approvedRoots?: string[];
+  }): Promise<{ ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }>;
+  disableConnector(
+    kind: ConnectorKind | string,
+  ): Promise<{ ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }>;
+  ingestConnector(
+    kind: ConnectorKind | string,
+  ): Promise<{ ok: true; result: ConnectorIngestResult } | { ok: false; error: string }>;
+  clearScreenTimeline(): Promise<{ ok: true; view: SettingsView }>;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -770,7 +804,15 @@ export type ProfileRestoreActionResult =
   | { ok: true; canceled: false; path: string; result: ProfileRestoreResult }
   | { ok: false; canceled: boolean; error?: string };
 
-export type { MemoryManagerEntry, MemoryManagerSnapshot };
+export type {
+  ConnectorConfigKey,
+  ConnectorIngestResult,
+  ConnectorKind,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
+  MemoryManagerEntry,
+  MemoryManagerSnapshot,
+};
 
 export interface SupportBundleResultView {
   path: string;

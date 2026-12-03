@@ -26,7 +26,7 @@ export interface ScreenTimelineConnectorOptions {
 export class ScreenTimelineConnector {
   readonly kind = "screen_timeline" as const;
   readonly dataDir: string;
-  readonly enabled: boolean;
+  private _enabled: boolean;
 
   private readonly memoryStore: MemoryStore;
   private readonly store?: HerStore;
@@ -41,11 +41,31 @@ export class ScreenTimelineConnector {
     this.store = options.store;
     this.encryptedStore = options.encryptedStore ?? options.store?.getEncryptedStore() ?? undefined;
     this.exclusionPolicy = options.exclusionPolicy;
-    this.enabled = options.enabled === true;
+    this._enabled = options.enabled === true;
+  }
+
+  get enabled(): boolean {
+    return this._enabled;
+  }
+
+  get isActive(): boolean {
+    return this.active;
+  }
+
+  setOptInEnabled(enabled: boolean): void {
+    this._enabled = enabled;
+    if (!enabled) {
+      this.active = false;
+      this.recorded.length = 0;
+    }
+  }
+
+  clear(): void {
+    this.recorded.length = 0;
   }
 
   private assertEnabled(): void {
-    if (!this.enabled) {
+    if (!this._enabled) {
       throw new Error("ScreenTimelineConnector is opt-in and currently disabled.");
     }
   }

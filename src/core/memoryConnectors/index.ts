@@ -4,12 +4,26 @@ import { tokenize, type MemoryStore } from "../memory.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { ftsQuery, type HerStore } from "../store.ts";
 import { withoutUnseen } from "../unseen.ts";
-import type {
-  ConnectorContext,
-  ConnectorIngestResult,
-  ConnectorKind,
-  MemoryConnector,
-  MemoryConnectorRecord,
+import { BrowserHistoryConnector } from "./browserHistory.ts";
+import { CalendarConnector } from "./calendar.ts";
+import { ChatConnector } from "./chat.ts";
+import { EmailConnector } from "./email.ts";
+import { FilesConnector } from "./files.ts";
+import type { ScreenTimelineConnector } from "./screenTimeline.ts";
+import { TranscriptConnector } from "./transcripts.ts";
+import {
+  CONNECTOR_KINDS,
+  CONNECTOR_SCOPE_PROMPTS,
+  connectorConfigKey,
+  requireSingleConnectorKind,
+  type ConnectorContext,
+  type ConnectorIngestResult,
+  type ConnectorKind,
+  type ConnectorOptInState,
+  type ConnectorScopePrompt,
+  type ConnectorStatusView,
+  type MemoryConnector,
+  type MemoryConnectorRecord,
 } from "./types.ts";
 
 export * from "./types.ts";
@@ -29,14 +43,24 @@ export {
 } from "./screenTimeline.ts";
 export { registerMemorySubsystem, type MemorySubsystemDeps } from "../memoryExport.ts";
 
+export interface EnableConnectorOptions {
+  scopePromptConfirmed?: unknown;
+  sources?: readonly string[];
+  approvedRoots?: readonly string[];
+}
+
 export interface MemoryConnectorManagerOptions {
   dataDir: string;
   memoryStore: MemoryStore;
   store?: HerStore;
   encryptedStore?: EncryptedStore;
   exclusionPolicy?: ExclusionPolicy;
-  connectors: readonly MemoryConnector[];
+  connectors?: readonly MemoryConnector[];
   workspaceDir?: string;
+  enforceOptIn?: boolean;
+  initialStates?: Partial<Record<ConnectorKind, Partial<ConnectorOptInState>>>;
+  onStateChanged?: (states: Record<ConnectorKind, ConnectorOptInState>) => void | Promise<void>;
+  screenTimeline?: ScreenTimelineConnector;
 }
 
 function sanitizeMetadataValue(value: unknown, seen = new WeakSet<object>(), depth = 0): unknown {
@@ -129,6 +153,21 @@ function isConnectorRecordExcluded(
   return false;
 }
 
+function normalizeStringList(values: readonly string[] | undefined, max: number): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of values) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed.slice(0, 500));
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 export class MemoryConnectorManager {
   readonly dataDir: string;
   private readonly memoryStore: MemoryStore;
@@ -137,6 +176,12 @@ export class MemoryConnectorManager {
   private exclusionPolicy?: ExclusionPolicy;
   private readonly connectors: readonly MemoryConnector[];
   private readonly workspaceDir?: string;
+  private readonly enforceOptIn: boolean;
+  private readonly onStateChanged?: (
+    states: Record<ConnectorKind, ConnectorOptInState>,
+  ) => void | Promise<void>;
+  private readonly screenTimeline?: ScreenTimelineConnector;
+  private readonly states = new Map<ConnectorKind, ConnectorOptInState>();
   private readonly indexedRecords = new Map<string, MemoryConnectorRecord>();
 
   constructor(options: MemoryConnectorManagerOptions) {
@@ -145,30 +190,300 @@ export class MemoryConnectorManager {
     this.store = options.store;
     this.encryptedStore = options.encryptedStore ?? options.store?.getEncryptedStore() ?? undefined;
     this.exclusionPolicy = options.exclusionPolicy;
-    this.connectors = options.connectors;
+    this.connectors = options.connectors ?? [];
     this.workspaceDir = options.workspaceDir;
+    this.enforceOptIn = options.enforceOptIn === true;
+    this.onStateChanged = options.onStateChanged;
+    this.screenTimeline = options.screenTimeline;
+
+    for (const kind of CONNECTOR_KINDS) {
+      const init = options.initialStates?.[kind];
+      // Fail closed: enabled requires explicit scopeConfirmed === true.
+      const scopeConfirmed = init?.scopeConfirmed === true;
+      const enabled = init?.enabled === true && scopeConfirmed;
+      this.states.set(kind, {
+        kind,
+        enabled,
+        scopeConfirmed,
+        scopeConfirmedAt: scopeConfirmed ? (init?.scopeConfirmedAt ?? null) : null,
+        sources: normalizeStringList(init?.sources, 64),
+        ...(kind === "files"
+          ? { approvedRoots: normalizeStringList(init?.approvedRoots, 16) }
+          : {}),
+      });
+    }
   }
 
   setExclusionPolicy(policy: ExclusionPolicy | undefined): void {
     this.exclusionPolicy = policy;
   }
 
-  async ingestAll(): Promise<ConnectorIngestResult> {
+  getScreenTimeline(): ScreenTimelineConnector | undefined {
+    return this.screenTimeline;
+  }
+
+  getScopePrompt(rawKind: unknown): ConnectorScopePrompt {
+    const kind = requireSingleConnectorKind(rawKind);
+    return CONNECTOR_SCOPE_PROMPTS[kind];
+  }
+
+  isConnectorEnabled(kind: ConnectorKind): boolean {
+    const st = this.states.get(kind);
+    return Boolean(st?.enabled && st.scopeConfirmed);
+  }
+
+  private toStatusView(state: ConnectorOptInState): ConnectorStatusView {
+    const prompt = CONNECTOR_SCOPE_PROMPTS[state.kind];
+    return {
+      ...state,
+      sources: [...state.sources],
+      ...(state.approvedRoots ? { approvedRoots: [...state.approvedRoots] } : {}),
+      configKey: connectorConfigKey(state.kind),
+      title: prompt.title,
+      ramOnly: prompt.ramOnly,
+      scopePrompt: prompt,
+    };
+  }
+
+  private getStateOrDefault(kind: ConnectorKind): ConnectorOptInState {
+    return (
+      this.states.get(kind) ?? {
+        kind,
+        enabled: false,
+        scopeConfirmed: false,
+        scopeConfirmedAt: null,
+        sources: [],
+        ...(kind === "files" ? { approvedRoots: [] } : {}),
+      }
+    );
+  }
+
+  listConnectors(): ConnectorStatusView[] {
+    return CONNECTOR_KINDS.map((kind) => this.toStatusView(this.getStateOrDefault(kind)));
+  }
+
+  snapshotStates(): Record<ConnectorKind, ConnectorOptInState> {
+    const out = {} as Record<ConnectorKind, ConnectorOptInState>;
+    for (const kind of CONNECTOR_KINDS) {
+      const st = this.getStateOrDefault(kind);
+      out[kind] = {
+        ...st,
+        sources: [...st.sources],
+        ...(st.approvedRoots ? { approvedRoots: [...st.approvedRoots] } : {}),
+      };
+    }
+    return out;
+  }
+
+  syncStates(nextStates: Partial<Record<ConnectorKind, Partial<ConnectorOptInState>>>): void {
+    for (const kind of CONNECTOR_KINDS) {
+      const prev = this.getStateOrDefault(kind);
+      const patch = nextStates[kind];
+      if (!patch) continue;
+      const scopeConfirmed = patch.scopeConfirmed === true;
+      const enabled = patch.enabled === true && scopeConfirmed;
+      this.states.set(kind, {
+        kind,
+        enabled,
+        scopeConfirmed,
+        scopeConfirmedAt: scopeConfirmed ? (patch.scopeConfirmedAt ?? prev.scopeConfirmedAt) : null,
+        sources:
+          patch.sources !== undefined ? normalizeStringList(patch.sources, 64) : prev.sources,
+        ...(kind === "files"
+          ? {
+              approvedRoots:
+                patch.approvedRoots !== undefined
+                  ? normalizeStringList(patch.approvedRoots, 16)
+                  : (prev.approvedRoots ?? []),
+            }
+          : {}),
+      });
+    }
+    if (this.screenTimeline) {
+      const st = this.isConnectorEnabled("screen_timeline");
+      this.screenTimeline.setOptInEnabled(st);
+    }
+  }
+
+  async enableConnector(
+    rawKind: unknown,
+    options: EnableConnectorOptions = {},
+  ): Promise<ConnectorStatusView> {
+    const kind = requireSingleConnectorKind(rawKind);
+    if (options.scopePromptConfirmed !== true) {
+      throw new Error(
+        `Explicit scope prompt confirmation (scopePromptConfirmed: true) is required before enabling connector "${kind}".`,
+      );
+    }
+    const prev = this.getStateOrDefault(kind);
+    const sources =
+      options.sources !== undefined ? normalizeStringList(options.sources, 64) : prev.sources;
+    const approvedRoots =
+      kind === "files"
+        ? options.approvedRoots !== undefined
+          ? normalizeStringList(options.approvedRoots, 16)
+          : (prev.approvedRoots ?? [])
+        : undefined;
+    const next: ConnectorOptInState = {
+      kind,
+      enabled: true,
+      scopeConfirmed: true,
+      scopeConfirmedAt: new Date().toISOString(),
+      sources,
+      ...(approvedRoots !== undefined ? { approvedRoots } : {}),
+    };
+    this.states.set(kind, next);
+
+    if (kind === "screen_timeline" && this.screenTimeline) {
+      this.screenTimeline.setOptInEnabled(true);
+      await this.screenTimeline.start();
+    }
+
+    await this.onStateChanged?.(this.snapshotStates());
+    return this.toStatusView(next);
+  }
+
+  async disableConnector(rawKind: unknown): Promise<ConnectorStatusView> {
+    const kind = requireSingleConnectorKind(rawKind);
+    const prev = this.getStateOrDefault(kind);
+    const next: ConnectorOptInState = {
+      kind,
+      enabled: false,
+      scopeConfirmed: false,
+      scopeConfirmedAt: null,
+      sources: [...prev.sources],
+      ...(prev.approvedRoots !== undefined ? { approvedRoots: [...prev.approvedRoots] } : {}),
+    };
+    this.states.set(kind, next);
+
+    if (kind === "screen_timeline" && this.screenTimeline) {
+      await this.screenTimeline.stop();
+      this.screenTimeline.setOptInEnabled(false);
+    }
+
+    await this.onStateChanged?.(this.snapshotStates());
+    return this.toStatusView(next);
+  }
+
+  private buildConfiguredConnector(kind: ConnectorKind): MemoryConnector | null {
+    const existing = this.connectors.find((c) => c.kind === kind);
+    if (existing) return existing;
+    const state = this.states.get(kind);
+    if (!state) return null;
+    const enabled = state.enabled && state.scopeConfirmed;
+    switch (kind) {
+      case "files":
+        return new FilesConnector({
+          sources: state.sources,
+          approvedRoots: state.approvedRoots,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "email":
+        return new EmailConnector({
+          sources: state.sources,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "chat":
+        return new ChatConnector({
+          sources: state.sources,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "browser":
+        return new BrowserHistoryConnector({
+          sources: state.sources,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "calendar":
+        return new CalendarConnector({
+          sources: state.sources,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "transcript":
+        return new TranscriptConnector({
+          sources: state.sources,
+          exclusionPolicy: this.exclusionPolicy,
+          enabled,
+        });
+      case "screen_timeline":
+        return null;
+    }
+  }
+
+  async ingestConnector(
+    rawKind: unknown,
+    contextOverride?: ConnectorContext,
+  ): Promise<ConnectorIngestResult> {
+    const kind = requireSingleConnectorKind(rawKind);
+    if (!this.isConnectorEnabled(kind)) {
+      throw new Error(`Connector "${kind}" is disabled or lacks scope confirmation.`);
+    }
+    if (kind === "screen_timeline") {
+      return { ingested: 0, skipped: 0, errors: [], records: [] };
+    }
+    const connector = this.buildConfiguredConnector(kind);
+    if (!connector) {
+      return { ingested: 0, skipped: 0, errors: [], records: [] };
+    }
+    const state = this.states.get(kind);
+    return this.ingestFromConnectors([connector], {
+      ...contextOverride,
+      ...(state?.approvedRoots && state.approvedRoots.length > 0 && !contextOverride?.approvedRoots
+        ? { approvedRoots: state.approvedRoots }
+        : {}),
+    });
+  }
+
+  async ingestAll(contextOverride?: ConnectorContext): Promise<ConnectorIngestResult> {
+    if (this.enforceOptIn) {
+      const enabledConnectors: MemoryConnector[] = [];
+      for (const kind of CONNECTOR_KINDS) {
+        if (kind === "screen_timeline" || !this.isConnectorEnabled(kind)) continue;
+        const conn = this.buildConfiguredConnector(kind);
+        if (conn) enabledConnectors.push(conn);
+      }
+      return this.ingestFromConnectors(enabledConnectors, contextOverride);
+    }
+    const runnable = this.connectors.filter((c) => c.enabled !== false);
+    return this.ingestFromConnectors(runnable, contextOverride);
+  }
+
+  private async ingestFromConnectors(
+    connectorsToRun: readonly MemoryConnector[],
+    contextOverride?: ConnectorContext,
+  ): Promise<ConnectorIngestResult> {
     const allRecords: MemoryConnectorRecord[] = [];
     const errors: string[] = [];
     let skipped = 0;
 
     const context: ConnectorContext = {
-      exclusionPolicy: this.exclusionPolicy,
-      workspaceDir: this.workspaceDir,
+      exclusionPolicy: contextOverride?.exclusionPolicy ?? this.exclusionPolicy,
+      workspaceDir: contextOverride?.workspaceDir ?? this.workspaceDir,
+      ...(contextOverride?.approvedRoots ? { approvedRoots: contextOverride.approvedRoots } : {}),
     };
 
-    if (this.store && this.store.isOpen) {
+    if (this.store && this.store.isOpen && connectorsToRun.length > 0) {
       this.store.ensureM2Tables();
     }
 
-    for (const connector of this.connectors) {
-      const res = await connector.ingest(context);
+    for (const connector of connectorsToRun) {
+      if (connector.enabled === false) {
+        errors.push(`${connector.kind} connector is disabled.`);
+        continue;
+      }
+      const state = this.states.get(connector.kind);
+      const effectiveContext: ConnectorContext =
+        connector.kind === "files" &&
+        !context.approvedRoots &&
+        state?.approvedRoots &&
+        state.approvedRoots.length > 0
+          ? { ...context, approvedRoots: state.approvedRoots }
+          : context;
+      const res = await connector.ingest(effectiveContext);
       skipped += res.skipped;
       errors.push(...res.errors);
 
@@ -354,6 +669,9 @@ export class MemoryConnectorManager {
     const qSet = new Set(tokens);
     const scored: { rec: MemoryConnectorRecord; score: number }[] = [];
     for (const rec of candidates.values()) {
+      if (this.enforceOptIn && !this.isConnectorEnabled(rec.sourceKind)) {
+        continue;
+      }
       if (isConnectorRecordExcluded(policy, rec)) {
         continue;
       }

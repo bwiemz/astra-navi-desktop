@@ -963,6 +963,33 @@
           <span class="what">Past conversations</span>
           <button id="forget" type="button" class="danger">Forget them all…</button>
         </div>
+        <h3>Memory connectors (Off by default)</h3>
+        <p class="note">
+          Every connector starts disabled and requires your explicit per-connector scope
+          confirmation. Connector data is treated as untrusted, stays local-only (never uploaded to
+          cloud models or added automatically to the system prompt), and Screen Timeline stays in
+          RAM only.
+        </p>
+        <div id="connector-scope-prompt" class="banner" role="dialog" aria-label="Connector scope confirmation" hidden>
+          <strong id="connector-scope-title"></strong>
+          <p id="connector-scope-summary" class="why"></p>
+          <p id="connector-scope-inputs" class="why"></p>
+          <p id="connector-scope-notice" class="why"></p>
+          <div id="connector-scope-sources-row" class="row">
+            <span class="what">Local export paths (comma or newline separated)</span>
+            <textarea id="connector-scope-sources" rows="2" placeholder="/path/to/export.eml"></textarea>
+          </div>
+          <label class="row switch">
+            <input id="connector-scope-confirm-check" type="checkbox" />
+            <span class="what">I understand this scope and want to enable this connector</span>
+          </label>
+          <div class="backup-actions">
+            <button id="connector-scope-confirm-btn" type="button">Confirm &amp; Enable</button>
+            <button id="connector-scope-cancel-btn" type="button" class="quiet">Cancel</button>
+          </div>
+        </div>
+        <p id="connectors-status" class="why" role="status" aria-live="polite"></p>
+        <ul id="connectors-list" class="machines"></ul>
       </section>
 
       <section id="sec-search" class="panel advanced-only">
