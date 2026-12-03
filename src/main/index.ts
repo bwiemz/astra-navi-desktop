@@ -903,10 +903,12 @@ function sendPresence(): void {
   const missions = daemon?.getMissions();
   const research = daemon?.getResearch();
   const reach = daemon?.getReach();
+  const agentQueue = daemon?.getAgentQueue();
   const activeJobs =
     (missions?.running ?? 0) +
     (research?.busy ? 1 : 0) +
-    (board?.list().filter((m) => m.state === "running").length ?? 0);
+    (board?.list().filter((m) => m.state === "running").length ?? 0) +
+    (agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0);
   sendToWindow("stage:presence", {
     visible: mainWindow?.isVisible() ?? false,
     asleep: brainAsleep,
@@ -999,6 +1001,7 @@ async function setHandsOff(off: boolean): Promise<void> {
   interruptBrain();
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  await daemon?.pauseActiveQueueJobs("hands-off enabled");
 }
 
 async function askAboutStep(

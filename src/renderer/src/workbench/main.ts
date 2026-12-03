@@ -1,5 +1,5 @@
 import "./style.css";
-import type { MissionControlSnapshot } from "../../../shared/missionControl.ts";
+import type { MissionControlM4Snapshot } from "../../../main/missionControlIpc.ts";
 import type {
   AvatarStudioSnapshot,
   PolicyComposerSnapshot,
@@ -43,7 +43,7 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
 
 let activeTab: WorkbenchTab = "missions";
-let lastMc: MissionControlSnapshot | null = null;
+let lastMc: MissionControlM4Snapshot | null = null;
 let lastPolicy: PolicyComposerSnapshot | null = null;
 let lastXray: TurnXraySnapshot | null = null;
 let lastAvatar: AvatarStudioSnapshot | null = null;
@@ -95,16 +95,25 @@ function renderAll(): void {
     `${lastXray.turns.length} turns · ${lastMc.standingOrders.length} orders · ` +
     `${lastWave2.vaultRoots.length} vault(s) · ${lastWave2.lanPeers.length} peer(s)`;
 
-  renderMissionsPanel(panelMap.missions, lastMc.missions, async (id, action) => {
-    const res = await window.workbench.missionControl.actMission(id, action);
-    setStatus(res.message);
-    await refresh();
-    if (res.ok && (action === "approve" || action === "resume")) {
-      setTimeout(() => {
-        if (!refreshBtn.disabled) void refresh();
-      }, 450);
-    }
-  });
+  renderMissionsPanel(
+    panelMap.missions,
+    lastMc.missions,
+    async (id, action) => {
+      const res = await window.workbench.missionControl.actMission(id, action);
+      setStatus(res.message);
+      await refresh();
+      if (res.ok && (action === "approve" || action === "resume")) {
+        setTimeout(() => {
+          if (!refreshBtn.disabled) void refresh();
+        }, 450);
+      }
+    },
+    {
+      agentQueue: lastMc.agentQueue,
+      workspaces: lastMc.workspaces,
+      workflows: lastMc.workflows,
+    },
+  );
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {
@@ -182,7 +191,7 @@ async function refresh(): Promise<void> {
       window.workbench.studioTools.getAvatarStudioSnapshot(),
       window.workbench.wave2.getSnapshot(),
     ]);
-    lastMc = mc;
+    lastMc = mc as MissionControlM4Snapshot;
     lastPolicy = policy;
     lastXray = xray;
     lastAvatar = avatar;

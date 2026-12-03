@@ -101,7 +101,8 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline status [--json]",
       "  astra offline on | off | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
-      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> | import <path> [--json]",
+      "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
+      "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
       "  astra daemon unit install [--platform linux|darwin|win32]",
@@ -598,8 +599,52 @@ export async function runCli(
 
       if (sub === "run") {
         const workflowId = positional[2] ?? "";
-        if (!workflowId) throw new Error("Usage: astra workflow run <workflowId>");
-        const result = await invokeWorkflow("workflow.run", { workflowId });
+        if (!workflowId) {
+          throw new Error(
+            "Usage: astra workflow run <workflowId> [--params <json>] [--dry-run] [--approve-steps <id1,id2>]",
+          );
+        }
+        let paramsObj: Record<string, unknown> = {};
+        if (typeof flags["params"] === "string") {
+          const parsed = JSON.parse(flags["params"]) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("--params must be a JSON object.");
+          }
+          paramsObj = parsed as Record<string, unknown>;
+        }
+        const rawApprove =
+          typeof flags["approve-steps"] === "string"
+            ? flags["approve-steps"]
+            : typeof flags["approve-step"] === "string"
+              ? flags["approve-step"]
+              : typeof flags["approve"] === "string"
+                ? flags["approve"]
+                : undefined;
+        if (flags["approve"] === true) {
+          throw new Error(
+            "Per-step approval requires explicit step IDs: pass --approve-steps <id1,id2>.",
+          );
+        }
+        const approvedStepIds = rawApprove
+          ? rawApprove
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const result = (await invokeWorkflow("workflow.run", {
+          workflowId,
+          params: paramsObj,
+          ...(flags["dry-run"] === true ? { dryRun: true } : {}),
+          ...(approvedStepIds && approvedStepIds.length > 0 ? { approvedStepIds } : {}),
+        })) as { ok?: boolean };
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return result?.ok === false ? 1 : 0;
+      }
+
+      if (sub === "ratify") {
+        const workflowId = positional[2] ?? "";
+        if (!workflowId) throw new Error("Usage: astra workflow ratify <workflowId>");
+        const result = await invokeWorkflow("workflow.ratify", { workflowId });
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;
       }
@@ -613,6 +658,105 @@ export async function runCli(
       }
 
       throw new Error(`Unknown workflow subcommand: ${sub}`);
+    }
+
+    if (cmd === "queue") {
+      const invokeQueue = async (
+        method: string,
+        rpcParams: Record<string, unknown>,
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Queue handler "${method}" unavailable.`);
+            return Promise.resolve(
+              handler(rpcParams, {
+                emitEvent: () => undefined,
+                principal: resolveLocalIpcPrincipal(),
+              }),
+            );
+          },
+        );
+        return result;
+      };
+
+      if (sub === "list" || sub === undefined) {
+        const result = (await invokeQueue("queue.list", {})) as {
+          jobs?: { id: string; title: string; state: string; priority: number }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          for (const job of result.jobs ?? []) {
+            out.write(`- ${job.id} [${job.state}] P${job.priority} ${job.title}\n`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "enqueue") {
+        const title =
+          (typeof flags["title"] === "string" ? flags["title"] : positional[2]) ?? "";
+        if (!title.trim()) {
+          throw new Error(
+            "Usage: astra queue enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run]",
+          );
+        }
+        let paramsObj: Record<string, unknown> | undefined;
+        if (typeof flags["params"] === "string") {
+          const parsed = JSON.parse(flags["params"]) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("--params must be a JSON object.");
+          }
+          paramsObj = parsed as Record<string, unknown>;
+        }
+        const priority =
+          typeof flags["priority"] === "string" ? Number(flags["priority"]) : undefined;
+        const workflowId =
+          typeof flags["workflow"] === "string"
+            ? flags["workflow"]
+            : typeof flags["workflowId"] === "string"
+              ? flags["workflowId"]
+              : undefined;
+        const rawApprove =
+          typeof flags["approve-steps"] === "string"
+            ? flags["approve-steps"]
+            : typeof flags["approve-step"] === "string"
+              ? flags["approve-step"]
+              : undefined;
+        const approvedStepIds = rawApprove
+          ? rawApprove
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const result = await invokeQueue("queue.enqueue", {
+          title,
+          ...(typeof flags["id"] === "string" ? { id: flags["id"] } : {}),
+          ...(typeof flags["task"] === "string" ? { task: flags["task"] } : {}),
+          ...(workflowId ? { workflowId } : {}),
+          ...(typeof flags["workspace"] === "string" ? { workspaceId: flags["workspace"] } : {}),
+          ...(priority !== undefined && Number.isFinite(priority) ? { priority } : {}),
+          ...(paramsObj ? { params: paramsObj } : {}),
+          ...(flags["dry-run"] === true ? { dryRun: true } : {}),
+          ...(approvedStepIds && approvedStepIds.length > 0 ? { approvedStepIds } : {}),
+        });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      if (sub === "pause" || sub === "resume" || sub === "cancel") {
+        const jobId = positional[2] ?? "";
+        if (!jobId) throw new Error(`Usage: astra queue ${sub} <jobId>`);
+        const result = await invokeQueue(`queue.${sub}`, { id: jobId });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown queue subcommand: ${sub}`);
     }
 
     if (cmd === "daemon") {

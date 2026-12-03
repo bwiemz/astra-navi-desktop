@@ -243,7 +243,7 @@ export function renderMissionsPanel(
         onPause: (id) => dispatchMultiplex(id, "queue:pause"),
         onResume: (id) => dispatchMultiplex(id, "queue:resume"),
         onCancel: (id) => dispatchMultiplex(id, "queue:cancel"),
-        onEnqueue: (title) => dispatchMultiplex(title, "queue:enqueue"),
+        onEnqueue: (title, priority) => dispatchMultiplex(title, `queue:enqueue:${priority}`),
       });
     }
     if (data.workspaces) {
@@ -258,6 +258,7 @@ export function renderMissionsPanel(
     if (data.workflows) {
       renderWorkflowsPanel(wfHost, data.workflows, {
         onRun: (id) => dispatchMultiplex(id, "workflow:run"),
+        onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
         onExport: (id) => dispatchMultiplex(id, "workflow:export"),
       });
     }

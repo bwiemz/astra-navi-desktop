@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
+import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -142,5 +143,171 @@ describe("astra first-class CLI", () => {
     });
     expect(stdout).toContain("Astra Navi CLI (astra)");
     expect(stdout).toContain("astra daemon unit print");
+  });
+
+  it("supports astra workflow ratify/run (--params, --dry-run, exit code 1 on ok:false) and astra queue commands (F17a)", async () => {
+    const root = await makeTempDir("astranavi-cli-wf-");
+    const dataDir = join(root, "data");
+    const workspaceDir = join(root, "ws");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+    const prevWs = process.env["ASTRA_NAVI_WORKSPACE_DIR"];
+    process.env["ASTRA_NAVI_WORKSPACE_DIR"] = workspaceDir;
+    process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      socketPath: join(root, "daemon.sock"),
+      tokenFile: join(root, "daemon.token"),
+      startIpcServer: true,
+      skipBackgroundTimers: true,
+    });
+    registerWorkspaceWorkflowSubsystem(daemon);
+    await daemon.start();
+
+    try {
+      const clientFactory = () =>
+        new DaemonIpcClient({
+          socketPath: join(root, "daemon.sock"),
+          tokenFile: join(root, "daemon.token"),
+        });
+      const rec = daemon.getWorkflowRecorder();
+      if (!rec) throw new Error("Expected daemon workflow recorder");
+      const targetFile = join(workspaceDir, "cli-dry.txt");
+      await writeFile(join(workspaceDir, "cli-read.txt"), "cli-read-ok", "utf8");
+
+      await rec.startRecording({ name: "CLI Read" });
+      await rec.recordStep({
+        tier: "os_api",
+        tool: "read_file",
+        args: { path: join(workspaceDir, "{{file}}") },
+        capability: "read_workspace",
+      });
+      const readWf = await rec.stopRecording();
+      await rec.save(readWf);
+
+      // Proposed imported workflow cannot run until ratified via `astra workflow ratify`
+      const proposedWfId = "wf-cli-proposed";
+      await rec.save({
+        ...readWf,
+        id: proposedWfId,
+        slug: "cli-proposed",
+        name: "CLI Proposed",
+        status: "proposed",
+        imported: true,
+        untrusted: true,
+        ratifiedAt: null,
+      });
+      // Local write workflow for --dry-run check
+      await rec.startRecording({ name: "CLI Write" });
+      await rec.recordStep({
+        id: "step-write",
+        tier: "os_api",
+        tool: "write_file",
+        args: { path: targetFile, content: "nope" },
+        capability: "write_workspace",
+      });
+      const writeWf = await rec.stopRecording();
+      await rec.save(writeWf);
+
+      const errFail = captureStream();
+      const outFail = captureStream();
+      const failCode = await runCli(
+        ["workflow", "run", proposedWfId, "--params", '{"file":"cli-read.txt"}', "--json"],
+        { stdout: outFail.stream, stderr: errFail.stream, createClient: clientFactory },
+      );
+      expect(failCode).toBe(1);
+      expect(errFail.text()).toMatch(/proposed/i);
+
+      // Ratified workflow whose mutating step fails approval returns { ok: false } JSON and exits 1
+      await rec.startRecording({ name: "CLI Denied Cmd" });
+      await rec.recordStep({
+        id: "step-cmd",
+        tier: "os_api",
+        tool: "run_command",
+        command: `touch ${JSON.stringify(join(workspaceDir, "should-not-exist.txt"))}`,
+        args: { command: `touch ${JSON.stringify(join(workspaceDir, "should-not-exist.txt"))}` },
+        capability: "run_commands",
+      });
+      const cmdWf = await rec.stopRecording();
+      await rec.save(cmdWf);
+      const outDenied = captureStream();
+      const errDenied = captureStream();
+      const deniedCode = await runCli(["workflow", "run", cmdWf.id, "--json"], {
+        stdout: outDenied.stream,
+        stderr: errDenied.stream,
+        createClient: clientFactory,
+      });
+      expect(deniedCode).toBe(1);
+      expect(JSON.parse(outDenied.text())).toMatchObject({ ok: false });
+
+      const outRatify = captureStream();
+      expect(
+        await runCli(["workflow", "ratify", proposedWfId, "--json"], {
+          stdout: outRatify.stream,
+          createClient: clientFactory,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(outRatify.text())).toMatchObject({
+        id: proposedWfId,
+        status: "active",
+        untrusted: false,
+      });
+
+      const outDry = captureStream();
+      expect(
+        await runCli(
+          ["workflow", "run", writeWf.id, "--dry-run", "--approve-steps", "step-write", "--json"],
+          {
+            stdout: outDry.stream,
+            createClient: clientFactory,
+          },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(outDry.text())).toMatchObject({ ok: true });
+
+      const outEnq = captureStream();
+      expect(
+        await runCli(
+          ["queue", "enqueue", "--title", "CLI Hold Job", "--id", "cli-job-1", "--json"],
+          { stdout: outEnq.stream, createClient: clientFactory },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(outEnq.text())).toMatchObject({ id: "cli-job-1", state: "running" });
+
+      const outPause = captureStream();
+      expect(
+        await runCli(["queue", "pause", "cli-job-1", "--json"], {
+          stdout: outPause.stream,
+          createClient: clientFactory,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(outPause.text())).toMatchObject({ id: "cli-job-1", state: "paused" });
+
+      const outResume = captureStream();
+      expect(
+        await runCli(["queue", "resume", "cli-job-1", "--json"], {
+          stdout: outResume.stream,
+          createClient: clientFactory,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(outResume.text())).toMatchObject({ id: "cli-job-1", state: "running" });
+
+      const outCancel = captureStream();
+      expect(
+        await runCli(["queue", "cancel", "cli-job-1", "--json"], {
+          stdout: outCancel.stream,
+          createClient: clientFactory,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(outCancel.text())).toMatchObject({ id: "cli-job-1", state: "cancelled" });
+    } finally {
+      if (prevWs === undefined) {
+        delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
+      } else {
+        process.env["ASTRA_NAVI_WORKSPACE_DIR"] = prevWs;
+      }
+      await daemon.stop();
+    }
   });
 });

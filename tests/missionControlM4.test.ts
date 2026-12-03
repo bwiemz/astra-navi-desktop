@@ -455,4 +455,187 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     // Must not double-dispatch to actMission when onAction callback is supplied
     expect(actMissionSpy).not.toHaveBeenCalled();
   });
+
+  it("propagates workflow run ok:false, supports ratify + export result + queue:enqueue priority, and renders Ratify for proposed workflows (F17a)", async () => {
+    const dir = await makeTempDir("astra-mc-f17a-");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+
+    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: join(dir, "ws"), workspaceDir: dir });
+    const agentQueue = new AgentQueueManager({ maxConcurrency: 2, workspaceManager: workspaces });
+    const recorder = new WorkflowRecorder({ dataDir: dir });
+    const runner = new WorkflowRunner({ dataDir: dir, workspaceDir: dir, recorder });
+
+    await recorder.startRecording({ name: "MC Proposed Flow" });
+    await recorder.recordStep({ tier: "os_api", selector: "btn:Go", preCheck: { kind: "always_pass" } });
+    const activeSpec = await recorder.stopRecording();
+    const proposedId = "wf-mc-proposed";
+    await recorder.save({
+      ...activeSpec,
+      id: proposedId,
+      slug: "mc-proposed",
+      status: "proposed",
+      imported: true,
+      untrusted: true,
+      ratifiedAt: null,
+    });
+
+    const {
+      attachMissionControlRuntime,
+      createMissionControlIpc,
+    } = await import("../src/main/missionControlIpc.ts");
+
+    attachMissionControlRuntime({
+      workspaces,
+      agentQueue,
+      workflows: {
+        list: async () =>
+          (await recorder.list()).map((w) => ({
+            id: w.id,
+            slug: w.slug,
+            name: w.name,
+            version: w.version,
+            status: w.status,
+            mode: w.mode,
+            stepCount: w.steps.length,
+            updatedAt: w.updatedAt,
+          })),
+        run: (id, p, opts) => runner.execute(id, p, opts),
+        ratifyWorkflow: (id) => runner.ratifyWorkflow(id),
+        diff: (id, a, b) => runner.diff(id, a, b),
+        exportWorkflow: (id) => runner.exportWorkflow(id),
+        importWorkflow: (raw) => runner.importWorkflow(raw),
+      },
+    });
+    cleanups.push(async () => {
+      attachMissionControlRuntime(null);
+      await agentQueue.dispose();
+      await workspaces.dispose();
+    });
+
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: cfg,
+      dataDir: () => dir,
+      workspaceDir: dir,
+      board: () => null,
+      approvalDesk: () => null,
+      memoryStore: () => null,
+      episodic: () => null,
+      orders: () => null,
+      skills: () => null,
+      traces: new TraceKeeper(5),
+      recall: () => null,
+      brain: () => null,
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 88,
+    });
+    ctrl.registerIpc();
+
+    await recorder.startRecording({ name: "MC Denied Flow" });
+    await recorder.recordStep({
+      tier: "os_api",
+      tool: "run_command",
+      command: "echo denied",
+      args: { command: "echo denied" },
+      capability: "run_commands",
+    });
+    const deniedSpec = await recorder.stopRecording();
+    await recorder.save(deniedSpec);
+
+    const authEv = { sender: { id: 88 } };
+    const wfActionFn = ipcHandlers.get("mc:workflow-action");
+    const missionActionFn = ipcHandlers.get("mc:mission-action");
+    if (!wfActionFn || !missionActionFn) throw new Error("Expected MC action handlers");
+
+    // Proposed workflow run fails cleanly
+    const unratifiedRun = (await wfActionFn(authEv, { action: "run", id: proposedId })) as {
+      ok: boolean;
+      message?: string;
+    };
+    expect(unratifiedRun.ok).toBe(false);
+    expect(unratifiedRun.message).toMatch(/proposed/i);
+
+    // Active workflow whose runner.execute returns { ok: false } propagates ok: false (never masks inner failure)
+    const deniedRun = (await wfActionFn(authEv, { action: "run", id: deniedSpec.id })) as {
+      ok: boolean;
+      result?: { ok: boolean };
+    };
+    expect(deniedRun.ok).toBe(false);
+    expect(deniedRun.result?.ok).toBe(false);
+
+    // workflow:export returns bundle string in result
+    const exported = (await missionActionFn(authEv, proposedId, "workflow:export")) as {
+      ok: boolean;
+      result?: string;
+    };
+    expect(exported.ok).toBe(true);
+    expect(typeof exported.result).toBe("string");
+    expect(exported.result).toContain(proposedId);
+
+    // ratify promotes workflow so subsequent run with approvedStepIds succeeds
+    const ratified = (await wfActionFn(authEv, { action: "ratify", id: proposedId })) as {
+      ok: boolean;
+      result?: { status: string; untrusted: boolean };
+    };
+    expect(ratified.ok).toBe(true);
+    expect(ratified.result?.status).toBe("active");
+    expect(ratified.result?.untrusted).toBe(false);
+
+    // queue:enqueue:<priority> preserves numeric priority
+    const enqRes = (await missionActionFn(authEv, "q-prio-1", "queue:enqueue:7")) as {
+      ok: boolean;
+    };
+    expect(enqRes.ok).toBe(true);
+    const jobs = await agentQueue.list();
+    expect(jobs.find((j) => j.id === "q-prio-1")?.priority).toBe(7);
+
+    // workflows.ts renders "Ratify" button when status === "proposed"
+    (globalThis as Record<string, unknown>)["document"] = {
+      createElement: (tag: string) => new FakeElement(tag),
+    };
+    const wfModPath = "../src/renderer/src/mission-control/workflows.ts";
+    const { renderWorkflowsPanel } = (await import(wfModPath)) as {
+      renderWorkflowsPanel: (
+        container: FakeElement,
+        workflows: unknown[],
+        actions: {
+          onRun: (id: string) => Promise<void>;
+          onRatify?: (id: string) => Promise<void>;
+          onDiff: (id: string) => Promise<string>;
+          onExport: (id: string) => Promise<void>;
+        },
+      ) => void;
+    };
+    const wfRoot = new FakeElement("div");
+    const ratifiedIds: string[] = [];
+    renderWorkflowsPanel(
+      wfRoot,
+      [
+        {
+          id: "wf-prop-ui",
+          slug: "prop-ui",
+          name: "Proposed UI Flow",
+          version: 1,
+          status: "proposed",
+          mode: "agent_run",
+          stepCount: 1,
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+      {
+        onRun: async () => undefined,
+        onRatify: async (id: string) => {
+          ratifiedIds.push(id);
+        },
+        onDiff: async () => "",
+        onExport: async () => undefined,
+      },
+    );
+    const ratifyBtn = wfRoot.findAll(
+      (el) => el.tagName === "button" && el.textContent === "Ratify",
+    )[0];
+    expect(ratifyBtn).toBeDefined();
+    ratifyBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    expect(ratifiedIds).toEqual(["wf-prop-ui"]);
+  });
 });

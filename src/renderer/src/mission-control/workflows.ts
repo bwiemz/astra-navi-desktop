@@ -11,6 +11,7 @@ export interface WorkflowViewItem {
 
 export interface WorkflowsPanelHandlers {
   onRun(id: string): Promise<void>;
+  onRatify?(id: string): Promise<void>;
   onDiff?(id: string, fromVersion: number, toVersion: number): Promise<string | null>;
   onExport(id: string): Promise<void>;
 }
@@ -76,6 +77,19 @@ export function renderWorkflowsPanel(
       });
     });
     actions.appendChild(runBtn);
+
+    if (wf.status === "proposed" && handlers.onRatify) {
+      const onRatify = handlers.onRatify;
+      const ratifyBtn = el("button", "btn-ok", "Ratify");
+      ratifyBtn.type = "button";
+      ratifyBtn.addEventListener("click", () => {
+        ratifyBtn.disabled = true;
+        void onRatify(wf.id).finally(() => {
+          ratifyBtn.disabled = false;
+        });
+      });
+      actions.appendChild(ratifyBtn);
+    }
 
     const diffPre = el("pre", "code-box");
     diffPre.hidden = true;

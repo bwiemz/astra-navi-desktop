@@ -1887,6 +1887,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       (await client.call<WorkspaceInfoLike>("workspace.handback", { id: ws.id })).control,
     ).toBe("agent_control");
 
+    await writeFile(join(sb.workspaceDir, "a.txt"), "hello from workspace fixture", "utf8");
     await client.call("workflow.recordStart", { name: "IPC Workflow" });
     await client.call("workflow.recordStep", {
       tier: "os_api",

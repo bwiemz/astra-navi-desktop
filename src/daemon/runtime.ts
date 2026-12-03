@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { ActionLog } from "../core/actionLog.ts";
+import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
@@ -33,6 +34,7 @@ import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { HybridPipeline } from "../core/hybridPipeline.ts";
+import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
@@ -152,7 +154,11 @@ import { TrainingSink } from "../core/trainingExport.ts";
 import { VaultRagIndex } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
-import { registerWorkspaceWorkflowSubsystem } from "../core/workflowRunner.ts";
+import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
+import {
+  registerWorkspaceWorkflowSubsystem,
+  type WorkflowRunner,
+} from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
 import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import {
@@ -398,6 +404,10 @@ export class AstraDaemon {
   private spatialBinder: SpatialContextBinder | null = null;
   private safetyHandle: SafetySubsystemHandle | null = null;
   private ecosystemHandle: EcosystemSubsystemHandle | null = null;
+  private agentQueue: AgentQueueManager | null = null;
+  private workspaceManager: IsolatedWorkspaceManager | null = null;
+  private workflowRecorder: WorkflowRecorder | null = null;
+  private workflowRunner: WorkflowRunner | null = null;
   private pluginRegistry: PluginRegistry | null = null;
   private pluginSandbox: PluginSandbox | null = null;
   private readonly verifiedPlugins = new Map<
@@ -579,6 +589,101 @@ export class AstraDaemon {
   }
   getEcosystemHandle(): EcosystemSubsystemHandle | null {
     return this.ecosystemHandle;
+  }
+  getUiBridge(): DaemonUiBridge {
+    return this.uiBridge;
+  }
+  getAgentQueue(): AgentQueueManager | null {
+    return this.agentQueue;
+  }
+  getWorkspaceManager(): IsolatedWorkspaceManager | null {
+    return this.workspaceManager;
+  }
+  getWorkflowRecorder(): WorkflowRecorder | null {
+    return this.workflowRecorder;
+  }
+  getWorkflowRunner(): WorkflowRunner | null {
+    return this.workflowRunner;
+  }
+  setWorkspaceWorkflowHandles(
+    handles: {
+      workspaces: IsolatedWorkspaceManager;
+      agentQueue: AgentQueueManager;
+      recorder: WorkflowRecorder;
+      runner: WorkflowRunner;
+    } | null,
+  ): void {
+    this.workspaceManager = handles?.workspaces ?? null;
+    this.agentQueue = handles?.agentQueue ?? null;
+    this.workflowRecorder = handles?.recorder ?? null;
+    this.workflowRunner = handles?.runner ?? null;
+  }
+  async pauseActiveQueueJobs(reason = "hands-off enabled"): Promise<number> {
+    if (!this.agentQueue) return 0;
+    let paused = 0;
+    for (const job of this.agentQueue.listSync()) {
+      if (job.state === "running" || job.state === "queued") {
+        try {
+          await this.agentQueue.pause(job.id);
+          paused += 1;
+        } catch {
+          // ignore concurrent state transitions
+        }
+      }
+    }
+    if (paused > 0) {
+      this.actions?.add({
+        at: new Date().toISOString(),
+        tool: "queue",
+        detail: `Paused ${paused} agent queue job(s): ${reason}`,
+        outcome: "done",
+        asked: false,
+        by: "system",
+      });
+    }
+    return paused;
+  }
+  async setHandsOff(off: boolean): Promise<void> {
+    await this.config.update({ handsOff: off });
+    if (!off) return;
+    this.brain?.interrupt();
+    await this.research?.stopAll();
+    await this.missions?.stopAll();
+    await this.pauseActiveQueueJobs("hands-off enabled");
+  }
+  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+    if (this.config.value.handsOff) {
+      throw new Error("Queued task refused: hands-off mode is enabled.");
+    }
+    if (signal?.aborted) {
+      throw new Error("Queued task aborted.");
+    }
+    if (!this.brain) {
+      throw new Error("Brain is not initialized.");
+    }
+    const cleanTask = task.trim();
+    if (!cleanTask) {
+      throw new Error("Queued task requires non-empty instructions.");
+    }
+    const taskId = jobId ? `queue:${jobId}` : "queue";
+    const resolved = this.modelRouter?.resolveForTask(taskId);
+    const usesLocalGguf = !resolved || resolved.binding.provider === "local-llama";
+    const hasLocalModel = this.engine ? await this.engine.isDownloaded().catch(() => false) : false;
+    if (
+      usesLocalGguf &&
+      !hasLocalModel &&
+      this.config.value.inference.provider !== "openai-compatible" &&
+      !this.config.value.providers.openai.enabled &&
+      !this.config.value.providers.anthropic.enabled &&
+      !this.config.value.providers.gemini.enabled
+    ) {
+      throw new Error("No model provider available to execute queued task.");
+    }
+    const res = await this.sendChat({
+      taskId,
+      text: cleanTask,
+    });
+    return res.reply;
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginRegistry;
@@ -1178,6 +1283,9 @@ export class AstraDaemon {
     }
 
     this.config.onChange = () => {
+      if (this.config.value.handsOff) {
+        void this.pauseActiveQueueJobs("hands-off enabled");
+      }
       this.uiBridge.onPresenceChanged?.();
     };
     if (!this.config.value.firstMetAt) {
@@ -1597,6 +1705,8 @@ export class AstraDaemon {
       engine: this.engine,
       historyFile: historyFile(this.dataPath),
       compiledSkills: this.compiledSkills ?? undefined,
+      workflowRecorder: () => this.workflowRecorder ?? undefined,
+      workflowRunner: () => this.workflowRunner ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {
@@ -2191,7 +2301,8 @@ export class AstraDaemon {
       activeTasks:
         (this.missions?.running ?? 0) +
         (this.research?.busy ? 1 : 0) +
-        (this.board?.list().filter((m) => m.state === "running").length ?? 0),
+        (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
+        (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
