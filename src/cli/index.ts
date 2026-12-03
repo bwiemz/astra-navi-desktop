@@ -120,7 +120,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
-      "  astra offline on | off | replay [--json]",
+      "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
@@ -480,6 +480,48 @@ export async function runCli(
             },
         );
         out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      if (sub === "check") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.check"),
+          async (d) =>
+            (await d.getOfflineCoordinator()?.checkConnectivity({ forceProbe: true })) ?? null,
+        );
+        const st = result as { online?: boolean; mode?: string; autoDetect?: boolean } | null;
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? true}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "auto") {
+        const arg = positional[2]?.toLowerCase();
+        if (arg !== "on" && arg !== "off") {
+          throw new Error("Usage: astra offline auto <on|off>");
+        }
+        const autoDetect = arg === "on";
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.setAutoDetect", { autoDetect }),
+          async (d) => {
+            const state = d.getOfflineCoordinator()?.setAutoDetect(autoDetect) ?? null;
+            const cfg = d.getConfigStore();
+            await cfg.update({ offline: { ...cfg.value.offline, autoDetect } });
+            return state;
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Offline auto-detection: ${autoDetect ? "ON" : "OFF"}\n`,
+        );
         return 0;
       }
 

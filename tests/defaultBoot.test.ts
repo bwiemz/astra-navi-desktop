@@ -165,6 +165,9 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
         localOnly: true,
         running: false,
       });
+      expect(daemon.getConfigStore().value.offline.autoDetect).toBe(true);
+      expect(daemon.getOfflineCoordinator()?.getState().autoDetect).toBe(true);
+      expect(fetchCalls).toBe(0);
     } finally {
       await daemon.stop();
     }
@@ -273,6 +276,9 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
         localOnly: true,
         running: false,
       });
+      expect(daemon.getConfigStore().value.offline.autoDetect).toBe(true);
+      expect(daemon.getOfflineCoordinator()?.getState().autoDetect).toBe(true);
+      expect(fetchCalls).toBe(0);
     } finally {
       await daemon.stop();
     }

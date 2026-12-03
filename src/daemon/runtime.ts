@@ -73,7 +73,12 @@ import { MissionControl } from "../core/missions.ts";
 import { ModelRouter } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
-import { OfflineCoordinator } from "../core/offlineCoordinator.ts";
+import {
+  hasRoutableNetworkInterface,
+  OfflineCoordinator,
+  type DeferredOutboxJob,
+  type NetworkInterfacesProvider,
+} from "../core/offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
@@ -318,6 +323,8 @@ export interface AstraDaemonOptions {
   skipBackgroundTimers?: boolean;
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
+  offlineProbe?: () => Promise<boolean>;
+  networkInterfaces?: NetworkInterfacesProvider;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   engineOverrides?: {
     lean: boolean;
@@ -442,6 +449,7 @@ export class AstraDaemon {
   private skillLoader: SkillMdLoader | null = null;
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
+  private offlineTimer: NodeJS.Timeout | null = null;
   private dreamingRunning = false;
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
@@ -1291,6 +1299,8 @@ export class AstraDaemon {
   syncRoutingAndOfflineFromConfig(): void {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
+    this.offlineCoordinator?.setAutoDetect(cfg.offline.autoDetect);
+    this.syncOfflineTimer();
     if (this.dataRoutingPolicy) {
       this.dataRoutingPolicy.setRules(cfg.routing.rules, true);
     }
@@ -1316,7 +1326,86 @@ export class AstraDaemon {
     }
     this.lastEffectiveConsentTarget = nextKey;
     this.syncDreamingTimer();
+    this.syncOfflineTimer();
     this.uiBridge.onRouteChanged?.();
+  }
+
+  private hasOffMachineFeaturesEnabled(): boolean {
+    const cfg = this.config.value;
+    if (cfg.providers.openai.enabled || cfg.providers.anthropic.enabled || cfg.providers.gemini.enabled) {
+      return true;
+    }
+    if (cfg.inference.provider === "openai-compatible" && cfg.inference.baseUrl.trim()) {
+      const checked = classifyInferenceEndpoint(cfg.inference.baseUrl);
+      if (checked.ok && checked.leavesMachine) return true;
+    }
+    if (cfg.mcp.servers.some((s) => s.enabled !== false && s.transport !== "stdio")) {
+      return true;
+    }
+    if (cfg.search.searxngUrl || cfg.search.braveApiKey) {
+      return true;
+    }
+    return false;
+  }
+
+  private async probeConnectivityNow(): Promise<boolean> {
+    if (!hasRoutableNetworkInterface(this.options.networkInterfaces)) {
+      return false;
+    }
+    if (this.options.offlineProbe) {
+      return this.options.offlineProbe();
+    }
+    if (!this.hasOffMachineFeaturesEnabled()) {
+      return true;
+    }
+    const cfg = this.config.value;
+    const targets: string[] = [];
+    if (cfg.providers.openai.enabled && cfg.providers.openai.baseUrl) targets.push(cfg.providers.openai.baseUrl);
+    if (cfg.providers.anthropic.enabled && cfg.providers.anthropic.baseUrl) targets.push(cfg.providers.anthropic.baseUrl);
+    if (cfg.providers.gemini.enabled && cfg.providers.gemini.baseUrl) targets.push(cfg.providers.gemini.baseUrl);
+    if (cfg.inference.provider === "openai-compatible" && cfg.inference.baseUrl) targets.push(cfg.inference.baseUrl);
+    if (cfg.search.searxngUrl) targets.push(cfg.search.searxngUrl);
+    const probeUrl = targets[0];
+    if (!probeUrl) return true;
+    const fetchFn = this.options.fetchImpl ?? fetch;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 2500);
+    timer.unref();
+    try {
+      await fetchFn(probeUrl, { method: "HEAD", signal: ac.signal });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean> {
+    if (job.kind === "remote_mcp") {
+      const activeMcpServers = this.config.value.mcp.servers.filter(
+        (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+      );
+      if (this.mcpHub && activeMcpServers.length > 0) {
+        await this.mcpHub.syncServers(activeMcpServers);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private syncOfflineTimer(): void {
+    if (this.offlineTimer) {
+      clearInterval(this.offlineTimer);
+      this.offlineTimer = null;
+    }
+    if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
+    if (!this.config.value.offline.autoDetect) return;
+    this.offlineTimer = setInterval(() => {
+      void this.offlineCoordinator?.checkConnectivity().catch(() => undefined);
+    }, 60_000);
+    this.offlineTimer.unref();
   }
 
   private syncDreamingTimer(): void {
@@ -1730,6 +1819,12 @@ export class AstraDaemon {
     this.offlineCoordinator = new OfflineCoordinator({
       outboxFile: join(this.dataPath, "offline-outbox.json"),
       forcedOffline: this.config.value.offline.forced,
+      autoDetect: this.config.value.offline.autoDetect,
+      initialOnline: this.config.value.offline.autoDetect
+        ? hasRoutableNetworkInterface(this.options.networkInterfaces)
+        : true,
+      probeConnectivity: () => this.probeConnectivityNow(),
+      onReplayJob: (job) => this.handleOfflineReplayJob(job),
       onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
     });
     await this.offlineCoordinator.load();
@@ -2340,6 +2435,7 @@ export class AstraDaemon {
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
     this.syncDreamingTimer();
+    this.syncOfflineTimer();
   }
 
   private startShipServices(workspace: string): void {
@@ -3201,6 +3297,19 @@ export class AstraDaemon {
         });
         return state;
       },
+      "offline.check": async () => {
+        if (!this.offlineCoordinator) return null;
+        return this.offlineCoordinator.checkConnectivity({ forceProbe: true });
+      },
+      "offline.setAutoDetect": async (params) => {
+        const autoDetect = params["autoDetect"] === true;
+        const state = this.offlineCoordinator?.setAutoDetect(autoDetect) ?? null;
+        await this.config.update({
+          offline: { ...this.config.value.offline, autoDetect },
+        });
+        this.syncOfflineTimer();
+        return state;
+      },
       "offline.replayOutbox": async () => {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
@@ -3428,6 +3537,10 @@ export class AstraDaemon {
     if (this.dreamingTimer) {
       clearInterval(this.dreamingTimer);
       this.dreamingTimer = null;
+    }
+    if (this.offlineTimer) {
+      clearInterval(this.offlineTimer);
+      this.offlineTimer = null;
     }
     this.memoryDreamer = null;
     this.skillLoader = null;

@@ -2093,6 +2093,7 @@ export class Brain {
       // Who the user is and how they like things is in her instructions already.
       skipKinds: ["profile", "preference"],
       patienceMs: NOTES_PATIENCE_MS,
+      allowLexicalFallback: this.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
     });
     const keyOf = (memory: { id: string; updatedAt: string }): string =>
       `${memory.id}@${memory.updatedAt}`;
