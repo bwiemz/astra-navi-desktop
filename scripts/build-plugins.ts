@@ -23,6 +23,24 @@ const CHECK_ONLY = process.argv.includes("--check");
 
 const IMPORT_RE =
   /(?:import\s+(?:[^"'`]+?\s+from\s+)?|export\s+(?:[^"'`]+?\s+from\s+)?|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+const SOURCE_SRC_IMPORT_RE =
+  /(?:from\s+["'](?:\.\.\/)+src\/|require\(\s*["'](?:\.\.\/)+src\/|import\(\s*["'](?:\.\.\/)+src\/)/;
+
+async function assertNoSrcImportsInPluginSource(dir: string): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await assertNoSrcImportsInPluginSource(full);
+    } else if (/\.(?:ts|js|mjs|cjs)$/.test(entry.name)) {
+      const src = await readFile(full, "utf8");
+      if (SOURCE_SRC_IMPORT_RE.test(src)) {
+        throw new Error(`Plugin source ${full} must not import from ../../src/.`);
+      }
+    }
+  }
+}
 
 export function findForbiddenPluginImports(bundleSource: string): string[] {
   const bad: string[] = [];
@@ -93,6 +111,8 @@ export async function buildAllPlugins(options: { checkOnly?: boolean; pluginsRoo
     const pluginDir = join(pluginsRoot, id);
     const manifestPath = join(pluginDir, "manifest.json");
     const entryOutPath = join(pluginDir, "index.mjs");
+
+    await assertNoSrcImportsInPluginSource(pluginDir);
 
     const { entryBytes } = await bundlePlugin(pluginDir);
     const expectedSha = createHash("sha256").update(entryBytes).digest("hex");
