@@ -5,7 +5,7 @@ import { getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
-  CANONICAL_PASSWORD_MANAGER_APPS,
+  CANONICAL_PRIVATE_APPS,
   isBankingUrl,
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
@@ -109,7 +109,7 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
   {
     id: "default-password-managers",
     priority: 1000,
-    appNames: [...CANONICAL_PASSWORD_MANAGER_APPS],
+    appNames: [...CANONICAL_PRIVATE_APPS],
     mode: "local-only",
     reason: "Password manager applications are hard-locked to local execution.",
   },

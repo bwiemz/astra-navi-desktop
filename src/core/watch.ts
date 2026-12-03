@@ -1,7 +1,7 @@
 import type { WindowSeen } from "./hands.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
-  CANONICAL_PASSWORD_MANAGER_APPS,
+  CANONICAL_PRIVATE_APPS,
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
 } from "./privacyDefaults.ts";
 
@@ -73,7 +73,7 @@ export interface WatchDeps {
 
 /** Programs whose windows hold secrets. She knows they are open and reads nothing in them. */
 const PRIVATE_APPS = new RegExp(
-  `(${[...CANONICAL_PASSWORD_MANAGER_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "tor-?browser", "bank", "ledger", "electrum"].join("|")})`,
+  `(${[...CANONICAL_PRIVATE_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "tor-?browser", "bank", "ledger", "electrum"].join("|")})`,
   "i",
 );
 /** Where other people's messages are. She knows the window is open, and does not read it. */

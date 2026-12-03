@@ -19,11 +19,21 @@ export const CANONICAL_PASSWORD_MANAGER_APPS: readonly string[] = [
   "seahorse",
   "pinentry",
   "ksshaskpass",
-  "polkit",
   "gnome-keyring",
   "authenticator",
   "keyring",
+];
+
+export const CANONICAL_SECRET_PROMPT_APPS: readonly string[] = [
+  "polkit",
   "kscreenlocker",
+  "gcr-prompter",
+  "gnome-screensaver",
+];
+
+export const CANONICAL_PRIVATE_APPS: readonly string[] = [
+  ...CANONICAL_PASSWORD_MANAGER_APPS,
+  ...CANONICAL_SECRET_PROMPT_APPS,
 ];
 
 export const CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS: readonly string[] = [

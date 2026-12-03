@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:p
 import { z } from "zod";
 import {
   CANONICAL_BANKING_DOMAINS,
-  CANONICAL_PASSWORD_MANAGER_APPS,
+  CANONICAL_PRIVATE_APPS,
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
   isPrivateWindowTitle,
@@ -116,7 +116,7 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
   },
   {
     id: "locked-default-password-managers",
-    apps: [...CANONICAL_PASSWORD_MANAGER_APPS],
+    apps: [...CANONICAL_PRIVATE_APPS],
     urls: [],
     paths: [],
     reason: "Password managers and system secret prompts are permanently excluded.",

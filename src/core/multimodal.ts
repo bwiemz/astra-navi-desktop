@@ -1,5 +1,5 @@
 import type { Mood } from "../shared/ipc.ts";
-import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
+import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
 import { computeRms } from "./voice/aec.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
@@ -596,7 +596,7 @@ const VISION_MODE_FPS: Record<VisionStreamMode, number> = {
 };
 
 export const SENSITIVE_WINDOW_RE = new RegExp(
-  `\\b(?:${CANONICAL_PASSWORD_MANAGER_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}|private\\s+browsing|private\\s+window|incognito|inprivate|password|passkey)\\b`,
+  `\\b(?:${CANONICAL_PRIVATE_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}|private\\s+browsing|private\\s+window|incognito|inprivate|password|passkey)\\b`,
   "i",
 );
 

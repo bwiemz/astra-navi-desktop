@@ -35,7 +35,7 @@ import {
   type BeforeModelStepContext,
   type BeforeModelStepResult,
 } from "./openaiBackend.ts";
-import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
+import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
@@ -860,7 +860,7 @@ export class Brain {
       }
       if (options.scanAppsInStrings) {
         const lower = text.toLowerCase();
-        for (const appName of CANONICAL_PASSWORD_MANAGER_APPS) {
+        for (const appName of CANONICAL_PRIVATE_APPS) {
           if (lower.includes(appName)) buckets.apps.add(appName);
         }
       }
