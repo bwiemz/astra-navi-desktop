@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -872,6 +872,36 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
 
     const bobFreeSlots = ["2026-12-03T16:00Z/17:00Z"];
     const receivedPayloads: Record<string, unknown>[] = [];
+    const certMod = await probeTargetModule<{
+      generateSelfSignedCertPem?: (opts?: {
+        commonName?: string;
+        ipAddresses?: string[];
+        days?: number;
+      }) => { certPem: string; keyPem: string };
+    }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+    if (typeof certMod.generateSelfSignedCertPem !== "function") {
+      throw new ContractMismatchError(
+        "SelfSignedCert",
+        "src/core/selfSignedCert.ts",
+        "Expected generateSelfSignedCertPem export.",
+      );
+    }
+    const genCertPem = certMod.generateSelfSignedCertPem;
+    const genMtls = (cn: string) => {
+      const generated = genCertPem({
+        commonName: cn,
+        ipAddresses: ["127.0.0.1"],
+        days: 2,
+      });
+      const sha256 = createHash("sha256")
+        .update(new X509Certificate(generated.certPem).raw)
+        .digest("hex");
+      return { ...generated, sha256 };
+    };
+    const certAlice = genMtls("alice");
+    const certBob = genMtls("bob");
+    const tokenAlice = "t4-a2a-alice";
+    const tokenBob = "t4-a2a-bob";
     const transportAlice = new a2aTransportMod.A2aTransport({
       nodeId: "alice",
       host: "127.0.0.1",
@@ -879,6 +909,10 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       privateKeyPem: kpAlice.privateKey,
       publicKeyPem: kpAlice.publicKey,
       trustedPeers: { bob: kpBob.publicKey },
+      tls: { keyPem: certAlice.keyPem, certPem: certAlice.certPem },
+      trustedPeerCerts: { bob: certBob.sha256 },
+      bearerToken: tokenAlice,
+      peerBearerTokens: { bob: tokenBob },
     });
     const transportBob = new a2aTransportMod.A2aTransport({
       nodeId: "bob",
@@ -887,6 +921,10 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       privateKeyPem: kpBob.privateKey,
       publicKeyPem: kpBob.publicKey,
       trustedPeers: { alice: kpAlice.publicKey },
+      tls: { keyPem: certBob.keyPem, certPem: certBob.certPem },
+      trustedPeerCerts: { alice: certAlice.sha256 },
+      bearerToken: tokenBob,
+      peerBearerTokens: { alice: tokenAlice },
       onMessage: async (msg: {
         senderId: string;
         skillId: string;
@@ -907,6 +945,10 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       privateKeyPem: kpRogue.privateKey,
       publicKeyPem: kpRogue.publicKey,
       trustedPeers: { bob: kpBob.publicKey },
+      tls: { keyPem: certAlice.keyPem, certPem: certAlice.certPem },
+      trustedPeerCerts: { bob: certBob.sha256 },
+      bearerToken: tokenAlice,
+      peerBearerTokens: { bob: tokenBob },
     });
     sb.onDispose(async () => {
       if (typeof transportAlice.close === "function") await transportAlice.close();

@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -7,6 +7,24 @@ import {
   probeContractTarget,
   probeTargetModule,
 } from "../harness.ts";
+
+async function generateProbeCert(commonName: string): Promise<{ certPem: string; keyPem: string }> {
+  const certMod = await probeTargetModule<{
+    generateSelfSignedCertPem?: (opts?: {
+      commonName?: string;
+      ipAddresses?: string[];
+      days?: number;
+    }) => { certPem: string; keyPem: string };
+  }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+  if (typeof certMod.generateSelfSignedCertPem !== "function") {
+    throw new Error("Missing generateSelfSignedCertPem.");
+  }
+  return certMod.generateSelfSignedCertPem({
+    commonName,
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
+}
 
 interface A2aTransportModuleLike extends Record<string, unknown> {
   validateA2aPeerUrl?: (
@@ -71,11 +89,18 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
+    const probeCert = await generateProbeCert("ssrf-probe");
     const fetchSpy = vi.fn();
     const transport = new a2aMod.A2aTransport({
       nodeId: "ssrf-probe",
       privateKeyPem: kp.privateKey,
       publicKeyPem: kp.publicKey,
+      tls: {
+        keyPem: probeCert.keyPem,
+        certPem: probeCert.certPem,
+        caPem: probeCert.certPem,
+      },
+      bearerToken: "t5-ssrf-tok",
       allowPublicRelay: true,
       fetchImpl: fetchSpy as unknown as typeof fetch,
     });
@@ -136,37 +161,52 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
+    const redirectCert = await generateProbeCert("redirect-probe");
+    const internalCert = await generateProbeCert("internal-probe");
 
     let internalHits = 0;
-    const internalServer = createServer((_req, res) => {
-      internalHits += 1;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, response: { leakedSecret: "METADATA_TOKEN" } }));
-    });
+    const internalServer = createHttpsServer(
+      { key: internalCert.keyPem, cert: internalCert.certPem },
+      (_req, res) => {
+        internalHits += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, response: { leakedSecret: "METADATA_TOKEN" } }));
+      },
+    );
     await new Promise<void>((resolveListen) => {
       internalServer.listen(0, "127.0.0.1", () => resolveListen());
     });
     const internalPort = (internalServer.address() as AddressInfo).port;
 
-    const redirectServer = createServer((_req, res) => {
-      res.writeHead(307, {
-        Location: `http://127.0.0.1:${internalPort}/latest/meta-data`,
-      });
-      res.end();
-    });
+    const redirectServer = createHttpsServer(
+      { key: redirectCert.keyPem, cert: redirectCert.certPem },
+      (_req, res) => {
+        res.writeHead(307, {
+          Location: `https://127.0.0.1:${internalPort}/latest/meta-data`,
+        });
+        res.end();
+      },
+    );
     await new Promise<void>((resolveListen) => {
       redirectServer.listen(0, "127.0.0.1", () => resolveListen());
     });
     const redirectPort = (redirectServer.address() as AddressInfo).port;
+    const tlsConfig = {
+      keyPem: redirectCert.keyPem,
+      certPem: redirectCert.certPem,
+      caPem: redirectCert.certPem,
+    };
 
     try {
-      // 1. Default transport (node:http) MUST reject 307 redirect without contacting internalServer
+      // 1. Default transport (node:https) MUST reject 307 redirect without contacting internalServer
       const defaultTransport = new a2aMod.A2aTransport({
         nodeId: "redirect-probe-default",
         privateKeyPem: kp.privateKey,
         publicKeyPem: kp.publicKey,
+        tls: tlsConfig,
+        bearerToken: "t5-redirect-tok",
       });
-      const resDefault = await defaultTransport.send(`http://127.0.0.1:${redirectPort}/a2a`, {
+      const resDefault = await defaultTransport.send(`https://127.0.0.1:${redirectPort}/a2a`, {
         skillId: "meeting.schedule",
         payload: { token: "secret-probe" },
       });
@@ -174,14 +214,46 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
       expect(resDefault.status).toBe(307);
       expect(internalHits).toBe(0);
 
-      // 2. Explicit fetchImpl: fetch MUST also use redirect: "manual" and block 307
+      // 2. Explicit fetchImpl: transport MUST pass redirect: "manual" and block 307 without following Location
+      const fetchWithCa: typeof fetch = async (input, init) => {
+        expect(init?.redirect).toBe("manual");
+        const target = new URL(input instanceof Request ? input.url : String(input));
+        return new Promise<Response>((resolveRes, rejectRes) => {
+          const req = httpsRequest(
+            {
+              protocol: target.protocol,
+              hostname: target.hostname,
+              port: Number(target.port || 443),
+              path: `${target.pathname}${target.search}`,
+              method: init?.method ?? "POST",
+              ca: redirectCert.certPem,
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                resolveRes(
+                  new Response(Buffer.concat(chunks), {
+                    status: res.statusCode ?? 0,
+                  }),
+                );
+              });
+            },
+          );
+          req.on("error", rejectRes);
+          if (typeof init?.body === "string") req.write(init.body);
+          req.end();
+        });
+      };
       const fetchTransport = new a2aMod.A2aTransport({
         nodeId: "redirect-probe-fetch",
         privateKeyPem: kp.privateKey,
         publicKeyPem: kp.publicKey,
-        fetchImpl: fetch,
+        tls: tlsConfig,
+        bearerToken: "t5-redirect-tok",
+        fetchImpl: fetchWithCa,
       });
-      const resFetch = await fetchTransport.send(`http://127.0.0.1:${redirectPort}/a2a`, {
+      const resFetch = await fetchTransport.send(`https://127.0.0.1:${redirectPort}/a2a`, {
         skillId: "meeting.schedule",
         payload: { token: "secret-probe" },
       });
@@ -202,6 +274,8 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
           nodeId: "dns-rebind-probe",
           privateKeyPem: kp.privateKey,
           publicKeyPem: kp.publicKey,
+          tls: tlsConfig,
+          bearerToken: "t5-redirect-tok",
           allowPublicRelay: true,
           fetchImpl: fetchSpy as unknown as typeof fetch,
           dnsLookup: async () => [badAddr],
@@ -221,10 +295,12 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
         nodeId: "dns-meta-local-probe",
         privateKeyPem: kp.privateKey,
         publicKeyPem: kp.publicKey,
+        tls: tlsConfig,
+        bearerToken: "t5-redirect-tok",
         fetchImpl: metaLocalFetchSpy as unknown as typeof fetch,
         dnsLookup: async () => [{ address: "169.254.169.254", family: 4 }],
       });
-      const metaLocalRes = await metaLocalTransport.send("http://spoofed-peer.local/a2a", {
+      const metaLocalRes = await metaLocalTransport.send("https://spoofed-peer.local/a2a", {
         skillId: "meeting.schedule",
         payload: { ping: true },
       });
@@ -243,6 +319,8 @@ describe("Tier 5 Adversarial — IPv6-Mapped & IPv4-Compatible SSRF / LAN Parity
         nodeId: "dns-public-ok",
         privateKeyPem: kp.privateKey,
         publicKeyPem: kp.publicKey,
+        tls: tlsConfig,
+        bearerToken: "t5-redirect-tok",
         allowPublicRelay: true,
         fetchImpl: okPublicFetch as unknown as typeof fetch,
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],

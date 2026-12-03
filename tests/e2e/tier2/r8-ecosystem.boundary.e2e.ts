@@ -1,6 +1,8 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
+import type { TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
@@ -472,6 +474,85 @@ function instantiateA2aPolicyEngine(
     );
   }
   return engine;
+}
+
+async function generateE2eMtlsCert(
+  commonName: string,
+): Promise<{ certPem: string; keyPem: string; sha256: string }> {
+  const certMod = await probeTargetModule<{
+    generateSelfSignedCertPem?: (opts?: {
+      commonName?: string;
+      ipAddresses?: string[];
+      days?: number;
+    }) => { certPem: string; keyPem: string };
+  }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+  if (typeof certMod.generateSelfSignedCertPem !== "function") {
+    throw new ContractMismatchError(
+      "SelfSignedCert",
+      "src/core/selfSignedCert.ts",
+      "Expected generateSelfSignedCertPem export.",
+    );
+  }
+  const { certPem, keyPem } = certMod.generateSelfSignedCertPem({
+    commonName,
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
+  const x509 = new X509Certificate(certPem);
+  return {
+    certPem,
+    keyPem,
+    sha256: createHash("sha256").update(x509.raw).digest("hex"),
+  };
+}
+
+async function postHttpsMtlsRaw(
+  rawUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  clientCert: { certPem: string; keyPem: string },
+  expectedServerSha256: string,
+): Promise<{ status: number; bodyText: string }> {
+  const url = new URL(rawUrl);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpsRequest(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: Number(url.port || 443),
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers,
+        cert: clientCert.certPem,
+        key: clientCert.keyPem,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolvePromise({
+            status: res.statusCode ?? 0,
+            bodyText: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("socket", (socket) => {
+      socket.once("secureConnect", () => {
+        const tlsSock = socket as TLSSocket;
+        const peer = tlsSock.getPeerCertificate();
+        const rawDer = peer && "raw" in peer ? peer.raw : undefined;
+        const actualSha = rawDer ? createHash("sha256").update(rawDer).digest("hex") : "";
+        if (actualSha !== expectedServerSha256) {
+          req.destroy(new Error(`Server cert pin mismatch: ${actualSha}`));
+        }
+      });
+    });
+    req.on("error", rejectPromise);
+    req.write(body);
+    req.end();
+  });
 }
 
 function instantiateA2aTransport(
@@ -1608,6 +1689,11 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       return fetch(input, init);
     };
 
+    const certA = await generateE2eMtlsCert("peer-a");
+    const certB = await generateE2eMtlsCert("peer-b");
+    const tokenA = "t2-a2a-token-a";
+    const tokenB = "t2-a2a-token-b";
+
     const transportA = instantiateA2aTransport(sb, mod, {
       nodeId: "peer-a",
       host: "127.0.0.1",
@@ -1615,6 +1701,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { "peer-b": kpB.publicKey },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeerCerts: { "peer-b": certB.sha256 },
+      bearerToken: tokenA,
+      peerBearerTokens: { "peer-b": tokenB },
       fetchImpl: countingFetch,
     });
 
@@ -1626,6 +1716,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       privateKeyPem: kpB.privateKey,
       publicKeyPem: kpB.publicKey,
       trustedPeers: { "peer-a": kpA.publicKey },
+      tls: { keyPem: certB.keyPem, certPem: certB.certPem },
+      trustedPeerCerts: { "peer-a": certA.sha256 },
+      bearerToken: tokenB,
+      peerBearerTokens: { "peer-a": tokenA },
       onMessage: async () => {
         receiverCalls += 1;
         return { ok: true };
@@ -1640,7 +1734,7 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
         : undefined) ??
       transportB.url ??
       "";
-    expect(urlB).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+    expect(urlB).toMatch(/^https:\/\/127\.0\.0\.1:\d+/);
 
     // 1. SSRF & public peer URLs blocked pre-transmit (0 network calls)
     for (const ssrfUrl of [
@@ -1648,6 +1742,7 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       "http://169.254.169.254/latest/meta-data/",
       "http://0.0.0.0:8080/a2a",
       "http://[::ffff:169.254.169.254]/a2a",
+      "https://[::ffff:169.254.169.254]/a2a",
     ]) {
       let rejected: boolean;
       try {
@@ -1664,7 +1759,7 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     }
     expect(outboundFetchCalls).toBe(0);
 
-    // 2. Untrusted/bad signature rejected before handler runs
+    // 2. Untrusted/bad signature rejected before handler runs (even with valid mTLS + bearer)
     const transportRogue = instantiateA2aTransport(sb, mod, {
       nodeId: "peer-a",
       host: "127.0.0.1",
@@ -1672,6 +1767,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       privateKeyPem: kpRogue.privateKey,
       publicKeyPem: kpRogue.publicKey,
       trustedPeers: { "peer-b": kpB.publicKey },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeerCerts: { "peer-b": certB.sha256 },
+      bearerToken: tokenA,
+      peerBearerTokens: { "peer-b": tokenB },
     });
     await transportRogue.start();
     let rogueRejected: boolean;
@@ -1697,6 +1796,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { "peer-b": kpB.publicKey },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      allowedClientCertSha256: [certB.sha256],
+      bearerToken: tokenA,
+      peerBearerTokens: { "peer-b": tokenB },
       fetchImpl: (async (input, init) => {
         const hdrs: Record<string, string> = {};
         const rawHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
@@ -1715,12 +1818,18 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
             if (typeof v === "string") hdrs[k] = v;
           }
         }
+        const target = input instanceof Request ? input.url : String(input);
+        const bodyStr = typeof init?.body === "string" ? init.body : "";
         capturedRequests.push({
-          url: input instanceof Request ? input.url : String(input),
+          url: target,
           headers: hdrs,
-          body: typeof init?.body === "string" ? init.body : "",
+          body: bodyStr,
         });
-        return fetch(input, init);
+        const wireRes = await postHttpsMtlsRaw(target, hdrs, bodyStr, certA, certB.sha256);
+        return new Response(wireRes.bodyText, {
+          status: wireRes.status,
+          headers: { "content-type": "application/json" },
+        });
       }) as typeof fetch,
     });
     await replaySpyTransport.start();
@@ -1735,12 +1844,22 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     const captured = capturedRequests[0];
     expect(captured).toBeDefined();
     if (!captured) return;
-    const replayRes = await requestLocalApi(captured.url, "", {
+    // Replay without client mTLS cert MUST fail (401)
+    const noCertReplayRes = await requestLocalApi(captured.url, "", {
       method: "POST",
       headers: captured.headers,
       body: captured.body,
     });
-    expect([401, 403, 409]).toContain(replayRes.status);
+    expect(noCertReplayRes.status).toBe(401);
+    // Replay with valid client mTLS cert + bearer MUST fail specifically with 409 replay nonce rejection
+    const mtlsReplayRes = await postHttpsMtlsRaw(
+      captured.url,
+      captured.headers,
+      captured.body,
+      certA,
+      certB.sha256,
+    );
+    expect(mtlsReplayRes.status).toBe(409);
     expect(receiverCalls).toBe(1);
   });
 

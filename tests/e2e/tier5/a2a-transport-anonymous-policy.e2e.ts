@@ -1,9 +1,10 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
   probeContractTarget,
+  probeTargetModule,
   type E2eSandbox,
 } from "../harness.ts";
 
@@ -77,6 +78,33 @@ describe("Tier 5 Adversarial — A2aTransport Policy Enforcement Without targetP
       payload: Record<string, unknown>;
     }> = [];
 
+    const certMod = await probeTargetModule<{
+      generateSelfSignedCertPem?: (opts?: {
+        commonName?: string;
+        ipAddresses?: string[];
+        days?: number;
+      }) => { certPem: string; keyPem: string };
+    }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+    if (typeof certMod.generateSelfSignedCertPem !== "function") {
+      throw new Error("Missing generateSelfSignedCertPem.");
+    }
+    const genCertPem = certMod.generateSelfSignedCertPem;
+    const genMtls = (cn: string) => {
+      const generated = genCertPem({
+        commonName: cn,
+        ipAddresses: ["127.0.0.1"],
+        days: 2,
+      });
+      const sha256 = createHash("sha256")
+        .update(new X509Certificate(generated.certPem).raw)
+        .digest("hex");
+      return { ...generated, sha256 };
+    };
+    const certAlice = genMtls("alice");
+    const certBob = genMtls("bob");
+    const tokenAlice = "t5-anon-alice";
+    const tokenBob = "t5-anon-bob";
+
     const bobTransport = new transportMod.A2aTransport({
       nodeId: "bob",
       host: "127.0.0.1",
@@ -84,6 +112,10 @@ describe("Tier 5 Adversarial — A2aTransport Policy Enforcement Without targetP
       privateKeyPem: bobKeys.privateKey,
       publicKeyPem: bobKeys.publicKey,
       trustedPeers: { alice: aliceKeys.publicKey },
+      tls: { keyPem: certBob.keyPem, certPem: certBob.certPem },
+      trustedPeerCerts: { alice: certAlice.sha256 },
+      bearerToken: tokenBob,
+      peerBearerTokens: { alice: tokenAlice },
       onMessage: (msg: {
         senderId: string;
         targetPeerId?: string;
@@ -121,6 +153,10 @@ describe("Tier 5 Adversarial — A2aTransport Policy Enforcement Without targetP
       privateKeyPem: aliceKeys.privateKey,
       publicKeyPem: aliceKeys.publicKey,
       trustedPeers: { bob: bobKeys.publicKey },
+      tls: { keyPem: certAlice.keyPem, certPem: certAlice.certPem },
+      trustedPeerCerts: { bob: certBob.sha256 },
+      bearerToken: tokenAlice,
+      peerBearerTokens: { bob: tokenBob },
       policyEngine: a2aPolicy,
     });
 

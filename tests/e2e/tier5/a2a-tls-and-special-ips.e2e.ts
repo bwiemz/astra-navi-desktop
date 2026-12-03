@@ -135,12 +135,14 @@ describe("Tier 5 Adversarial — A2aTransport TLS Validation & Special-Use IP Re
     const port = (mitmServer.address() as AddressInfo).port;
     const targetUrl = `https://127.0.0.1:${port}/a2a`;
 
-    // 1. tls configured with certPem/keyPem but NO caPem and NO expectedCertSha256 MUST fail closed
+    // 1. tls configured with certPem/keyPem (and allowedClientCertSha256 for server config) but NO caPem and NO expectedCertSha256 MUST fail closed
     const noCaTransport = new a2aMod.A2aTransport({
       nodeId: "alice-no-ca",
       privateKeyPem: kp.privateKey,
       publicKeyPem: kp.publicKey,
       tls: { keyPem: clientCert.keyPem, certPem: clientCert.certPem },
+      allowedClientCertSha256: [clientCert.sha256],
+      bearerToken: "t5-a2a-tls-client-tok",
     });
     const mitmAttempt = await noCaTransport.send(targetUrl, {
       skillId: "meeting.schedule",
@@ -160,6 +162,7 @@ describe("Tier 5 Adversarial — A2aTransport TLS Validation & Special-Use IP Re
         certPem: clientCert.certPem,
         caPem: mitmCert.certPem,
       },
+      bearerToken: "t5-a2a-tls-ca-tok",
     });
     const caResult = await caTransport.send(targetUrl, {
       skillId: "meeting.schedule",
@@ -179,13 +182,21 @@ describe("Tier 5 Adversarial — A2aTransport TLS Validation & Special-Use IP Re
   });
 
   it("rejects multicast, broadcast, reserved, 0.0.0.0/8, TEST-NET, benchmarking, and CGNAT IPv4/IPv6-mapped addresses in validateA2aPeerUrl and resolveAndValidatePeerIp", async () => {
+    const sb = await makeSandbox("t5-a2a-special-ips");
     const a2aMod = await probeContractTarget<A2aTransportModuleLike>(CONTRACT_TARGETS.a2aTransport);
+    const lanMod = await probeTargetModule<LanOffloadModuleLike>(
+      "src/core/lanOffload.ts",
+      "LanOffload",
+      ["certDerSha256"],
+    );
     if (
       typeof a2aMod.validateA2aPeerUrl !== "function" ||
-      typeof a2aMod.A2aTransport !== "function"
+      typeof a2aMod.A2aTransport !== "function" ||
+      typeof lanMod.certDerSha256 !== "function"
     ) {
-      throw new Error("Missing validateA2aPeerUrl or A2aTransport.");
+      throw new Error("Missing validateA2aPeerUrl, A2aTransport, or certDerSha256.");
     }
+    const probeCert = await generateSelfSignedCert(sb.tmpDir, "special-ip-probe", lanMod.certDerSha256);
 
     const specialUseUrls = [
       "http://224.0.0.1/a2a",
@@ -231,12 +242,18 @@ describe("Tier 5 Adversarial — A2aTransport TLS Validation & Special-Use IP Re
         nodeId: "special-ip-probe",
         privateKeyPem: kp.privateKey,
         publicKeyPem: kp.publicKey,
+        tls: {
+          keyPem: probeCert.keyPem,
+          certPem: probeCert.certPem,
+          caPem: probeCert.certPem,
+        },
+        bearerToken: "t5-a2a-special-ip-tok",
         allowPublicRelay: true,
         fetchImpl: fetchSpy as unknown as typeof fetch,
         dnsLookup: async () => [badIp],
       });
 
-      const localRes = await transport.send("http://spoofed.local/a2a", {
+      const localRes = await transport.send("https://spoofed.local/a2a", {
         skillId: "meeting.schedule",
         payload: { ping: true },
       });
@@ -252,12 +269,14 @@ describe("Tier 5 Adversarial — A2aTransport TLS Validation & Special-Use IP Re
       expect(fetchSpy).not.toHaveBeenCalled();
     }
 
-    // Positive controls: standard RFC1918 LAN and loopback remain valid LAN targets
-    const rfc1918 = a2aMod.validateA2aPeerUrl("http://192.168.1.50:47910/a2a");
+    // Positive controls: standard RFC1918 LAN and loopback HTTPS remain valid LAN targets; plain http: is rejected
+    expect(a2aMod.validateA2aPeerUrl("http://127.0.0.1:47910/a2a").ok).toBe(false);
+
+    const rfc1918 = a2aMod.validateA2aPeerUrl("https://192.168.1.50:47910/a2a");
     expect(rfc1918.ok).toBe(true);
     expect(rfc1918.isLan).toBe(true);
 
-    const loopback = a2aMod.validateA2aPeerUrl("http://127.0.0.1:47910/a2a");
+    const loopback = a2aMod.validateA2aPeerUrl("https://127.0.0.1:47910/a2a");
     expect(loopback.ok).toBe(true);
     expect(loopback.isLan).toBe(true);
   });
