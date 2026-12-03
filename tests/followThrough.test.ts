@@ -711,6 +711,7 @@ describe("which tools count as having done something", () => {
       TOOLS.listenToPc,
       TOOLS.notifications,
       TOOLS.searchConnectors,
+      TOOLS.activateSkill,
     ]);
     for (const tool of Object.values(TOOLS)) {
       expect(ACTION_TOOLS.has(tool) || looksOnly.has(tool), tool).toBe(true);

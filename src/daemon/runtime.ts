@@ -151,7 +151,13 @@ import {
 } from "../core/secrets.ts";
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
+import {
+  runAgentMigration,
+  type MigrationImportReport,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
+import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
 import {
   formatRawPointerContext,
   SpatialContextBinder,
@@ -433,6 +439,7 @@ export class AstraDaemon {
   private ipcServer: DaemonIpcServer | null = null;
   private screenTimeline: ScreenTimelineConnector | null = null;
   private connectorManager: MemoryConnectorManager | null = null;
+  private skillLoader: SkillMdLoader | null = null;
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private dreamingRunning = false;
@@ -512,6 +519,9 @@ export class AstraDaemon {
   }
   getMemoryDreamer(): MemoryDreamer | null {
     return this.memoryDreamer;
+  }
+  getSkillLoader(): SkillMdLoader | null {
+    return this.skillLoader;
   }
   isDreamingEnabled(): boolean {
     return this.config.value.tier10.nightlyHygiene === true;
@@ -1333,6 +1343,115 @@ export class AstraDaemon {
     return this.getDreamingStatus();
   }
 
+  async listSkills(): Promise<SkillIndexEntry[]> {
+    if (!this.skillLoader) return [];
+    return this.skillLoader.discoverIndex();
+  }
+
+  async previewMigration(opts: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<MigrationImportReport> {
+    return runAgentMigration({
+      from: opts.from,
+      ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      targetDir: this.dataPath,
+      dryRun: true,
+    });
+  }
+
+  async applyMigration(opts: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    MigrationImportReport & {
+      appliedSoul: boolean;
+      appliedMemories: number;
+      appliedMcpServers: number;
+    }
+  > {
+    const report = await runAgentMigration({
+      from: opts.from,
+      ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      targetDir: this.dataPath,
+      dryRun: false,
+    });
+    await this.skillLoader?.discoverIndex();
+
+    let appliedSoul = false;
+    if (opts.applySoul && report.soul) {
+      await this.config.update({
+        character: {
+          ...this.config.value.character,
+          displayName: report.soul.displayName,
+          ...(report.soul.userAddress !== undefined
+            ? { userAddress: report.soul.userAddress }
+            : {}),
+          greetingStyle: report.soul.greetingStyle,
+          traits: [...report.soul.traits],
+          speakInThirdPerson: report.soul.speakInThirdPerson,
+          bio: report.soul.bio,
+          source: "custom",
+          sourceName: report.soul.sourceName,
+          untrusted: true,
+          wakeAliasMigrated: true,
+        },
+      });
+      this.brain?.markInstructionsDirty();
+      appliedSoul = true;
+    }
+
+    let appliedMemories = 0;
+    if (opts.applyMemories && report.importedMemories.length > 0 && this.memoryStore) {
+      for (const item of report.importedMemories) {
+        await this.memoryStore.save({
+          kind: item.kind,
+          text: item.text,
+          tags: [...item.tags],
+          source: "imported",
+          provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
+          reason: `Imported via user-initiated ${opts.from} migration (untrusted local-only).`,
+        });
+        appliedMemories += 1;
+      }
+      this.brain?.markInstructionsDirty();
+    }
+
+    let appliedMcpServers = 0;
+    if (opts.applyMcpServers && report.importedMcpServers.length > 0) {
+      const existing = new Set(this.config.value.mcp.servers.map((s) => s.id));
+      const additions = report.importedMcpServers
+        .filter((s) => !existing.has(s.id))
+        .map((s) => ({
+          ...s,
+          enabled: false,
+          readOnlyAutoAllow: false,
+        }));
+      if (additions.length > 0) {
+        await this.config.update({
+          mcp: {
+            ...this.config.value.mcp,
+            servers: [...this.config.value.mcp.servers, ...additions].slice(0, 16),
+          },
+        });
+        appliedMcpServers = additions.length;
+      }
+    }
+
+    return {
+      ...report,
+      appliedSoul,
+      appliedMemories,
+      appliedMcpServers,
+    };
+  }
+
   async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
     if (!this.memoryDreamer) {
       return {
@@ -1978,11 +2097,17 @@ export class AstraDaemon {
 
     await this.syncPluginsFromConfig();
 
+    this.skillLoader = new SkillMdLoader({
+      workspaceDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
+    });
+
     this.brain = new Brain({
       config: this.config,
       memory,
       recall: this.recall,
       ...(this.connectorManager ? { connectors: this.connectorManager } : {}),
+      ...(this.skillLoader ? { skillLoader: this.skillLoader } : {}),
       learner: this.learner,
       archive: this.archive,
       actions: this.actions,
@@ -3247,6 +3372,35 @@ export class AstraDaemon {
             : undefined;
         return this.runDreamingNow(windowOverride);
       },
+      "skills.list": () => this.listSkills(),
+      "migration.preview": (params) => {
+        const from = params["from"];
+        if (from !== "openclaw" && from !== "hermes") {
+          throw new Error('migration.preview requires "from" ("openclaw" | "hermes").');
+        }
+        const sourceDir =
+          typeof params["sourceDir"] === "string" && params["sourceDir"].trim()
+            ? params["sourceDir"].trim()
+            : undefined;
+        return this.previewMigration({ from, ...(sourceDir ? { sourceDir } : {}) });
+      },
+      "migration.apply": (params) => {
+        const from = params["from"];
+        if (from !== "openclaw" && from !== "hermes") {
+          throw new Error('migration.apply requires "from" ("openclaw" | "hermes").');
+        }
+        const sourceDir =
+          typeof params["sourceDir"] === "string" && params["sourceDir"].trim()
+            ? params["sourceDir"].trim()
+            : undefined;
+        return this.applyMigration({
+          from,
+          ...(sourceDir ? { sourceDir } : {}),
+          applySoul: params["applySoul"] === true,
+          applyMemories: params["applyMemories"] === true,
+          applyMcpServers: params["applyMcpServers"] === true,
+        });
+      },
     };
   }
 
@@ -3276,6 +3430,7 @@ export class AstraDaemon {
       this.dreamingTimer = null;
     }
     this.memoryDreamer = null;
+    this.skillLoader = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();

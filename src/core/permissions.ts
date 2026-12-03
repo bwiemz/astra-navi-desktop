@@ -246,6 +246,7 @@ export const TOOLS = {
   notifications: "notifications",
   agenda: "agenda",
   searchConnectors: "search_connectors",
+  activateSkill: "activate_skill",
 } as const;
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -979,6 +980,27 @@ async function evaluateCoreVerdict(
           note: diffNote,
           ...(diffText !== null ? { diff: diffText } : {}),
         },
+      };
+    }
+    case TOOLS.activateSkill: {
+      const action = stringField(input, "action") ?? "activate";
+      if (action === "list") {
+        if (visualTainted) {
+          return {
+            decision: "ask",
+            sensitive: true,
+            rememberable: false,
+            reason: visualTaintReason(effectiveContext, "listing SKILL.md metadata"),
+          };
+        }
+        return { decision: "allow" };
+      }
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason:
+          "Activating a SKILL.md loads external instructions as untrusted tainted reference data (never grants tool permissions).",
       };
     }
     case TOOLS.runCommand: {

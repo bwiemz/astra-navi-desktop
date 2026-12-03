@@ -45,6 +45,7 @@ export function defaultCharacterConfig(): CharacterConfig {
     bio: "",
     source: "default",
     sourceName: "",
+    untrusted: false,
     wakeAliasMigrated: true,
   };
 }
@@ -55,7 +56,7 @@ export function defaultCharacterConfig(): CharacterConfig {
  * prompt remains byte-exact.
  */
 export function characterOverrideFromConfig(
-  character: CharacterConfig | undefined,
+  character: (Omit<CharacterConfig, "untrusted"> & { untrusted?: boolean }) | undefined,
 ): CharacterPersonaOverride | undefined {
   if (!character) return undefined;
   const displayName = sanitizePersonaText(character.displayName, 40);
@@ -67,6 +68,7 @@ export function characterOverrideFromConfig(
     .filter((t) => t.length > 0)
     .slice(0, 8);
   const speakInThirdPerson = character.speakInThirdPerson !== false;
+  const untrusted = character.untrusted === true;
 
   const isDefault =
     displayName === "" &&
@@ -74,7 +76,8 @@ export function characterOverrideFromConfig(
     greetingStyle === "" &&
     bio === "" &&
     traits.length === 0 &&
-    speakInThirdPerson === true;
+    speakInThirdPerson === true &&
+    !untrusted;
 
   if (isDefault) return undefined;
 
@@ -85,6 +88,7 @@ export function characterOverrideFromConfig(
     ...(traits.length > 0 ? { traits } : {}),
     speakInThirdPerson,
     ...(bio ? { bio } : {}),
+    ...(untrusted ? { untrusted: true } : {}),
   };
 }
 
@@ -111,6 +115,7 @@ export function characterFromBundleManifest(
     bio: sanitizePersonaText(persona?.bio ?? "", 800),
     source: "bundle",
     sourceName: sanitizePersonaText(manifest.name, 80),
+    untrusted: false,
     wakeAliasMigrated: true,
   };
 }
@@ -132,6 +137,7 @@ export function characterFromImportedCard(
     bio: card.bio,
     source: "card",
     sourceName: card.sourceName,
+    untrusted: false,
     wakeAliasMigrated: true,
   };
 }

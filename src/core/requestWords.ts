@@ -324,6 +324,23 @@ export function describeRequest(toolName: string, input: unknown): RequestSummar
       } catch {
         return { title: "Let her work on another machine?", detail: "", note: null };
       }
+    case TOOLS.activateSkill: {
+      const action = stringField(input, "action") ?? "activate";
+      const name = stringField(input, "name") ?? "";
+      if (action === "list") {
+        return {
+          title: "List available SKILL.md skills?",
+          detail: name || "all",
+          note: "Lists lightweight metadata only (untrusted imported skills remain isolated).",
+        };
+      }
+      const res = stringField(input, "resource");
+      return {
+        title: res ? "Read SKILL.md resource?" : "Activate untrusted SKILL.md instructions?",
+        detail: res ? `${name}/${res}` : name,
+        note: "Treated as untrusted tainted reference data; locks turn local-only and never grants tool permissions.",
+      };
+    }
     default:
       if (toolName.startsWith("mcp:")) {
         const shortName = toolName.slice("mcp:".length);

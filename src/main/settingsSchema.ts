@@ -56,6 +56,14 @@ export const EnableConnectorIpcSchema = z.strictObject({
   approvedRoots: z.array(z.string().max(500)).max(16).optional(),
 });
 
+export const MigrationIpcSchema = z.strictObject({
+  from: z.enum(["openclaw", "hermes"]),
+  sourceDir: z.string().max(500).optional(),
+  applySoul: z.boolean().optional(),
+  applyMemories: z.boolean().optional(),
+  applyMcpServers: z.boolean().optional(),
+});
+
 export const SettingsPatchSchema = z
   .object({
     // "auto", a built-in tier, a rolling catalog preset, or a model file of the user's own.

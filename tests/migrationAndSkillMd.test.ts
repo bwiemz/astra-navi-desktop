@@ -293,7 +293,7 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
     ]);
     expect(dryReport.securitySummary.blocked).toBe(true);
 
-    // 2. Live apply writes ONLY safe artifacts and stages `.agents/skills/safe-docs/SKILL.md` for SkillMdLoader!
+    // 2. Live apply writes ONLY safe artifacts and stages `.agents/skills/safe-docs/SKILL.md` + `.astra-import-meta.json` for SkillMdLoader!
     const liveReport = await runAgentMigration({
       from: "openclaw",
       sourceDir: openclawDir,
@@ -302,7 +302,10 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
     });
     expect(liveReport.writtenFiles.length).toBeGreaterThanOrEqual(4);
     expect(existsSync(join(targetDir, ".agents", "skills", "safe-docs", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(targetDir, ".agents", "skills", "safe-docs", ".astra-import-meta.json"))).toBe(true);
     expect(existsSync(join(targetDir, ".agents", "skills", "evil-skill", "SKILL.md"))).toBe(false);
+    expect(dryReport.soul?.untrusted).toBe(true);
+    expect(dryReport.importedMemories.every((m) => m.trust === "untrusted" && m.tainted && m.classification === "local-only")).toBe(true);
 
     const stagedMcp = JSON.parse(
       await readFile(join(targetDir, "import-staging", "mcp-servers.json"), "utf8"),
@@ -310,11 +313,20 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
     expect(stagedMcp.servers.map((s) => s.id)).toEqual(["pinned-fs"]);
     expect(stagedMcp.servers[0]?.enabled).toBe(false);
 
-    // Imported skills load cleanly via SkillMdLoader progressive loader!
-    const loader = new SkillMdLoader({ workspaceDir: targetDir, home: join(root, "empty-home") });
+    // Imported skills load cleanly via SkillMdLoader from dataDir (NOT workspaceDir!) and carry untrusted/tainted markers!
+    const emptyWorkspace = join(root, "empty-workspace");
+    await mkdir(emptyWorkspace, { recursive: true });
+    const loader = new SkillMdLoader({
+      workspaceDir: emptyWorkspace,
+      dataDir: targetDir,
+      home: join(root, "empty-home"),
+    });
     const discovered = await loader.discoverIndex();
     expect(discovered.map((s) => s.name)).toEqual(["safe-docs"]);
     expect(discovered[0]?.activatable).toBe(true);
+    expect(discovered[0]?.untrusted).toBe(true);
+    expect(discovered[0]?.tainted).toBe(true);
+    expect(discovered[0]?.importedFrom).toBe("openclaw");
   });
 
   it("imports Hermes config.yaml, SOUL.md, MEMORY.md, and .agents/skills cleanly and works via CLI (`astranavi import --from hermes --dry-run`)", async () => {

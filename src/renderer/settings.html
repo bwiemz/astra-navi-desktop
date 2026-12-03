@@ -319,6 +319,34 @@
           </div>
           <span id="char-status" class="why" role="status" aria-live="polite"></span>
         </div>
+        <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
+        <p class="note">
+          Astra Navi never scans third-party agent folders automatically. Run an explicit preview or
+          import below; imported skills, personas, and memories are quarantined as untrusted
+          local-only data and never override safety rules.
+        </p>
+        <div class="row">
+          <span class="what">Source ecosystem</span>
+          <div class="backup-actions">
+            <select id="migration-from" aria-label="Migration source ecosystem">
+              <option value="openclaw">OpenClaw (~/.openclaw)</option>
+              <option value="hermes">Hermes (~/.hermes)</option>
+            </select>
+            <input
+              id="migration-source-dir"
+              type="text"
+              placeholder="Optional custom source folder"
+              autocomplete="off"
+            />
+            <button id="migration-preview-btn" type="button" class="quiet">Preview (Dry Run)</button>
+            <button id="migration-apply-btn" type="button">Import Skills &amp; Stage</button>
+          </div>
+          <span id="migration-status" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <div class="row">
+          <span class="what">Discovered SKILL.md</span>
+          <ul id="skills-list" class="machines"></ul>
+        </div>
       </section>
 
       <section id="sec-voice" class="panel">

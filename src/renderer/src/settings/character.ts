@@ -29,7 +29,10 @@ function describeCharacterSource(view: SettingsView["character"]): { label: stri
     return { label: `${display} · ${cardLabel}`, tone: "ok" };
   }
   if (view.source === "custom") {
-    return { label: `${display} · Custom`, tone: "ok" };
+    return {
+      label: view.untrusted ? `${display} · Untrusted import` : `${display} · Custom`,
+      tone: "ok",
+    };
   }
   return { label: "Built-in Astra Navi", tone: "off" };
 }
@@ -218,6 +221,92 @@ export function wireCharacterAndVision(
       })
       .finally(() => {
         resetBtn.disabled = false;
+      });
+  });
+
+  const refreshSkillsList = (): void => {
+    const list = element("skills-list");
+    void bridge
+      .listSkills()
+      .then((skills) => {
+        if (skills.length === 0) {
+          const li = document.createElement("li");
+          const msg = document.createElement("span");
+          msg.className = "why";
+          msg.textContent = "No SKILL.md skills discovered.";
+          li.append(msg);
+          list.replaceChildren(li);
+          return;
+        }
+        list.replaceChildren(
+          ...skills.map((s) => {
+            const li = document.createElement("li");
+            const badge = s.quarantined
+              ? "Quarantined"
+              : s.untrusted
+                ? "Untrusted import"
+                : "Local";
+            li.textContent = `${s.name} [${badge}] — ${s.description}`;
+            return li;
+          }),
+        );
+      })
+      .catch(() => undefined);
+  };
+
+  refreshSkillsList();
+
+  const migStatus = element("migration-status");
+  const migPreviewBtn = element<HTMLButtonElement>("migration-preview-btn");
+  const migApplyBtn = element<HTMLButtonElement>("migration-apply-btn");
+  const readMigrationInput = () => {
+    const from = element<HTMLSelectElement>("migration-from").value as "openclaw" | "hermes";
+    const src = element<HTMLInputElement>("migration-source-dir").value.trim();
+    return { from, ...(src ? { sourceDir: src } : {}) };
+  };
+
+  migPreviewBtn.addEventListener("click", () => {
+    migPreviewBtn.disabled = true;
+    migStatus.textContent = "Scanning source folder (dry run)…";
+    void bridge
+      .previewMigration(readMigrationInput())
+      .then((res) => {
+        if (res.ok) {
+          const r = res.report;
+          migStatus.textContent = `Preview (${r.from}): ${r.importedSkills.length} clean skill(s), ${r.blockedSkills.length} blocked, ${r.importedMemories.length} memory candidate(s), ${r.importedMcpServers.length} MCP server(s).`;
+        } else {
+          migStatus.textContent = res.error;
+        }
+      })
+      .catch((err: unknown) => {
+        migStatus.textContent = stripIpcError(err, "Migration preview failed.");
+      })
+      .finally(() => {
+        migPreviewBtn.disabled = false;
+      });
+  });
+
+  migApplyBtn.addEventListener("click", () => {
+    migApplyBtn.disabled = true;
+    migStatus.textContent = "Importing safe skills & staging migration…";
+    void bridge
+      .applyMigration(readMigrationInput())
+      .then((res) => {
+        if (res.ok) {
+          onView(res.view);
+          refreshSkillsList();
+          migStatus.textContent = `Imported ${res.report.importedSkills.length} untrusted skill(s) into ${res.report.targetDir}.`;
+          stamp("Migration imported");
+        } else {
+          migStatus.textContent = res.error;
+          stamp("Migration failed", true);
+        }
+      })
+      .catch((err: unknown) => {
+        migStatus.textContent = stripIpcError(err, "Migration import failed.");
+      })
+      .finally(() => {
+        migApplyBtn.disabled = false;
       });
   });
 

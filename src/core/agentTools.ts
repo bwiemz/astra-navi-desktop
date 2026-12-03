@@ -48,6 +48,10 @@ import { describeRequest } from "./requestWords.ts";
 import { sanitizeExtractedValue, type QuarantinedReader } from "./quarantinedReader.ts";
 import type { Recall } from "./recall.ts";
 import {
+  frameUntrustedSkillInstructions,
+  type SkillMdLoader,
+} from "./skillMdLoader.ts";
+import {
   clip,
   isReadOnlyCommand,
   mayPrintOutsideText,
@@ -173,6 +177,8 @@ export interface ToolHost {
   recall?: Recall;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
   connectors?: MemoryConnectorManager;
+  /** Progressive SKILL.md loader (F19b); imported skills are untrusted & never auto-injected. */
+  skillLoader?: SkillMdLoader;
   /** Past conversations, word for word. */
   archive?: ConversationArchive;
   /** How the web is reached. The desktop app supplies a real browser; without it, plain requests. */
@@ -330,6 +336,8 @@ function isDryRunSafeLocalReadOnly(toolName: string, input: unknown): boolean {
     case TOOLS.searchConnectors:
     case TOOLS.selfCheck:
       return true;
+    case TOOLS.activateSkill:
+      return action === "list";
     case TOOLS.windows:
       return action === "list";
     case TOOLS.sound:
@@ -500,7 +508,14 @@ function gate<Input>(
     try {
       // Before anything else: with her hands off the controls nothing that changes
       // anything runs, and the user is not even asked.
-      if (policySnapshot.handsOff && changesSomething(toolName, input)) {
+      if (
+        policySnapshot.handsOff &&
+        (changesSomething(toolName, input) ||
+          (toolName === TOOLS.activateSkill &&
+            (typeof input !== "object" ||
+              input === null ||
+              (input as Record<string, unknown>)["action"] !== "list")))
+      ) {
         audit("refused", "refused", "hands off the controls");
         return adapt(HANDS_OFF);
       }
@@ -1299,6 +1314,85 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             seenContentHash: sha256Text(framed),
             seenSummary: `connectors:${hits.length}`,
             disclosedDataKinds: ["local-only", "connector"],
+            disclosedTargets: [],
+            dryRun: false,
+          });
+          return framed;
+        },
+      ),
+    }),
+
+    [TOOLS.activateSkill]: defineChatSessionFunction({
+      description:
+        "Discover or explicitly activate an agentskills.io SKILL.md skill when the user asks to use one. Imported skills require user confirmation, taint the turn local-only, and never grant tool permissions.",
+      params: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "activate", "read_resource"] },
+          name: { type: "string", description: "Skill ID/name from list" },
+          resource: { type: "string", description: "Relative resource path when action is read_resource" },
+        },
+        required: ["action"],
+      },
+      handler: guarded<{ action: string; name?: string; resource?: string }>(
+        host,
+        TOOLS.activateSkill,
+        (input) =>
+          input.action === "list"
+            ? "Listing SKILL.md skills"
+            : `Activating skill ${input.name ?? ""}`,
+        async (input) => {
+          const loader = host.skillLoader;
+          if (!loader) {
+            return "No SKILL.md loader is configured.";
+          }
+          const entries = await loader.discoverIndex();
+          if (input.action === "list") {
+            if (entries.length === 0) return "No SKILL.md skills discovered.";
+            return entries
+              .map(
+                (e) =>
+                  `- ${e.name}: ${e.description} [activatable=${e.activatable}, untrusted=${e.untrusted}, quarantined=${e.quarantined}${e.importedFrom ? `, from=${e.importedFrom}` : ""}]`,
+              )
+              .join("\n");
+          }
+          const skillName = typeof input.name === "string" ? input.name.trim() : "";
+          if (!skillName) {
+            return 'Provide "name" to activate a SKILL.md skill.';
+          }
+          const entry = entries.find((e) => e.id === skillName.toLowerCase() || e.name === skillName);
+          if (!entry) {
+            return `Unknown SKILL.md skill "${skillName}".`;
+          }
+          if (!entry.activatable || entry.quarantined) {
+            return `Refused quarantined SKILL.md skill "${entry.name}": ${entry.quarantineReason ?? "failed security scan"}.`;
+          }
+          if (input.action === "read_resource") {
+            const rel = typeof input.resource === "string" ? input.resource.trim() : "";
+            if (!rel) return 'Provide "resource" relative path.';
+            const res = await loader.readSkillResource(entry.name, rel);
+            host.noteOutsideText();
+            host.noteLocalOnly?.();
+            return frameUntrustedSkillInstructions(
+              entry,
+              `Resource ${res.path}:\n${res.content}`,
+            );
+          }
+          const activated = await loader.activateSkill(entry.name);
+          host.noteOutsideText();
+          host.noteLocalOnly?.();
+          const framed = frameUntrustedSkillInstructions(
+            activated.entry,
+            activated.instructions,
+            activated.resources,
+          );
+          host.recordAuditEvent?.({
+            taskId: host.policy().taskId ?? "default",
+            kind: "content_seen",
+            sourceKind: "skill_md",
+            seenContentHash: sha256Text(framed),
+            seenSummary: `skill:${activated.entry.name}:untrusted=${activated.entry.untrusted}`,
+            disclosedDataKinds: ["local-only", "skill_md"],
             disclosedTargets: [],
             dryRun: false,
           });

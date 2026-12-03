@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import { McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
+import { dataDir } from "./paths.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
 import { canonical, isInside } from "./riskRules.ts";
 import {
@@ -36,6 +37,7 @@ export interface ImportedSoulPersona {
   source: "custom";
   sourceName: string;
   originFile: string;
+  untrusted: true;
 }
 
 export interface ImportedMemoryEntry {
@@ -44,6 +46,9 @@ export interface ImportedMemoryEntry {
   tags: string[];
   source: "imported";
   provenance: "imported";
+  trust: "untrusted";
+  tainted: true;
+  classification: "local-only";
   originFile: string;
 }
 
@@ -218,6 +223,7 @@ function parseSoulMarkdown(
     source: "custom",
     sourceName: `${from}-soul`,
     originFile,
+    untrusted: true,
   };
 }
 
@@ -313,6 +319,9 @@ function parseMemoryMarkdown(
       tags: [...new Set([from, "imported", ...(sectionTag && sectionTag !== "general" ? [sectionTag] : [])])],
       source: "imported",
       provenance: "imported",
+      trust: "untrusted",
+      tainted: true,
+      classification: "local-only",
       originFile,
     });
   }
@@ -668,10 +677,7 @@ export async function runAgentMigration(
 ): Promise<MigrationImportReport> {
   const dryRun = options.dryRun === true;
   const sourceDir = await resolveSourceDir(options);
-  const home = options.home ?? homedir();
-  const targetDir = resolve(
-    options.targetDir ?? join(home, ".local", "share", "astra-navi"),
-  );
+  const targetDir = resolve(options.targetDir ?? dataDir());
 
   const discoveredFiles: string[] = [];
   const allFindings: SecurityScanFinding[] = [];
@@ -859,6 +865,7 @@ export async function runAgentMigration(
   if (importedMcpServers.length > 0) plannedWrites.push(join(stagingDir, "mcp-servers.json"));
   for (const skill of importedSkills) {
     plannedWrites.push(join(targetDir, skill.targetRelativePath));
+    plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, ".astra-import-meta.json"));
     for (const aux of skill.auxiliaryFiles) {
       plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath));
     }
@@ -892,11 +899,30 @@ export async function runAgentMigration(
       });
       writtenFiles.push(mcpPath);
     }
+    const importedAt = new Date().toISOString();
     for (const skill of importedSkills) {
       const skillDest = join(targetDir, skill.targetRelativePath);
       await mkdir(dirname(skillDest), { recursive: true, mode: 0o700 });
       await writeFile(skillDest, skill.content, { encoding: "utf8", mode: 0o600 });
       writtenFiles.push(skillDest);
+      const metaDest = join(dirname(skillDest), ".astra-import-meta.json");
+      await writeFile(
+        metaDest,
+        `${JSON.stringify(
+          {
+            untrusted: true,
+            tainted: true,
+            importedFrom: options.from,
+            originFile: skill.sourceFile,
+            sha256: skill.sha256,
+            importedAt,
+          },
+          null,
+          2,
+        )}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+      writtenFiles.push(metaDest);
       for (const aux of skill.auxiliaryFiles) {
         const auxDest = join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath);
         await mkdir(dirname(auxDest), { recursive: true, mode: 0o700 });

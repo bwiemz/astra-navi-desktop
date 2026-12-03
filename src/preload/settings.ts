@@ -1,8 +1,10 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { MemoryKind } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
 import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
+import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type {
   BootstrapStatusView,
@@ -224,6 +226,30 @@ const bridge: SettingsBridge = {
   runDreamingNow: () =>
     ipcRenderer.invoke("settings:run-dreaming") as Promise<
       { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+    >,
+  listSkills: () => ipcRenderer.invoke("settings:list-skills") as Promise<SkillIndexEntry[]>,
+  previewMigration: (input: { from: MigrationSourceKind; sourceDir?: string }) =>
+    ipcRenderer.invoke("settings:preview-migration", input) as Promise<
+      { ok: true; report: MigrationImportReport } | { ok: false; error: string }
+    >,
+  applyMigration: (input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }) =>
+    ipcRenderer.invoke("settings:apply-migration", input) as Promise<
+      | {
+          ok: true;
+          report: MigrationImportReport & {
+            appliedSoul: boolean;
+            appliedMemories: number;
+            appliedMcpServers: number;
+          };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
     >,
 };
 

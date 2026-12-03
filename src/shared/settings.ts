@@ -2,6 +2,8 @@ import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
+import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type {
   ConnectorConfigKey,
   ConnectorIngestResult,
@@ -352,6 +354,7 @@ export interface CharacterSettingsView {
   bio: string;
   source: "default" | "custom" | "bundle" | "card";
   sourceName: string;
+  untrusted?: boolean;
   characterBundle: string | null;
 }
 
@@ -693,6 +696,29 @@ export interface SettingsBridge {
   clearScreenTimeline(): Promise<{ ok: true; view: SettingsView }>;
   runDreamingNow(): Promise<
     { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+  >;
+  listSkills(): Promise<SkillIndexEntry[]>;
+  previewMigration(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<{ ok: true; report: MigrationImportReport } | { ok: false; error: string }>;
+  applyMigration(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        report: MigrationImportReport & {
+          appliedSoul: boolean;
+          appliedMemories: number;
+          appliedMcpServers: number;
+        };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
   >;
 }
 

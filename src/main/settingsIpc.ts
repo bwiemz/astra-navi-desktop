@@ -39,6 +39,12 @@ import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/
 import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
+  runAgentMigration,
+  type MigrationImportReport,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
+import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import {
   CONNECTOR_KINDS,
   CONNECTOR_SCOPE_PROMPTS,
   connectorConfigKey,
@@ -111,6 +117,7 @@ import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
   EnableConnectorIpcSchema,
   ListenerTargetSchema,
+  MigrationIpcSchema,
   ProfileBackupPassphraseSchema,
   QuarantineLockedDataSchema,
   RecoverEncryptionSchema,
@@ -202,6 +209,24 @@ export interface SettingsIpcDeps {
   dreamingStatus?(): DreamingStatusView;
   onDreamingChanged?(): void;
   runDreamingNow?(): Promise<DreamingReport>;
+  listSkills?(): Promise<SkillIndexEntry[]>;
+  previewMigration?(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<MigrationImportReport>;
+  applyMigration?(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    MigrationImportReport & {
+      appliedSoul: boolean;
+      appliedMemories: number;
+      appliedMcpServers: number;
+    }
+  >;
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
@@ -565,6 +590,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         bio: config.value.character.bio,
         source: config.value.character.source,
         sourceName: config.value.character.sourceName,
+        untrusted: config.value.character.untrusted === true,
         characterBundle: config.value.characterBundle,
       },
       vision: (() => {
@@ -2380,6 +2406,135 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         try {
           const report = await deps.runDreamingNow();
           return { ok: true, report, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle("settings:list-skills", async (event): Promise<SkillIndexEntry[]> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      if (deps.listSkills) return deps.listSkills();
+      return new SkillMdLoader({ dataDir: dataDir() }).discoverIndex();
+    });
+    ipcMain.handle(
+      "settings:preview-migration",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<{ ok: true; report: MigrationImportReport } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = MigrationIpcSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: parsed.error.issues[0]?.message ?? "Invalid migration preview request.",
+          };
+        }
+        try {
+          const report = deps.previewMigration
+            ? await deps.previewMigration(parsed.data)
+            : await runAgentMigration({
+                from: parsed.data.from,
+                ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
+                targetDir: dataDir(),
+                dryRun: true,
+              });
+          return { ok: true, report };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:apply-migration",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | {
+            ok: true;
+            report: MigrationImportReport & {
+              appliedSoul: boolean;
+              appliedMemories: number;
+              appliedMcpServers: number;
+            };
+            view: SettingsView;
+          }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = MigrationIpcSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: parsed.error.issues[0]?.message ?? "Invalid migration apply request.",
+          };
+        }
+        try {
+          if (deps.applyMigration) {
+            const report = await deps.applyMigration(parsed.data);
+            if (report.appliedSoul) deps.onCharacterChanged?.();
+            if (report.appliedMemories > 0) deps.onMemoryChanged?.();
+            return { ok: true, report, view: settingsView() };
+          }
+          const baseReport = await runAgentMigration({
+            from: parsed.data.from,
+            ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
+            targetDir: dataDir(),
+            dryRun: false,
+          });
+          let appliedSoul = false;
+          if (parsed.data.applySoul && baseReport.soul) {
+            await config.update({
+              character: {
+                ...config.value.character,
+                displayName: baseReport.soul.displayName,
+                ...(baseReport.soul.userAddress !== undefined
+                  ? { userAddress: baseReport.soul.userAddress }
+                  : {}),
+                greetingStyle: baseReport.soul.greetingStyle,
+                traits: [...baseReport.soul.traits],
+                speakInThirdPerson: baseReport.soul.speakInThirdPerson,
+                bio: baseReport.soul.bio,
+                source: "custom",
+                sourceName: baseReport.soul.sourceName,
+                untrusted: true,
+                wakeAliasMigrated: true,
+              },
+            });
+            deps.onCharacterChanged?.();
+            appliedSoul = true;
+          }
+          let appliedMemories = 0;
+          const memStore = deps.memoryStore();
+          if (parsed.data.applyMemories && baseReport.importedMemories.length > 0 && memStore) {
+            for (const item of baseReport.importedMemories) {
+              await memStore.save({
+                kind: item.kind,
+                text: item.text,
+                tags: [...item.tags],
+                source: "imported",
+                provenanceClass: "imported",
+                trust: "untrusted",
+                tainted: true,
+                classification: "local-only",
+                reason: `Imported via user-initiated ${parsed.data.from} migration (untrusted local-only).`,
+              });
+              appliedMemories += 1;
+            }
+            deps.onMemoryChanged?.();
+          }
+          return {
+            ok: true,
+            report: { ...baseReport, appliedSoul, appliedMemories, appliedMcpServers: 0 },
+            view: settingsView(),
+          };
         } catch (error) {
           return {
             ok: false,

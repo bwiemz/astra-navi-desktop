@@ -48,6 +48,7 @@ import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
+import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
@@ -104,6 +105,8 @@ export interface BrainDeps {
   recall?: Recall;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
   connectors?: MemoryConnectorManager;
+  /** Progressive SKILL.md loader (F19b). */
+  skillLoader?: SkillMdLoader;
   /** Writes up conversations into lasting notes once things go quiet. */
   learner?: Learner;
   /** Keeps what was said, word for word, so she can look back. */
@@ -311,7 +314,11 @@ const TURNS_A_TOOL_STAYS_ON_OFFER = 3;
  * people's messages. She has it in mind for as long as the conversation is in memory;
  * the copy saved for the next launch says only that it was there.
  */
-const NEVER_SAVED: ReadonlySet<string> = new Set([TOOLS.notifications, TOOLS.searchConnectors]);
+const NEVER_SAVED: ReadonlySet<string> = new Set([
+  TOOLS.notifications,
+  TOOLS.searchConnectors,
+  TOOLS.activateSkill,
+]);
 const NOT_KEPT = "(what this returned was read at the time and is not kept)";
 const SAID_NOT_KEPT =
   "[[neutral]] (AI-chan told Captain what they said. Neither the notifications nor her words about them are kept: to say more about them she looks again.)";
@@ -2407,6 +2414,7 @@ export class Brain {
       memory: deps.memory,
       recall: deps.recall,
       ...(deps.connectors ? { connectors: deps.connectors } : {}),
+      ...(deps.skillLoader ? { skillLoader: deps.skillLoader } : {}),
       archive: deps.config.value.keepConversations ? deps.archive : undefined,
       web: deps.web,
       dryRun: this.turnDryRun,

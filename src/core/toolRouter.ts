@@ -324,6 +324,14 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       "メールコネクタから探して",
     ],
   },
+  [TOOLS.activateSkill]: {
+    words: /\b(?:skill\.md|imported skill|activate_skill|activate skill|list skills)\b/i,
+    sayings: [
+      "activate that imported SKILL.md skill",
+      "list available imported skills",
+      "load instructions from my skill file",
+    ],
+  },
 };
 
 /** A machine's name is as good as the word "server": "how is aw-runner doing?" */

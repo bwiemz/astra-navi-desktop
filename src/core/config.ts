@@ -283,6 +283,8 @@ export const ConfigSchema = z.object({
       source: z.enum(["default", "custom", "bundle", "card"]).default("default"),
       /** Name of the active imported persona card or character bundle. */
       sourceName: z.string().max(80).default(""),
+      /** True when the persona originated from an untrusted external import (e.g. SOUL.md). */
+      untrusted: z.boolean().default(false),
       /** One-time migration marker so existing multi-word custom names preserve first-word wake alias once. */
       wakeAliasMigrated: z.boolean().optional(),
     })

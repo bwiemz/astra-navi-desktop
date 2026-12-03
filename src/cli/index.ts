@@ -17,6 +17,11 @@ import {
   type ConnectorScopePrompt,
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
+import {
+  formatMigrationReport,
+  runAgentMigration,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -74,6 +79,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "consent-remote" &&
           key !== "yes-remote" &&
           key !== "confirm-scope" &&
+          key !== "apply-soul" &&
+          key !== "apply-memories" &&
+          key !== "apply-mcp" &&
+          key !== "strict" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -115,6 +124,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
+      "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra daemon start [--foreground] | stop | status [--json]",
@@ -802,6 +812,70 @@ export async function runCli(
       }
 
       throw new Error(`Unknown dream subcommand: ${sub}`);
+    }
+
+    if (cmd === "import") {
+      const rawFrom = typeof flags["from"] === "string" ? flags["from"].trim().toLowerCase() : "";
+      if (rawFrom !== "openclaw" && rawFrom !== "hermes") {
+        throw new Error('Usage: astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]');
+      }
+      const from = rawFrom as MigrationSourceKind;
+      const sourceDir = typeof flags["source"] === "string" ? flags["source"].trim() : undefined;
+      const targetDir = typeof flags["target"] === "string" ? flags["target"].trim() : undefined;
+      const dryRun = flags["dry-run"] === true;
+      const applySoul = flags["apply-soul"] === true;
+      const applyMemories = flags["apply-memories"] === true;
+      const applyMcpServers = flags["apply-mcp"] === true;
+
+      let report: Awaited<ReturnType<typeof runAgentMigration>>;
+      if (targetDir) {
+        report = await runAgentMigration({
+          from,
+          ...(sourceDir ? { sourceDir } : {}),
+          targetDir,
+          dryRun,
+        });
+      } else if (dryRun) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("migration.preview", { from, ...(sourceDir ? { sourceDir } : {}) }),
+          (d) => d.previewMigration({ from, ...(sourceDir ? { sourceDir } : {}) }),
+        );
+        report = result as Awaited<ReturnType<typeof runAgentMigration>>;
+      } else {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            c.call("migration.apply", {
+              from,
+              ...(sourceDir ? { sourceDir } : {}),
+              applySoul,
+              applyMemories,
+              applyMcpServers,
+            }),
+          (d) =>
+            d.applyMigration({
+              from,
+              ...(sourceDir ? { sourceDir } : {}),
+              applySoul,
+              applyMemories,
+              applyMcpServers,
+            }),
+        );
+        report = result as Awaited<ReturnType<typeof runAgentMigration>>;
+      }
+
+      if (asJson) {
+        out.write(`${JSON.stringify(report, null, 2)}\n`);
+      } else {
+        out.write(`${formatMigrationReport(report)}\n`);
+      }
+      if (flags["strict"] === true && report.securitySummary.blocked) {
+        return 1;
+      }
+      return 0;
     }
 
     if (cmd === "workflow") {

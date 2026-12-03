@@ -851,6 +851,15 @@ const settings = createSettingsController({
     }
     return daemon.runDreamingNow();
   },
+  listSkills: async () => daemon?.listSkills() ?? [],
+  previewMigration: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.previewMigration(input);
+  },
+  applyMigration: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.applyMigration(input);
+  },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
   sendToWindow,
