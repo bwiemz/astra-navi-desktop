@@ -809,4 +809,226 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       "generativelanguage.googleapis.com",
     ]);
   });
+
+  it("blocks unconsented CascadeAwareSession cloud escalation, strips <memories> and [your notes] on consented escalation, and syncs direct brain.newConversation() to daemon consent state", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-cascade-test-1234567890",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+    await memory.save({
+      kind: "profile",
+      text: "CASCADE_SECRET_PROFILE_CANARY_987 Owner secret profile",
+      subject: "Owner",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "CASCADE_NOTES_CANARY_654 Owner note about private hardware",
+      subject: "Hardware",
+    });
+
+    const cloudPayloads: string[] = [];
+    const router = new ModelRouter({
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace }),
+      cascadeConfig: {
+        enabled: true,
+        confidenceThreshold: 0.72,
+        escalateOnMultiStep: true,
+        escalateOnHighImpact: true,
+        escalateOnClaimFlag: true,
+      },
+      escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
+    });
+    router.registerProvider({
+      id: "local-llama",
+      locality: "local-gguf",
+      getModelSpec: () => ({
+        provider: "local-llama",
+        modelId: "auto",
+        label: "Local fake",
+        locality: "local-gguf",
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 8192,
+      }),
+      isAvailable: async () => ({ ok: true }),
+      complete: async () => ({
+        text: "local",
+        provider: "local-llama",
+        modelId: "auto",
+        locality: "local-gguf",
+      }),
+      createSession: ({ systemPrompt }) => {
+        let hist = [{ type: "system" as const, text: systemPrompt }];
+        return {
+          getChatHistory: () => [...hist],
+          setChatHistory: (items) => {
+            hist = [...items] as typeof hist;
+          },
+          prompt: async () => "Local draft reply.",
+          decide: async () => ({ claimed: { value: 0 } }),
+          dispose: () => undefined,
+        };
+      },
+    });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-cascade-test-1234567890",
+        fetchImpl: async (_input, init) => {
+          const body = typeof init?.body === "string" ? init.body : "";
+          if (body.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          cloudPayloads.push(body);
+          return sseJsonResponse({ choices: [{ delta: { content: "[[neutral]] Escalated ok." } }] });
+        },
+      }),
+    );
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: router,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const events: unknown[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      recall: {
+        relevant: async () => [
+          {
+            memory: {
+              id: "m-note",
+              kind: "fact",
+              subject: "CASCADE_NOTES_CANARY_654",
+              text: "CASCADE_NOTES_CANARY_654 secret note",
+              points: [],
+              hits: 0,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              weight: 1,
+              uses: 0,
+            },
+            score: 1,
+          },
+        ],
+      } as unknown as Brain["deps"]["recall"],
+      environment: makeEnv(home, workspace),
+      engine,
+      historyFile: join(dir, "history.json"),
+      canPromptOffMachineConsent: false,
+      emit: (ev) => events.push(ev),
+    });
+
+    // 1. Unconsented cascade escalation fails closed with 0 cloud fetches
+    brain.send("First inspect the project directory and then summarize it step by step.");
+    await brain.whenIdle();
+    expect(cloudPayloads.length).toBe(0);
+    expect(
+      events.some(
+        (e) =>
+          typeof e === "object" &&
+          e !== null &&
+          (e as { type?: string; message?: string }).type === "error" &&
+          /Off-machine inference consent required/i.test(
+            (e as { message?: string }).message ?? "",
+          ),
+      ),
+    ).toBe(true);
+
+    // 2. Consented cascade escalation strips <memories> and [your notes] and updates persona intro
+    brain.send("First inspect the project directory and then summarize it step by step.", {
+      cloudConsent: true,
+    });
+    await brain.whenIdle();
+    expect(cloudPayloads.length).toBe(1);
+    const parsedCloud = JSON.parse(cloudPayloads[0]!) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const userPayload = parsedCloud.messages.find((m) => m.role === "user")?.content ?? "";
+    expect(cloudPayloads[0]).not.toContain("CASCADE_SECRET_PROFILE_CANARY_987");
+    expect(cloudPayloads[0]).not.toContain("CASCADE_NOTES_CANARY_654");
+    expect(userPayload).not.toContain("[your notes]");
+    expect(cloudPayloads[0]).not.toContain("[your notes] (from your own memory");
+    expect(cloudPayloads[0]).not.toContain("open AI model on this computer");
+    expect(cloudPayloads[0]).toContain("opt-in off-machine model (openai on api.openai.com)");
+
+    // 3. Direct daemon.getBrain()?.newConversation() clears daemon.getOffMachineConsentState()
+    const daemonDir = await makeTempDir();
+    const daemon = new AstraDaemon({
+      dataDirOverride: daemonDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes('"stream":false')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return sseJsonResponse({ choices: [{ delta: { content: "[[neutral]] Ok." } }] });
+      },
+    });
+    await daemon.start();
+    try {
+      await daemon.getConfigStore().update({
+        providers: {
+          ...daemon.getConfigStore().value.providers,
+          openai: {
+            enabled: true,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-sync-test-1234567890",
+          },
+        },
+        routing: {
+          ...daemon.getConfigStore().value.routing,
+          bindings: {
+            default: { provider: "openai", modelId: "gpt-4.1" },
+          },
+        },
+      });
+      daemon.syncRoutingAndOfflineFromConfig();
+      await daemon.sendChat({ text: "Hi", cloudConsent: true });
+      expect(daemon.getOffMachineConsentState().consented).toBe(true);
+      expect(daemon.getOffMachineConsentState().consentedTargets.length).toBeGreaterThan(0);
+
+      await daemon.getBrain()?.newConversation();
+      expect(daemon.getOffMachineConsentState().consented).toBe(false);
+      expect(daemon.getOffMachineConsentState().consentedTargets).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

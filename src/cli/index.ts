@@ -10,6 +10,7 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
+import { offMachineConsentKey } from "../core/openaiBackend.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -649,7 +650,8 @@ export async function runCli(
       const taskId = typeof flags["task"] === "string" ? flags["task"] : "default";
       const modelOverride = typeof flags["model"] === "string" ? flags["model"] : undefined;
       const dryRun = flags["dry-run"] === true;
-      let sessionCloudConsent = flags["consent-remote"] === true || flags["yes-remote"] === true;
+      const explicitRemoteFlag = flags["consent-remote"] === true || flags["yes-remote"] === true;
+      const consentedTargets = new Set<string>();
       const messageText = positional.slice(1).join(" ").trim();
       const stdinStream = deps.stdin ?? process.stdin;
       const canPromptConsent =
@@ -663,13 +665,80 @@ export async function runCli(
         throw new Error("Usage: astra run <prompt>");
       }
 
-      const sendWithConsent = async (textToSend: string): Promise<unknown> => {
-        const runOnce = async (consent: boolean): Promise<unknown> => {
+      const promptConfirm = async (
+        question: string,
+        activeRl?: ReturnType<typeof createInterface>,
+      ): Promise<string> => {
+        if (activeRl) {
+          return (await activeRl.question(question)).trim();
+        }
+        const promptRl = createInterface({
+          input: stdinStream,
+          output: process.stdout,
+        });
+        try {
+          return (await promptRl.question(question)).trim();
+        } finally {
+          promptRl.close();
+        }
+      };
+
+      const sendWithConsent = async (
+        textToSend: string,
+        activeRl?: ReturnType<typeof createInterface>,
+      ): Promise<unknown> => {
+        let lastTargetKey = "";
+        const resolveConsent = (
+          state?: {
+            activeTarget?: {
+              provider?: string;
+              scope?: string;
+              host?: string | null;
+              leavesMachine?: boolean;
+            };
+          } | null,
+          forceConsent = false,
+        ): boolean => {
+          const t = state?.activeTarget;
+          if (t?.leavesMachine && t.provider && t.scope) {
+            lastTargetKey = offMachineConsentKey({
+              provider: t.provider,
+              scope: t.scope,
+              host: t.host ?? null,
+            });
+          } else if (t && t.leavesMachine === false) {
+            lastTargetKey = "";
+          }
+          return Boolean(
+            forceConsent ||
+              explicitRemoteFlag ||
+              (lastTargetKey && consentedTargets.has(lastTargetKey)),
+          );
+        };
+
+        const runOnce = async (forceConsent: boolean): Promise<unknown> => {
           const { result } = await withClientOrStandalone(
             deps,
             standalone,
-            (c) =>
-              c.call(
+            async (c) => {
+              let state: {
+                activeTarget?: {
+                  provider?: string;
+                  scope?: string;
+                  host?: string | null;
+                  leavesMachine?: boolean;
+                };
+              } | null = null;
+              try {
+                state = (await c.call("routing.getSessionConsent", {
+                  taskId,
+                  ...(modelOverride ? { modelOverride } : {}),
+                })) as typeof state;
+              } catch {
+                // Minimal mock clients may only implement chat.send.
+              }
+              const consent = resolveConsent(state, forceConsent);
+              return await c.call(
                 "chat.send",
                 {
                   taskId,
@@ -686,9 +755,12 @@ export async function runCli(
                     }
                   }
                 },
-              ),
-            async (d) =>
-              await d.sendChat(
+              );
+            },
+            async (d) => {
+              const state = d.getOffMachineConsentState(taskId, modelOverride);
+              const consent = resolveConsent(state, forceConsent);
+              return await d.sendChat(
                 {
                   taskId,
                   text: textToSend,
@@ -704,38 +776,36 @@ export async function runCli(
                     }
                   }
                 },
-              ),
+              );
+            },
           );
           return result;
         };
 
         try {
-          return await runOnce(sessionCloudConsent);
+          return await runOnce(false);
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
             throw error;
           }
-          const promptRl = createInterface({
-            input: stdinStream,
-            output: process.stdout,
-          });
-          let answer: string;
-          try {
-            answer = (
-              await promptRl.question(
-                `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
-              )
-            ).trim();
-          } finally {
-            promptRl.close();
-          }
+          const answer = await promptConfirm(
+            `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
+            activeRl,
+          );
           if (!/^(?:y|yes)$/i.test(answer)) {
             throw new Error("Off-machine inference aborted: consent not granted.", {
               cause: error,
             });
           }
-          sessionCloudConsent = true;
+          if (lastTargetKey) {
+            consentedTargets.add(lastTargetKey);
+          } else {
+            const match = /for\s+([^\s(]+)\s+\(([^)]+)\)/i.exec(msg);
+            if (match?.[1] && match?.[2]) {
+              consentedTargets.add(`${match[1]}:remote:${match[2]}`);
+            }
+          }
           return await runOnce(true);
         }
       };
@@ -758,11 +828,16 @@ export async function runCli(
       try {
         out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
         for (;;) {
-          const line = (await rl.question("you> ")).trim();
+          let line: string;
+          try {
+            line = (await rl.question("you> ")).trim();
+          } catch {
+            break;
+          }
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
-            sessionCloudConsent = flags["consent-remote"] === true || flags["yes-remote"] === true;
+            consentedTargets.clear();
             await withClientOrStandalone(
               deps,
               standalone,
@@ -776,7 +851,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await sendWithConsent(line);
+          await sendWithConsent(line, rl);
           out.write("\n");
         }
       } finally {

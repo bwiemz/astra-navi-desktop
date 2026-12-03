@@ -139,6 +139,10 @@ export interface BrainDeps {
   semanticResolver?: SemanticResolver;
   /** Whether an interactive UI permission responder is attached for off-machine consent prompts. */
   canPromptOffMachineConsent?: boolean;
+  /** Called whenever Brain grants per-session off-machine consent for a target key. */
+  onOffMachineConsentGranted?: (targetKey: string) => void;
+  /** Called whenever Brain clears per-session off-machine consent (e.g. clear/newConversation). */
+  onOffMachineConsentCleared?: () => void;
   /** Optional exclusion policy enforced before off-machine requests & tool steps. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforced before off-machine requests & tool steps. */
@@ -629,7 +633,9 @@ export class Brain {
 
   grantOffMachineConsent(targetKey: string): void {
     const clean = targetKey.trim();
-    if (clean) this.offMachineConsentedTargets.add(clean);
+    if (!clean) return;
+    this.offMachineConsentedTargets.add(clean);
+    this.deps.onOffMachineConsentGranted?.(clean);
   }
 
   hasOffMachineConsent(targetKey: string): boolean {
@@ -638,6 +644,7 @@ export class Brain {
 
   clearOffMachineConsent(): void {
     this.offMachineConsentedTargets.clear();
+    this.deps.onOffMachineConsentCleared?.();
   }
 
   /** Returns false when the message was not taken (too many from other devices are already waiting). */
@@ -754,6 +761,7 @@ export class Brain {
     this.turnsSinceTool = 99;
     this.allowedForChat.clear();
     this.offMachineConsentedTargets.clear();
+    this.deps.onOffMachineConsentCleared?.();
     this.knownAddresses.clear();
     this.notesGiven.clear();
     this.toolsOfLate.length = 0;
@@ -1362,20 +1370,31 @@ export class Brain {
         }
       };
 
-      if (activeLocality?.leavesMachine && !turnDryRun) {
-        const consentKey = offMachineConsentKey(activeLocality);
+      const turnConsentedTargets = new Set<string>();
+      const ensureOffMachineConsent = async (loc: {
+        provider: string;
+        scope: InferenceScope;
+        host?: string | null;
+        label?: string;
+      }): Promise<void> => {
+        if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
+        const consentKey = offMachineConsentKey(loc);
         if (message.cloudConsent === true) {
-          this.offMachineConsentedTargets.add(consentKey);
+          this.grantOffMachineConsent(consentKey);
+          turnConsentedTargets.add(consentKey);
         }
-        if (!this.offMachineConsentedTargets.has(consentKey)) {
+        if (
+          !this.offMachineConsentedTargets.has(consentKey) &&
+          !turnConsentedTargets.has(consentKey)
+        ) {
           if (this.turnAway || deps.canPromptOffMachineConsent === false) {
             throw new Error(
-              `Off-machine inference consent required for ${activeLocality.provider} (${activeLocality.host ?? activeLocality.scope}).`,
+              `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}).`,
             );
           }
           const decision = await this.askUserDecision({
             title: "Send prompt to off-machine model?",
-            detail: activeLocality.label,
+            detail: loc.label ?? `${loc.provider} (${loc.host ?? loc.scope})`,
             note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
             sensitive: false,
             rememberable: true,
@@ -1383,13 +1402,18 @@ export class Brain {
           });
           if (decision === "deny") {
             throw new Error(
-              `Off-machine inference denied for ${activeLocality.provider} (${activeLocality.host ?? activeLocality.scope}).`,
+              `Off-machine inference denied for ${loc.provider} (${loc.host ?? loc.scope}).`,
             );
           }
           if (decision === "allow-session") {
-            this.offMachineConsentedTargets.add(consentKey);
+            this.grantOffMachineConsent(consentKey);
           }
+          turnConsentedTargets.add(consentKey);
         }
+      };
+
+      if (activeLocality?.leavesMachine && !turnDryRun) {
+        await ensureOffMachineConsent(activeLocality);
         await assertOffMachineStepAllowed({
           provider: toProviderKind(activeLocality.provider),
           locality: activeLocality.scope,
@@ -1560,6 +1584,25 @@ export class Brain {
         const targetLocality = ctx.locality ?? activeLocality?.scope ?? "local-gguf";
         const targetProvider =
           ctx.provider ?? toProviderKind(activeLocality?.provider);
+        if (
+          targetLocality !== "local-gguf" &&
+          targetLocality !== "local-loopback" &&
+          !turnDryRun
+        ) {
+          const sameAsInitialTarget = Boolean(
+            activeLocality?.leavesMachine &&
+              toProviderKind(activeLocality.provider) === targetProvider &&
+              activeLocality.scope === targetLocality &&
+              (ctx.host === undefined || ctx.host === activeLocality.host),
+          );
+          if (!sameAsInitialTarget) {
+            await ensureOffMachineConsent({
+              provider: targetProvider ?? ctx.provider ?? "remote",
+              scope: targetLocality,
+              host: ctx.host ?? null,
+            });
+          }
+        }
         await assertOffMachineStepAllowed(
           { provider: targetProvider, locality: targetLocality },
           [ctx.systemPrompt, ctx.messages],
@@ -1569,8 +1612,16 @@ export class Brain {
         }
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
+        const effectiveSystem = !activeLocality?.leavesMachine
+          ? this.instructions({
+              provider: targetProvider ?? "remote",
+              scope: targetLocality,
+              host: ctx.host ?? null,
+              leavesMachine: true,
+            })
+          : ctx.systemPrompt;
         return {
-          systemPrompt: scrub(ctx.systemPrompt),
+          systemPrompt: scrub(effectiveSystem),
           scrubText: scrub,
         };
       };

@@ -691,13 +691,33 @@ export class AstraDaemon {
     this.brain?.clearOffMachineConsent();
   }
 
-  getOffMachineConsentState(taskId?: string): {
+  getOffMachineConsentState(taskId?: string, modelOverride?: string): {
     activeTarget: EffectiveInferenceLocality;
     consentRequired: boolean;
     consented: boolean;
     consentedTargets: string[];
   } {
-    const activeTarget = this.getEffectiveInferenceLocality(taskId);
+    let activeTarget: EffectiveInferenceLocality;
+    const trimmedOverride = modelOverride?.trim();
+    if (trimmedOverride) {
+      const colon = trimmedOverride.indexOf(":");
+      const providerRaw = colon > 0 ? trimmedOverride.slice(0, colon).trim() : "";
+      const modelId = colon > 0 ? trimmedOverride.slice(colon + 1).trim() : "";
+      if (isValidProviderKind(providerRaw) && modelId) {
+        activeTarget = describeEffectiveInferenceLocality({
+          inference: this.config.value.inference,
+          binding: {
+            provider: providerRaw,
+            modelId,
+          },
+          providers: this.config.value.providers,
+        });
+      } else {
+        activeTarget = this.getEffectiveInferenceLocality(taskId);
+      }
+    } else {
+      activeTarget = this.getEffectiveInferenceLocality(taskId);
+    }
     const key = offMachineConsentKey(activeTarget);
     const consented =
       !activeTarget.leavesMachine ||
@@ -1149,6 +1169,12 @@ export class AstraDaemon {
       compiledSkills: this.compiledSkills ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
+      onOffMachineConsentGranted: (targetKey) => {
+        this.offMachineConsentedTargets.add(targetKey);
+      },
+      onOffMachineConsentCleared: () => {
+        this.offMachineConsentedTargets.clear();
+      },
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
       offlineCoordinator: this.offlineCoordinator ?? undefined,
@@ -2036,7 +2062,11 @@ export class AstraDaemon {
       },
       "routing.getSessionConsent": (params) => {
         const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() || undefined : undefined;
-        return this.getOffMachineConsentState(taskId);
+        const modelOverride =
+          typeof params["modelOverride"] === "string"
+            ? params["modelOverride"].trim() || undefined
+            : undefined;
+        return this.getOffMachineConsentState(taskId, modelOverride);
       },
       "routing.grantSessionConsent": (params) => {
         const targetKey = typeof params["targetKey"] === "string" ? params["targetKey"] : undefined;

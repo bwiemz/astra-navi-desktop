@@ -76,6 +76,20 @@ export interface ModelRouterOptions {
   fetchImpl?: typeof fetch;
 }
 
+export function stripMemoriesForCloud(systemPrompt: string): string {
+  return systemPrompt.replace(
+    /<memories>[\s\S]*?<\/memories>/gi,
+    "<memories>\n(excluded — off-machine model)\n</memories>",
+  );
+}
+
+export function stripNotesForCloud(promptText: string): string {
+  return promptText.replace(
+    /\n*\[your notes\](?:\s*\(from your own memory;[^)]*\))?[\s\S]*?(?=\n+\[form\]|$)/gi,
+    "",
+  );
+}
+
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
   private readonly escalateSessionFactory?: (input: {
@@ -157,8 +171,9 @@ class CascadeAwareSession implements ChatSessionLike {
       if (!target.leavesMachine) {
         target.session.setChatHistory(history.slice(0, -1));
       }
+      const safeText = target.leavesMachine ? stripNotesForCloud(text) : text;
       const rawStitchedPrompt = buildStitchPrompt(
-        text,
+        safeText,
         primaryReply,
         toolResults,
         this.userAddress?.(),
@@ -652,7 +667,7 @@ export class ModelRouter {
             taskId: options.taskId,
             modelId: escTarget.modelId,
             systemPrompt: leavesMachine
-              ? scrubTextForCloud(options.systemPrompt)
+              ? scrubTextForCloud(stripMemoriesForCloud(options.systemPrompt))
               : options.systemPrompt,
             dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
           }),
