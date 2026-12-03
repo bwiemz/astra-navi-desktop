@@ -672,8 +672,42 @@ export interface BeforeModelStepContext {
   kind: "prompt" | "decide";
   provider?: "openai" | "anthropic" | "gemini" | "mlx" | "local-llama";
   locality?: InferenceScope;
+  host?: string | null;
   systemPrompt: string;
   messages: unknown[];
+}
+
+export function scrubJsonValueStrings(
+  value: unknown,
+  scrub: (text: string) => string,
+  depth = 0,
+): unknown {
+  if (depth > 20 || value === null || value === undefined) return value;
+  if (typeof value === "string") return scrub(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubJsonValueStrings(item, scrub, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubJsonValueStrings(v, scrub, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function scrubSerializedJsonArguments(
+  rawArgs: string,
+  scrub: (text: string) => string,
+): string {
+  if (!rawArgs) return rawArgs;
+  try {
+    const parsed = JSON.parse(rawArgs) as unknown;
+    return JSON.stringify(scrubJsonValueStrings(parsed, scrub));
+  } catch {
+    return scrub(rawArgs);
+  }
 }
 
 export interface BeforeModelStepResult {
@@ -935,6 +969,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         kind: "decide",
         provider: "openai",
         locality: this.locality.scope,
+        host: this.locality.host,
         systemPrompt: basePayload.messages[0]?.content ?? "",
         messages: basePayload.messages,
       });
@@ -1032,6 +1067,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             kind: "prompt",
             provider: "openai",
             locality: this.locality.scope,
+            host: this.locality.host,
             systemPrompt: currentSystem,
             messages: wire,
           });
@@ -1046,6 +1082,16 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             for (const msg of wire) {
               if (typeof msg.content === "string") {
                 msg.content = hookRes.scrubText(msg.content);
+              }
+              if (Array.isArray(msg.tool_calls)) {
+                for (const tc of msg.tool_calls) {
+                  if (typeof tc.function?.arguments === "string") {
+                    tc.function.arguments = scrubSerializedJsonArguments(
+                      tc.function.arguments,
+                      hookRes.scrubText,
+                    );
+                  }
+                }
               }
             }
           }

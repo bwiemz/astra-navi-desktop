@@ -1,7 +1,9 @@
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   buildOpenAiToolNameMap,
+  classifyInferenceEndpoint,
   parseClaimDecisionScore,
+  scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
@@ -166,6 +168,7 @@ class GeminiChatSession implements ChatSessionLike {
           kind: "prompt",
           provider: "gemini",
           locality: this.adapter.locality,
+          host: this.adapter.host,
           systemPrompt: effectiveSystem,
           messages: contents,
         });
@@ -180,11 +183,17 @@ class GeminiChatSession implements ChatSessionLike {
               if (typeof part.text === "string") {
                 part.text = scrub(part.text);
               }
+              if (part.functionCall?.args && typeof part.functionCall.args === "object") {
+                part.functionCall.args = scrubJsonValueStrings(
+                  part.functionCall.args,
+                  scrub,
+                ) as Record<string, unknown>;
+              }
               if (part.functionResponse?.response) {
-                const resp = part.functionResponse.response;
-                if (typeof resp["result"] === "string") {
-                  resp["result"] = scrub(resp["result"]);
-                }
+                part.functionResponse.response = scrubJsonValueStrings(
+                  part.functionResponse.response,
+                  scrub,
+                ) as Record<string, unknown>;
               }
             }
           }
@@ -282,6 +291,7 @@ class GeminiChatSession implements ChatSessionLike {
         kind: "decide",
         provider: "gemini",
         locality: this.adapter.locality,
+        host: this.adapter.host,
         systemPrompt: decideSystem,
         messages: decideContents,
       });
@@ -323,6 +333,7 @@ class GeminiChatSession implements ChatSessionLike {
 export class GeminiAdapter implements ProviderAdapter {
   readonly id = "gemini" as const;
   readonly locality: ProviderLocality;
+  readonly host: string | null;
   private readonly apiKey: string;
   private readonly defaultModel: string;
   private readonly baseUrl: string;
@@ -335,6 +346,14 @@ export class GeminiAdapter implements ProviderAdapter {
     );
     this.baseUrl = validated.baseUrl;
     this.locality = validated.locality;
+    const checked = classifyInferenceEndpoint(this.baseUrl);
+    this.host = checked.ok ? checked.host : (() => {
+      try {
+        return new URL(this.baseUrl).host || null;
+      } catch {
+        return null;
+      }
+    })();
     this.apiKey = options.apiKey?.trim() ?? "";
     this.defaultModel = options.model?.trim() || "gemini-2.5-flash";
     this.fetchImpl = options.fetchImpl ?? fetch;

@@ -1,7 +1,9 @@
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   buildOpenAiToolNameMap,
+  classifyInferenceEndpoint,
   parseClaimDecisionScore,
+  scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
@@ -175,6 +177,7 @@ class AnthropicChatSession implements ChatSessionLike {
           kind: "prompt",
           provider: "anthropic",
           locality: this.adapter.locality,
+          host: this.adapter.host,
           systemPrompt: effectiveSystem,
           messages: wire,
         });
@@ -191,6 +194,9 @@ class AnthropicChatSession implements ChatSessionLike {
               for (const block of msg.content) {
                 if (typeof block.text === "string") block.text = scrub(block.text);
                 if (typeof block.content === "string") block.content = scrub(block.content);
+                if (block.input && typeof block.input === "object") {
+                  block.input = scrubJsonValueStrings(block.input, scrub) as Record<string, unknown>;
+                }
               }
             }
           }
@@ -292,6 +298,7 @@ class AnthropicChatSession implements ChatSessionLike {
         kind: "decide",
         provider: "anthropic",
         locality: this.adapter.locality,
+        host: this.adapter.host,
         systemPrompt: decideSystem,
         messages: decideMessages,
       });
@@ -331,6 +338,7 @@ class AnthropicChatSession implements ChatSessionLike {
 export class AnthropicAdapter implements ProviderAdapter {
   readonly id = "anthropic" as const;
   readonly locality: ProviderLocality;
+  readonly host: string | null;
   private readonly apiKey: string;
   private readonly defaultModel: string;
   private readonly baseUrl: string;
@@ -343,6 +351,14 @@ export class AnthropicAdapter implements ProviderAdapter {
     );
     this.baseUrl = validated.baseUrl;
     this.locality = validated.locality;
+    const checked = classifyInferenceEndpoint(this.baseUrl);
+    this.host = checked.ok ? checked.host : (() => {
+      try {
+        return new URL(this.baseUrl).host || null;
+      } catch {
+        return null;
+      }
+    })();
     this.apiKey = options.apiKey?.trim() ?? "";
     this.defaultModel = options.model?.trim() || "claude-sonnet-4-5";
     this.fetchImpl = options.fetchImpl ?? fetch;

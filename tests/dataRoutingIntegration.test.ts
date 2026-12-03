@@ -15,6 +15,7 @@ import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import { AnthropicAdapter } from "../src/core/providers/anthropic.ts";
 import { GeminiAdapter } from "../src/core/providers/gemini.ts";
@@ -595,5 +596,217 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     } finally {
       await daemon.stop();
     }
+  });
+
+  it("scrubs tool-call arguments and nested JSON across OpenAI, Anthropic, and Gemini sessions via beforeModelStep.scrubText", async () => {
+    const secret = "sk-ant-api03-SECRETTOOLARGKEY1234567890";
+    const winPath = "C:\\Users\\Alice\\notes.txt";
+    const home = "/home/alice";
+    const scrub = (t: string): string => scrubTextForCloud(t, new Map(), home, "alice");
+    const sawHosts: Array<string | null | undefined> = [];
+
+    // 1. OpenAI
+    const openAiBodies: string[] = [];
+    let openAiStep = 0;
+    const openai = new OpenAiAdapter({
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4.1",
+      apiKey: "sk-test-openai-key-1234567890",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        openAiBodies.push(body);
+        openAiStep += 1;
+        if (openAiStep === 1) {
+          return sseJsonResponse({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_1",
+                      function: {
+                        name: "echo_tool",
+                        arguments: JSON.stringify({
+                          query: secret,
+                          path: winPath,
+                          count: 3,
+                          flag: true,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        return sseJsonResponse({ choices: [{ delta: { content: "Done." } }] });
+      },
+    });
+    const oaSession = openai.createSession({
+      taskId: "t-oa-args",
+      modelId: "gpt-4.1",
+      systemPrompt: "Sys",
+      dataClassification: "workspace",
+    });
+    const oaReply = await oaSession.prompt("Run echo", {
+      functions: {
+        echo_tool: defineChatSessionFunction({
+          description: "Echo",
+          params: { type: "object", properties: { query: { type: "string" } } },
+          handler: async () => `read ${home}/notes.txt`,
+        }),
+      },
+      beforeModelStep: async (ctx) => {
+        sawHosts.push(ctx.host);
+        return { scrubText: scrub };
+      },
+    });
+    expect(oaReply).toBe("Done.");
+    expect(openAiBodies.length).toBe(2);
+    expect(openAiBodies[1]).not.toContain(secret);
+    expect(openAiBodies[1]).not.toContain("C:\\\\Users\\\\Alice");
+    expect(openAiBodies[1]).not.toContain(home);
+    const oaParsed = JSON.parse(openAiBodies[1]!) as {
+      messages: Array<{ role: string; tool_calls?: Array<{ function: { arguments: string } }> }>;
+    };
+    const oaToolMsg = oaParsed.messages.find((m) => m.role === "assistant" && m.tool_calls?.length);
+    const oaArgsParsed = JSON.parse(oaToolMsg!.tool_calls![0]!.function.arguments) as Record<string, unknown>;
+    expect(oaArgsParsed["count"]).toBe(3);
+    expect(oaArgsParsed["flag"]).toBe(true);
+    expect(oaArgsParsed["query"]).toBe("[hidden]");
+
+    // 2. Anthropic
+    const anthropicBodies: string[] = [];
+    let anthropicStep = 0;
+    const anthropic = new AnthropicAdapter({
+      apiKey: "sk-ant-test-key-1234567890",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        anthropicBodies.push(body);
+        anthropicStep += 1;
+        if (anthropicStep === 1) {
+          return new Response(
+            JSON.stringify({
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_1",
+                  name: "echo_tool",
+                  input: { nested: { token: secret, items: [`${home}/secret.txt`, 42] } },
+                },
+              ],
+              usage: { input_tokens: 10, output_tokens: 5 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Done." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const antSession = anthropic.createSession({
+      taskId: "t-ant-args",
+      modelId: "claude-sonnet-4-5",
+      systemPrompt: "Sys",
+      dataClassification: "workspace",
+    });
+    const antReply = await antSession.prompt("Run echo", {
+      functions: {
+        echo_tool: defineChatSessionFunction({
+          description: "Echo",
+          params: { type: "object", properties: {} },
+          handler: async () => "ok",
+        }),
+      },
+      beforeModelStep: async (ctx) => {
+        sawHosts.push(ctx.host);
+        return { scrubText: scrub };
+      },
+    });
+    expect(antReply).toBe("Done.");
+    expect(anthropicBodies.length).toBe(2);
+    expect(anthropicBodies[1]).not.toContain(secret);
+    expect(anthropicBodies[1]).not.toContain(home);
+    expect(anthropicBodies[1]).toContain("42");
+
+    // 3. Gemini
+    const geminiBodies: string[] = [];
+    let geminiStep = 0;
+    const gemini = new GeminiAdapter({
+      apiKey: "AIzaSyTestKey1234567890abcdef",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        geminiBodies.push(body);
+        geminiStep += 1;
+        if (geminiStep === 1) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        functionCall: {
+                          name: "echo_tool",
+                          args: { nested: { token: secret, paths: [`${home}/x.txt`] }, ok: false },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "Done." }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const gemSession = gemini.createSession({
+      taskId: "t-gem-args",
+      modelId: "gemini-2.5-flash",
+      systemPrompt: "Sys",
+      dataClassification: "workspace",
+    });
+    const gemReply = await gemSession.prompt("Run echo", {
+      functions: {
+        echo_tool: defineChatSessionFunction({
+          description: "Echo",
+          params: { type: "object", properties: {} },
+          handler: async () => "ok",
+        }),
+      },
+      beforeModelStep: async (ctx) => {
+        sawHosts.push(ctx.host);
+        return { scrubText: scrub };
+      },
+    });
+    expect(gemReply).toBe("Done.");
+    expect(geminiBodies.length).toBe(2);
+    expect(geminiBodies[1]).not.toContain(secret);
+    expect(geminiBodies[1]).not.toContain(home);
+    expect(geminiBodies[1]).toContain('"ok":false');
+    expect(sawHosts).toEqual([
+      "api.openai.com",
+      "api.openai.com",
+      "api.anthropic.com",
+      "api.anthropic.com",
+      "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
+    ]);
   });
 });
