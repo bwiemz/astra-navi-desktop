@@ -424,4 +424,70 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect(policy.isMemoryExcluded({ sourceUri: "//chase.com:99999/accounts" })).toBe(true);
     expect(policy.isMemoryExcluded({ sourceUri: "// TODO: fix" })).toBe(false);
   });
+
+  it("preserves multi-word braced ${env:...} paths in extractMemoryPathRefs and classifies protocol-relative userinfo URLs accurately", async () => {
+    const root = await makeTempDir("astra-excl-i7-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({ home, workspace: home, paths: ["~/finance/**"] });
+
+    // 1. Multi-word ${env:...} paths are extracted intact without truncating at `${env:...}` braces,
+    //    while delimiters and braces later on the line still bound the span properly.
+    const operaPath = "${env:APPDATA}\\Opera Software\\Opera Stable\\Login Data";
+    const startupPath = "${env:USERPROFILE}\\Start Menu\\Programs\\Startup\\evil.bat";
+
+    const operaRefs = extractMemoryPathRefs({
+      sourceExcerpt: `Check "${operaPath}", {trailing}`,
+    });
+    expect(operaRefs.some((r) => !r.isUrlField && r.ref === operaPath)).toBe(true);
+    expect(operaRefs.every((r) => !r.ref.includes("trailing"))).toBe(true);
+
+    const startupRefs = extractMemoryPathRefs({
+      sourceExcerpt: `Run (${startupPath}); next {extra}`,
+    });
+    expect(startupRefs.some((r) => !r.isUrlField && r.ref === startupPath)).toBe(true);
+    expect(startupRefs.every((r) => !r.ref.includes("extra"))).toBe(true);
+
+    expect(isSensitivePath(operaPath)).toBe(true);
+    expect(isSensitivePath(startupPath)).toBe(true);
+
+    const benignEnvPath = "${env:LOCALAPPDATA}\\MyApp\\README.md";
+    expect(isSensitivePath(benignEnvPath)).toBe(false);
+    expect(policy.isMemoryExcluded({ sourceExcerpt: `See ${benignEnvPath}` })).toBe(false);
+
+    // 2. Protocol-relative URLs with userinfo (`//user@host/...`, `//user:pass@host/...`)
+    for (const url of [
+      "//user@chase.com/accounts",
+      "//user:pass@chase.com/accounts",
+      "//user@chase.com%2faccounts",
+      "//user:pass@chase.com%2faccounts",
+    ]) {
+      expect(isBankingUrl(url), url).toBe(true);
+      expect(policy.isExcluded({ url }), url).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceUri: url }), `sourceUri:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [`uri:${url}`] }), `tagUri:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [url] }), `tag:${url}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceExcerpt: `Visit ${url}` }), `excerpt:${url}`).toBe(true);
+    }
+
+    const userinfoRefs = extractMemoryPathRefs({
+      tags: ["uri://user@chase.com/accounts"],
+      sourceExcerpt: "Visit //user@chase.com/accounts",
+    });
+    expect(userinfoRefs.some((r) => r.isUrlField && r.ref === "//user@chase.com/accounts")).toBe(true);
+    expect(userinfoRefs.some((r) => !r.isUrlField && r.ref.includes("chase.com"))).toBe(false);
+
+    // Benign negative controls & malformed %ZZ remain unblocked and do not throw
+    for (const benign of [
+      "// TODO: fix",
+      "/var/www/README.md",
+      "//example.com:99999/docs",
+      "//user@example.com:99999/docs",
+      "docs.astranavi.local",
+      "%ZZ",
+      "//%ZZ/foo",
+    ]) {
+      expect(policy.isMemoryExcluded({ sourceUri: benign }), `benign:${benign}`).toBe(false);
+    }
+  });
 });

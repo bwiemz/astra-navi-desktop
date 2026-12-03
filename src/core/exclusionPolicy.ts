@@ -483,7 +483,7 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
 }
 
 const PROTOCOL_RELATIVE_URL_RE =
-  /^\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
+  /^\/\/(?:[^\s/@?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
 
 const WINDOWS_ENV_PATH_PREFIX_RE =
   /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]/i;
@@ -751,7 +751,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: true,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)/gi,
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/@?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#][^\s"'`()<>[\]{},;]*)?)/gi,
           isUrl: true,
         },
         {
@@ -846,7 +846,8 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
             }
           }
         }
-        HARD_STOP_RE.lastIndex = m.start;
+        const envPrefixMatch = /^\$\{env:[A-Za-z0-9_]+\}/i.exec(line.slice(m.start));
+        HARD_STOP_RE.lastIndex = m.start + (envPrefixMatch ? envPrefixMatch[0].length : 0);
         const stopMatch = HARD_STOP_RE.exec(line);
         if (stopMatch && stopMatch.index < boundEnd) {
           boundEnd = stopMatch.index;
@@ -903,7 +904,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       }
       if (lower.startsWith("uri:")) {
         const payload = tag.slice(4).trim();
-        if (/^https?:\/\//i.test(payload)) {
+        if (/^https?:\/\//i.test(payload) || PROTOCOL_RELATIVE_URL_RE.test(payload)) {
           add(payload, true);
         } else {
           addPathVariant(payload);

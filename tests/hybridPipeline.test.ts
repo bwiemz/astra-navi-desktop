@@ -1473,4 +1473,153 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
     expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_DOC");
   });
+
+  it("blocks multi-word braced ${env:...} paths and userinfo protocol-relative banking URLs across all HybridPipeline surfaces while allowing benign controls", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(vaultRoot, { recursive: true });
+
+    const operaPath = "${env:APPDATA}\\Opera Software\\Opera Stable\\Login Data";
+    const startupPath = "${env:USERPROFILE}\\Start Menu\\Programs\\Startup\\evil.bat";
+    const benignEnvPath = "${env:LOCALAPPDATA}\\MyApp\\README.md";
+
+    await writeFile(join(vaultRoot, "opera.md"), `Path: ${operaPath}\nTOK_OPERA\n`, "utf8");
+    await writeFile(join(vaultRoot, "startup.md"), `Path: ${startupPath}\nTOK_STARTUP\n`, "utf8");
+    await writeFile(
+      join(vaultRoot, "userinfo-bank.md"),
+      "Visit //user@chase.com%2faccounts\nTOK_USERINFO_BANK\n",
+      "utf8",
+    );
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      `# Benign\n// TODO: fix\nSee ${benignEnvPath}, /var/www/README.md, //user@example.com:99999/docs, docs.astranavi.local\nTOK_BENIGN_I7\n`,
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    const stats = await vaultRag.reindex();
+    expect(stats.filesIndexed).toBe(4);
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i7 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i7-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    // 1. useVault blocks Opera, Startup, and userinfo banking URL
+    expect((await pipe.run({ taskId: "v-opera", query: "TOK_OPERA", useVault: true })).usedCloud).toBe(false);
+    expect((await pipe.run({ taskId: "v-startup", query: "TOK_STARTUP", useVault: true })).usedCloud).toBe(false);
+    expect(
+      (await pipe.run({ taskId: "v-userinfo", query: "TOK_USERINFO_BANK", useVault: true })).usedCloud,
+    ).toBe(false);
+
+    // 2. useScreen blocks multi-word ${env:...} and userinfo protocol-relative banking URLs
+    const mkScreen = (screen: { url?: string; text: string }) =>
+      new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => screen,
+        home: dir,
+      });
+
+    for (const [label, screen] of [
+      ["s-opera", { text: `Inspect ${operaPath}` }],
+      ["s-startup", { text: `Inspect ${startupPath}` }],
+      ["s-userinfo-url", { url: "//user@chase.com%2faccounts", text: "account summary" }],
+      ["s-userinfo-text", { text: "Visit //user:pass@chase.com/accounts now" }],
+    ] as const) {
+      const res = await mkScreen(screen).run({ taskId: label, query: "summarize", useScreen: true });
+      expect(res.usedCloud, label).toBe(false);
+    }
+
+    // 3. useRecall blocks multi-word ${env:...} and userinfo protocol-relative tags/excerpts
+    const db = new HerStore(join(dir, "recall-i7.db"));
+    const mem = new MemoryStore(join(dir, "recall-i7.json"), db);
+    await mem.load();
+    await mem.save({ kind: "fact", text: `REC_OPERA ${operaPath}`, provenanceClass: "owner_direct" });
+    await mem.save({ kind: "fact", text: `REC_STARTUP ${startupPath}`, provenanceClass: "owner_direct" });
+    await mem.save({
+      kind: "fact",
+      text: "REC_USERINFO account notes",
+      tags: ["uri://user@chase.com%2faccounts"],
+      provenanceClass: "owner_direct",
+    });
+
+    const recallPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem, offlineEmbedder, db),
+      home: dir,
+    });
+    expect((await recallPipe.run({ taskId: "r-opera", query: "REC_OPERA", useRecall: true })).usedCloud).toBe(false);
+    expect((await recallPipe.run({ taskId: "r-startup", query: "REC_STARTUP", useRecall: true })).usedCloud).toBe(false);
+    expect((await recallPipe.run({ taskId: "r-userinfo", query: "REC_USERINFO", useRecall: true })).usedCloud).toBe(
+      false,
+    );
+    db.close();
+
+    // 4. req.items blocks multi-word ${env:...} and userinfo banking URLs
+    const itemCases: ReadonlyArray<readonly [string, HybridContextItem]> = [
+      ["it-opera-text", { id: "1", sourceKind: "document", text: `Check ${operaPath}` }],
+      ["it-startup-text", { id: "2", sourceKind: "document", text: `Check ${startupPath}` }],
+      ["it-userinfo-url", { id: "3", sourceKind: "document", urls: ["//user@chase.com%2faccounts"], text: "notes" }],
+      ["it-userinfo-text", { id: "4", sourceKind: "document", text: "Visit //user@chase.com/accounts" }],
+    ];
+    for (const [label, item] of itemCases) {
+      const res = await pipe.run({ taskId: label, query: "summarize", items: [item] });
+      expect(res.usedCloud, label).toBe(false);
+    }
+
+    expect(cloudCalls).toBe(0);
+
+    // 5. Benign negative controls route cleanly to cloud
+    const rBenign = await pipe.run({ taskId: "v-benign-i7", query: "TOK_BENIGN_I7", useVault: true });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
+    expect(cloudPayloads[0]).toContain("TOK_BENIGN_I7");
+  });
 });
