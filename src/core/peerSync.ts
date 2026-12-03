@@ -389,7 +389,14 @@ export class PeerStateSyncEngine {
   }
 
   /** Handles HTTP LAN peer sync endpoints (`/sync/state`, `/sync/merge`). */
-  async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    hooks?: {
+      beforeExport?: () => Promise<void> | void;
+      onMerged?: (applied: number) => Promise<void> | void;
+    },
+  ): Promise<void> {
     const sendJson = (status: number, body: unknown): void => {
       const payload = JSON.stringify(body);
       res.writeHead(status, {
@@ -400,6 +407,7 @@ export class PeerStateSyncEngine {
     };
 
     if (req.method === "GET" && req.url === "/sync/state") {
+      await hooks?.beforeExport?.();
       sendJson(200, { ok: true, nodeId: this.nodeId, envelope: this.exportEncryptedEnvelope() });
       return;
     }
@@ -429,6 +437,8 @@ export class PeerStateSyncEngine {
           sendJson(403, { ok: false, reason: imported.reason ?? "Rejected sync envelope." });
           return;
         }
+        await hooks?.beforeExport?.();
+        await hooks?.onMerged?.(imported.applied);
         sendJson(200, {
           ok: true,
           nodeId: this.nodeId,

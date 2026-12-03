@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore, type ProvenanceClass } from "../src/core/memory.ts";
@@ -841,4 +844,313 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       storeB.close();
     }
   });
+
+  it("seals sync-identity.enc via EncryptedStore, migrates legacy JSON, rotates keys, and scrubs credential tokens", async () => {
+    const dir = await makeTempDir("astra-sync-enc-");
+    const enc = new EncryptedStore({ dataDir: dir, passphrase: "sync-enc-passphrase" });
+
+    // Seed legacy plaintext sync-identity.json and verify automatic encrypted migration + deletion.
+    const legacy = loadOrCreateUserSyncIdentity("legacy-node", dir);
+    expect(existsSync(join(dir, "sync-identity.json"))).toBe(true);
+
+    const migrated = loadOrCreateUserSyncIdentity("legacy-node", dir, enc);
+    expect(migrated.rootKeyHex).toBe(legacy.rootKeyHex);
+    expect(migrated.ed25519PrivateKeyPem).toBe(legacy.ed25519PrivateKeyPem);
+    expect(existsSync(join(dir, "sync-identity.json"))).toBe(false);
+    expect(existsSync(join(dir, "sync-identity.enc"))).toBe(true);
+
+    const rawEnc = await readFile(join(dir, "sync-identity.enc"), "utf8");
+    expect(rawEnc).not.toContain(legacy.rootKeyHex);
+    expect(rawEnc).not.toContain("PRIVATE KEY");
+
+    // Re-sealing via EncryptedStore.rotateKey() preserves sync-identity.enc readability under new passphrase.
+    await enc.rotateKey("sync-enc-passphrase-rotated");
+    const encRotated = new EncryptedStore({ dataDir: dir, passphrase: "sync-enc-passphrase-rotated" });
+    const reloaded = loadOrCreateUserSyncIdentity("legacy-node", dir, encRotated);
+    expect(reloaded.rootKeyHex).toBe(legacy.rootKeyHex);
+
+    // MemorySyncBridge.scrubField scrubs credential tokens (AIza / AKIA / sk-) via scrubCredentialTokens too.
+    const store = new HerStore(join(dir, "her.db"), { encryptedStore: encRotated });
+    const mem = new MemoryStore(join(dir, "memory.json"), store, { encryptedStore: encRotated });
+    await mem.load();
+    await mem.save({
+      kind: "fact",
+      text: "Use token AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGew12 for staging map lookup",
+      provenanceClass: "owner_direct",
+    });
+    const kp = generatePeerKeypair("legacy-node");
+    const engine = new PeerStateSyncEngine({
+      nodeId: "legacy-node",
+      sharedSecret: Buffer.from(reloaded.rootKeyHex, "hex"),
+      privateKeyPem: kp.privateKeyPem,
+      publicKeyPem: kp.publicKeyPem,
+    });
+    const bridge = new MemorySyncBridge({
+      dataDir: dir,
+      store,
+      memoryStore: mem,
+      syncEngine: engine,
+      encryptedStore: encRotated,
+    });
+    await bridge.pushLocalChanges();
+    const rec = engine.allRecords(false)[0];
+    expect(JSON.stringify(rec?.value ?? {})).not.toContain("AIzaSyDaGmWKa4JsXZ");
+    store.close();
+  });
+
+  it("lazily wires sync & hybrid pipeline in AstraDaemon with opt-in /sync listener, offline replay, and CLI", async () => {
+    const dirA = await makeTempDir("astra-daemon-sync-a-");
+    const dirB = await makeTempDir("astra-daemon-sync-b-");
+    const cfgA = new ConfigStore(join(dirA, "config.json"));
+    const cfgB = new ConfigStore(join(dirB, "config.json"));
+    await cfgA.load();
+    await cfgB.load();
+
+    const cloudPayloads: string[] = [];
+    const daemonA = new AstraDaemon({
+      dataDirOverride: dirA,
+      workspaceDirOverride: dirA,
+      config: cfgA,
+      encryptionPassphrase: "daemon-sync-pass-a",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      syncNodeId: "daemon-node-a",
+      fetchImpl: async (_url, init) => {
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "Cloud hybrid synthesis complete" } }],
+            usage: { prompt_tokens: 12, completion_tokens: 8 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      networkInterfaces: () => ({
+        eth0: [
+          {
+            family: "IPv4",
+            internal: false,
+            address: "192.168.1.10",
+            netmask: "255.255.255.0",
+            mac: "00:00:00:00:00:01",
+            cidr: "192.168.1.10/24",
+          },
+        ],
+      }),
+    });
+    const daemonB = new AstraDaemon({
+      dataDirOverride: dirB,
+      workspaceDirOverride: dirB,
+      config: cfgB,
+      encryptionPassphrase: "daemon-sync-pass-b",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      syncNodeId: "daemon-node-b",
+      networkInterfaces: () => ({
+        eth0: [
+          {
+            family: "IPv4",
+            internal: false,
+            address: "192.168.1.11",
+            netmask: "255.255.255.0",
+            mac: "00:00:00:00:00:02",
+            cidr: "192.168.1.11/24",
+          },
+        ],
+      }),
+    });
+
+    await daemonA.start();
+    try {
+      // Fresh boot keeps sync lazy & listener off (zero sync-identity.enc created yet).
+      expect(existsSync(join(dirA, "sync-identity.enc"))).toBe(false);
+      expect(daemonA.getSyncStatus().initialized).toBe(false);
+      expect(daemonA.getListenersStatus().sync?.running).toBe(false);
+
+      // Lazily initialize daemonA sync subsystem and recover its shared root key via recovery bundle.
+      const subA = daemonA.ensureSyncSubsystem();
+      expect(existsSync(join(dirA, "sync-identity.enc"))).toBe(true);
+      expect(existsSync(join(dirA, "sync-identity.json"))).toBe(false);
+
+      const recRpc = daemonA.getRegisteredRpcHandler("sync.exportRecoveryKey");
+      expect(recRpc).toBeTypeOf("function");
+      const recRes = (await recRpc?.(
+        { passphrase: "pair-recovery-pass" },
+        { emitEvent: () => undefined },
+      )) as { recoveryBundle: string; passphraseProtected: boolean };
+      expect(recRes.passphraseProtected).toBe(true);
+      const sharedSecret = importSyncRecoveryKey(recRes.recoveryBundle, "pair-recovery-pass");
+
+      // Provision daemonB with the recovered shared rootKeyHex via legacy sync-identity.json so boot auto-migrates it to .enc
+      const kpB = generatePeerKeypair("daemon-node-b");
+      const idA = subA.bridge.getIdentity();
+      await writeFile(
+        join(dirB, "sync-identity.json"),
+        JSON.stringify({
+          nodeId: "daemon-node-b",
+          rootKeyHex: sharedSecret.toString("hex"),
+          ed25519PublicKeyPem: kpB.publicKeyPem,
+          ed25519PrivateKeyPem: kpB.privateKeyPem,
+          x25519PublicKeyPem: idA.x25519PublicKeyPem,
+          x25519PrivateKeyPem: idA.x25519PublicKeyPem,
+          createdAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+
+      await daemonB.start();
+      try {
+        expect(existsSync(join(dirB, "sync-identity.json"))).toBe(false);
+        expect(existsSync(join(dirB, "sync-identity.enc"))).toBe(true);
+        const subB = daemonB.ensureSyncSubsystem();
+        const idB = subB.bridge.getIdentity();
+
+        // Enable opt-in /sync HTTP listener on daemonB (loopback only)
+        await cfgB.update({
+          listeners: {
+            ...cfgB.value.listeners,
+            sync: { enabled: true, lanOptIn: false, host: "127.0.0.1", port: 0 },
+          },
+        });
+        await daemonB.syncListenersFromConfig();
+        const syncListenerB = daemonB.getListenersStatus().sync;
+        expect(syncListenerB?.running).toBe(true);
+        expect(syncListenerB?.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        if (!syncListenerB?.baseUrl) throw new Error("Expected daemonB sync listener URL");
+
+        subA.engine.trustPeer(idB.nodeId, idB.ed25519PublicKeyPem);
+        subB.engine.trustPeer(idA.nodeId, idA.ed25519PublicKeyPem);
+
+        // Memory pushed on daemonA via sync.exportEnvelope -> sync.importEnvelope on daemonB
+        await daemonA.getMemoryStore()?.save({
+          kind: "fact",
+          text: "Workstation backup target is /mnt/vault",
+          provenanceClass: "owner_direct",
+        });
+        const envHandlerA = daemonA.getRegisteredRpcHandler("sync.exportEnvelope");
+        const impHandlerB = daemonB.getRegisteredRpcHandler("sync.importEnvelope");
+        const memSyncHandlerA = daemonA.getRegisteredRpcHandler("memory.sync");
+        expect(envHandlerA).toBeTypeOf("function");
+        expect(impHandlerB).toBeTypeOf("function");
+        expect(memSyncHandlerA).toBeTypeOf("function");
+
+        const exportedA = (await envHandlerA?.({}, { emitEvent: () => undefined })) as {
+          nodeId: string;
+          envelope: unknown;
+        };
+        const importedB = (await impHandlerB?.(
+          { envelope: exportedA.envelope },
+          { emitEvent: () => undefined },
+        )) as { ok: boolean; applied: number };
+        expect(importedB.ok).toBe(true);
+        expect(importedB.applied).toBe(1);
+        expect(daemonB.getMemoryStore()?.all().some((m) => m.text.includes("/mnt/vault"))).toBe(true);
+
+        // Offline cloud_sync outbox replay connects to daemonB live /sync listener when online
+        await daemonA.getMemoryStore()?.save({
+          kind: "fact",
+          text: "Replayed after coming back online",
+          provenanceClass: "owner_direct",
+        });
+        await cfgA.update({
+          wave2: {
+            ...cfgA.value.wave2,
+            lanPeers: [
+              {
+                id: idB.nodeId,
+                label: "Node B",
+                endpoint: syncListenerB.baseUrl,
+                publicKeyPem: idB.ed25519PublicKeyPem,
+                pairedAt: new Date().toISOString(),
+              },
+            ],
+          },
+        });
+        const offCoord = daemonA.getOfflineCoordinator();
+        expect(offCoord?.isOffline()).toBe(false);
+        offCoord?.setForcedOffline(true);
+        await offCoord?.enqueueDeferredJob({ kind: "cloud_sync", payload: {} });
+        offCoord?.setForcedOffline(false);
+        expect(offCoord?.isOffline()).toBe(false);
+        const syncPeersHandler = daemonA.getRegisteredRpcHandler("sync.syncPeers");
+        const directSync = (await syncPeersHandler?.({}, { emitEvent: () => undefined })) as {
+          syncedPeers: number;
+          errors: string[];
+        };
+        expect(directSync.errors).toEqual([]);
+        expect(directSync.syncedPeers).toBe(1);
+        const replayed = await offCoord?.replayOutbox();
+        expect(replayed?.replayed).toBe(1);
+        expect(replayed?.remaining).toBe(0);
+        expect(
+          daemonB.getMemoryStore()?.all().some((m) => m.text.includes("Replayed after coming back online")),
+        ).toBe(true);
+
+        // HybridPipeline RPC dynamically picks up newly enabled cloudAdapter + VaultRagIndex
+        const vaultDir = join(dirA, "vault-notes");
+        await mkdir(vaultDir, { recursive: true });
+        await writeFile(
+          join(vaultDir, "arch.md"),
+          "# Storage\nBackup target on /mnt/vault with key sk-ant-secret-token-999999999.\n",
+          "utf8",
+        );
+        await cfgA.update({
+          wave2: { ...cfgA.value.wave2, vaultRoots: [vaultDir] },
+          providers: {
+            ...cfgA.value.providers,
+            openai: {
+              ...cfgA.value.providers.openai,
+              enabled: true,
+              apiKey: "sk-openai-hybrid-test-1234",
+              model: "gpt-4.1",
+            },
+          },
+        });
+        daemonA.syncRoutingAndOfflineFromConfig();
+        await daemonA.getHybridPipeline();
+        const hybridHandler = daemonA.getRegisteredRpcHandler("hybrid.run");
+        expect(hybridHandler).toBeTypeOf("function");
+        const hybridRes = (await hybridHandler?.(
+          { query: "backup target", useVault: true },
+          { emitEvent: () => undefined },
+        )) as { usedCloud: boolean; answer: string };
+        expect(hybridRes.usedCloud).toBe(true);
+        expect(cloudPayloads.length).toBe(1);
+        expect(cloudPayloads[0]).not.toContain("sk-ant-secret-token");
+
+        // Offline forces local fallback (fails cleanly without downloading when no local GGUF exists)
+        offCoord?.setForcedOffline(true);
+        await expect(
+          hybridHandler?.({ query: "backup target", useVault: true }, { emitEvent: () => undefined }),
+        ).rejects.toThrow(/not yet downloaded|unavailable/i);
+        offCoord?.setForcedOffline(false);
+
+        // CLI `astra sync status`
+        process.env["ASTRA_NAVI_DATA_DIR"] = dirA;
+        let stdout = "";
+        let stderr = "";
+        const code = await runCli(["sync", "status", "--standalone", "--json"], {
+          createDaemon: () =>
+            new AstraDaemon({
+              dataDirOverride: dirA,
+              workspaceDirOverride: dirA,
+              encryptionPassphrase: "daemon-sync-pass-a",
+              startIpcServer: false,
+              skipBackgroundTimers: true,
+            }),
+        stdout: { write: (s) => ((stdout += s), true) },
+        stderr: { write: (s) => ((stderr += s), true) },
+      });
+      expect(code).toBe(0);
+      expect(stderr).toBe("");
+      const parsedCli = JSON.parse(stdout) as { initialized: boolean; pairedPeers: number };
+      expect(parsedCli.initialized).toBe(true);
+      expect(parsedCli.pairedPeers).toBe(1);
+    } finally {
+      await daemonB.stop();
+    }
+    } finally {
+      await daemonA.stop();
+    }
+  }, 15_000);
 });

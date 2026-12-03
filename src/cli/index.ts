@@ -124,6 +124,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
+      "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
@@ -918,6 +919,58 @@ export async function runCli(
         return 1;
       }
       return 0;
+    }
+
+    if (cmd === "sync") {
+      const action = sub ?? "status";
+      const callSyncRpc = async (method: string, rpcParams: Record<string, unknown> = {}) => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Sync handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (action === "status") {
+        const result = (await callSyncRpc("sync.status")) as Record<string, unknown>;
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          out.write(
+            `Sync initialized=${String(result["initialized"])} node=${String(result["nodeId"] ?? "uninitialized")} peers=${String(result["pairedPeers"] ?? 0)} listener=${result["listenerRunning"] ? String(result["listenerUrl"] ?? "on") : "off"}\n`,
+          );
+        }
+        return 0;
+      }
+
+      if (action === "run") {
+        const pushed = await callSyncRpc("sync.push");
+        const peers = await callSyncRpc("sync.syncPeers");
+        const pulled = await callSyncRpc("sync.pull");
+        const summary = { ok: true, push: pushed, peers, pull: pulled };
+        out.write(`${JSON.stringify(summary, null, 2)}\n`);
+        return 0;
+      }
+
+      if (action === "export-key") {
+        const passphrase =
+          typeof flags["passphrase"] === "string" && flags["passphrase"].trim()
+            ? flags["passphrase"]
+            : undefined;
+        const result = await callSyncRpc("sync.exportRecoveryKey", {
+          ...(passphrase ? { passphrase } : {}),
+        });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown sync subcommand: ${action}`);
     }
 
     if (cmd === "workflow") {

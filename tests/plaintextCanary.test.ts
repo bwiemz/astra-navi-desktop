@@ -18,6 +18,7 @@ import {
 } from "../src/core/memoryConnectors/index.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
+import { loadOrCreateUserSyncIdentity } from "../src/core/sync/memorySyncBridge.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -1014,5 +1015,15 @@ describe("Permanent Plaintext Canary & Safe Migration Suite (F11)", () => {
       execFileSync("mkfifo", [fifoActPath]);
       await expect(new ActionLog(fifoActPath, 100).load()).rejects.toThrow(/Refused non-regular/i);
     }
+
+    // Encrypted sync identity writes sync-identity.enc only (zero plaintext sync-identity.json or PEM/rootKeyHex)
+    const syncCanaryDir = await makeTempDir("astra-canary-sync-id-");
+    const syncCanaryEnc = new EncryptedStore({ dataDir: syncCanaryDir, passphrase: "canary-sync-pass" });
+    const syncId = loadOrCreateUserSyncIdentity("canary-node", syncCanaryDir, syncCanaryEnc);
+    expect(existsSync(join(syncCanaryDir, "sync-identity.json"))).toBe(false);
+    expect(existsSync(join(syncCanaryDir, "sync-identity.enc"))).toBe(true);
+    assertZeroPlaintextInDataDir(syncCanaryDir, [syncId.rootKeyHex, "BEGIN PRIVATE KEY"], {
+      forbidLegacyFiles: ["sync-identity.json"],
+    });
   });
 });

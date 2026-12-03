@@ -52,6 +52,7 @@ export interface HybridPipelineResult {
 export interface HybridPipelineOptions {
   localAdapter: ProviderAdapter;
   cloudAdapter?: ProviderAdapter;
+  getCloudAdapter?: () => ProviderAdapter | undefined;
   dataRoutingPolicy?: DataRoutingPolicy;
   offlineCoordinator?: OfflineCoordinator;
   vaultRag?: VaultRagIndex;
@@ -147,13 +148,14 @@ function lexicalRelevanceScore(query: string, text: string): number {
  */
 export class HybridPipeline {
   private readonly localAdapter: ProviderAdapter;
-  private readonly defaultCloudAdapter?: ProviderAdapter;
+  private defaultCloudAdapter?: ProviderAdapter;
+  private readonly getCloudAdapter?: () => ProviderAdapter | undefined;
   private readonly policy: DataRoutingPolicy;
   private readonly offlineCoordinator?: OfflineCoordinator;
-  private readonly vaultRag?: VaultRagIndex;
-  private readonly vaultRoots: readonly string[];
+  private vaultRag?: VaultRagIndex;
+  private vaultRoots: readonly string[];
   private readonly recall?: Recall;
-  private readonly readLocalScreen?: () => Promise<{
+  private readLocalScreen?: () => Promise<{
     app?: string;
     title?: string;
     text: string;
@@ -164,6 +166,7 @@ export class HybridPipeline {
   constructor(options: HybridPipelineOptions) {
     this.localAdapter = options.localAdapter;
     this.defaultCloudAdapter = options.cloudAdapter;
+    this.getCloudAdapter = options.getCloudAdapter;
     this.policy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
     this.offlineCoordinator = options.offlineCoordinator;
     this.vaultRag = options.vaultRag;
@@ -174,12 +177,33 @@ export class HybridPipeline {
     this.userName = options.userName;
   }
 
+  setCloudAdapter(cloudAdapter: ProviderAdapter | undefined): void {
+    this.defaultCloudAdapter = cloudAdapter;
+  }
+
+  setVaultRag(vaultRag: VaultRagIndex | undefined, vaultRoots: readonly string[] = []): void {
+    this.vaultRag = vaultRag;
+    this.vaultRoots = [...vaultRoots];
+  }
+
+  setReadLocalScreen(
+    reader: (() => Promise<{ app?: string; title?: string; text: string } | null>) | undefined,
+  ): void {
+    this.readLocalScreen = reader;
+  }
+
   private async runLocalFallback(
     req: HybridPipelineRequest,
     topLocal: readonly HybridContextItem[],
     localSortedCount: number,
     excludedPaths: string[],
   ): Promise<HybridPipelineResult> {
+    if (this.localAdapter.isAvailable) {
+      const avail = await this.localAdapter.isAvailable();
+      if (!avail.ok) {
+        throw new Error(avail.reason ?? "Local model adapter is unavailable for HybridPipeline fallback.");
+      }
+    }
     const localContext = topLocal
       .map((item, idx) => `[${idx + 1}] (${item.sourceKind}) ${item.text}`)
       .join("\n");
@@ -317,7 +341,7 @@ export class HybridPipeline {
     );
     const maxItems = Math.max(1, req.maxItemsForBrief ?? 6);
 
-    const cloudAdapter = req.cloudProvider ?? this.defaultCloudAdapter;
+    const cloudAdapter = req.cloudProvider ?? this.getCloudAdapter?.() ?? this.defaultCloudAdapter;
     const offlineBlocked =
       !cloudAdapter ||
       (this.offlineCoordinator !== undefined &&

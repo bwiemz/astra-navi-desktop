@@ -865,6 +865,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
                 ? { host: patch.listeners.wyoming.host.trim() }
                 : {}),
             },
+            sync: {
+              ...cur.sync,
+            },
           };
 
           const checks = [

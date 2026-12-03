@@ -534,6 +534,22 @@ export const ConfigSchema = z.object({
             ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
           }
         }),
+      sync: z
+        .object({
+          enabled: z.boolean().default(false),
+          lanOptIn: z.boolean().default(false),
+          host: z.string().trim().max(120).default("127.0.0.1"),
+          port: z.number().int().min(0).max(65535).default(47825),
+        })
+        .prefault({})
+        .superRefine((val, ctx) => {
+          const check = validateListenerBindHost("sync", val.host, {
+            lanOptIn: val.lanOptIn,
+          });
+          if (!check.ok) {
+            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
+          }
+        }),
     })
     .prefault({}),
   /** Opt-in local memory connectors: ALL Off by default and enabled individually after an explicit scope prompt. */

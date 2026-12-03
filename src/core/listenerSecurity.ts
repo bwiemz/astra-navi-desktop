@@ -5,7 +5,7 @@ import { isIP } from "node:net";
 import type { MemoryKind } from "./memory.ts";
 import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
 
-export type ListenerKind = "localApi" | "mcpServer" | "a2a" | "wyoming";
+export type ListenerKind = "localApi" | "mcpServer" | "a2a" | "wyoming" | "sync";
 
 export type LocalApiScope =
   | "read:health"

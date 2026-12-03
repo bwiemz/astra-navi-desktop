@@ -28,6 +28,7 @@ import {
 import { generatePeerKeypair, scrubSecretsForSync, type PeerStateSyncEngine } from "../peerSync.ts";
 import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
+import { scrubCredentialTokens } from "../supportBundle.ts";
 
 const RECOVERY_MAGIC = "ASTRANAVI_SYNC_RECOVERY_V1";
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
@@ -79,7 +80,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function scrubField(raw: string): string {
-  return scrubSecretsForSync(withoutSecrets(raw));
+  return scrubCredentialTokens(scrubSecretsForSync(withoutSecrets(raw)));
 }
 
 function scrubEpisodeContext(ctx: EpisodeContext): EpisodeContext {
@@ -109,11 +110,63 @@ function atomicWriteSync0600(targetPath: string, content: string): void {
   }
 }
 
+function generateUserSyncIdentity(nodeId: string): UserSyncIdentity {
+  const ed = generatePeerKeypair(nodeId);
+  const x = generateKeyPairSync("x25519");
+  return {
+    nodeId,
+    rootKeyHex: randomBytes(32).toString("hex"),
+    ed25519PublicKeyPem: ed.publicKeyPem,
+    ed25519PrivateKeyPem: ed.privateKeyPem,
+    x25519PublicKeyPem: x.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    x25519PrivateKeyPem: x.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    createdAt: new Date().toISOString(),
+  };
+}
+
 /** Generates or loads a persistent user-owned sync identity (root key + Ed25519 + X25519). */
 export function loadOrCreateUserSyncIdentity(
   nodeId: string,
   dataDir?: string,
+  encryptedStore?: EncryptedStore,
 ): UserSyncIdentity {
+  if (encryptedStore) {
+    const encName = "sync-identity.enc";
+    try {
+      const plaintext = encryptedStore.readEncryptedSync(encName).toString("utf8");
+      const parsed = IdentitySchema.safeParse(JSON.parse(plaintext));
+      if (!parsed.success) {
+        throw new Error(`Corrupted encrypted sync identity "${encName}".`);
+      }
+      return parsed.data;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+
+    if (dataDir) {
+      const legacyFile = join(resolve(dataDir), "sync-identity.json");
+      if (existsSync(legacyFile)) {
+        const st = lstatSync(legacyFile);
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refused symlinked sync identity file "${legacyFile}".`);
+        }
+        const parsed = IdentitySchema.safeParse(JSON.parse(readFileSync(legacyFile, "utf8")));
+        if (!parsed.success) {
+          throw new Error(`Corrupted sync identity file "${legacyFile}".`);
+        }
+        encryptedStore.writeEncryptedSync(encName, JSON.stringify(parsed.data, null, 2));
+        rmSync(legacyFile, { force: true });
+        return parsed.data;
+      }
+    }
+
+    const identity = generateUserSyncIdentity(nodeId);
+    encryptedStore.writeEncryptedSync(encName, JSON.stringify(identity, null, 2));
+    return identity;
+  }
+
   if (dataDir) {
     const absDir = resolve(dataDir);
     const idFile = join(absDir, "sync-identity.json");
@@ -128,33 +181,13 @@ export function loadOrCreateUserSyncIdentity(
       }
       return parsed.data;
     }
-    const ed = generatePeerKeypair(nodeId);
-    const x = generateKeyPairSync("x25519");
-    const identity: UserSyncIdentity = {
-      nodeId,
-      rootKeyHex: randomBytes(32).toString("hex"),
-      ed25519PublicKeyPem: ed.publicKeyPem,
-      ed25519PrivateKeyPem: ed.privateKeyPem,
-      x25519PublicKeyPem: x.publicKey.export({ type: "spki", format: "pem" }).toString(),
-      x25519PrivateKeyPem: x.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      createdAt: new Date().toISOString(),
-    };
+    const identity = generateUserSyncIdentity(nodeId);
     mkdirSync(absDir, { recursive: true, mode: 0o700 });
     atomicWriteSync0600(idFile, JSON.stringify(identity, null, 2));
     return identity;
   }
 
-  const ed = generatePeerKeypair(nodeId);
-  const x = generateKeyPairSync("x25519");
-  return {
-    nodeId,
-    rootKeyHex: randomBytes(32).toString("hex"),
-    ed25519PublicKeyPem: ed.publicKeyPem,
-    ed25519PrivateKeyPem: ed.privateKeyPem,
-    x25519PublicKeyPem: x.publicKey.export({ type: "spki", format: "pem" }).toString(),
-    x25519PrivateKeyPem: x.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    createdAt: new Date().toISOString(),
-  };
+  return generateUserSyncIdentity(nodeId);
 }
 
 /** Derives a 256-bit shared sync secret via X25519 ECDH + HKDF-SHA256. */
@@ -254,7 +287,16 @@ export class MemorySyncBridge {
     this.episodicGraph = options.episodicGraph;
     this.syncEngine = options.syncEngine;
     this.exclusionPolicy = options.exclusionPolicy ?? options.memoryStore.getExclusionPolicy() ?? undefined;
-    this.identity = loadOrCreateUserSyncIdentity(options.syncEngine.nodeId, this.dataDir ?? undefined);
+    const effectiveEncryptedStore =
+      options.encryptedStore ??
+      options.store.getEncryptedStore() ??
+      options.memoryStore.getEncryptedStore() ??
+      undefined;
+    this.identity = loadOrCreateUserSyncIdentity(
+      options.syncEngine.nodeId,
+      this.dataDir ?? undefined,
+      effectiveEncryptedStore,
+    );
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
       this.loadPersistedPushedIds();
@@ -346,6 +388,11 @@ export class MemorySyncBridge {
 
     for (const memory of allMemories) {
       const prov = inferProvenanceClass(memory);
+      if (prov === "peer_synced") {
+        // Do not re-stamp peer-synced records with this node's originNodeId in the LWW CRDT.
+        currentIds.add(memory.id);
+        continue;
+      }
       if (isUntrustedOrLocalOnlyMemory(memory)) {
         skipped += 1;
         continue;

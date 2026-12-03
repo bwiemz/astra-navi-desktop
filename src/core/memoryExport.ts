@@ -72,7 +72,7 @@ export interface MemorySubsystemDeps {
   encryptedStore?: EncryptedStore;
   vaultRag?: VaultRagIndex;
   connectorManager?: MemoryConnectorManager;
-  syncBridge?: MemorySyncBridge;
+  syncBridge?: MemorySyncBridge | (() => MemorySyncBridge | null | undefined);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -907,11 +907,13 @@ export function registerMemorySubsystem(
       },
 
       "memory.sync": async () => {
-        if (!deps.syncBridge) {
+        const bridge =
+          typeof deps.syncBridge === "function" ? deps.syncBridge() : deps.syncBridge;
+        if (!bridge) {
           return { ok: true, synced: 0, applied: 0, exported: 0, skipped: 0 };
         }
-        const push = await deps.syncBridge.pushLocalChanges();
-        const pull = await deps.syncBridge.applyRemoteChanges();
+        const push = await bridge.pushLocalChanges();
+        const pull = await bridge.applyRemoteChanges();
         return {
           ok: true,
           synced: push.exported + pull.applied,

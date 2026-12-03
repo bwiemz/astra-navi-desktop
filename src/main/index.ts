@@ -826,6 +826,15 @@ const settings = createSettingsController({
         lanOptIn: config.value.listeners.wyoming.lanOptIn,
         error: null,
       },
+      sync: {
+        enabled: config.value.listeners.sync.enabled,
+        running: false,
+        host: config.value.listeners.sync.host,
+        port: config.value.listeners.sync.port,
+        baseUrl: null,
+        lanOptIn: config.value.listeners.sync.lanOptIn,
+        error: null,
+      },
     },
   onListenersChanged: async () => {
     await daemon?.syncListenersFromConfig();
@@ -875,6 +884,14 @@ const workbench = createWorkbenchController({
   onPluginsChanged: async () => {
     await daemon?.syncPluginsFromConfig();
   },
+  onVaultChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  encryptedStore: () => daemon?.getEncryptedStore() ?? null,
+  exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+  syncEngine: () => daemon?.getSyncEngine() ?? null,
+  syncBridge: () => daemon?.getSyncBridge() ?? null,
+  ensureSync: () => (daemon ? daemon.ensureSyncSubsystem() : null),
   board: () => daemon?.getMissionBoard() ?? null,
   approvalDesk: () => daemon?.getApprovalDesk() ?? null,
   memoryStore: () => daemon?.getMemoryStore() ?? null,
