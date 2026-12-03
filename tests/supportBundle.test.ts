@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { describe, expect, it } from "vitest";
+import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -526,5 +527,31 @@ describe("redacted support bundle", () => {
     // Bearer header whitespace must remain intact so downstream secret scrubbers stay idempotent
     const bearerOut = redactSupportText("Authorization: Bearer sk-live-secret-token-1234567890");
     expect(bearerOut.text).toBe("Authorization: [hidden] [hidden]");
+  });
+
+  it("scrubs credential tokens and case-insensitive longest-first homeDir/userName in scrubTextForCloud", () => {
+    const raw = [
+      "Checking /HOME/Alice/Projects/app.ts and C:\\Users\\Alice\\Documents\\notes.txt",
+      "Account alice requested review of ALICE-report",
+      "Keys: sk-ant-api03-abcdef1234567890abcdef and AIzaSyD1234567890abcdefghijklmnopqr and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+      "Auth: Bearer super_secret_bearer_token_987654",
+      "Email: alice.owner@company.example and -----BEGIN PRIVATE KEY-----\\nMOCKSECRET\\n-----END PRIVATE KEY-----",
+    ].join("\n");
+
+    const scrubbed = scrubTextForCloud(
+      raw,
+      new Map(),
+      "/home/alice",
+      "alice",
+    );
+
+    expect(scrubbed).not.toContain("/HOME/Alice");
+    expect(scrubbed).not.toContain("sk-ant-api03-abcdef1234567890abcdef");
+    expect(scrubbed).not.toContain("AIzaSyD1234567890abcdefghijklmnopqr");
+    expect(scrubbed).not.toContain("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+    expect(scrubbed).not.toContain("super_secret_bearer_token_987654");
+    expect(scrubbed).not.toContain("alice.owner@company.example");
+    expect(scrubbed).not.toContain("MOCKSECRET");
+    expect(scrubbed).not.toMatch(/\bAlice\b/i);
   });
 });

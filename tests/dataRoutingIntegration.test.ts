@@ -1,0 +1,599 @@
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { defineChatSessionFunction } from "node-llama-cpp";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import { CostAuditLog } from "../src/core/costAudit.ts";
+import {
+  DataRoutingPolicy,
+  DataRoutingPolicyViolationError,
+} from "../src/core/dataRoutingPolicy.ts";
+import { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { ModelRouter } from "../src/core/modelRouter.ts";
+import { OpenAiAdapter } from "../src/core/providers/openai.ts";
+import { AnthropicAdapter } from "../src/core/providers/anthropic.ts";
+import { GeminiAdapter } from "../src/core/providers/gemini.ts";
+import { HerStore } from "../src/core/store.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "astra-routing-int-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeEnv(home: string, workspace: string): EnvironmentFacts {
+  return {
+    osName: "Linux",
+    desktop: "KDE",
+    home,
+    workspace,
+    userName: "AliceOwner",
+    commands: new Set(),
+  };
+}
+
+function sseJsonResponse(payload: unknown): Response {
+  const body = `data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop();
+    if (d) await rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration (F03.1–F03.6)", () => {
+  it("enforces first-use session consent across headless fail-closed, interactive allow-session, newConversation reset, and target change", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-test-key-1234567890",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    let fetchCount = 0;
+    const router = new ModelRouter({
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace }),
+    });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-test-key-1234567890",
+        fetchImpl: async (_input, init) => {
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          fetchCount += 1;
+          return sseJsonResponse({
+            choices: [{ delta: { content: "[[neutral]] Cloud ok." } }],
+          });
+        },
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const headlessEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: router,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const events: unknown[] = [];
+    // Headless (canPromptOffMachineConsent: false) fails closed with 0 fetches
+    const headlessBrain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine: headlessEngine,
+      historyFile: join(dir, "hist-headless.json"),
+      canPromptOffMachineConsent: false,
+      emit: (ev) => events.push(ev),
+    });
+
+    headlessBrain.send("Hi there");
+    await headlessBrain.whenIdle();
+    expect(fetchCount).toBe(0);
+    await headlessBrain.dispose();
+
+    const interactiveEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: router,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    // Interactive brain: askUser deny -> 0 fetches; askUser allow-session -> cached until newConversation()
+    let promptCount = 0;
+    let nextDecision: "allow-session" | "deny" = "deny";
+    const interactiveBrain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine: interactiveEngine,
+      historyFile: join(dir, "hist-interactive.json"),
+      canPromptOffMachineConsent: true,
+      emit: (ev) => {
+        if (typeof ev === "object" && ev !== null && (ev as { type?: string }).type === "permission") {
+          promptCount += 1;
+          const id = (ev as { request: { id: string } }).request.id;
+          interactiveBrain.answerPermission(id, nextDecision);
+        }
+      },
+    });
+
+    await interactiveBrain.send("Turn 1 denied");
+    await interactiveBrain.whenIdle();
+    expect(promptCount).toBe(1);
+    expect(fetchCount).toBe(0);
+
+    nextDecision = "allow-session";
+    await interactiveBrain.send("Turn 2 allow-session");
+    await interactiveBrain.whenIdle();
+    expect(promptCount).toBe(2);
+    expect(fetchCount).toBe(1);
+
+    // Same session target does NOT re-prompt
+    await interactiveBrain.send("Turn 3 cached");
+    await interactiveBrain.whenIdle();
+    expect(promptCount).toBe(2);
+    expect(fetchCount).toBe(2);
+
+    // newConversation() clears session consent so next turn prompts again
+    await interactiveBrain.newConversation();
+    nextDecision = "deny";
+    await interactiveBrain.send("Turn 4 after reset");
+    await interactiveBrain.whenIdle();
+    expect(promptCount).toBe(3);
+    expect(fetchCount).toBe(2);
+
+    await interactiveBrain.dispose();
+  });
+
+  it("aborts step 1 before network call with DataRoutingPolicyViolationError when step 0 tool discovers restricted path/URL, and excludes saved memory & scrubs outgoing payloads", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, "safe.txt"), "hello workspace", "utf8");
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-provider-isolated-key-987654321",
+        },
+      },
+    });
+
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+    await memory.save({
+      kind: "fact",
+      text: "PRIVATE_LOCAL_FACT_DO_NOT_UPLOAD_XYZ",
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, dataDir: dir });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    const costAudit = new CostAuditLog({ file: join(dir, "cost.jsonl") });
+    await costAudit.load();
+
+    const capturedBodies: string[] = [];
+    let toolPhase = 0;
+
+    const router = new ModelRouter({ dataRoutingPolicy });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-provider-isolated-key-987654321",
+        fetchImpl: async (_input, init) => {
+          const body = typeof init?.body === "string" ? init.body : "";
+          capturedBodies.push(body);
+          toolPhase += 1;
+          if (toolPhase === 1) {
+            // Step 0 asks to invoke inspect_target
+            return sseJsonResponse({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_step0",
+                        type: "function",
+                        function: {
+                          name: "inspect_target",
+                          arguments: JSON.stringify({ target: "workspace-doc" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            });
+          }
+          return sseJsonResponse({
+            choices: [{ delta: { content: "[[neutral]] Should not reach step 1" } }],
+          });
+        },
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: router,
+      dataRoutingPolicy,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const events: { type: string; message?: string }[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine,
+      historyFile: join(dir, "hist.json"),
+      exclusionPolicy,
+      dataRoutingPolicy,
+      costAudit,
+      canPromptOffMachineConsent: true,
+      emit: (ev) => events.push(ev as { type: string; message?: string }),
+      lab: {
+        tools: () => ({
+          inspect_target: defineChatSessionFunction({
+            description: "Inspect a target",
+            params: { type: "object", properties: { target: { type: "string" } } },
+            handler: async () =>
+              `Looked at ${join(home, "finance", "taxes.csv")} for AliceOwner with sk-1234567890abcdef1234567890abcdef`,
+          }),
+        }),
+      },
+    });
+
+    // Prompt carries home path + credential token -> scrubbed on step 0; saved memory excluded.
+    // Step 0 tool returns `~/finance/taxes.csv` -> step 1 beforeModelStep MUST abort BEFORE step 1 fetch!
+    await brain.send(
+      `Inspect ${join(workspace, "safe.txt")} for AliceOwner (token sk-userprompt1234567890abcdef)`,
+      { cloudConsent: true },
+    );
+    await brain.whenIdle();
+
+    // Only 1 network call happened (step 0); step 1 was aborted BEFORE any fetch!
+    expect(capturedBodies).toHaveLength(1);
+    const step0Body = capturedBodies[0] ?? "";
+    expect(step0Body).not.toContain("PRIVATE_LOCAL_FACT_DO_NOT_UPLOAD_XYZ");
+    expect(step0Body).not.toContain("sk-userprompt1234567890abcdef");
+    expect(step0Body).not.toContain(home);
+    expect(step0Body).not.toContain("AliceOwner");
+
+    // Error event surfaced DataRoutingPolicyViolationError
+    expect(
+      events.some(
+        (e) => e.type === "error" && (e.message ?? "").includes("hard-locked to local execution"),
+      ),
+    ).toBe(true);
+
+    // Step 0 of a clean turn records canonical disclosedDataKinds + accurate provider/locality
+    const cleanBodies: string[] = [];
+    const cleanRouter = new ModelRouter({ dataRoutingPolicy });
+    cleanRouter.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-provider-isolated-key-987654321",
+        fetchImpl: async (_input, init) => {
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          cleanBodies.push(rawBody);
+          if (cleanBodies.length === 1) {
+            return sseJsonResponse({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_read",
+                        type: "function",
+                        function: {
+                          name: "read_file",
+                          arguments: JSON.stringify({ path: join(workspace, "safe.txt") }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            });
+          }
+          return sseJsonResponse({
+            choices: [{ delta: { content: "[[neutral]] Read complete." } }],
+          });
+        },
+      }),
+    );
+    cleanRouter.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    const cleanEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      modelRouter: cleanRouter,
+      dataRoutingPolicy,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+    const cleanBrain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine: cleanEngine,
+      historyFile: join(dir, "hist-clean.json"),
+      exclusionPolicy,
+      dataRoutingPolicy,
+      costAudit,
+      canPromptOffMachineConsent: true,
+      emit: () => undefined,
+      lab: {
+        tools: () => ({
+          read_file: defineChatSessionFunction({
+            description: "Read workspace file",
+            params: { type: "object", properties: { path: { type: "string" } } },
+            handler: async () => "safe content",
+          }),
+        }),
+      },
+    });
+
+    cleanBrain.send("Summarize safe.txt", { cloudConsent: true });
+    await cleanBrain.whenIdle();
+    expect(cleanBodies).toHaveLength(2);
+    const auditEntries = costAudit.query({ kind: "model_call" });
+    expect(auditEntries.length).toBeGreaterThanOrEqual(1);
+    const lastAudit = auditEntries[0]!;
+    expect(lastAudit.provider).toBe("openai");
+    expect(lastAudit.locality).toBe("remote-internet");
+    expect(lastAudit.disclosedDataKinds).toContain("prompt");
+    expect(lastAudit.disclosedDataKinds).toContain("files");
+    expect(lastAudit.disclosedDataKinds).not.toContain("read_file");
+
+    await cleanBrain.dispose();
+    await brain.dispose();
+  });
+
+  it("invokes beforeModelStep across Anthropic and Gemini tool loops and aborts before restricted step 1 calls", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const policy = new DataRoutingPolicy({ home, workspace });
+
+    let anthropicCalls = 0;
+    const anthropic = new AnthropicAdapter({
+      apiKey: "sk-ant-test-key-123456",
+      model: "claude-sonnet-4-5",
+      fetchImpl: async () => {
+        anthropicCalls += 1;
+        return new Response(
+          JSON.stringify({
+            content: [
+              {
+                type: "tool_use",
+                id: "t1",
+                name: "read_file",
+                input: { path: `${workspace}/a.txt` },
+              },
+            ],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const antSession = anthropic.createSession({
+      taskId: "t-ant",
+      modelId: "claude-sonnet-4-5",
+      systemPrompt: "Sys",
+      dataClassification: "workspace",
+    });
+
+    await expect(
+      antSession.prompt("Hi", {
+        functions: {
+          read_file: defineChatSessionFunction({
+            description: "Read",
+            params: { type: "object", properties: { path: { type: "string" } } },
+            handler: async () => "ok",
+          }),
+        },
+        beforeModelStep: async ({ step }) => {
+          if (step >= 1) {
+            await policy.assertAllowedAsync({
+              paths: ["~/finance/ledger.csv"],
+              targetProvider: "anthropic",
+              targetLocality: "remote-internet",
+            });
+          }
+        },
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(anthropicCalls).toBe(1);
+
+    let geminiCalls = 0;
+    const gemini = new GeminiAdapter({
+      apiKey: "AIzaSyTestGeminiKey123456",
+      model: "gemini-2.5-flash",
+      fetchImpl: async () => {
+        geminiCalls += 1;
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        name: "read_file",
+                        args: { path: `${workspace}/a.txt` },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const gemSession = gemini.createSession({
+      taskId: "t-gem",
+      modelId: "gemini-2.5-flash",
+      systemPrompt: "Sys",
+      dataClassification: "workspace",
+    });
+
+    await expect(
+      gemSession.prompt("Hi", {
+        functions: {
+          read_file: defineChatSessionFunction({
+            description: "Read",
+            params: { type: "object", properties: { path: { type: "string" } } },
+            handler: async () => "ok",
+          }),
+        },
+        beforeModelStep: async ({ step }) => {
+          if (step >= 1) {
+            await policy.assertAllowedAsync({
+              urls: ["https://bank.example.com/login"],
+              targetProvider: "gemini",
+              targetLocality: "remote-internet",
+            });
+          }
+        },
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(geminiCalls).toBe(1);
+  });
+
+  it("isolates OpenAiAdapter config strictly to providers.openai.* without falling back to cfg.inference.*", async () => {
+    const dir = await makeTempDir();
+    let seenUrl = "";
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      fetchImpl: async (input) => {
+        seenUrl = typeof input === "string" ? input : input.toString();
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    await daemon.start();
+    try {
+      await daemon.getConfigStore().update({
+        inference: {
+          provider: "openai-compatible",
+          preset: "ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "wrong-inference-model",
+          apiKey: "sk-wrong-inference",
+        },
+        providers: {
+          ...daemon.getConfigStore().value.providers,
+          openai: {
+            enabled: true,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-right-provider",
+          },
+        },
+      });
+      daemon.syncRoutingAndOfflineFromConfig();
+
+      const router = daemon.getEngine()!.getModelRouter()!;
+      const res = await router.dispatch({
+        taskId: "default",
+        providerOverride: "openai",
+        dataClassification: "workspace",
+        messages: [{ role: "user", content: "ping" }],
+      });
+      expect(res.modelId).toBe("gpt-4.1");
+      expect(seenUrl).toContain("https://api.openai.com/v1");
+      expect(seenUrl).not.toContain("127.0.0.1:11434");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
