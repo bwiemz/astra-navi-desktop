@@ -257,6 +257,7 @@ export class ConversationArchive {
               for (const turn of imported) this.insertTurnInStore(store, turn);
               store.noteBroughtOver("conversations.jsonl", new Date());
             });
+            store.settle();
           }
           if (legacyExists) {
             store.migratePlaintextToSealedIfNeeded();

@@ -370,6 +370,7 @@ export class ActionLog {
             }
             store.noteBroughtOver("actions.jsonl", new Date());
           });
+          store.settle();
         }
         if (legacyExists) {
           store.migratePlaintextToSealedIfNeeded();

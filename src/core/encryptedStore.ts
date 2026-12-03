@@ -612,10 +612,13 @@ function parseEnvelope(raw: EncryptedEnvelope | string): EncryptedEnvelope {
   if (kdf !== "scrypt" && kdf !== "hkdf") {
     throw new Error("Unsupported encrypted envelope KDF.");
   }
-  for (const field of ["salt", "iv", "tag", "ciphertext"] as const) {
+  for (const field of ["salt", "iv", "tag"] as const) {
     if (typeof obj[field] !== "string" || obj[field].length === 0) {
       throw new Error(`Invalid encrypted envelope: missing "${field}".`);
     }
+  }
+  if (typeof obj["ciphertext"] !== "string") {
+    throw new Error('Invalid encrypted envelope: missing "ciphertext".');
   }
   return {
     version: 1,
