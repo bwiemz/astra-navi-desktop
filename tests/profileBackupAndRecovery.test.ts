@@ -33,6 +33,7 @@ import {
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { runCli } from "../src/cli/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -111,7 +112,12 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     await cfg.update({
       providers: {
         ...cfg.value.providers,
-        openai: { enabled: false, apiKey: apiSecret, baseUrl: "https://api.openai.com/v1" },
+        openai: {
+          enabled: false,
+          model: "gpt-4.1",
+          apiKey: apiSecret,
+          baseUrl: "https://api.openai.com/v1",
+        },
       },
     });
 
@@ -654,5 +660,31 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
         quarantineLockedDataDir(symDir, { confirmQuarantine: true }),
       ).rejects.toThrow(/Refused symlink/i);
     }
+  });
+
+  it("surfaces actionable KeyUnavailableError recovery guidance in CLI runCli()", async () => {
+    const dir = await makeTempDir("astra-cli-rec-");
+    const stderrChunks: string[] = [];
+    const code = await runCli(["health"], {
+      stdout: { write: () => undefined },
+      stderr: { write: (c) => stderrChunks.push(c) },
+      createDaemon: () =>
+        ({
+          async start() {
+            throw new KeyUnavailableError({
+              reason: "key_missing_for_existing_ciphertext",
+              dataDir: dir,
+              existingCiphertextFiles: ["memory.enc"],
+            });
+          },
+          async stop() {
+            return;
+          },
+        }) as unknown as AstraDaemon,
+    });
+    expect(code).toBe(1);
+    const errText = stderrChunks.join("");
+    expect(errText).toContain("ASTRA_NAVI_PASSPHRASE");
+    expect(errText).toContain("ANRK1-");
   });
 });

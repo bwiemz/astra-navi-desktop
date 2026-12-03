@@ -16,10 +16,21 @@ import {
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
 import type { ConfigStore } from "../core/config.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import type { Initiative } from "../core/initiative.ts";
+import {
+  hasRecoveryEnvelope,
+  quarantineLockedDataDir,
+  recoverEncryptedStoreAccess,
+} from "../core/keyRecovery.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
@@ -69,6 +80,7 @@ import {
 import type {
   BootstrapStatusView,
   DiskSpaceCheckView,
+  EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   ModelDownloadStatusView,
   PolicyAuditSummaryView,
@@ -80,7 +92,14 @@ import type {
 } from "../shared/settings.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
-import { SettingsPatchSchema, StationAccountSchema } from "./settingsSchema.ts";
+import {
+  ProfileBackupPassphraseSchema,
+  QuarantineLockedDataSchema,
+  RecoverEncryptionSchema,
+  RecoveryPassphraseSchema,
+  SettingsPatchSchema,
+  StationAccountSchema,
+} from "./settingsSchema.ts";
 
 /**
  * The settings window, its view of how things stand, applying patches from it, and all
@@ -126,6 +145,30 @@ export interface SettingsIpcDeps {
   applyStageOptions?(): void;
   beforeProfileRestore?(): Promise<void>;
   relaunchAfterRestore?(): void;
+  encryptedStore?(): EncryptedStore | null;
+  encryptionLockState?(): {
+    locked: boolean;
+    reason: string | null;
+    message: string | null;
+    existingCiphertextFiles: string[];
+    dataDir: string;
+  } | null;
+  retryUnlockEncryption?(): Promise<{ ok: true } | { ok: false; error: string }>;
+  recoverEncryptionAccess?(input: {
+    recoveryKey?: string;
+    recoveryPassphrase?: string;
+  }): Promise<
+    | { ok: true; method: "recovery-key" | "recovery-envelope" | "passphrase"; reboundToKeyring: boolean }
+    | { ok: false; error: string }
+  >;
+  quarantineLockedData?(confirmText: string): Promise<
+    | { ok: true; quarantineDir: string | null; movedFiles: string[] }
+    | { ok: false; error: string }
+  >;
+  recoveryTargetKeyring?(): {
+    keyring?: KeyringSecretBackend;
+    secretBackend?: LocalSecretBackendProbe;
+  } | null;
   showAvatarWindow?(): void;
   importModel?(): Promise<void>;
   loadCharacterBundle?(bundlePath: string): Promise<{ name: string }>;
@@ -296,6 +339,56 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       }
     }
     firewall = null;
+  }
+
+  function encryptionStatusNow(): EncryptionRecoveryStatusView {
+    const lockState = deps.encryptionLockState?.() ?? null;
+    if (lockState?.locked) {
+      const targetDir = lockState.dataDir || dataDir();
+      return {
+        locked: true,
+        available: false,
+        mode: "unavailable",
+        reason: lockState.reason,
+        ciphertextDetected: lockState.existingCiphertextFiles.length > 0,
+        existingCiphertextFiles: [...lockState.existingCiphertextFiles],
+        recoveryEnvelopeConfigured: hasRecoveryEnvelope(targetDir),
+        canRevealRecoveryKey: false,
+        canSetRecoveryPassphrase: false,
+        message: lockState.message,
+      };
+    }
+    const enc = deps.encryptedStore?.() ?? null;
+    if (enc) {
+      const st = enc.getKeyStatus();
+      const canExportRecovery = st.available && (st.mode === "os-keyring" || st.mode === "raw-key");
+      return {
+        locked: !st.available,
+        available: st.available,
+        mode: st.mode,
+        reason: st.reason,
+        ciphertextDetected: st.ciphertextDetected,
+        existingCiphertextFiles: [...st.existingCiphertextFiles],
+        recoveryEnvelopeConfigured: hasRecoveryEnvelope(enc.dataDir),
+        canRevealRecoveryKey: canExportRecovery,
+        canSetRecoveryPassphrase: canExportRecovery,
+        message: st.message,
+      };
+    }
+    const dir = dataDir();
+    const existing = detectExistingCiphertextSync(dir);
+    return {
+      locked: false,
+      available: false,
+      mode: "unavailable",
+      reason: null,
+      ciphertextDetected: existing.length > 0,
+      existingCiphertextFiles: existing,
+      recoveryEnvelopeConfigured: hasRecoveryEnvelope(dir),
+      canRevealRecoveryKey: false,
+      canSetRecoveryPassphrase: false,
+      message: null,
+    };
   }
 
   function settingsView(): SettingsView {
@@ -477,6 +570,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       },
       desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
       ...(lastBootstrapStatus ? { bootstrapStatus: lastBootstrapStatus } : {}),
+      encryption: encryptionStatusNow(),
       tier10: { ...config.value.tier10 },
     };
   }
@@ -1492,77 +1586,309 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         );
       },
     );
-    ipcMain.handle("settings:export-profile", async (event): Promise<ProfileBackupActionResult> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-      const stamp = new Date().toISOString().slice(0, 10);
-      const saveOptions: Electron.SaveDialogOptions = {
-        title: "Export Astra Navi Profile Backup",
-        defaultPath: `astra-navi-profile-${stamp}.anprof`,
-        filters: [{ name: "Astra Navi Profile Backup", extensions: ["anprof"] }],
-      };
-      const picked = owner
-        ? await dialog.showSaveDialog(owner, saveOptions)
-        : await dialog.showSaveDialog(saveOptions);
-      if (picked.canceled || !picked.filePath) {
-        return { ok: false, canceled: true };
-      }
-      try {
-        const summary = await exportProfileBackup(dataDir(), picked.filePath);
-        return { ok: true, canceled: false, path: picked.filePath, summary };
-      } catch (error) {
-        return {
-          ok: false,
-          canceled: false,
-          error: error instanceof Error ? error.message : String(error),
+    ipcMain.handle(
+      "settings:export-profile",
+      async (event, raw: unknown): Promise<ProfileBackupActionResult> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = ProfileBackupPassphraseSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Profile backup passphrase is required and cannot be empty or whitespace-only.",
+          };
+        }
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const stamp = new Date().toISOString().slice(0, 10);
+        const saveOptions: Electron.SaveDialogOptions = {
+          title: "Export Astra Navi Profile Backup",
+          defaultPath: `astra-navi-profile-${stamp}.anprof`,
+          filters: [{ name: "Astra Navi Profile Backup", extensions: ["anprof"] }],
         };
-      }
-    });
-    ipcMain.handle("settings:import-profile", async (event): Promise<ProfileRestoreActionResult> => {
-      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
-      const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
-      const openOptions: Electron.OpenDialogOptions = {
-        title: "Restore Astra Navi Profile Backup",
-        properties: ["openFile"],
-        filters: [{ name: "Astra Navi Profile Backup", extensions: ["anprof"] }],
-      };
-      const picked = owner
-        ? await dialog.showOpenDialog(owner, openOptions)
-        : await dialog.showOpenDialog(openOptions);
-      if (picked.canceled || picked.filePaths.length === 0) {
-        return { ok: false, canceled: true };
-      }
-      const filePath = picked.filePaths[0];
-      if (!filePath) return { ok: false, canceled: true };
-      try {
-        const inspected = await inspectProfileBackup(filePath);
-        const confirmOptions: Electron.MessageBoxOptions = {
-          type: "question",
-          buttons: ["Restore & Restart", "Cancel"],
-          defaultId: 0,
-          cancelId: 1,
-          title: "Restore profile backup?",
-          message: `Restore ${inspected.files.length} files from backup dated ${inspected.exportedAt}?`,
-          detail:
-            "Your current state will first be backed up into pre-restore-backups/, then replaced and Astra Navi Desktop will restart to reload your profile cleanly.",
-          noLink: true,
+        const picked = owner
+          ? await dialog.showSaveDialog(owner, saveOptions)
+          : await dialog.showSaveDialog(saveOptions);
+        if (picked.canceled || !picked.filePath) {
+          return { ok: false, canceled: true };
+        }
+        try {
+          const summary = await exportProfileBackup(dataDir(), picked.filePath, {
+            passphrase: parsed.data.passphrase,
+            encryptedStore: deps.encryptedStore?.() ?? undefined,
+          });
+          return { ok: true, canceled: false, path: picked.filePath, summary };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:import-profile",
+      async (event, raw: unknown): Promise<ProfileRestoreActionResult> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = ProfileBackupPassphraseSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            canceled: false,
+            error: "Profile backup passphrase is required and cannot be empty or whitespace-only.",
+          };
+        }
+        const owner = settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : undefined;
+        const openOptions: Electron.OpenDialogOptions = {
+          title: "Restore Astra Navi Profile Backup",
+          properties: ["openFile"],
+          filters: [{ name: "Astra Navi Profile Backup", extensions: ["anprof"] }],
         };
-        const { response } = owner
-          ? await dialog.showMessageBox(owner, confirmOptions)
-          : await dialog.showMessageBox(confirmOptions);
-        if (response !== 0) return { ok: false, canceled: true };
-        await deps.beforeProfileRestore?.();
-        const result = await importProfileBackup(filePath, dataDir());
-        setTimeout(() => deps.relaunchAfterRestore?.(), 250);
-        return { ok: true, canceled: false, path: filePath, result };
-      } catch (error) {
-        return {
-          ok: false,
-          canceled: false,
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-    });
+        const picked = owner
+          ? await dialog.showOpenDialog(owner, openOptions)
+          : await dialog.showOpenDialog(openOptions);
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return { ok: false, canceled: true };
+        }
+        const filePath = picked.filePaths[0];
+        if (!filePath) return { ok: false, canceled: true };
+        try {
+          const inspected = await inspectProfileBackup(filePath, {
+            passphrase: parsed.data.passphrase,
+          });
+          const confirmOptions: Electron.MessageBoxOptions = {
+            type: "question",
+            buttons: ["Restore & Restart", "Cancel"],
+            defaultId: 0,
+            cancelId: 1,
+            title: "Restore profile backup?",
+            message: `Restore ${inspected.files.length} files from backup dated ${inspected.exportedAt}?`,
+            detail:
+              "Your current state will first be backed up into pre-restore-backups/, then replaced and Astra Navi Desktop will restart to reload your profile cleanly.",
+            noLink: true,
+          };
+          const { response } = owner
+            ? await dialog.showMessageBox(owner, confirmOptions)
+            : await dialog.showMessageBox(confirmOptions);
+          if (response !== 0) return { ok: false, canceled: true };
+          await deps.beforeProfileRestore?.();
+
+          let targetEncryptedStore = deps.encryptedStore?.() ?? undefined;
+          const isLocked = Boolean(deps.encryptionLockState?.()?.locked);
+          if (!targetEncryptedStore && isLocked) {
+            const keyringCtx = deps.recoveryTargetKeyring?.();
+            if (keyringCtx?.keyring) {
+              await quarantineLockedDataDir(dataDir(), { confirmQuarantine: true });
+              targetEncryptedStore = new EncryptedStore({
+                dataDir: dataDir(),
+                keyring: keyringCtx.keyring,
+                secretBackend: keyringCtx.secretBackend,
+              });
+            }
+          }
+
+          const result = await importProfileBackup(filePath, dataDir(), {
+            passphrase: parsed.data.passphrase,
+            ...(targetEncryptedStore ? { targetEncryptedStore } : {}),
+          });
+          setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+          return { ok: true, canceled: false, path: filePath, result };
+        } catch (error) {
+          return {
+            ok: false,
+            canceled: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:encryption-status",
+      (event): EncryptionRecoveryStatusView => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        return encryptionStatusNow();
+      },
+    );
+    ipcMain.handle(
+      "settings:retry-keyring-unlock",
+      async (
+        event,
+      ): Promise<
+        | { ok: true; status: EncryptionRecoveryStatusView }
+        | { ok: false; error: string; status: EncryptionRecoveryStatusView }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!deps.retryUnlockEncryption) {
+          const st = encryptionStatusNow();
+          return st.available
+            ? { ok: true, status: st }
+            : { ok: false, error: st.message ?? "Encryption store is locked.", status: st };
+        }
+        const res = await deps.retryUnlockEncryption();
+        const st = encryptionStatusNow();
+        if (res.ok) {
+          setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+          return { ok: true, status: st };
+        }
+        return { ok: false, error: res.error, status: st };
+      },
+    );
+    ipcMain.handle(
+      "settings:recover-encryption",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | {
+            ok: true;
+            method: "recovery-key" | "recovery-envelope" | "passphrase";
+            reboundToKeyring: boolean;
+            status: EncryptionRecoveryStatusView;
+          }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = RecoverEncryptionSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: parsed.error.issues[0]?.message ?? "Provide a recovery key or recovery passphrase.",
+          };
+        }
+        const wasLocked = Boolean(deps.encryptionLockState?.()?.locked);
+        try {
+          if (deps.recoverEncryptionAccess) {
+            const res = await deps.recoverEncryptionAccess(parsed.data);
+            if (!res.ok) return res;
+            if (wasLocked) {
+              setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+            }
+            return {
+              ok: true,
+              method: res.method,
+              reboundToKeyring: res.reboundToKeyring,
+              status: encryptionStatusNow(),
+            };
+          }
+          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
+          const keyringCtx = deps.recoveryTargetKeyring?.();
+          const recovered = await recoverEncryptedStoreAccess({
+            dataDir: targetDir,
+            recoveryKey: parsed.data.recoveryKey,
+            recoveryPassphrase: parsed.data.recoveryPassphrase,
+            keyring: keyringCtx?.keyring,
+            secretBackend: keyringCtx?.secretBackend,
+          });
+          if (wasLocked) {
+            setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+          }
+          return {
+            ok: true,
+            method: recovered.method,
+            reboundToKeyring: recovered.reboundToKeyring,
+            status: encryptionStatusNow(),
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:quarantine-locked-data",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; quarantineDir: string | null; movedFiles: string[] }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = QuarantineLockedDataSchema.safeParse(raw);
+        if (!parsed.success || parsed.data.confirmText.trim() !== "RESET") {
+          return {
+            ok: false,
+            error: 'Type "RESET" exactly to confirm moving locked encrypted files into quarantined-locked/.',
+          };
+        }
+        try {
+          if (deps.quarantineLockedData) {
+            const res = await deps.quarantineLockedData(parsed.data.confirmText.trim());
+            if (!res.ok) return res;
+            setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+            return res;
+          }
+          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
+          const res = await quarantineLockedDataDir(targetDir, { confirmQuarantine: true });
+          setTimeout(() => deps.relaunchAfterRestore?.(), 250);
+          return { ok: true, quarantineDir: res.quarantineDir, movedFiles: res.movedFiles };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:reveal-recovery-key",
+      (event): { ok: true; recoveryKey: string } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          return { ok: true, recoveryKey: enc.getRecoveryKey() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:set-recovery-passphrase",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        const parsed = RecoveryPassphraseSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error:
+              parsed.error.issues[0]?.message ??
+              "Recovery passphrase cannot be empty or whitespace-only.",
+          };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          await enc.createRecoveryEnvelope(parsed.data.passphrase);
+          return { ok: true, status: encryptionStatusNow() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
   }
 
   return {

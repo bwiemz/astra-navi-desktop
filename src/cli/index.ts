@@ -11,6 +11,7 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
+import { KeyUnavailableError } from "../core/encryptedStore.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -863,6 +864,18 @@ export async function runCli(
 
     throw new Error(`Unknown command: ${cmd}`);
   } catch (error) {
+    if (
+      error instanceof KeyUnavailableError ||
+      (error instanceof Error && (error as { code?: unknown }).code === "KEY_UNAVAILABLE")
+    ) {
+      err.write(
+        `${error.message}\n` +
+          "Recovery options:\n" +
+          "  - Set ASTRA_NAVI_PASSPHRASE and retry, OR\n" +
+          "  - Open Astra Navi Desktop Settings to unlock with your OS keyring, recovery key (ANRK1-...), recovery passphrase, or .anprof backup.\n",
+      );
+      return 1;
+    }
     err.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }

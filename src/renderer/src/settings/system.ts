@@ -1,6 +1,148 @@
 import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
 import { bridge, element, stamp } from "./dom.ts";
 
+function renderEncryptionState(view: SettingsView): void {
+  const enc = view.encryption;
+  const recoveryBanner = element("encryption-recovery-banner");
+  const lockReason = element("enc-lock-reason");
+  const lockFiles = element("enc-lock-files");
+  const statusBadge = element("enc-status-badge");
+  const statusNote = element("enc-status-note");
+  const revealBtn = element<HTMLButtonElement>("enc-reveal-key");
+  const passphraseInput = element<HTMLInputElement>("enc-recovery-passphrase");
+  const passphraseBtn = element<HTMLButtonElement>("enc-set-passphrase-btn");
+
+  if (!enc) {
+    recoveryBanner.hidden = true;
+    return;
+  }
+
+  recoveryBanner.hidden = !enc.locked;
+  if (enc.locked) {
+    lockReason.textContent =
+      enc.message ??
+      "Encrypted storage could not be unlocked automatically. Unlock your OS keyring, supply a recovery credential, restore an .anprof backup, or move locked files to quarantine.";
+    lockFiles.textContent =
+      enc.existingCiphertextFiles.length > 0
+        ? `Preserved files: ${enc.existingCiphertextFiles.join(", ")}${enc.recoveryEnvelopeConfigured ? " (recovery passphrase configured)" : ""}`
+        : "";
+  } else {
+    lockReason.textContent = "";
+    lockFiles.textContent = "";
+  }
+
+  statusBadge.classList.remove("mcp-badge-ok", "mcp-badge-off", "mcp-badge-err");
+  if (enc.locked) {
+    statusBadge.classList.add("mcp-badge-err");
+    statusBadge.textContent = "Locked";
+  } else if (enc.available) {
+    statusBadge.classList.add("mcp-badge-ok");
+    const modeLabel =
+      enc.mode === "os-keyring"
+        ? "OS Keyring (safeStorage)"
+        : enc.mode === "passphrase"
+          ? "Passphrase"
+          : "Raw Key";
+    statusBadge.textContent = enc.recoveryEnvelopeConfigured
+      ? `${modeLabel} · Recovery Passphrase Set`
+      : `${modeLabel} · Active`;
+  } else {
+    statusBadge.classList.add("mcp-badge-off");
+    statusBadge.textContent = "Unavailable";
+  }
+
+  if (enc.locked) {
+    statusNote.textContent =
+      "Storage is locked. Use the recovery panel at the top of Settings to unlock or restore.";
+  } else if (enc.mode === "passphrase") {
+    statusNote.textContent =
+      "Storage is encrypted using your passphrase. Passphrase-mode data derives its key directly from that passphrase.";
+  } else {
+    statusNote.textContent =
+      "Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM via your OS keyring. Back up your recovery key or set a recovery passphrase in case OS keychain access is ever lost.";
+  }
+
+  revealBtn.disabled = !enc.canRevealRecoveryKey;
+  passphraseInput.disabled = !enc.canSetRecoveryPassphrase;
+  passphraseBtn.disabled = !enc.canSetRecoveryPassphrase;
+}
+
+function promptProfilePassphrase(mode: "export" | "import"): Promise<string | null> {
+  const dialogEl = element<HTMLDialogElement>("profile-passphrase-dialog");
+  const form = element<HTMLFormElement>("profile-passphrase-form");
+  const title = element("profile-passphrase-dialog").querySelector("#passphrase-dialog-title");
+  const hint = element("passphrase-dialog-hint");
+  const input = element<HTMLInputElement>("profile-passphrase-input");
+  const confirmWrap = element("profile-passphrase-confirm-wrap");
+  const confirmInput = element<HTMLInputElement>("profile-passphrase-confirm");
+  const errEl = element("profile-passphrase-error");
+  const cancelBtn = element<HTMLButtonElement>("profile-passphrase-cancel");
+
+  if (title) {
+    title.textContent =
+      mode === "export"
+        ? "Encrypt Profile Backup (.anprof)"
+        : "Decrypt Profile Backup (.anprof)";
+  }
+  hint.textContent =
+    mode === "export"
+      ? "Choose a non-empty passphrase. Both the .anprof archive and any keyring-encrypted stores inside it are sealed with this passphrase."
+      : "Enter the passphrase that was used to encrypt this .anprof backup archive.";
+  confirmWrap.hidden = mode !== "export";
+  input.value = "";
+  confirmInput.value = "";
+  errEl.hidden = true;
+  errEl.textContent = "";
+
+  return new Promise<string | null>((resolve) => {
+    const cleanup = (): void => {
+      form.removeEventListener("submit", onSubmit);
+      cancelBtn.removeEventListener("click", onCancel);
+      dialogEl.removeEventListener("cancel", onDialogCancel);
+      input.value = "";
+      confirmInput.value = "";
+    };
+    const showError = (msg: string): void => {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    };
+    const onCancel = (): void => {
+      cleanup();
+      if (dialogEl.open) dialogEl.close();
+      resolve(null);
+    };
+    const onDialogCancel = (ev: Event): void => {
+      ev.preventDefault();
+      onCancel();
+    };
+    const onSubmit = (ev: Event): void => {
+      ev.preventDefault();
+      const pass = input.value;
+      if (pass.trim().length === 0) {
+        showError("Passphrase cannot be empty or whitespace-only.");
+        return;
+      }
+      if (mode === "export" && pass !== confirmInput.value) {
+        showError("Passphrases do not match.");
+        return;
+      }
+      cleanup();
+      if (dialogEl.open) dialogEl.close();
+      resolve(pass);
+    };
+
+    form.addEventListener("submit", onSubmit);
+    cancelBtn.addEventListener("click", onCancel);
+    dialogEl.addEventListener("cancel", onDialogCancel);
+    if (typeof dialogEl.showModal === "function") {
+      dialogEl.showModal();
+    } else {
+      dialogEl.setAttribute("open", "");
+    }
+    input.focus();
+  });
+}
+
 export function showSystem(view: SettingsView): void {
   const safe = view.safeModeNotice;
   const banner = element("safe-mode-banner");
@@ -8,6 +150,8 @@ export function showSystem(view: SettingsView): void {
   element("safe-mode-reason").textContent =
     safe?.reason ??
     "Safe Mode active: optional background hooks are paused until you resume them.";
+
+  renderEncryptionState(view);
 
   element<HTMLSelectElement>("windowMode").value = view.windowMode;
 
@@ -94,42 +238,192 @@ export function wireSystem(
   const exportProfileBtn = element<HTMLButtonElement>("export-profile");
   const importProfileBtn = element<HTMLButtonElement>("import-profile");
   const profileStatus = element("profile-status");
+
+  const runProfileImport = async (): Promise<void> => {
+    const passphrase = await promptProfilePassphrase("import");
+    if (!passphrase) {
+      profileStatus.textContent = "Restore canceled.";
+      return;
+    }
+    importProfileBtn.disabled = true;
+    profileStatus.textContent = "Selecting profile archive…";
+    try {
+      const res = await bridge.importProfileBackup({ passphrase });
+      if (res.ok) {
+        profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…`;
+      } else if (!res.canceled) {
+        profileStatus.textContent = `Restore failed: ${res.error ?? "Unknown error"}`;
+      } else {
+        profileStatus.textContent = "Restore canceled.";
+      }
+    } finally {
+      importProfileBtn.disabled = false;
+    }
+  };
+
   exportProfileBtn.addEventListener("click", () => {
-    exportProfileBtn.disabled = true;
-    profileStatus.textContent = "Choosing archive destination…";
-    void bridge
-      .exportProfileBackup()
-      .then((res) => {
+    void (async () => {
+      const passphrase = await promptProfilePassphrase("export");
+      if (!passphrase) {
+        profileStatus.textContent = "Export canceled.";
+        return;
+      }
+      exportProfileBtn.disabled = true;
+      profileStatus.textContent = "Choosing archive destination…";
+      try {
+        const res = await bridge.exportProfileBackup({ passphrase });
         if (res.ok) {
-          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, SHA-256 verified): ${res.path}`;
+          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, AES-256-GCM + SHA-256 verified): ${res.path}`;
           stamp("Exported profile");
         } else if (!res.canceled) {
           profileStatus.textContent = `Export failed: ${res.error ?? "Unknown error"}`;
         } else {
           profileStatus.textContent = "Export canceled.";
         }
-      })
-      .finally(() => {
+      } finally {
         exportProfileBtn.disabled = false;
-      });
+      }
+    })();
   });
 
   importProfileBtn.addEventListener("click", () => {
-    importProfileBtn.disabled = true;
-    profileStatus.textContent = "Selecting profile archive…";
+    void runProfileImport();
+  });
+
+  element<HTMLButtonElement>("enc-recovery-restore-backup").addEventListener("click", () => {
+    void runProfileImport();
+  });
+
+  const encRetryBtn = element<HTMLButtonElement>("enc-retry-unlock");
+  const encRecoveryStatus = element("enc-recovery-status");
+  encRetryBtn.addEventListener("click", () => {
+    encRetryBtn.disabled = true;
+    encRecoveryStatus.textContent = "Checking OS keyring…";
     void bridge
-      .importProfileBackup()
+      .retryKeyringUnlock()
       .then((res) => {
         if (res.ok) {
-          profileStatus.textContent = `Restored ${res.result.restoredFiles.length} files. Restarting…`;
-        } else if (!res.canceled) {
-          profileStatus.textContent = `Restore failed: ${res.error ?? "Unknown error"}`;
+          encRecoveryStatus.textContent = "OS keyring unlocked. Restarting…";
         } else {
-          profileStatus.textContent = "Restore canceled.";
+          encRecoveryStatus.textContent = res.error;
         }
       })
       .finally(() => {
-        importProfileBtn.disabled = false;
+        encRetryBtn.disabled = false;
+      });
+  });
+
+  const encRecoveryForm = element<HTMLFormElement>("enc-recovery-form");
+  const encRecoveryKind = element<HTMLSelectElement>("enc-recovery-kind");
+  const encRecoverySecret = element<HTMLInputElement>("enc-recovery-secret");
+  const encRecoverySubmit = element<HTMLButtonElement>("enc-recovery-submit");
+  encRecoveryForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const secret = encRecoverySecret.value;
+    if (secret.trim().length === 0) {
+      encRecoveryStatus.textContent = "Enter your recovery passphrase or ANRK1-… recovery key.";
+      return;
+    }
+    encRecoverySubmit.disabled = true;
+    encRecoveryStatus.textContent = "Verifying recovery credential…";
+    const payload =
+      encRecoveryKind.value === "key"
+        ? { recoveryKey: secret.trim() }
+        : { recoveryPassphrase: secret };
+    void bridge
+      .recoverEncryption(payload)
+      .then((res) => {
+        encRecoverySecret.value = "";
+        if (res.ok) {
+          encRecoveryStatus.textContent = res.reboundToKeyring
+            ? "Encryption unlocked and re-bound to OS keyring. Restarting…"
+            : "Encryption unlocked. Restarting…";
+        } else {
+          encRecoveryStatus.textContent = `Recovery failed: ${res.error}`;
+        }
+      })
+      .finally(() => {
+        encRecoverySubmit.disabled = false;
+      });
+  });
+
+  const quarantineBtn = element<HTMLButtonElement>("enc-quarantine-submit");
+  const quarantineInput = element<HTMLInputElement>("enc-quarantine-confirm");
+  quarantineBtn.addEventListener("click", () => {
+    const confirmText = quarantineInput.value.trim();
+    if (confirmText !== "RESET") {
+      encRecoveryStatus.textContent = 'Type "RESET" exactly to confirm moving locked files.';
+      return;
+    }
+    quarantineBtn.disabled = true;
+    encRecoveryStatus.textContent = "Moving locked encrypted files to quarantine…";
+    void bridge
+      .quarantineLockedData({ confirmText })
+      .then((res) => {
+        quarantineInput.value = "";
+        if (res.ok) {
+          encRecoveryStatus.textContent = `Moved ${res.movedFiles.length} file(s) to ${res.quarantineDir ?? "quarantine"}. Restarting…`;
+        } else {
+          encRecoveryStatus.textContent = res.error;
+        }
+      })
+      .finally(() => {
+        quarantineBtn.disabled = false;
+      });
+  });
+
+  const revealKeyBtn = element<HTMLButtonElement>("enc-reveal-key");
+  const hideKeyBtn = element<HTMLButtonElement>("enc-hide-key");
+  const keyBox = element("enc-recovery-key-box");
+  const keyVal = element("enc-recovery-key-value");
+  revealKeyBtn.addEventListener("click", () => {
+    revealKeyBtn.disabled = true;
+    void bridge
+      .revealRecoveryKey()
+      .then((res) => {
+        if (res.ok) {
+          keyVal.textContent = res.recoveryKey;
+          keyBox.hidden = false;
+        } else {
+          stamp(res.error, true);
+        }
+      })
+      .finally(() => {
+        revealKeyBtn.disabled = false;
+      });
+  });
+  hideKeyBtn.addEventListener("click", () => {
+    keyVal.textContent = "";
+    keyBox.hidden = true;
+  });
+
+  const setPassForm = element<HTMLFormElement>("enc-set-passphrase-form");
+  const setPassInput = element<HTMLInputElement>("enc-recovery-passphrase");
+  const setPassBtn = element<HTMLButtonElement>("enc-set-passphrase-btn");
+  const setPassStatus = element("enc-passphrase-status");
+  setPassForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const passphrase = setPassInput.value;
+    if (passphrase.trim().length === 0) {
+      setPassStatus.textContent = "Recovery passphrase cannot be empty or whitespace-only.";
+      return;
+    }
+    setPassBtn.disabled = true;
+    setPassStatus.textContent = "Saving recovery passphrase envelope…";
+    void bridge
+      .setRecoveryPassphrase({ passphrase })
+      .then((res) => {
+        setPassInput.value = "";
+        if (res.ok) {
+          setPassStatus.textContent = "Recovery passphrase saved in recovery-envelope.json (0600).";
+          void bridge.load().then(onView);
+          stamp("Recovery passphrase saved");
+        } else {
+          setPassStatus.textContent = `Failed: ${res.error}`;
+        }
+      })
+      .finally(() => {
+        setPassBtn.disabled = false;
       });
   });
 
