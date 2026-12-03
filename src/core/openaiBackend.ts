@@ -683,7 +683,7 @@ export interface BeforeModelStepResult {
 
 export type BeforeModelStepHook = (
   ctx: BeforeModelStepContext,
-) => Promise<BeforeModelStepResult | void> | BeforeModelStepResult | void;
+) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
 
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;

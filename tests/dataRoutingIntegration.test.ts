@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,7 +18,6 @@ import { ModelRouter } from "../src/core/modelRouter.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import { AnthropicAdapter } from "../src/core/providers/anthropic.ts";
 import { GeminiAdapter } from "../src/core/providers/gemini.ts";
-import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const tempDirs: string[] = [];
@@ -417,8 +416,8 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     await cleanBrain.whenIdle();
     expect(cleanBodies).toHaveLength(2);
     const auditEntries = costAudit.query({ kind: "model_call" });
-    expect(auditEntries.length).toBeGreaterThanOrEqual(1);
-    const lastAudit = auditEntries[0]!;
+    const lastAudit = auditEntries[0];
+    if (!lastAudit) throw new Error("Expected model_call audit entry");
     expect(lastAudit.provider).toBe("openai");
     expect(lastAudit.locality).toBe("remote-internet");
     expect(lastAudit.disclosedDataKinds).toContain("prompt");
@@ -582,7 +581,8 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       });
       daemon.syncRoutingAndOfflineFromConfig();
 
-      const router = daemon.getEngine()!.getModelRouter()!;
+      const router = daemon.getEngine()?.getModelRouter();
+      if (!router) throw new Error("Expected ModelRouter");
       const res = await router.dispatch({
         taskId: "default",
         providerOverride: "openai",

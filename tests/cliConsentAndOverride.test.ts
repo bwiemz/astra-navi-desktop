@@ -106,7 +106,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       expect(codeDenied).toBe(1);
       expect(fetchCalls).toBe(0);
       expect(daemon.getConfigStore().value.routing.bindings["default"]).toBeUndefined();
-      expect(daemon.getEngine()!.getModelRouter()!.getDirectBinding("default")).toBeUndefined();
+      expect(daemon.getEngine()?.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
 
       // 2. Consented --consent-remote --model=openai:gpt-4.1 succeeds for that single turn and restores "default"
       const outAllowed = captureStream();
@@ -124,7 +124,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       expect(fetchCalls).toBe(1);
       expect(outAllowed.text()).toContain("Single-turn cloud reply.");
       expect(daemon.getConfigStore().value.routing.bindings["default"]).toBeUndefined();
-      expect(daemon.getEngine()!.getModelRouter()!.getDirectBinding("default")).toBeUndefined();
+      expect(daemon.getEngine()?.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
       expect(daemon.getEffectiveInferenceLocality().provider).toBe("local");
 
       // 3. Preserves pre-existing task bindings after single-turn modelOverride AND rejects disabled cloud override
@@ -138,7 +138,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       });
       daemon.syncRoutingAndOfflineFromConfig();
 
-      const beforeBinding = daemon.getEngine()!.getModelRouter()!.getDirectBinding("default");
+      const beforeBinding = daemon.getEngine()?.getModelRouter()?.getDirectBinding("default");
       expect(beforeBinding?.provider).toBe("openai");
       expect(beforeBinding?.modelId).toBe("gpt-4.1");
 
@@ -156,7 +156,7 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       );
       expect(codeBad).toBe(1);
       expect(fetchCalls).toBe(1);
-      const afterBinding = daemon.getEngine()!.getModelRouter()!.getDirectBinding("default");
+      const afterBinding = daemon.getEngine()?.getModelRouter()?.getDirectBinding("default");
       expect(afterBinding?.provider).toBe("openai");
       expect(afterBinding?.modelId).toBe("gpt-4.1");
     } finally {

@@ -713,7 +713,7 @@ export async function runCli(
             input: stdinStream,
             output: process.stdout,
           });
-          let answer = "";
+          let answer: string;
           try {
             answer = (
               await promptRl.question(
@@ -724,7 +724,9 @@ export async function runCli(
             promptRl.close();
           }
           if (!/^(?:y|yes)$/i.test(answer)) {
-            throw new Error("Off-machine inference aborted: consent not granted.");
+            throw new Error("Off-machine inference aborted: consent not granted.", {
+              cause: error,
+            });
           }
           sessionCloudConsent = true;
           return await runOnce(true);

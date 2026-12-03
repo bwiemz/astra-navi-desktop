@@ -49,15 +49,15 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       expect(loc.leavesMachine).toBe(false);
 
       const router = daemon.getEngine()?.getModelRouter();
-      expect(router).toBeDefined();
-      const catalog = router!.listCatalog();
+      if (!router) throw new Error("Expected ModelRouter");
+      const catalog = router.listCatalog();
       const cloudEntries = catalog.registeredProviders.filter(
         (p) => p === "openai" || p === "anthropic" || p === "gemini",
       );
       expect(cloudEntries).toEqual([]);
 
       await expect(
-        router!.dispatch({
+        router.dispatch({
           taskId: "default",
           providerOverride: "openai",
           modelId: "gpt-4.1",
@@ -67,7 +67,7 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       ).rejects.toThrow();
 
       await expect(
-        router!.dispatch({
+        router.dispatch({
           taskId: "default",
           providerOverride: "anthropic",
           modelId: "claude-sonnet-4-5",
@@ -77,7 +77,7 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       ).rejects.toThrow();
 
       await expect(
-        router!.dispatch({
+        router.dispatch({
           taskId: "default",
           providerOverride: "gemini",
           modelId: "gemini-2.5-flash",
@@ -109,7 +109,8 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
     });
     await daemon.start();
     try {
-      const router = daemon.getEngine()!.getModelRouter()!;
+      const router = daemon.getEngine()?.getModelRouter();
+      if (!router) throw new Error("Expected ModelRouter");
       await daemon.getConfigStore().update({
         providers: {
           ...daemon.getConfigStore().value.providers,
