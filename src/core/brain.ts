@@ -23,6 +23,7 @@ import type { EnvironmentFacts } from "./environment.ts";
 import type { MemoryStore } from "./memory.ts";
 import { MoodStream } from "./moodStream.ts";
 import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
+import { offMachineConsentKey } from "./openaiBackend.ts";
 import type { ProviderKind } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
@@ -124,6 +125,8 @@ export interface BrainDeps {
   compiledSkills?: CompiledSkillStore;
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
   semanticResolver?: SemanticResolver;
+  /** Whether an interactive UI permission responder is attached for off-machine consent prompts. */
+  canPromptOffMachineConsent?: boolean;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
   /**
@@ -175,6 +178,10 @@ export interface SendOptions {
   taskId?: string;
   /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
   dryRun?: boolean;
+  /** Explicit per-session consent to send prompts to the off-machine route for this session. */
+  cloudConsent?: boolean;
+  /** Explicit consent to transfer sanitized prior conversation history when switching to off-machine. */
+  allowHistoryTransfer?: boolean;
 }
 
 interface QueuedMessage {
@@ -195,6 +202,8 @@ interface QueuedMessage {
   outsideText?: boolean;
   taskId?: string;
   dryRun?: boolean;
+  cloudConsent?: boolean;
+  allowHistoryTransfer?: boolean;
 }
 
 /**
@@ -452,6 +461,7 @@ export class Brain {
   private dryRunMode: boolean;
   private activeTaskId = "default";
   private readonly sessionTaskIds = new Set<string>(["default"]);
+  private readonly offMachineConsentedTargets = new Set<string>();
   private turnDryRun = false;
 
   constructor(deps: BrainDeps) {
@@ -585,6 +595,19 @@ export class Brain {
     return this.revokeTaskGrants(taskId);
   }
 
+  grantOffMachineConsent(targetKey: string): void {
+    const clean = targetKey.trim();
+    if (clean) this.offMachineConsentedTargets.add(clean);
+  }
+
+  hasOffMachineConsent(targetKey: string): boolean {
+    return this.offMachineConsentedTargets.has(targetKey.trim());
+  }
+
+  clearOffMachineConsent(): void {
+    this.offMachineConsentedTargets.clear();
+  }
+
   /** Returns false when the message was not taken (too many from other devices are already waiting). */
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
@@ -597,6 +620,10 @@ export class Brain {
       away: options.away === true,
       ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
       ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+      ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+      ...(options.allowHistoryTransfer !== undefined
+        ? { allowHistoryTransfer: options.allowHistoryTransfer }
+        : {}),
     });
     return true;
   }
@@ -694,6 +721,7 @@ export class Brain {
     this.makingRoom?.abort();
     this.turnsSinceTool = 99;
     this.allowedForChat.clear();
+    this.offMachineConsentedTargets.clear();
     this.knownAddresses.clear();
     this.notesGiven.clear();
     this.toolsOfLate.length = 0;
@@ -1053,6 +1081,37 @@ export class Brain {
           this.moodStream.push(routed.shortCircuitReply);
           this.moodStream.flush();
           return;
+        }
+      }
+      const activeLocality =
+        deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality();
+      if (activeLocality.leavesMachine && !turnDryRun) {
+        const consentKey = offMachineConsentKey(activeLocality);
+        if (message.cloudConsent === true) {
+          this.offMachineConsentedTargets.add(consentKey);
+        }
+        if (!this.offMachineConsentedTargets.has(consentKey)) {
+          if (this.turnAway || deps.canPromptOffMachineConsent === false) {
+            throw new Error(
+              `Off-machine inference consent required for ${activeLocality.provider} (${activeLocality.host ?? activeLocality.scope}).`,
+            );
+          }
+          const decision = await this.askUserDecision({
+            title: "Send prompt to off-machine model?",
+            detail: activeLocality.label,
+            note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
+            sensitive: false,
+            rememberable: true,
+            risk: "high-impact",
+          });
+          if (decision === "deny") {
+            throw new Error(
+              `Off-machine inference denied for ${activeLocality.provider} (${activeLocality.host ?? activeLocality.scope}).`,
+            );
+          }
+          if (decision === "allow-session") {
+            this.offMachineConsentedTargets.add(consentKey);
+          }
         }
       }
       const session = await deps.engine.session(this.instructions());
@@ -1864,22 +1923,22 @@ export class Brain {
     this.knownAddresses.add(Brain.addressKey(url.replace(/[.,;:!?]+$/, "")));
   }
 
-  /** Puts one question in front of the user and waits for the answer. */
-  private askUser(
+  /** Puts one question in front of the user and waits for the full decision. */
+  private askUserDecision(
     request: RequestSummary & {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
       actionPreview?: ActionPreview;
     },
-  ): Promise<boolean> {
+  ): Promise<PermissionDecision> {
     const canRemember = request.rememberable && !request.sensitive;
     const key = `${request.title}\u0000${request.detail}`;
-    if (canRemember && this.allowedForChat.has(key)) return Promise.resolve(true);
+    if (canRemember && this.allowedForChat.has(key)) return Promise.resolve("allow-session");
     const signal = this.abort?.signal;
-    if (!signal || signal.aborted) return Promise.resolve(false);
+    if (!signal || signal.aborted) return Promise.resolve("deny");
 
-    return new Promise<boolean>((resolve) => {
+    return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
       const answer = (decision: PermissionDecision): void => {
         if (!this.pendingPermissions.delete(id)) return;
@@ -1889,7 +1948,7 @@ export class Brain {
         // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
         this.deps.emit({ type: "permission-resolved", id, allowed });
         if (decision === "allow-session" && canRemember) this.allowedForChat.add(key);
-        resolve(allowed);
+        resolve(allowed ? decision : "deny");
       };
       const onAbort = (): void => answer("deny");
       this.pendingPermissions.set(id, answer);
@@ -1911,6 +1970,19 @@ export class Brain {
         request: permissionReq,
       });
     });
+  }
+
+  /** Puts one question in front of the user and waits for the answer. */
+  private async askUser(
+    request: RequestSummary & {
+      sensitive: boolean;
+      rememberable: boolean;
+      risk?: PermissionRiskLevel;
+      actionPreview?: ActionPreview;
+    },
+  ): Promise<boolean> {
+    const decision = await this.askUserDecision(request);
+    return decision === "allow" || decision === "allow-session";
   }
 
   private async loadHistory(): Promise<ChatHistoryItem[]> {

@@ -53,7 +53,13 @@ import { ModelRouter } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
 import { OfflineCoordinator } from "../core/offlineCoordinator.ts";
-import type { OpenAiServerPreset } from "../core/openaiBackend.ts";
+import {
+  classifyInferenceEndpoint,
+  describeEffectiveInferenceLocality,
+  offMachineConsentKey,
+  type EffectiveInferenceLocality,
+  type OpenAiServerPreset,
+} from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
 import { buildActionPreview } from "../core/permissions.ts";
 import {
@@ -125,7 +131,7 @@ import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import { registerWorkspaceWorkflowSubsystem } from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
-import type { BrainEvent } from "../shared/ipc.ts";
+import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
@@ -234,6 +240,8 @@ export interface DaemonUiBridge {
   rereadStationAccount?: () => Promise<void>;
   detectFirewall?: () => Promise<void>;
   onCoachStep?: (payload: CoachOverlayPayload | null) => void;
+  onRouteChanged?: () => void;
+  supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
 }
 
@@ -355,6 +363,9 @@ export class AstraDaemon {
   private spatialBinder: SpatialContextBinder | null = null;
   private safetyHandle: SafetySubsystemHandle | null = null;
   private ipcServer: DaemonIpcServer | null = null;
+  private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
+  private readonly offMachineConsentedTargets = new Set<string>();
+  private lastEffectiveConsentTarget = "";
 
   readonly traces = new TraceKeeper(40);
   readonly awayTraces = new TraceKeeper(20);
@@ -603,31 +614,98 @@ export class AstraDaemon {
     this.modelRouter.registerProvider(
       new MlxAdapter({ fetchImpl: this.options.fetchImpl }),
     );
-    this.modelRouter.registerProvider(
-      new OpenAiAdapter({
-        baseUrl: cfg.providers.openai.baseUrl || cfg.inference.baseUrl || "https://api.openai.com/v1",
-        model: cfg.providers.openai.model || cfg.inference.model || "gpt-4.1",
-        apiKey: cfg.providers.openai.apiKey || cfg.inference.apiKey,
-        preset: cfg.inference.preset,
-        fetchImpl: this.options.fetchImpl,
-      }),
-    );
-    this.modelRouter.registerProvider(
-      new AnthropicAdapter({
-        baseUrl: cfg.providers.anthropic.baseUrl,
-        model: cfg.providers.anthropic.model,
-        apiKey: cfg.providers.anthropic.apiKey,
-        fetchImpl: this.options.fetchImpl,
-      }),
-    );
-    this.modelRouter.registerProvider(
-      new GeminiAdapter({
-        baseUrl: cfg.providers.gemini.baseUrl,
-        model: cfg.providers.gemini.model,
-        apiKey: cfg.providers.gemini.apiKey,
-        fetchImpl: this.options.fetchImpl,
-      }),
-    );
+    if (cfg.providers.openai.enabled) {
+      this.modelRouter.registerProvider(
+        new OpenAiAdapter({
+          baseUrl: cfg.providers.openai.baseUrl,
+          model: cfg.providers.openai.model,
+          apiKey: cfg.providers.openai.apiKey,
+          fetchImpl: this.options.fetchImpl,
+        }),
+      );
+    } else {
+      this.modelRouter.unregisterProvider("openai");
+    }
+    if (cfg.providers.anthropic.enabled) {
+      this.modelRouter.registerProvider(
+        new AnthropicAdapter({
+          baseUrl: cfg.providers.anthropic.baseUrl,
+          model: cfg.providers.anthropic.model,
+          apiKey: cfg.providers.anthropic.apiKey,
+          fetchImpl: this.options.fetchImpl,
+        }),
+      );
+    } else {
+      this.modelRouter.unregisterProvider("anthropic");
+    }
+    if (cfg.providers.gemini.enabled) {
+      this.modelRouter.registerProvider(
+        new GeminiAdapter({
+          baseUrl: cfg.providers.gemini.baseUrl,
+          model: cfg.providers.gemini.model,
+          apiKey: cfg.providers.gemini.apiKey,
+          fetchImpl: this.options.fetchImpl,
+        }),
+      );
+    } else {
+      this.modelRouter.unregisterProvider("gemini");
+    }
+  }
+
+  getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality {
+    if (this.activeTurnLocalityOverride) {
+      return this.activeTurnLocalityOverride;
+    }
+    if (this.engine) {
+      return this.engine.effectiveLocality(taskId);
+    }
+    const cfg = this.config.value;
+    const activeTask = taskId ?? "default";
+    const binding = this.modelRouter?.getBinding(activeTask) ?? cfg.routing.bindings[activeTask] ?? cfg.routing.bindings["default"];
+    return describeEffectiveInferenceLocality({
+      inference: cfg.inference,
+      binding: binding
+        ? {
+            provider: binding.provider,
+            modelId: binding.modelId,
+            ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+          }
+        : null,
+      providers: cfg.providers,
+    });
+  }
+
+  grantOffMachineSessionConsent(targetKey?: string): string {
+    const loc = this.getEffectiveInferenceLocality();
+    const key = targetKey?.trim() || offMachineConsentKey(loc);
+    this.offMachineConsentedTargets.add(key);
+    this.brain?.grantOffMachineConsent(key);
+    return key;
+  }
+
+  clearOffMachineSessionConsent(): void {
+    this.offMachineConsentedTargets.clear();
+    this.brain?.clearOffMachineConsent();
+  }
+
+  getOffMachineConsentState(taskId?: string): {
+    activeTarget: EffectiveInferenceLocality;
+    consentRequired: boolean;
+    consented: boolean;
+    consentedTargets: string[];
+  } {
+    const activeTarget = this.getEffectiveInferenceLocality(taskId);
+    const key = offMachineConsentKey(activeTarget);
+    const consented =
+      !activeTarget.leavesMachine ||
+      this.offMachineConsentedTargets.has(key) ||
+      (this.brain?.hasOffMachineConsent(key) ?? false);
+    return {
+      activeTarget,
+      consentRequired: activeTarget.leavesMachine && !consented,
+      consented,
+      consentedTargets: [...this.offMachineConsentedTargets],
+    };
   }
 
   syncRoutingAndOfflineFromConfig(): void {
@@ -651,6 +729,13 @@ export class AstraDaemon {
         enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
       });
     }
+    const nextLoc = this.getEffectiveInferenceLocality();
+    const nextKey = nextLoc.leavesMachine ? offMachineConsentKey(nextLoc) : "";
+    if (this.lastEffectiveConsentTarget && this.lastEffectiveConsentTarget !== nextKey) {
+      this.clearOffMachineSessionConsent();
+    }
+    this.lastEffectiveConsentTarget = nextKey;
+    this.uiBridge.onRouteChanged?.();
   }
 
   async start(): Promise<void> {
@@ -722,6 +807,7 @@ export class AstraDaemon {
         escalateOnClaimFlag: true,
       },
       userAddress: () => this.config.value.character.userAddress,
+      fetchImpl: this.options.fetchImpl,
     });
 
     const gameOnCard = (): Promise<string | null> =>
@@ -747,6 +833,7 @@ export class AstraDaemon {
       modelRouter: this.modelRouter,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
+      providerConfigs: () => this.config.value.providers,
       fetchImpl: this.options.fetchImpl,
       onStatus: (status) => this.uiBridge.onEngineStatus?.(status),
       onDownloadUpdate: (dl) => this.uiBridge.onDownloadUpdate?.(dl),
@@ -1048,6 +1135,7 @@ export class AstraDaemon {
       historyFile: historyFile(this.dataPath),
       compiledSkills: this.compiledSkills ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
+      canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onTrace: (trace) => {
         const ttsMs = this.uiBridge.getTtsMsThisTurn?.() ?? 0;
         const enriched: TurnTrace =
@@ -1649,6 +1737,8 @@ export class AstraDaemon {
       spoken?: boolean;
       away?: boolean;
       dryRun?: boolean;
+      cloudConsent?: boolean;
+      allowHistoryTransfer?: boolean;
       pointerContext?: SpatialContext | string;
     },
     onEvent?: (event: string, params: unknown) => void,
@@ -1672,6 +1762,14 @@ export class AstraDaemon {
       if (!isValidProviderKind(providerRaw) || !modelId) {
         throw new Error(
           `Invalid modelOverride "${params.modelOverride}": provider must be one of ${VALID_PROVIDER_KINDS.join(", ")} with a non-empty modelId.`,
+        );
+      }
+      if (
+        (providerRaw === "openai" || providerRaw === "anthropic" || providerRaw === "gemini") &&
+        this.config.value.providers[providerRaw].enabled !== true
+      ) {
+        throw new Error(
+          `Cloud provider "${providerRaw}" is disabled by default. Enable providers.${providerRaw}.enabled in config or Settings before using it.`,
         );
       }
       parsedOverride = { provider: providerRaw, modelId };
@@ -1700,6 +1798,9 @@ export class AstraDaemon {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
+      const prevDirectBinding = parsedOverride
+        ? (this.engine?.getDirectTaskBinding(taskId) ?? this.modelRouter?.getDirectBinding(taskId))
+        : undefined;
       if (parsedOverride) {
         if (this.engine) {
           this.engine.bindTaskModel({
@@ -1714,89 +1815,164 @@ export class AstraDaemon {
             modelId: parsedOverride.modelId,
           });
         }
-      }
-
-      if (dryRun) {
-        const routeBinding = this.modelRouter?.getBinding(taskId);
-        const hasBoundNonLocal = Boolean(
-          routeBinding && routeBinding.provider !== "local-llama",
-        );
-        const hasRemoteInference =
-          this.config.value.inference.provider === "openai-compatible" &&
-          this.config.value.inference.baseUrl.trim().length > 0;
-        const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
-        const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
-
-        if (!hasConfiguredModel) {
-          const safetyServices = brain.getSafetyServices();
-          const dryRunner =
-            this.safetyHandle?.dryRunner ??
-            safetyServices.dryRunner ??
-            new CausalDryRunner({
-              home: this.environment?.home,
-              privateDirs: [this.dataPath],
-            });
-          const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
-          const ws = this.getWorkspaceDir();
-          const preview = buildActionPreview(
-            "run_command",
-            { command: effectiveText },
-            { sensitive: false, reason: "Dry-run preview" },
-            { workspace: ws, home: this.environment?.home },
-          );
-          let simSummary: string;
-          try {
-            const sim = await dryRunner.dryRunSingleCommand(
-              text,
-              ws,
-              "Dry-run chat preview",
-              { isolatedOnly: true },
-            );
-            simSummary = sim.summary;
-          } catch {
-            simSummary = `Dry-run (non-executing): ${preview.summary}`;
-          }
-          const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
-          costAudit?.record({
-            taskId,
-            kind: "dry_run",
-            seenSummary: preview.summary,
-            disclosedDataKinds: [],
-            disclosedTargets: ["causal-dry-runner"],
-            dryRun: true,
-          });
-          onEvent?.("brain:event", { type: "text", delta: reply });
-          onEvent?.("brain:event", { type: "done" });
-          return { ok: true, taskId, reply, dryRun: true };
-        }
-      }
-
-      this.engine?.setActiveTask(taskId);
-      const chunks: string[] = [];
-      const listener = (ev: BrainEvent): void => {
-        onEvent?.("brain:event", ev);
-        if (ev.type === "text") {
-          chunks.push(ev.delta);
-        }
-      };
-      this.brainEventListeners.add(listener);
-      try {
-        brain.send(effectiveText, {
-          spoken: params.spoken === true,
-          away: params.away === true,
-          taskId,
-          ...(dryRun ? { dryRun: true } : {}),
+        this.activeTurnLocalityOverride = describeEffectiveInferenceLocality({
+          inference: {
+            ...this.config.value.inference,
+            provider: "local",
+          },
+          binding: {
+            provider: parsedOverride.provider,
+            modelId: parsedOverride.modelId,
+          },
+          providers: this.config.value.providers,
         });
-        await brain.whenIdle();
-      } finally {
-        this.brainEventListeners.delete(listener);
+        this.uiBridge.onRouteChanged?.();
       }
-      return {
-        ok: true,
-        taskId,
-        reply: chunks.join(""),
-        ...(dryRun ? { dryRun: true } : {}),
-      };
+
+      try {
+        if (!parsedOverride && this.config.value.inference.provider !== "openai-compatible") {
+          const activeBinding = this.modelRouter?.getBinding(taskId);
+          if (
+            activeBinding &&
+            (activeBinding.provider === "openai" ||
+              activeBinding.provider === "anthropic" ||
+              activeBinding.provider === "gemini") &&
+            this.config.value.providers[activeBinding.provider].enabled !== true
+          ) {
+            const loopbackCheck = activeBinding.baseUrl
+              ? classifyInferenceEndpoint(activeBinding.baseUrl)
+              : null;
+            const isExplicitLoopback = Boolean(
+              activeBinding.provider === "openai" &&
+                loopbackCheck?.ok &&
+                loopbackCheck.scope === "local-loopback",
+            );
+            if (!isExplicitLoopback) {
+              throw new Error(
+                `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
+              );
+            }
+          }
+        }
+
+        if (dryRun) {
+          const routeBinding = this.modelRouter?.getBinding(taskId);
+          const hasBoundNonLocal = Boolean(
+            routeBinding && routeBinding.provider !== "local-llama",
+          );
+          const hasRemoteInference =
+            this.config.value.inference.provider === "openai-compatible" &&
+            this.config.value.inference.baseUrl.trim().length > 0;
+          const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
+          const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+
+          if (!hasConfiguredModel) {
+            const safetyServices = brain.getSafetyServices();
+            const dryRunner =
+              this.safetyHandle?.dryRunner ??
+              safetyServices.dryRunner ??
+              new CausalDryRunner({
+                home: this.environment?.home,
+                privateDirs: [this.dataPath],
+              });
+            const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
+            const ws = this.getWorkspaceDir();
+            const preview = buildActionPreview(
+              "run_command",
+              { command: effectiveText },
+              { sensitive: false, reason: "Dry-run preview" },
+              { workspace: ws, home: this.environment?.home },
+            );
+            let simSummary: string;
+            try {
+              const sim = await dryRunner.dryRunSingleCommand(
+                text,
+                ws,
+                "Dry-run chat preview",
+                { isolatedOnly: true },
+              );
+              simSummary = sim.summary;
+            } catch {
+              simSummary = `Dry-run (non-executing): ${preview.summary}`;
+            }
+            const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
+            costAudit?.record({
+              taskId,
+              kind: "dry_run",
+              seenSummary: preview.summary,
+              disclosedDataKinds: ["prompt"],
+              disclosedTargets: ["causal-dry-runner"],
+              dryRun: true,
+            });
+            onEvent?.("brain:event", { type: "text", delta: reply });
+            onEvent?.("brain:event", { type: "done" });
+            return { ok: true, taskId, reply, dryRun: true };
+          }
+        }
+
+        const effectiveLoc = this.getEffectiveInferenceLocality(taskId);
+        if (effectiveLoc.leavesMachine && !dryRun) {
+          const consentKey = offMachineConsentKey(effectiveLoc);
+          if (params.cloudConsent === true) {
+            this.offMachineConsentedTargets.add(consentKey);
+            brain.grantOffMachineConsent(consentKey);
+          } else if (
+            !this.offMachineConsentedTargets.has(consentKey) &&
+            !brain.hasOffMachineConsent(consentKey)
+          ) {
+            if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
+              throw new Error(
+                `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
+              );
+            }
+          }
+        }
+
+        this.engine?.setActiveTask(taskId);
+        const chunks: string[] = [];
+        let turnError: string | null = null;
+        const listener = (ev: BrainEvent): void => {
+          onEvent?.("brain:event", ev);
+          if (ev.type === "text") {
+            chunks.push(ev.delta);
+          } else if (ev.type === "error") {
+            turnError = ev.message;
+          }
+        };
+        this.brainEventListeners.add(listener);
+        try {
+          brain.send(effectiveText, {
+            spoken: params.spoken === true,
+            away: params.away === true,
+            taskId,
+            ...(dryRun ? { dryRun: true } : {}),
+            ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
+            ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
+          });
+          await brain.whenIdle();
+        } finally {
+          this.brainEventListeners.delete(listener);
+        }
+        if (turnError !== null) {
+          throw new Error(turnError);
+        }
+        return {
+          ok: true,
+          taskId,
+          reply: chunks.join(""),
+          ...(dryRun ? { dryRun: true } : {}),
+        };
+      } finally {
+        if (parsedOverride) {
+          if (this.engine) {
+            this.engine.restoreDirectTaskBinding(taskId, prevDirectBinding);
+          } else {
+            this.modelRouter?.restoreDirectBinding(taskId, prevDirectBinding);
+          }
+          this.activeTurnLocalityOverride = null;
+          this.uiBridge.onRouteChanged?.();
+        }
+      }
     };
 
     const run = this.chatSendQueue.then(executeTurn);
@@ -1818,12 +1994,32 @@ export class AstraDaemon {
         return { ok: true };
       },
       "chat.new": async () => {
+        this.offMachineConsentedTargets.clear();
         await this.brain?.newConversation();
         return { ok: true };
       },
       "chat.interrupt": () => {
         this.brain?.interrupt();
         return { ok: true };
+      },
+      "permission.answer": (params) => {
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        const decision = params["decision"];
+        const valid: readonly unknown[] = ["allow", "allow-session", "deny"];
+        if (!id || !valid.includes(decision)) {
+          throw new Error('permission.answer requires "id" and decision ("allow"|"allow-session"|"deny").');
+        }
+        this.brain?.answerPermission(id, decision as PermissionDecision);
+        return { ok: true };
+      },
+      "routing.getSessionConsent": (params) => {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() || undefined : undefined;
+        return this.getOffMachineConsentState(taskId);
+      },
+      "routing.grantSessionConsent": (params) => {
+        const targetKey = typeof params["targetKey"] === "string" ? params["targetKey"] : undefined;
+        const key = this.grantOffMachineSessionConsent(targetKey);
+        return { ok: true, grantedKey: key };
       },
       "chat.send": (params, ctx) => {
         const rawPointer = params["pointerContext"];
@@ -1841,6 +2037,8 @@ export class AstraDaemon {
             spoken: params["spoken"] === true,
             away: params["away"] === true,
             dryRun: params["dryRun"] === true,
+            cloudConsent: params["cloudConsent"] === true,
+            allowHistoryTransfer: params["allowHistoryTransfer"] === true,
             ...(pointerContext !== undefined ? { pointerContext } : {}),
           },
           (event, evParams) => ctx.emitEvent(event, evParams),
@@ -1911,6 +2109,7 @@ export class AstraDaemon {
         await this.config.update({
           routing: { ...this.config.value.routing, bindings: nextBindings },
         });
+        this.uiBridge.onRouteChanged?.();
         return binding;
       },
       "model.unbindTask": async (params) => {
@@ -1923,6 +2122,7 @@ export class AstraDaemon {
           Object.entries(this.config.value.routing.bindings).filter(([k]) => k !== taskId),
         );
         await this.config.update({ routing: { ...this.config.value.routing, bindings: copy } });
+        this.uiBridge.onRouteChanged?.();
         return { removed };
       },
       "routing.getPolicy": () => ({

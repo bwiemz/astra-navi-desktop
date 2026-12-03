@@ -1029,6 +1029,13 @@ async function main(): Promise<void> {
       new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
     formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
     uiBridge: {
+      supportsPermissionPrompts: true,
+      onRouteChanged: () => {
+        queueMicrotask(() => {
+          sendToWindow("app:state", appState(false));
+          rebuildTrayMenu();
+        });
+      },
       onBrainEvent: (event) => {
         if (event.type === "status" && event.state === "thinking") {
           ttsThisTurn = 0;

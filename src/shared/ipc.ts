@@ -131,7 +131,7 @@ export interface DropFilesResult {
 }
 
 export interface InferenceLocalityView {
-  provider: "local" | "openai-compatible";
+  provider: "local" | "openai-compatible" | "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
   scope: "local-gguf" | "local-loopback" | "private-lan" | "remote-internet";
   host: string | null;
   leavesMachine: boolean;

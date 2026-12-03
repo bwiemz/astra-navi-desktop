@@ -31,10 +31,13 @@ import {
 } from "./modelBundle.ts";
 import {
   classifyInferenceEndpoint,
+  describeEffectiveInferenceLocality,
   describeInferenceLocality,
   openAiSideQuestion,
   OpenAiCompatibleSession,
   type ChatSessionLike,
+  type EffectiveInferenceLocality,
+  type EffectiveInferenceLocalityInput,
   type InferenceBackendConfig,
 } from "./openaiBackend.ts";
 import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
@@ -155,6 +158,8 @@ export interface EngineOptions {
   offlineCoordinator?: OfflineCoordinator;
   /** Active logical task ID used for per-task model routing (defaults to "default"). */
   activeTaskId?: string;
+  /** Optional provider endpoint configs for effective locality reporting. */
+  providerConfigs?: () => EffectiveInferenceLocalityInput["providers"];
   onStatus(status: EngineStatus): void;
   onDownloadUpdate?(state: ModelDownloadState): void;
 }
@@ -697,6 +702,21 @@ export class LocalEngine {
     return removed;
   }
 
+  getDirectTaskBinding(taskId = "default"): ModelBinding | undefined {
+    return this.modelRouter?.getDirectBinding(taskId);
+  }
+
+  restoreDirectTaskBinding(taskId: string, previous: ModelBinding | undefined): void {
+    if (!this.modelRouter) return;
+    if (taskId === this.activeTaskId) {
+      this.syncHistoryFromActiveSession();
+    }
+    this.modelRouter.restoreDirectBinding(taskId, previous);
+    if (taskId === this.activeTaskId) {
+      this.routedStale = true;
+    }
+  }
+
   routeSummary(): {
     activeTaskId: string;
     binding: ModelBinding | null;
@@ -1101,6 +1121,41 @@ export class LocalEngine {
         apiKey: "",
       },
     );
+  }
+
+  /** Returns effective locality across `inference`, `ModelRouter` bindings, and provider configs. */
+  effectiveLocality(taskId = this.activeTaskId): EffectiveInferenceLocality {
+    const inf = this.options.inference ?? {
+      provider: "local",
+      preset: "ollama",
+      baseUrl: "",
+      model: "",
+      apiKey: "",
+    };
+    if (inf.provider === "openai-compatible") {
+      return describeInferenceLocality(inf);
+    }
+    const binding = this.modelRouter ? this.modelRouter.getBinding(taskId) : null;
+    let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
+    if (this.modelRouter && binding) {
+      try {
+        const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+        activeRoute = {
+          provider: resolved.adapter.id,
+          modelId: resolved.binding.modelId,
+          locality: resolved.adapter.locality,
+          baseUrl: resolved.binding.baseUrl,
+        };
+      } catch {
+        activeRoute = null;
+      }
+    }
+    return describeEffectiveInferenceLocality({
+      inference: inf,
+      activeRoute,
+      binding,
+      providers: this.options.providerConfigs?.(),
+    });
   }
 
   /** Aborts and awaits all active background workers / side questions (e.g. research jobs). */

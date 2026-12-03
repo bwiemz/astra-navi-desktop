@@ -377,16 +377,19 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     await config.update({
       providers: {
         openai: {
+          enabled: false,
           baseUrl: "https://custom-openai-gw.example/v1",
           model: "gpt-4.1",
           apiKey: "sk-openai-live-987654",
         },
         anthropic: {
+          enabled: false,
           baseUrl: "https://custom-anthropic-gw.example",
           model: "claude-sonnet-4-5",
           apiKey: "k9x",
         },
         gemini: {
+          enabled: false,
           baseUrl: "https://custom-gemini-gw.example",
           model: "gemini-2.5-flash",
           apiKey: "4829",

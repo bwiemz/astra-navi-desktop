@@ -404,6 +404,7 @@ const ConfigSchema = z.object({
     .object({
       openai: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.openai.com/v1"),
           model: z.string().max(200).default("gpt-4.1"),
           apiKey: z.string().max(400).default(""),
@@ -411,6 +412,7 @@ const ConfigSchema = z.object({
         .prefault({}),
       anthropic: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.anthropic.com"),
           model: z.string().max(200).default("claude-sonnet-4-5"),
           apiKey: z.string().max(400).default(""),
@@ -418,6 +420,7 @@ const ConfigSchema = z.object({
         .prefault({}),
       gemini: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://generativelanguage.googleapis.com"),
           model: z.string().max(200).default("gemini-2.5-flash"),
           apiKey: z.string().max(400).default(""),

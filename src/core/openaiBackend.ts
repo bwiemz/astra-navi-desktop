@@ -289,6 +289,135 @@ export function describeInferenceLocality(config: InferenceBackendConfig): {
   };
 }
 
+const DEFAULT_PROVIDER_URLS: Readonly<Record<"openai" | "anthropic" | "gemini" | "mlx", string>> = {
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  mlx: "http://127.0.0.1:8080",
+};
+
+export interface EffectiveInferenceLocalityInput {
+  inference: InferenceBackendConfig;
+  activeRoute?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    locality: InferenceScope;
+    baseUrl?: string;
+  } | null;
+  binding?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    baseUrl?: string;
+  } | null;
+  providers?: {
+    openai?: { enabled?: boolean; baseUrl?: string; model?: string };
+    anthropic?: { enabled?: boolean; baseUrl?: string; model?: string };
+    gemini?: { enabled?: boolean; baseUrl?: string; model?: string };
+  };
+}
+
+export interface EffectiveInferenceLocality {
+  provider: "local" | "openai-compatible" | "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+  scope: InferenceScope;
+  host: string | null;
+  leavesMachine: boolean;
+  label: string;
+}
+
+export function offMachineConsentKey(loc: {
+  provider: string;
+  scope: string;
+  host?: string | null;
+}): string {
+  return `${loc.provider}:${loc.scope}:${loc.host ?? ""}`;
+}
+
+/**
+ * Resolves the effective inference locality across `config.inference`, active `ModelRouter`
+ * routes, per-task `routing.bindings`, and single-turn `modelOverride`s.
+ */
+export function describeEffectiveInferenceLocality(
+  input: EffectiveInferenceLocalityInput,
+): EffectiveInferenceLocality {
+  if (input.inference.provider === "openai-compatible") {
+    return describeInferenceLocality(input.inference);
+  }
+  const route =
+    input.activeRoute && input.activeRoute.provider !== "local-llama"
+      ? input.activeRoute
+      : input.binding && input.binding.provider !== "local-llama"
+        ? input.binding
+        : null;
+  if (!route) {
+    return describeInferenceLocality({ ...input.inference, provider: "local" });
+  }
+  const provider = route.provider;
+  const modelLabel = route.modelId?.trim() || provider;
+  if (provider === "mlx") {
+    const rawUrl = route.baseUrl?.trim() || DEFAULT_PROVIDER_URLS.mlx;
+    const checked = classifyInferenceEndpoint(rawUrl);
+    const host = checked.ok ? checked.host : "127.0.0.1:8080";
+    return {
+      provider: "mlx",
+      scope: "local-loopback",
+      host,
+      leavesMachine: false,
+      label: `${modelLabel} (MLX local · ${host})`,
+    };
+  }
+  if (provider === "local-llama") {
+    return describeInferenceLocality({ ...input.inference, provider: "local" });
+  }
+  const defaultUrl = DEFAULT_PROVIDER_URLS[provider];
+  const configuredUrl =
+    provider === "openai"
+      ? input.providers?.openai?.baseUrl
+      : provider === "anthropic"
+        ? input.providers?.anthropic?.baseUrl
+        : input.providers?.gemini?.baseUrl;
+  const effectiveUrl = route.baseUrl?.trim() || configuredUrl?.trim() || defaultUrl;
+  const checked = classifyInferenceEndpoint(effectiveUrl);
+  if (!checked.ok) {
+    const fallbackLocality: InferenceScope =
+      "locality" in route && typeof (route as { locality?: unknown }).locality === "string"
+        ? (route as { locality: InferenceScope }).locality
+        : "remote-internet";
+    const leaves = fallbackLocality !== "local-gguf" && fallbackLocality !== "local-loopback";
+    return {
+      provider,
+      scope: fallbackLocality,
+      host: null,
+      leavesMachine: leaves,
+      label: `${modelLabel} (${provider})`,
+    };
+  }
+  if (checked.scope === "local-loopback") {
+    return {
+      provider,
+      scope: "local-loopback",
+      host: checked.host,
+      leavesMachine: false,
+      label: `${modelLabel} (Local server · ${checked.host})`,
+    };
+  }
+  if (checked.scope === "private-lan") {
+    return {
+      provider,
+      scope: "private-lan",
+      host: checked.host,
+      leavesMachine: true,
+      label: `${modelLabel} (LAN · ${checked.host})`,
+    };
+  }
+  return {
+    provider,
+    scope: "remote-internet",
+    host: checked.host,
+    leavesMachine: true,
+    label: `${modelLabel} (External API · ${checked.host})`,
+  };
+}
+
 const OPENAI_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export interface OpenAiToolNameMap {

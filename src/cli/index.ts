@@ -55,6 +55,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "foreground" &&
           key !== "standalone" &&
           key !== "dry-run" &&
+          key !== "consent-remote" &&
+          key !== "yes-remote" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -82,8 +84,8 @@ function printHelp(out: CliOutputStream): void {
       "Usage:",
       "  astra health [--json]",
       "  astra status [--json]",
-      "  astra chat [message] [--task <id>] [--model <provider:model>] [--dry-run] [--standalone] [--json]",
-      "  astra run <prompt> [--task <id>] [--model <provider:model>] [--auto-approve allow|deny] [--dry-run] [--json]",
+      "  astra chat [message] [--task <id>] [--model <provider:model>] [--consent-remote] [--dry-run] [--standalone] [--json]",
+      "  astra run <prompt> [--task <id>] [--model <provider:model>] [--consent-remote] [--auto-approve allow|deny] [--dry-run] [--json]",
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
@@ -640,42 +642,52 @@ export async function runCli(
       const taskId = typeof flags["task"] === "string" ? flags["task"] : "default";
       const modelOverride = typeof flags["model"] === "string" ? flags["model"] : undefined;
       const dryRun = flags["dry-run"] === true;
+      let sessionCloudConsent = flags["consent-remote"] === true || flags["yes-remote"] === true;
       const messageText = positional.slice(1).join(" ").trim();
+      const stdinStream = deps.stdin ?? process.stdin;
+      const canPromptConsent =
+        !asJson &&
+        Boolean(
+          (stdinStream as NodeJS.ReadStream & { isTTY?: boolean }).isTTY ||
+            (deps.stdin && process.stdin.isTTY),
+        );
 
       if (cmd === "run" && !messageText) {
         throw new Error("Usage: astra run <prompt>");
       }
 
-      if (messageText) {
-        const { result } = await withClientOrStandalone(
-          deps,
-          standalone,
-          (c) =>
-            c.call(
-              "chat.send",
-              {
-                taskId,
-                text: messageText,
-                ...(modelOverride ? { modelOverride } : {}),
-                ...(dryRun ? { dryRun: true } : {}),
-              },
-              (ev) => {
-                if (!asJson && ev.event === "brain:event") {
-                  const be = ev.params as { type?: string; delta?: string };
-                  if (be.type === "text" && typeof be.delta === "string") {
-                    out.write(be.delta);
-                  }
-                }
-              },
-            ),
-          async (d) => {
-            if (dryRun) {
-              return await d.sendChat(
+      const sendWithConsent = async (textToSend: string): Promise<unknown> => {
+        const runOnce = async (consent: boolean): Promise<unknown> => {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            (c) =>
+              c.call(
+                "chat.send",
                 {
                   taskId,
-                  text: messageText,
+                  text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
-                  dryRun: true,
+                  ...(dryRun ? { dryRun: true } : {}),
+                  ...(consent ? { cloudConsent: true } : {}),
+                },
+                (ev) => {
+                  if (!asJson && ev.event === "brain:event") {
+                    const be = ev.params as { type?: string; delta?: string };
+                    if (be.type === "text" && typeof be.delta === "string") {
+                      out.write(be.delta);
+                    }
+                  }
+                },
+              ),
+            async (d) =>
+              await d.sendChat(
+                {
+                  taskId,
+                  text: textToSend,
+                  ...(modelOverride ? { modelOverride } : {}),
+                  ...(dryRun ? { dryRun: true } : {}),
+                  ...(consent ? { cloudConsent: true } : {}),
                 },
                 (ev, evParams) => {
                   if (!asJson && ev === "brain:event") {
@@ -685,27 +697,42 @@ export async function runCli(
                     }
                   }
                 },
-              );
-            }
-            const brain = d.getBrain();
-            if (!brain) throw new Error("Brain unavailable.");
-            if (modelOverride) {
-              const parsed = parseProviderModelSpec(modelOverride);
-              d.getModelRouter()?.bindTask({ taskId, ...parsed });
-            }
-            d.getEngine()?.setActiveTask(taskId);
-            brain.send(messageText);
-            await brain.whenIdle();
-            const history = d.getEngine()?.getHistory() ?? [];
-            const last = [...history].reverse().find((h) => h.type === "model");
-            const reply =
-              last && last.type === "model"
-                ? last.response.filter((p): p is string => typeof p === "string").join("")
-                : "";
-            if (!asJson && reply) out.write(reply);
-            return { ok: true, taskId, reply };
-          },
-        );
+              ),
+          );
+          return result;
+        };
+
+        try {
+          return await runOnce(sessionCloudConsent);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
+            throw error;
+          }
+          const promptRl = createInterface({
+            input: stdinStream,
+            output: process.stdout,
+          });
+          let answer = "";
+          try {
+            answer = (
+              await promptRl.question(
+                `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
+              )
+            ).trim();
+          } finally {
+            promptRl.close();
+          }
+          if (!/^(?:y|yes)$/i.test(answer)) {
+            throw new Error("Off-machine inference aborted: consent not granted.");
+          }
+          sessionCloudConsent = true;
+          return await runOnce(true);
+        }
+      };
+
+      if (messageText) {
+        const result = await sendWithConsent(messageText);
         if (asJson) {
           out.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -716,7 +743,7 @@ export async function runCli(
 
       // Interactive REPL mode for `astra chat` without positional prompt.
       const rl = createInterface({
-        input: deps.stdin ?? process.stdin,
+        input: stdinStream,
         output: process.stdout,
       });
       try {
@@ -726,11 +753,13 @@ export async function runCli(
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
+            sessionCloudConsent = flags["consent-remote"] === true || flags["yes-remote"] === true;
             await withClientOrStandalone(
               deps,
               standalone,
               (c) => c.call("chat.new"),
               async (d) => {
+                d.clearOffMachineSessionConsent();
                 await d.getBrain()?.newConversation();
                 return { ok: true };
               },
@@ -738,26 +767,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await withClientOrStandalone(
-            deps,
-            standalone,
-            (c) =>
-              c.call("chat.send", { taskId, text: line, ...(modelOverride ? { modelOverride } : {}) }, (ev) => {
-                if (ev.event === "brain:event") {
-                  const be = ev.params as { type?: string; delta?: string };
-                  if (be.type === "text" && typeof be.delta === "string") {
-                    out.write(be.delta);
-                  }
-                }
-              }),
-            async (d) => {
-              const brain = d.getBrain();
-              if (!brain) throw new Error("Brain unavailable.");
-              brain.send(line);
-              await brain.whenIdle();
-              return { ok: true };
-            },
-          );
+          await sendWithConsent(line);
           out.write("\n");
         }
       } finally {
