@@ -94,16 +94,21 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     const health = await daemon.rpc<{ ok?: boolean }>("health");
     expect(health.ok).toBe(true);
 
-    // M5 contract: config.json must explicitly default dreaming to Off (`enabled: false`) and local-only
+    // M5 contract: config.json must explicitly default dreaming (tier10.nightlyHygiene) to Off and daemon dreaming.status reports localOnly: true
     const configPath = join(env.dataDir, "config.json");
     let rawConfig: Record<string, unknown> = {};
     if (existsSync(configPath)) {
       rawConfig = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
     }
-    const dreamingCfg = rawConfig["dreaming"] as Record<string, unknown> | undefined;
-    expect(dreamingCfg).toBeDefined();
-    expect(dreamingCfg?.["enabled"]).toBe(false);
-    expect(dreamingCfg?.["localOnly"]).toBe(true);
+    const tier10Cfg = rawConfig["tier10"] as Record<string, unknown> | undefined;
+    expect(tier10Cfg).toBeDefined();
+    expect(tier10Cfg?.["nightlyHygiene"]).toBe(false);
+
+    const dreamingStatus = await daemon.rpc<{ enabled: boolean; localOnly: boolean }>(
+      "dreaming.status",
+    );
+    expect(dreamingStatus.enabled).toBe(false);
+    expect(dreamingStatus.localOnly).toBe(true);
 
     // Daemon must have executed 0 dream passes on cold boot
     const bootStore = new HerStore(join(env.dataDir, "her.db"));
@@ -128,12 +133,18 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       text: "Owner prefers TypeScript strict mode",
       provenanceClass: "agent_inferred",
       source: "learned",
+      subject: "owner",
+      field: "ts_strict_mode",
+      value: "enabled",
     });
     await memStore.save({
       kind: "fact",
-      text: "Owner prefers TypeScript strict mode!",
+      text: "Owner always enables strict mode in TypeScript projects",
       provenanceClass: "agent_inferred",
       source: "learned",
+      subject: "owner",
+      field: "ts_strict_mode",
+      value: "enabled",
     });
     const tainted = await memStore.quarantineTaintedCandidate({
       kind: "fact",

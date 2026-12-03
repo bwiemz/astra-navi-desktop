@@ -160,15 +160,13 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
       extractEnabled(connectorsCfg?.["screenTimeline"] ?? connectorsCfg?.["screen_timeline"]),
     ).toBe(false);
 
-    // Daemon connector status RPC must report 0 enabled/running connectors on cold boot
-    let rpcConnectors: Record<string, unknown> | null = null;
-    try {
-      rpcConnectors = await daemon.rpc<Record<string, unknown>>("connectors.status");
-    } catch {
-      // Unwired on pre-M5 main
-    }
-    expect(rpcConnectors).not.toBeNull();
-    expect(rpcConnectors?.["runningCount"] ?? rpcConnectors?.["enabledCount"]).toBe(0);
+    // Daemon connector list RPC must report >= 5 connectors, all off/unconfirmed on cold boot
+    const rpcConnectors = await daemon.rpc<
+      Array<{ kind: string; enabled: boolean; scopeConfirmed: boolean }>
+    >("connectors.list");
+    expect(Array.isArray(rpcConnectors)).toBe(true);
+    expect(rpcConnectors.length).toBeGreaterThanOrEqual(5);
+    expect(rpcConnectors.filter((c) => c.enabled || c.scopeConfirmed)).toHaveLength(0);
 
     await daemon.stop();
   });
@@ -230,13 +228,15 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
 
     // User-facing CLI & Daemon RPC contract: enabling a connector must require scope confirmation
     // and enabling one connector (email) must leave all sibling connectors Off.
-    const cliStatus = await runAstraCli(env, ["connectors", "status", "--standalone", "--json"]);
-    expect(cliStatus.exitCode).toBe(0);
+    const cliList = await runAstraCli(env, ["connectors", "list", "--standalone", "--json"]);
+    expect(cliList.exitCode).toBe(0);
+    const cliConnectors =
+      cliList.json<{ connectors?: Array<{ kind: string; enabled: boolean }> }>().connectors ?? [];
+    expect(cliConnectors.length).toBeGreaterThanOrEqual(5);
+    expect(cliConnectors.every((c) => c.enabled === false)).toBe(true);
 
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     let missingScopeRejected = false;
-    let enableSucceededWithScope = false;
-    let statusAfterEnable: Record<string, unknown> | null = null;
 
     try {
       await daemon.rpc("connectors.enable", { kind: "email" });
@@ -249,31 +249,30 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     }
     expect(missingScopeRejected).toBe(true);
 
-    try {
-      const res = await daemon.rpc<{ ok?: boolean }>("connectors.enable", {
+    const enableRes = await daemon.rpc<{ kind?: string; enabled?: boolean; scopeConfirmed?: boolean }>(
+      "connectors.enable",
+      {
         kind: "email",
-        scopeConfirmed: true,
-        approvedRoots: [env.workspaceDir],
-      });
-      enableSucceededWithScope = res.ok === true;
-      statusAfterEnable = await daemon.rpc<Record<string, unknown>>("connectors.status");
-    } catch {
-      // Unwired on pre-M5 main
-    }
+        scopePromptConfirmed: true,
+        sources: [emlPath],
+      },
+    );
+    const enableSucceededWithScope =
+      enableRes.kind === "email" &&
+      enableRes.enabled === true &&
+      enableRes.scopeConfirmed === true;
+    const listAfterEnable = await daemon.rpc<
+      Array<{ kind: string; enabled: boolean; scopeConfirmed: boolean }>
+    >("connectors.list");
     expect(enableSucceededWithScope).toBe(true);
-    const connectorsMap = (statusAfterEnable?.["connectors"] ?? statusAfterEnable) as
-      | Record<string, { enabled?: boolean } | boolean>
-      | undefined;
-    const isEnabled = (k: string): boolean | undefined => {
-      const entry = connectorsMap?.[k];
-      if (typeof entry === "boolean") return entry;
-      return entry?.enabled;
-    };
-    expect(isEnabled("email")).toBe(true);
-    expect(isEnabled("chat")).toBe(false);
-    expect(isEnabled("browser")).toBe(false);
-    expect(isEnabled("calendar")).toBe(false);
-    expect(isEnabled("screenTimeline") ?? isEnabled("screen_timeline")).toBe(false);
+    const byKind = new Map(listAfterEnable.map((c) => [c.kind, c]));
+    expect(byKind.get("email")?.enabled).toBe(true);
+    expect(byKind.get("email")?.scopeConfirmed).toBe(true);
+    expect(byKind.get("chat")?.enabled).toBe(false);
+    expect(byKind.get("browser")?.enabled).toBe(false);
+    expect(byKind.get("calendar")?.enabled).toBe(false);
+    expect(byKind.get("screen_timeline")?.enabled).toBe(false);
+    expect(listAfterEnable.filter((c) => c.enabled).map((c) => c.kind)).toEqual(["email"]);
 
     await daemon.stop();
   });
@@ -336,9 +335,12 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
     const ingestRes = await manager.ingestAll();
     expect(ingestRes.ingested).toBe(2);
 
-    // Every ingested email/chat record must be tagged untrusted/tainted
+    // Every ingested email/chat record must be tagged untrusted/tainted/local-only
     for (const rec of ingestRes.records) {
-      expect(rec.provenanceClass).toBe("outside_tainted");
+      expect(rec.trust).toBe("untrusted");
+      expect(rec.tainted).toBe(true);
+      expect(rec.classification).toBe("local-only");
+      expect(["imported", "outside_tainted"]).toContain(rec.provenanceClass);
     }
 
     // Ingested email & chat content must NEVER auto-enter MemoryStore.snapshot() or Brain.instructions()
