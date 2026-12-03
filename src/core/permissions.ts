@@ -23,6 +23,7 @@ import {
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
+  DANGEROUS_REASON,
   hasShellExpansion,
   isInside,
   isPlainWebAddress,
@@ -57,6 +58,7 @@ export {
   classifyCommand,
   classifyToolSequenceRole,
   type CommandRisk,
+  DANGEROUS_REASON,
   hasShellExpansion,
   isBroadPath,
   isPlainWebAddress,
@@ -178,6 +180,8 @@ export interface PolicyContext {
   mcpPolicy?(toolName: string, input: unknown): Verdict;
   /** Active task identifier used to evaluate task-scoped CapabilityGrants (F6.1). */
   taskId?: string;
+  /** Authenticated client identity used to enforce CapabilityGrant principal binding (F04). */
+  principal?: string;
   /** Optional CapabilityGrantStore evaluated strictly after hard blocks and taint latches (F6.1). */
   capabilityGrants?: CapabilityGrantStore;
 }
@@ -452,9 +456,23 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
   const commandRisk = await classifyCommand(command, context);
   switch (commandRisk) {
     case "sensitive":
-      return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON, commandRisk };
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: SENSITIVE_REASON,
+        commandRisk,
+      };
     case "broad":
       return { decision: "ask", sensitive: true, reason: BROAD_REASON, commandRisk };
+    case "dangerous":
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: DANGEROUS_REASON,
+        commandRisk,
+      };
     case "opaque":
       return {
         decision: "ask",
@@ -785,6 +803,7 @@ export async function toolVerdict(
     context.handsOff === true ||
     verdict.commandRisk === "sensitive" ||
     verdict.commandRisk === "broad" ||
+    verdict.commandRisk === "dangerous" ||
     verdict.commandRisk === "opaque" ||
     verdict.reason === DECK_LOG_PROTECTED_REASON ||
     verdict.reason === AWAY_DEVICE_REASON ||
@@ -796,6 +815,7 @@ export async function toolVerdict(
     if (!pathInfo.unresolvable) {
       const matched = context.capabilityGrants.match({
         taskId: context.taskId,
+        ...(context.principal ? { principal: context.principal } : {}),
         toolName,
         paths: pathInfo.paths,
         requiresPathMatch: pathInfo.requiresPathMatch,

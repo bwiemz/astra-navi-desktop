@@ -155,6 +155,62 @@ export function classifyProtectedGame(nameOrPath: string): {
   return { protected: false, antiCheat: null, matchedRule: null };
 }
 
+/** Returns the first non-empty candidate name/path that matches a known anti-cheat protected title. */
+export function findProtectedGameTarget(
+  ...names: readonly (string | null | undefined)[]
+): { target: string; antiCheat: string; matchedRule: string } | null {
+  for (const raw of names) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim();
+    if (!clean) continue;
+    const classified = classifyProtectedGame(clean);
+    if (classified.protected) {
+      return {
+        target: clean,
+        antiCheat: classified.antiCheat ?? "Kernel / Competitive Anti-Cheat",
+        matchedRule: classified.matchedRule ?? "protected-game",
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Fail-closed anti-cheat boundary check across both an optional `AntiCheatBoundaryGuard`
+ * (covering active fullscreen/GameWatch locks) AND synchronous `classifyProtectedGame`
+ * signatures on any supplied target/foreground names (active even before polling ticks).
+ */
+export function assertAntiCheatBoundary(
+  action: string,
+  options: {
+    guard?: AntiCheatBoundaryGuard | null;
+    targets?: readonly (string | null | undefined)[];
+  } = {},
+): void {
+  const { guard, targets = [] } = options;
+  if (guard) {
+    // When locked, assertVirtualHidAllowed(action) blocks and records once without requiring targetApp.
+    if (guard.isVirtualHidLocked()) {
+      guard.assertVirtualHidAllowed(action);
+      return;
+    }
+    const protectedHit = findProtectedGameTarget(...targets);
+    if (protectedHit) {
+      guard.assertVirtualHidAllowed(action, protectedHit.target);
+    }
+    return;
+  }
+  const protectedHit = findProtectedGameTarget(...targets);
+  if (protectedHit) {
+    throw new AntiCheatBoundaryError(
+      "VIRTUAL_HID_LOCKED",
+      "virtual_hid_input",
+      protectedHit.target,
+      `Anti-Cheat Safe Game Mode refused virtual-HID "${action}" targeting protected game "${protectedHit.target}" (${protectedHit.antiCheat}).`,
+    );
+  }
+}
+
 /** True when a filesystem path targets OS process memory or raw kernel memory devices. */
 export function isForbiddenProcessMemoryPath(filePath: string): boolean {
   const normalized = filePath.trim().replace(/\\/g, "/").replace(/\/+/g, "/");

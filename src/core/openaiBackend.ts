@@ -289,6 +289,134 @@ export function describeInferenceLocality(config: InferenceBackendConfig): {
   };
 }
 
+const DEFAULT_PROVIDER_URLS: Readonly<Record<"openai" | "anthropic" | "gemini" | "mlx", string>> = {
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  mlx: "http://127.0.0.1:8080",
+};
+
+export interface EffectiveInferenceLocalityInput {
+  inference: InferenceBackendConfig;
+  activeRoute?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    locality: InferenceScope;
+    baseUrl?: string;
+  } | null;
+  binding?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    baseUrl?: string;
+  } | null;
+  providers?: {
+    openai?: { enabled?: boolean; baseUrl?: string; model?: string };
+    anthropic?: { enabled?: boolean; baseUrl?: string; model?: string };
+    gemini?: { enabled?: boolean; baseUrl?: string; model?: string };
+  };
+}
+
+export interface EffectiveInferenceLocality {
+  provider: "local" | "openai-compatible" | "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+  scope: InferenceScope;
+  host: string | null;
+  leavesMachine: boolean;
+  label: string;
+}
+
+export function offMachineConsentKey(loc: {
+  provider: string;
+  scope: string;
+  host?: string | null;
+}): string {
+  return `${loc.provider}:${loc.scope}:${loc.host ?? ""}`;
+}
+
+/**
+ * Resolves the effective inference locality across `config.inference`, active `ModelRouter`
+ * routes, per-task `routing.bindings`, and single-turn `modelOverride`s.
+ */
+export function describeEffectiveInferenceLocality(
+  input: EffectiveInferenceLocalityInput,
+): EffectiveInferenceLocality {
+  const route =
+    input.activeRoute &&
+    (input.activeRoute.provider !== "local-llama" || input.inference.provider === "openai-compatible")
+      ? input.activeRoute
+      : input.binding &&
+          (input.binding.provider !== "local-llama" || input.inference.provider === "openai-compatible")
+        ? input.binding
+        : null;
+  if (!route) {
+    return describeInferenceLocality(input.inference);
+  }
+  const provider = route.provider;
+  const modelLabel = route.modelId?.trim() || provider;
+  if (provider === "mlx") {
+    const rawUrl = route.baseUrl?.trim() || DEFAULT_PROVIDER_URLS.mlx;
+    const checked = classifyInferenceEndpoint(rawUrl);
+    const host = checked.ok ? checked.host : "127.0.0.1:8080";
+    return {
+      provider: "mlx",
+      scope: "local-loopback",
+      host,
+      leavesMachine: false,
+      label: `${modelLabel} (MLX local · ${host})`,
+    };
+  }
+  if (provider === "local-llama") {
+    return describeInferenceLocality({ ...input.inference, provider: "local" });
+  }
+  const defaultUrl = DEFAULT_PROVIDER_URLS[provider];
+  const configuredUrl =
+    provider === "openai"
+      ? input.providers?.openai?.baseUrl
+      : provider === "anthropic"
+        ? input.providers?.anthropic?.baseUrl
+        : input.providers?.gemini?.baseUrl;
+  const effectiveUrl = route.baseUrl?.trim() || configuredUrl?.trim() || defaultUrl;
+  const checked = classifyInferenceEndpoint(effectiveUrl);
+  if (!checked.ok) {
+    const fallbackLocality: InferenceScope =
+      "locality" in route && typeof (route as { locality?: unknown }).locality === "string"
+        ? (route as { locality: InferenceScope }).locality
+        : "remote-internet";
+    const leaves = fallbackLocality !== "local-gguf" && fallbackLocality !== "local-loopback";
+    return {
+      provider,
+      scope: fallbackLocality,
+      host: null,
+      leavesMachine: leaves,
+      label: `${modelLabel} (${provider})`,
+    };
+  }
+  if (checked.scope === "local-loopback") {
+    return {
+      provider,
+      scope: "local-loopback",
+      host: checked.host,
+      leavesMachine: false,
+      label: `${modelLabel} (Local server · ${checked.host})`,
+    };
+  }
+  if (checked.scope === "private-lan") {
+    return {
+      provider,
+      scope: "private-lan",
+      host: checked.host,
+      leavesMachine: true,
+      label: `${modelLabel} (LAN · ${checked.host})`,
+    };
+  }
+  return {
+    provider,
+    scope: "remote-internet",
+    host: checked.host,
+    leavesMachine: true,
+    label: `${modelLabel} (External API · ${checked.host})`,
+  };
+}
+
 const OPENAI_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export interface OpenAiToolNameMap {
@@ -538,6 +666,58 @@ export async function openAiSideQuestion(
   }
 }
 
+export interface BeforeModelStepContext {
+  step: number;
+  kind: "prompt" | "decide";
+  provider?: "openai" | "anthropic" | "gemini" | "mlx" | "local-llama";
+  locality?: InferenceScope;
+  host?: string | null;
+  systemPrompt: string;
+  messages: unknown[];
+}
+
+export function scrubJsonValueStrings(
+  value: unknown,
+  scrub: (text: string) => string,
+  depth = 0,
+): unknown {
+  if (depth > 20 || value === null || value === undefined) return value;
+  if (typeof value === "string") return scrub(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubJsonValueStrings(item, scrub, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubJsonValueStrings(v, scrub, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function scrubSerializedJsonArguments(
+  rawArgs: string,
+  scrub: (text: string) => string,
+): string {
+  if (!rawArgs) return rawArgs;
+  try {
+    const parsed = JSON.parse(rawArgs) as unknown;
+    return JSON.stringify(scrubJsonValueStrings(parsed, scrub));
+  } catch {
+    return scrub(rawArgs);
+  }
+}
+
+export interface BeforeModelStepResult {
+  systemPrompt?: string;
+  scrubText?: (text: string) => string;
+}
+
+export type BeforeModelStepHook = (
+  ctx: BeforeModelStepContext,
+) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
+
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
   maxParallelFunctionCalls?: number;
@@ -550,6 +730,7 @@ export interface ChatSessionPromptOptions {
   topK?: number;
   tokenBias?: unknown;
   budgets?: unknown;
+  beforeModelStep?: BeforeModelStepHook;
   onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
   onFunctionCallParamsChunk?: (chunk: {
     callIndex: number;
@@ -567,7 +748,11 @@ export interface ChatSessionLike {
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   decide(
     options: unknown,
-    extra?: { functions?: ChatSessionModelFunctions; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionModelFunctions;
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ): Promise<{ claimed: { value: number } }>;
   dispose(): void;
 }
@@ -707,7 +892,11 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
   async decide(
     checkSpec: unknown,
-    extra?: { functions?: ChatSessionModelFunctions; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionModelFunctions;
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ): Promise<{ claimed: { value: number } }> {
     const lastModel = [...this.history].reverse().find((item) => item.type === "model");
     const lastReply =
@@ -772,6 +961,26 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       max_tokens: 1_024,
       stream: false,
     };
+
+    if (extra?.beforeModelStep) {
+      const hookRes = await extra.beforeModelStep({
+        step: 0,
+        kind: "decide",
+        provider: "openai",
+        locality: this.locality.scope,
+        host: this.locality.host,
+        systemPrompt: basePayload.messages[0]?.content ?? "",
+        messages: basePayload.messages,
+      });
+      if (hookRes?.systemPrompt !== undefined && basePayload.messages[0]) {
+        basePayload.messages[0].content = hookRes.systemPrompt;
+      }
+      if (hookRes?.scrubText) {
+        for (const msg of basePayload.messages) {
+          msg.content = hookRes.scrubText(msg.content);
+        }
+      }
+    }
 
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
@@ -849,6 +1058,43 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     try {
       for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (options.signal?.aborted) break;
+
+        if (options.beforeModelStep) {
+          const currentSystem = wire[0]?.role === "system" ? (wire[0].content ?? "") : this.systemPrompt;
+          const hookRes = await options.beforeModelStep({
+            step,
+            kind: "prompt",
+            provider: "openai",
+            locality: this.locality.scope,
+            host: this.locality.host,
+            systemPrompt: currentSystem,
+            messages: wire,
+          });
+          if (hookRes?.systemPrompt !== undefined) {
+            if (wire[0]?.role === "system") {
+              wire[0].content = hookRes.systemPrompt;
+            } else if (hookRes.systemPrompt.trim()) {
+              wire.unshift({ role: "system", content: hookRes.systemPrompt });
+            }
+          }
+          if (hookRes?.scrubText) {
+            for (const msg of wire) {
+              if (typeof msg.content === "string") {
+                msg.content = hookRes.scrubText(msg.content);
+              }
+              if (Array.isArray(msg.tool_calls)) {
+                for (const tc of msg.tool_calls) {
+                  if (typeof tc.function?.arguments === "string") {
+                    tc.function.arguments = scrubSerializedJsonArguments(
+                      tc.function.arguments,
+                      hookRes.scrubText,
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
 
         const stepResult = await this.streamOneStep(wire, tools, options, nameMap);
         if (stepResult.text) {

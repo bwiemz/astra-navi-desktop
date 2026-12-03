@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -9,6 +9,7 @@ import {
   extractCompositePathChainTargets,
   extractPolicyRequestPaths,
   matchNormalizedGlob,
+  PATH_BEARING_GRANT_TOOLS,
   RequestPathDepthError,
   type CapabilityGrant,
   type CapabilityGrantStore,
@@ -32,12 +33,21 @@ export const MCP_SERVER_PROTOCOL_VERSION = "2026-07-28" as const;
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
 const DEFAULT_SEARCH_LIMIT = 8;
 
+export interface McpTokenBinding {
+  principal: string;
+  taskId?: string;
+}
+
 export interface McpServerOptions {
   transport?: "stdio" | "http";
   host?: string;
   port?: number;
   dataDir?: string;
   bearerToken?: string;
+  /** Server-side mapping of bearer tokens to authenticated principals and optional bound taskIds. */
+  tokenBindings?: Readonly<Record<string, McpTokenBinding>>;
+  /** Server-configured principal identity when using single bearerToken or stdio transport. */
+  principal?: string;
   memory?: MemoryStore;
   episodicGraph?: EpisodicGraph;
   exclusionPolicy?: ExclusionPolicy;
@@ -132,6 +142,12 @@ function decodeFileUriPath(raw: string): string {
 
 export { extractMemoryPathRefs, type MemoryRefTarget };
 
+interface AuthenticatedMcpIdentity {
+  principal: string;
+  taskId: string | null;
+  strictPrincipal: boolean;
+}
+
 export class McpServer {
   private readonly options: McpServerOptions;
   private readonly transport: "stdio" | "http";
@@ -143,7 +159,7 @@ export class McpServer {
   private ownedStore: HerStore | null = null;
   private httpServer: Server | null = null;
   private listenBaseUrl = "";
-  private readonly sessionTaskIds = new Map<string, string | null>();
+  private readonly sessionAuth = new Map<string, AuthenticatedMcpIdentity>();
   private stdioSessionId: string | null = null;
   private stdioStopping = false;
   private stdioDataHandler: ((chunk: Buffer | string) => void) | null = null;
@@ -153,7 +169,14 @@ export class McpServer {
   constructor(options: McpServerOptions = {}) {
     this.options = options;
     this.transport = options.transport ?? "http";
-    if (this.transport === "http" && (!options.bearerToken || !options.bearerToken.trim())) {
+    const hasBindings =
+      Boolean(options.tokenBindings) &&
+      Object.keys(options.tokenBindings ?? {}).some((k) => k.trim().length > 0);
+    if (
+      this.transport === "http" &&
+      !hasBindings &&
+      (!options.bearerToken || !options.bearerToken.trim())
+    ) {
       throw new Error('McpServer requires a non-empty bearerToken when transport is "http".');
     }
     this.host = (options.host ?? "127.0.0.1").trim();
@@ -161,6 +184,44 @@ export class McpServer {
     this.serverInfo = options.serverInfo ?? { name: "astra-navi-mcp", version: "1.0.0" };
     this.memory = options.memory ?? null;
     this.episodicGraph = options.episodicGraph ?? null;
+  }
+
+  private authenticateHttpRequest(authHeader: string | undefined): AuthenticatedMcpIdentity | null {
+    const bindings = this.options.tokenBindings;
+    if (bindings) {
+      let matched: AuthenticatedMcpIdentity | null = null;
+      for (const [tok, binding] of Object.entries(bindings)) {
+        if (!tok.trim()) continue;
+        if (bearerTokensMatch(authHeader, tok)) {
+          matched = {
+            principal: binding.principal.trim(),
+            taskId: binding.taskId?.trim() || null,
+            strictPrincipal: true,
+          };
+        }
+      }
+      if (matched) return matched;
+    }
+    const expectedToken = this.options.bearerToken?.trim() ? this.options.bearerToken : "";
+    if (!expectedToken || !bearerTokensMatch(authHeader, expectedToken)) {
+      return null;
+    }
+    const explicitPrincipal = this.options.principal?.trim();
+    const tokenHash = createHash("sha256").update(expectedToken).digest("hex").slice(0, 16);
+    return {
+      principal: explicitPrincipal || `mcp:token:${tokenHash}`,
+      taskId: this.options.taskId?.trim() || null,
+      strictPrincipal: Boolean(explicitPrincipal),
+    };
+  }
+
+  private resolveStdioIdentity(): AuthenticatedMcpIdentity {
+    const explicitPrincipal = this.options.principal?.trim();
+    return {
+      principal: explicitPrincipal || "mcp:stdio",
+      taskId: this.options.taskId?.trim() || null,
+      strictPrincipal: Boolean(explicitPrincipal),
+    };
   }
 
   get baseUrl(): string {
@@ -483,18 +544,24 @@ export class McpServer {
     paths: readonly string[] = [],
     sessionId?: string,
     consume = true,
+    authIdentity?: AuthenticatedMcpIdentity,
   ):
     | { ok: true; grantId?: string; taskId?: string; pathGlobs?: readonly string[] }
     | { ok: false; reason: string } {
-    if (sessionId !== undefined && !this.sessionTaskIds.has(sessionId)) {
+    if (sessionId !== undefined && !this.sessionAuth.has(sessionId)) {
       return { ok: false, reason: "Unknown or expired MCP session." };
     }
+    const session = sessionId !== undefined ? this.sessionAuth.get(sessionId) : undefined;
+    if (session && authIdentity && session.principal !== authIdentity.principal) {
+      return { ok: false, reason: "MCP session principal mismatch." };
+    }
 
+    const effectivePrincipal = session?.principal ?? authIdentity?.principal;
+    const strictPrincipal =
+      session?.strictPrincipal ?? authIdentity?.strictPrincipal ?? false;
     const optionsTaskId = this.options.taskId?.trim() || undefined;
     const ctxTaskId = ctx.taskId?.trim() || undefined;
-    const sessionTaskId = sessionId
-      ? (this.sessionTaskIds.get(sessionId)?.trim() || undefined)
-      : undefined;
+    const sessionTaskId = session?.taskId?.trim() || authIdentity?.taskId?.trim() || undefined;
     const reqTaskId = requestTaskId?.trim() || undefined;
     if (
       this.transport === "http" &&
@@ -502,7 +569,8 @@ export class McpServer {
       !reqTaskId &&
       !optionsTaskId &&
       !ctxTaskId &&
-      [...this.sessionTaskIds.values()].some((v) => v !== null)
+      !sessionTaskId &&
+      [...this.sessionAuth.values()].some((v) => v.taskId !== null)
     ) {
       return {
         ok: false,
@@ -541,6 +609,8 @@ export class McpServer {
       }
       const matched = grants.match({
         taskId: current.taskId,
+        ...(effectivePrincipal ? { principal: effectivePrincipal } : {}),
+        ...(strictPrincipal ? { requirePrincipalMatch: true } : {}),
         toolName,
         paths,
         requiresPathMatch: true,
@@ -564,6 +634,13 @@ export class McpServer {
     }
 
     if (activeGrant && !grants) {
+      if (activeGrant.principal) {
+        if (!effectivePrincipal || activeGrant.principal !== effectivePrincipal) {
+          return { ok: false, reason: "CapabilityGrant principal mismatch." };
+        }
+      } else if (strictPrincipal) {
+        return { ok: false, reason: "CapabilityGrant lacks required authenticated principal binding." };
+      }
       if (effectiveTaskId && effectiveTaskId !== activeGrant.taskId) {
         return {
           ok: false,
@@ -580,13 +657,20 @@ export class McpServer {
         };
       }
       const toolAllowed =
-        activeGrant.tools.includes("*") ||
         activeGrant.tools.includes(toolName) ||
-        activeGrant.tools.some((t) => t.endsWith(".*") && toolName.startsWith(t.slice(0, -1)));
+        activeGrant.tools.some(
+          (t) => t !== "*.*" && t.endsWith(".*") && t.length > 2 && toolName.startsWith(t.slice(0, -1)),
+        );
       if (!toolAllowed) {
         return { ok: false, reason: `CapabilityGrant does not permit "${toolName}".` };
       }
       const pathGlobs = activeGrant.pathGlobs;
+      if (PATH_BEARING_GRANT_TOOLS.has(toolName) && (!pathGlobs || pathGlobs.length === 0)) {
+        return {
+          ok: false,
+          reason: `CapabilityGrant requires pathGlobs for path-bearing tool "${toolName}".`,
+        };
+      }
       if (pathGlobs && pathGlobs.length > 0) {
         if (paths.length === 0) {
           return {
@@ -637,6 +721,8 @@ export class McpServer {
       }
       const matched = grants.match({
         taskId: effectiveTaskId,
+        ...(effectivePrincipal ? { principal: effectivePrincipal } : {}),
+        ...(strictPrincipal ? { requirePrincipalMatch: true } : {}),
         toolName,
         paths,
         requiresPathMatch: true,
@@ -688,6 +774,7 @@ export class McpServer {
   private async handleRpc(
     rpc: JsonRpcRequest,
     sessionId?: string,
+    authIdentity?: AuthenticatedMcpIdentity,
   ): Promise<{
     hasResponse: boolean;
     response?: Record<string, unknown>;
@@ -705,13 +792,32 @@ export class McpServer {
     }
 
     if (method === "initialize") {
-      const sid = randomUUID();
-      const initTaskId = this.extractRequestTaskId(params) ?? null;
-      if (this.sessionTaskIds.size >= 4096) {
-        const oldest = this.sessionTaskIds.keys().next().value;
-        if (oldest !== undefined) this.sessionTaskIds.delete(oldest);
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in initialize.",
+            },
+          },
+        };
       }
-      this.sessionTaskIds.set(sid, initTaskId);
+      const sid = randomUUID();
+      const identity: AuthenticatedMcpIdentity = authIdentity ?? this.resolveStdioIdentity();
+      const boundTaskId =
+        identity.taskId ?? this.options.taskId?.trim() ?? this.options.activeGrant?.taskId ?? null;
+      if (this.sessionAuth.size >= 4096) {
+        const oldest = this.sessionAuth.keys().next().value;
+        if (oldest !== undefined) this.sessionAuth.delete(oldest);
+      }
+      this.sessionAuth.set(sid, {
+        principal: identity.principal,
+        taskId: boundTaskId,
+        strictPrincipal: identity.strictPrincipal,
+      });
       return {
         hasResponse: true,
         issuedSessionId: sid,
@@ -782,6 +888,7 @@ export class McpServer {
         reqPaths,
         sessionId,
         false,
+        authIdentity,
       );
       if (!grantCheck.ok) {
         this.recordAudit("mcp_server:resources/list", grantCheck.reason, "refused");
@@ -855,7 +962,15 @@ export class McpServer {
         }
         throw err;
       }
-      const grantCheck = this.checkAndConsumeGrant("memory_read", ctx, reqTaskId, reqPaths, sessionId);
+      const grantCheck = this.checkAndConsumeGrant(
+        "memory_read",
+        ctx,
+        reqTaskId,
+        reqPaths,
+        sessionId,
+        true,
+        authIdentity,
+      );
       if (!grantCheck.ok) {
         this.recordAudit("mcp_server:resources/read", grantCheck.reason, "refused");
         return {
@@ -1032,7 +1147,15 @@ export class McpServer {
         }
         throw err;
       }
-      const grantCheck = this.checkAndConsumeGrant(toolName, ctx, reqTaskId, reqPaths, sessionId);
+      const grantCheck = this.checkAndConsumeGrant(
+        toolName,
+        ctx,
+        reqTaskId,
+        reqPaths,
+        sessionId,
+        true,
+        authIdentity,
+      );
       if (!grantCheck.ok) {
         this.recordAudit(`mcp_server:${toolName}`, grantCheck.reason, "refused");
         return {
@@ -1229,7 +1352,11 @@ export class McpServer {
         );
         return;
       }
-      const out = await this.handleRpc(parsed, this.stdioSessionId ?? undefined);
+      const out = await this.handleRpc(
+        parsed,
+        this.stdioSessionId ?? undefined,
+        this.resolveStdioIdentity(),
+      );
       if (out.issuedSessionId) {
         this.stdioSessionId = out.issuedSessionId;
       }
@@ -1279,7 +1406,10 @@ export class McpServer {
     }
     if (this.httpServer) return;
 
-    if (!this.options.bearerToken || !this.options.bearerToken.trim()) {
+    const hasBindings =
+      Boolean(this.options.tokenBindings) &&
+      Object.keys(this.options.tokenBindings ?? {}).some((k) => k.trim().length > 0);
+    if (!hasBindings && (!this.options.bearerToken || !this.options.bearerToken.trim())) {
       throw new Error('McpServer requires a non-empty bearerToken when transport is "http".');
     }
     if (!isLoopbackHost(this.host)) {
@@ -1298,8 +1428,8 @@ export class McpServer {
         res.end(json);
       };
 
-      const expectedToken = this.options.bearerToken?.trim() ? this.options.bearerToken : "";
-      if (!expectedToken || !bearerTokensMatch(req.headers.authorization, expectedToken)) {
+      const authIdentity = this.authenticateHttpRequest(req.headers.authorization);
+      if (!authIdentity) {
         sendJson(401, { error: "Unauthorized" });
         return;
       }
@@ -1329,11 +1459,12 @@ export class McpServer {
           sendJson(400, { error: "Missing Mcp-Session-Id header." });
           return;
         }
-        if (!this.sessionTaskIds.has(sid)) {
+        const existingSession = this.sessionAuth.get(sid);
+        if (!existingSession || existingSession.principal !== authIdentity.principal) {
           sendJson(404, { error: "Unknown or expired MCP session." });
           return;
         }
-        this.sessionTaskIds.delete(sid);
+        this.sessionAuth.delete(sid);
         res.writeHead(204);
         res.end();
         return;
@@ -1394,7 +1525,7 @@ export class McpServer {
               ? rawSid[0]?.trim() || undefined
               : undefined;
 
-        void this.handleRpc(rpc, incomingSessionId)
+        void this.handleRpc(rpc, incomingSessionId, authIdentity)
           .then((out) => {
             if (aborted || res.headersSent || res.writableEnded || res.destroyed) return;
             if (!out.hasResponse || !out.response) {
@@ -1405,7 +1536,7 @@ export class McpServer {
             const extraHeaders: Record<string, string> = {};
             if (out.issuedSessionId) {
               extraHeaders["Mcp-Session-Id"] = out.issuedSessionId;
-            } else if (incomingSessionId && this.sessionTaskIds.has(incomingSessionId)) {
+            } else if (incomingSessionId && this.sessionAuth.has(incomingSessionId)) {
               extraHeaders["Mcp-Session-Id"] = incomingSessionId;
             }
 
@@ -1453,7 +1584,7 @@ export class McpServer {
 
   async stop(): Promise<void> {
     this.stdioStopping = true;
-    this.sessionTaskIds.clear();
+    this.sessionAuth.clear();
     this.stdioSessionId = null;
     const stdin = (this.options.stdin ?? process.stdin) as unknown as NodeJS.EventEmitter;
     if (this.stdioDataHandler) {

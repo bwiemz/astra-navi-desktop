@@ -13,6 +13,13 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
+import {
+  CANONICAL_BANKING_DOMAINS,
+  CANONICAL_PRIVATE_APPS,
+  CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
+  isBankingHostname,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
 
 export interface ExclusionRule {
@@ -20,6 +27,7 @@ export interface ExclusionRule {
   apps: string[];
   urls: string[];
   paths: string[];
+  titles?: string[];
   reason?: string;
   locked: boolean;
   createdAt: string;
@@ -30,6 +38,7 @@ export interface ExclusionRuleInput {
   apps?: readonly string[];
   urls?: readonly string[];
   paths?: readonly string[];
+  titles?: readonly string[];
   reason?: string;
 }
 
@@ -37,6 +46,7 @@ export interface ExclusionTarget {
   app?: string;
   url?: string;
   path?: string;
+  title?: string;
 }
 
 export interface ExclusionPolicyOptions {
@@ -106,25 +116,29 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
   },
   {
     id: "locked-default-password-managers",
-    apps: [
-      "1password",
-      "bitwarden",
-      "keepass",
-      "keepassxc",
-      "kwallet",
-      "seahorse",
-      "lastpass",
-      "dashlane",
-      "nordpass",
-      "protonpass",
-      "proton-pass",
-      "pinentry",
-      "ksshaskpass",
-      "polkit",
-    ],
+    apps: [...CANONICAL_PRIVATE_APPS],
     urls: [],
     paths: [],
     reason: "Password managers and system secret prompts are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-private-windows",
+    apps: [],
+    urls: [],
+    paths: [],
+    titles: [...CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS],
+    reason: "Private and incognito browser windows are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-banking-sites",
+    apps: [],
+    urls: [...CANONICAL_BANKING_DOMAINS],
+    paths: [],
+    reason: "Banking and financial sites are permanently excluded.",
     locked: true,
     createdAt: "1970-01-01T00:00:00.000Z",
   },
@@ -461,6 +475,7 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
     apps: [...rule.apps],
     urls: [...rule.urls],
     paths: [...rule.paths],
+    ...(rule.titles && rule.titles.length > 0 ? { titles: [...rule.titles] } : {}),
     ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
     locked: rule.locked,
     createdAt: rule.createdAt,
@@ -478,7 +493,7 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
     t === "~" ||
     t.startsWith("~/") ||
     t.startsWith("~\\") ||
-    /^[a-zA-Z]:(?:[\\/]|~(?:[\\/]|$))/.test(t)
+    /^[a-zA-Z]:(?:[\\/]|~(?:[\\/]|$)|[^/\s:]*[\\/.])/.test(t)
   ) {
     return "path";
   }
@@ -1136,8 +1151,9 @@ export class ExclusionPolicy {
     if (process.platform !== "win32") {
       const decoded = decodeFileUrlInput(trimmed).trim().replace(/^\/([a-zA-Z]:[\\/])/, "$1");
       for (const item of [...candidates, decoded]) {
-        if (/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/.test(item)) {
-          candidates.add(item.replace(/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/, ""));
+        if (/^[A-Za-z]:/.test(item)) {
+          const stripped = item.replace(/^[A-Za-z]:/, "");
+          if (stripped) candidates.add(stripped);
         }
       }
     }
@@ -1326,6 +1342,10 @@ export class ExclusionPolicy {
       }
     }
 
+    for (const hostLower of hostCandidates) {
+      if (isBankingHostname(hostLower)) return true;
+    }
+
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pat of rule.urls) {
         const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
@@ -1356,9 +1376,24 @@ export class ExclusionPolicy {
     return false;
   }
 
-  /** Evaluates whether an app, URL, or file path is excluded by locked or user rules. */
+  private matchesTitle(title: string): boolean {
+    const clean = title.trim();
+    if (!clean) return false;
+    if (isPrivateWindowTitle(clean)) return true;
+    const lower = clean.toLowerCase();
+    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const pat of rule.titles ?? []) {
+        const lowerPat = pat.trim().toLowerCase();
+        if (lowerPat && lower.includes(lowerPat)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Evaluates whether an app, URL, window title, or file path is excluded by locked or user rules. */
   isExcluded(target: ExclusionTarget): boolean {
     if (target.app !== undefined && this.matchesApp(target.app)) return true;
+    if (target.title !== undefined && this.matchesTitle(target.title)) return true;
     if (target.path !== undefined && this.matchesPath(target.path)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url)) return true;
     return false;
@@ -1490,6 +1525,7 @@ export class ExclusionPolicy {
     if (
       this.isExcluded({
         app: episode.activeApp,
+        title: episode.context?.windowTitle,
         url: episode.context?.url,
         path: episode.context?.fileUri,
       })
@@ -1544,5 +1580,119 @@ export class ExclusionPolicy {
   /** Filters notification records so excluded apps never reach memory or model context. */
   filterNotices<T extends { app: string }>(notices: readonly T[]): T[] {
     return notices.filter((notice) => !this.isExcluded({ app: notice.app }));
+  }
+}
+
+export interface PrivacySignalBuckets {
+  paths: Set<string>;
+  urls: Set<string>;
+  apps: Set<string>;
+  titles: Set<string>;
+  dataKinds: Set<string>;
+}
+
+/**
+ * Recursively extracts path, URL, app, window-title, and command signals from arbitrary
+ * prompts, tool inputs/outputs, or message payloads for `ExclusionPolicy` & `DataRoutingPolicy`.
+ */
+export function collectPrivacySignalsFromValue(
+  value: unknown,
+  buckets: PrivacySignalBuckets,
+  options: {
+    treatStringsAsTitles?: boolean;
+    scanAppsInStrings?: boolean;
+    depth?: number;
+    seen?: WeakSet<object>;
+  } = {},
+): void {
+  const depth = options.depth ?? 0;
+  if (depth > 16 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return;
+    for (const ref of extractMemoryPathRefs({ sourceExcerpt: text })) {
+      if (ref.isUrlField) buckets.urls.add(ref.ref);
+      else buckets.paths.add(ref.ref);
+    }
+    for (const m of text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
+      buckets.urls.add(m);
+    }
+    if (options.treatStringsAsTitles) {
+      buckets.titles.add(text);
+    }
+    if (options.scanAppsInStrings) {
+      const lower = text.toLowerCase();
+      for (const appName of CANONICAL_PRIVATE_APPS) {
+        if (lower.includes(appName)) buckets.apps.add(appName);
+      }
+    }
+    if (
+      depth < 16 &&
+      text.length <= 128_000 &&
+      ((text.startsWith("{") && text.endsWith("}")) ||
+        (text.startsWith("[") && text.endsWith("]")))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (parsed !== null && typeof parsed === "object") {
+          collectPrivacySignalsFromValue(parsed, buckets, {
+            ...options,
+            depth: depth + 1,
+          });
+        }
+      } catch {
+        // Ignore invalid JSON; raw string scanning above still applies.
+      }
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const seen = options.seen ?? new WeakSet<object>();
+    if (seen.has(value)) return;
+    seen.add(value);
+    const nextOptions = options.seen ? options : { ...options, seen };
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectPrivacySignalsFromValue(item, buckets, { ...nextOptions, depth: depth + 1 });
+      }
+      return;
+    }
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const lowerKey = key.toLowerCase();
+      if (typeof entry === "string") {
+        const val = entry.trim();
+        if (!val) continue;
+        if (
+          /^(path|file|dir|directory|target|cwd|destination|source|filename|file_?path)$/.test(
+            lowerKey,
+          )
+        ) {
+          buckets.paths.add(val);
+        } else if (/^(url|href|link|origin|site|domain|uri)$/.test(lowerKey)) {
+          if (/^file:/i.test(val)) buckets.paths.add(val);
+          else buckets.urls.add(val);
+        } else if (/^(app|appname|application|program|process|binary|exe|executable)$/.test(lowerKey)) {
+          buckets.apps.add(val);
+        } else if (/^(title|window|windowtitle|subject)$/.test(lowerKey)) {
+          buckets.titles.add(val);
+          buckets.apps.add(val);
+        }
+        if (lowerKey === "command" || lowerKey === "cmd") {
+          buckets.dataKinds.add("command");
+        }
+      }
+      collectPrivacySignalsFromValue(entry, buckets, {
+        ...nextOptions,
+        depth: depth + 1,
+        scanAppsInStrings:
+          options.scanAppsInStrings === true ||
+          lowerKey === "command" ||
+          lowerKey === "cmd" ||
+          lowerKey === "window" ||
+          lowerKey === "windows" ||
+          lowerKey === "app" ||
+          lowerKey === "title",
+      });
+    }
   }
 }

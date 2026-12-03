@@ -1,5 +1,6 @@
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost } from "./agentTools.ts";
+import { assertAntiCheatBoundary, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   actOnWindow,
@@ -57,6 +58,8 @@ export interface DesktopServices {
   hands?: Hands;
   /** Optional cross-platform adapter isolating Linux/Windows desktop, media, and capture APIs. */
   adapter?: PlatformAdapter;
+  /** Optional Anti-Cheat Safe Game Mode boundary guard blocking window/clipboard tampering during protected games. */
+  antiCheatGuard?: AntiCheatBoundaryGuard;
   /** Own window app names to exclude from Set-of-Mark targets. */
   ownApps?: readonly string[];
   /** A private folder for the small scripts handed to the window manager. */
@@ -153,13 +156,27 @@ export function createDesktopTools(
   host: ToolHost,
   services: DesktopServices,
 ): ChatSessionModelFunctions {
-  const { sight, scriptDir, adapter } = services;
+  const { sight, scriptDir, adapter, antiCheatGuard } = services;
+  const assertDesktopAntiCheat = (
+    action: string,
+    target?: { app?: string; title?: string } | null,
+    active?: { app?: string; title?: string } | null,
+  ): void => {
+    assertAntiCheatBoundary(action, {
+      guard: antiCheatGuard,
+      targets: [target?.app, target?.title, active?.app, active?.title],
+    });
+  };
   const getLayout = () => (adapter ? adapter.windowManager.layout() : desktopLayout(scriptDir));
   const getWindows = async () =>
     adapter ? (await adapter.windowManager.layout()).windows : listWindows(scriptDir);
   const readClip = () => (adapter?.clipboard ? adapter.clipboard.read() : readClipboard());
-  const writeClip = (text: string) =>
-    adapter?.clipboard ? adapter.clipboard.write(text) : writeClipboard(text);
+  const writeClip = (text: string, activeWindow?: { app?: string; title?: string } | null) =>
+    adapter?.clipboard
+      ? adapter.clipboard.write(text)
+      : antiCheatGuard
+        ? writeClipboard(text, undefined, { antiCheatGuard, activeWindow })
+        : writeClipboard(text);
   const getVol = () => (adapter?.media ? adapter.media.getVolume() : getVolume());
   const setVol = (percent: number) =>
     adapter?.media ? adapter.media.setVolume(percent) : setVolume(percent);
@@ -591,9 +608,16 @@ export function createDesktopTools(
           if (!target) {
             return `No open window matches "${input.window ?? ""}". Open ones: ${windows.map((window) => window.app).join(", ") || "none"}.`;
           }
+          const activeWindow = windows.find((window) => window.active) ?? null;
+          assertDesktopAntiCheat(`window:${input.action}`, target, activeWindow);
           const done = adapter
             ? await adapter.windowManager.act(target.id, input.action)
-            : await actOnWindow(scriptDir, target.id, input.action);
+            : antiCheatGuard
+              ? await actOnWindow(scriptDir, target.id, input.action, {
+                  antiCheatGuard,
+                  targetWindow: target,
+                })
+              : await actOnWindow(scriptDir, target.id, input.action);
           return done
             ? `Done: ${input.action} "${target.title}" (${target.app}).`
             : "That window is gone.";
@@ -722,7 +746,14 @@ export function createDesktopTools(
             // Trailing line ends are dropped: pasted into a terminal they would run the text at once.
             const text = (input.text ?? "").replace(/[\r\n\s]+$/, "");
             if (!text) return "Nothing was copied: there was no text.";
-            await writeClip(text);
+            if (antiCheatGuard?.isVirtualHidLocked()) {
+              assertDesktopAntiCheat("clipboard:write");
+            }
+            const activeWindow = await getWindows()
+              .then((windows) => windows.find((window) => window.active) ?? null)
+              .catch(() => null);
+            assertDesktopAntiCheat("clipboard:write", null, activeWindow);
+            await writeClip(text, activeWindow);
             return replaceInternalCaptain(
               `Copied ${text.length} characters. Captain can paste it now.`,
               host.userAddress?.(),

@@ -2,7 +2,12 @@ import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } fr
 import { accessSync, constants, existsSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { AntiCheatBoundaryError, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
+import {
+  AntiCheatBoundaryError,
+  assertAntiCheatBoundary,
+  findProtectedGameTarget,
+  type AntiCheatBoundaryGuard,
+} from "./antiCheatGuard.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 
 export interface LinuxHandsProbe {
@@ -315,6 +320,11 @@ export class Hands {
     }
   }
 
+  /** True when an Anti-Cheat Safe Game Mode guard is attached. */
+  hasAntiCheatGuard(): boolean {
+    return this.antiCheatGuard !== null;
+  }
+
   /** True when the Anti-Cheat Safe Game Mode hard virtual-HID lock is currently engaged. */
   isVirtualHidLocked(): boolean {
     return this.antiCheatGuard?.isVirtualHidLocked() ?? false;
@@ -334,6 +344,9 @@ export class Hands {
 
   private ensure(): ChildProcessWithoutNullStreams {
     if (this.disposed) throw new Error("Her hands have been put away.");
+    if (this.antiCheatGuard?.isVirtualHidLocked()) {
+      this.antiCheatGuard.assertVirtualHidAllowed("spawn_virtual_hid_helper");
+    }
     if (this.child) return this.child;
     const python = this.options.python ?? "python3";
     let child: ChildProcessWithoutNullStreams;
@@ -509,7 +522,19 @@ export class Hands {
   }
 
   /** The controls of one window. With `words`, only those whose name holds every word, hidden ones included. */
-  async controls(target: { pid: number; title: string }, words = ""): Promise<ControlList> {
+  async controls(
+    target: { pid: number; title: string; app?: string },
+    words = "",
+  ): Promise<ControlList> {
+    if (
+      this.antiCheatGuard?.isVirtualHidLocked() ||
+      findProtectedGameTarget(target.app, target.title)
+    ) {
+      assertAntiCheatBoundary("controls", {
+        guard: this.antiCheatGuard,
+        targets: [target.app, target.title],
+      });
+    }
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.controls(target, words);
     }
@@ -526,10 +551,13 @@ export class Hands {
 
   /** Presses a control by its name, or by its number in the last list. */
   async press(
-    target: { pid: number; title: string },
+    target: { pid: number; title: string; app?: string },
     control: { name?: string; which?: number },
   ): Promise<{ kind: string; name: string; on?: boolean }> {
-    this.antiCheatGuard?.assertVirtualHidAllowed("press", target.title);
+    assertAntiCheatBoundary("press", {
+      guard: this.antiCheatGuard,
+      targets: [target.app, target.title],
+    });
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.press(target, control);
     }
@@ -544,11 +572,14 @@ export class Hands {
 
   /** Puts text into a field, replacing what was there. Password fields are refused by the helper itself. */
   async fill(
-    target: { pid: number; title: string },
+    target: { pid: number; title: string; app?: string },
     control: { name?: string; which?: number },
     text: string,
   ): Promise<{ field: string; now: string }> {
-    this.antiCheatGuard?.assertVirtualHidAllowed("fill", target.title);
+    assertAntiCheatBoundary("fill", {
+      guard: this.antiCheatGuard,
+      targets: [target.app, target.title],
+    });
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.fill(target, control, text);
     }
@@ -564,8 +595,12 @@ export class Hands {
     x: number,
     y: number,
     click?: { button: "left" | "right" | "middle"; clicks: number },
+    target?: { app?: string; title?: string },
   ): Promise<void> {
-    this.antiCheatGuard?.assertVirtualHidAllowed("pointer");
+    assertAntiCheatBoundary("pointer", {
+      guard: this.antiCheatGuard,
+      targets: [target?.app, target?.title],
+    });
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.pointer(x, y, click);
       return;
@@ -574,8 +609,11 @@ export class Hands {
   }
 
   /** Turns the wheel under the pointer; positive scrolls down. */
-  async scroll(notches: number): Promise<void> {
-    this.antiCheatGuard?.assertVirtualHidAllowed("scroll");
+  async scroll(notches: number, target?: { app?: string; title?: string }): Promise<void> {
+    assertAntiCheatBoundary("scroll", {
+      guard: this.antiCheatGuard,
+      targets: [target?.app, target?.title],
+    });
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.scroll(notches);
       return;
@@ -584,8 +622,15 @@ export class Hands {
   }
 
   /** Presses one key or combination ("ctrl", "s"), a number of times. */
-  async keys(combo: readonly string[], times = 1): Promise<void> {
-    this.antiCheatGuard?.assertVirtualHidAllowed("keys");
+  async keys(
+    combo: readonly string[],
+    times = 1,
+    target?: { app?: string; title?: string },
+  ): Promise<void> {
+    assertAntiCheatBoundary("keys", {
+      guard: this.antiCheatGuard,
+      targets: [target?.app, target?.title],
+    });
     if (this.options.adapter) {
       await this.options.adapter.inputInjector.keys(combo, times);
       return;

@@ -1,3 +1,14 @@
+export const PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
+export const PRIVATE_KEY_HEADER_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
+export const PRIVATE_KEY_HEADER_TEST_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/;
+export const PRIVATE_KEY_END_TEST_RE =
+  /-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/;
+export const PRIVATE_KEY_TRUNCATED_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]{0,4000}/g;
+
 /**
  * Blanks out things that look like credentials before anything is kept: a command line
  * can carry a token, and a note is replayed into future conversations and sits in a file.
@@ -20,11 +31,8 @@ export function withoutSecrets(text: string): string {
       .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
       .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]")
       .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]")
-      .replace(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-        "[redacted-private-key]",
-      )
-      .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted-private-key]")
+      .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
+      .replace(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]")
       .replace(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]")
   );
 }

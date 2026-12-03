@@ -11,10 +11,10 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
 - **Supporter Edition DLC (Steam DLC AppID):** Unlocks bonus cosmetic avatar rigs, 2D layered sprite overlays, extra emote packs, and supporter themes without paywalling security, MCP, memory ownership, or local inference.
 
 ### Steamworks AI-Generated Content Disclosure (Ready-to-Paste Draft)
-- **Live-Generated Content:** *Yes — local, on-device open-weight language model inference (default Qwen3.5 GGUF via `llama.cpp`, or an optional user-configured OpenAI-compatible local/LAN server).*
+- **Live-Generated Content:** *Yes — local, on-device open-weight language model inference (default Qwen3.5 GGUF via `llama.cpp`, or an optional user-configured OpenAI-compatible server via Settings -> Mind, or Anthropic/OpenAI/Gemini via `astra models bind` CLI / `config.json`).*
 - **Pre-Generated Content:** *No AI-generated copyrighted assets; shipped default 3D navigator model and UI assets are original/properly licensed.*
 - **Guardrails Disclosure:**
-  1. All local inference and memory stay on the user's own hardware by default; no cloud prompts or telemetry are sent unless the user explicitly configures an off-machine server (clearly badged in the companion window).
+  1. All local inference and memory stay on the user's own hardware by default; no cloud prompts or telemetry are sent unless the user explicitly opts into an off-machine provider with per-session first-use consent (clearly badged in the companion window and reflected in the active persona prompt).
   2. Every mutating desktop, shell, file, browser, or MCP tool call passes through a centralized permission guard (`permissions.ts`) requiring explicit user approval.
   3. Untrusted external text (web pages, files, command output, MCP responses, notifications) taints the turn and enforces strict confirmation before side effects (`500/500` adversarial fuzz gate + `0` static audit findings).
   4. Users can report unexpected or problematic AI output directly in-app (**Report AI Output**).
@@ -24,7 +24,7 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
   - Requires `manifest.json` with `schemaVersion: 1` and `dataOnly: true`.
   - Allowlists only passive media/metadata assets (`.json`, `.vrm`, `.glb`, `.pmx`, `.pmd`, `.vrma`, `.vmd`, image & audio formats, `.txt`/`.md`).
   - Explicitly blocks symlinks, path traversal, HTML/SVG, and all script/executable binaries (`.js`, `.ts`, `.py`, `.sh`, `.ps1`, `.bat`, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.node`, etc.).
-- **Executable code plugins stay outside Steam Workshop:** Opt-in local code plugins are supported outside Workshop via Ed25519-signed manifests and process/worker sandboxing (`src/core/pluginSandbox.ts` — rootless `bwrap` on Linux, Node `--permission` `worker_threads` on macOS/Windows), keeping Steam Workshop strictly data-only to avoid Workshop malware re-upload attacks.
+- **Executable code plugins stay outside Steam Workshop:** Opt-in local code plugins are **planned (M4, Linux-only `bwrap`)** outside Workshop via Ed25519-signed manifests and rootless `bwrap` sandboxing (`src/core/pluginSandbox.ts` — failing closed on macOS/Windows and without `bwrap`), keeping Steam Workshop strictly data-only to avoid Workshop malware re-upload attacks.
 
 ---
 
@@ -32,7 +32,7 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
 
 ### Policy 11.16 (Live Generative AI) Checklist
 - [x] **In-app AI output reporting (`src/core/aiReport.ts`, `#live-report-output`, `#ai-report-dialog`):** Users can report inaccurate, harmful/unsafe, out-of-character, or injection-related AI replies directly from the companion balloon. Reports scrub secrets (`withoutSecrets`), save locally under `<dataDir>/ai-reports/`, and offer an explicit opt-in GitHub Issue link with zero automatic telemetry.
-- [x] **Clear off-machine inference disclosure:** `#remote-inference-badge` visibly indicates whenever an optional OpenAI-compatible server is on the LAN or external internet.
+- [x] **Clear off-machine inference disclosure:** `#remote-inference-badge` visibly indicates whenever an effective route leaves this computer (via `ModelRouter` cloud providers `Anthropic`/`OpenAI`/`Gemini`, `routing.bindings`, single-turn `--model`/`modelOverride`, or an OpenAI-compatible LAN/external endpoint).
 - [ ] **MSIX Packaging & Signing:** Microsoft Store signs submitted MSIX packages using Microsoft's own certificate at no annual cost (removing the SmartScreen blocker for individual developers who cannot use Azure Trusted Signing's 3-year organization requirement). Keep direct GitHub/itch.io NSIS builds signed with an individual IV code-signing certificate (e.g., Certum SimplySign or SSL.com IV + eSigner) once provisioned.
 
 ---

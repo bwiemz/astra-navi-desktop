@@ -2013,10 +2013,8 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     ).toBe(false);
   });
 
-  it("F8.3-T2-03: fails closed on disabled/empty/NUL/oversized/dir/private MicroSandbox inputs and blocks network egress under real bwrap", async () => {
+  it("F8.3-T2-03: fails closed on disabled/empty/NUL/oversized/dir/private MicroSandbox inputs", async () => {
     const sb = await makeSandbox("f8-3-t2-03");
-    const caps = await probeCapabilities();
-    expect(caps.hasBwrap).toBe(true);
 
     const sshDir = join(sb.homeDir, ".ssh");
     await mkdir(sshDir, { recursive: true, mode: 0o700 });
@@ -2101,6 +2099,15 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     );
     expect(noBwrapRes.blocked).toBe(true);
     expect(noBwrapRes.ok).toBe(false);
+  });
+
+  it("F8.3-T2-03b: blocks network egress under real bwrap with zero tmp leftovers", async ({ skip }) => {
+    const caps = await probeCapabilities();
+    if (!caps.hasBwrap || !caps.hasPython3) {
+      skip("Rootless bwrap or python3 unavailable in this environment");
+      return;
+    }
+    const sb = await makeSandbox("f8-3-t2-03-bwrap");
 
     const loopbackTrap = await createLocalTestHttpServer(sb);
     const netProbeRes = await sb.scopedProcessEnv(() =>

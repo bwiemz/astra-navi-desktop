@@ -2,7 +2,14 @@ import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
-import { withoutSecrets } from "./secrets.ts";
+import {
+  PRIVATE_KEY_BLOCK_RE,
+  PRIVATE_KEY_END_TEST_RE,
+  PRIVATE_KEY_HEADER_RE,
+  PRIVATE_KEY_HEADER_TEST_RE,
+  PRIVATE_KEY_TRUNCATED_RE,
+  withoutSecrets,
+} from "./secrets.ts";
 
 export interface SupportBundleInput {
   appVersion: string;
@@ -79,6 +86,16 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "privateKey",
   "stationAccount",
   "password",
+  "apiKey",
+  "openaiApiKey",
+  "anthropicApiKey",
+  "geminiApiKey",
+  "providers",
+  "headers",
+  "env",
+  "credentialLiterals",
+  "extraSecretLiterals",
+  "mcpEnvLiterals",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -125,10 +142,10 @@ const COMMON_NON_SECRET_LITERALS = new Set([
  * Common English dictionary words that may appear as machine nicknames or first names
  * ("Home", "Will", "May", "Work", "Main") — left to the structural path/email/IP/URL
  * pass in Pass 1 so prose ("I will check", "at home") and paths aren't mangled.
- * Never includes short host/user identifiers like `admin`, `nas`, `pve`, or `kenji`.
+ * Never includes short host/user identifiers like `admin`, `nas`, `pve`, or `kenji`,
+ * and never includes `COMMON_NON_SECRET_LITERALS` (`true`/`info` exemptions apply to MCP env only).
  */
 const COMMON_IDENTIFIER_DICTIONARY_WORDS = new Set([
-  ...COMMON_NON_SECRET_LITERALS,
   "home",
   "will",
   "may",
@@ -213,6 +230,132 @@ export function collectMcpEnvSecrets(
   return [...credentials, ...identifiers];
 }
 
+export interface ConfigRedactionSource {
+  search?: { braveApiKey?: string | null; searxngUrl?: string | null };
+  inference?: { apiKey?: string | null; baseUrl?: string | null };
+  providers?: {
+    openai?: { apiKey?: string | null; baseUrl?: string | null };
+    anthropic?: { apiKey?: string | null; baseUrl?: string | null };
+    gemini?: { apiKey?: string | null; baseUrl?: string | null };
+  };
+  routing?: {
+    bindings?: Record<string, { baseUrl?: string | null }>;
+  };
+  agenda?: {
+    calendars?: readonly { source?: string | null }[];
+  };
+  fleet?: {
+    machines?: readonly { name?: string | null; host?: string | null; user?: string | null }[];
+  };
+  wave2?: {
+    lanPeers?: readonly { id?: string | null; label?: string | null; endpoint?: string | null }[];
+  };
+  mcp?: {
+    servers?: readonly {
+      url?: string | null;
+      headers?: Record<string, string>;
+      env?: Record<string, string>;
+    }[];
+  };
+}
+
+/**
+ * Collects ALL provider keys, search/inference secrets, MCP secrets, and custom endpoints/identifiers
+ * from config for redaction in support bundles and AI incident reports (F05b).
+ */
+export function collectConfigRedactionLists(
+  config: ConfigRedactionSource,
+  options: { stationUsername?: string | null } = {},
+): { credentials: string[]; mcpCredentials: string[]; identifiers: string[] } {
+  const mcpServers = config.mcp?.servers ?? [];
+  const mcpRedaction = collectMcpRedactionLists(mcpServers);
+
+  const nonEmpty = (values: readonly (string | null | undefined)[]): string[] =>
+    values
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+
+  const credentials = nonEmpty([
+    config.search?.braveApiKey,
+    config.inference?.apiKey,
+    config.providers?.openai?.apiKey,
+    config.providers?.anthropic?.apiKey,
+    config.providers?.gemini?.apiKey,
+  ]);
+
+  const rawIdentifiers = nonEmpty([
+    config.search?.searxngUrl,
+    config.inference?.baseUrl,
+    config.providers?.openai?.baseUrl,
+    config.providers?.anthropic?.baseUrl,
+    config.providers?.gemini?.baseUrl,
+    ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    ...(config.agenda?.calendars ?? []).map((c) => c?.source),
+    ...mcpServers.map((s) => s?.url),
+    ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
+    options.stationUsername,
+    ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
+    ...mcpRedaction.identifiers,
+  ]);
+
+  // Also include userinfo-stripped URLs, origin+pathname, origin, and non-loopback host/path
+  // variants so Pass 1 URL/userinfo/query stripping or embedded secrets cannot leave private
+  // hosts or paths exposed.
+  const identifiers: string[] = [];
+  const seenId = new Set<string>();
+  const addId = (val: string): void => {
+    if (!val || seenId.has(val)) return;
+    seenId.add(val);
+    identifiers.push(val);
+  };
+  const isLoopbackHostname = (host: string): boolean => {
+    const h = host.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
+  };
+  for (const item of rawIdentifiers) {
+    addId(item);
+    if (/^https?:\/\//i.test(item)) {
+      try {
+        const parsed = new URL(item);
+        if (parsed.password) {
+          credentials.push(parsed.password);
+          try {
+            const decodedPw = decodeURIComponent(parsed.password);
+            if (decodedPw && decodedPw !== parsed.password) credentials.push(decodedPw);
+          } catch {
+            // Keep raw password if percent-decoding fails.
+          }
+        }
+        const stripped = new URL(parsed.toString());
+        stripped.username = "";
+        stripped.password = "";
+        const strippedStr = stripped.toString();
+        if (strippedStr && strippedStr !== item) addId(strippedStr);
+        const withoutQuery = `${parsed.origin}${parsed.pathname}`;
+        if (withoutQuery && withoutQuery !== item) addId(withoutQuery);
+        if (parsed.origin && parsed.origin !== item) addId(parsed.origin);
+        if (!isLoopbackHostname(parsed.hostname)) {
+          if (parsed.pathname && parsed.pathname !== "/") {
+            addId(`${parsed.host}${parsed.pathname}`);
+          }
+          if (parsed.host) addId(parsed.host);
+          if (parsed.hostname && !COMMON_IDENTIFIER_DICTIONARY_WORDS.has(parsed.hostname.toLowerCase())) {
+            addId(parsed.hostname);
+          }
+        }
+      } catch {
+        // Not a parseable URL; keep raw item.
+      }
+    }
+  }
+
+  return {
+    credentials,
+    mcpCredentials: nonEmpty(mcpRedaction.credentials),
+    identifiers,
+  };
+}
+
 function escapeRegexLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -232,11 +375,8 @@ function shouldRedactIdentifierLiteral(secret: string): boolean {
 /** Scrubs credentials, API keys (`AIza`, `AKIA`/`ASIA`, `sk-`, etc.), and PEM private keys without altering benign paths or recipient addresses. */
 export function scrubCredentialTokens(text: string): string {
   return withoutSecrets(text)
-    .replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-      "[redacted-private-key]",
-    )
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]")
+    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
+    .replace(PRIVATE_KEY_TRUNCATED_RE, "[redacted-private-key]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
 }
@@ -258,9 +398,10 @@ export function redactSupportText(
   text: string,
   identifierSecrets: readonly string[] = [],
   credentialSecrets: readonly string[] = [],
+  strictCredentialSecrets: readonly string[] = [],
 ): { text: string; count: number } {
-  let out = withoutSecrets(text);
-  let count = out === text ? 0 : 1;
+  let out = text;
+  let count = 0;
 
   const replaceCount = (pattern: RegExp, replacement: string | ((m: string, ...args: string[]) => string)): void => {
     const next =
@@ -272,63 +413,6 @@ export function redactSupportText(
       out = next;
     }
   };
-
-  // --- Pass 1: Structural scrubbers FIRST (paths, keys, emails, URLs, IPv4, IPv6) ---
-  const currentHome = homedir();
-  if (currentHome && currentHome.length > 1 && out.includes(currentHome)) {
-    out = out.split(currentHome).join("~");
-    count += 1;
-  }
-
-  // PEM private key blocks, cloud API keys (Google AIza / AWS AKIA/ASIA), and OpenSSH public keys / host fingerprints
-  replaceCount(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[redacted-private-key]",
-  );
-  replaceCount(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]");
-  replaceCount(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]");
-  replaceCount(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
-  replaceCount(/ssh-(?:ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{16,}(?:\s+\S+)?/g, "[redacted-ssh-key]");
-  replaceCount(/SHA256:[A-Za-z0-9+/=]{16,}/g, "SHA256:[redacted]");
-
-  // Windows and POSIX user profile paths (MUST run before literal pass so machine "Home" never breaks `/home/alice`;
-  // negative lookbehind `(?<![A-Za-z0-9_/])` avoids matching `http://home/api` as `/home/<user>`).
-  replaceCount(/[A-Za-z]:\\Users\\[^\\\s"':]+/gi, "C:\\Users\\[user]");
-  replaceCount(/[A-Za-z]:\/Users\/[^/\s"':]+/gi, "C:/Users/[user]");
-  replaceCount(/(?<![A-Za-z0-9_/])\/home\/[^/\s"':]+/g, "/home/[user]");
-  replaceCount(/(?<![A-Za-z0-9_/])\/Users\/[^/\s"':]+/g, "/Users/[user]");
-
-  // user@host / emails (MUST run before literal pass so "kenji" never leaves `[redacted]@Example.com`)
-  replaceCount(/\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "[redacted-email]");
-  replaceCount(
-    /\b[A-Za-z0-9._-]+@(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
-    "[redacted-ssh-target]",
-  );
-
-  // Embedded credentials and query parameters on HTTP(S) URLs
-  replaceCount(/(https?:\/\/)[^/\s@"'#?]+@/gi, "$1[redacted]@");
-  replaceCount(/(https?:\/\/[^\s"'?#]+)\?[^\s"'#]+/gi, "$1?[redacted-query]");
-
-  // IPv6 addresses validated with `net.isIPv6()` (runs BEFORE IPv4 so `::ffff:192.168.1.5`
-  // scrubs cleanly as one token). Full identifier boundaries prevent matching C++/Vulkan/Rust
-  // scope tokens like `std::bad_alloc`, `vk::Device::Create`, or `node::Start`; preserves `::` / `::1`.
-  replaceCount(
-    /(?<![A-Za-z0-9_:.])(?:[0-9a-fA-F:]{2,39}(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){0,3})(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])/g,
-    (match) => {
-      if (!match.includes(":")) return match;
-      const withoutZone = match.split("%")[0] ?? match;
-      const lower = withoutZone.toLowerCase();
-      if (lower === "::" || lower === "::1") return match;
-      if (!isIPv6(withoutZone)) return match;
-      return "[redacted-ip]";
-    },
-  );
-
-  // IPv4 addresses (avoid matching leading-v version strings like v1.2.3.4)
-  replaceCount(
-    /(?<![vV.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/g,
-    "[redacted-ip]",
-  );
 
   // --- Helper for longest-first literal redaction ---
   const dedupeLongestFirst = (
@@ -344,36 +428,231 @@ export function redactSupportText(
       seenExact.add(secret);
       ordered.push(secret);
     }
-    ordered.sort((a, b) => b.length - a.length);
+    ordered.sort((a, b) => {
+      if (b.length !== a.length) return b.length - a.length;
+      const aPlain = /^[A-Za-z0-9_.-]+$/.test(a) ? 0 : 1;
+      const bPlain = /^[A-Za-z0-9_.-]+$/.test(b) ? 0 : 1;
+      return aPlain - bPlain;
+    });
     return ordered;
   };
 
-  const scrubLiteralList = (rawList: readonly string[], predicate: (s: string) => boolean): void => {
-    const seenLower = new Set<string>();
-    const ordered = dedupeLongestFirst(rawList, predicate).filter((secret) => {
-      const lower = secret.toLowerCase();
-      if (seenLower.has(lower)) return false;
-      seenLower.add(lower);
-      return true;
-    });
+  // Build combined longest-first literal list across strict credentials, non-exempt MCP credentials,
+  // and non-dictionary identifiers.
+  const combinedRaw = [
+    ...strictCredentialSecrets.map((s) => s.trim()).filter((s) => s.length >= 2),
+    ...credentialSecrets.map((s) => s.trim()).filter(shouldRedactCredentialLiteral),
+    ...identifierSecrets.map((s) => s.trim()).filter(shouldRedactIdentifierLiteral),
+  ];
+  const seenLowerCombined = new Set<string>();
+  const combinedOrdered = dedupeLongestFirst(combinedRaw, (s) => s.length >= 2).filter((secret) => {
+    const lower = secret.toLowerCase();
+    if (seenLowerCombined.has(lower)) return false;
+    seenLowerCombined.add(lower);
+    return true;
+  });
 
-    for (const secret of ordered) {
-      if (secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)) {
-        replaceCount(
-          new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi"),
-          "[redacted]",
-        );
-      } else {
-        replaceCount(new RegExp(escapeRegexLiteral(secret), "gi"), "[redacted]");
+  // Collect all redaction spans across `withoutSecrets`, Pass 1 structural scrubbers, and
+  // configured non-dictionary literals on the original text, then resolve/merge overlaps
+  // longest-first so:
+  // 1. Short or special-char configured literals (e.g. `secret@ab`, `user@192`, `user@priv`)
+  //    NEVER fracture longer structural matches (`user@192.168.1.50`, `user@priv.example.com`)
+  //    or overlapping hostnames (`ab_server12`, `priv-host.internal`).
+  // 2. Full configured URLs/keys (`https://secret-proxy.internal/token=abc123/v1`, `a+b*c?12`)
+  //    NEVER get fractured by `withoutSecrets` or Pass 1 URL query/userinfo rules.
+  interface RedactionSpan {
+    start: number;
+    end: number;
+    replacement: string;
+    priority: number; // 3 = withoutSecrets, 2 = Pass 1 structural, 1 = configured literal
+  }
+
+  const spans: RedactionSpan[] = [];
+
+  const collectRegexSpans = (
+    pattern: RegExp,
+    priority: number,
+    build: (m: RegExpExecArray) => { start: number; end: number; replacement: string } | null,
+  ): void => {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(out)) !== null) {
+      if (match[0].length === 0) {
+        pattern.lastIndex += 1;
+        continue;
+      }
+      const span = build(match);
+      if (span && span.end > span.start) {
+        spans.push({ ...span, priority });
       }
     }
   };
 
-  // --- Pass 2: Credentials ALWAYS (longest-first, case-insensitive) ---
-  scrubLiteralList(credentialSecrets, shouldRedactCredentialLiteral);
+  const collectFullSpans = (pattern: RegExp, replacement: string, priority: number): void => {
+    collectRegexSpans(pattern, priority, (m) => ({
+      start: m.index,
+      end: m.index + m[0].length,
+      replacement,
+    }));
+  };
 
-  // --- Pass 3a: Non-dictionary identifiers (longest-first, case-insensitive) ---
-  scrubLiteralList(identifierSecrets, shouldRedactIdentifierLiteral);
+  const collectGroup2Spans = (pattern: RegExp, replacement: string, priority: number): void => {
+    collectRegexSpans(pattern, priority, (m) => {
+      const g1 = m[1] ?? "";
+      const g2 = m[2] ?? "";
+      if (!g2) return null;
+      const start = m.index + g1.length;
+      return { start, end: start + g2.length, replacement };
+    });
+  };
+
+  // Home directory collapse
+  const currentHome = homedir();
+  if (currentHome && currentHome.length > 1) {
+    let searchFrom = 0;
+    while (searchFrom < out.length) {
+      const idx = out.indexOf(currentHome, searchFrom);
+      if (idx === -1) break;
+      spans.push({
+        start: idx,
+        end: idx + currentHome.length,
+        replacement: "~",
+        priority: 2,
+      });
+      searchFrom = idx + currentHome.length;
+    }
+  }
+
+  // `withoutSecrets` rules (priority 3)
+  collectGroup2Spans(/\b((?:Bearer|Basic|token)\s+)([A-Za-z0-9._~+/=-]{12,})/gi, "[hidden]", 3);
+  collectGroup2Spans(
+    /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+    "[hidden]",
+    3,
+  );
+  collectGroup2Spans(
+    /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)("(?:[^"\\]|\\.)*")/gi,
+    '"[hidden]"',
+    3,
+  );
+  collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
+  collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
+  collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
+  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 3);
+  collectFullSpans(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]", 3);
+  collectFullSpans(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]", 3);
+
+  // Pass 1 structural scrubbers (priority 2)
+  collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 2);
+  collectRegexSpans(PRIVATE_KEY_TRUNCATED_RE, 2, (m) => {
+    if (PRIVATE_KEY_END_TEST_RE.test(m[0])) return null;
+    return {
+      start: m.index,
+      end: m.index + m[0].length,
+      replacement: "[redacted-private-key]",
+    };
+  });
+  collectFullSpans(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]", 2);
+  collectFullSpans(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]", 2);
+  collectFullSpans(/ssh-(?:ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{16,}(?:\s+\S+)?/g, "[redacted-ssh-key]", 2);
+  collectGroup2Spans(/(SHA256:)([A-Za-z0-9+/=]{16,})/g, "[redacted]", 2);
+
+  // Windows and POSIX user profile paths
+  collectGroup2Spans(/([A-Za-z]:\\Users\\)([^\\\s"':]+)/gi, "[user]", 2);
+  collectGroup2Spans(/([A-Za-z]:\/Users\/)([^/\s"':]+)/gi, "[user]", 2);
+  collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/home\/)([^/\s"':]+)/g, "[user]", 2);
+  collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/Users\/)([^/\s"':]+)/g, "[user]", 2);
+
+  // Emails & user@ipv4
+  collectFullSpans(/\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "[redacted-email]", 2);
+  collectFullSpans(
+    /\b[A-Za-z0-9._-]+@(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
+    "[redacted-ssh-target]",
+    2,
+  );
+
+  // Embedded credentials and query parameters on HTTP(S) URLs
+  collectGroup2Spans(/(https?:\/\/)([^/\s@"'#?]+)@/gi, "[redacted]", 2);
+  collectGroup2Spans(/(https?:\/\/[^\s"'?#]+)(\?[^\s"'#]+)/gi, "?[redacted-query]", 2);
+
+  // IPv6 addresses validated with `net.isIPv6()`
+  collectRegexSpans(
+    /(?<![A-Za-z0-9_:.])(?:[0-9a-fA-F:]{2,39}(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){0,3})(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])/g,
+    2,
+    (m) => {
+      const raw = m[0];
+      if (!raw.includes(":")) return null;
+      const withoutZone = raw.split("%")[0] ?? raw;
+      const lower = withoutZone.toLowerCase();
+      if (lower === "::" || lower === "::1") return null;
+      if (!isIPv6(withoutZone)) return null;
+      return { start: m.index, end: m.index + raw.length, replacement: "[redacted-ip]" };
+    },
+  );
+
+  // IPv4 addresses (avoid matching leading-v version strings like v1.2.3.4)
+  collectFullSpans(
+    /(?<![vV.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/g,
+    "[redacted-ip]",
+    2,
+  );
+
+  // Configured non-dictionary literals (priority 1)
+  for (const secret of combinedOrdered) {
+    const pattern =
+      secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)
+        ? new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi")
+        : new RegExp(escapeRegexLiteral(secret), "gi");
+    collectFullSpans(pattern, "[redacted]", 1);
+  }
+
+  // Sort spans by start ascending, then longest length descending, then priority descending.
+  spans.sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    const lenDiff = (b.end - b.start) - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
+    return b.priority - a.priority;
+  });
+
+  // Merge overlapping spans: containment keeps the larger/higher-priority span; partial
+  // overlap merges into a single unified `[redacted]` span so nothing fractures or leaks.
+  const mergedSpans: RedactionSpan[] = [];
+  for (const span of spans) {
+    const prev = mergedSpans.at(-1);
+    if (!prev || span.start >= prev.end) {
+      mergedSpans.push({ ...span });
+      continue;
+    }
+    if (span.end <= prev.end) {
+      continue;
+    }
+    prev.end = span.end;
+    if (prev.replacement !== span.replacement) {
+      prev.replacement = "[redacted]";
+    }
+  }
+
+  if (mergedSpans.length > 0) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const span of mergedSpans) {
+      if (span.start > cursor) {
+        parts.push(out.slice(cursor, span.start));
+      }
+      parts.push(span.replacement);
+      cursor = span.end;
+    }
+    if (cursor < out.length) {
+      parts.push(out.slice(cursor));
+    }
+    const next = parts.join("");
+    if (next !== out) {
+      count += mergedSpans.length;
+      out = next;
+    }
+  }
 
   // --- Pass 3b: Dictionary-word identifiers (`home`, `Mark`, `Will`, etc.) ---
   // Redact exact-case matches when configured with uppercase (e.g. `Mark`, `Home`, `Will`)
@@ -410,13 +689,11 @@ export function redactSupportText(
 
 export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedSupportBundle {
   let redactionsApplied = 0;
-  const credentials = [
-    ...(input.credentialLiterals ?? []),
-    ...(input.mcpEnvLiterals ?? []),
-  ];
+  const strictCredentials = input.credentialLiterals ?? [];
+  const mcpCredentials = input.mcpEnvLiterals ?? [];
   const identifiers = input.extraSecretLiterals ?? [];
   const scrub = (value: string): string => {
-    const res = redactSupportText(value, identifiers, credentials);
+    const res = redactSupportText(value, identifiers, mcpCredentials, strictCredentials);
     redactionsApplied += res.count;
     return res.text;
   };
@@ -496,15 +773,33 @@ export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedS
   };
 }
 
+function findForbiddenField(value: unknown, forbiddenSet: ReadonlySet<string>): string | null {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenField(item, forbiddenSet);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (forbiddenSet.has(key)) return key;
+    const hit = findForbiddenField(obj[key], forbiddenSet);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /** Verifies serialized bundle JSON contains no forbidden private fields or raw secret patterns. */
 export function assertSupportBundleSafe(jsonText: string): void {
   const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-  for (const forbidden of FORBIDDEN_BUNDLE_FIELDS) {
-    if (forbidden in parsed) {
-      throw new Error(`Unsafe support bundle: forbidden field "${forbidden}" present.`);
-    }
+  const forbiddenSet = new Set<string>(FORBIDDEN_BUNDLE_FIELDS);
+  const hit = findForbiddenField(parsed, forbiddenSet);
+  if (hit) {
+    throw new Error(`Unsafe support bundle: forbidden field "${hit}" present.`);
   }
-  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(jsonText)) {
+  if (PRIVATE_KEY_HEADER_TEST_RE.test(jsonText)) {
     throw new Error("Unsafe support bundle: private key material detected.");
   }
   if (

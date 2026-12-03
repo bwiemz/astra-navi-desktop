@@ -1,6 +1,7 @@
-import { BrowserWindow, session, type Session } from "electron";
+import { app, BrowserWindow, session, type Session } from "electron";
 import { isPlainWebAddress, isPublicIp } from "../core/permissions.ts";
 import { unwrapResultUrl, type SearchResult } from "../core/web.ts";
+import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 
 /**
  * The assistant's own web browser: a real browser window that she operates, the way a
@@ -157,20 +158,14 @@ export class BrowserDeck {
       show: false,
       title: "Astra Navi's browser",
       autoHideMenuBar: true,
-      webPreferences: {
+      webPreferences: buildHardenedWebPreferences({
         session: this.browsingSession(),
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: true,
-      },
+        isPackaged: app?.isPackaged ?? true,
+      }),
     });
     // Without this a page could probe the local network over WebRTC, which the request filter never sees.
     window.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    window.webContents.on("will-navigate", (event, url) => {
-      if (!/^https?:\/\//i.test(url)) event.preventDefault();
-    });
+    attachNavigationGuards(window.webContents, { kind: "http-https-only" });
     // Closing it only tucks it away again; she may need it for the next search.
     window.on("close", (event) => {
       if (this.window !== window || this.options.isQuitting()) return;

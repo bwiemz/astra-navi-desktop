@@ -23,6 +23,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       ttlMs?: number;
@@ -230,19 +231,25 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(wrongTaskRes.json().error).toBeDefined();
     expect(grants.get(pathGrant.grantId)?.remainingInvocations).toBe(2);
 
-    // 5. Re-initialize omitting taskId MUST NOT inherit prior session's sessionTaskId
+    // 5. Reject client-supplied taskId at initialize AND isolate server-bound token principals
     const reinitGrants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const reinitTaskAGrant = reinitGrants.issue({
       taskId: "task-A",
+      principal: "mcp:client-a",
       tools: ["memory_search"],
       maxInvocations: 5,
     });
+    const reinitTokenA = `${bearerToken}-reinit-a`;
+    const reinitTokenAnon = `${bearerToken}-reinit-anon`;
     const reinitSrv = await mcpMod.createMcpServer({
       host: "127.0.0.1",
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [reinitTokenA]: { principal: "mcp:client-a", taskId: "task-A" },
+        [reinitTokenAnon]: { principal: "mcp:client-anon" },
+      },
       memory,
       grants: reinitGrants,
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
@@ -253,16 +260,30 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     });
     const reinitUrl = reinitSrv.baseUrl ?? "";
 
+    // Client attempting to pick its own taskId during initialize MUST be rejected
+    const spoofedInit = await requestLocalApi<{ error?: { message: string }; result?: unknown }>(
+      reinitUrl,
+      "",
+      {
+        method: "POST",
+        bearerToken: reinitTokenAnon,
+        body: { jsonrpc: "2.0", id: 9, method: "initialize", params: { taskId: "task-A" } },
+      },
+    );
+    expect(spoofedInit.json().error).toBeDefined();
+    expect(spoofedInit.json().result).toBeUndefined();
+    expect(spoofedInit.headers["mcp-session-id"]).toBeUndefined();
+
     const initA = await requestLocalApi<{ result?: unknown }>(reinitUrl, "", {
       method: "POST",
-      bearerToken,
-      body: { jsonrpc: "2.0", id: 10, method: "initialize", params: { taskId: "task-A" } },
+      bearerToken: reinitTokenA,
+      body: { jsonrpc: "2.0", id: 10, method: "initialize", params: {} },
     });
     expect(initA.status).toBe(200);
 
     const initAnon = await requestLocalApi<{ result?: unknown }>(reinitUrl, "", {
       method: "POST",
-      bearerToken,
+      bearerToken: reinitTokenAnon,
       body: { jsonrpc: "2.0", id: 11, method: "initialize", params: {} },
     });
     expect(initAnon.status).toBe(200);
@@ -272,12 +293,12 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: reinitTokenAnon,
         body: {
           jsonrpc: "2.0",
           id: 12,
           method: "tools/call",
-          params: { name: "memory_search", arguments: { query: "alpha" } },
+          params: { taskId: "task-A", name: "memory_search", arguments: { query: "alpha" } },
         },
       },
     );
@@ -389,19 +410,25 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(filteredText).toContain("Edited public readme");
     expect(filteredText).not.toContain("Edited private SSH key");
 
-    // 7. Uninitialized Client B omitting Mcp-Session-Id & taskId MUST NOT hijack Client A's sessionTaskId
+    // 7. Uninitialized Client B & mismatched token principals MUST NOT hijack Client A's server-bound session or grant
     const hijackGrants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const hijackGrantA = hijackGrants.issue({
       taskId: "task-A",
+      principal: "mcp:hijack-a",
       tools: ["memory_search"],
       maxInvocations: 3,
     });
+    const hijackTokenA = `${bearerToken}-hijack-a`;
+    const hijackTokenB = `${bearerToken}-hijack-b`;
     const hijackSrv = await mcpMod.createMcpServer({
       host: "127.0.0.1",
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [hijackTokenA]: { principal: "mcp:hijack-a", taskId: "task-A" },
+        [hijackTokenB]: { principal: "mcp:hijack-b" },
+      },
       memory,
       grants: hijackGrants,
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
@@ -414,8 +441,8 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
 
     const clientAInit = await requestLocalApi<{ result?: unknown }>(hijackUrl, "", {
       method: "POST",
-      bearerToken,
-      body: { jsonrpc: "2.0", id: 30, method: "initialize", params: { taskId: "task-A" } },
+      bearerToken: hijackTokenA,
+      body: { jsonrpc: "2.0", id: 30, method: "initialize", params: {} },
     });
     expect(clientAInit.status).toBe(200);
     const sidA = clientAInit.headers["mcp-session-id"];
@@ -427,7 +454,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hijackTokenB,
         body: {
           jsonrpc: "2.0",
           id: 31,
@@ -441,14 +468,14 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(clientBHijack.headers["mcp-session-id"]).toBeUndefined();
     expect(hijackGrants.get(hijackGrantA.grantId)?.remainingInvocations).toBe(3);
 
-    // Client C with forged/unknown Mcp-Session-Id MUST also fail
+    // Client C with forged/unknown Mcp-Session-Id or cross-token sidA reuse MUST also fail
     const clientCForged = await requestLocalApi<{ error?: { message: string }; result?: unknown }>(
       hijackUrl,
       "",
       {
         method: "POST",
-        bearerToken,
-        headers: { "Mcp-Session-Id": "forged-session-id" },
+        bearerToken: hijackTokenB,
+        headers: { "Mcp-Session-Id": String(sidA) },
         body: {
           jsonrpc: "2.0",
           id: 32,
@@ -460,13 +487,13 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(clientCForged.json().error).toBeDefined();
     expect(hijackGrants.get(hijackGrantA.grantId)?.remainingInvocations).toBe(3);
 
-    // Client A using its own issued Mcp-Session-Id succeeds
+    // Client A using its own issued Mcp-Session-Id & bound token succeeds
     const clientACall = await requestLocalApi<{ error?: { message: string }; result?: unknown }>(
       hijackUrl,
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hijackTokenA,
         headers: { "Mcp-Session-Id": String(sidA) },
         body: {
           jsonrpc: "2.0",
@@ -627,14 +654,19 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const hardGrants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const hardGrantA = hardGrants.issue({
       taskId: "hard-task-A",
+      principal: "mcp:hard-a",
       tools: ["memory_search", "memory_read", "episodic_search"],
       maxInvocations: 10,
     });
     const hardGrantB = hardGrants.issue({
       taskId: "hard-task-B",
+      principal: "mcp:hard-b",
       tools: ["memory_search"],
       maxInvocations: 5,
     });
+    const hardTokenA = `${bearerToken}-hard-a`;
+    const hardTokenB = `${bearerToken}-hard-b`;
+    const hardTokenUnbound = `${bearerToken}-hard-unbound`;
     let hardHandsOff = false;
     const hardSrv = await mcpMod.createMcpServer({
       host: "127.0.0.1",
@@ -642,6 +674,11 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       transport: "http",
       dataDir: sb.dataDir,
       bearerToken,
+      tokenBindings: {
+        [hardTokenA]: { principal: "mcp:hard-a", taskId: "hard-task-A" },
+        [hardTokenB]: { principal: "mcp:hard-b", taskId: "hard-task-B" },
+        [hardTokenUnbound]: { principal: "mcp:hard-unbound" },
+      },
       memory,
       episodicGraph: hardEpisodic,
       grants: hardGrants,
@@ -664,18 +701,18 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenUnbound,
         body: { jsonrpc: "2.0", id: 50, method: "resources/list", params: {} },
       },
     );
     expect(resListUnscoped.json().error).toBeDefined();
     expect(resListUnscoped.json().result).toBeUndefined();
 
-    // 9b. resources/list with task-B (lacking memory_read) MUST fail
+    // 9b. resources/list with server-bound task-B (lacking memory_read) MUST fail
     const initHardB = await requestLocalApi<{ result?: unknown }>(hardUrl, "", {
       method: "POST",
-      bearerToken,
-      body: { jsonrpc: "2.0", id: 51, method: "initialize", params: { taskId: "hard-task-B" } },
+      bearerToken: hardTokenB,
+      body: { jsonrpc: "2.0", id: 51, method: "initialize", params: {} },
     });
     const sidHardB = String(initHardB.headers["mcp-session-id"] ?? "");
     expect(sidHardB.length).toBeGreaterThan(0);
@@ -685,7 +722,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenB,
         headers: { "Mcp-Session-Id": sidHardB },
         body: { jsonrpc: "2.0", id: 52, method: "resources/list", params: {} },
       },
@@ -693,11 +730,11 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(resListWrongGrant.json().error).toBeDefined();
     expect(resListWrongGrant.json().result).toBeUndefined();
 
-    // 9c. resources/list with task-A (has memory_read) succeeds without consuming quota, and is blocked under handsOff=true
+    // 9c. resources/list with server-bound task-A (has memory_read) succeeds without consuming quota, and is blocked under handsOff=true
     const initHardA = await requestLocalApi<{ result?: unknown }>(hardUrl, "", {
       method: "POST",
-      bearerToken,
-      body: { jsonrpc: "2.0", id: 53, method: "initialize", params: { taskId: "hard-task-A" } },
+      bearerToken: hardTokenA,
+      body: { jsonrpc: "2.0", id: 53, method: "initialize", params: {} },
     });
     const sidHardA = String(initHardA.headers["mcp-session-id"] ?? "");
     expect(sidHardA.length).toBeGreaterThan(0);
@@ -707,7 +744,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: { jsonrpc: "2.0", id: 54, method: "resources/list", params: {} },
       },
@@ -722,7 +759,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: { jsonrpc: "2.0", id: 55, method: "resources/list", params: {} },
       },
@@ -737,7 +774,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: {
           jsonrpc: "2.0",
@@ -760,7 +797,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: {
           jsonrpc: "2.0",
@@ -788,7 +825,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
         "",
         {
           method: "POST",
-          bearerToken,
+          bearerToken: hardTokenA,
           headers: { "Mcp-Session-Id": sidHardA },
           body: {
             jsonrpc: "2.0",
@@ -805,7 +842,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     // 9e. HTTP DELETE without Mcp-Session-Id MUST NOT clear active sessions; DELETE with sidHardA closes ONLY sidHardA
     const unTargetedDelete = await requestLocalApi<{ error?: string }>(hardUrl, "", {
       method: "DELETE",
-      bearerToken,
+      bearerToken: hardTokenA,
     });
     expect(unTargetedDelete.status).toBe(400);
 
@@ -815,7 +852,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: {
           jsonrpc: "2.0",
@@ -830,7 +867,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     // Scoped DELETE for sidHardA returns 204 and invalidates ONLY sidHardA, keeping sidHardB alive
     const targetedDelete = await requestLocalApi<unknown>(hardUrl, "", {
       method: "DELETE",
-      bearerToken,
+      bearerToken: hardTokenA,
       headers: { "Mcp-Session-Id": sidHardA },
     });
     expect(targetedDelete.status).toBe(204);
@@ -840,7 +877,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenA,
         headers: { "Mcp-Session-Id": sidHardA },
         body: {
           jsonrpc: "2.0",
@@ -857,7 +894,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: hardTokenB,
         headers: { "Mcp-Session-Id": sidHardB },
         body: {
           jsonrpc: "2.0",

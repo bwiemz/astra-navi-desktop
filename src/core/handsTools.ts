@@ -1,6 +1,10 @@
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost } from "./agentTools.ts";
-import { classifyProtectedGame, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
+import {
+  assertAntiCheatBoundary,
+  findProtectedGameTarget,
+  type AntiCheatBoundaryGuard,
+} from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   actOnWindow,
@@ -122,17 +126,21 @@ export function createHandsTools(
   let lastSpots: { window: string; phrase: string; count: number } | null = null;
 
   /** Hard Anti-Cheat Safe Game Mode check before any virtual HID action or protected game interaction. */
-  const assertAntiCheatSafe = (action: string, target?: { app?: string; title?: string }): void => {
-    if (!antiCheatGuard) return;
-    antiCheatGuard.assertVirtualHidAllowed(action, target?.app);
-    if (target?.title) {
-      antiCheatGuard.assertVirtualHidAllowed(action, target.title);
-    }
+  const assertAntiCheatSafe = (
+    action: string,
+    target?: { app?: string; title?: string } | null,
+    active?: { app?: string; title?: string } | null,
+  ): void => {
+    assertAntiCheatBoundary(action, {
+      guard: antiCheatGuard,
+      targets: [target?.app, target?.title, active?.app, active?.title],
+    });
   };
 
   /** True while the window is still the one in front: checked right before keys are sent. */
   const stillInFront = async (target: WindowDetail): Promise<boolean> => {
     if (antiCheatGuard?.isVirtualHidLocked()) return false;
+    if (findProtectedGameTarget(target.app, target.title)) return false;
     if (rehearsing()) return true;
     const layout = await getLayout();
     const active = layout.windows.find((window) => window.active) ?? null;
@@ -142,16 +150,23 @@ export function createHandsTools(
       targetWindow: target,
       actualForeground: active,
       ownApps,
+      antiCheatGuard,
     });
     return safety.allowed;
   };
 
   /** Brings the window to the front and makes sure it got there. */
   const bringForward = async (target: WindowDetail): Promise<boolean> => {
+    assertAntiCheatSafe("window:focus", target);
     if (rehearsing()) return true;
     const focused = adapter
       ? await adapter.windowManager.act(target.id, "focus")
-      : await actOnWindow(scriptDir, target.id, "focus");
+      : antiCheatGuard
+        ? await actOnWindow(scriptDir, target.id, "focus", {
+            antiCheatGuard,
+            targetWindow: target,
+          })
+        : await actOnWindow(scriptDir, target.id, "focus");
     if (!focused) return false;
     await wait(250);
     const layout = await getLayout();
@@ -200,6 +215,7 @@ export function createHandsTools(
           targetWindow: target,
           actualForeground: under,
           ownApps,
+          antiCheatGuard,
         });
         if (!safety.allowed) {
           if (under?.id !== target.id) {
@@ -208,7 +224,7 @@ export function createHandsTools(
           return `Nothing was clicked: ${safety.reason ?? "blocked by desktop safety."}`;
         }
         const button = step.how === "right" ? "right" : "left";
-        assertAntiCheatSafe("click", target);
+        assertAntiCheatSafe("click", target, under);
         await injector.pointer(mark.center.x, mark.center.y, {
           button,
           clicks: step.how === "double" ? 2 : 1,
@@ -281,6 +297,7 @@ export function createHandsTools(
             targetWindow: target,
             actualForeground: underGrounded,
             ownApps,
+            antiCheatGuard,
           });
           if (!groundSafety.allowed) {
             if (underGrounded?.id !== target.id) {
@@ -289,7 +306,7 @@ export function createHandsTools(
             return `Nothing was clicked: ${groundSafety.reason ?? "blocked by desktop safety."}`;
           }
           const button = step.how === "right" ? "right" : "left";
-          assertAntiCheatSafe("click", target);
+          assertAntiCheatSafe("click", target, underGrounded);
           await injector.pointer(grounded.coordinate.normX, grounded.coordinate.normY, {
             button,
             clicks: step.how === "double" ? 2 : 1,
@@ -345,6 +362,7 @@ export function createHandsTools(
       targetWindow: target,
       actualForeground: under,
       ownApps,
+      antiCheatGuard,
     });
     if (!clickSafety.allowed) {
       if (under?.id !== target.id) {
@@ -353,7 +371,7 @@ export function createHandsTools(
       return `Nothing was clicked: ${clickSafety.reason ?? "blocked by desktop safety."}`;
     }
     const button = step.how === "right" ? "right" : "left";
-    assertAntiCheatSafe("click", target);
+    assertAntiCheatSafe("click", target, under);
     await injector.pointer(spot.x, spot.y, { button, clicks: step.how === "double" ? 2 : 1 });
     return `Clicked on "${phrase}" in ${target.app}${rehearsing() ? " (rehearsal: nothing was really clicked)" : ""}.${NEXT}`;
   };
@@ -401,6 +419,21 @@ export function createHandsTools(
           const settled = targetFor(input) ?? pickTarget(step, layout.windows, ownApps);
           const target = layout.windows.find((window) => window.id === settled.id);
           if (!target) return "That window is gone.";
+          const activeForeground = layout.windows.find((window) => window.active) ?? null;
+          if (
+            step.action !== "controls" ||
+            antiCheatGuard?.isVirtualHidLocked() ||
+            Boolean(
+              findProtectedGameTarget(
+                target.app,
+                target.title,
+                activeForeground?.app,
+                activeForeground?.title,
+              ),
+            )
+          ) {
+            assertAntiCheatSafe(step.action, target, activeForeground);
+          }
           const preflight = assertSafeDesktopDispatch({
             handsOff: services.isHandsOff?.() ?? false,
             action: step.action,
@@ -408,6 +441,7 @@ export function createHandsTools(
             actualForeground: target,
             ownApps,
             userAddress: host.userAddress?.(),
+            antiCheatGuard,
           });
           if (!preflight.allowed)
             throw new Error(
@@ -415,13 +449,6 @@ export function createHandsTools(
                 forbidden(target, step.action, ownApps, host.userAddress?.()) ??
                 "Desktop action refused.",
             );
-          if (
-            step.action !== "controls" ||
-            classifyProtectedGame(target.app).protected ||
-            classifyProtectedGame(target.title).protected
-          ) {
-            assertAntiCheatSafe(step.action, target);
-          }
           const where = { pid: target.pid, title: target.title };
           const control = { name: step.name, which: step.which };
           const hasStructuredRouting = Boolean(
@@ -646,6 +673,7 @@ export function createHandsTools(
                         targetWindow: target,
                         actualForeground: under,
                         ownApps,
+                        antiCheatGuard,
                       });
                       if (!clickSafety.allowed) {
                         if (under?.id !== target.id) {
@@ -653,7 +681,7 @@ export function createHandsTools(
                         }
                         return `Nothing was clicked: ${clickSafety.reason ?? "blocked by desktop safety."}`;
                       }
-                      assertAntiCheatSafe("click", target);
+                      assertAntiCheatSafe("click", target, under);
                       const button = step.how === "right" ? "right" : "left";
                       const clicks = step.how === "double" ? 2 : 1;
                       await injector.pointer(px / layout.width, py / layout.height, { button, clicks });
@@ -711,19 +739,29 @@ export function createHandsTools(
                 if (!(await stillInFront(target))) {
                   return "Nothing was typed: another window came to the front just then.";
                 }
+                assertAntiCheatSafe("type", target, activeForeground);
                 await adapter.inputInjector.type(text);
                 return `Typed ${text.length} characters into ${target.app}${rehearsing() ? " (rehearsal: nothing was really typed)" : ""}.${NEXT}`;
               }
               // Typed by pasting, which carries any language's letters. What Captain had
               // copied is put back afterwards.
+              assertAntiCheatSafe("type", target, activeForeground);
+              const writePasteClip = (clipText: string) =>
+                antiCheatGuard
+                  ? writeClipboard(clipText, undefined, {
+                      antiCheatGuard,
+                      activeWindow: activeForeground,
+                    })
+                  : writeClipboard(clipText);
               const before = await readClipboard().catch(() => null);
-              await writeClipboard(text);
+              await writePasteClip(text);
               let pasted = false;
               try {
                 await wait(120);
                 // Another window may have come forward in the meantime (a notification,
                 // Captain's own click). The paste goes to the window that was approved or nowhere.
                 if (await stillInFront(target)) {
+                  assertAntiCheatSafe("type", target, activeForeground);
                   await injector.keys(["ctrl", "v"]);
                   pasted = true;
                   await wait(400);
@@ -731,7 +769,9 @@ export function createHandsTools(
               } finally {
                 // An empty reading can also mean a picture was copied, which cannot be put
                 // back this way; writing "" over it would only make sure it is lost.
-                if (before) await writeClipboard(before).catch(() => undefined);
+                if (before) {
+                  await writePasteClip(before).catch(() => undefined);
+                }
               }
               if (!pasted) {
                 return "Nothing was typed: another window came to the front just then.";
@@ -749,6 +789,7 @@ export function createHandsTools(
               if (!(await stillInFront(target))) {
                 return "Nothing was pressed: another window came to the front just then.";
               }
+              assertAntiCheatSafe("key", target, activeForeground);
               await injector.keys(combo, times);
               return `Pressed ${combo.join("+")}${times > 1 ? ` ${times} times` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really pressed)" : ""}.${NEXT}`;
             }
@@ -767,11 +808,12 @@ export function createHandsTools(
                 targetWindow: target,
                 actualForeground: under,
                 ownApps,
+                antiCheatGuard,
               });
               if (!scrollSafety.allowed) {
                 return "Nothing was scrolled: another window is covering the middle of that one.";
               }
-              assertAntiCheatSafe("scroll", target);
+              assertAntiCheatSafe("scroll", target, under);
               await injector.pointer(x / layout.width, y / layout.height);
               const notches = Math.min(40, Math.max(-40, step.amount ?? 3));
               await injector.scroll(notches);

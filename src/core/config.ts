@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
@@ -387,7 +388,7 @@ const ConfigSchema = z.object({
             id: z.string().max(80),
             priority: z.number().int().min(0).max(10_000).default(100),
             pathGlobs: z.array(z.string().max(300)).max(20).optional(),
-            appNames: z.array(z.string().max(80)).max(20).optional(),
+            appNames: z.array(z.string().max(80)).max(64).optional(),
             dataKinds: z.array(z.string().max(80)).max(20).optional(),
             mode: z.enum(["local-only", "local-or-lan", "cloud-redacted", "cloud-allowed"]),
             reason: z.string().max(240).optional(),
@@ -403,6 +404,7 @@ const ConfigSchema = z.object({
     .object({
       openai: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.openai.com/v1"),
           model: z.string().max(200).default("gpt-4.1"),
           apiKey: z.string().max(400).default(""),
@@ -410,6 +412,7 @@ const ConfigSchema = z.object({
         .prefault({}),
       anthropic: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.anthropic.com"),
           model: z.string().max(200).default("claude-sonnet-4-5"),
           apiKey: z.string().max(400).default(""),
@@ -417,6 +420,7 @@ const ConfigSchema = z.object({
         .prefault({}),
       gemini: z
         .object({
+          enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://generativelanguage.googleapis.com"),
           model: z.string().max(200).default("gemini-2.5-flash"),
           apiKey: z.string().max(400).default(""),
@@ -512,10 +516,16 @@ export class ConfigStore {
       .catch(() => undefined)
       .then(async () => {
         await mkdir(dirname(this.file), { recursive: true });
-        const tmp = `${this.file}.tmp`;
-        // It can hold a search key, so only the user may read it.
-        await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, this.file);
+        const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          // It can hold a search key, so only the user may read it.
+          await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
+          await chmod(tmp, 0o600).catch(() => undefined);
+          await rename(tmp, this.file);
+        } catch (err) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw err;
+        }
       });
     return this.writeChain;
   }

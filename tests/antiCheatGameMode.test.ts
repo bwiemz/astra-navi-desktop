@@ -19,11 +19,17 @@ import {
   resolveGameModeHudRoute,
 } from "../src/core/antiCheatGuard.ts";
 import type { DesktopLayout, WindowDetail } from "../src/core/desktop.ts";
+import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { Hands } from "../src/core/hands.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
 import { TOOLS } from "../src/core/permissions.ts";
-import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
+import { createPlatformAdapter, type PlatformAdapter } from "../src/core/platform/adapter.ts";
+import type { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
+import { MacOsPlatformAdapter } from "../src/core/platform/macos.ts";
+import { assertSafeDesktopDispatch } from "../src/core/platform/safety.ts";
+import { WindowsPlatformAdapter } from "../src/core/platform/windows.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { editionFeatures } from "../src/shared/edition.ts";
 import type { DisplayWorkArea } from "../src/shared/spatialStage.ts";
 
@@ -283,6 +289,279 @@ describe("Phase 3.4 Verifiable Anti-Cheat Safe Game Mode Boundary & Virtual-HID 
     expect(actSpy).not.toHaveBeenCalled();
 
     await hands.dispose();
+  });
+
+  it("wires one shared AntiCheatBoundaryGuard across AstraDaemon -> GameWatch, Reach, Hands, HandsTools, DesktopTools without paywall (F05a)", async () => {
+    const sockPath = join(tempDir, "runtime-ac.sock");
+    const tokenFile = join(tempDir, "runtime-ac.token");
+    const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+    process.env["ASTRA_NAVI_DATA_DIR"] = tempDir;
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: tempDir,
+      workspaceDirOverride: tempDir,
+      socketPath: sockPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+
+    await daemon.start();
+    try {
+      const guard = daemon.getAntiCheatGuard();
+      const gameWatch = daemon.getGameWatch();
+      const reach = daemon.getReach();
+      expect(guard).not.toBeNull();
+      expect(gameWatch?.antiCheatGuard()).toBe(guard);
+      expect(reach?.handsServices.antiCheatGuard).toBe(guard);
+      expect(reach?.desktopExtras.antiCheatGuard).toBe(guard);
+      expect(reach?.hands.hasAntiCheatGuard()).toBe(true);
+
+      // Activating Safe Game Mode on the shared guard locks Reach's Hands immediately (even with skipBackgroundTimers)
+      if (!guard || !reach) throw new Error("Expected daemon guard and reach to be initialized");
+      guard.enterGame("VALORANT-Win64-Shipping.exe", { fullscreen: true });
+      expect(reach.hands.isVirtualHidLocked()).toBe(true);
+      await expect(reach.hands.pointer(0.5, 0.5)).rejects.toThrow(AntiCheatBoundaryError);
+      await expect(reach.hands.keys(["w"])).rejects.toThrow(AntiCheatBoundaryError);
+      guard.exitGame();
+      expect(reach.hands.isVirtualHidLocked()).toBe(false);
+    } finally {
+      await daemon.stop();
+      if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
+    }
+  });
+
+  it("fails closed synchronously on EAC/BattlEye/Vanguard BEFORE GameWatch 7s polling ticks across HandsTools, DesktopTools, safety.ts, and Hands (F05a)", async () => {
+    const protectedTitles = [
+      { app: "EasyAntiCheat_EOS.exe", title: "Apex Legends" },
+      { app: "BEService.exe", title: "Escape from Tarkov" },
+      { app: "VALORANT-Win64-Shipping.exe", title: "VALORANT" },
+    ];
+
+    for (const game of protectedTitles) {
+      // Fresh unlocked guard (simulates before GameWatch 7s timer runs) AND no-guard paths.
+      const guard = new AntiCheatBoundaryGuard();
+      const pointerSpy = vi.fn(async () => undefined);
+      const scrollSpy = vi.fn(async () => undefined);
+      const keysSpy = vi.fn(async () => undefined);
+      const typeSpy = vi.fn(async () => undefined);
+      const actSpy = vi.fn(async () => true);
+      const clipWriteSpy = vi.fn(async () => undefined);
+      const pressSpy = vi.fn(async () => ({ kind: "button", name: "Play" }));
+      const fillSpy = vi.fn(async () => ({ field: "Chat", now: "hi" }));
+
+      const gameWin: WindowDetail = {
+        id: "w-game",
+        app: game.app,
+        title: game.title,
+        active: true,
+        minimized: false,
+        pid: 777,
+        fullScreen: true,
+        dialog: false,
+        order: 2,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+      };
+      const notesWin: WindowDetail = {
+        id: "w-notes",
+        app: "notepad.exe",
+        title: "Notes",
+        active: false,
+        minimized: false,
+        pid: 555,
+        fullScreen: false,
+        dialog: false,
+        order: 1,
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+      };
+      const layout: DesktopLayout = { windows: [gameWin, notesWin], width: 1920, height: 1080 };
+
+      const adapter = {
+        platform: "win32",
+        windowManager: {
+          layout: vi.fn(async () => layout),
+          windowAt: vi.fn(async () => ({ id: gameWin.id, app: gameWin.app, title: gameWin.title })),
+          act: actSpy,
+          lockScreen: vi.fn(async () => undefined),
+        },
+        accessibilityTree: {
+          controls: vi.fn(async () => ({ window: gameWin.title, controls: [], more: 0, text: [] })),
+          press: pressSpy,
+          fill: fillSpy,
+        },
+        inputInjector: {
+          pointer: pointerSpy,
+          scroll: scrollSpy,
+          keys: keysSpy,
+          type: typeSpy,
+        },
+        clipboard: {
+          read: vi.fn(async () => ""),
+          write: clipWriteSpy,
+        },
+      } as unknown as PlatformAdapter;
+
+      // 1. assertSafeDesktopDispatch blocks protected target or protected foreground synchronously even without guard.
+      expect(
+        assertSafeDesktopDispatch({
+          handsOff: false,
+          action: "click",
+          targetWindow: notesWin,
+          actualForeground: gameWin,
+        }).allowed,
+      ).toBe(false);
+      expect(
+        assertSafeDesktopDispatch({
+          handsOff: false,
+          action: "type",
+          targetWindow: gameWin,
+          actualForeground: gameWin,
+        }).allowed,
+      ).toBe(false);
+
+      // 2. Direct Hands calls fail closed synchronously when protected target is given (even without guard).
+      const unguardedHands = new Hands({ script: "/unused/hands.py", adapter });
+      await expect(unguardedHands.press({ pid: 777, title: game.title, app: game.app }, { name: "Play" })).rejects.toThrow(
+        AntiCheatBoundaryError,
+      );
+      await expect(
+        unguardedHands.fill({ pid: 777, title: game.title, app: game.app }, { name: "Chat" }, "gg"),
+      ).rejects.toThrow(AntiCheatBoundaryError);
+      await expect(unguardedHands.pointer(0.5, 0.5, undefined, { app: game.app })).rejects.toThrow(
+        AntiCheatBoundaryError,
+      );
+      await expect(unguardedHands.keys(["w"], 1, { app: game.app })).rejects.toThrow(
+        AntiCheatBoundaryError,
+      );
+      await unguardedHands.dispose();
+
+      // 3. HandsTools & DesktopTools block before bringForward / act / clipboard write!
+      const hands = new Hands({ script: "/unused/hands.py", adapter, antiCheatGuard: guard });
+      const host: ToolHost = {
+        policy: () => ({
+          workspace: tempDir,
+          home: tempDir,
+          windows: async () => layout.windows,
+          ownApps: ["astra-navi-desktop"],
+        }),
+        memory: undefined as never,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        ask: () => Promise.resolve(true),
+        step: () => 1,
+      };
+      const handsTools = createHandsTools(host, {
+        hands,
+        adapter,
+        antiCheatGuard: guard,
+        scriptDir: tempDir,
+        ownApps: ["astra-navi-desktop"],
+      });
+      const desktopTools = createDesktopTools(host, {
+        adapter,
+        antiCheatGuard: guard,
+        scriptDir: tempDir,
+        ownApps: ["astra-navi-desktop"],
+      });
+
+      const operate = handsTools[TOOLS.operate]?.handler as (i: Record<string, unknown>) => Promise<string>;
+      const windowsTool = desktopTools[TOOLS.windows]?.handler as (i: Record<string, unknown>) => Promise<string>;
+      const clipboardTool = desktopTools[TOOLS.clipboard]?.handler as (i: Record<string, unknown>) => Promise<string>;
+
+      // Targeting the game directly OR targeting Notes while the game is foregrounded MUST fail closed.
+      await expect(operate({ action: "type", window: game.title, text: "hi" })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(operate({ action: "key", window: "Notes", keys: "enter" })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(operate({ action: "scroll", window: "Notes", amount: 2 })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(operate({ action: "controls", window: game.title })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(windowsTool({ action: "focus", window: game.title })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(windowsTool({ action: "minimize", window: "Notes" })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+      await expect(clipboardTool({ action: "write", text: "blocked" })).resolves.toMatch(
+        /Anti-Cheat Safe Game Mode/i,
+      );
+
+      expect(actSpy).not.toHaveBeenCalled();
+      expect(pointerSpy).not.toHaveBeenCalled();
+      expect(scrollSpy).not.toHaveBeenCalled();
+      expect(keysSpy).not.toHaveBeenCalled();
+      expect(typeSpy).not.toHaveBeenCalled();
+      expect(pressSpy).not.toHaveBeenCalled();
+      expect(fillSpy).not.toHaveBeenCalled();
+      expect(clipWriteSpy).not.toHaveBeenCalled();
+
+      await hands.dispose();
+    }
+  });
+
+  it("blocks Windows, Linux, and macOS PlatformAdapter virtual-HID & window actions when AntiCheatBoundaryGuard is locked (F05a)", async () => {
+    const guard = new AntiCheatBoundaryGuard();
+    guard.enterGame("BEService.exe", { fullscreen: true });
+
+    const winRun = vi.fn(async () => "true");
+    const winAdapter = new WindowsPlatformAdapter({
+      scriptPath: "hands/win_hands.ps1",
+      runScript: winRun,
+      antiCheatGuard: guard,
+    });
+    await expect(winAdapter.inputInjector.pointer(0.5, 0.5)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(winAdapter.inputInjector.keys(["ctrl", "a"])).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(winAdapter.inputInjector.type("abc")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(winAdapter.inputInjector.scroll(2)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(winAdapter.windowManager.act("10", "focus")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(winAdapter.accessibilityTree.press({ pid: 1, title: "App" }, { name: "Ok" })).rejects.toThrow(
+      AntiCheatBoundaryError,
+    );
+    await expect(winAdapter.clipboard.write("x")).rejects.toThrow(AntiCheatBoundaryError);
+    expect(winRun).not.toHaveBeenCalled();
+
+    const macRun = vi.fn(async () => ({ stdout: "true", stderr: "" }));
+    const macAdapter = new MacOsPlatformAdapter({
+      runCommand: macRun,
+      antiCheatGuard: guard,
+    });
+    await expect(macAdapter.inputInjector.pointer(0.5, 0.5)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(macAdapter.inputInjector.keys(["cmd", "c"])).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(macAdapter.inputInjector.type("abc")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(macAdapter.inputInjector.scroll(1)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(macAdapter.windowManager.act("123:App", "focus")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(macAdapter.clipboard.write("x")).rejects.toThrow(AntiCheatBoundaryError);
+    expect(macRun).not.toHaveBeenCalled();
+
+    const linuxRunner = vi.fn(async () => ({ stdout: "", stderr: "" }));
+    const linuxCreated = createPlatformAdapter({
+      platform: "linux",
+      scriptDir: tempDir,
+      antiCheatGuard: guard,
+    }) as LinuxPlatformAdapter;
+    await expect(linuxCreated.inputInjector.pointer(0.5, 0.5)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(linuxCreated.inputInjector.keys(["ctrl", "v"])).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(linuxCreated.inputInjector.type("abc")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(linuxCreated.inputInjector.scroll(1)).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(linuxCreated.windowManager.act("w1", "focus")).rejects.toThrow(AntiCheatBoundaryError);
+    await expect(linuxCreated.clipboard.write("x")).rejects.toThrow(AntiCheatBoundaryError);
+    expect(linuxRunner).not.toHaveBeenCalled();
+    linuxCreated.dispose();
   });
 });
 

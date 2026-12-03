@@ -18,8 +18,8 @@ export interface ActionEntry {
   outcome: "done" | "failed" | "declined" | "refused";
   /** The user was shown this and asked first. */
   asked: boolean;
-  /** Her in conversation, her research process working alone, or a mission carrying out its steps. */
-  by: "her" | "research" | "mission";
+  /** Her in conversation, her research process working alone, a mission, the user, or the system. */
+  by: "her" | "research" | "mission" | "user" | "system";
   /** Monotonic hash-chain sequence number (1-indexed). */
   seq?: number;
   /** SHA-256 hex digest of the preceding entry (or `GENESIS_HASH` for seq 1). */
@@ -84,7 +84,9 @@ function validOutcome(value: unknown): ActionEntry["outcome"] {
 }
 
 function validBy(value: unknown): ActionEntry["by"] {
-  return value === "research" || value === "mission" ? value : "her";
+  return value === "research" || value === "mission" || value === "user" || value === "system"
+    ? value
+    : "her";
 }
 
 function escapeLike(text: string): string {

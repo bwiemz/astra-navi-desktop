@@ -1,5 +1,9 @@
 import type { WindowSeen } from "./hands.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  CANONICAL_PRIVATE_APPS,
+  CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+} from "./privacyDefaults.ts";
 
 /**
  * Keeping watch on the screen.
@@ -68,13 +72,14 @@ export interface WatchDeps {
 }
 
 /** Programs whose windows hold secrets. She knows they are open and reads nothing in them. */
-const PRIVATE_APPS =
-  /(keepass|bitwarden|1password|enpass|kwallet|seahorse|keyring|lastpass|dashlane|nordpass|proton-?pass|authenticator|pinentry|ksshaskpass|polkit|kscreenlocker|tor-?browser|bank|ledger|electrum)/i;
+const PRIVATE_APPS = new RegExp(
+  `(${[...CANONICAL_PRIVATE_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "tor-?browser", "bank", "ledger", "electrum"].join("|")})`,
+  "i",
+);
 /** Where other people's messages are. She knows the window is open, and does not read it. */
 const MESSAGE_APPS =
   /(signal|element|discord|vesktop|telegram|whatsapp|slack|teams|neochat|fractal|konversation|hexchat|thunderbird|betterbird|kmail|kontact|evolution|geary)/i;
-const PRIVATE_TITLES =
-  /private browsing|private window|incognito|inprivate|プライベート|シークレット|隐私|無痕|无痕|\bpass(?:word|phrase|wort|code)s?\b|パスワード|密码|密碼|\bsign[ -]?in\b|\blog[ -]?in\b|\b2fa\b|verification code|recovery (?:key|phrase|code)|seed phrase/i;
+const PRIVATE_TITLES = CANONICAL_SENSITIVE_WINDOW_TITLE_RE;
 
 const TROUBLE =
   /\b(error|failed|failure|crash(?:ed)?|not responding|fatal|exception|access (?:is )?denied|permission denied|cannot|could not|unable to|has stopped|out of memory|no space left)\b|エラー|失敗|クラッシュ|応答なし|応答していません|错误|錯誤|失败|失敗|崩溃|崩潰|无响应|沒有回應/i;
@@ -245,12 +250,13 @@ export class ScreenWatch {
   }
 
   private isExcludedSeen(seen: Pick<WindowSeen, "app" | "title">): boolean {
-    if (this.deps.exclusionPolicy?.isExcluded({ app: seen.app })) return true;
+    if (this.deps.exclusionPolicy?.isExcluded({ app: seen.app, title: seen.title })) return true;
     return isPrivate(seen, this.effectiveSkip());
   }
 
   private whyUnread(front: WindowSeen & { secret: boolean }): string | null {
-    return front.secret || this.deps.exclusionPolicy?.isExcluded({ app: front.app })
+    return front.secret ||
+      this.deps.exclusionPolicy?.isExcluded({ app: front.app, title: front.title })
       ? "it is private"
       : unreadable(front, this.effectiveSkip());
   }

@@ -391,22 +391,23 @@ describe("Tier 5 Adversarial — Tilde Dot-Dot Escape, Exclusion Double-Encoding
     const policy = new exclMod.ExclusionPolicy({
       home: sb.homeDir,
       workspace: sb.workspaceDir,
-      urls: ["https://bank.example.com/accounts/*"],
+      urls: ["https://portal.example.com/accounts/*"],
     });
 
-    expect(policy.isExcluded({ url: "https://bank.example.com/accounts/123" })).toBe(true);
-    expect(policy.isExcluded({ url: "https://bank.example.com/%61ccounts/123" })).toBe(true);
-    expect(policy.isExcluded({ url: "https://bank.example.com/%2561ccounts/123" })).toBe(true);
-    expect(policy.isExcluded({ url: "https://bank.example.com/public/info" })).toBe(false);
+    expect(policy.isExcluded({ url: "https://portal.example.com/accounts/123" })).toBe(true);
+    expect(policy.isExcluded({ url: "https://portal.example.com/%61ccounts/123" })).toBe(true);
+    expect(policy.isExcluded({ url: "https://portal.example.com/%2561ccounts/123" })).toBe(true);
+    expect(policy.isExcluded({ url: "https://portal.example.com/public/info" })).toBe(false);
+    expect(policy.isExcluded({ url: "https://bank.example.com/public/info" })).toBe(true);
 
     const historyFile = join(sb.workspaceDir, "browser-history.json");
     await writeFile(
       historyFile,
       JSON.stringify([
-        { url: "https://bank.example.com/accounts/123", title: "Plain Accounts" },
-        { url: "https://bank.example.com/%61ccounts/123", title: "Single Encoded Accounts" },
-        { url: "https://bank.example.com/%2561ccounts/123", title: "Double Encoded Accounts" },
-        { url: "https://bank.example.com/public/info", title: "Public Info" },
+        { url: "https://portal.example.com/accounts/123", title: "Plain Accounts" },
+        { url: "https://portal.example.com/%61ccounts/123", title: "Single Encoded Accounts" },
+        { url: "https://portal.example.com/%2561ccounts/123", title: "Double Encoded Accounts" },
+        { url: "https://portal.example.com/public/info", title: "Public Info" },
       ]),
       "utf8",
     );
@@ -418,7 +419,7 @@ describe("Tier 5 Adversarial — Tilde Dot-Dot Escape, Exclusion Double-Encoding
     const res = await connector.ingest({ exclusionPolicy: policy });
     expect(res.ingested).toBe(1);
     expect(res.skipped).toBe(3);
-    expect(res.records.map((r) => r.sourceUri)).toEqual(["https://bank.example.com/public/info"]);
+    expect(res.records.map((r) => r.sourceUri)).toEqual(["https://portal.example.com/public/info"]);
   });
 
   it("matches double-encoded %252e%2573sh and %2573ecret.txt inputs in ExclusionPolicy", async () => {

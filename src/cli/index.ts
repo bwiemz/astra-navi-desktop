@@ -4,9 +4,14 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
-import type { DataRoutingRule, RoutingMode } from "../core/dataRoutingPolicy.ts";
+import {
+  isLockedDefaultRuleId,
+  type DataRoutingRule,
+  type RoutingMode,
+} from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
-import { DaemonIpcClient } from "../daemon/ipcServer.ts";
+import { offMachineConsentKey } from "../core/openaiBackend.ts";
+import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
@@ -55,6 +60,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "foreground" &&
           key !== "standalone" &&
           key !== "dry-run" &&
+          key !== "consent-remote" &&
+          key !== "yes-remote" &&
           key !== "help"
         ) {
           flags[key] = next;
@@ -82,8 +89,8 @@ function printHelp(out: CliOutputStream): void {
       "Usage:",
       "  astra health [--json]",
       "  astra status [--json]",
-      "  astra chat [message] [--task <id>] [--model <provider:model>] [--dry-run] [--standalone] [--json]",
-      "  astra run <prompt> [--task <id>] [--model <provider:model>] [--auto-approve allow|deny] [--dry-run] [--json]",
+      "  astra chat [message] [--task <id>] [--model <provider:model>] [--consent-remote] [--dry-run] [--standalone] [--json]",
+      "  astra run <prompt> [--task <id>] [--model <provider:model>] [--consent-remote] [--auto-approve allow|deny] [--dry-run] [--json]",
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
@@ -110,16 +117,20 @@ async function withClientOrStandalone<T>(
 ): Promise<{ via: "daemon" | "standalone"; result: T }> {
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+    let connected = false;
     try {
       await client.connect();
+      connected = true;
+    } catch {
+      await client.close().catch(() => undefined);
+    }
+    if (connected) {
       try {
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
-        await client.close();
+        await client.close().catch(() => undefined);
       }
-    } catch {
-      await client.close().catch(() => undefined);
     }
   }
 
@@ -363,15 +374,18 @@ export async function runCli(
             await cfg.update({
               routing: {
                 ...cfg.value.routing,
-                rules: policy.getRules().map((r) => ({
-                  id: r.id,
-                  priority: r.priority,
-                  ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
-                  ...(r.appNames ? { appNames: r.appNames } : {}),
-                  ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
-                  mode: r.mode,
-                  ...(r.reason ? { reason: r.reason } : {}),
-                })),
+                rules: policy
+                  .getRules()
+                  .filter((r) => !isLockedDefaultRuleId(r.id))
+                  .map((r) => ({
+                    id: r.id,
+                    priority: r.priority,
+                    ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
+                    ...(r.appNames ? { appNames: r.appNames } : {}),
+                    ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
+                    mode: r.mode,
+                    ...(r.reason ? { reason: r.reason } : {}),
+                  })),
               },
             });
             return { rules: policy.getRules() };
@@ -457,7 +471,12 @@ export async function runCli(
           (d) => {
             const handler = d.getRegisteredRpcHandler(method);
             if (!handler) throw new Error(`Workflow handler "${method}" unavailable.`);
-            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+            return Promise.resolve(
+              handler(rpcParams, {
+                emitEvent: () => undefined,
+                principal: resolveLocalIpcPrincipal(),
+              }),
+            );
           },
         );
         return result;
@@ -635,42 +654,120 @@ export async function runCli(
       const taskId = typeof flags["task"] === "string" ? flags["task"] : "default";
       const modelOverride = typeof flags["model"] === "string" ? flags["model"] : undefined;
       const dryRun = flags["dry-run"] === true;
+      const explicitRemoteFlag = flags["consent-remote"] === true || flags["yes-remote"] === true;
+      const consentedTargets = new Set<string>();
       const messageText = positional.slice(1).join(" ").trim();
+      const stdinStream = deps.stdin ?? process.stdin;
+      const canPromptConsent =
+        !asJson &&
+        Boolean((stdinStream as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
 
       if (cmd === "run" && !messageText) {
         throw new Error("Usage: astra run <prompt>");
       }
 
-      if (messageText) {
-        const { result } = await withClientOrStandalone(
-          deps,
-          standalone,
-          (c) =>
-            c.call(
-              "chat.send",
-              {
-                taskId,
-                text: messageText,
-                ...(modelOverride ? { modelOverride } : {}),
-                ...(dryRun ? { dryRun: true } : {}),
-              },
-              (ev) => {
-                if (!asJson && ev.event === "brain:event") {
-                  const be = ev.params as { type?: string; delta?: string };
-                  if (be.type === "text" && typeof be.delta === "string") {
-                    out.write(be.delta);
+      const promptConfirm = async (
+        question: string,
+        activeRl?: ReturnType<typeof createInterface>,
+      ): Promise<string> => {
+        if (activeRl) {
+          return (await activeRl.question(question)).trim();
+        }
+        const promptRl = createInterface({
+          input: stdinStream,
+          output: process.stdout,
+        });
+        try {
+          return (await promptRl.question(question)).trim();
+        } finally {
+          promptRl.close();
+        }
+      };
+
+      const sendWithConsent = async (
+        textToSend: string,
+        activeRl?: ReturnType<typeof createInterface>,
+      ): Promise<unknown> => {
+        let lastTargetKey = "";
+        const resolveConsent = (
+          state?: {
+            activeTarget?: {
+              provider?: string;
+              scope?: string;
+              host?: string | null;
+              leavesMachine?: boolean;
+            };
+          } | null,
+          forceConsent = false,
+        ): boolean => {
+          const t = state?.activeTarget;
+          if (t?.leavesMachine && t.provider && t.scope) {
+            lastTargetKey = offMachineConsentKey({
+              provider: t.provider,
+              scope: t.scope,
+              host: t.host ?? null,
+            });
+          } else if (t && t.leavesMachine === false) {
+            lastTargetKey = "";
+          }
+          return Boolean(
+            forceConsent ||
+              explicitRemoteFlag ||
+              (lastTargetKey && consentedTargets.has(lastTargetKey)),
+          );
+        };
+
+        const runOnce = async (forceConsent: boolean): Promise<unknown> => {
+          const { result } = await withClientOrStandalone(
+            deps,
+            standalone,
+            async (c) => {
+              let state: {
+                activeTarget?: {
+                  provider?: string;
+                  scope?: string;
+                  host?: string | null;
+                  leavesMachine?: boolean;
+                };
+              } | null = null;
+              try {
+                state = (await c.call("routing.getSessionConsent", {
+                  taskId,
+                  ...(modelOverride ? { modelOverride } : {}),
+                })) as typeof state;
+              } catch {
+                // Minimal mock clients may only implement chat.send.
+              }
+              const consent = resolveConsent(state, forceConsent);
+              return await c.call(
+                "chat.send",
+                {
+                  taskId,
+                  text: textToSend,
+                  ...(modelOverride ? { modelOverride } : {}),
+                  ...(dryRun ? { dryRun: true } : {}),
+                  ...(consent ? { cloudConsent: true } : {}),
+                },
+                (ev) => {
+                  if (!asJson && ev.event === "brain:event") {
+                    const be = ev.params as { type?: string; delta?: string };
+                    if (be.type === "text" && typeof be.delta === "string") {
+                      out.write(be.delta);
+                    }
                   }
-                }
-              },
-            ),
-          async (d) => {
-            if (dryRun) {
+                },
+              );
+            },
+            async (d) => {
+              const state = d.getOffMachineConsentState(taskId, modelOverride);
+              const consent = resolveConsent(state, forceConsent);
               return await d.sendChat(
                 {
                   taskId,
-                  text: messageText,
+                  text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
-                  dryRun: true,
+                  ...(dryRun ? { dryRun: true } : {}),
+                  ...(consent ? { cloudConsent: true } : {}),
                 },
                 (ev, evParams) => {
                   if (!asJson && ev === "brain:event") {
@@ -681,26 +778,41 @@ export async function runCli(
                   }
                 },
               );
+            },
+          );
+          return result;
+        };
+
+        try {
+          return await runOnce(false);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
+            throw error;
+          }
+          const answer = await promptConfirm(
+            `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
+            activeRl,
+          );
+          if (!/^(?:y|yes)$/i.test(answer)) {
+            throw new Error("Off-machine inference aborted: consent not granted.", {
+              cause: error,
+            });
+          }
+          if (lastTargetKey) {
+            consentedTargets.add(lastTargetKey);
+          } else {
+            const match = /for\s+([^\s(]+)\s+\(([^)]+)\)/i.exec(msg);
+            if (match?.[1] && match?.[2]) {
+              consentedTargets.add(`${match[1]}:remote:${match[2]}`);
             }
-            const brain = d.getBrain();
-            if (!brain) throw new Error("Brain unavailable.");
-            if (modelOverride) {
-              const parsed = parseProviderModelSpec(modelOverride);
-              d.getModelRouter()?.bindTask({ taskId, ...parsed });
-            }
-            d.getEngine()?.setActiveTask(taskId);
-            brain.send(messageText);
-            await brain.whenIdle();
-            const history = d.getEngine()?.getHistory() ?? [];
-            const last = [...history].reverse().find((h) => h.type === "model");
-            const reply =
-              last && last.type === "model"
-                ? last.response.filter((p): p is string => typeof p === "string").join("")
-                : "";
-            if (!asJson && reply) out.write(reply);
-            return { ok: true, taskId, reply };
-          },
-        );
+          }
+          return await runOnce(true);
+        }
+      };
+
+      if (messageText) {
+        const result = await sendWithConsent(messageText);
         if (asJson) {
           out.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -711,21 +823,28 @@ export async function runCli(
 
       // Interactive REPL mode for `astra chat` without positional prompt.
       const rl = createInterface({
-        input: deps.stdin ?? process.stdin,
+        input: stdinStream,
         output: process.stdout,
       });
       try {
         out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
         for (;;) {
-          const line = (await rl.question("you> ")).trim();
+          let line: string;
+          try {
+            line = (await rl.question("you> ")).trim();
+          } catch {
+            break;
+          }
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
+            consentedTargets.clear();
             await withClientOrStandalone(
               deps,
               standalone,
               (c) => c.call("chat.new"),
               async (d) => {
+                d.clearOffMachineSessionConsent();
                 await d.getBrain()?.newConversation();
                 return { ok: true };
               },
@@ -733,26 +852,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await withClientOrStandalone(
-            deps,
-            standalone,
-            (c) =>
-              c.call("chat.send", { taskId, text: line, ...(modelOverride ? { modelOverride } : {}) }, (ev) => {
-                if (ev.event === "brain:event") {
-                  const be = ev.params as { type?: string; delta?: string };
-                  if (be.type === "text" && typeof be.delta === "string") {
-                    out.write(be.delta);
-                  }
-                }
-              }),
-            async (d) => {
-              const brain = d.getBrain();
-              if (!brain) throw new Error("Brain unavailable.");
-              brain.send(line);
-              await brain.whenIdle();
-              return { ok: true };
-            },
-          );
+          await sendWithConsent(line, rl);
           out.write("\n");
         }
       } finally {

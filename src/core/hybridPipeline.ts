@@ -6,7 +6,8 @@ import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { ProviderAdapter, ProviderResponse } from "./providers/types.ts";
 import type { Recall } from "./recall.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { PRIVATE_KEY_BLOCK_RE, withoutSecrets } from "./secrets.ts";
+import { scrubCredentialTokens } from "./supportBundle.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
 
 export interface HybridContextItem {
@@ -61,32 +62,63 @@ export interface HybridPipelineOptions {
   userName?: string;
 }
 
-function scrubTextForCloud(
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function scrubTextForCloud(
   raw: string,
-  pathAliases: Map<string, string>,
-  homeDir: string,
+  pathAliases: Map<string, string> = new Map(),
+  homeDir: string = homedir(),
   userName?: string,
 ): string {
-  let out = raw.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[hidden-private-key]",
-  );
+  let out = raw.replace(PRIVATE_KEY_BLOCK_RE, "[hidden-private-key]");
+  out = scrubCredentialTokens(out);
   out = withoutSecrets(out);
   // Mask AWS access keys, Bearer/API/Gemini/Anthropic tokens, and emails.
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[hidden]");
   out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[hidden]");
   out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[email]");
-  const sortedAliases = [...pathAliases.entries()].sort((a, b) => b[0].length - a[0].length);
-  for (const [origPath, alias] of sortedAliases) {
+
+  const replacements: Array<{ orig: string; replacement: string; caseInsensitive: boolean; wordBounded: boolean }> = [];
+  for (const [origPath, alias] of pathAliases.entries()) {
     if (origPath.length > 2) {
-      out = out.replaceAll(origPath, alias);
+      replacements.push({ orig: origPath, replacement: alias, caseInsensitive: process.platform === "win32" || process.platform === "darwin", wordBounded: false });
+      const altSlash = origPath.includes("\\")
+        ? origPath.replace(/\\/g, "/")
+        : origPath.includes("/")
+          ? origPath.replace(/\//g, "\\")
+          : "";
+      if (altSlash && altSlash !== origPath) {
+        replacements.push({ orig: altSlash, replacement: alias, caseInsensitive: process.platform === "win32" || process.platform === "darwin", wordBounded: false });
+      }
     }
   }
   if (homeDir.length > 1) {
-    out = out.replaceAll(homeDir, "[HOME]");
+    replacements.push({ orig: homeDir, replacement: "[HOME]", caseInsensitive: true, wordBounded: false });
+    const altHome = homeDir.includes("\\")
+      ? homeDir.replace(/\\/g, "/")
+      : homeDir.includes("/")
+        ? homeDir.replace(/\//g, "\\")
+        : "";
+    if (altHome && altHome !== homeDir) {
+      replacements.push({ orig: altHome, replacement: "[HOME]", caseInsensitive: true, wordBounded: false });
+    }
   }
   if (userName && userName.length > 2) {
-    out = out.replaceAll(userName, "[USER]");
+    replacements.push({
+      orig: userName,
+      replacement: "[USER]",
+      caseInsensitive: true,
+      wordBounded: /^[A-Za-z0-9_.-]+$/.test(userName),
+    });
+  }
+  replacements.sort((a, b) => b.orig.length - a.orig.length);
+  for (const entry of replacements) {
+    const escaped = escapeRegExpLiteral(entry.orig);
+    const pattern = entry.wordBounded ? `\\b${escaped}\\b` : escaped;
+    const re = new RegExp(pattern, entry.caseInsensitive ? "gi" : "g");
+    out = out.replace(re, () => entry.replacement);
   }
   return out;
 }

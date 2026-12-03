@@ -45,8 +45,8 @@ All direct production npm packages, native helpers, and optional runtimes redist
 | `@babylonjs/core` | WebGL 3D character renderer, VRM mesh builder & PBR shaders | Apache-2.0 |
 | `babylon-mmd` | PMX/VMD MMD model loader, physics & skeletal runtime | MIT |
 | VRM 1.0 / glTF 2.0 (`VRMC_vrm`, `VRMC_springBone`, `VRMC_materials_mtoon`) | Pure-TS parser (`src/shared/vrm.ts`) implementing VRM Consortium & Khronos specifications | MIT (original code; open specs) |
-| Model Context Protocol (MCP `2026-07-28`) JSON-RPC 2.0 | Pure-TS two-way stdio & Streamable HTTP/SSE client (`mcpClient.ts`) and loopback server (`mcpServer.ts`) | MIT (original implementation; Linux Foundation / Agentic AI Foundation spec) |
-| Agent-to-Agent (A2A `v1.0`) & OpenAPI `3.1` | Pure-TS Agent Card, policy engine, Ed25519/mTLS transport (`a2a*.ts`), and Local Developer API (`localApiServer.ts`, `docs/api/openapi.yaml`) | MIT (original implementation; open specs) |
+| Model Context Protocol (MCP `2026-07-28`) JSON-RPC 2.0 | Pure-TS two-way stdio & Streamable HTTP/SSE client (`mcpClient.ts`) and loopback server (`mcpServer.ts`, **planned M3**) | MIT (original implementation; Linux Foundation / Agentic AI Foundation spec) |
+| Agent-to-Agent (A2A `v1.0`) & OpenAPI `3.1` | Pure-TS Agent Card, policy engine, Ed25519/mTLS transport (`a2a*.ts`), and Local Developer API (`localApiServer.ts`, `docs/api/openapi.yaml`) (**planned M3**) | MIT (original implementation; open specs) |
 | `@fontsource/m-plus-rounded-1c` | Bundled UI typography (`SIL Open Font License 1.1`) | OFL-1.1 |
 | `node-llama-cpp` | Local GGUF LLM inference bindings & GBNF grammar engine (`llama.cpp`) | MIT |
 | `@huggingface/transformers` | Local embeddings, STT, and vision pipelines | Apache-2.0 |

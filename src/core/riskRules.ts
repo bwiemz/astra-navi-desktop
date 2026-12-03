@@ -2,10 +2,13 @@ import { realpathSync } from "node:fs";
 import { readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
+import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
+
+export { hasShellExpansion };
 
 /**
  * What makes a thing she might touch risky: a path where passwords, keys or sign-in
@@ -45,9 +48,36 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   // Her own settings, memory and records. If she could rewrite these unasked she could
   // give herself permissions, and the settings can hold a search key.
   /(^|\/)\.local\/share\/(?:astra-navi|ai-chan)(\/|$)/,
+  /(^|\/)AppData\/(?:Local|Roaming)\/(?:astra-navi|ai-chan)(\/|$)/i,
+  // macOS Keychain, iMessage, and browser profile stores.
+  /(^|\/)Library\/Keychains(\/|$)/i,
+  /^\/private\/var\/db\/SystemKeychain(\/|$)/i,
+  /(^|\/)Library\/Messages(\/|$)/i,
+  /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
+  // Windows Credentials, Vault, DPAPI Protect, and browser profile stores.
+  /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
+  /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
+  /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
+  /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
   // Anything placed here runs by itself at login or when a menu entry is clicked.
   /(^|\/)\.config\/(autostart|systemd)(\/|$)/,
   /(^|\/)\.local\/share\/applications(\/|$)/,
+  /^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)/,
+  /(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
+  /(^|\/)Start Menu\/Programs\/Startup(\/|$)/i,
+];
+
+const CASE_INSENSITIVE_SENSITIVE_PATTERNS: readonly RegExp[] = SENSITIVE_PATTERNS.map((pattern) =>
+  pattern.ignoreCase ? pattern : new RegExp(pattern.source, `${pattern.flags}i`),
+);
+
+const STARTUP_PERSISTENCE_PATTERNS: readonly RegExp[] = [
+  /(^|\/)\.config\/(autostart|systemd)(\/|$)/i,
+  /(^|\/)\.local\/share\/applications(\/|$)/i,
+  /^\/(?:private\/)?etc\/(?:systemd|xdg\/autostart)(\/|$)/i,
+  /(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
+  /(^|\/)Start Menu\/Programs\/Startup(\/|$)/i,
 ];
 
 export const SENSITIVE_REASON =
@@ -158,20 +188,91 @@ function normalizeComparePath(path: string): string {
   return process.platform === "win32" ? canon.toLowerCase() : canon;
 }
 
+function hasWindowsPathSyntax(candidate: string): boolean {
+  return (
+    process.platform === "win32" ||
+    candidate.includes("\\") ||
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+      candidate.trim(),
+    )
+  );
+}
+
+function normalizeWindowsEnvAndPrefixes(raw: string): string {
+  let out = raw.trim();
+  // Strip Windows extended-length device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`).
+  if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(out)) {
+    out = `//${out.slice(8)}`;
+  } else if (/^(?:\\\\[?.]\\|\/\/[?.]\/)/.test(out)) {
+    out = out.slice(4);
+  }
+  out = out.replace(/\\/g, "/");
+  // Normalize common Windows user/system environment variables so cross-OS tests and Windows paths match.
+  out = out
+    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
+    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+  // Collapse duplicate slashes (while keeping a single leading `/` or `~/`).
+  out = out.replace(/\/{2,}/g, "/");
+  return out;
+}
+
+function normalizeForSensitiveMatch(candidate: string): string {
+  let normalized = normalizeWindowsEnvAndPrefixes(candidate)
+    .replace(/^\/([a-zA-Z]:\/)/, "$1")
+    .replace(/^[a-zA-Z]:(?=\/)/, "")
+    .replace(/^[a-zA-Z]:(?=[^/~])/, "")
+    .replace(/^\/+(?=~(?:\/|$))/, "");
+  if (process.platform !== "win32") {
+    normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+  }
+  if (normalized === "~") return "~";
+  if (normalized.startsWith("~/")) {
+    const rest = posix.normalize(normalized.slice(2));
+    return rest === "." ? "~" : `~/${rest}`;
+  }
+  if (normalized.startsWith("//")) {
+    return `/${posix.normalize(normalized.slice(1))}`;
+  }
+  if (normalized) {
+    return posix.normalize(normalized);
+  }
+  return normalized;
+}
+
 export function isSensitivePath(path: string): boolean {
-  const decoded = decodeFileUriInput(path);
+  const pctDecoded = safePercentDecode(path);
+  const decoded = decodeFileUriInput(pctDecoded);
   const check = (candidate: string): boolean => {
-    let normalized = candidate
-      .replace(/\\/g, "/")
-      .replace(/^[a-zA-Z]:(?=\/)/, "")
-      .replace(/^\/+(?=~(?:\/|$))/, "");
-    if (process.platform !== "win32") {
-      normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
-    }
-    return SENSITIVE_PATTERNS.some((pattern) => pattern.test(normalized));
+    const normalized = normalizeForSensitiveMatch(candidate);
+    const patterns = hasWindowsPathSyntax(candidate)
+      ? CASE_INSENSITIVE_SENSITIVE_PATTERNS
+      : SENSITIVE_PATTERNS;
+    return patterns.some((pattern) => pattern.test(normalized));
   };
   if (check(path)) return true;
-  if (decoded !== path) {
+  if (pctDecoded !== path && check(pctDecoded)) return true;
+  if (decoded !== path && decoded !== pctDecoded && check(decoded)) return true;
+  for (const variant of [pctDecoded, decoded]) {
+    if (variant !== path) {
+      const winStripped = variant.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
+      if (winStripped !== variant && check(winStripped)) return true;
+    }
+  }
+  return false;
+}
+
+/** True for OS startup/autostart persistence locations (Linux, macOS, Windows). */
+export function isStartupPersistencePath(rawPath: string): boolean {
+  const decoded = decodeFileUriInput(safePercentDecode(rawPath));
+  const check = (candidate: string): boolean => {
+    const normalized = normalizeForSensitiveMatch(candidate);
+    return STARTUP_PERSISTENCE_PATTERNS.some((pattern) => pattern.test(normalized));
+  };
+  if (check(rawPath)) return true;
+  if (decoded !== rawPath) {
     if (check(decoded)) return true;
     const winStripped = decoded.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
     if (winStripped !== decoded && check(winStripped)) return true;
@@ -179,16 +280,128 @@ export function isSensitivePath(path: string): boolean {
   return false;
 }
 
+function compileStartupCheckGlobRegex(normalizedGlob: string, caseInsensitive: boolean): RegExp | null {
+  if (!normalizedGlob) return null;
+  let pattern = normalizedGlob;
+  let dirWildcardSuffix = false;
+  if (pattern.endsWith("/**") && pattern.length > 3) {
+    pattern = pattern.slice(0, -3);
+    dirWildcardSuffix = true;
+  }
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        const after = pattern[i + 2];
+        if (after === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+    }
+  }
+  if (dirWildcardSuffix) {
+    regex += "(?:/.*)?";
+  }
+  regex += "$";
+  return new RegExp(regex, caseInsensitive ? "i" : "");
+}
+
+/**
+ * True if a capability-grant path glob targets or overlaps any OS startup/autostart folder
+ * (including broad parent globs like `~/**`, `~/.config/**`, `~/Library/**`, or `/**`).
+ */
+export function globOverlapsStartupPersistence(
+  rawGlob: string,
+  options: { home?: string; workspace?: string } = {},
+): boolean {
+  if (isStartupPersistencePath(rawGlob)) return true;
+  const decoded = decodeFileUriInput(safePercentDecode(rawGlob));
+  const winNorm = normalizeWindowsEnvAndPrefixes(decoded).replace(/^\/([a-zA-Z]:\/)/, "$1");
+  const homeRaw = options.home ?? homedir();
+  const homeCanon = canonicalSync(homeRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const expand = (val: string): string => {
+    if (val === "~") return homeCanon;
+    if (val.startsWith("~/")) return `${homeCanon === "/" ? "" : homeCanon}${val.slice(1)}`;
+    return val;
+  };
+  let expanded = expand(winNorm);
+  if (
+    !expanded.startsWith("/") &&
+    !/^[a-zA-Z]:\//.test(expanded) &&
+    !expanded.startsWith("**") &&
+    !expanded.startsWith("*")
+  ) {
+    const wsRaw = options.workspace ?? process.cwd();
+    const wsCanon = canonicalSync(wsRaw).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    expanded = `${wsCanon === "/" ? "" : wsCanon}/${expanded}`;
+  }
+  const firstMeta = expanded.search(/[*?[\]{}]/);
+  if (firstMeta > 0) {
+    const staticPrefix = expanded.slice(0, firstMeta).replace(/\/+$/, "");
+    if (staticPrefix && isStartupPersistencePath(staticPrefix)) return true;
+  }
+  const caseInsensitive =
+    process.platform === "win32" || hasWindowsPathSyntax(rawGlob) || hasWindowsPathSyntax(decoded);
+  const compiled = compileStartupCheckGlobRegex(expanded, caseInsensitive);
+  if (!compiled) return false;
+
+  const sampleRoots = new Set<string>([homeCanon]);
+  const userMatch = /^((?:[a-zA-Z]:)?\/(?:Users|home)\/[^/]+)(?:\/|$)/i.exec(expanded);
+  if (userMatch?.[1]) {
+    sampleRoots.add(userMatch[1]);
+  }
+  const driveMatch = /^([a-zA-Z]:)\//.exec(expanded);
+  const drivePrefixes = driveMatch?.[1] ? ["", driveMatch[1]] : ["", "C:"];
+
+  const samples: string[] = [
+    "/Library/LaunchAgents/com.astranavi.test.plist",
+    "/Library/LaunchDaemons/com.astranavi.test.plist",
+    "/System/Library/LaunchAgents/com.astranavi.test.plist",
+    "/System/Library/LaunchDaemons/com.astranavi.test.plist",
+    "/etc/systemd/system/astranavi-test.service",
+    "/etc/xdg/autostart/astranavi-test.desktop",
+    "/private/etc/systemd/system/astranavi-test.service",
+    "/private/etc/xdg/autostart/astranavi-test.desktop",
+  ];
+  for (const drv of drivePrefixes) {
+    samples.push(`${drv}/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup/test.lnk`);
+  }
+  for (const root of sampleRoots) {
+    const base = root === "/" ? "" : root;
+    samples.push(
+      `${base}/.config/autostart/astranavi-test.desktop`,
+      `${base}/.config/systemd/user/astranavi-test.service`,
+      `${base}/.local/share/applications/astranavi-test.desktop`,
+      `${base}/Library/LaunchAgents/com.astranavi.test.plist`,
+      `${base}/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/test.bat`,
+    );
+  }
+  return samples.some((sample) => compiled.test(sample));
+}
+
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
 export function isPrivatePath(path: string, context: PolicyContext): boolean {
-  const decoded = decodeFileUriInput(path);
-  const slashNorm = decoded.replace(/\\/g, "/");
+  const pctDecoded = safePercentDecode(path);
+  const decoded = decodeFileUriInput(pctDecoded);
+  const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
     winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
   }
   if (
     isSensitivePath(path) ||
+    (pctDecoded !== path && isSensitivePath(pctDecoded)) ||
     (decoded !== path && isSensitivePath(decoded)) ||
     (slashNorm !== decoded && isSensitivePath(slashNorm)) ||
     (winStripped !== slashNorm && isSensitivePath(winStripped))
@@ -197,12 +410,17 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
   }
   const expanded = expandHome(winStripped, context.home ?? homedir());
   const normalized = normalizeComparePath(expanded);
+  const isWin = hasWindowsPathSyntax(path) || hasWindowsPathSyntax(decoded);
   return (context.privateDirs ?? []).some((dir) => {
     const folder = normalizeComparePath(dir);
-    return (
-      folder.replace(/^[a-z]:(?=\/|$)/i, "").length > 1 &&
-      (normalized === folder || normalized.startsWith(`${folder}/`))
-    );
+    const strippedLen = folder.replace(/^[a-z]:(?=\/|$)/i, "").length;
+    if (strippedLen <= 1) return false;
+    if (isWin && /^[a-z]:\//i.test(normalized) && /^[a-z]:\//i.test(folder)) {
+      const nLower = normalized.toLowerCase();
+      const fLower = folder.toLowerCase();
+      return nLower === fLower || nLower.startsWith(`${fLower}/`);
+    }
+    return normalized === folder || normalized.startsWith(`${folder}/`);
   });
 }
 
@@ -307,47 +525,23 @@ export function isInside(path: string, folder: string): boolean {
 
 // ---------- shell commands ----------
 
-/**
- * True when the shell would build file names or commands at run time: wildcards,
- * variables, command substitution. Quoting is honoured the way the shell honours it,
- * so `find . -name "*.mp4"` (the pattern goes to `find` untouched) is not expansion.
- */
-export function hasShellExpansion(command: string): boolean {
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const char = command[i] ?? "";
-    if (quote === "'") {
-      if (char === "'") quote = null;
-      continue;
-    }
-    if (char === "\\") {
-      i += 1; // the next character is taken literally
-      continue;
-    }
-    if (char === "$" || char === "`") return true; // these expand even inside double quotes
-    if (quote === '"') {
-      if (char === '"') quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"') quote = char;
-    else if ("*?[]{}".includes(char)) return true;
-  }
-  return false;
-}
 
 const GLOB_CHARACTERS = /[*?[\]{}$`]/;
 /** Commands that read or copy file contents, possibly a whole tree of them. */
 const READS_WIDELY =
   /(^|[\s;&|(])(grep|egrep|fgrep|rg|ag|ack|tar|zip|7z|cp|rsync|scp|cat|head|tail|strings|xxd|base64)(\s|$)/;
 
-export type CommandRisk = "sensitive" | "broad" | "opaque" | "plain";
+export type CommandRisk = "sensitive" | "broad" | "dangerous" | "opaque" | "plain";
+
+export const DANGEROUS_REASON =
+  "This command runs remote code, wipes critical files, opens a reverse shell, or terminates processes broadly.";
 
 export type PermissionRiskLevel = "read-only" | "modify" | "high-impact";
 
 const HIGH_IMPACT_COMMAND_PATTERN =
-  /\b(rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b/i;
+  /\b(rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|pkill|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b/i;
 const SHELL_HIGH_IMPACT_PATTERN =
-  /(?:^|[;&|\n]\s*)(?:rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b/i;
+  /(?:^|[;&|\n]\s*)(?:rm|rmdir|del|erase|remove-item|pkexec|sudo|su|chmod|chown|mkfs|dd|shutdown|reboot|poweroff|kill|killall|pkill|taskkill|format|diskpart|reg\s+delete|pacman\s+-R|apt\s+(?:remove|purge))\b|\b(?:nc|ncat|netcat)\b[^\n;|&]*\s(?:-[a-zA-Z]*[ec]|--(?:exec|sh-exec|lua-exec)\b)|\bsocat\b[^\n;|&]*\b(?:EXEC|SYSTEM):|\/dev\/(?:tcp|udp)\/|\b(?:curl|wget|fetch|aria2c|axel|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n;|&]*\|[^\n]*\b(?:sh|bash|dash|ash|zsh|ksh|mksh|fish|pwsh|powershell|python[23]?|perl|ruby|node|iex|invoke-expression)\b|\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export|unlock-keychain|show-keychain-info)\b|\bsecret-tool\s+(?:lookup|search)\b|\bkwallet(?:cli|-query)\b|\bcmdkey\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b/i;
 const GIT_GLOBAL_OPTS =
   "(?:\\s+(?:-[Cc](?:\\s+\\S+|\\S+)|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)|-[pP]))*";
 const GIT_DESTRUCTIVE_SOURCE = `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n;|&]*(?:--force(?:-with-lease)?|\\s-f(?:\\s|$))|reset\\s+--hard\\b|clean\\b[^\\n;|&]*-[a-zA-Z]*f)`;
@@ -381,6 +575,7 @@ export function classifyApprovalRisk(input: {
     input.sensitive ||
     input.commandRisk === "sensitive" ||
     input.commandRisk === "broad" ||
+    input.commandRisk === "dangerous" ||
     input.commandRisk === "opaque" ||
     input.toolName === "tidy_storage" ||
     input.toolName === "plan_mission" ||
@@ -419,6 +614,562 @@ function isEnvironmentDumpTokens(tokens: readonly ShellToken[]): boolean {
   return false;
 }
 
+const KEYCHAIN_SECURITY_SUBCOMMANDS = new Set([
+  "find-generic-password",
+  "find-internet-password",
+  "dump-keychain",
+  "export",
+  "unlock-keychain",
+  "show-keychain-info",
+  "set-keychain-password",
+  "delete-keychain",
+]);
+
+const PS_SECRET_DRIVE_RE =
+  /^(?:-[A-Za-z][A-Za-z0-9_-]*:)?(?:(?:[\w][\w.-]*[\\/])?(?:env|cert|hkcu|hklm|hkcr|hku|hkcc|registry|certificate|environment|variable|alias|function|wsman)::?|[\w][\w.-]*(?:[\\/][\w][\w.-]*)?::)/i;
+
+function hasPsSecretDrive(rawToken: string): boolean {
+  const trimmed = rawToken.trim();
+  if (PS_SECRET_DRIVE_RE.test(trimmed)) return true;
+  const valuePart = trimmed.replace(/^-[A-Za-z][A-Za-z0-9_-]*:/, "");
+  if (!valuePart.includes(",")) return false;
+  return valuePart
+    .split(",")
+    .some((item) => PS_SECRET_DRIVE_RE.test(item.trim()));
+}
+
+function isCredentialExtractorTokens(tokens: readonly ShellToken[]): boolean {
+  if (tokens.length === 0) return false;
+  const verb = (tokens[0]?.value ?? "").replace(/^.*[/\\]/, "").toLowerCase();
+  const base = verb.replace(/\.exe$/i, "");
+  if (base === "security") {
+    return tokens.slice(1).some((t) => {
+      const val = t.value.toLowerCase();
+      if (!val.startsWith("-")) {
+        return KEYCHAIN_SECURITY_SUBCOMMANDS.has(val);
+      }
+      return /^-(?:w|wa)$/i.test(val);
+    });
+  }
+  if (base === "secret-tool") {
+    return tokens.length > 1;
+  }
+  if (base === "kwalletcli" || base === "kwallet-query" || base === "cmdkey") {
+    return true;
+  }
+  if (
+    base === "get-childitem" ||
+    base === "gci" ||
+    base === "get-item" ||
+    base === "gi" ||
+    base === "get-itemproperty" ||
+    base === "gp" ||
+    base === "get-content" ||
+    base === "gc" ||
+    base === "ls" ||
+    base === "dir" ||
+    base === "cat"
+  ) {
+    return tokens.slice(1).some((t) => hasPsSecretDrive(t.value));
+  }
+  return false;
+}
+
+const DOWNLOADER_VERBS = new Set([
+  "curl",
+  "wget",
+  "fetch",
+  "aria2c",
+  "axel",
+  "iwr",
+  "irm",
+  "invoke-webrequest",
+  "invoke-restmethod",
+  "ftp",
+  "tftp",
+  "lwp-download",
+]);
+
+const INTERPRETER_VERBS = new Set([
+  "sh",
+  "bash",
+  "dash",
+  "ash",
+  "zsh",
+  "ksh",
+  "mksh",
+  "fish",
+  "csh",
+  "tcsh",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "python",
+  "python2",
+  "python3",
+  "perl",
+  "ruby",
+  "node",
+  "nodejs",
+  "deno",
+  "bun",
+  "php",
+  "lua",
+  "osascript",
+  "iex",
+  "invoke-expression",
+  "eval",
+  "source",
+  ".",
+]);
+
+const WIPE_VERBS = new Set(["rm", "rmdir", "shred", "srm", "del", "erase", "remove-item"]);
+const DISK_FORMAT_VERBS = new Set([
+  "mkfs",
+  "wipefs",
+  "fdisk",
+  "parted",
+  "gdisk",
+  "cfdisk",
+  "sfdisk",
+  "diskpart",
+]);
+
+const CRITICAL_SYSTEM_PATH_RE =
+  /^(?:\/+|\/\*+|~\/\*+|~|(?:[a-zA-Z]:)?[\\/](?:windows|program files(?: \(x86\))?|users)?[\\/]?|\/(?:etc|usr|var|boot|bin|lib|lib64|sbin|sys|proc|dev|system|library|applications|users|home)(?:\/\*?)?)$/i;
+
+function baseCmdVerb(raw: string): string {
+  return raw
+    .replace(/^.*[/\\]/, "")
+    .replace(/\.exe$/i, "")
+    .toLowerCase();
+}
+
+function isDangerousPipelineStage(
+  tokens: readonly ShellToken[],
+  home: string,
+  targetResolve: (word: string) => Promise<string | null>,
+): Promise<boolean> {
+  return (async () => {
+    if (tokens.length === 0) return false;
+    const verb = baseCmdVerb(tokens[0]?.value ?? "");
+    const args = tokens.slice(1).map((t) => t.value);
+
+    // 1. Reverse shells via netcat / socat / /dev/tcp
+    if (verb === "nc" || verb === "ncat" || verb === "netcat" || verb === "nc.traditional" || verb === "nc.openbsd") {
+      let afterDoubleDash = false;
+      for (const arg of args) {
+        if (!afterDoubleDash && arg === "--") {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (afterDoubleDash) continue;
+        if (/^--(?:exec|sh-exec|lua-exec)(?:=|$)/i.test(arg)) return true;
+        if (/^-[a-zA-Z]*[ec]/.test(arg) && !arg.startsWith("--")) return true;
+      }
+    }
+    if (verb === "socat") {
+      if (args.some((a) => /\b(?:EXEC|SYSTEM):/i.test(a))) return true;
+    }
+    if (!NON_EXEC_DATA_CMDS.has(verb)) {
+      if (args.some((a) => /\/dev\/(?:tcp|udp)\//i.test(a))) return true;
+    }
+
+    // 2. Mass process termination (kill -9 -1, kill -KILL -1, kill -9 0, killall, pkill)
+    if (verb === "kill") {
+      let sawDoubleDash = false;
+      let sawSignal = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i] ?? "";
+        if (!sawDoubleDash && arg === "--") {
+          sawDoubleDash = true;
+          continue;
+        }
+        if (!sawDoubleDash && (arg === "-s" || arg === "--signal" || arg === "-n")) {
+          sawSignal = true;
+          i += 1;
+          continue;
+        }
+        if (!sawDoubleDash && arg.startsWith("--signal=")) {
+          sawSignal = true;
+          continue;
+        }
+        if (!sawDoubleDash && !sawSignal && /^-[A-Za-z0-9]+$/.test(arg) && i + 1 < args.length) {
+          sawSignal = true;
+          continue;
+        }
+        if (arg === "-1" || arg === "0" || arg === "1" || /^-\d+$/.test(arg)) {
+          return true;
+        }
+      }
+    }
+    if (verb === "killall" || verb === "pkill") {
+      if (!args.some((a) => a === "--version" || a === "--help" || a === "-V" || a === "-h")) {
+        return true;
+      }
+    }
+
+    // 3. Disk formatters & raw device dd writes
+    if (DISK_FORMAT_VERBS.has(verb) || verb.startsWith("mkfs.")) {
+      return true;
+    }
+    if (verb === "format" && args.some((a) => /^[a-zA-Z]:$|^\/dev\//i.test(a))) {
+      return true;
+    }
+    if (verb === "dd") {
+      for (const a of args) {
+        if (/^of=(.+)$/i.test(a)) {
+          const dest = a.slice(3);
+          if (/^\/dev\/(?!null$)/i.test(dest) || isBroadPath(dest, home)) return true;
+        }
+      }
+    }
+
+    // 4. Recursive / force wipes targeting root, home, or OS system dirs
+    if (WIPE_VERBS.has(verb)) {
+      const hasRecursiveOrForce =
+        verb === "shred" ||
+        args.some(
+          (a) =>
+            /^-[a-zA-Z]*[rR]/.test(a) ||
+            /^--(?:recursive|no-preserve-root)$/i.test(a) ||
+            /^\/s$/i.test(a) ||
+            /^-recurse$/i.test(a),
+        );
+      if (hasRecursiveOrForce) {
+        for (const a of args) {
+          if (a.startsWith("-") || /^\/[sqf]$/i.test(a)) continue;
+          const normRaw = a.replace(/["']/g, "").trim();
+          if (CRITICAL_SYSTEM_PATH_RE.test(normRaw)) return true;
+          const resolved = await targetResolve(normRaw);
+          if (resolved !== null && (isBroadPath(resolved, home) || CRITICAL_SYSTEM_PATH_RE.test(resolved))) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  })();
+}
+
+const NETCAT_TUNNEL_VERBS = new Set([
+  "nc",
+  "ncat",
+  "netcat",
+  "nc.traditional",
+  "nc.openbsd",
+  "socat",
+  "telnet",
+]);
+
+function isNetworkTunnelStage(verb: string, args: readonly string[]): boolean {
+  if (NETCAT_TUNNEL_VERBS.has(verb)) return true;
+  if (verb === "openssl") {
+    const sub = (args[0] ?? "").toLowerCase();
+    return sub === "s_client" || sub === "s_server";
+  }
+  return false;
+}
+
+function extractEmitterPayloads(script: string): string[] {
+  const candidates = new Set<string>();
+  const trimmed = script.trim();
+  if (!trimmed) return [];
+
+  // Heredoc bodies inside process substitution (e.g. `cat <<'EOF'\ncurl ... | sh\nEOF`).
+  const heredocRe = /<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n([\s\S]*?)(?:\n\1(?:\s|$)|$)/g;
+  for (const match of trimmed.matchAll(heredocRe)) {
+    const body = match[2]?.trim();
+    if (body) candidates.add(body);
+  }
+
+  // Raw emitter tail (handles unwrapped tokens where inner quotes were already stripped,
+  // e.g. `echo curl -sL https://x | sh`).
+  const rawEcho = /^(?:\/[^\s/]+\/)*(?:echo|printf)\s+(.*)$/is.exec(trimmed);
+  if (rawEcho?.[1]) {
+    const afterCmd = rawEcho[1].trim();
+    if (afterCmd) candidates.add(afterCmd);
+    const strippedFlags = afterCmd.replace(/^(?:-[a-zA-Z]+\s+)+/, "").trim();
+    if (strippedFlags) candidates.add(strippedFlags);
+  }
+
+  for (const seg of splitRawShellSegments(trimmed)) {
+    const toks = parseShellTokens(seg);
+    if (toks.length < 2) continue;
+    const verb = baseCmdVerb(toks[0]?.value ?? "");
+    if (!NON_EXEC_DATA_CMDS.has(verb)) continue;
+
+    const rawArgs = toks.slice(1).map((t) => t.value);
+    const nonFlagArgs: string[] = [];
+    let pastFlags = false;
+    for (let i = 0; i < rawArgs.length; i += 1) {
+      const arg = rawArgs[i] ?? "";
+      if (!pastFlags && arg === "--") {
+        pastFlags = true;
+        continue;
+      }
+      if (!pastFlags && (verb === "echo" || verb === "printf") && /^-[a-zA-Z]+$/.test(arg)) {
+        if (verb === "printf" && arg === "-v") i += 1;
+        continue;
+      }
+      pastFlags = true;
+      if (arg.trim()) {
+        nonFlagArgs.push(arg);
+        candidates.add(arg.trim());
+      }
+    }
+    if (nonFlagArgs.length > 0) {
+      candidates.add(nonFlagArgs.join(" "));
+      if (verb === "printf" && nonFlagArgs.length > 1) {
+        candidates.add(nonFlagArgs.slice(1).join(" "));
+      }
+    }
+  }
+
+  return [...candidates];
+}
+
+async function emitterPayloadIsDangerous(
+  script: string,
+  home: string,
+  targetResolve: (word: string) => Promise<string | null>,
+  depth: number,
+): Promise<boolean> {
+  if (depth >= 8) return false;
+  for (const payload of extractEmitterPayloads(script)) {
+    if (
+      scriptUsesAnyVerb(payload, DOWNLOADER_VERBS) &&
+      scriptUsesAnyVerb(payload, INTERPRETER_VERBS)
+    ) {
+      return true;
+    }
+    if (await isDangerousCommand(payload, home, targetResolve, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractProcessSubstitutions(
+  command: string,
+): Array<{ kind: "<" | ">"; body: string; stagePrefix: string }> {
+  const out: Array<{ kind: "<" | ">"; body: string; stagePrefix: string }> = [];
+  let quote: "'" | '"' | null = null;
+  let stageStart = 0;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? "";
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    const prev = i > 0 ? (command[i - 1] ?? "") : "";
+    const next = i + 1 < command.length ? (command[i + 1] ?? "") : "";
+    if (ch === ";" || ch === "\n" || ch === "|" || (ch === "&" && prev !== ">" && next !== ">")) {
+      stageStart = i + 1;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && next === "(" && prev !== ch) {
+      const stagePrefix = command.slice(stageStart, i).trim();
+      let depth = 1;
+      let innerQuote: "'" | '"' | null = null;
+      let j = i + 2;
+      while (j < command.length && depth > 0) {
+        const ic = command[j] ?? "";
+        if (innerQuote === "'") {
+          if (ic === "'") innerQuote = null;
+        } else if (ic === "\\" && j + 1 < command.length) {
+          j += 1;
+        } else if (innerQuote === '"') {
+          if (ic === '"') innerQuote = null;
+        } else if (ic === "'" || ic === '"') {
+          innerQuote = ic;
+        } else if (ic === "(") {
+          depth += 1;
+        } else if (ic === ")") {
+          depth -= 1;
+        }
+        j += 1;
+      }
+      if (depth === 0) {
+        const body = command.slice(i + 2, j - 1).trim();
+        out.push({ kind: ch, body, stagePrefix });
+        i = j - 1;
+      }
+    }
+  }
+  return out;
+}
+
+function stageUsesAnyVerb(stageText: string, verbSet: ReadonlySet<string>): boolean {
+  const tokens = parseShellTokens(stageText);
+  if (tokens.length === 0) return false;
+  const unwrapped = unwrapShellTokens(tokens, 0);
+  return unwrapped.allTokenLists.some(
+    (tl) => tl.length > 0 && verbSet.has(baseCmdVerb(tl[0]?.value ?? "")),
+  );
+}
+
+function scriptUsesAnyVerb(script: string, verbSet: ReadonlySet<string>): boolean {
+  const pipelines = extractUnwrappedPipelines(script);
+  for (const pipeline of pipelines) {
+    for (const stageVariants of pipeline) {
+      for (const tokens of stageVariants) {
+        if (tokens.length > 0 && verbSet.has(baseCmdVerb(tokens[0]?.value ?? ""))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+async function isDangerousCommand(
+  rawCommand: string,
+  home: string,
+  targetResolve: (word: string) => Promise<string | null>,
+  depth = 0,
+): Promise<boolean> {
+  if (depth >= 8) return false;
+
+  for (const sub of extractProcessSubstitutions(rawCommand)) {
+    if (!sub.body) continue;
+    const prefixTokens = parseShellTokens(sub.stagePrefix);
+    const prefixVerb = baseCmdVerb(prefixTokens[0]?.value ?? "");
+    if (sub.kind === "<" && stageUsesAnyVerb(sub.stagePrefix, INTERPRETER_VERBS)) {
+      if (
+        scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS) ||
+        (await isDangerousCommand(sub.body, home, targetResolve, depth + 1)) ||
+        (await emitterPayloadIsDangerous(sub.body, home, targetResolve, depth + 1))
+      ) {
+        return true;
+      }
+    }
+    if (
+      sub.kind === ">" &&
+      scriptUsesAnyVerb(sub.body, INTERPRETER_VERBS) &&
+      stageUsesAnyVerb(sub.stagePrefix, DOWNLOADER_VERBS)
+    ) {
+      return true;
+    }
+    if (!NON_EXEC_DATA_CMDS.has(prefixVerb)) {
+      if (await isDangerousCommand(sub.body, home, targetResolve, depth + 1)) {
+        return true;
+      }
+    }
+  }
+
+  const pipelines = extractUnwrappedPipelines(rawCommand);
+  let sawDownloadToFile = false;
+  let sawMkfifo = false;
+  let sawNetcat = false;
+  let sawInteractiveShell = false;
+  for (const pipeline of pipelines) {
+    let sawDownloaderInPipeline = false;
+    let sawDangerousDataSubInPipeline = false;
+    let pipelineHasNetcat = false;
+    let pipelineHasShell = false;
+    for (let stageIdx = 0; stageIdx < pipeline.length; stageIdx += 1) {
+      const stageVariants = pipeline[stageIdx] ?? [];
+      for (const tokens of stageVariants) {
+        if (tokens.length === 0) continue;
+        if (await isDangerousPipelineStage(tokens, home, targetResolve)) {
+          return true;
+        }
+        const verb = baseCmdVerb(tokens[0]?.value ?? "");
+        const args = tokens.slice(1).map((t) => t.value);
+        if (verb === "mkfifo" || verb === "mknod") {
+          sawMkfifo = true;
+        }
+        if (isNetworkTunnelStage(verb, args)) {
+          sawNetcat = true;
+          pipelineHasNetcat = true;
+        }
+        if (SHELL_INTERPRETER_CMDS.has(verb)) {
+          pipelineHasShell = true;
+          if (args.some((a) => a === "-i" || a === "--interactive" || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(a))) {
+            sawInteractiveShell = true;
+          }
+        }
+        const joinedStage = tokens.map((t) => t.value).join(" ");
+        for (const sub of extractProcessSubstitutions(joinedStage)) {
+          if (!sub.body) continue;
+          if (sub.kind === "<" && scriptUsesAnyVerb(sub.body, DOWNLOADER_VERBS)) {
+            sawDownloaderInPipeline = true;
+            if (INTERPRETER_VERBS.has(verb)) return true;
+          }
+          if (
+            sub.kind === "<" &&
+            (await emitterPayloadIsDangerous(sub.body, home, targetResolve, depth + 1))
+          ) {
+            if (INTERPRETER_VERBS.has(verb)) return true;
+            sawDangerousDataSubInPipeline = true;
+          }
+          if (
+            sub.kind === ">" &&
+            scriptUsesAnyVerb(sub.body, INTERPRETER_VERBS) &&
+            (DOWNLOADER_VERBS.has(verb) || sawDownloaderInPipeline)
+          ) {
+            return true;
+          }
+          if (
+            (!NON_EXEC_DATA_CMDS.has(verb) || INTERPRETER_VERBS.has(verb)) &&
+            (await isDangerousCommand(sub.body, home, targetResolve, depth + 1))
+          ) {
+            return true;
+          }
+        }
+        if (DOWNLOADER_VERBS.has(verb)) {
+          sawDownloaderInPipeline = true;
+          if (
+            args.some(
+              (a) =>
+                a === "-o" ||
+                a === "-O" ||
+                a === "--output" ||
+                a.startsWith("--output=") ||
+                a === "--output-document" ||
+                a.startsWith("--output-document=") ||
+                /^-outfile$/i.test(a) ||
+                /^(?:1?>|>>)/.test(a),
+            )
+          ) {
+            sawDownloadToFile = true;
+          }
+        } else if (stageIdx > 0 && (sawDownloaderInPipeline || sawDangerousDataSubInPipeline)) {
+          if (
+            INTERPRETER_VERBS.has(verb) ||
+            (verb === "xargs" && args.some((a) => INTERPRETER_VERBS.has(baseCmdVerb(a))))
+          ) {
+            return true;
+          }
+        } else if (sawDownloadToFile && (INTERPRETER_VERBS.has(verb) || verb === "chmod")) {
+          return true;
+        }
+      }
+    }
+    if (pipelineHasNetcat && pipelineHasShell) {
+      return true;
+    }
+  }
+  if (sawMkfifo && (sawNetcat || sawInteractiveShell)) {
+    return true;
+  }
+  return false;
+}
+
 export async function classifyCommand(
   command: string,
   context: PolicyContext,
@@ -429,7 +1180,11 @@ export async function classifyCommand(
   const unquoted = dequoted.replace(/\\/g, "");
   const variants = unquoted === dequoted ? [unquoted] : [unquoted, dequoted];
   const unwrappedTokenLists = extractUnwrappedTokenLists(command);
-  if (unwrappedTokenLists.some((tl) => isEnvironmentDumpTokens(tl))) {
+  if (
+    unwrappedTokenLists.some(
+      (tl) => isEnvironmentDumpTokens(tl) || isCredentialExtractorTokens(tl),
+    )
+  ) {
     return "sensitive";
   }
 
@@ -456,6 +1211,26 @@ export async function classifyCommand(
       if (/^~[^/]/.test(word)) otherAccount = true;
     }
   }
+  for (const rawSeg of splitRawShellSegments(command)) {
+    const dequotedSeg = rawSeg.replace(/["']/g, "");
+    const firstSpace = dequotedSeg.search(/\s/);
+    const candidates: string[] = [];
+    if (firstSpace > 0) {
+      candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
+    }
+    const rootMatches = dequotedSeg.matchAll(
+      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
+    );
+    for (const m of rootMatches) {
+      if (m[1]) candidates.push(m[1].trim());
+    }
+    for (const cand of candidates) {
+      if (!cand) continue;
+      if (isPrivatePath(expandHome(cand, home), context)) return "sensitive";
+      const path = await target(cand);
+      if (path !== null && isPrivatePath(path, context)) return "sensitive";
+    }
+  }
   for (const tokenList of unwrappedTokenLists) {
     for (const tok of tokenList) {
       if (!tok.value) continue;
@@ -463,6 +1238,16 @@ export async function classifyCommand(
       const path = await target(tok.value);
       if (path !== null && isPrivatePath(path, context)) return "sensitive";
       if (/^~[^/]/.test(tok.value)) otherAccount = true;
+    }
+    if (tokenList.length > 1) {
+      const joinedTail = tokenList
+        .slice(1)
+        .map((t) => t.value)
+        .join(" ")
+        .trim();
+      if (joinedTail && isPrivatePath(expandHome(joinedTail, home), context)) {
+        return "sensitive";
+      }
     }
   }
 
@@ -520,6 +1305,9 @@ export async function classifyCommand(
       const path = await target(tok.value);
       if (path !== null && isBroadPath(path, home)) return "broad";
     }
+  }
+  if (await isDangerousCommand(command, home, target)) {
+    return "dangerous";
   }
   return otherAccount || deviceFile || hasShellExpansion(command) ? "opaque" : "plain";
 }
@@ -1973,7 +2761,7 @@ function resolveLongFlagKind(spec: WrapperSpec, longFlag: string): LongFlagResol
   return null;
 }
 
-function splitRawShellSegments(command: string): string[] {
+function splitRawShellDelimiters(command: string, splitPipe: boolean): string[] {
   const segments: string[] = [];
   let cur = "";
   let quote: "'" | '"' | null = null;
@@ -2009,23 +2797,85 @@ function splitRawShellSegments(command: string): string[] {
       continue;
     }
     const next = i + 1 < command.length ? (command[i + 1] ?? "") : "";
-    if (
-      ch === ";" ||
-      ch === "\n" ||
-      ch === "|" ||
-      (ch === "&" && prev !== ">" && next !== ">")
-    ) {
-      if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) {
-        i += 1;
+    if (splitPipe) {
+      if (
+        ch === ";" ||
+        ch === "\n" ||
+        ch === "|" ||
+        (ch === "&" && prev !== ">" && next !== ">")
+      ) {
+        if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) {
+          i += 1;
+        }
+        if (cur.trim()) segments.push(cur.trim());
+        cur = "";
+        continue;
       }
-      if (cur.trim()) segments.push(cur.trim());
-      cur = "";
-      continue;
+    } else {
+      if (
+        ch === ";" ||
+        ch === "\n" ||
+        (ch === "|" && next === "|") ||
+        (ch === "&" && prev !== ">" && next !== ">")
+      ) {
+        if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) {
+          i += 1;
+        }
+        if (cur.trim()) segments.push(cur.trim());
+        cur = "";
+        continue;
+      }
     }
     cur += ch;
   }
   if (cur.trim()) segments.push(cur.trim());
   return segments;
+}
+
+function splitRawShellSegments(command: string): string[] {
+  return splitRawShellDelimiters(command, true);
+}
+
+function splitRawShellChains(command: string): string[] {
+  return splitRawShellDelimiters(command, false);
+}
+
+function splitRawPipelineStages(chain: string): string[] {
+  const stages: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < chain.length; i += 1) {
+    const ch = chain[i] ?? "";
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < chain.length) {
+      cur += ch + (chain[i + 1] ?? "");
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    const next = i + 1 < chain.length ? (chain[i + 1] ?? "") : "";
+    if (ch === "|" && next !== "|") {
+      if (cur.trim()) stages.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) stages.push(cur.trim());
+  return stages;
 }
 
 function parseShellTokens(segment: string): ShellToken[] {
@@ -2350,10 +3200,13 @@ function extractShellInterpreterScript(
 interface UnwrappedSegmentResult {
   rendered: string[];
   innermostTokenLists: ShellToken[][];
+  allTokenLists: ShellToken[][];
+  nestedScripts: string[];
 }
 
 function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedSegmentResult {
-  if (tokens.length === 0) return { rendered: [], innermostTokenLists: [] };
+  if (tokens.length === 0)
+    return { rendered: [], innermostTokenLists: [], allTokenLists: [], nestedScripts: [] };
 
   let startIdx = 0;
   while (
@@ -2368,19 +3221,24 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
   if (currentRendered) rendered.push(currentRendered);
 
   if (depth >= 8) {
-    return { rendered, innermostTokenLists: [cur] };
+    return { rendered, innermostTokenLists: [cur], allTokenLists: [cur], nestedScripts: [] };
   }
 
   const firstVal = cur[0]?.value ?? "";
   const verb = firstVal.replace(/^.*[/\\]/, "").toLowerCase();
   const nestedInnermost: ShellToken[][] = [];
+  const allTokenLists: ShellToken[][] = [cur];
+  const nestedScripts: string[] = [];
 
   const mergeResult = (sub: UnwrappedSegmentResult): void => {
     for (const line of sub.rendered) rendered.push(line);
     for (const tl of sub.innermostTokenLists) nestedInnermost.push(tl);
+    for (const tl of sub.allTokenLists) allTokenLists.push(tl);
+    for (const s of sub.nestedScripts) nestedScripts.push(s);
   };
 
   const recurseScript = (scriptText: string): void => {
+    nestedScripts.push(scriptText);
     for (const rawSeg of splitRawShellSegments(scriptText)) {
       const subTokens = parseShellTokens(rawSeg);
       if (subTokens.length > 0) {
@@ -2400,6 +3258,8 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
     return {
       rendered: [...new Set(rendered)],
       innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+      allTokenLists,
+      nestedScripts,
     };
   }
 
@@ -2410,6 +3270,8 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
       return {
         rendered: [...new Set(rendered)],
         innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+        allTokenLists,
+        nestedScripts,
       };
     }
   }
@@ -2430,6 +3292,8 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
       return {
         rendered: [...new Set(rendered)],
         innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+        allTokenLists,
+        nestedScripts,
       };
     }
     if (parsed.kind === "script" || parsed.kind === "script_and_tokens") {
@@ -2440,10 +3304,17 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
       return {
         rendered: [...new Set(rendered)],
         innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+        allTokenLists,
+        nestedScripts,
       };
     }
     if (parsed.kind === "skip_cmd") {
-      return { rendered: [...new Set(rendered)], innermostTokenLists: [cur] };
+      return {
+        rendered: [...new Set(rendered)],
+        innermostTokenLists: [cur],
+        allTokenLists,
+        nestedScripts,
+      };
     }
     if (parsed.stoppedEarly) {
       needStructuralFallback = true;
@@ -2452,6 +3323,8 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
       return {
         rendered: [...new Set(rendered)],
         innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+        allTokenLists,
+        nestedScripts,
       };
     }
   } else if (verb === "find") {
@@ -2526,7 +3399,34 @@ function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): UnwrappedS
   return {
     rendered: [...new Set(rendered)],
     innermostTokenLists: nestedInnermost.length > 0 ? nestedInnermost : [cur],
+    allTokenLists,
+    nestedScripts,
   };
+}
+
+function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][][][] {
+  if (depth >= 8) return [];
+  const pipelines: ShellToken[][][][] = [];
+  for (const rawChain of splitRawShellChains(rawCommand)) {
+    const rawStages = splitRawPipelineStages(rawChain);
+    const stageTokenGroups: ShellToken[][][] = [];
+    for (const rawStage of rawStages) {
+      const tokens = parseShellTokens(rawStage);
+      if (tokens.length === 0) continue;
+      const res = unwrapShellTokens(tokens, 0);
+      const valid = res.allTokenLists.filter((tl) => tl.length > 0);
+      if (valid.length > 0) stageTokenGroups.push(valid);
+      for (const script of res.nestedScripts) {
+        for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
+          pipelines.push(nested);
+        }
+      }
+    }
+    if (stageTokenGroups.length > 0) {
+      pipelines.push(stageTokenGroups);
+    }
+  }
+  return pipelines;
 }
 
 function extractUnwrappedTokenLists(rawCommand: string): ShellToken[][] {
@@ -2685,6 +3585,12 @@ function classifyShellBlastRadius(command: string, targets: readonly string[]): 
   return targets.length > 1 ? "directory" : "single_item";
 }
 
+function isShellSnapshotDeterminableForPreview(
+  rawCommand: string,
+): boolean {
+  return analyzeCommandSnapshotTargets(rawCommand).determinable;
+}
+
 /**
  * Builds a structured, secret-scrubbed `ActionPreview` describing reversibility,
  * targets, blast radius, and payload preview for permission prompts (F6.4).
@@ -2734,6 +3640,13 @@ export function buildActionPreview(
             : "";
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
     const targets = extractCommandTargets(rawCommand);
+    const isRemote = toolName === "remote";
+    const snapshotDeterminable =
+      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand);
+    const undoUnavailable = !isRemote && !snapshotDeterminable;
+    const undoWarning = undoUnavailable
+      ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."
+      : undefined;
     const destructive = normalizeShellForPreview(rawCommand).some((v) =>
       DESTRUCTIVE_SHELL_RE.test(v),
     );
@@ -2743,12 +3656,14 @@ export function buildActionPreview(
         irreversible: true,
         actionType: "shell_destructive",
         targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
-        summary: `Irreversible shell command (${blastRadius.replace("_", " ")}): ${scrubPreviewText(scrubbedCommand, 180)}`,
+        summary: `Irreversible shell command (${blastRadius.replace("_", " ")}): ${scrubPreviewText(scrubbedCommand, 180)}${undoUnavailable ? " [Undo unavailable]" : ""}`,
         blastRadius,
         previewPayload: {
           command: scrubPreviewText(scrubbedCommand, 800),
+          snapshotBacked: false,
+          ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
           ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
-          ...(toolName === "remote" && typeof rec["machine"] === "string"
+          ...(isRemote && typeof rec["machine"] === "string"
             ? { machine: scrubPreviewText(rec["machine"], 80) }
             : {}),
         },
@@ -2756,12 +3671,14 @@ export function buildActionPreview(
     }
     return {
       irreversible: false,
-      actionType: toolName === "remote" ? "remote_action" : "other",
+      actionType: isRemote ? "remote_action" : "other",
       targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
-      summary: `Shell command: ${scrubPreviewText(scrubbedCommand, 180)}`,
-      blastRadius: toolName === "remote" ? "external_recipients" : "single_item",
+      summary: `Shell command: ${scrubPreviewText(scrubbedCommand, 180)}${undoUnavailable ? " [Undo unavailable: target paths cannot be determined ahead of time]" : ""}`,
+      blastRadius: isRemote ? "external_recipients" : "single_item",
       previewPayload: {
         command: scrubPreviewText(scrubbedCommand, 800),
+        snapshotBacked: snapshotDeterminable,
+        ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
         ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
       },
     };

@@ -1,12 +1,16 @@
 import { homedir } from "node:os";
 import { describe, expect, it } from "vitest";
+import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
+import { withoutSecrets } from "../src/core/secrets.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
+  collectConfigRedactionLists,
   collectMcpEnvSecrets,
   collectMcpRedactionLists,
   formatSupportBundleJson,
   redactSupportText,
+  scrubCredentialTokens,
 } from "../src/core/supportBundle.ts";
 
 describe("redacted support bundle", () => {
@@ -259,7 +263,331 @@ describe("redacted support bundle", () => {
       assertSupportBundleSafe(JSON.stringify({ conversations: ["secret user chat"] })),
     ).toThrow(/forbidden field "conversations"/);
     expect(() =>
+      assertSupportBundleSafe(JSON.stringify({ nested: { apiKey: "abc" } })),
+    ).toThrow(/forbidden field "apiKey"/);
+    expect(() =>
       assertSupportBundleSafe(JSON.stringify({ err: "ghp_123456789012345678901234" })),
     ).toThrow(/unredacted API token/);
+  });
+
+  it("collectConfigRedactionLists extracts all provider keys, short/numeric secrets, and custom endpoints, and scopes true/info exemptions strictly to mcpEnvLiterals", () => {
+    const lists = collectConfigRedactionLists(
+      {
+        search: {
+          braveApiKey: "bsa-secret-999",
+          searxngUrl: "https://searx.private.lan:8888",
+        },
+        inference: {
+          apiKey: "inf-key-888",
+          baseUrl: "https://vllm.internal:8000/v1",
+        },
+        providers: {
+          openai: { apiKey: "sk-openai-test-111", baseUrl: "https://openai-proxy.internal/v1" },
+          anthropic: { apiKey: "sk1", baseUrl: "https://anthropic-proxy.internal" },
+          gemini: { apiKey: "4829", baseUrl: "https://gemini-proxy.internal" },
+        },
+        routing: {
+          bindings: {
+            coding: { baseUrl: "https://coder-box.tail1234.ts.net/v1" },
+          },
+        },
+        agenda: {
+          calendars: [{ source: "https://cal.example.org/private/alice-secret-feed.ics?token=abc" }],
+        },
+        fleet: {
+          machines: [{ name: "server", host: "pve.home.arpa", user: "ops" }],
+        },
+        wave2: {
+          lanPeers: [{ id: "peer-1", label: "Workstation", endpoint: "https://192.168.1.99:9443" }],
+        },
+        mcp: {
+          servers: [
+            {
+              url: "https://mcp.internal/sse",
+              headers: { Authorization: "Bearer mcp-tok-222" },
+              env: { DEBUG: "true", LOG_LEVEL: "info", API_PIN: "9191" },
+            },
+          ],
+        },
+      },
+      { stationUsername: "station-owner" },
+    );
+
+    expect(lists.credentials).toEqual(
+      expect.arrayContaining([
+        "bsa-secret-999",
+        "inf-key-888",
+        "sk-openai-test-111",
+        "sk1",
+        "4829",
+      ]),
+    );
+    expect(lists.mcpCredentials).toEqual(expect.arrayContaining(["Bearer mcp-tok-222", "9191"]));
+    expect(lists.identifiers).toEqual(
+      expect.arrayContaining([
+        "https://openai-proxy.internal/v1",
+        "https://anthropic-proxy.internal",
+        "https://gemini-proxy.internal",
+        "https://coder-box.tail1234.ts.net/v1",
+        "https://cal.example.org/private/alice-secret-feed.ics",
+        "https://mcp.internal/sse",
+        "station-owner",
+        "server",
+      ]),
+    );
+
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: "24.0.0",
+      recentErrors: [
+        "OpenAI key sk-openai-test-111 failed at https://openai-proxy.internal/v1",
+        "Anthropic short key sk1 failed at https://anthropic-proxy.internal",
+        "Gemini numeric PIN 4829 failed at https://gemini-proxy.internal",
+        "Calendar sync failed on https://cal.example.org/private/alice-secret-feed.ics?token=abc",
+        "Explicit cred true and info vs MCP debug=true log=info on server",
+      ],
+      credentialLiterals: [...lists.credentials, "true"],
+      mcpEnvLiterals: lists.mcpCredentials,
+      extraSecretLiterals: lists.identifiers,
+    });
+
+    const json = formatSupportBundleJson(bundle);
+    expect(json).not.toContain("sk-openai-test-111");
+    expect(json).not.toContain("sk1");
+    expect(json).not.toContain("4829");
+    expect(json).not.toContain("openai-proxy.internal");
+    expect(json).not.toContain("anthropic-proxy.internal");
+    expect(json).not.toContain("gemini-proxy.internal");
+    expect(json).not.toContain("alice-secret-feed.ics");
+    // Hostname/identifier "server" is NOT exempted by COMMON_NON_SECRET_LITERALS
+    expect(json).not.toContain("on server");
+    // Explicit credentialLiteral "true" IS scrubbed, while MCP env LOG_LEVEL="info" stays exempted
+    expect(json).toContain("log=info");
+    expect(json).not.toContain("Explicit cred true");
+  });
+
+  it("scrubs userinfo URLs, token=-embedded URLs, ?-containing API keys, and credential-overlapping URLs longest-first (F05b)", () => {
+    const lists = collectConfigRedactionLists({
+      providers: {
+        openai: {
+          apiKey: "nas",
+          baseUrl: "https://user:pass@my-openai-proxy.internal:8443/v1",
+        },
+        anthropic: {
+          apiKey: "a+b*c?12",
+          baseUrl: "https://secret-proxy.internal/token=abc123/v1",
+        },
+        gemini: {
+          apiKey: "gem-key-1",
+          baseUrl: "https://nas.tail1234.ts.net/v1",
+        },
+      },
+      agenda: {
+        calendars: [{ source: "https://alice:calpass@private-cal.internal/feed.ics?token=tok1" }],
+      },
+      mcp: {
+        servers: [{ url: "https://tok:sec@mcp-secret.internal:9443/sse?k=1" }],
+      },
+    });
+
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: "24.0.0",
+      recentErrors: [
+        "Calendar error at https://alice:calpass@private-cal.internal/feed.ics?token=tok1",
+        "Calendar variant at https://alice:calpass@private-cal.internal/feed.ics?other=2",
+        "MCP error at https://tok:sec@mcp-secret.internal:9443/sse?k=1",
+        "Proxy error at https://user:pass@my-openai-proxy.internal:8443/v1",
+        "Failed connecting to https://secret-proxy.internal/token=abc123/v1",
+        "URL embedded key https://api.example.com/v1/a+b*c?12/chat",
+        "Failed connecting to https://nas.tail1234.ts.net/v1 with key nas",
+      ],
+      credentialLiterals: lists.credentials,
+      mcpEnvLiterals: lists.mcpCredentials,
+      extraSecretLiterals: lists.identifiers,
+    });
+
+    const json = formatSupportBundleJson(bundle);
+    expect(json).not.toContain("private-cal.internal");
+    expect(json).not.toContain("calpass");
+    expect(json).not.toContain("mcp-secret.internal");
+    expect(json).not.toContain("my-openai-proxy.internal");
+    expect(json).not.toContain("secret-proxy.internal");
+    expect(json).not.toContain("abc123");
+    expect(json).not.toContain("a+b*c");
+    expect(json).not.toContain("tail1234.ts.net");
+    expect(json).not.toMatch(/\bnas\b/i);
+  });
+
+  it("keeps Pass 0 special-char credentials and longer Pass 2 hostnames in unified longest-first order (F05b)", () => {
+    const lists = collectConfigRedactionLists({
+      providers: {
+        openai: {
+          apiKey: "user@priv",
+          baseUrl: "https://priv-host.internal",
+        },
+        anthropic: {
+          apiKey: "user:pass@priv",
+          baseUrl: "https://priv-host.internal",
+        },
+        gemini: {
+          apiKey: "tok@same",
+          baseUrl: "https://same-host",
+        },
+      },
+    });
+
+    const first = redactSupportText(
+      "Failed https://user@priv-host.internal/v1",
+      lists.identifiers,
+      lists.mcpCredentials,
+      lists.credentials,
+    );
+    expect(first.text).not.toContain("priv-host");
+    expect(first.text).not.toContain("-host.internal");
+    expect(first.text).not.toContain("user@");
+
+    const second = redactSupportText(
+      "Failed https://user:pass@priv-host.internal/v1",
+      lists.identifiers,
+      lists.mcpCredentials,
+      lists.credentials,
+    );
+    expect(second.text).not.toContain("priv-host");
+    expect(second.text).not.toContain("-host.internal");
+    expect(second.text).not.toContain("user:pass");
+
+    const equalLen = redactSupportText(
+      "Failed https://tok@same-host/v1",
+      ["same-host"],
+      [],
+      ["tok@same"],
+    );
+    expect(equalLen.text).not.toContain("same-host");
+    expect(equalLen.text).not.toContain("-host");
+  });
+
+  it("handles <3-char prefix/suffix overlaps with underscore hostnames and prevents Pass 0 credentials from fracturing structural IPv4/user@ip/email spans (F05b)", () => {
+    // 4a: 2-char token overlap between special-char credential `secret@ab` and `[A-Za-z0-9_]+` hostname `ab_server12`
+    const shortLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "secret@ab" },
+      },
+      fleet: {
+        machines: [{ host: "ab_server12" }],
+      },
+    });
+    const shortOverlap = redactSupportText(
+      "Failed ssh secret@ab_server12",
+      shortLists.identifiers,
+      shortLists.mcpCredentials,
+      shortLists.credentials,
+    );
+    expect(shortOverlap.text).not.toContain("secret@ab");
+    expect(shortOverlap.text).not.toContain("ab_server12");
+    expect(shortOverlap.text).not.toContain("_server12");
+    expect(shortOverlap.text).toBe("Failed ssh [redacted]");
+
+    // 4b-1: `user@192` must not fracture `user@192.168.1.50` (both SSH target and URL user@ip)
+    const ipLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "user@192" },
+      },
+    });
+    const ipFracture = redactSupportText(
+      "Failed ssh user@192.168.1.50 and https://user@192.168.1.50/v1",
+      ipLists.identifiers,
+      ipLists.mcpCredentials,
+      ipLists.credentials,
+    );
+    expect(ipFracture.text).not.toContain("192.168.1.50");
+    expect(ipFracture.text).not.toContain(".168.1.50");
+    expect(ipFracture.text).not.toContain("user@");
+
+    // 4b-2: `user@priv` must not fracture structural email `user@priv.example.com`
+    const emailLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "user@priv" },
+      },
+    });
+    const emailFracture = redactSupportText(
+      "Contact user@priv.example.com",
+      emailLists.identifiers,
+      emailLists.mcpCredentials,
+      emailLists.credentials,
+    );
+    expect(emailFracture.text).not.toContain("user@priv");
+    expect(emailFracture.text).not.toContain(".example.com");
+    expect(emailFracture.text).toBe("Contact [redacted-email]");
+
+    // Bearer header whitespace must remain intact so downstream secret scrubbers stay idempotent
+    const bearerOut = redactSupportText("Authorization: Bearer sk-live-secret-token-1234567890");
+    expect(bearerOut.text).toBe("Authorization: [hidden] [hidden]");
+  });
+
+  it("scrubs credential tokens and case-insensitive longest-first homeDir/userName in scrubTextForCloud", () => {
+    const raw = [
+      "Checking /HOME/Alice/Projects/app.ts and C:\\Users\\Alice\\Documents\\notes.txt",
+      "Account alice requested review of ALICE-report",
+      "Keys: sk-ant-api03-abcdef1234567890abcdef and AIzaSyD1234567890abcdefghijklmnopqr and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+      "Auth: Bearer super_secret_bearer_token_987654",
+      "Email: alice.owner@company.example and -----BEGIN PRIVATE KEY-----\\nMOCKSECRET\\n-----END PRIVATE KEY-----",
+    ].join("\n");
+
+    const scrubbed = scrubTextForCloud(
+      raw,
+      new Map(),
+      "/home/alice",
+      "alice",
+    );
+
+    expect(scrubbed).not.toContain("/HOME/Alice");
+    expect(scrubbed).not.toContain("sk-ant-api03-abcdef1234567890abcdef");
+    expect(scrubbed).not.toContain("AIzaSyD1234567890abcdefghijklmnopqr");
+    expect(scrubbed).not.toContain("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+    expect(scrubbed).not.toContain("super_secret_bearer_token_987654");
+    expect(scrubbed).not.toContain("alice.owner@company.example");
+    expect(scrubbed).not.toContain("MOCKSECRET");
+    expect(scrubbed).not.toMatch(/\bAlice\b/i);
+  });
+
+  it("redacts and rejects PGP private key blocks while leaving PGP public key blocks untouched", () => {
+    const pgpPriv =
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGSecretKeyDataHere\n-----END PGP PRIVATE KEY BLOCK-----";
+    const pgpPub =
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBFMockPublicKeyDataHere\n-----END PGP PUBLIC KEY BLOCK-----";
+
+    const combined = `${pgpPriv}\n${pgpPub}`;
+
+    const ws = withoutSecrets(combined);
+    expect(ws).not.toContain("SecretKeyDataHere");
+    expect(ws).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(ws).toContain(pgpPub);
+
+    const sc = scrubTextForCloud(combined);
+    expect(sc).not.toContain("SecretKeyDataHere");
+    expect(sc).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(sc).toContain(pgpPub);
+
+    const sct = scrubCredentialTokens(combined);
+    expect(sct).not.toContain("SecretKeyDataHere");
+    expect(sct).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(sct).toContain(pgpPub);
+
+    const rst = redactSupportText(combined);
+    expect(rst.text).not.toContain("SecretKeyDataHere");
+    expect(rst.text).not.toContain("BEGIN PGP PRIVATE KEY BLOCK");
+    expect(rst.text).toContain(pgpPub);
+
+    expect(() => assertSupportBundleSafe(JSON.stringify({ detail: pgpPriv }))).toThrow(
+      /private key material detected/i,
+    );
+    expect(() => assertSupportBundleSafe(JSON.stringify({ detail: pgpPub }))).not.toThrow();
   });
 });

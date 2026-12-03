@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
-import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
+import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
 import { createTools, type ToolHost, type WebAccess } from "./agentTools.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
@@ -15,15 +15,28 @@ import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import type { ConfigStore } from "./config.ts";
-import { computeCostUsd, type CostAuditLog } from "./costAudit.ts";
+import { computeCostUsd, disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
+import {
+  DataRoutingPolicyViolationError,
+  type DataRoutingPolicy,
+} from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
 import type { LocalEngine } from "./engine.ts";
+import { collectPrivacySignalsFromValue, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
-import type { MemoryStore } from "./memory.ts";
+import type { MemoryStore, ProvenanceClass } from "./memory.ts";
 import { MoodStream } from "./moodStream.ts";
+import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
-import type { ProviderKind } from "./providers/types.ts";
+import {
+  offMachineConsentKey,
+  type BeforeModelStepContext,
+  type BeforeModelStepResult,
+  type InferenceScope,
+} from "./openaiBackend.ts";
+import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
@@ -108,6 +121,8 @@ export interface BrainDeps {
   notices?: () => NoticeWatch | null;
   /** Task-scoped, time-limited capability grants (F6.1). */
   capabilityGrants?: CapabilityGrantStore;
+  /** Authenticated principal identity for capability grants issued or evaluated by Brain. */
+  principal?: string;
   /** Zero-tool quarantined reader isolating untrusted web/external content (F6.2). */
   quarantinedReader?: QuarantinedReader;
   /** Pre-mutation filesystem snapshot & undo manager (F6.3). */
@@ -122,6 +137,18 @@ export interface BrainDeps {
   compiledSkills?: CompiledSkillStore;
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
   semanticResolver?: SemanticResolver;
+  /** Whether an interactive UI permission responder is attached for off-machine consent prompts. */
+  canPromptOffMachineConsent?: boolean;
+  /** Called whenever Brain grants per-session off-machine consent for a target key. */
+  onOffMachineConsentGranted?: (targetKey: string) => void;
+  /** Called whenever Brain clears per-session off-machine consent (e.g. clear/newConversation). */
+  onOffMachineConsentCleared?: () => void;
+  /** Optional exclusion policy enforced before off-machine requests & tool steps. */
+  exclusionPolicy?: ExclusionPolicy;
+  /** Optional data routing policy enforced before off-machine requests & tool steps. */
+  dataRoutingPolicy?: DataRoutingPolicy;
+  /** Optional offline reduced-mode coordinator checked before off-machine requests. */
+  offlineCoordinator?: OfflineCoordinator;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
   /**
@@ -173,6 +200,10 @@ export interface SendOptions {
   taskId?: string;
   /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
   dryRun?: boolean;
+  /** Explicit per-session consent to send prompts to the off-machine route for this session. */
+  cloudConsent?: boolean;
+  /** Explicit consent to transfer sanitized prior conversation history when switching to off-machine. */
+  allowHistoryTransfer?: boolean;
 }
 
 interface QueuedMessage {
@@ -193,6 +224,8 @@ interface QueuedMessage {
   outsideText?: boolean;
   taskId?: string;
   dryRun?: boolean;
+  cloudConsent?: boolean;
+  allowHistoryTransfer?: boolean;
 }
 
 /**
@@ -442,23 +475,34 @@ export class Brain {
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
   private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
   private capabilityGrants: CapabilityGrantStore | null;
+  private readonly principal: string;
   private quarantinedReader: QuarantinedReader | null;
   private snapshotUndo: SnapshotUndoManager | null;
   private costAudit: CostAuditLog | null;
   private dryRunner: CausalDryRunner | null;
   private dryRunMode: boolean;
+  private exclusionPolicy: ExclusionPolicy | null;
+  private dataRoutingPolicy: DataRoutingPolicy | null;
+  private offlineCoordinator: OfflineCoordinator | null;
   private activeTaskId = "default";
   private readonly sessionTaskIds = new Set<string>(["default"]);
+  private readonly offMachineConsentedTargets = new Set<string>();
   private turnDryRun = false;
 
   constructor(deps: BrainDeps) {
     this.deps = deps;
     this.capabilityGrants = deps.capabilityGrants ?? null;
+    this.principal =
+      deps.principal?.trim() ||
+      (typeof process.getuid === "function" ? `ipc:uid:${process.getuid()}` : "brain:local");
     this.quarantinedReader = deps.quarantinedReader ?? null;
     this.snapshotUndo = deps.snapshotUndo ?? null;
     this.costAudit = deps.costAudit ?? null;
     this.dryRunner = deps.dryRunner ?? null;
     this.dryRunMode = deps.dryRunMode === true;
+    this.exclusionPolicy = deps.exclusionPolicy ?? null;
+    this.dataRoutingPolicy = deps.dataRoutingPolicy ?? null;
+    this.offlineCoordinator = deps.offlineCoordinator ?? null;
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
@@ -509,6 +553,9 @@ export class Brain {
     costAudit?: CostAuditLog;
     dryRunner?: CausalDryRunner;
     dryRunMode?: boolean;
+    exclusionPolicy?: ExclusionPolicy;
+    dataRoutingPolicy?: DataRoutingPolicy;
+    offlineCoordinator?: OfflineCoordinator;
   }): void {
     if (services.capabilityGrants !== undefined) this.capabilityGrants = services.capabilityGrants;
     if (services.quarantinedReader !== undefined) this.quarantinedReader = services.quarantinedReader;
@@ -516,6 +563,11 @@ export class Brain {
     if (services.costAudit !== undefined) this.costAudit = services.costAudit;
     if (services.dryRunner !== undefined) this.dryRunner = services.dryRunner;
     if (services.dryRunMode !== undefined) this.dryRunMode = services.dryRunMode;
+    if (services.exclusionPolicy !== undefined) this.exclusionPolicy = services.exclusionPolicy;
+    if (services.dataRoutingPolicy !== undefined) this.dataRoutingPolicy = services.dataRoutingPolicy;
+    if (services.offlineCoordinator !== undefined) {
+      this.offlineCoordinator = services.offlineCoordinator;
+    }
   }
 
   setDryRunMode(enabled: boolean): void {
@@ -524,6 +576,10 @@ export class Brain {
 
   isDryRunMode(): boolean {
     return this.dryRunMode;
+  }
+
+  getPrincipal(): string {
+    return this.principal;
   }
 
   getSafetyServices(): {
@@ -545,6 +601,7 @@ export class Brain {
     return this.capabilityGrants.issue({
       home: this.deps.environment.home,
       workspace: this.deps.environment.workspace,
+      principal: this.principal,
       ...input,
       taskId,
     });
@@ -554,7 +611,7 @@ export class Brain {
     if (this.capabilityGrants) {
       this.sessionTaskIds.add(this.activeTaskId);
       for (const tid of this.sessionTaskIds) {
-        this.capabilityGrants.revokeTask(tid);
+        this.capabilityGrants.revokeTask(tid, this.principal);
       }
     }
     this.sessionTaskIds.clear();
@@ -563,15 +620,31 @@ export class Brain {
   }
 
   revokeGrant(grantId: string): boolean {
-    return this.capabilityGrants?.revokeGrant(grantId) ?? false;
+    return this.capabilityGrants?.revokeGrant(grantId, this.principal) ?? false;
   }
 
   revokeTaskGrants(taskId?: string): number {
-    return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId) ?? 0;
+    return this.capabilityGrants?.revokeTask(taskId ?? this.activeTaskId, this.principal) ?? 0;
   }
 
   completeTask(taskId?: string): number {
     return this.revokeTaskGrants(taskId);
+  }
+
+  grantOffMachineConsent(targetKey: string): void {
+    const clean = targetKey.trim();
+    if (!clean) return;
+    this.offMachineConsentedTargets.add(clean);
+    this.deps.onOffMachineConsentGranted?.(clean);
+  }
+
+  hasOffMachineConsent(targetKey: string): boolean {
+    return this.offMachineConsentedTargets.has(targetKey.trim());
+  }
+
+  clearOffMachineConsent(): void {
+    this.offMachineConsentedTargets.clear();
+    this.deps.onOffMachineConsentCleared?.();
   }
 
   /** Returns false when the message was not taken (too many from other devices are already waiting). */
@@ -586,6 +659,10 @@ export class Brain {
       away: options.away === true,
       ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
       ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+      ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+      ...(options.allowHistoryTransfer !== undefined
+        ? { allowHistoryTransfer: options.allowHistoryTransfer }
+        : {}),
     });
     return true;
   }
@@ -683,6 +760,8 @@ export class Brain {
     this.makingRoom?.abort();
     this.turnsSinceTool = 99;
     this.allowedForChat.clear();
+    this.offMachineConsentedTargets.clear();
+    this.deps.onOffMachineConsentCleared?.();
     this.knownAddresses.clear();
     this.notesGiven.clear();
     this.toolsOfLate.length = 0;
@@ -741,15 +820,23 @@ export class Brain {
   }
 
   /** Her standing instructions as they would be written right now. */
-  instructions(): string {
+  instructions(activeLocality?: InferenceLocalityView): string {
     const { deps } = this;
+    const locality =
+      activeLocality ??
+      deps.engine.effectiveLocality?.(this.activeTaskId) ??
+      deps.engine.inferenceLocality?.();
+    const memorySnapshot = locality?.leavesMachine
+      ? "(excluded — off-machine model)"
+      : deps.memory.snapshot(undefined, undefined, deps.config.value.character.userAddress);
     return buildSystemPrompt(
       deps.environment,
-      deps.memory.snapshot(undefined, undefined, deps.config.value.character.userAddress),
+      memorySnapshot,
       deps.config.value.language,
       daysAboard(deps.config.value.firstMetAt, new Date()),
       this.abilities(),
       characterOverrideFromConfig(deps.config.value.character),
+      locality,
     );
   }
 
@@ -985,21 +1072,6 @@ export class Brain {
         if (saved.length > 0) this.readOutsideText = true;
       }
       await mkdir(deps.environment.workspace, { recursive: true });
-      // Her instructions only describe the abilities & character that are active. When one is
-      // changed mid-conversation they are written afresh; the conversation stays.
-      const characterOverride = characterOverrideFromConfig(deps.config.value.character);
-      const abilities = JSON.stringify({
-        abilities: this.abilities(),
-        character: characterOverride ?? null,
-      });
-      if (
-        this.instructionsDirty ||
-        (this.instructedFor !== null && this.instructedFor !== abilities)
-      ) {
-        deps.engine.refresh();
-        this.instructionsDirty = false;
-      }
-      this.instructedFor = abilities;
       let effectiveMessageText = message.text;
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
@@ -1016,6 +1088,39 @@ export class Brain {
           : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
       }
       if (signal.aborted) return;
+
+      const turnPaths = new Set<string>();
+      const turnUrls = new Set<string>();
+      const turnApps = new Set<string>();
+      const turnTitles = new Set<string>();
+      const turnProvenance = new Set<ProvenanceClass>(
+        this.readOutsideText ? ["outside_tainted"] : [],
+      );
+      const turnDataKinds = new Set<string>(["prompt"]);
+      if (message.allowHistoryTransfer === true) turnDataKinds.add("history");
+      const privacyBuckets = {
+        paths: turnPaths,
+        urls: turnUrls,
+        apps: turnApps,
+        titles: turnTitles,
+        dataKinds: turnDataKinds,
+      };
+      collectPrivacySignalsFromValue(effectiveMessageText, privacyBuckets);
+      const onScreen = message.event ? "" : (deps.screen?.next() ?? "");
+      if (onScreen) {
+        turnDataKinds.add("screen");
+        collectPrivacySignalsFromValue(onScreen, privacyBuckets, {
+          treatStringsAsTitles: true,
+          scanAppsInStrings: true,
+        });
+      }
+      deps.engine.setActiveTask?.(turnTaskId, {
+        paths: [...turnPaths],
+        apps: [...turnApps],
+        provenance: [...turnProvenance],
+        dataKinds: [...turnDataKinds],
+      });
+
       const hookPipeline = deps.engine.hooks?.() ?? null;
       const hookCtx: TurnHookContext | null =
         hookPipeline && hookPipeline.list().length > 0
@@ -1044,7 +1149,208 @@ export class Brain {
           return;
         }
       }
-      const session = await deps.engine.session(this.instructions());
+      const activeLocality =
+        deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality?.();
+      // Her instructions only describe the abilities, character & locality that are active.
+      // When one changes mid-conversation they are written afresh; local memory stays excluded off-machine.
+      const characterOverride = characterOverrideFromConfig(deps.config.value.character);
+      const abilities = JSON.stringify({
+        abilities: this.abilities(),
+        character: characterOverride ?? null,
+        locality: activeLocality
+          ? {
+              leavesMachine: activeLocality.leavesMachine,
+              scope: activeLocality.scope,
+              provider: activeLocality.provider,
+              host: activeLocality.host,
+            }
+          : null,
+      });
+      if (
+        this.instructionsDirty ||
+        (this.instructedFor !== null && this.instructedFor !== abilities)
+      ) {
+        deps.engine.refresh();
+        this.instructionsDirty = false;
+      }
+      this.instructedFor = abilities;
+
+      const toProviderKind = (
+        p: InferenceLocalityView["provider"] | ProviderKind | undefined,
+      ): ProviderKind | undefined => {
+        if (!p || p === "local") return undefined;
+        if (p === "openai-compatible") return "openai";
+        return p;
+      };
+
+      const assertOffMachineStepAllowed = async (
+        target: { provider?: ProviderKind; locality?: ProviderLocality },
+        extraValues: readonly unknown[] = [],
+      ): Promise<void> => {
+        const targetLocality = target.locality ?? activeLocality?.scope ?? "local-gguf";
+        if (targetLocality === "local-gguf" || targetLocality === "local-loopback") return;
+        const targetProvider = target.provider ?? toProviderKind(activeLocality?.provider);
+        if (
+          this.offlineCoordinator &&
+          !this.offlineCoordinator.isProviderLocalityAvailable(targetLocality)
+        ) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason:
+                this.offlineCoordinator.getState().reason ??
+                `Offline reduced mode blocks off-machine inference (${targetLocality}).`,
+              matchedRuleId: "offline-mode",
+            },
+            targetLocality,
+            targetProvider,
+          );
+        }
+        const extraPaths = new Set(turnPaths);
+        const extraUrls = new Set(turnUrls);
+        for (const extraValue of extraValues) {
+          if (extraValue !== undefined) {
+            collectPrivacySignalsFromValue(
+              extraValue,
+              {
+                paths: extraPaths,
+                urls: extraUrls,
+                apps: turnApps,
+                titles: turnTitles,
+                dataKinds: turnDataKinds,
+              },
+              { scanAppsInStrings: true },
+            );
+          }
+        }
+        if (this.exclusionPolicy) {
+          for (const p of extraPaths) {
+            if (this.exclusionPolicy.isExcluded({ path: p })) {
+              throw new DataRoutingPolicyViolationError(
+                {
+                  allowed: false,
+                  mode: "local-only",
+                  reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
+                  matchedRuleId: "exclusion-policy",
+                },
+                targetLocality,
+                targetProvider,
+              );
+            }
+          }
+          for (const u of extraUrls) {
+            if (this.exclusionPolicy.isExcluded({ url: u })) {
+              throw new DataRoutingPolicyViolationError(
+                {
+                  allowed: false,
+                  mode: "local-only",
+                  reason: `Excluded URL cannot be disclosed to off-machine model: ${u}`,
+                  matchedRuleId: "exclusion-policy",
+                },
+                targetLocality,
+                targetProvider,
+              );
+            }
+          }
+          for (const app of turnApps) {
+            if (this.exclusionPolicy.isExcluded({ app })) {
+              throw new DataRoutingPolicyViolationError(
+                {
+                  allowed: false,
+                  mode: "local-only",
+                  reason: `Excluded application cannot be disclosed to off-machine model: ${app}`,
+                  matchedRuleId: "exclusion-policy",
+                },
+                targetLocality,
+                targetProvider,
+              );
+            }
+          }
+          for (const title of turnTitles) {
+            if (this.exclusionPolicy.isExcluded({ title })) {
+              throw new DataRoutingPolicyViolationError(
+                {
+                  allowed: false,
+                  mode: "local-only",
+                  reason: `Excluded window title cannot be disclosed to off-machine model: ${title}`,
+                  matchedRuleId: "exclusion-policy",
+                },
+                targetLocality,
+                targetProvider,
+              );
+            }
+          }
+        }
+        if (this.readOutsideText) turnProvenance.add("outside_tainted");
+        const policy =
+          this.dataRoutingPolicy ?? deps.engine.getModelRouter?.()?.getDataRoutingPolicy();
+        if (policy) {
+          await policy.assertAllowedAsync({
+            paths: [...extraPaths],
+            apps: [...turnApps],
+            urls: [...extraUrls],
+            titles: [...turnTitles],
+            provenance: [...turnProvenance],
+            dataKinds: [...turnDataKinds],
+            targetProvider,
+            targetLocality,
+          });
+        }
+      };
+
+      const turnConsentedTargets = new Set<string>();
+      const ensureOffMachineConsent = async (loc: {
+        provider: string;
+        scope: InferenceScope;
+        host?: string | null;
+        label?: string;
+      }): Promise<void> => {
+        if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
+        const consentKey = offMachineConsentKey(loc);
+        if (message.cloudConsent === true) {
+          this.grantOffMachineConsent(consentKey);
+          turnConsentedTargets.add(consentKey);
+        }
+        if (
+          !this.offMachineConsentedTargets.has(consentKey) &&
+          !turnConsentedTargets.has(consentKey)
+        ) {
+          if (this.turnAway || deps.canPromptOffMachineConsent === false) {
+            throw new Error(
+              `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}).`,
+            );
+          }
+          const decision = await this.askUserDecision({
+            title: "Send prompt to off-machine model?",
+            detail: loc.label ?? `${loc.provider} (${loc.host ?? loc.scope})`,
+            note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
+            sensitive: false,
+            rememberable: true,
+            risk: "high-impact",
+          });
+          if (decision === "deny") {
+            throw new Error(
+              `Off-machine inference denied for ${loc.provider} (${loc.host ?? loc.scope}).`,
+            );
+          }
+          if (decision === "allow-session") {
+            this.grantOffMachineConsent(consentKey);
+          }
+          turnConsentedTargets.add(consentKey);
+        }
+      };
+
+      if (activeLocality?.leavesMachine && !turnDryRun) {
+        await ensureOffMachineConsent(activeLocality);
+        await assertOffMachineStepAllowed({
+          provider: toProviderKind(activeLocality.provider),
+          locality: activeLocality.scope,
+        });
+      }
+      const session = await deps.engine.session(this.instructions(activeLocality), {
+        allowHistoryTransfer: message.allowHistoryTransfer === true,
+      });
       if (signal.aborted) return;
 
       const host = this.toolHost();
@@ -1110,8 +1416,62 @@ export class Brain {
               Object.entries(fitted).filter(([name]) => routedOfferedOverride.includes(name)),
             )
           : fitted;
+      const wrappedSelectedTools: ChatSessionModelFunctions = Object.fromEntries(
+        Object.entries(selectedTools).map(([toolName, def]) => {
+          if (!def || typeof def.handler !== "function") return [toolName, def];
+          const isScreenOrWindowTool =
+            toolName.includes("screen") ||
+            toolName.includes("window") ||
+            toolName.includes("desktop") ||
+            toolName.includes("notice") ||
+            toolName === "see" ||
+            toolName === "open_app";
+          const origHandler = def.handler;
+          return [
+            toolName,
+            {
+              ...def,
+              handler: async (params: unknown) => {
+                for (const k of disclosedKindsForTool(toolName)) turnDataKinds.add(k);
+                collectPrivacySignalsFromValue(params, privacyBuckets, {
+                  scanAppsInStrings: isScreenOrWindowTool,
+                  treatStringsAsTitles: isScreenOrWindowTool,
+                });
+                deps.engine.setActiveTask?.(turnTaskId, {
+                  paths: [...turnPaths],
+                  apps: [...turnApps],
+                  provenance: [...turnProvenance],
+                  dataKinds: [...turnDataKinds],
+                });
+                const result = await origHandler(params as never);
+                collectPrivacySignalsFromValue(result, privacyBuckets, {
+                  scanAppsInStrings: isScreenOrWindowTool,
+                  treatStringsAsTitles: isScreenOrWindowTool,
+                });
+                if (this.readOutsideText) turnProvenance.add("outside_tainted");
+                if (this.turnReadUnsaved) turnDataKinds.add("local-only");
+                deps.engine.setActiveTask?.(turnTaskId, {
+                  paths: [...turnPaths],
+                  apps: [...turnApps],
+                  provenance: [...turnProvenance],
+                  dataKinds: [...turnDataKinds],
+                });
+                if (activeLocality?.leavesMachine && typeof result === "string") {
+                  return scrubTextForCloud(
+                    result,
+                    new Map(),
+                    deps.environment.home,
+                    deps.environment.userName,
+                  );
+                }
+                return result;
+              },
+            },
+          ];
+        }),
+      );
       const functions = hardenFunctionsForGrammar(
-        selectedTools,
+        wrappedSelectedTools,
         loopGuard,
         undefined,
         (entry) =>
@@ -1133,19 +1493,68 @@ export class Brain {
       // instructions again; see the engine.
       await deps.engine.anchor(functions, signal);
       if (signal.aborted) return;
-      const notes = message.event ? null : await this.notesFor(message.text);
+      const notes =
+        message.event || activeLocality?.leavesMachine ? null : await this.notesFor(message.text);
       if (signal.aborted) return;
       // Counted as shown only now that the message carrying them is really being sent.
       for (const key of notes?.keys ?? []) this.notesGiven.add(key);
       this.moodStream.hideToolMarkup = Object.keys(functions).length === 0;
       // Lines from the ship itself, beside the message: the time, and where Captain is.
-      const onScreen = message.event ? "" : (deps.screen?.next() ?? "");
       const aside = [this.clock.next(deps.lab?.now?.()), onScreen].filter(Boolean).join("\n");
       // Last, so that it is the nearest thing to her answer. Not when she is telling
       // of an event, which has its own instructions in it.
       const form = message.event ? "" : `\n\n${formLine(message.spoken, characterOverride)}`;
-      const prompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
+      const rawPrompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${notes?.text ?? ""}${form}`;
+      const prompt = activeLocality?.leavesMachine
+        ? scrubTextForCloud(rawPrompt, new Map(), deps.environment.home, deps.environment.userName)
+        : rawPrompt;
       deps.lab?.onPrompt?.(prompt);
+      const beforeModelStep = async (ctx: BeforeModelStepContext): Promise<BeforeModelStepResult> => {
+        const targetLocality = ctx.locality ?? activeLocality?.scope ?? "local-gguf";
+        const targetProvider =
+          ctx.provider ?? toProviderKind(activeLocality?.provider);
+        if (
+          targetLocality !== "local-gguf" &&
+          targetLocality !== "local-loopback" &&
+          !turnDryRun
+        ) {
+          const sameAsInitialTarget = Boolean(
+            activeLocality?.leavesMachine &&
+              toProviderKind(activeLocality.provider) === targetProvider &&
+              activeLocality.scope === targetLocality &&
+              (ctx.host === undefined || ctx.host === activeLocality.host),
+          );
+          if (!sameAsInitialTarget) {
+            await ensureOffMachineConsent({
+              provider: targetProvider ?? ctx.provider ?? "openai-compatible",
+              scope: targetLocality,
+              host: ctx.host ?? null,
+            });
+          }
+        }
+        await assertOffMachineStepAllowed(
+          { provider: targetProvider, locality: targetLocality },
+          [ctx.systemPrompt, ctx.messages],
+        );
+        if (targetLocality === "local-gguf" || targetLocality === "local-loopback") {
+          return {};
+        }
+        const scrub = (text: string): string =>
+          scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
+        const effectiveSystem = !activeLocality?.leavesMachine
+          ? this.instructions({
+              provider: targetProvider ?? "openai-compatible",
+              scope: targetLocality,
+              host: ctx.host ?? null,
+              leavesMachine: true,
+              label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
+            })
+          : ctx.systemPrompt;
+        return {
+          systemPrompt: scrub(effectiveSystem),
+          scrubText: scrub,
+        };
+      };
       const promptTextTokens = deps.engine.countTokens?.(prompt) ?? null;
       const heldBeforePrompt = deps.engine.meter?.()?.held ?? meterBefore?.held ?? null;
       const promptTokens =
@@ -1196,6 +1605,7 @@ export class Brain {
             ? Math.min(96, deps.config.value.thinkingTokens)
             : deps.config.value.thinkingTokens,
         },
+        ...({ beforeModelStep } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
@@ -1234,7 +1644,11 @@ export class Brain {
         userWentOn: () => this.backlog.some((waiting) => !waiting.event),
         secondLook: async () => {
           try {
-            const answer = await session.decide(CLAIM_CHECK, { functions, signal });
+            const answer = await session.decide(CLAIM_CHECK, {
+              functions,
+              signal,
+              ...({ beforeModelStep } as Record<string, unknown>),
+            });
             deps.lab?.onClaimCheck?.(answer.claimed.value, this.replyText);
             return answer.claimed.value;
           } catch (error) {
@@ -1342,8 +1756,30 @@ export class Brain {
       const brainLabel = needsTurnStats
         ? ((await deps.engine.brainInfo?.())?.label ?? "unknown")
         : "";
-      const traceProvider: ProviderKind = routeInfo?.binding?.provider ?? "local-llama";
-      const traceModelId = routeInfo?.binding?.modelId ?? brainLabel;
+      const effectiveRouteBinding =
+        routeInfo?.binding &&
+        !(
+          activeLocality?.provider === "openai-compatible" &&
+          routeInfo.binding.provider === "local-llama"
+        )
+          ? routeInfo.binding
+          : null;
+      const traceProvider: ProviderKind =
+        effectiveRouteBinding?.provider ?? toProviderKind(activeLocality?.provider) ?? "local-llama";
+      const traceModelId =
+        effectiveRouteBinding?.modelId ??
+        (activeLocality?.provider === "openai-compatible" &&
+        deps.config.value.inference.model.trim()
+          ? deps.config.value.inference.model.trim()
+          : brainLabel);
+      const traceLocality: ProviderLocality = activeLocality?.scope ?? "local-gguf";
+      const auditDataKinds = new Set<string>(["prompt", ...turnDataKinds]);
+      if (!activeLocality?.leavesMachine) auditDataKinds.add("memory");
+      for (const record of this.turnTools) {
+        for (const k of disclosedKindsForTool(record.tool)) {
+          auditDataKinds.add(k);
+        }
+      }
       const meteredRead =
         meterAfter && meterBefore ? Math.max(0, meterAfter.input - meterBefore.input) : null;
       const meteredWritten =
@@ -1367,9 +1803,9 @@ export class Brain {
           kind: "model_call",
           provider: traceProvider,
           modelId: traceModelId,
-          ...(routeInfo?.binding ? {} : { locality: "local-gguf" }),
+          locality: traceLocality,
           seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}`,
-          disclosedDataKinds: this.turnTools.map((record) => record.tool),
+          disclosedDataKinds: [...auditDataKinds],
           disclosedTargets: [`${traceProvider}:${traceModelId}`],
           inputTokens: auditInputTokens,
           outputTokens: auditOutputTokens,
@@ -1518,6 +1954,9 @@ export class Brain {
    */
   private async makeRoom(): Promise<void> {
     const { engine } = this.deps;
+    const activeLocality =
+      engine.effectiveLocality?.(this.activeTaskId) ?? engine.inferenceLocality?.();
+    if (activeLocality?.leavesMachine) return;
     const meter = engine.meter();
     if (!meter || this.makingRoom || this.disposed) return;
     const history = engine.getHistory();
@@ -1695,6 +2134,7 @@ export class Brain {
           : {}),
         machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
         taskId: this.activeTaskId,
+        principal: this.principal,
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(mcp
           ? {
@@ -1728,6 +2168,11 @@ export class Brain {
                 reason: req.reason,
                 workspace: req.workspace ?? deps.environment.workspace,
               });
+            },
+            snapshotAfterChange: (snapshotId) => {
+              const undoMgr = this.snapshotUndo;
+              if (!undoMgr) return Promise.resolve();
+              return undoMgr.recordPostChange(snapshotId).then(() => undefined);
             },
           }
         : {}),
@@ -1847,22 +2292,22 @@ export class Brain {
     this.knownAddresses.add(Brain.addressKey(url.replace(/[.,;:!?]+$/, "")));
   }
 
-  /** Puts one question in front of the user and waits for the answer. */
-  private askUser(
+  /** Puts one question in front of the user and waits for the full decision. */
+  private askUserDecision(
     request: RequestSummary & {
       sensitive: boolean;
       rememberable: boolean;
       risk?: PermissionRiskLevel;
       actionPreview?: ActionPreview;
     },
-  ): Promise<boolean> {
+  ): Promise<PermissionDecision> {
     const canRemember = request.rememberable && !request.sensitive;
     const key = `${request.title}\u0000${request.detail}`;
-    if (canRemember && this.allowedForChat.has(key)) return Promise.resolve(true);
+    if (canRemember && this.allowedForChat.has(key)) return Promise.resolve("allow-session");
     const signal = this.abort?.signal;
-    if (!signal || signal.aborted) return Promise.resolve(false);
+    if (!signal || signal.aborted) return Promise.resolve("deny");
 
-    return new Promise<boolean>((resolve) => {
+    return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
       const answer = (decision: PermissionDecision): void => {
         if (!this.pendingPermissions.delete(id)) return;
@@ -1872,7 +2317,7 @@ export class Brain {
         // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
         this.deps.emit({ type: "permission-resolved", id, allowed });
         if (decision === "allow-session" && canRemember) this.allowedForChat.add(key);
-        resolve(allowed);
+        resolve(allowed ? decision : "deny");
       };
       const onAbort = (): void => answer("deny");
       this.pendingPermissions.set(id, answer);
@@ -1894,6 +2339,19 @@ export class Brain {
         request: permissionReq,
       });
     });
+  }
+
+  /** Puts one question in front of the user and waits for the answer. */
+  private async askUser(
+    request: RequestSummary & {
+      sensitive: boolean;
+      rememberable: boolean;
+      risk?: PermissionRiskLevel;
+      actionPreview?: ActionPreview;
+    },
+  ): Promise<boolean> {
+    const decision = await this.askUserDecision(request);
+    return decision === "allow" || decision === "allow-session";
   }
 
   private async loadHistory(): Promise<ChatHistoryItem[]> {

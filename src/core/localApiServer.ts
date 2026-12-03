@@ -983,7 +983,11 @@ export function registerEcosystemSubsystem(
           dataDir: ctx.dataDir,
           memory: ctx.memory,
           exclusionPolicy: deps.exclusionPolicy,
-          policyContext: { workspace: ctx.workspaceDir },
+          policyContext: {
+            workspace: ctx.workspaceDir,
+            home: daemon.getEnvironment()?.home,
+            privateDirs: [ctx.dataDir],
+          },
           ...deps.mcpServerOptions,
           ...(mcpTransport === "http" ? { bearerToken: mcpToken } : {}),
         });
@@ -1003,7 +1007,11 @@ export function registerEcosystemSubsystem(
           a2aPolicy: deps.a2aPolicy,
           a2aTransport: deps.a2aTransport,
           eventBus,
-          policyContext: { workspace: ctx.workspaceDir },
+          policyContext: {
+            workspace: ctx.workspaceDir,
+            home: daemon.getEnvironment()?.home,
+            privateDirs: [ctx.dataDir],
+          },
         });
         await localApiServer.start();
       }

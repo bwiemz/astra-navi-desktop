@@ -3,11 +3,17 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
-import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
+import {
+  decodeFileUriInput,
+  globOverlapsStartupPersistence,
+  isStartupPersistencePath,
+  safePercentDecode,
+} from "./riskRules.ts";
 
 export interface CapabilityGrant {
   grantId: string;
   taskId: string;
+  principal?: string;
   tools: string[];
   pathGlobs?: string[];
   mcpTools?: string[];
@@ -27,6 +33,8 @@ export interface CapabilityGrant {
 
 export interface IssueCapabilityGrantInput {
   taskId: string;
+  /** Authenticated client identity bound to this grant (e.g. `ipc:uid:1000`, `mcp:subject`). */
+  principal?: string;
   tools: readonly string[];
   pathGlobs?: readonly string[];
   mcpTools?: readonly string[];
@@ -45,6 +53,9 @@ export interface IssueCapabilityGrantInput {
 
 export interface CapabilityGrantQuery {
   taskId: string;
+  principal?: string;
+  /** When true, rejects grants that lack a bound `principal` as well as mismatched ones. */
+  requirePrincipalMatch?: boolean;
   toolName: string;
   paths?: readonly string[];
   /** True when the tool accepts filesystem paths and every path must be bound by `pathGlobs`. */
@@ -61,7 +72,43 @@ export interface CapabilityGrantStoreOptions {
 }
 
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
+export const MAX_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_INVOCATIONS = 50;
+export const MAX_GRANT_INVOCATIONS = 500;
+
+export const PATH_BEARING_GRANT_TOOLS: ReadonlySet<string> = new Set([
+  "read_file",
+  "write_file",
+  "find_files",
+  "run_command",
+  "start_mission",
+  "remote",
+]);
+
+const READ_ONLY_GRANT_TOOLS: ReadonlySet<string> = new Set([
+  "read_file",
+  "web_search",
+  "read_web_page",
+  "recall",
+  "find_apps",
+  "ship_status",
+  "calculate",
+  "weather",
+  "find_files",
+  "look_at_screen",
+  "self_check",
+  "listen_to_pc",
+  "notifications",
+  "memory_read",
+  "memory_search",
+  "memory_get",
+  "episodic_search",
+  "files_read",
+]);
+
+function isWriteCapableGrantTool(toolName: string): boolean {
+  return !READ_ONLY_GRANT_TOOLS.has(toolName.trim());
+}
 
 function expandHomePath(raw: string, home: string): string {
   let norm = raw.replace(/\\/g, "/").replace(/^\/+(?=~(?:\/|$))/, "");
@@ -480,14 +527,155 @@ export function matchNormalizedGlob(
   return compiled.test(target);
 }
 
+function isPureWildcardSegment(segment: string): boolean {
+  return segment.length > 0 && /^[*?]+$/.test(segment);
+}
+
+function isBlanketLeafWildcardSegment(segment: string): boolean {
+  if (isPureWildcardSegment(segment) || /^[*?]*(?:\.[*?]+)+$/.test(segment)) {
+    return true;
+  }
+  if (/^\{[^{}]+\}$/.test(segment)) {
+    const inner = segment
+      .slice(1, -1)
+      .split(",")
+      .map((s) => s.trim());
+    return (
+      inner.length > 0 &&
+      inner.some((alt) => isPureWildcardSegment(alt) || /^[*?]*(?:\.[*?]+)+$/.test(alt))
+    );
+  }
+  return false;
+}
+
+function areAllBlanketWildcardSegments(segments: readonly string[]): boolean {
+  return segments.every((segment) => isBlanketLeafWildcardSegment(segment));
+}
+
+function collapseGlobWildcardSegments(pattern: string): string {
+  const decoded = decodeFileUriInput(safePercentDecode(pattern)).trim().replace(/\\/g, "/");
+  if (!decoded) return "";
+  if (
+    decoded === "*" ||
+    decoded === "**" ||
+    decoded === "*.*" ||
+    decoded === "mcp:*" ||
+    decoded === "plugin:*"
+  ) {
+    return decoded;
+  }
+  let prefix = "";
+  let rest = decoded;
+  const driveMatch = /^([a-zA-Z]:)(.*)$/.exec(rest);
+  if (driveMatch) {
+    prefix = driveMatch[1] ?? "";
+    rest = driveMatch[2] ?? "";
+    if (!rest) return prefix;
+  } else if (rest.startsWith("~/")) {
+    prefix = "~";
+    rest = rest.slice(1);
+  } else if (rest === "~") {
+    return "~";
+  }
+  const hasLeadingSlash = rest.startsWith("/");
+  const rawParts = rest.split("/").filter((part) => part.length > 0 && part !== ".");
+  const collapsed: string[] = [];
+  for (const rawPart of rawParts) {
+    if (
+      rawPart === ".." &&
+      collapsed.length > 0 &&
+      collapsed[collapsed.length - 1] !== ".." &&
+      !/[*?[\]{}]/.test(collapsed[collapsed.length - 1] ?? "")
+    ) {
+      collapsed.pop();
+      continue;
+    }
+    const part = /^\*{2,}$/.test(rawPart) ? "**" : rawPart;
+    const prev = collapsed[collapsed.length - 1];
+    if (isPureWildcardSegment(part) && prev !== undefined && isPureWildcardSegment(prev)) {
+      collapsed[collapsed.length - 1] = "**";
+      continue;
+    }
+    collapsed.push(part);
+  }
+  const joined = collapsed.join("/");
+  if (prefix === "~") {
+    return joined ? `~/${joined}` : "~";
+  }
+  if (prefix) {
+    return hasLeadingSlash ? `${prefix}/${joined}` : `${prefix}${joined}`;
+  }
+  return hasLeadingSlash ? `/${joined}` : joined;
+}
+
+function isBlanketWildcardPattern(pattern: string): boolean {
+  const collapsed = collapseGlobWildcardSegments(pattern);
+  if (!collapsed) return false;
+  if (
+    collapsed === "*.*" ||
+    collapsed === "mcp:*" ||
+    collapsed === "plugin:*" ||
+    collapsed === "/" ||
+    collapsed === "~"
+  ) {
+    return true;
+  }
+  let rest = collapsed;
+  if (/^[a-zA-Z]:/.test(rest)) {
+    rest = rest.slice(2);
+    if (!rest || rest === "/") return true;
+  } else if (rest.startsWith("~/")) {
+    rest = rest.slice(2);
+  }
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length === 0 || areAllBlanketWildcardSegments(parts)) {
+    return true;
+  }
+  const first = parts[0]?.toLowerCase();
+  if (
+    (collapsed.startsWith("/") || /^[a-zA-Z]:\//.test(collapsed)) &&
+    (first === "users" || first === "home") &&
+    areAllBlanketWildcardSegments(parts.slice(1))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, home?: string): boolean {
+  if (isBlanketWildcardPattern(rawGlob) || isBlanketWildcardPattern(normalizedGlob)) return true;
+  const collapsedNorm = collapseGlobWildcardSegments(normalizedGlob);
+  const homeNorm = (home ? canonicalizeAbsPathSync(home) : canonicalizeAbsPathSync(homedir())).replace(
+    /\/+$/,
+    "",
+  );
+  if (homeNorm) {
+    if (collapsedNorm === homeNorm) return true;
+    const prefix = `${homeNorm}/`;
+    const cmpCollapsed = process.platform === "win32" ? collapsedNorm.toLowerCase() : collapsedNorm;
+    const cmpPrefix = process.platform === "win32" ? prefix.toLowerCase() : prefix;
+    if (cmpCollapsed.startsWith(cmpPrefix)) {
+      const tailParts = collapsedNorm.slice(prefix.length).split("/").filter(Boolean);
+      if (areAllBlanketWildcardSegments(tailParts)) return true;
+    }
+  }
+  return false;
+}
+
 function matchToolScope(grantTools: readonly string[], toolName: string): boolean {
   for (const raw of grantTools) {
     const pattern = raw.trim();
     if (!pattern) continue;
-    if (pattern === toolName || pattern === "*") return true;
+    if (pattern === "*" || pattern === "*.*" || pattern === "plugin:*") continue;
+    if (pattern === toolName) return true;
     if (pattern === "mcp:*" && toolName.startsWith("mcp:")) return true;
-    if (pattern === "plugin:*" && toolName.startsWith("plugin:")) return true;
-    if (pattern.endsWith(".*") && toolName.startsWith(pattern.slice(0, -1))) return true;
+    if (
+      pattern.endsWith(".*") &&
+      pattern.length > 2 &&
+      toolName.startsWith(pattern.slice(0, -1))
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -498,11 +686,12 @@ function matchMcpScope(mcpPatterns: readonly string[], toolName: string): boolea
   for (const raw of mcpPatterns) {
     const pattern = raw.trim();
     if (!pattern) continue;
-    if (pattern === toolName || pattern === bare || pattern === "*" || pattern === "mcp:*") {
+    if (pattern === "*" || pattern === "*.*" || pattern === "mcp:*") continue;
+    if (pattern === toolName || pattern === bare) {
       return true;
     }
     const normalizedPattern = pattern.startsWith("mcp:") ? pattern.slice("mcp:".length) : pattern;
-    if (normalizedPattern.endsWith(".*")) {
+    if (normalizedPattern.endsWith(".*") && normalizedPattern.length > 2) {
       const serverPrefix = normalizedPattern.slice(0, -1); // includes trailing "."
       if (bare.startsWith(serverPrefix)) return true;
     }
@@ -540,36 +729,140 @@ export class CapabilityGrantStore {
     if (!taskId) {
       throw new Error("CapabilityGrant requires a non-empty taskId.");
     }
+    let principal: string | undefined;
+    if (input.principal !== undefined) {
+      principal = input.principal.trim();
+      if (!principal) {
+        throw new Error("CapabilityGrant principal cannot be empty when specified.");
+      }
+    }
     const tools = [...new Set(input.tools.map((t) => t.trim()).filter(Boolean))];
     if (tools.length === 0) {
       throw new Error("CapabilityGrant requires at least one tool.");
     }
+    const mcpTools = input.mcpTools?.map((m) => m.trim()).filter(Boolean);
+    if (mcpTools) {
+      for (const m of mcpTools) {
+        if (m === "*" || m === "*.*" || m === "mcp:*") {
+          throw new Error(`CapabilityGrant rejects wildcard mcpTools pattern "${m}".`);
+        }
+      }
+    }
+    for (const tool of tools) {
+      if (tool === "*" || tool === "*.*" || tool === "plugin:*") {
+        throw new Error(`CapabilityGrant rejects wildcard tool scope "${tool}".`);
+      }
+      if (tool === "mcp:*" && (!mcpTools || mcpTools.length === 0)) {
+        throw new Error(
+          'CapabilityGrant rejects unconstrained "mcp:*" without an explicit mcpTools allowlist.',
+        );
+      }
+      if (tool.includes("*") && tool !== "mcp:*" && (!tool.endsWith(".*") || tool.length <= 2)) {
+        throw new Error(`CapabilityGrant rejects wildcard tool pattern "${tool}".`);
+      }
+    }
 
     const createdAt = this.nowFn();
-    const expiresAt =
-      typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt)
-        ? input.expiresAt
-        : createdAt +
-          (typeof input.ttlMs === "number" && Number.isFinite(input.ttlMs)
-            ? input.ttlMs
-            : DEFAULT_TTL_MS);
+    let expiresAt: number;
+    if (input.expiresAt !== undefined) {
+      if (typeof input.expiresAt !== "number" || !Number.isFinite(input.expiresAt)) {
+        throw new Error("CapabilityGrant expiresAt must be a finite number.");
+      }
+      const delta = input.expiresAt - createdAt;
+      if (delta <= 0 || delta > MAX_GRANT_TTL_MS) {
+        throw new Error(
+          `CapabilityGrant expiresAt must be between 1ms and ${MAX_GRANT_TTL_MS}ms from creation.`,
+        );
+      }
+      expiresAt = input.expiresAt;
+    } else if (input.ttlMs !== undefined) {
+      if (typeof input.ttlMs !== "number" || !Number.isFinite(input.ttlMs)) {
+        throw new Error("CapabilityGrant ttlMs must be a finite number.");
+      }
+      if (input.ttlMs <= 0 || input.ttlMs > MAX_GRANT_TTL_MS) {
+        throw new Error(
+          `CapabilityGrant ttlMs must be > 0 and <= ${MAX_GRANT_TTL_MS}ms.`,
+        );
+      }
+      expiresAt = createdAt + input.ttlMs;
+    } else {
+      expiresAt = createdAt + DEFAULT_TTL_MS;
+    }
 
-    const maxInvocations =
-      typeof input.maxInvocations === "number" && Number.isFinite(input.maxInvocations)
-        ? Math.max(0, Math.floor(input.maxInvocations))
-        : DEFAULT_MAX_INVOCATIONS;
+    let maxInvocations: number;
+    if (input.maxInvocations !== undefined) {
+      if (typeof input.maxInvocations !== "number" || !Number.isFinite(input.maxInvocations)) {
+        throw new Error("CapabilityGrant maxInvocations must be a finite number.");
+      }
+      const floored = Math.floor(input.maxInvocations);
+      if (floored < 1 || floored > MAX_GRANT_INVOCATIONS) {
+        throw new Error(
+          `CapabilityGrant maxInvocations must be between 1 and ${MAX_GRANT_INVOCATIONS}.`,
+        );
+      }
+      maxInvocations = floored;
+    } else {
+      maxInvocations = DEFAULT_MAX_INVOCATIONS;
+    }
 
     const home = input.home ?? this.defaultHome;
-    const pathGlobs = input.pathGlobs
-      ?.map((g) => g.trim())
-      .filter(Boolean)
-      .map((g) => normalizeGlobPattern(g, { home, workspace: input.workspace }));
-
-    const mcpTools = input.mcpTools?.map((m) => m.trim()).filter(Boolean);
+    const rawGlobs = input.pathGlobs?.map((g) => g.trim()).filter(Boolean);
+    if (tools.some((t) => PATH_BEARING_GRANT_TOOLS.has(t))) {
+      if (!rawGlobs || rawGlobs.length === 0) {
+        throw new Error(
+          "CapabilityGrant requires non-empty pathGlobs for path-bearing tools.",
+        );
+      }
+    }
+    const hasWriteTool = tools.some(isWriteCapableGrantTool);
+    if (hasWriteTool && rawGlobs) {
+      for (const rawGlob of rawGlobs) {
+        if (
+          isStartupPersistencePath(rawGlob) ||
+          globOverlapsStartupPersistence(rawGlob, { home, workspace: input.workspace })
+        ) {
+          throw new Error(
+            "CapabilityGrant cannot authorize write access targeting startup or autostart folders.",
+          );
+        }
+      }
+    }
+    if (rawGlobs) {
+      for (const rawGlob of rawGlobs) {
+        if (isBlanketWildcardPattern(rawGlob)) {
+          throw new Error(`CapabilityGrant rejects blanket wildcard pathGlob "${rawGlob}".`);
+        }
+      }
+    }
+    const pathGlobs = rawGlobs?.map((g) =>
+      normalizeGlobPattern(g, { home, workspace: input.workspace }),
+    );
+    if (hasWriteTool && pathGlobs) {
+      for (const normGlob of pathGlobs) {
+        if (
+          isStartupPersistencePath(normGlob) ||
+          globOverlapsStartupPersistence(normGlob, { home, workspace: input.workspace })
+        ) {
+          throw new Error(
+            "CapabilityGrant cannot authorize write access targeting startup or autostart folders.",
+          );
+        }
+      }
+    }
+    if (rawGlobs && pathGlobs) {
+      for (let idx = 0; idx < pathGlobs.length; idx += 1) {
+        const normGlob = pathGlobs[idx] ?? "";
+        const rawGlob = rawGlobs[idx] ?? normGlob;
+        if (isBlanketNormalizedPathGlob(rawGlob, normGlob, home)) {
+          throw new Error(`CapabilityGrant rejects blanket wildcard pathGlob "${rawGlob}".`);
+        }
+      }
+    }
 
     const grant: CapabilityGrant = {
       grantId: `grant-${randomUUID()}`,
       taskId,
+      ...(principal ? { principal } : {}),
       tools,
       ...(pathGlobs && pathGlobs.length > 0 ? { pathGlobs } : {}),
       ...(mcpTools && mcpTools.length > 0 ? { mcpTools } : {}),
@@ -602,9 +895,31 @@ export class CapabilityGrantStore {
     const taskId = query.taskId.trim();
     if (!taskId) return null;
     const home = query.home ?? this.defaultHome;
+    if (isWriteCapableGrantTool(query.toolName) && query.paths && query.paths.length > 0) {
+      const touchesStartup = (target: string): boolean => {
+        if (isStartupPersistencePath(target)) return true;
+        const canonicalTarget = canonicalizeGrantPathSync(target, {
+          home,
+          workspace: query.workspace,
+        });
+        return isStartupPersistencePath(canonicalTarget);
+      };
+      for (const raw of query.paths) {
+        if (touchesStartup(raw)) return null;
+        for (const chainTarget of extractCompositePathChainTargets(raw)) {
+          if (touchesStartup(chainTarget)) return null;
+        }
+      }
+    }
 
+    const queryPrincipal = query.principal?.trim() || undefined;
     for (const grant of this.grants.values()) {
       if (grant.taskId !== taskId) continue;
+      if (grant.principal) {
+        if (!queryPrincipal || grant.principal !== queryPrincipal) continue;
+      } else if (query.requirePrincipalMatch) {
+        continue;
+      }
       if (!this.isGrantActive(grant, now)) continue;
       if (query.readOutsideText === true && grant.allowUnderReadOutsideText !== true) continue;
       if (!matchToolScope(grant.tools, query.toolName)) continue;
@@ -614,6 +929,9 @@ export class CapabilityGrantStore {
       }
 
       const pathGlobs = grant.pathGlobs;
+      if (PATH_BEARING_GRANT_TOOLS.has(query.toolName) && (!pathGlobs || pathGlobs.length === 0)) {
+        continue;
+      }
       if (pathGlobs && pathGlobs.length > 0) {
         const rawPaths = query.paths ?? [];
         if (query.requiresPathMatch && rawPaths.length === 0) continue;
@@ -660,19 +978,25 @@ export class CapabilityGrantStore {
     return true;
   }
 
-  revokeGrant(grantId: string): boolean {
+  revokeGrant(grantId: string, principal?: string): boolean {
     const grant = this.grants.get(grantId);
     if (!grant || grant.revoked) return false;
+    if (principal !== undefined && grant.principal && grant.principal !== principal.trim()) {
+      return false;
+    }
     grant.revoked = true;
     return true;
   }
 
-  revokeTask(taskId: string): number {
+  revokeTask(taskId: string, principal?: string): number {
     const target = taskId.trim();
     if (!target) return 0;
     let count = 0;
     for (const grant of this.grants.values()) {
       if (grant.taskId === target && !grant.revoked) {
+        if (principal !== undefined && grant.principal && grant.principal !== principal.trim()) {
+          continue;
+        }
         grant.revoked = true;
         count += 1;
       }

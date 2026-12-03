@@ -4,6 +4,7 @@ import { EARLIER_MARK } from "./compaction.ts";
 import { SCREEN_MARK } from "./watch.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import { LANGUAGES, type LanguageCode } from "./languages.ts";
+import { sanitizePersonaText } from "./personaCard.ts";
 
 /** Marks a message that was spoken aloud rather than typed. */
 export const VOICE_MARK = "[voice]";
@@ -294,6 +295,13 @@ export function buildSystemPrompt(
   daysTogether = 1,
   has: Abilities = EVERY_ABILITY,
   characterOverride?: CharacterPersonaOverride,
+  inferenceLocality?: {
+    provider?: string;
+    scope?: string;
+    host?: string | null;
+    leavesMachine?: boolean;
+    label?: string;
+  },
 ): string {
   const today = new Date().toLocaleDateString("en-CA");
   const tongue = LANGUAGES[language];
@@ -324,9 +332,26 @@ export function buildSystemPrompt(
     parts.filter((part): part is string => part !== false).join("\n");
   const screenOwner =
     !isDefaultAddress && customAddress.trim().length > 0 ? userLabel : env.userName;
-  const identityIntro = characterOverride?.displayName
-    ? `You are ${displayName}, a desktop companion living on ${screenOwner}'s screen.${characterOverride.greetingStyle ? ` Your greeting style is ${characterOverride.greetingStyle}.` : ""}`
-    : `You are Astra Navi (short name "Astra"), a local AI navigator who lives in a small window on ${env.userName}'s screen. You chat with them and do things on their PC with your tools.\n\nYou run locally on an open AI model on this computer under Astra Navi Desktop, keeping ${userPossessive} files, memory, and screen private on their own hardware.`;
+  const offMachine = inferenceLocality?.leavesMachine === true;
+  const offMachineLine = offMachine
+    ? (() => {
+        const provider =
+          sanitizePersonaText(inferenceLocality?.provider ?? "remote", 40) || "remote";
+        const target =
+          sanitizePersonaText(
+            inferenceLocality?.host ?? inferenceLocality?.scope ?? "off-machine",
+            80,
+          ) || "off-machine";
+        return `You are running via an opt-in off-machine model (${provider} on ${target}); prompts and tool results sent for this turn leave this computer, while saved personal memories stay excluded on this machine.`;
+      })()
+    : "";
+  const identityIntro = offMachine
+    ? characterOverride?.displayName
+      ? `You are ${displayName}, a desktop companion living on ${screenOwner}'s screen.${characterOverride.greetingStyle ? ` Your greeting style is ${characterOverride.greetingStyle}.` : ""}\n\n${offMachineLine}`
+      : `You are Astra Navi (short name "Astra"), a desktop AI navigator in a small window on ${env.userName}'s screen. You chat with them and help on their PC with your tools.\n\n${offMachineLine}`
+    : characterOverride?.displayName
+      ? `You are ${displayName}, a desktop companion living on ${screenOwner}'s screen.${characterOverride.greetingStyle ? ` Your greeting style is ${characterOverride.greetingStyle}.` : ""}`
+      : `You are Astra Navi (short name "Astra"), a local AI navigator who lives in a small window on ${env.userName}'s screen. You chat with them and do things on their PC with your tools.\n\nYou run locally on an open AI model on this computer under Astra Navi Desktop, keeping ${userPossessive} files, memory, and screen private on their own hardware.`;
   const extraTraits =
     characterOverride?.traits && characterOverride.traits.length > 0
       ? `\n${characterOverride.traits.map((t) => `- ${t}`).join("\n")}`

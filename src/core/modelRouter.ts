@@ -11,9 +11,17 @@ import {
   DataRoutingPolicyViolationError,
   type DataRoutingDecision,
 } from "./dataRoutingPolicy.ts";
+import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import type { ChatSessionLike, ChatSessionPromptOptions, OpenAiServerPreset } from "./openaiBackend.ts";
+import {
+  classifyInferenceEndpoint,
+  type BeforeModelStepHook,
+  type ChatSessionLike,
+  type ChatSessionPromptOptions,
+  type OpenAiServerPreset,
+} from "./openaiBackend.ts";
 import { listCloudModels } from "./providers/catalog.ts";
 import { MlxAdapter } from "./providers/mlx.ts";
 import { OpenAiAdapter } from "./providers/openai.ts";
@@ -65,21 +73,45 @@ export interface ModelRouterOptions {
   cascadeConfig?: CascadeConfig;
   escalationTarget?: { provider: ProviderKind; modelId: string };
   userAddress?: () => string;
+  fetchImpl?: typeof fetch;
+}
+
+export function stripMemoriesForCloud(systemPrompt: string): string {
+  return systemPrompt.replace(
+    /<memories>[\s\S]*?<\/memories>/gi,
+    "<memories>\n(excluded — off-machine model)\n</memories>",
+  );
+}
+
+export function stripNotesForCloud(promptText: string): string {
+  return promptText.replace(
+    /\n*\[your notes\](?:\s*\(from your own memory;[^)]*\))?[\s\S]*?(?=\n+\[form\]|$)/gi,
+    "",
+  );
 }
 
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
-  private readonly escalateSessionFactory?: () => {
+  private readonly escalateSessionFactory?: (input: {
+    text: string;
+    primaryReply: string;
+    toolResults: readonly { tool: string; result: string }[];
+  }) => Promise<{
     session: ChatSessionLike;
     targetLabel: string;
-  } | null;
+    leavesMachine: boolean;
+  } | null>;
   private readonly cascadeConfig: CascadeConfig;
   private readonly userAddress?: () => string;
 
   constructor(
     primary: ChatSessionLike,
     cascadeConfig: CascadeConfig,
-    escalateSessionFactory?: () => { session: ChatSessionLike; targetLabel: string } | null,
+    escalateSessionFactory?: (input: {
+      text: string;
+      primaryReply: string;
+      toolResults: readonly { tool: string; result: string }[];
+    }) => Promise<{ session: ChatSessionLike; targetLabel: string; leavesMachine: boolean } | null>,
     userAddress?: () => string,
   ) {
     this.primary = primary;
@@ -130,21 +162,33 @@ class CascadeAwareSession implements ChatSessionLike {
       return primaryReply;
     }
 
-    const target = this.escalateSessionFactory();
+    const target = await this.escalateSessionFactory({ text, primaryReply, toolResults });
     if (!target) {
       return primaryReply;
     }
 
     try {
-      target.session.setChatHistory(history.slice(0, -1));
-      const stitchedPrompt = buildStitchPrompt(
-        text,
+      if (!target.leavesMachine) {
+        target.session.setChatHistory(history.slice(0, -1));
+      }
+      const safeText = target.leavesMachine ? stripNotesForCloud(text) : text;
+      const rawStitchedPrompt = buildStitchPrompt(
+        safeText,
         primaryReply,
         toolResults,
         this.userAddress?.(),
       );
+      const stitchedPrompt = target.leavesMachine
+        ? scrubTextForCloud(rawStitchedPrompt)
+        : rawStitchedPrompt;
       const escalatedReply = await target.session.prompt(stitchedPrompt, options);
-      this.primary.setChatHistory(target.session.getChatHistory());
+      if (!target.leavesMachine) {
+        this.primary.setChatHistory(target.session.getChatHistory());
+      } else {
+        const systemItems = history.filter((item) => item.type === "system");
+        const escalatedTurns = target.session.getChatHistory().filter((item) => item.type !== "system");
+        this.primary.setChatHistory([...systemItems, ...history.slice(0, -1).filter((item) => item.type !== "system"), ...escalatedTurns]);
+      }
       return escalatedReply || primaryReply;
     } finally {
       target.session.dispose();
@@ -153,7 +197,11 @@ class CascadeAwareSession implements ChatSessionLike {
 
   decide(
     options: unknown,
-    extra?: { functions?: ChatSessionPromptOptions["functions"]; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionPromptOptions["functions"];
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ) {
     return this.primary.decide(options, extra);
   }
@@ -172,6 +220,7 @@ export class ModelRouter {
   private cascadeConfig: CascadeConfig;
   private escalationTarget?: { provider: ProviderKind; modelId: string };
   private readonly userAddress?: () => string;
+  private readonly fetchImpl?: typeof fetch;
 
   constructor(options: ModelRouterOptions = {}) {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
@@ -179,6 +228,7 @@ export class ModelRouter {
     this.cascadeConfig = options.cascadeConfig ?? { ...DEFAULT_CASCADE_CONFIG };
     this.escalationTarget = options.escalationTarget;
     this.userAddress = options.userAddress;
+    this.fetchImpl = options.fetchImpl;
 
     for (const adapter of options.providers ?? []) {
       this.providers.set(adapter.id, adapter);
@@ -195,6 +245,16 @@ export class ModelRouter {
         this.scopedAdapters.delete(key);
       }
     }
+  }
+
+  unregisterProvider(kind: ProviderKind): boolean {
+    const removed = this.providers.delete(kind);
+    for (const key of this.scopedAdapters.keys()) {
+      if (key.startsWith(`${kind}:`)) {
+        this.scopedAdapters.delete(key);
+      }
+    }
+    return removed;
   }
 
   private resolveScopedAdapter(registered: ProviderAdapter, binding: ModelBinding): ProviderAdapter {
@@ -283,6 +343,29 @@ export class ModelRouter {
     return this.bindings.delete(taskId);
   }
 
+  getDirectBinding(taskId = "default"): ModelBinding | undefined {
+    const key = taskId.trim() || "default";
+    const direct = this.bindings.get(key);
+    return direct ? { ...direct } : undefined;
+  }
+
+  getExplicitBinding(taskId = "default"): ModelBinding | undefined {
+    const key = taskId.trim() || "default";
+    const direct = this.bindings.get(key);
+    if (direct) return { ...direct };
+    const def = this.bindings.get("default");
+    return def ? { ...def, taskId: key } : undefined;
+  }
+
+  restoreDirectBinding(taskId: string, previous: ModelBinding | undefined): void {
+    const key = taskId.trim() || "default";
+    if (previous) {
+      this.bindings.set(key, { ...previous });
+    } else {
+      this.bindings.delete(key);
+    }
+  }
+
   getBinding(taskId = "default"): ModelBinding {
     const direct = this.bindings.get(taskId);
     if (direct) return { ...direct };
@@ -323,10 +406,34 @@ export class ModelRouter {
     return undefined;
   }
 
+  private resolveExplicitLoopbackOpenAi(binding: ModelBinding): ProviderAdapter | undefined {
+    if (binding.provider !== "openai") return undefined;
+    const targetBase = binding.baseUrl?.trim();
+    if (!targetBase) return undefined;
+    const checked = classifyInferenceEndpoint(targetBase);
+    if (!checked.ok || checked.leavesMachine || checked.scope !== "local-loopback") {
+      return undefined;
+    }
+    const cacheKey = `openai-loopback:${targetBase}:${binding.preset ?? "custom"}:${binding.modelId}`;
+    const existing = this.scopedAdapters.get(cacheKey);
+    if (existing) return existing;
+    const created = new OpenAiAdapter({
+      baseUrl: targetBase,
+      model: binding.modelId,
+      apiKey: "",
+      preset: binding.preset ?? "custom",
+      fetchImpl: this.fetchImpl,
+    });
+    this.scopedAdapters.set(cacheKey, created);
+    return created;
+  }
+
   resolveForTask(taskId = "default", context: TaskRoutingContext = {}): ResolvedTaskRoute {
     const binding = this.getBinding(taskId);
     const registered = this.providers.get(binding.provider);
-    const preferred = registered ? this.resolveScopedAdapter(registered, binding) : undefined;
+    const preferred = registered
+      ? this.resolveScopedAdapter(registered, binding)
+      : this.resolveExplicitLoopbackOpenAi(binding);
     if (!preferred) {
       const localFallback = this.pickLocalFallbackAdapter();
       if (!localFallback || context.strictPinned) {
@@ -520,11 +627,25 @@ export class ModelRouter {
     const wrapped = new CascadeAwareSession(
       primary,
       this.cascadeConfig,
-      () => {
+      async (escalationInput) => {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
-        const decision = this.dataRoutingPolicy.evaluate({
-          paths: options.context?.paths,
+        const dynamicPaths = new Set<string>(options.context?.paths ?? []);
+        const dynamicUrls = new Set<string>();
+        const sources = [
+          escalationInput.text,
+          escalationInput.primaryReply,
+          ...escalationInput.toolResults.map((t) => `${t.tool} ${t.result}`),
+        ];
+        for (const src of sources) {
+          for (const ref of extractMemoryPathRefs({ sourceExcerpt: src })) {
+            if (ref.isUrlField) dynamicUrls.add(ref.ref);
+            else dynamicPaths.add(ref.ref);
+          }
+        }
+        const decision = await this.dataRoutingPolicy.evaluateAsync({
+          paths: [...dynamicPaths],
+          urls: [...dynamicUrls],
           apps: options.context?.apps,
           provenance: options.context?.provenance,
           dataKinds: options.context?.dataKinds,
@@ -538,12 +659,16 @@ export class ModelRouter {
         ) {
           return null;
         }
+        const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
         return {
           targetLabel: `${targetAdapter.id}:${escTarget.modelId}`,
+          leavesMachine,
           session: targetAdapter.createSession({
             taskId: options.taskId,
             modelId: escTarget.modelId,
-            systemPrompt: options.systemPrompt,
+            systemPrompt: leavesMachine
+              ? scrubTextForCloud(stripMemoriesForCloud(options.systemPrompt))
+              : options.systemPrompt,
             dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
           }),
         };

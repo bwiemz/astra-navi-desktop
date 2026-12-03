@@ -13,6 +13,7 @@ import {
   WindowsWorkspaceDriver,
   type WorkspaceDriver,
 } from "../src/core/isolatedWorkspace.ts";
+import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
 
 const tempDirs: string[] = [];
 const managers: IsolatedWorkspaceManager[] = [];
@@ -309,24 +310,6 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     await expect(bwrapHandle.sendInput({ kind: "key", key: "Enter" })).rejects.toThrow(/no virtual display/i);
     await bwrapHandle.stop();
 
-    // Live Linux bwrap execution (if bwrap installed)
-    if (process.platform === "linux" && existsSync("/usr/bin/bwrap")) {
-      const liveMgr = new IsolatedWorkspaceManager({
-        runtimeDir: join(dir, "rt-live-bw"),
-        workspaceDir: dir,
-      });
-      managers.push(liveMgr);
-      const liveBw = await liveMgr.create({
-        id: "bw-live",
-        backend: "bwrap-headless",
-        mounts: [{ hostPath: safeMount, containerPath: "/mounts/data", readOnly: true }],
-        appCommand: "true",
-      });
-      expect(liveBw.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
-      await expect(liveMgr.captureFrame(liveBw.id)).rejects.toThrow(/no virtual display/i);
-      await liveMgr.stop(liveBw.id);
-    }
-
     // 2. Concurrent create({ id }) & dispose() race guard
     let started = 0;
     let stopped = 0;
@@ -404,5 +387,29 @@ describe("F3.2 Isolated Virtual Workspace", () => {
     );
     expect(typePy).toContain("typeSpecs");
     expect(typePy).toContain("exclam");
+  });
+
+  it("runs live Linux bwrap-headless workspace when rootless bwrap user namespaces are available", async ({ skip }) => {
+    if (process.platform !== "linux" || !(await probeBwrapAvailable())) {
+      skip("Rootless Linux bwrap user namespaces unavailable in this environment");
+      return;
+    }
+    const dir = await makeTempDir("astra-f32-bwrap-live-");
+    const safeMount = join(dir, "mount-ok");
+    await mkdir(safeMount, { recursive: true });
+    const liveMgr = new IsolatedWorkspaceManager({
+      runtimeDir: join(dir, "rt-live-bw"),
+      workspaceDir: dir,
+    });
+    managers.push(liveMgr);
+    const liveBw = await liveMgr.create({
+      id: "bw-live",
+      backend: "bwrap-headless",
+      mounts: [{ hostPath: safeMount, containerPath: "/mounts/data", readOnly: true }],
+      appCommand: "true",
+    });
+    expect(liveBw.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
+    await expect(liveMgr.captureFrame(liveBw.id)).rejects.toThrow(/no virtual display/i);
+    await liveMgr.stop(liveBw.id);
   });
 });

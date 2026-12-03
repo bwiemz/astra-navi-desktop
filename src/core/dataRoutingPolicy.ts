@@ -4,6 +4,11 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { PolicyContext } from "./permissions.ts";
+import {
+  CANONICAL_PRIVATE_APPS,
+  isBankingUrl,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import {
   canonical,
@@ -21,6 +26,8 @@ export interface DataRoutingRule {
   priority: number;
   pathGlobs?: string[];
   appNames?: string[];
+  urls?: string[];
+  titles?: string[];
   provenanceClasses?: ProvenanceClass[];
   dataKinds?: string[];
   mode: RoutingMode;
@@ -30,6 +37,8 @@ export interface DataRoutingRule {
 export interface DataRoutingEvaluationInput {
   paths?: readonly string[];
   apps?: readonly string[];
+  urls?: readonly string[];
+  titles?: readonly string[];
   provenance?: readonly ProvenanceClass[];
   dataKinds?: readonly string[];
   targetProvider?: ProviderKind;
@@ -100,9 +109,21 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
   {
     id: "default-password-managers",
     priority: 1000,
-    appNames: ["1password", "bitwarden", "keepassxc", "kwallet", "seahorse"],
+    appNames: [...CANONICAL_PRIVATE_APPS],
     mode: "local-only",
     reason: "Password manager applications are hard-locked to local execution.",
+  },
+  {
+    id: "default-private-windows",
+    priority: 1000,
+    mode: "local-only",
+    reason: "Private and incognito browser windows are hard-locked to local execution.",
+  },
+  {
+    id: "default-banking-sites",
+    priority: 1000,
+    mode: "local-only",
+    reason: "Banking and financial sites are hard-locked to local execution.",
   },
   {
     id: "default-tainted-local-or-redacted",
@@ -124,6 +145,8 @@ function cloneRule(rule: DataRoutingRule): DataRoutingRule {
     ...rule,
     ...(rule.pathGlobs ? { pathGlobs: [...rule.pathGlobs] } : {}),
     ...(rule.appNames ? { appNames: [...rule.appNames] } : {}),
+    ...(rule.urls ? { urls: [...rule.urls] } : {}),
+    ...(rule.titles ? { titles: [...rule.titles] } : {}),
     ...(rule.provenanceClasses ? { provenanceClasses: [...rule.provenanceClasses] } : {}),
     ...(rule.dataKinds ? { dataKinds: [...rule.dataKinds] } : {}),
   };
@@ -468,6 +491,20 @@ export class DataRoutingPolicy {
           }
         }
 
+        if (!matches && rule.id === "default-private-windows") {
+          const titles = input.titles ?? [];
+          if (titles.some((t) => isPrivateWindowTitle(t))) {
+            matches = true;
+          }
+        }
+
+        if (!matches && rule.id === "default-banking-sites") {
+          const urls = input.urls ?? [];
+          if (urls.some((u) => isBankingUrl(u))) {
+            matches = true;
+          }
+        }
+
         if (!matches && rule.provenanceClasses && rule.provenanceClasses.length > 0) {
           if (rule.provenanceClasses.some((pc) => provSet.has(pc))) {
             matches = true;
@@ -507,17 +544,26 @@ export class DataRoutingPolicy {
         if (variant) expandedInputs.add(variant);
       }
     }
+    for (const u of input.urls ?? []) {
+      const trimmedUrl = u.trim();
+      if (!trimmedUrl) continue;
+      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+        expandedInputs.add(trimmedUrl);
+      }
+    }
     for (const trimmed of expandedInputs) {
       const expanded = decodeAndNormalizePathInput(trimmed, this.home, this.platform);
       const { logical, real } = canonicalSync(expanded, this.home, this.workspace);
       candidateSet.add(normalizePosix(logical, this.caseInsensitivePaths));
       candidateSet.add(normalizePosix(real, this.caseInsensitivePaths));
-      if (this.platform !== "win32" && /^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/.test(expanded)) {
-        const stripped = expanded.replace(/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/, "");
-        const strippedExpanded = decodeAndNormalizePathInput(stripped, this.home, this.platform);
-        const strippedCanon = canonicalSync(strippedExpanded, this.home, this.workspace);
-        candidateSet.add(normalizePosix(strippedCanon.logical, this.caseInsensitivePaths));
-        candidateSet.add(normalizePosix(strippedCanon.real, this.caseInsensitivePaths));
+      if (this.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
+        const stripped = expanded.replace(/^[A-Za-z]:/, "");
+        if (stripped) {
+          const strippedExpanded = decodeAndNormalizePathInput(stripped, this.home, this.platform);
+          const strippedCanon = canonicalSync(strippedExpanded, this.home, this.workspace);
+          candidateSet.add(normalizePosix(strippedCanon.logical, this.caseInsensitivePaths));
+          candidateSet.add(normalizePosix(strippedCanon.real, this.caseInsensitivePaths));
+        }
       }
     }
     return this.evaluateWithCanonicalPaths([...candidateSet], input);
@@ -537,6 +583,13 @@ export class DataRoutingPolicy {
         if (variant) expandedInputs.add(variant);
       }
     }
+    for (const u of input.urls ?? []) {
+      const trimmedUrl = u.trim();
+      if (!trimmedUrl) continue;
+      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+        expandedInputs.add(trimmedUrl);
+      }
+    }
     const rawPaths = [...expandedInputs];
     const candidateSet = new Set<string>();
     const resolvedWorkspace = await canonical(resolve(this.workspace)).catch(() =>
@@ -553,21 +606,24 @@ export class DataRoutingPolicy {
         const resolved = await resolvePath(normalized, ctx).catch(() => canonical(rawAbs));
         candidateSet.add(normalizePosix(logical, this.caseInsensitivePaths));
         candidateSet.add(normalizePosix(resolved, this.caseInsensitivePaths));
-        if (this.platform !== "win32" && /^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/.test(normalized)) {
-          const stripped = decodeAndNormalizePathInput(
-            normalized.replace(/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/, ""),
-            this.home,
-            this.platform,
-          );
-          const strippedAbs = isAbsolute(stripped) ? stripped : `${wsBase}/${stripped}`;
-          const logicalStripped = isAbsolute(stripped)
-            ? resolve(stripped)
-            : resolve(this.workspace, stripped);
-          const resolvedStripped = await resolvePath(stripped, ctx).catch(() =>
-            canonical(strippedAbs),
-          );
-          candidateSet.add(normalizePosix(logicalStripped, this.caseInsensitivePaths));
-          candidateSet.add(normalizePosix(resolvedStripped, this.caseInsensitivePaths));
+        if (this.platform !== "win32" && /^[A-Za-z]:/.test(normalized)) {
+          const strippedRaw = normalized.replace(/^[A-Za-z]:/, "");
+          if (strippedRaw) {
+            const stripped = decodeAndNormalizePathInput(
+              strippedRaw,
+              this.home,
+              this.platform,
+            );
+            const strippedAbs = isAbsolute(stripped) ? stripped : `${wsBase}/${stripped}`;
+            const logicalStripped = isAbsolute(stripped)
+              ? resolve(stripped)
+              : resolve(this.workspace, stripped);
+            const resolvedStripped = await resolvePath(stripped, ctx).catch(() =>
+              canonical(strippedAbs),
+            );
+            candidateSet.add(normalizePosix(logicalStripped, this.caseInsensitivePaths));
+            candidateSet.add(normalizePosix(resolvedStripped, this.caseInsensitivePaths));
+          }
         }
       }),
     );

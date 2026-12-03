@@ -38,146 +38,149 @@ export function dataDir(): string {
   return primary;
 }
 
-export function memoryFile(): string {
-  return join(dataDir(), "memory.json");
+export function memoryFile(rootDir = dataDir()): string {
+  return join(rootDir, "memory.json");
 }
 
-export function configFile(): string {
-  return join(dataDir(), "config.json");
+export function configFile(rootDir = dataDir()): string {
+  return join(rootDir, "config.json");
 }
 
 /** The conversation so far, so it can be picked up again after a restart. */
-export function historyFile(): string {
-  return join(dataDir(), "conversation.json");
+export function historyFile(rootDir = dataDir()): string {
+  return join(rootDir, "conversation.json");
 }
 
 /** Turns of conversation she has not yet written up into long-term notes. */
-export function journalFile(): string {
-  return join(dataDir(), "journal.json");
+export function journalFile(rootDir = dataDir()): string {
+  return join(rootDir, "journal.json");
 }
 
 /** Every exchange the two of them have had, one per line. */
-export function archiveFile(): string {
-  return join(dataDir(), "conversations.jsonl");
+export function archiveFile(rootDir = dataDir()): string {
+  return join(rootDir, "conversations.jsonl");
 }
 
 /** The record of every tool call she makes. */
-export function actionsFile(): string {
-  return join(dataDir(), "actions.jsonl");
+export function actionsFile(rootDir = dataDir()): string {
+  return join(rootDir, "actions.jsonl");
 }
 
 /** Her records in one local SQLite database. */
-export function storeFile(): string {
-  return join(dataDir(), "her.db");
+export function storeFile(rootDir = dataDir()): string {
+  return join(rootDir, "her.db");
 }
 
 /** The record of each reply, one to a line, when the user has asked for it to be kept. */
-export function tracesFile(): string {
-  return join(dataDir(), "traces.jsonl");
+export function tracesFile(rootDir = dataDir()): string {
+  return join(rootDir, "traces.jsonl");
 }
 
 /** Auto-exported preference pairs from claims/eval corrections, for training the small brain. */
-export function trainingPairsFile(): string {
-  return join(dataDir(), "training-pairs.jsonl");
+export function trainingPairsFile(rootDir = dataDir()): string {
+  return join(rootDir, "training-pairs.jsonl");
 }
 
 /** Distilled SFT examples in ChatML+spans format compatible with `train/lora.py`. */
-export function distilledSftFile(): string {
-  return join(dataDir(), "training-sft.jsonl");
+export function distilledSftFile(rootDir = dataDir()): string {
+  return join(rootDir, "training-sft.jsonl");
 }
 
 /** A readable copy of that record, written when the user asks to see it. */
-export function actionsPageFile(): string {
-  return join(dataDir(), "what-she-has-done.md");
+export function actionsPageFile(rootDir = dataDir()): string {
+  return join(rootDir, "what-she-has-done.md");
 }
 
 /** When each kind of task was asked for, from which habits are noticed. */
-export function routinesFile(): string {
-  return join(dataDir(), "routines.json");
+export function routinesFile(rootDir = dataDir()): string {
+  return join(rootDir, "routines.json");
 }
 
 /** A readable list of everything she has learned, written when the user asks to see it. */
-export function learnedFile(): string {
-  return join(dataDir(), "what-she-has-learned.md");
+export function learnedFile(rootDir = dataDir()): string {
+  return join(rootDir, "what-she-has-learned.md");
 }
 
 /** A private folder for things that exist only for a moment: a screen picture being read, a window-manager script. */
-export function scratchDir(): string {
-  return join(dataDir(), "scratch");
+export function scratchDir(rootDir = dataDir()): string {
+  return join(rootDir, "scratch");
 }
 
 /** Her station for other devices: its certificate and the list of paired devices. */
-export function stationDir(): string {
-  return join(dataDir(), "station");
+export function stationDir(rootDir = dataDir()): string {
+  return join(rootDir, "station");
 }
 
 /** Her keys for the user's other machines, and what she knows of each one's identity. */
-export function fleetDir(): string {
-  return join(dataDir(), "fleet");
+export function fleetDir(rootDir = dataDir()): string {
+  return join(rootDir, "fleet");
 }
 
 /** How many searches she has sent this month to the user's own search engine. */
-export function searchCountFile(): string {
-  return join(dataDir(), "search-count.json");
+export function searchCountFile(rootDir = dataDir()): string {
+  return join(rootDir, "search-count.json");
 }
 
-export function remindersFile(): string {
-  return join(dataDir(), "reminders.json");
+export function remindersFile(rootDir = dataDir()): string {
+  return join(rootDir, "reminders.json");
 }
 
 /** Her own agenda entries: what the user asked her to put down. */
-export function agendaFile(): string {
-  return join(dataDir(), "agenda.json");
+export function agendaFile(rootDir = dataDir()): string {
+  return join(rootDir, "agenda.json");
 }
 
 /** Her standing orders: the checks she runs again and again until something happens. */
-export function ordersFile(): string {
-  return join(dataDir(), "standing-orders.json");
+export function ordersFile(rootDir = dataDir()): string {
+  return join(rootDir, "standing-orders.json");
 }
 
 /** Which games were played and when, as far as she saw. */
-export function playLogFile(): string {
-  return join(dataDir(), "play-log.json");
+export function playLogFile(rootDir = dataDir()): string {
+  return join(rootDir, "play-log.json");
 }
 
 /** The Deck Log lives in her own folder, where the user can read it. */
 /** Missions of several steps that outlast a conversation and a restart. */
-export function missionsFile(): string {
-  return join(dataDir(), "missions.json");
+export function missionsFile(rootDir = dataDir()): string {
+  return join(rootDir, "missions.json");
 }
 
-export function deckLogFile(): string {
-  return join(workspaceDir(), "deck-log.md");
+export function deckLogFile(wsDir = workspaceDir()): string {
+  return join(wsDir, "deck-log.md");
 }
 
 /** Downloaded AI models (language, speech). Large; safe to delete, they download again. */
-export function modelsDir(): string {
+export function modelsDir(rootDir?: string): string {
   return (
     process.env["ASTRA_NAVI_MODELS_DIR"] ??
     process.env["AI_CHAN_MODELS_DIR"] ??
-    join(dataDir(), "models")
+    join(rootDir ?? dataDir(), "models")
   );
 }
 
 /** The Python environment of the full voice, made by `npm run setup -- voice`. */
-export function voiceEnvPython(platform: NodeJS.Platform = process.platform): string {
+export function voiceEnvPython(
+  platform: NodeJS.Platform = process.platform,
+  rootDir = dataDir(),
+): string {
   return (
     process.env["ASTRA_NAVI_VOICE_PYTHON"] ??
     process.env["AI_CHAN_VOICE_PYTHON"] ??
     (platform === "win32"
-      ? join(dataDir(), "voice-env", "Scripts", "python.exe")
-      : join(dataDir(), "voice-env", "bin", "python"))
+      ? join(rootDir, "voice-env", "Scripts", "python.exe")
+      : join(rootDir, "voice-env", "bin", "python"))
   );
 }
 
 /** This install's random secret for the character-model bundle. */
-export function modelKeyFile(): string {
-  return join(dataDir(), "model.key");
+export function modelKeyFile(rootDir = dataDir()): string {
+  return join(rootDir, "model.key");
 }
 
-export function modelBundleFile(): string {
-  const primary = join(dataDir(), "model.astranavi");
-  const legacy = join(dataDir(), "model.aichan");
+export function modelBundleFile(rootDir = dataDir()): string {
+  const primary = join(rootDir, "model.astranavi");
+  const legacy = join(rootDir, "model.aichan");
   if (!existsSync(primary) && existsSync(legacy)) return legacy;
   return primary;
 }

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; media-src 'self' data: blob:"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; media-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'"
     />
     <title>Astra Navi Desktop settings</title>
   </head>
@@ -112,8 +112,8 @@
         <div id="wiz-step-4" class="wiz-step" hidden>
           <h3>4. Safety &amp; Ready Check</h3>
           <p class="note">
-            Local-first defaults: nothing leaves your machine, mutating actions ask first, and
-            experimental options stay off until enabled.
+            Local-first defaults: prompts stay on this computer unless you opt into an external/LAN
+            provider, mutating actions ask first, and experimental options stay off until enabled.
           </p>
           <div class="row">
             <span class="what">Policy audit</span>
@@ -765,10 +765,10 @@
       </section>
 
       <section id="sec-memory" class="panel">
-        <h2>Her memory (100% local &amp; editable)</h2>
+        <h2>Her memory (local &amp; editable)</h2>
         <p class="note">
-          You own every note she remembers — stored strictly on this computer in plain JSON, never
-          uploaded to any cloud. Pin key facts to keep them at the top of her prompt, correct any
+          You own every note she remembers — stored locally on this computer and withheld from
+          cloud prompts by default. Pin key facts to keep them at the top of her prompt, correct any
           mistake inline, forget anything, or click <strong>Why?</strong> to see where a memory came
           from.
         </p>
@@ -1109,7 +1109,7 @@
     </main>
 
     <footer>
-      Astra Navi Desktop &mdash; Open-source, local-first AI companion. Everything stays on your computer.
+      Astra Navi Desktop &mdash; Open-source, local-first AI companion. Inference stays on your computer unless you opt into a LAN or cloud provider.
     </footer>
     <script type="module" src="./src/settings.ts"></script>
   </body>

@@ -17,6 +17,7 @@ import { modelKeyMaterial } from "../core/modelKey.ts";
 import { modelBundleFile, modelKeyFile } from "../core/paths.ts";
 import { UNOFFICIAL_NOTICE, type AppState } from "../shared/ipc.ts";
 import { oneAtATime } from "./once.ts";
+import { buildAppPageCspHeader, type AppPageName } from "./windowSecurity.ts";
 
 /**
  * The character model's files: packing a model the user imports into one encrypted
@@ -112,8 +113,35 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
         "content-type": MIME_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream",
         "access-control-allow-origin": deps.appOrigin,
         "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
       },
     });
+  }
+
+  async function withAppResponseHeaders(
+    responsePromise: Promise<Response>,
+    pageName: AppPageName | null,
+  ): Promise<Response> {
+    const res = await responsePromise;
+    const headers = new Headers(res.headers);
+    headers.set("x-content-type-options", "nosniff");
+    headers.set("x-frame-options", "DENY");
+    headers.set("referrer-policy", "no-referrer");
+    if (pageName) {
+      headers.set("content-security-policy", buildAppPageCspHeader(pageName));
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
+
+  function resolveAppPageName(pathname: string): AppPageName | null {
+    if (pathname === "/" || pathname === "/index.html") return "index";
+    if (pathname === "/settings.html") return "settings";
+    if (pathname === "/workbench.html") return "workbench";
+    return null;
   }
 
   function serveAppFile(url: URL): Promise<Response> | Response {
@@ -127,11 +155,14 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
       const ext = extname(assetFile).toLowerCase();
       if (ext !== ".json" && ext !== ".png") return new Response(null, { status: 403 });
       if (!existsSync(assetFile)) return new Response(null, { status: 404 });
-      return net.fetch(pathToFileURL(assetFile).toString());
+      return withAppResponseHeaders(net.fetch(pathToFileURL(assetFile).toString()), null);
     }
     const file = normalize(join(deps.rendererDir, pathname));
     if (!file.startsWith(deps.rendererDir + sep)) return new Response(null, { status: 403 });
-    return net.fetch(pathToFileURL(file).toString());
+    return withAppResponseHeaders(
+      net.fetch(pathToFileURL(file).toString()),
+      resolveAppPageName(pathname),
+    );
   }
 
   function registerProtocol(): void {

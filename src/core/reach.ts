@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BrainEvent } from "../shared/ipc.ts";
+import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { ConfigStore } from "./config.ts";
 import { reportFrontWindow } from "./desktop.ts";
@@ -42,6 +43,8 @@ export interface ReachDeps {
   handsScript: string;
   /** Optional cross-platform adapter replacing Linux Python/KWin helpers. */
   adapter?: PlatformAdapter;
+  /** Optional shared Anti-Cheat Safe Game Mode boundary guard wired into Hands and tools. */
+  antiCheatGuard?: AntiCheatBoundaryGuard;
   /** The app's own windows, by program name. */
   ownApps: readonly string[];
   stationDir: string;
@@ -130,7 +133,11 @@ export class Reach {
 
   constructor(deps: ReachDeps) {
     this.deps = deps;
-    this.hands = new Hands({ script: deps.handsScript, adapter: deps.adapter });
+    this.hands = new Hands({
+      script: deps.handsScript,
+      adapter: deps.adapter,
+      ...(deps.antiCheatGuard ? { antiCheatGuard: deps.antiCheatGuard } : {}),
+    });
     this.transcriber = new ClipTranscriber(deps.modelsCacheDir);
   }
 
@@ -139,6 +146,7 @@ export class Reach {
     return {
       hands: this.hands,
       ...(this.deps.adapter ? { adapter: this.deps.adapter } : {}),
+      ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       sight: this.deps.sight,
       scriptDir: this.deps.scriptDir,
       ownApps: this.deps.ownApps,
@@ -150,7 +158,7 @@ export class Reach {
   /** The parts of her desktop tools that depend on what is switched on right now. */
   get desktopExtras(): Pick<
     DesktopServices,
-    "watch" | "ears" | "semanticResolver" | "onTierResolved"
+    "watch" | "ears" | "antiCheatGuard" | "semanticResolver" | "onTierResolved"
   > {
     return {
       watch: () => this.watch,
@@ -158,6 +166,7 @@ export class Reach {
         this.ears
           ? { heard: this.ears, transcribe: (samples) => this.transcriber.transcribe(samples) }
           : null,
+      ...(this.deps.antiCheatGuard ? { antiCheatGuard: this.deps.antiCheatGuard } : {}),
       ...(this.deps.semanticResolver ? { semanticResolver: this.deps.semanticResolver } : {}),
       ...(this.deps.onTierResolved ? { onTierResolved: this.deps.onTierResolved } : {}),
     };

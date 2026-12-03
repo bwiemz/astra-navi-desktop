@@ -3,6 +3,7 @@ import type { WindowDetail } from "./desktop.ts";
 import { matchWindows } from "./desktop.ts";
 import { parseKeys } from "./hands.ts";
 import type { PolicyContext, Verdict } from "./permissions.ts";
+import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
 import type { SomMark } from "./som.ts";
 import { isPrivate } from "./watch.ts";
 
@@ -55,8 +56,10 @@ const TERMINALS =
   /terminal|termite|sakura|konsole|yakuake|terminator|terminology|term($|[.\-_])|(^|[\\/._-])(kitty|alacritty|foot|footclient|urxvt|rxvt|st|ghostty|ptyxis|kgx|console|tilix|contour|rio|blackbox|warp|tabby|hyper|guake|tilda|cool-retro-term|wt|windowsterminal|openconsole|cmd|powershell|pwsh|conhost|mintty)(\.exe|-gui)?($|[.\-_])/i;
 
 /** Where passwords and keys are kept. Not read, not touched. */
-const SECRET_KEEPERS =
-  /(keepass|bitwarden|1password|enpass|kwallet|seahorse|keyring|lastpass|dashlane|nordpass|proton-?pass|authenticator|pinentry|ksshaskpass|gcr-prompter|secrets)/i;
+const SECRET_KEEPERS = new RegExp(
+  `(${[...CANONICAL_PASSWORD_MANAGER_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "gcr-prompter", "secrets"].join("|")})`,
+  "i",
+);
 
 /** Windows through which the system itself asks the user for authority or consent. */
 const AUTHORITY =

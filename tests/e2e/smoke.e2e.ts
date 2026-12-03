@@ -85,18 +85,28 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     const pathsMod = await loadPathsModule();
     const semanticMod = await loadSemanticBridgeModule();
 
-    await sb.scopedProcessEnv(() => {
-      expect(pathsMod.dataDir()).toBe(sb.dataDir);
-      expect(pathsMod.workspaceDir()).toBe(sb.workspaceDir);
-      expect(pathsMod.modelsDir()).toBe(sb.modelsDir);
-      expect(pathsMod.storeFile()).toBe(join(sb.dataDir, "her.db"));
-      expect(semanticMod.defaultDomBridgeSocketPath("linux")).toBe(
-        join(sb.runtimeDir, "dom-bridge.sock"),
-      );
-    });
+    const savedBeforeDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+    Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
+    try {
+      await sb.scopedProcessEnv(() => {
+        expect(pathsMod.dataDir()).toBe(sb.dataDir);
+        expect(pathsMod.workspaceDir()).toBe(sb.workspaceDir);
+        expect(pathsMod.modelsDir()).toBe(sb.modelsDir);
+        expect(pathsMod.storeFile()).toBe(join(sb.dataDir, "her.db"));
+        expect(semanticMod.defaultDomBridgeSocketPath("linux")).toBe(
+          join(sb.runtimeDir, "dom-bridge.sock"),
+        );
+      });
 
-    expect(process.env["HOME"]).toBe(savedBeforeHome);
-    expect(Object.hasOwn(process.env, "ASTRA_NAVI_DATA_DIR")).toBe(false);
+      expect(process.env["HOME"]).toBe(savedBeforeHome);
+      expect(Object.hasOwn(process.env, "ASTRA_NAVI_DATA_DIR")).toBe(false);
+    } finally {
+      if (savedBeforeDataDir === undefined) {
+        Reflect.deleteProperty(process.env, "ASTRA_NAVI_DATA_DIR");
+      } else {
+        process.env["ASTRA_NAVI_DATA_DIR"] = savedBeforeDataDir;
+      }
+    }
 
     const certBundle = await sb.ensureTlsCert();
     await assertFileMode(certBundle.keyPemPath, 0o600);
@@ -660,11 +670,8 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     await hub.closeAll();
   });
 
-  it("drives live HerStore (0o600), MemoryStore taint gate, ActionLog hash chain, CausalDryRunner, and rootless bwrap MicroSandbox", async () => {
+  it("drives live HerStore (0o600), MemoryStore taint gate, ActionLog hash chain, CausalDryRunner, and secret scrubbing", async () => {
     const sb = await makeSandbox("core-live");
-    const caps = await probeCapabilities();
-    expect(caps.hasBwrap).toBe(true);
-    expect(caps.hasPython3).toBe(true);
 
     const store = await openTestStore(sb);
     expect(store.isOpen).toBe(true);
@@ -733,6 +740,15 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     );
     expect(scrubbed).not.toContain("sk-live-secret-token-1234567890");
     assertNoSecretsInOutput(scrubbed);
+  });
+
+  it("drives live rootless bwrap MicroSandbox and blocks private input mounts", async ({ skip }) => {
+    const caps = await probeCapabilities();
+    if (!caps.hasBwrap || !caps.hasPython3) {
+      skip("Rootless bwrap or python3 unavailable in this environment");
+      return;
+    }
+    const sb = await makeSandbox("core-live-bwrap");
 
     const bwrapRes = await runTestMicroSandbox({
       enabled: true,

@@ -20,6 +20,13 @@ import {
 } from "./riskRules.ts";
 import { clip, runCommand, type CommandResult } from "./shell.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
+import {
+  analyzeCommandSnapshotTargets,
+  extractShellCommandCandidates,
+  type CommandSnapshotTargetPlan,
+  type ParsedShellCandidates,
+  type ParsedShellSegment,
+} from "./shellSnapshotTargets.ts";
 import { compareText } from "./textDiff.ts";
 
 /**
@@ -296,242 +303,13 @@ const DRY_RUN_SAFE_READONLY_CMDS = new Set([
   "git",
 ]);
 
-const HARMLESS_REDIRECT_DEVICES = new Set([
-  "/dev/null",
-  "/dev/stdout",
-  "/dev/stderr",
-  "/dev/stdin",
-]);
-
-export interface ParsedShellSegment {
-  bin: string;
-  args: string[];
-  redirectTargets: string[];
-  envAssignments: string[];
-  redirects: { op: string; target: string }[];
-}
-
-export interface ParsedShellCandidates {
-  ok: boolean;
-  segments: ParsedShellSegment[];
-  argTargets: string[];
-  redirectTargets: string[];
-  hasBackgroundAmp: boolean;
-  hasComment: boolean;
-  hasEmptyChain: boolean;
-}
-
-/**
- * Quote- and redirection-aware shell command tokenizer used by both dry-run safety
- * analysis and `run_command` pre-mutation snapshot path discovery.
- */
-export function extractShellCommandCandidates(command: string): ParsedShellCandidates {
-  const emptyFail = (): ParsedShellCandidates => ({
-    ok: false,
-    segments: [],
-    argTargets: [],
-    redirectTargets: [],
-    hasBackgroundAmp: false,
-    hasComment: false,
-    hasEmptyChain: false,
-  });
-  if (!command || command.includes("\0")) {
-    return emptyFail();
-  }
-  type Tok =
-    | { kind: "word"; value: string }
-    | { kind: "sep" }
-    | { kind: "redir"; op: string };
-  const tokens: Tok[] = [];
-  let word = "";
-  let inWord = false;
-  let hasBackgroundAmp = false;
-  let hasComment = false;
-  let i = 0;
-
-  const flushWord = (): void => {
-    if (inWord) {
-      tokens.push({ kind: "word", value: word });
-      word = "";
-      inWord = false;
-    }
-  };
-
-  while (i < command.length) {
-    const ch = command[i] ?? "";
-    if (ch === " " || ch === "\t") {
-      flushWord();
-      i += 1;
-    } else if (ch === "\n" || ch === "\r") {
-      flushWord();
-      tokens.push({ kind: "sep" });
-      i += 1;
-    } else if (!inWord && ch === "#") {
-      hasComment = true;
-      break;
-    } else if (ch === "'") {
-      const close = command.indexOf("'", i + 1);
-      if (close === -1) return emptyFail();
-      word += command.slice(i + 1, close);
-      inWord = true;
-      i = close + 1;
-    } else if (ch === '"') {
-      i += 1;
-      for (;;) {
-        const inner = command[i];
-        if (inner === undefined) return emptyFail();
-        if (inner === '"') break;
-        if (inner === "$" || inner === "`") {
-          return emptyFail();
-        }
-        if (inner === "\\") {
-          const esc = command[i + 1];
-          if (esc === undefined || esc === "\n") {
-            return emptyFail();
-          }
-          word += '"\\$`'.includes(esc) ? esc : `\\${esc}`;
-          i += 2;
-        } else {
-          word += inner;
-          i += 1;
-        }
-      }
-      inWord = true;
-      i += 1;
-    } else if (ch === "\\") {
-      const esc = command[i + 1];
-      if (esc === undefined || esc === "\n") {
-        return emptyFail();
-      }
-      word += esc;
-      inWord = true;
-      i += 2;
-    } else if (ch === "$" || ch === "`") {
-      return emptyFail();
-    } else if (
-      (ch === "&" && (command[i + 1] === ">" || command.slice(i, i + 3) === "&>>")) ||
-      ch === ">" ||
-      ch === "<" ||
-      (/^[0-9]$/.test(ch) && !inWord && (command[i + 1] === ">" || command[i + 1] === "<"))
-    ) {
-      flushWord();
-      const rest = command.slice(i);
-      if (/^<<</.test(rest) || /^<</.test(rest)) {
-        return emptyFail();
-      }
-      const streamMerge = /^(?:[0-9]?>&[0-9])(?=$|[\s;|&])/.exec(rest);
-      if (streamMerge) {
-        i += streamMerge[0].length;
-        continue;
-      }
-      const redirOp = /^(?:&>>|&>|[0-9]?>>|[0-9]?>|<>|[0-9]?<)/.exec(rest);
-      if (!redirOp) return emptyFail();
-      tokens.push({ kind: "redir", op: redirOp[0] });
-      i += redirOp[0].length;
-    } else if (ch === "|" || ch === "&" || ch === ";") {
-      flushWord();
-      const two = command.slice(i, i + 2);
-      if (ch === "&" && two !== "&&") {
-        hasBackgroundAmp = true;
-      }
-      tokens.push({ kind: "sep" });
-      i += two === "||" || two === "&&" ? 2 : 1;
-    } else if ("(){}".includes(ch)) {
-      return emptyFail();
-    } else {
-      word += ch;
-      inWord = true;
-      i += 1;
-    }
-  }
-  flushWord();
-
-  const segments: ParsedShellSegment[] = [];
-  const argTargets: string[] = [];
-  const redirectTargets: string[] = [];
-
-  let currentWords: string[] = [];
-  let currentRedirTargets: string[] = [];
-  let currentRedirects: { op: string; target: string }[] = [];
-  let pendingRedirOp: string | null = null;
-  let hasEmptyChain = false;
-  let lastWasSep = false;
-
-  const commitSegment = (): boolean => {
-    if (pendingRedirOp !== null) return false;
-    if (currentWords.length === 0 && currentRedirects.length === 0) {
-      hasEmptyChain = true;
-      return true;
-    }
-    let startIdx = 0;
-    while (
-      startIdx < currentWords.length &&
-      /^[A-Za-z_][A-Za-z0-9_]*=/.test(currentWords[startIdx] ?? "")
-    ) {
-      startIdx += 1;
-    }
-    const envAssignments = currentWords.slice(0, startIdx);
-    const bin = currentWords[startIdx] ?? "";
-    const args = currentWords.slice(startIdx + 1);
-    for (const arg of args) {
-      if (!arg.startsWith("-")) argTargets.push(arg);
-    }
-    for (const redir of currentRedirTargets) {
-      redirectTargets.push(redir);
-    }
-    if (bin || currentRedirects.length > 0 || envAssignments.length > 0) {
-      segments.push({
-        bin,
-        args,
-        redirectTargets: currentRedirTargets,
-        envAssignments,
-        redirects: currentRedirects,
-      });
-    }
-    currentWords = [];
-    currentRedirTargets = [];
-    currentRedirects = [];
-    return true;
-  };
-
-  for (const tok of tokens) {
-    if (tok.kind === "sep") {
-      if (!commitSegment()) return emptyFail();
-      lastWasSep = true;
-      continue;
-    }
-    lastWasSep = false;
-    if (tok.kind === "redir") {
-      if (pendingRedirOp !== null) return emptyFail();
-      pendingRedirOp = tok.op;
-      continue;
-    }
-    if (pendingRedirOp !== null) {
-      const op = pendingRedirOp;
-      pendingRedirOp = null;
-      currentRedirects.push({ op, target: tok.value });
-      if (!HARMLESS_REDIRECT_DEVICES.has(tok.value)) {
-        currentRedirTargets.push(tok.value);
-      }
-      continue;
-    }
-    currentWords.push(tok.value);
-  }
-  if (lastWasSep && currentWords.length === 0 && currentRedirects.length === 0) {
-    hasEmptyChain = true;
-  } else if (!commitSegment()) {
-    return emptyFail();
-  }
-  return {
-    ok: segments.length > 0,
-    segments,
-    argTargets,
-    redirectTargets,
-    hasBackgroundAmp,
-    hasComment,
-    hasEmptyChain,
-  };
-}
+export {
+  analyzeCommandSnapshotTargets,
+  extractShellCommandCandidates,
+  type CommandSnapshotTargetPlan,
+  type ParsedShellCandidates,
+  type ParsedShellSegment,
+};
 
 function expandUserHome(raw: string, home: string): string {
   if (raw === "~") return home;

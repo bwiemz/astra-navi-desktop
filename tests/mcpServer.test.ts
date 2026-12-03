@@ -402,4 +402,100 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     });
     expect(postAbortHealth.status).toBe(200);
   });
+
+  it("F04: rejects client-supplied taskId at initialize and enforces server-configured tokenBindings principal isolation", async () => {
+    const dir = await makeTempDir();
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    await memory.save({ kind: "fact", text: "Principal scoped fact", provenanceClass: "owner_direct" });
+
+    const grants = new CapabilityGrantStore({ home: dir });
+    const grantA = grants.issue({
+      taskId: "task-A",
+      principal: "mcp:alice",
+      tools: ["memory_search"],
+      maxInvocations: 2,
+    });
+    const tokenAlice = "tok-alice-secret";
+    const tokenBob = "tok-bob-secret";
+
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      grants,
+      tokenBindings: {
+        [tokenAlice]: { principal: "mcp:alice", taskId: "task-A" },
+        [tokenBob]: { principal: "mcp:bob", taskId: "task-B" },
+      },
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    // Spoofing taskId in initialize (params.taskId or params._meta.taskId) MUST be rejected
+    const spoof1 = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenBob}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { taskId: "task-A" } }),
+    });
+    expect(((await spoof1.json()) as { error?: { code: number } }).error?.code).toBe(-32602);
+    expect(spoof1.headers.get("mcp-session-id")).toBeNull();
+
+    const spoof2 = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenBob}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { _meta: { taskId: "task-A" } },
+      }),
+    });
+    expect(((await spoof2.json()) as { error?: { code: number } }).error?.code).toBe(-32602);
+
+    // Bob cannot consume Alice's grant even by passing params.taskId: "task-A"
+    const bobCall = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenBob}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { taskId: "task-A", name: "memory_search", arguments: { query: "Principal" } },
+      }),
+    });
+    expect(((await bobCall.json()) as { error?: unknown }).error).toBeDefined();
+    expect(grants.get(grantA.grantId)?.remainingInvocations).toBe(2);
+
+    // Alice authenticates with her bound token -> server binds her session to task-A & mcp:alice
+    const aliceInit = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenAlice}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "initialize", params: {} }),
+    });
+    const aliceSid = aliceInit.headers.get("mcp-session-id") ?? "";
+    expect(aliceSid.length).toBeGreaterThan(0);
+
+    const aliceCall = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenAlice}`,
+        "Mcp-Session-Id": aliceSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "Principal" } },
+      }),
+    });
+    const aliceJson = (await aliceCall.json()) as { error?: unknown; result?: unknown };
+    expect(aliceJson.error).toBeUndefined();
+    expect(JSON.stringify(aliceJson.result)).toContain("Principal scoped fact");
+    expect(grants.get(grantA.grantId)?.remainingInvocations).toBe(1);
+  });
 });

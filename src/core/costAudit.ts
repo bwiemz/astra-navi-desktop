@@ -18,6 +18,84 @@ import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
 
 export type CostAuditKind = "model_call" | "content_seen" | "tool_disclosure" | "dry_run";
 
+export const DISCLOSED_DATA_KINDS = [
+  "prompt",
+  "memory",
+  "history",
+  "files",
+  "screen",
+  "tool_output",
+  "web",
+  "notifications",
+  "clipboard",
+  "audio",
+  "mcp",
+  "ocr",
+  "command",
+  "remote",
+  "phone",
+] as const;
+
+export type DisclosedDataKind = (typeof DISCLOSED_DATA_KINDS)[number];
+
+export function disclosedKindsForTool(toolName: string): DisclosedDataKind[] {
+  const lower = toolName.trim().toLowerCase();
+  if (!lower) return ["tool_output"];
+  if (lower.startsWith("mcp:")) return ["mcp"];
+  if (
+    lower === "read_file" ||
+    lower === "write_file" ||
+    lower === "edit_file" ||
+    lower === "list_files" ||
+    lower === "find_files" ||
+    lower === "search_files" ||
+    lower === "delete_file" ||
+    lower === "move_file" ||
+    lower === "copy_file" ||
+    lower === "glob" ||
+    lower === "grep" ||
+    lower.includes("file") ||
+    lower.includes("workspace") ||
+    lower === "read_document"
+  ) {
+    return lower.includes("ocr") ? ["files", "ocr"] : ["files"];
+  }
+  if (lower === "web_search" || lower === "read_web_page" || lower.includes("web") || lower.includes("url")) {
+    return ["web"];
+  }
+  if (lower === "run_command" || lower === "shell" || lower === "exec" || lower.includes("command")) {
+    return ["command"];
+  }
+  if (lower.includes("clipboard")) return ["clipboard"];
+  if (lower.includes("notice") || lower.includes("notification")) return ["notifications"];
+  if (lower.includes("ocr")) return ["screen", "ocr"];
+  if (
+    lower.includes("screen") ||
+    lower.includes("window") ||
+    lower.includes("click") ||
+    lower.includes("type") ||
+    lower.includes("key") ||
+    lower.includes("mouse") ||
+    lower.includes("scroll") ||
+    lower.includes("desktop") ||
+    lower === "see" ||
+    lower === "open_app"
+  ) {
+    return ["screen"];
+  }
+  if (lower === "remember" || lower === "forget" || lower === "recall" || lower.includes("memory")) {
+    return ["memory"];
+  }
+  if (lower.includes("phone") || lower.includes("sms")) return ["phone"];
+  if (lower.includes("fleet") || lower.includes("remote") || lower.includes("ssh") || lower.includes("machine")) {
+    return ["remote"];
+  }
+  if (lower.includes("audio") || lower.includes("voice") || lower.includes("speak") || lower.includes("listen")) {
+    return ["audio"];
+  }
+  return ["tool_output"];
+}
+
 export interface CostAuditInput {
   at?: string;
   taskId: string;
@@ -624,7 +702,12 @@ export function registerSafetySubsystem(
   deps: SafetySubsystemDeps = {},
 ): SafetySubsystemHandle {
   const grantStore = deps.grantStore ?? new CapabilityGrantStore();
-  const dryRunner = deps.dryRunner ?? new CausalDryRunner();
+  const dryRunner =
+    deps.dryRunner ??
+    new CausalDryRunner({
+      home: daemon.getEnvironment()?.home,
+      privateDirs: [daemon.getDataDir()],
+    });
   let snapshotUndo: SnapshotUndoManager | null = deps.snapshotUndo ?? null;
   let costAudit: CostAuditLog | null = deps.costAudit ?? null;
   let quarantinedReader: QuarantinedReader | null = deps.quarantinedReader ?? null;
@@ -638,6 +721,8 @@ export function registerSafetySubsystem(
       snapshotUndo = new SnapshotUndoManager({
         snapshotRoot: join(ctx.dataDir, "snapshots"),
         actionLog: actionLog ?? undefined,
+        home: ctx.daemon.getEnvironment()?.home,
+        privateDirs: [ctx.dataDir],
       });
     } else if (actionLog) {
       snapshotUndo.attachActionLog(actionLog);
@@ -677,17 +762,29 @@ export function registerSafetySubsystem(
       detail: `activeGrants=${grantStore.listActive().length}, dryRun=${attachedBrain?.isDryRunMode() ?? false}`,
     }),
     rpcHandlers: {
-      "safety.grant": (params) => {
+      "safety.grant": (params, ctx) => {
+        const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.grant requires an authenticated client principal.");
+        }
         const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
           string,
           unknown
         >;
+        if (
+          typeof rec["principal"] === "string" &&
+          rec["principal"].trim() &&
+          rec["principal"].trim() !== principal
+        ) {
+          throw new Error("safety.grant cannot bind a grant to a different principal.");
+        }
         const taskId = typeof rec["taskId"] === "string" ? rec["taskId"] : "";
         const tools = Array.isArray(rec["tools"])
           ? rec["tools"].filter((t): t is string => typeof t === "string")
           : [];
         const input: IssueCapabilityGrantInput = {
           taskId,
+          principal,
           tools,
           ...(Array.isArray(rec["pathGlobs"])
             ? {
@@ -710,22 +807,26 @@ export function registerSafetySubsystem(
           ...(rec["allowUnderReadOutsideText"] === true
             ? { allowUnderReadOutsideText: true }
             : {}),
-          home: homedir(),
+          home: daemon.getEnvironment()?.home ?? homedir(),
           ...(workspaceDir ? { workspace: workspaceDir } : {}),
         };
         const grant = grantStore.issue(input);
         return { ok: true, grant };
       },
-      "safety.revoke": (params) => {
+      "safety.revoke": (params, ctx) => {
+        const principal = ctx.principal?.trim();
+        if (!principal) {
+          throw new Error("safety.revoke requires an authenticated client principal.");
+        }
         const rec = (typeof params === "object" && params !== null ? params : {}) as Record<
           string,
           unknown
         >;
         if (typeof rec["grantId"] === "string" && rec["grantId"].trim()) {
-          return { ok: true, revoked: grantStore.revokeGrant(rec["grantId"]) };
+          return { ok: true, revoked: grantStore.revokeGrant(rec["grantId"], principal) };
         }
         if (typeof rec["taskId"] === "string" && rec["taskId"].trim()) {
-          return { ok: true, revokedCount: grantStore.revokeTask(rec["taskId"]) };
+          return { ok: true, revokedCount: grantStore.revokeTask(rec["taskId"], principal) };
         }
         throw new Error("safety.revoke requires grantId or taskId.");
       },
@@ -738,7 +839,7 @@ export function registerSafetySubsystem(
           unknown
         >;
         const snapshotId = typeof rec["snapshotId"] === "string" ? rec["snapshotId"] : "";
-        return snapshotUndo.undo(snapshotId);
+        return snapshotUndo.undo(snapshotId, { by: "user", asked: false });
       },
       "safety.audit": (params) => {
         if (!costAudit) {

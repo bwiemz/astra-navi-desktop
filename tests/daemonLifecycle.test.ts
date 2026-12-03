@@ -2,12 +2,13 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { generateServiceUnit, installServiceUnit, uninstallServiceUnit } from "../src/daemon/serviceUnits.ts";
 
 const tempDirs: string[] = [];
+let prevDataDir: string | undefined;
 
 async function makeTempDir(prefix = "astranavi-daemon-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -15,8 +16,13 @@ async function makeTempDir(prefix = "astranavi-daemon-"): Promise<string> {
   return dir;
 }
 
+beforeEach(() => {
+  prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+});
+
 afterEach(async () => {
-  delete process.env["ASTRA_NAVI_DATA_DIR"];
+  if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+  else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
   delete process.env["ASTRA_NAVI_DAEMON_SOCKET"];
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();

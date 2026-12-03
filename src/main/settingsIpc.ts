@@ -53,11 +53,12 @@ import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
 import { StationAccount, whyNotThese } from "../core/stationAccount.ts";
 import {
   buildRedactedSupportBundle,
-  collectMcpRedactionLists,
+  collectConfigRedactionLists,
   formatSupportBundleJson,
 } from "../core/supportBundle.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
+import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import {
@@ -856,14 +857,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       autoHideMenuBar: true,
       backgroundColor: "#59c8f5",
       title: "Astra Navi Desktop settings",
-      webPreferences: {
+      webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        devTools: !app.isPackaged,
-      },
+        isPackaged: app.isPackaged,
+      }),
     });
     settingsWindow = window;
     window.removeMenu();
@@ -872,8 +869,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       if (settingsWindow === window) settingsWindow = null;
     });
     // The page is the app's own and goes nowhere else.
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    window.webContents.on("will-navigate", (event) => event.preventDefault());
+    attachNavigationGuards(window.webContents, { kind: "deny-all" });
     void window.loadURL(`${deps.appOrigin}/settings.html`);
   }
 
@@ -902,18 +898,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       checkBootstrapStatus(),
     ]);
 
-    const mcpRedaction = collectMcpRedactionLists(config.value.mcp.servers);
-    const credentialLiterals: string[] = [
-      config.value.search.braveApiKey,
-      config.value.inference.apiKey,
-      ...mcpRedaction.credentials,
-    ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-    const identifierLiterals: string[] = [
-      config.value.search.searxngUrl,
-      stationAccount()?.username,
-      ...config.value.fleet.machines.flatMap((m) => [m.name, m.host, m.user]),
-      ...mcpRedaction.identifiers,
-    ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+    const redaction = collectConfigRedactionLists(config.value, {
+      stationUsername: stationAccount()?.username ?? null,
+    });
 
     const enabledTier10Flags = Object.entries(config.value.tier10)
       .filter(([, enabled]) => enabled)
@@ -946,8 +933,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         stationOpen: config.value.devices.station,
         enabledTier10Flags,
       },
-      credentialLiterals,
-      extraSecretLiterals: identifierLiterals,
+      credentialLiterals: redaction.credentials,
+      mcpEnvLiterals: redaction.mcpCredentials,
+      extraSecretLiterals: redaction.identifiers,
     });
 
     const json = formatSupportBundleJson(bundle);

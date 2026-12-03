@@ -25,7 +25,7 @@ import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
 import type { NoticeWatch } from "../core/notices.ts";
-import { describeInferenceLocality } from "../core/openaiBackend.ts";
+import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
   configFile,
   dataDir,
@@ -34,7 +34,7 @@ import {
 } from "../core/paths.ts";
 import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
-import { collectMcpRedactionLists } from "../core/supportBundle.ts";
+import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -83,6 +83,11 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import {
+  attachNavigationGuards,
+  buildHardenedWebPreferences,
+  isWebContentsGuarded,
+} from "./windowSecurity.ts";
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
@@ -197,7 +202,13 @@ function appState(showNotice: boolean): AppState {
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage,
     clickThrough,
-    inferenceBackend: describeInferenceLocality(config.value.inference),
+    inferenceBackend:
+      daemon?.getEffectiveInferenceLocality() ??
+      describeEffectiveInferenceLocality({
+        inference: config.value.inference,
+        binding: config.value.routing.bindings["default"] ?? null,
+        providers: config.value.providers,
+      }),
   };
 }
 
@@ -319,15 +330,11 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     alwaysOnTop: !solidDocked,
     show: false,
     title: WINDOW_TITLE,
-    webPreferences: {
+    webPreferences: buildHardenedWebPreferences({
       preload: join(import.meta.dirname, "../preload/index.cjs"),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      devTools: !app.isPackaged,
+      isPackaged: app.isPackaged,
       backgroundThrottling: false,
-    },
+    }),
   });
   mainWindow = window;
   if (!solidDocked) {
@@ -359,9 +366,10 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
-  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event, url) => {
-    if (!url.startsWith(`${APP_ORIGIN}/`)) event.preventDefault();
+  attachNavigationGuards(window.webContents, {
+    kind: "app-origin",
+    appOrigin: APP_ORIGIN,
+    allowedPathnames: ["/", "/index.html"],
   });
   void window.loadURL(`${APP_ORIGIN}/index.html`);
   return window;
@@ -969,6 +977,17 @@ async function main(): Promise<void> {
     void shutDown().finally(() => app.quit());
   });
 
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-attach-webview", (ev) => ev.preventDefault());
+    contents.on("will-navigate", (ev) => {
+      if (!isWebContentsGuarded(contents)) ev.preventDefault();
+    });
+    contents.on("will-redirect", (ev) => {
+      if (!isWebContentsGuarded(contents)) ev.preventDefault();
+    });
+  });
+
   await app.whenReady();
 
   browserDeck = new BrowserDeck({
@@ -1016,6 +1035,13 @@ async function main(): Promise<void> {
       new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
     formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
     uiBridge: {
+      supportsPermissionPrompts: true,
+      onRouteChanged: () => {
+        queueMicrotask(() => {
+          sendToWindow("app:state", appState(false));
+          rebuildTrayMenu();
+        });
+      },
       onBrainEvent: (event) => {
         if (event.type === "status" && event.state === "thinking") {
           ttsThisTurn = 0;
@@ -1207,41 +1233,35 @@ async function main(): Promise<void> {
     importModel,
     importModelFile,
     aiReportContext: () => {
-      const loc = describeInferenceLocality(config.value.inference);
+      const loc =
+        daemon?.getEffectiveInferenceLocality() ??
+        describeEffectiveInferenceLocality({
+          inference: config.value.inference,
+          binding: config.value.routing.bindings["default"] ?? null,
+          providers: config.value.providers,
+        });
       const rawBrain = config.value.brain;
       const localBrainLabel =
         rawBrain in BRAIN_MODELS
           ? BRAIN_MODELS[rawBrain as BrainModel["id"]].label
           : (findCatalogEntry(rawBrain)?.model.label ?? safeBrainLabel(rawBrain));
       const brainLabel =
-        config.value.inference.provider === "openai-compatible"
+        loc.provider === "openai-compatible"
           ? `${config.value.inference.model.trim() || "OpenAI-compatible model"} (${loc.scope})`
-          : localBrainLabel;
-      const mcpRedaction = collectMcpRedactionLists(config.value.mcp.servers);
-      const extraSecrets = [
-        config.value.search.searxngUrl,
-        config.value.providers.openai.baseUrl,
-        config.value.providers.anthropic.baseUrl,
-        config.value.providers.gemini.baseUrl,
-        settings.stationUsername(),
-        ...config.value.fleet.machines.flatMap((m) => [m.name, m.host, m.user]),
-        ...mcpRedaction.identifiers,
-      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-      const mcpEnvSecrets = [
-        config.value.search.braveApiKey,
-        config.value.inference.apiKey,
-        config.value.providers.openai.apiKey,
-        config.value.providers.anthropic.apiKey,
-        config.value.providers.gemini.apiKey,
-        ...mcpRedaction.credentials,
-      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+          : loc.provider !== "local" && loc.provider !== "local-llama"
+            ? loc.label
+            : localBrainLabel;
+      const redaction = collectConfigRedactionLists(config.value, {
+        stationUsername: settings.stationUsername(),
+      });
       return {
         appVersion: app.getVersion(),
         reportsDir: join(dataDir(), "ai-reports"),
         brainLabel,
         inferenceScope: loc.scope,
-        extraSecrets,
-        mcpEnvSecrets,
+        extraSecrets: redaction.identifiers,
+        mcpEnvSecrets: redaction.mcpCredentials,
+        credentialSecrets: redaction.credentials,
       };
     },
   });

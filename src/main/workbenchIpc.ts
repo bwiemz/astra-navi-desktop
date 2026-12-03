@@ -14,6 +14,7 @@ import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
+import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 
 /**
  * Single secondary Electron window (`workbench.html`) consolidating Mission Control,
@@ -111,14 +112,10 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
       autoHideMenuBar: true,
       backgroundColor: "#0f172a",
       title: "Astra Navi — Workbench",
-      webPreferences: {
+      webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/workbench.cjs"),
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        devTools: !app.isPackaged,
-      },
+        isPackaged: app.isPackaged,
+      }),
     });
     wbWindow = win;
     win.removeMenu();
@@ -133,8 +130,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
         pageReady = false;
       }
     });
-    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    win.webContents.on("will-navigate", (event) => event.preventDefault());
+    attachNavigationGuards(win.webContents, { kind: "deny-all" });
     void win.loadURL(`${deps.appOrigin}/workbench.html`);
   }
 
