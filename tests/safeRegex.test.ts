@@ -222,6 +222,21 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
         sample: `${"a".repeat(10000)}\u00e9\u00c9`,
         expected: true,
       },
+      {
+        pattern: "(http|https)://(www\\.)?example\\.(com|org|net)",
+        sample: "https://www.example.org",
+        expected: true,
+      },
+      {
+        pattern: "(a|b)(c|d)(e|f)(g|h)(i|j)(k|l)(m|n)(o|p)",
+        sample: "acegikmo",
+        expected: true,
+      },
+      {
+        pattern: "(foo|bar)-(baz|qux)-(a|b)-(c|d)-(e|f)-(g|h)-(i|j)",
+        sample: "foo-qux-a-d-e-h-i",
+        expected: true,
+      },
     ];
 
     for (const { pattern, sample, expected } of validPatterns) {
@@ -232,7 +247,34 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     }
   });
 
-  it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, and non-ASCII (?i:...) across all 5 F17e entry points in < 50ms", async () => {
+  it("rejects exponential unquantified and ?-quantified alternation chains in < 50ms", () => {
+    const unquantifiedAndOptionalVectors = [
+      `${"(a|a)".repeat(47)}=`,
+      `${"(a|a|a)".repeat(34)}=`,
+      `${"(|a)".repeat(59)}=`,
+      `${"(a|aa)".repeat(39)}=`,
+      `${"((a|a)(a|a))".repeat(17)}=`,
+      `${"(?:a|a)".repeat(29)}=`,
+      `${"(.|.)".repeat(47)}=`,
+      `${"(a|aa|aaa|aaaa)?".repeat(12)}=`,
+      `${"(a|aa|aaa|aaaa|aaaaa)?".repeat(10)}=`,
+      `${"(a|b|c|d|e)?".repeat(12)}=`,
+      `${"((a|b|c|d|e))?".repeat(12)}=`,
+      `${"((a|a)|(a|a))".repeat(17)}=`,
+      `${"((a|a)|(b|b))".repeat(17)}=`,
+      `${"(a|aa){1}".repeat(12)}=`,
+    ];
+
+    for (const pattern of unquantifiedAndOptionalVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "alternationChain"), pattern).toThrow(
+        /Unsafe regular expression/i,
+      );
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+  });
+
+  it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");
     const wsDir = join(dir, "ws");
@@ -246,6 +288,9 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       ".*a.*a.*=",
       ".{0,10000}.{0,10000}.{0,10000}=",
       "(?i:\\u00e9|\\u00c9)+$",
+      `${"(a|a)".repeat(40)}=`,
+      `${"(|a)".repeat(40)}=`,
+      `${"(a|aa|aaa|aaaa)?".repeat(12)}=`,
     ];
     const rec = new WorkflowRecorder({ dataDir });
     await rec.startRecording({ name: "Base Flow", requiredCapabilities: ["fs.read"] });

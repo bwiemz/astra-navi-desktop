@@ -4,6 +4,8 @@ export const MAX_SAFE_REGEX_QUANTIFIERS = 12;
 export const MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH = 3;
 export const MAX_SAFE_REGEX_FIXED_REPEAT = 256;
 export const MAX_SAFE_REGEX_VARIABLE_REPEAT = 64;
+export const MAX_SAFE_REGEX_AMBIGUOUS_ALTERNATIONS = 6;
+export const MAX_SAFE_REGEX_BRANCH_FACTOR = 64;
 
 type CharInterval = readonly [number, number];
 
@@ -702,6 +704,117 @@ function collectGroupCharIntervals(branches: readonly RegexAtom[][]): CharInterv
   return acc;
 }
 
+function hasOverlappingBranchFirstSets(branches: readonly RegexAtom[][]): boolean {
+  const firstSets: CharInterval[][] = [];
+  for (const alt of branches) {
+    const first = branchFirstCharIntervals(alt);
+    if (first.length === 0) {
+      return true;
+    }
+    for (const prev of firstSets) {
+      if (intervalsOverlap(prev, first)) {
+        return true;
+      }
+    }
+    firstSets.push(first);
+  }
+  return false;
+}
+
+function countEffectiveGroupAlternatives(branches: readonly RegexAtom[][]): number {
+  if (branches.length > 1) {
+    return branches.length;
+  }
+  const onlyBranch = branches[0];
+  if (!onlyBranch) return 1;
+  let product = 1;
+  for (const atom of onlyBranch) {
+    if (atom.kind === "group" && atom.max >= 1) {
+      const inner = countEffectiveGroupAlternatives(atom.branches);
+      product = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, product * inner);
+    }
+  }
+  return product;
+}
+
+function computeBranchingFactor(
+  atoms: readonly RegexAtom[],
+  state: { ambiguousAlternationCount: number },
+  label: string,
+): number {
+  let seqFactor = 1;
+  for (const atom of atoms) {
+    if (atom.kind !== "group" || atom.max === 0) {
+      continue;
+    }
+    if (atom.max > 1) {
+      // Repeating groups already disallow inner ambiguous alternations (via validateAlternations)
+      // and inner quantifiers (via groupHasInnerQuantifier).
+      continue;
+    }
+
+    const branchFactors = atom.branches.map((branch) =>
+      computeBranchingFactor(branch, state, label),
+    );
+    const isMultiBranch = atom.branches.length > 1;
+    const isOptional = atom.min === 0;
+    const isAmbiguousMultiBranch =
+      isMultiBranch &&
+      (atom.branches.some(branchCanMatchEmpty) || hasOverlappingBranchFirstSets(atom.branches));
+
+    if (isAmbiguousMultiBranch) {
+      state.ambiguousAlternationCount += 1;
+      if (state.ambiguousAlternationCount > MAX_SAFE_REGEX_AMBIGUOUS_ALTERNATIONS) {
+        throw new Error(
+          `Unsafe regular expression in ${label}: exceeds maximum of ${MAX_SAFE_REGEX_AMBIGUOUS_ALTERNATIONS} ambiguous alternations.`,
+        );
+      }
+    }
+
+    let atomFactor: number;
+    if (isAmbiguousMultiBranch) {
+      let sum = 0;
+      for (const f of branchFactors) {
+        sum += f;
+      }
+      atomFactor = sum + (isOptional ? 1 : 0);
+    } else if (isMultiBranch && isOptional) {
+      let sum = 0;
+      for (const f of branchFactors) {
+        sum += f;
+      }
+      atomFactor = sum + 1;
+    } else if (isMultiBranch) {
+      let maxBranch = 1;
+      for (const f of branchFactors) {
+        if (f > maxBranch) maxBranch = f;
+      }
+      atomFactor = maxBranch;
+    } else {
+      const innerFactor = branchFactors[0] ?? 1;
+      if (isOptional) {
+        const effectiveAlts = countEffectiveGroupAlternatives(atom.branches);
+        if (effectiveAlts > 1) {
+          atomFactor = Math.max(innerFactor, effectiveAlts) + 1;
+        } else {
+          atomFactor = innerFactor;
+        }
+      } else {
+        atomFactor = innerFactor;
+      }
+    }
+
+    atomFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, atomFactor);
+    seqFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, seqFactor * atomFactor);
+    if (seqFactor > MAX_SAFE_REGEX_BRANCH_FACTOR) {
+      throw new Error(
+        `Unsafe regular expression in ${label}: alternation branching factor exceeds maximum of ${MAX_SAFE_REGEX_BRANCH_FACTOR}.`,
+      );
+    }
+  }
+  return seqFactor;
+}
+
 function validateAlternations(
   branches: readonly RegexAtom[][],
   label: string,
@@ -885,7 +998,9 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
     label,
   );
   validateAlternations(parsed.branches, label, false);
+  const branchState = { ambiguousAlternationCount: 0 };
   for (const branch of parsed.branches) {
+    computeBranchingFactor(branch, branchState, label);
     analyzeSequence(branch, [], label);
   }
   return compiled;
