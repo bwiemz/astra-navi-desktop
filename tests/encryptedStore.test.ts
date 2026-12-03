@@ -1160,6 +1160,158 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       }
     }
   });
+
+  it("refuses symlinked her.db/her.db-wal/her.db-shm without calling keyring.setSecret and guards un-loaded ConversationArchive.clear() with HerStore", async () => {
+    const sha256 = async (path: string) =>
+      createHash("sha256").update(await readFile(path)).digest("hex");
+
+    // 1. Seed an external sealed DB + sealed WAL in extDir
+    const extDir = await makeTempDir("astra-sym-ext-");
+    const extEnc = new EncryptedStore({ dataDir: extDir, passphrase: "victim-wal-passphrase" });
+    const extDbPath = join(extDir, "her.db");
+    const extDb = new HerStore(extDbPath, { encryptedStore: extEnc });
+    extDb.ensureM2Tables();
+    extDb.settle();
+    extDb.run(
+      "INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)",
+      "2026-12-03T06:30:00.000Z",
+      extEnc.sealField("external sealed secret", "turn:said"),
+      extEnc.sealField("external sealed reply", "turn:reply"),
+      0,
+    );
+    const extWalCopy = join(extDir, "sealed-copy.wal");
+    copyFileSync(`${extDbPath}-wal`, extWalCopy);
+    extDb.close();
+
+    // 2. Symlinked her.db-wal pointing to external sealed WAL: detectExistingCiphertextSync must NOT follow symlink,
+    //    and verifyKeyAccess() MUST refuse even with matching passphrase and with missing keyring key (setCalls === 0)
+    const symWalDir = await makeTempDir("astra-sym-wal-");
+    const localSchemaDb = new HerStore(join(symWalDir, "her.db"));
+    localSchemaDb.ensureM2Tables();
+    localSchemaDb.close();
+    await symlink(extWalCopy, join(symWalDir, "her.db-wal"));
+
+    expect(detectExistingCiphertextSync(symWalDir)).toEqual([]);
+    const rightWalEnc = new EncryptedStore({ dataDir: symWalDir, passphrase: "victim-wal-passphrase" });
+    expect(() => rightWalEnc.verifyKeyAccess()).toThrow(/Refused symlink WAL file "her\.db-wal"/);
+    const wrongWalEnc = new EncryptedStore({ dataDir: symWalDir, passphrase: "wrong-wal-passphrase" });
+    expect(() => wrongWalEnc.verifyKeyAccess()).toThrow(/Refused symlink WAL file "her\.db-wal"/);
+
+    let walSetCalls = 0;
+    const missingKeyWalEnc = new EncryptedStore({
+      dataDir: symWalDir,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      keyring: {
+        getSecret: () => null,
+        setSecret: () => {
+          walSetCalls += 1;
+        },
+      },
+    });
+    expect(() => missingKeyWalEnc.verifyKeyAccess()).toThrow(/Refused symlink WAL file "her\.db-wal"/);
+    expect(walSetCalls).toBe(0);
+
+    // 3. Symlinked her.db with missing keyring key throws symlink refusal WITHOUT calling keyring.setSecret (setCalls === 0)
+    const symDbDir = await makeTempDir("astra-sym-db-");
+    await symlink(extDbPath, join(symDbDir, "her.db"));
+    expect(detectExistingCiphertextSync(symDbDir)).toEqual([]);
+
+    let dbSetCalls = 0;
+    const missingKeyDbEnc = new EncryptedStore({
+      dataDir: symDbDir,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      keyring: {
+        getSecret: () => null,
+        setSecret: () => {
+          dbSetCalls += 1;
+        },
+      },
+    });
+    expect(() => missingKeyDbEnc.verifyKeyAccess()).toThrow(
+      /Refused symlink SQLite database "her\.db"/,
+    );
+    expect(dbSetCalls).toBe(0);
+    await expect(missingKeyDbEnc.writeEncrypted("notes.enc", "should-not-set-key")).rejects.toThrow(
+      /Refused symlink SQLite database "her\.db"/,
+    );
+    expect(dbSetCalls).toBe(0);
+
+    // 4. Symlinked her.db-shm is also refused before WAL replay or keyring mutation
+    const symShmDir = await makeTempDir("astra-sym-shm-");
+    const shmSeedDb = new HerStore(join(symShmDir, "her.db"));
+    shmSeedDb.ensureM2Tables();
+    shmSeedDb.close();
+    await symlink(extWalCopy, join(symShmDir, "her.db-shm"));
+    expect(() =>
+      new EncryptedStore({ dataDir: symShmDir, passphrase: "victim-wal-passphrase" }).verifyKeyAccess(),
+    ).toThrow(/Refused symlink SHM file "her\.db-shm"/);
+
+    // 5. ConversationArchive constructed WITH HerStore (this.store) refuses clear() before load() when conversations.enc exists,
+    //    and succeeds once loaded (or when conversations.enc does not exist).
+    const arcStoreDir = await makeTempDir("astra-arc-store-clear-");
+    const arcEnc = new EncryptedStore({ dataDir: arcStoreDir, passphrase: "arc-store-pass" });
+    const seedFileArc = new ConversationArchive(
+      join(arcStoreDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: arcEnc },
+    );
+    await seedFileArc.load();
+    await seedFileArc.add({
+      at: "2026-12-03T06:35:00.000Z",
+      said: "must survive unloaded clear with store",
+      reply: "kept safe",
+      outside: false,
+    });
+    const arcEncPath = join(arcStoreDir, "conversations.enc");
+    const arcHash = await sha256(arcEncPath);
+
+    const herDb = new HerStore(join(arcStoreDir, "her.db"), { encryptedStore: arcEnc });
+    const unloadedWithStore = new ConversationArchive(
+      join(arcStoreDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      herDb,
+      { encryptedStore: arcEnc },
+    );
+    await expect(unloadedWithStore.clear()).rejects.toThrow(/before load\(\)/i);
+    expect(existsSync(arcEncPath)).toBe(true);
+    expect(await sha256(arcEncPath)).toBe(arcHash);
+
+    // Without encryptedStore attached to an in-memory HerStore, clear() also refuses while conversations.enc exists
+    const inMemDb = new HerStore(":memory:");
+    const noEncWithStore = new ConversationArchive(
+      join(arcStoreDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      inMemDb,
+    );
+    await expect(noEncWithStore.clear()).rejects.toThrow(/without an EncryptedStore/i);
+    expect(existsSync(arcEncPath)).toBe(true);
+    expect(await sha256(arcEncPath)).toBe(arcHash);
+    inMemDb.close();
+
+    // Once load() succeeds, clear() removes turns and conversations.enc cleanly
+    await unloadedWithStore.load();
+    await unloadedWithStore.clear();
+    expect(existsSync(arcEncPath)).toBe(false);
+    herDb.close();
+
+    // Fresh HerStore without conversations.enc continues to allow clear()
+    const freshStoreDir = await makeTempDir("astra-arc-store-fresh-");
+    const freshEnc = new EncryptedStore({ dataDir: freshStoreDir, passphrase: "fresh-store-pass" });
+    const freshHerDb = new HerStore(join(freshStoreDir, "her.db"), { encryptedStore: freshEnc });
+    const freshWithStore = new ConversationArchive(
+      join(freshStoreDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      freshHerDb,
+      { encryptedStore: freshEnc },
+    );
+    await expect(freshWithStore.clear()).resolves.toBeUndefined();
+    freshHerDb.close();
+  });
 });
 
 function dirnamePlaceholder(filePath: string): string {
