@@ -1,5 +1,5 @@
 import type { ConversationArchive } from "./archive.ts";
-import type { Memory } from "./memory.ts";
+import { isUntrustedOrLocalOnlyMemory, type Memory } from "./memory.ts";
 import type { DurableMission } from "./missionPlan.ts";
 import { gigabytes, spareStorage, type StorageItem } from "./selfCheck.ts";
 import type { HerStore } from "./store.ts";
@@ -333,12 +333,13 @@ export function auditUnreferencedModels(
 
 /** Executes the full nightly memory & storage maintenance pass when window guards pass. */
 export async function runNightlyHygiene(deps: HygieneRunDeps): Promise<HygieneReport> {
+  const safeMemories = (deps.memories ?? []).filter((m) => !isUntrustedOrLocalOnlyMemory(m));
   const gate = canRunHygieneWindow(deps.window);
   if (!gate.allowed) {
     return {
       ran: false,
       reason: gate.reason,
-      deduped: { kept: [...(deps.memories ?? [])], mergedGroups: [], dropIds: [] },
+      deduped: { kept: safeMemories, mergedGroups: [], dropIds: [] },
       contradictions: [],
       archivedMissions: [],
       vacuumed: false,
@@ -347,7 +348,7 @@ export async function runNightlyHygiene(deps: HygieneRunDeps): Promise<HygieneRe
   }
 
   const deduped = deduplicateMemories(
-    deps.memories ?? [],
+    safeMemories,
     deps.vectors ?? new Map<string, Float32Array>(),
     deps.dedupeThreshold ?? DEDUPE_COSINE_THRESHOLD,
   );

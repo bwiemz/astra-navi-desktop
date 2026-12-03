@@ -132,6 +132,18 @@ const MemorySchema = z.object({
   quarantined: z.boolean().optional(),
   /** Human-readable quarantine reason when `quarantined === true`. */
   quarantineReason: z.string().max(240).optional(),
+  /** Out-of-band trust marker (`"untrusted"` for external/connector content). */
+  trust: z.enum(["trusted", "untrusted"]).optional(),
+  /** Out-of-band taint marker (`true` for untrusted/connector content). */
+  tainted: z.boolean().optional(),
+  /** Data classification lock (`"local-only"` blocks cloud upload & remote sync). */
+  classification: z.enum(["public", "workspace", "private", "local-only"]).optional(),
+  /** Source connector kind if originated from a connector. */
+  connectorKind: z
+    .enum(["files", "email", "chat", "browser", "calendar", "transcript", "screen_timeline"])
+    .optional(),
+  /** Source connector URI if originated from a connector. */
+  connectorUri: z.string().max(1000).optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
@@ -316,11 +328,28 @@ export function isTrustedProvenance(cls: ProvenanceClass): boolean {
   return cls === "owner_direct" || cls === "agent_inferred";
 }
 
-/** True when a memory is active (not invalidated, not quarantined, and not outside_tainted). */
+/** True for untrusted, tainted, connector-originated, or local-only memories excluded from auto-prompts & sync. */
+export function isUntrustedOrLocalOnlyMemory(
+  memory: Pick<
+    Memory,
+    "trust" | "tainted" | "classification" | "connectorKind" | "provenanceClass" | "quarantined" | "tags" | "source"
+  > & { kind?: Memory["kind"] },
+): boolean {
+  return (
+    memory.quarantined === true ||
+    memory.tainted === true ||
+    memory.trust === "untrusted" ||
+    memory.classification === "local-only" ||
+    memory.connectorKind !== undefined ||
+    inferProvenanceClass({ ...memory, kind: memory.kind ?? "fact" }) === "outside_tainted" ||
+    (Array.isArray(memory.tags) && memory.tags.includes("connector"))
+  );
+}
+
+/** True when a memory is active (not invalidated, not quarantined, not untrusted/local-only, and not outside_tainted). */
 export function isActiveMemory(memory: Memory): boolean {
   if (memory.validUntil !== undefined && memory.validUntil !== null) return false;
-  if (memory.quarantined === true) return false;
-  if (inferProvenanceClass(memory) === "outside_tainted") return false;
+  if (isUntrustedOrLocalOnlyMemory(memory)) return false;
   return true;
 }
 
@@ -574,6 +603,18 @@ export interface SaveInput {
   autonomous?: boolean;
   /** Forces MemoryDojo/MINJA/MemoryGraft poison screening even on direct saves. */
   enforcePoisonCheck?: boolean;
+  trust?: "trusted" | "untrusted";
+  tainted?: boolean;
+  classification?: "public" | "workspace" | "private" | "local-only";
+  connectorKind?:
+    | "files"
+    | "email"
+    | "chat"
+    | "browser"
+    | "calendar"
+    | "transcript"
+    | "screen_timeline";
+  connectorUri?: string;
 }
 
 export interface MutationSourceEvent {
@@ -667,6 +708,8 @@ export interface AllMemoriesOptions {
   includeQuarantined?: boolean;
   includeOutsideTainted?: boolean;
   includeExcluded?: boolean;
+  includeUntrusted?: boolean;
+  includeLocalOnly?: boolean;
 }
 
 export interface MemoryStoreOptions {
@@ -1159,6 +1202,18 @@ export class MemoryStore {
       if (!options.includeOutsideTainted && inferProvenanceClass(memory) === "outside_tainted") {
         return false;
       }
+      if (
+        !options.includeUntrusted &&
+        (memory.tainted === true ||
+          memory.trust === "untrusted" ||
+          memory.connectorKind !== undefined ||
+          (Array.isArray(memory.tags) && memory.tags.includes("connector")))
+      ) {
+        return false;
+      }
+      if (!options.includeLocalOnly && memory.classification === "local-only") {
+        return false;
+      }
       if (!options.includeExcluded && this.exclusionPolicy?.isMemoryExcluded(memory)) {
         return false;
       }
@@ -1178,6 +1233,8 @@ export class MemoryStore {
       includeQuarantined: true,
       includeOutsideTainted: true,
       includeExcluded: true,
+      includeUntrusted: true,
+      includeLocalOnly: true,
     });
   }
 
@@ -1431,6 +1488,11 @@ export class MemoryStore {
       ...(normSubject ? { subject: normSubject } : {}),
       ...(normField ? { field: normField } : {}),
       ...(cleanValue ? { value: cleanValue } : {}),
+      ...(input.trust !== undefined ? { trust: input.trust } : {}),
+      ...(input.tainted !== undefined ? { tainted: input.tainted } : {}),
+      ...(input.classification !== undefined ? { classification: input.classification } : {}),
+      ...(input.connectorKind !== undefined ? { connectorKind: input.connectorKind } : {}),
+      ...(input.connectorUri !== undefined ? { connectorUri: input.connectorUri } : {}),
     };
     this.memories.push(memory);
     this.syncSingleMemory(memory);
@@ -2572,7 +2634,7 @@ export class MemoryStore {
 
   /** The block of memory placed in the assistant's instructions at the start of a conversation. */
   snapshot(maxChars = 6000, namespace?: string, userAddress?: string): string {
-    const list = this.scoped(namespace);
+    const list = this.scoped(namespace).filter((m) => !isUntrustedOrLocalOnlyMemory(m));
     const byRecent = (a: Memory, b: Memory): number => b.updatedAt.localeCompare(a.updatedAt);
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits || byRecent(a, b);
     const of = (kind: MemoryKind): Memory[] => list.filter((m) => m.kind === kind);

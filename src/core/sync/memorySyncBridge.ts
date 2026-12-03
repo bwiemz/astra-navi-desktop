@@ -18,6 +18,7 @@ import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import {
   detectMemoryPoisoning,
   inferProvenanceClass,
+  isUntrustedOrLocalOnlyMemory,
   MEMORY_KINDS,
   MemoryContractError,
   type Memory,
@@ -345,7 +346,7 @@ export class MemorySyncBridge {
 
     for (const memory of allMemories) {
       const prov = inferProvenanceClass(memory);
-      if (memory.quarantined === true || prov === "outside_tainted") {
+      if (isUntrustedOrLocalOnlyMemory(memory)) {
         skipped += 1;
         continue;
       }
@@ -407,7 +408,11 @@ export class MemorySyncBridge {
 
     if (this.episodicGraph) {
       for (const ep of this.episodicGraph.listActive(100)) {
-        if (ep.provenanceClass === "outside_tainted") {
+        if (
+          ep.provenanceClass === "outside_tainted" ||
+          ep.activeApp === "screen_timeline" ||
+          ep.contextBucket.startsWith("connector:")
+        ) {
           skipped += 1;
           continue;
         }
@@ -496,6 +501,18 @@ export class MemorySyncBridge {
         const tags = Array.isArray(val["tags"])
           ? val["tags"].filter((t): t is string => typeof t === "string")
           : [];
+
+        if (
+          val["tainted"] === true ||
+          val["trust"] === "untrusted" ||
+          val["classification"] === "local-only" ||
+          val["connectorKind"] !== undefined ||
+          val["provenanceClass"] === "outside_tainted" ||
+          tags.includes("connector")
+        ) {
+          rejected += 1;
+          continue;
+        }
 
         const reason = typeof val["reason"] === "string" ? val["reason"] : undefined;
         const sourceExcerpt =

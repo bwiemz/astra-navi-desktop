@@ -1834,6 +1834,7 @@ export class AstraDaemon {
       config: this.config,
       memory,
       recall: this.recall,
+      ...(this.connectorManager ? { connectors: this.connectorManager } : {}),
       learner: this.learner,
       archive: this.archive,
       actions: this.actions,

@@ -712,6 +712,8 @@ export class LocalEngine {
   private disposed = false;
   /** Last observed GPU total VRAM in bytes, shared with vision sidecar `"auto"` resolution. */
   private lastTotalVramBytes: number | null = null;
+  /** True once a session has read strictly local-only data (e.g. connectors); blocks cross-turn cloud leaks. */
+  private sessionLocalOnly = false;
 
   constructor(options: EngineOptions) {
     this.options = options;
@@ -741,9 +743,28 @@ export class LocalEngine {
     return this.modelRouter;
   }
 
+  markSessionLocalOnly(): void {
+    this.sessionLocalOnly = true;
+    const existingKinds = this.activeTaskContext.dataKinds ?? [];
+    if (!existingKinds.includes("local-only")) {
+      this.activeTaskContext = {
+        ...this.activeTaskContext,
+        dataKinds: [...existingKinds, "local-only"],
+      };
+    }
+  }
+
+  clearSessionLocalOnly(): void {
+    this.sessionLocalOnly = false;
+  }
+
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
-    this.activeTaskContext = context;
+    const mergedKinds = this.sessionLocalOnly
+      ? [...new Set([...(context.dataKinds ?? []), "local-only"])]
+      : context.dataKinds;
+    this.activeTaskContext =
+      mergedKinds !== undefined ? { ...context, dataKinds: mergedKinds } : context;
     if (nextTask !== this.activeTaskId) {
       this.syncHistoryFromActiveSession();
       this.routedStale = true;
@@ -1425,6 +1446,9 @@ export class LocalEngine {
   setHistory(items: ChatHistoryItem[]): void {
     const prevLocalCount = this.history.length;
     const cleanNext = items.filter((item) => item.type !== "system");
+    if (cleanNext.length === 0) {
+      this.sessionLocalOnly = false;
+    }
     if (this.routedSession && !this.routedStale) {
       const system = this.routedSession.session
         .getChatHistory()
@@ -1623,6 +1647,7 @@ export class LocalEngine {
     targetProvider: ProviderKind,
     targetLocality: ProviderLocality,
   ): Promise<ChatHistoryItem[]> {
+    if (this.sessionLocalOnly) return [];
     const clean = history.filter((item) => item.type !== "system");
     if (clean.length === 0) return [];
     const groups: ChatHistoryItem[][] = [];

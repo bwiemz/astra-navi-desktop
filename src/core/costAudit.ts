@@ -34,6 +34,8 @@ export const DISCLOSED_DATA_KINDS = [
   "command",
   "remote",
   "phone",
+  "connector",
+  "local-only",
 ] as const;
 
 export type DisclosedDataKind = (typeof DISCLOSED_DATA_KINDS)[number];
@@ -42,6 +44,9 @@ export function disclosedKindsForTool(toolName: string): DisclosedDataKind[] {
   const lower = toolName.trim().toLowerCase();
   if (!lower) return ["tool_output"];
   if (lower.startsWith("mcp:")) return ["mcp"];
+  if (lower === "search_connectors" || lower.includes("connector")) {
+    return ["local-only", "connector"];
+  }
   if (
     lower === "read_file" ||
     lower === "write_file" ||

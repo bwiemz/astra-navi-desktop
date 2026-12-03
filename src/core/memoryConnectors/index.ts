@@ -1,6 +1,6 @@
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
-import { tokenize, type MemoryStore } from "../memory.ts";
+import { detectMemoryPoisoning, tokenize, type MemoryStore } from "../memory.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { ftsQuery, type HerStore } from "../store.ts";
 import { withoutUnseen } from "../unseen.ts";
@@ -15,6 +15,7 @@ import {
   CONNECTOR_KINDS,
   CONNECTOR_SCOPE_PROMPTS,
   connectorConfigKey,
+  normalizeConnectorRecord,
   requireSingleConnectorKind,
   type ConnectorContext,
   type ConnectorIngestResult,
@@ -27,6 +28,11 @@ import {
 } from "./types.ts";
 
 export * from "./types.ts";
+export {
+  frameUntrustedConnectorRecords,
+  sanitizeConnectorFragment,
+  type FrameConnectorOptions,
+} from "./quarantine.ts";
 export { FilesConnector, type FilesConnectorOptions } from "./files.ts";
 export { EmailConnector, type EmailConnectorOptions } from "./email.ts";
 export { ChatConnector, type ChatConnectorOptions } from "./chat.ts";
@@ -461,7 +467,11 @@ export class MemoryConnectorManager {
     let skipped = 0;
 
     const context: ConnectorContext = {
-      exclusionPolicy: contextOverride?.exclusionPolicy ?? this.exclusionPolicy,
+      exclusionPolicy:
+        contextOverride?.exclusionPolicy ??
+        this.exclusionPolicy ??
+        this.memoryStore.getExclusionPolicy() ??
+        undefined,
       workspaceDir: contextOverride?.workspaceDir ?? this.workspaceDir,
       ...(contextOverride?.approvedRoots ? { approvedRoots: contextOverride.approvedRoots } : {}),
     };
@@ -487,32 +497,22 @@ export class MemoryConnectorManager {
       skipped += res.skipped;
       errors.push(...res.errors);
 
-      for (const record of res.records) {
-        if (isConnectorRecordExcluded(this.exclusionPolicy, record)) {
+      for (const rawRecord of res.records) {
+        const record = normalizeConnectorRecord(rawRecord);
+        if (isConnectorRecordExcluded(context.exclusionPolicy, record)) {
           skipped += 1;
           continue;
         }
 
-        const kind =
-          record.sourceKind === "calendar" || record.sourceKind === "transcript"
-            ? "episode"
-            : "fact";
-        try {
-          await this.memoryStore.save({
-            kind,
-            text: `${record.text} (${record.sourceUri})`,
-            source: "imported",
-            provenanceClass: record.provenanceClass,
-            reason: `Ingested via ${record.sourceKind} connector`,
-            sourceExcerpt: `${record.sourceUri} — ${record.text}`.slice(0, 240),
-            tags: [...new Set([record.sourceKind, record.sourceUri, ...record.tags])],
-            validFrom: record.timestamp,
-            ingestedAt: record.timestamp,
-            enforcePoisonCheck: true,
-          });
-        } catch (error) {
+        const poison = detectMemoryPoisoning(record.text, [
+          ...(record.title ? [record.title] : []),
+          ...record.tags,
+        ]);
+        if (poison.poisoned) {
           skipped += 1;
-          errors.push(error instanceof Error ? error.message : String(error));
+          errors.push(
+            `Blocked poisoned connector payload (${poison.category}): ${poison.reasons[0] ?? "policy"}`,
+          );
           continue;
         }
 
@@ -522,14 +522,14 @@ export class MemoryConnectorManager {
         const sanitizedMeta = record.metadata
           ? (sanitizeMetadataValue(record.metadata) as Record<string, unknown>)
           : undefined;
-        const cleanRecord: MemoryConnectorRecord = {
+        const cleanRecord: MemoryConnectorRecord = normalizeConnectorRecord({
           ...record,
           ...(record.title
             ? { title: withoutSecrets(withoutUnseen(record.title)).replace(/\s+/g, " ").trim() }
             : {}),
           tags: sanitizedTags,
           ...(sanitizedMeta ? { metadata: sanitizedMeta } : {}),
-        };
+        });
 
         this.indexedRecords.set(cleanRecord.id, cleanRecord);
         if (this.store && this.store.isOpen) {
@@ -651,17 +651,20 @@ export class MemoryConnectorManager {
           } catch {
             parsedMeta = undefined;
           }
-          candidates.set(item.id, {
-            id: item.id,
-            sourceKind: item.source_kind as ConnectorKind,
-            sourceUri: decodedSourceUri,
-            title: decodedTitle || undefined,
-            text: decodedText,
-            timestamp: item.timestamp,
-            provenanceClass: item.provenance_class as MemoryConnectorRecord["provenanceClass"],
-            tags: parsedTags,
-            ...(parsedMeta && Object.keys(parsedMeta).length > 0 ? { metadata: parsedMeta } : {}),
-          });
+          candidates.set(
+            item.id,
+            normalizeConnectorRecord({
+              id: item.id,
+              sourceKind: item.source_kind as ConnectorKind,
+              sourceUri: decodedSourceUri,
+              title: decodedTitle || undefined,
+              text: decodedText,
+              timestamp: item.timestamp,
+              provenanceClass: item.provenance_class as MemoryConnectorRecord["provenanceClass"],
+              tags: parsedTags,
+              ...(parsedMeta && Object.keys(parsedMeta).length > 0 ? { metadata: parsedMeta } : {}),
+            }),
+          );
         }
       }
     }

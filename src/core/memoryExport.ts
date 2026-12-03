@@ -15,6 +15,7 @@ import {
   inferProvenanceClass,
   isActiveMemory,
   isGraphEdgeExcluded,
+  isUntrustedOrLocalOnlyMemory,
   MEMORY_KINDS,
   MemoryContractError,
   MemoryStore,
@@ -234,8 +235,7 @@ export async function exportMemoryBundle(
     const exportedMemories: Memory[] = [];
 
     for (const m of rawMemories) {
-      const prov = inferProvenanceClass(m);
-      if (m.quarantined === true || prov === "outside_tainted") {
+      if (isUntrustedOrLocalOnlyMemory(m)) {
         excludedIds.add(m.id);
         continue;
       }
@@ -271,7 +271,12 @@ export async function exportMemoryBundle(
             exclusionPolicy: options.exclusionPolicy,
             limit: 500,
           })
-          .filter((ep) => !options.exclusionPolicy?.isEpisodeExcluded(ep))
+          .filter(
+            (ep) =>
+              ep.activeApp !== "screen_timeline" &&
+              !ep.contextBucket.startsWith("connector:") &&
+              !options.exclusionPolicy?.isEpisodeExcluded(ep),
+          )
           .map(sanitizeEpisodeForExport)
       : [];
 

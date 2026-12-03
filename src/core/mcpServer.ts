@@ -47,7 +47,13 @@ import {
   type MemoryAccessScope,
   type NormalizedMemoryAccessScope,
 } from "./listenerSecurity.ts";
-import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isUntrustedOrLocalOnlyMemory,
+  MemoryStore,
+  type Memory,
+} from "./memory.ts";
 import { isPrivatePath, isSensitivePath, type PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, safePercentDecode, type ToolSequenceGuard } from "./riskRules.ts";
 import {
@@ -436,7 +442,7 @@ export class McpServer {
     pathGlobs?: readonly string[],
     authIdentity?: AuthenticatedMcpIdentity,
   ): boolean {
-    if (!isActiveMemory(m)) return false;
+    if (!isActiveMemory(m) || isUntrustedOrLocalOnlyMemory(m)) return false;
     if (authIdentity && !isMemoryInAccessScope(m, authIdentity.memoryScope)) return false;
     if (this.getExclusionPolicy()?.isMemoryExcluded(m)) return false;
     const refs = extractMemoryPathRefs(m);

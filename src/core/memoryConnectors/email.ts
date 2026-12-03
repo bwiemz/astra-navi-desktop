@@ -184,6 +184,9 @@ export class EmailConnector implements MemoryConnector {
           text: screened.text,
           timestamp: ts,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags,
           metadata: {
             from: cleanFrom,

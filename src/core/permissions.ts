@@ -245,6 +245,7 @@ export const TOOLS = {
   keepWatch: "keep_watch",
   notifications: "notifications",
   agenda: "agenda",
+  searchConnectors: "search_connectors",
 } as const;
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -261,6 +262,7 @@ const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   TOOLS.listenToPc,
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
+  TOOLS.searchConnectors,
 ]);
 /** Tools that never change anything, whatever they are given. */
 const ONLY_LOOKS: ReadonlySet<string> = new Set([
@@ -278,6 +280,7 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
   TOOLS.listenToPc,
   // Reading them is switched on by the user; the switch is the consent.
   TOOLS.notifications,
+  TOOLS.searchConnectors,
 ]);
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */

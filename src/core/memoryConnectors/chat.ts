@@ -163,6 +163,9 @@ export class ChatConnector implements MemoryConnector {
           text: screened.text,
           timestamp: ts,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags,
           metadata: { sender, channel },
         });

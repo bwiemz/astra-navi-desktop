@@ -6,6 +6,7 @@ import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConn
 import {
   inferProvenanceClass,
   isActiveMemory,
+  isUntrustedOrLocalOnlyMemory,
   meaningfulTokens,
   normalizeEntity,
   searchableText,
@@ -530,7 +531,10 @@ export class Recall {
           includeOutsideTainted: options.includeOutsideTainted,
         });
     const pool = rawPool.filter(
-      (m) => !skip.has(m.kind) && !activeExclusion?.isMemoryExcluded(m),
+      (m) =>
+        !skip.has(m.kind) &&
+        !isUntrustedOrLocalOnlyMemory(m) &&
+        !activeExclusion?.isMemoryExcluded(m),
     );
     const filteredOutCount = Math.max(0, historyPool.length - pool.length);
     const poolIds = new Set(pool.map((m) => m.id));

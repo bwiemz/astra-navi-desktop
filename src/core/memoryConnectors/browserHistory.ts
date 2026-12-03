@@ -139,6 +139,9 @@ export class BrowserHistoryConnector implements MemoryConnector {
           text: screened.text,
           timestamp: ts,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags: ["browser", `url:${cleanUrl}`],
         });
       }

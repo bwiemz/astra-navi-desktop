@@ -119,6 +119,9 @@ export class CalendarConnector implements MemoryConnector {
           text: screened.text,
           timestamp: startIso,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags,
           metadata: {
             uid: cleanUid,

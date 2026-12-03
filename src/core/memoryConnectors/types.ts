@@ -194,6 +194,9 @@ export interface ConnectorStatusView extends ConnectorOptInState {
   scopePrompt: ConnectorScopePrompt;
 }
 
+export type ConnectorTrust = "untrusted";
+export type ConnectorClassification = "local-only";
+
 export interface MemoryConnectorRecord {
   id: string;
   sourceKind: ConnectorKind;
@@ -202,8 +205,23 @@ export interface MemoryConnectorRecord {
   text: string;
   timestamp: string;
   provenanceClass: ProvenanceClass;
+  trust: ConnectorTrust;
+  tainted: true;
+  classification: ConnectorClassification;
   tags: string[];
   metadata?: Record<string, unknown>;
+}
+
+export function normalizeConnectorRecord(
+  record: Omit<MemoryConnectorRecord, "trust" | "tainted" | "classification"> &
+    Partial<Pick<MemoryConnectorRecord, "trust" | "tainted" | "classification">>,
+): MemoryConnectorRecord {
+  return {
+    ...record,
+    trust: "untrusted",
+    tainted: true,
+    classification: "local-only",
+  };
 }
 
 export interface ConnectorIngestResult {

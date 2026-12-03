@@ -462,6 +462,7 @@ interface MemoryConnectorManagerLike {
     errors?: readonly string[];
     records?: readonly MemoryConnectorRecordLike[];
   }>;
+  search?(query: string, limit?: number): readonly MemoryConnectorRecordLike[];
 }
 
 interface MemoryConnectorsModuleLike extends Record<string, unknown> {
@@ -1207,10 +1208,11 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       ];
 
       for (const expected of expectedQueries) {
-        const hits = memory.search(expected.query, 5);
+        const hits = manager.search ? manager.search(expected.query, 5) : [];
         expect(hits.length).toBeGreaterThan(0);
         const serializedHits = JSON.stringify(hits);
         expect(serializedHits).toContain(expected.uriFragment);
+        expect(memory.search(expected.query, 5)).toEqual([]);
         if (ingestRes.records && ingestRes.records.length > 0) {
           expect(
             ingestRes.records.some(

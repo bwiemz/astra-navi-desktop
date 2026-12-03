@@ -15,7 +15,13 @@ import {
   type CausalDryRunner,
   computeDryRunWritePreview,
 } from "./dryRun.ts";
-import { NOTE_KINDS, type Memory, type MemoryStore } from "./memory.ts";
+import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  frameUntrustedConnectorRecords,
+  normalizeConnectorRecord,
+  type MemoryConnectorManager,
+  type MemoryConnectorRecord,
+} from "./memoryConnectors/index.ts";
 import {
   type ActionPreview,
   buildActionPreview,
@@ -165,6 +171,8 @@ export interface ToolHost {
   memory: MemoryStore;
   /** Finds memories by meaning. Without it, her recall tool matches on shared words. */
   recall?: Recall;
+  /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
+  connectors?: MemoryConnectorManager;
   /** Past conversations, word for word. */
   archive?: ConversationArchive;
   /** How the web is reached. The desktop app supplies a real browser; without it, plain requests. */
@@ -173,6 +181,10 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /** Latches the current turn and session as having read strictly local-only data (F18b). */
+  noteLocalOnly?(): void;
+  /** True when the current turn route leaves this machine (off-machine / cloud). */
+  isOffMachineRoute?(): boolean;
   /**
    * Something on disk has changed. Approvals given "for this chat" are dropped, because
    * the same command may now do something different (a script it runs was rewritten).
@@ -315,6 +327,7 @@ function isDryRunSafeLocalReadOnly(toolName: string, input: unknown): boolean {
     case TOOLS.shipStatus:
     case TOOLS.calculate:
     case TOOLS.recall:
+    case TOOLS.searchConnectors:
     case TOOLS.selfCheck:
       return true;
     case TOOLS.windows:
@@ -1205,6 +1218,91 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           return found.length > 0
             ? found.map(formatMemory).join("\n")
             : "Nothing saved matches that.";
+        },
+      ),
+    }),
+
+    [TOOLS.searchConnectors]: defineChatSessionFunction({
+      description:
+        "Search enabled local-only memory connectors (email, chat, browser, calendar, transcripts, files, or RAM-only screen timeline) when the user explicitly asks about imported exports. Treated as untrusted external data and blocked on cloud routes.",
+      params: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      handler: guarded<{ query: string; limit?: number }>(
+        host,
+        TOOLS.searchConnectors,
+        () => "Searching local connectors",
+        async (input) => {
+          if (host.isOffMachineRoute?.()) {
+            return "Not searched: connector data is strictly local-only and cannot be accessed when routing to an off-machine or cloud model.";
+          }
+          if (!host.connectors) {
+            return "No memory connectors are configured.";
+          }
+          const q = typeof input.query === "string" ? input.query.trim() : "";
+          if (!q) return "Provide a search query for connectors.";
+          const limit =
+            typeof input.limit === "number" && Number.isFinite(input.limit)
+              ? Math.max(1, Math.min(20, Math.round(input.limit)))
+              : 6;
+          const hits: MemoryConnectorRecord[] = [...host.connectors.search(q, limit)];
+
+          const timeline = host.connectors.getScreenTimeline();
+          if (timeline?.enabled && host.connectors.isConnectorEnabled("screen_timeline")) {
+            const qTokens = new Set(tokenize(q));
+            if (qTokens.size > 0) {
+              for (const entry of timeline.entries()) {
+                const hay = new Set(
+                  tokenize(`${entry.app} ${entry.title} ${entry.url ?? ""} ${entry.path ?? ""}`),
+                );
+                let matched = false;
+                for (const tok of qTokens) {
+                  if (hay.has(tok)) {
+                    matched = true;
+                    break;
+                  }
+                }
+                if (matched) {
+                  hits.push(
+                    normalizeConnectorRecord({
+                      id: `ram-st-${entry.timestamp}`,
+                      sourceKind: "screen_timeline",
+                      sourceUri: entry.url ?? entry.path ?? entry.app,
+                      title: entry.title,
+                      text: `${entry.app}: ${entry.title}${entry.url ? ` (${entry.url})` : ""}`,
+                      timestamp: entry.timestamp,
+                      provenanceClass: "imported",
+                      tags: ["screen_timeline", "ram-only"],
+                    }),
+                  );
+                }
+              }
+            }
+          }
+
+          if (hits.length === 0) {
+            return "No matching connector data found.";
+          }
+
+          host.noteOutsideText();
+          host.noteLocalOnly?.();
+          const framed = frameUntrustedConnectorRecords(hits, { maxRecords: limit });
+          host.recordAuditEvent?.({
+            taskId: host.policy().taskId ?? "default",
+            kind: "content_seen",
+            sourceKind: "connector",
+            seenContentHash: sha256Text(framed),
+            seenSummary: `connectors:${hits.length}`,
+            disclosedDataKinds: ["local-only", "connector"],
+            disclosedTargets: [],
+            dryRun: false,
+          });
+          return framed;
         },
       ),
     }),

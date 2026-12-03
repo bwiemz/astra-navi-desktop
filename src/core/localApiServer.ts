@@ -46,7 +46,13 @@ import {
 } from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { extractMemoryPathRefs, McpServer, type McpServerOptions } from "./mcpServer.ts";
-import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isUntrustedOrLocalOnlyMemory,
+  MemoryStore,
+  type Memory,
+} from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
@@ -262,7 +268,7 @@ export class LocalApiServer {
     ctx: PolicyContext = this.resolvePolicyContext(),
     identity?: VerifiedListenerToken,
   ): boolean {
-    if (!isActiveMemory(m)) return false;
+    if (!isActiveMemory(m) || isUntrustedOrLocalOnlyMemory(m)) return false;
     if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
     if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
