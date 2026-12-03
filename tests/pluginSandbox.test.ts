@@ -1125,4 +1125,100 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       expect(await probeBwrapNodeAllowsNet()).toBe(directResult);
     }
   });
+
+  it("fails closed without spawning bwrap when dispose() is called while probeBwrap() or probeNodeAllowsNet() is pending", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    // 1. dispose() called while probeBwrap() is pending
+    const entryBytes1 = Buffer.from('export default async () => ({ ok: true });\n', "utf8");
+    const manifest1 = {
+      id: "com.astra.dispose-probe-bwrap",
+      name: "Dispose Probe Bwrap",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Tests dispose during pending probeBwrap",
+      entry: "index.mjs",
+      permissions: ["register_tool"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(entryBytes1).digest("hex"),
+    };
+    let resolveProbeBwrap!: (ok: boolean) => void;
+    let probeBwrapStarted = false;
+    const sbox1 = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      platform: "linux",
+      probeBwrap: () => {
+        probeBwrapStarted = true;
+        return new Promise<boolean>((resolve) => {
+          resolveProbeBwrap = resolve;
+        });
+      },
+    });
+    const exec1Promise = sbox1.execute({
+      manifest: manifest1,
+      signature: signPluginManifest(manifest1, privateKey),
+      entryBytes: entryBytes1,
+    });
+    for (let i = 0; i < 20 && !probeBwrapStarted; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(probeBwrapStarted).toBe(true);
+    await sbox1.dispose();
+    resolveProbeBwrap(true);
+    const res1 = await exec1Promise;
+    expect(res1.ok).toBe(false);
+    expect(res1.blocked).toBe(true);
+    expect(res1.isolated).toBe(false);
+    expect(res1.sandboxBackend).toBe("none");
+    expect(res1.reason).toMatch(/disposed/i);
+
+    // 2. dispose() called while probeNodeAllowsNet() is pending (connect_mcp plugin)
+    const entryBytes2 = Buffer.from('export default async () => ({ ok: true });\n', "utf8");
+    const manifest2 = {
+      id: "com.astra.dispose-probe-net",
+      name: "Dispose Probe Net",
+      version: "1.0.0",
+      author: "Tester",
+      description: "Tests dispose during pending probeNodeAllowsNet",
+      entry: "index.mjs",
+      permissions: ["connect_mcp"] as PluginPermissionScope[],
+      sha256: createHash("sha256").update(entryBytes2).digest("hex"),
+    };
+    let resolveProbeNet!: (ok: boolean) => void;
+    let probeNetStarted = false;
+    const sbox2 = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      platform: "linux",
+      timeoutMs: 15_000,
+      probeBwrap: async () => true,
+      probeNodeAllowsNet: () => {
+        probeNetStarted = true;
+        return new Promise<boolean>((resolve) => {
+          resolveProbeNet = resolve;
+        });
+      },
+    });
+    const exec2Promise = sbox2.execute({
+      manifest: manifest2,
+      signature: signPluginManifest(manifest2, privateKey),
+      entryBytes: entryBytes2,
+    });
+    for (let i = 0; i < 40 && !probeNetStarted; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(probeNetStarted).toBe(true);
+
+    // dispose() must resolve promptly once probeNodeAllowsNet finishes without spawning bwrap (15s timeout)
+    const disposePromise = sbox2.dispose();
+    resolveProbeNet(true);
+    await disposePromise;
+    const res2 = await exec2Promise;
+    expect(res2.ok).toBe(false);
+    expect(res2.blocked).toBe(true);
+    expect(res2.isolated).toBe(false);
+    expect(res2.sandboxBackend).toBe("none");
+    expect(res2.reason).toMatch(/disposed/i);
+  });
 });

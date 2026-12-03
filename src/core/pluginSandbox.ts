@@ -35,6 +35,7 @@ export interface PluginSandboxOptions {
   preferBwrap?: boolean;
   requireBwrap?: boolean;
   probeBwrap?: () => Promise<boolean>;
+  probeNodeAllowsNet?: () => Promise<boolean>;
   policyContext?: PolicyContext;
   trustedBundledSha256?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
 }
@@ -995,6 +996,7 @@ export class PluginSandbox {
   private readonly costAudit?: CostAuditLog | (() => CostAuditLog | undefined);
   private readonly platform: NodeJS.Platform;
   private readonly probeBwrap: () => Promise<boolean>;
+  private readonly probeNodeAllowsNet: () => Promise<boolean>;
   private readonly policyContext?: PolicyContext;
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
@@ -1020,6 +1022,7 @@ export class PluginSandbox {
     this.costAudit = options.costAudit;
     this.platform = options.platform ?? process.platform;
     this.probeBwrap = options.probeBwrap ?? probeBwrapAvailable;
+    this.probeNodeAllowsNet = options.probeNodeAllowsNet ?? probeBwrapNodeAllowsNet;
     this.policyContext = options.policyContext;
   }
 
@@ -1112,6 +1115,9 @@ export class PluginSandbox {
 
     if (request.entryPath !== undefined) {
       const entryPathErr = await this.validateEntryPath(request.entryPath);
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
       if (entryPathErr) {
         return this.blockedResult(entryPathErr);
       }
@@ -1124,6 +1130,9 @@ export class PluginSandbox {
       trustedPublicKeysPem: this.trustedPublicKeysPem,
       evalContext: request.evalContext,
     });
+    if (this.disposed) {
+      return this.blockedResult("PluginSandbox has been disposed.");
+    }
     if (!verified.ok) {
       return this.blockedResult(verified.reason);
     }
@@ -1139,9 +1148,15 @@ export class PluginSandbox {
       .filter((h): h is string => typeof h === "string" && h.length > 0);
 
     if (!(await this.probeBwrap())) {
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
       return this.blockedResult(
         "Rootless bubblewrap (`bwrap`) sandbox is unavailable; refusing unsandboxed execution.",
       );
+    }
+    if (this.disposed) {
+      return this.blockedResult("PluginSandbox has been disposed.");
     }
 
     const timeoutMs = Math.max(
@@ -1159,6 +1174,9 @@ export class PluginSandbox {
     this.activeExecutions.add(execTracker);
 
     try {
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
       const entryFilename = "__plugin_entry__.mjs";
       const runnerFilename = "__plugin_runner__.mjs";
       const resultFilename = "__plugin_result__.json";
@@ -1247,7 +1265,10 @@ export class PluginSandbox {
         }
       }
 
-      const allowNetInBwrap = (allowWeb || allowMcp) && (await probeBwrapNodeAllowsNet());
+      const allowNetInBwrap = (allowWeb || allowMcp) && (await this.probeNodeAllowsNet());
+      if (this.disposed) {
+        return this.blockedResult("PluginSandbox has been disposed.");
+      }
       const nodeExecArgs = [
         "--permission",
         ...(allowNetInBwrap ? ["--allow-net"] : []),
