@@ -1777,14 +1777,28 @@ export class AstraDaemon {
         engineFreeVramBytesFn: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
       });
       const customProbe = this.options.dreamingProbe ? await this.options.dreamingProbe() : {};
-      const windowState: DreamingWindowState = {
+      const authoritativeProbe = {
         ...probed,
         ...customProbe,
+      };
+      const windowState: DreamingWindowState = {
+        ...authoritativeProbe,
         ...(overrideWindow ?? {}),
         enabled,
         localOnly: customProbe.localOnly ?? true,
         inferenceLocalityLeavesMachine:
           customProbe.inferenceLocalityLeavesMachine ?? false,
+        gameActive: authoritativeProbe.gameActive,
+        vramYielded: authoritativeProbe.vramYielded,
+        vramFreeBytes: authoritativeProbe.vramFreeBytes,
+        vramTotalBytes: authoritativeProbe.vramTotalBytes,
+        minFreeVramRatio: authoritativeProbe.minFreeVramRatio,
+        gpuBusyPercent: authoritativeProbe.gpuBusyPercent,
+        maxGpuBusyPercent: authoritativeProbe.maxGpuBusyPercent,
+        gpuTempC: authoritativeProbe.gpuTempC,
+        cpuThrottled: authoritativeProbe.cpuThrottled,
+        onAcPower: authoritativeProbe.onAcPower,
+        conversationActive: authoritativeProbe.conversationActive,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);
@@ -3660,11 +3674,29 @@ export class AstraDaemon {
         const rawWindow = params["window"];
         let windowOverride: Partial<DreamingWindowState> | undefined;
         if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
-          const filtered = { ...(rawWindow as Partial<DreamingWindowState>) };
-          delete filtered.enabled;
-          delete filtered.localOnly;
-          delete filtered.inferenceLocalityLeavesMachine;
-          windowOverride = filtered;
+          const blockedKeys = new Set([
+            "enabled",
+            "localOnly",
+            "inferenceLocalityLeavesMachine",
+            "gameActive",
+            "vramYielded",
+            "vramFreeBytes",
+            "vramTotalBytes",
+            "minFreeVramRatio",
+            "freeVramRatio",
+            "gpuBusyPercent",
+            "gpuBusyPct",
+            "maxGpuBusyPercent",
+            "gpuTempC",
+            "cpuThrottled",
+            "onAcPower",
+            "conversationActive",
+          ]);
+          windowOverride = Object.fromEntries(
+            Object.entries(rawWindow as Record<string, unknown>).filter(
+              ([key]) => !blockedKeys.has(key),
+            ),
+          ) as Partial<DreamingWindowState>;
         }
         return this.runDreamingNow(windowOverride);
       },

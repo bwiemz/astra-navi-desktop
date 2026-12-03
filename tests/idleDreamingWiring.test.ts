@@ -180,12 +180,38 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
 
       probeWindow = { ...probeWindow, gameActive: true };
       expect(((await rpcRun?.({}, { emitEvent: () => undefined })) as { ran: boolean }).ran).toBe(false);
+      expect(
+        ((await rpcRun?.(
+          {
+            window: {
+              gameActive: false,
+              vramYielded: false,
+              freeVramRatio: 1,
+              gpuBusyPct: 0,
+              gpuBusyPercent: 0,
+              gpuTempC: 35,
+              onAcPower: true,
+              conversationActive: false,
+              userAway: true,
+            },
+          },
+          { emitEvent: () => undefined },
+        )) as { ran: boolean }).ran,
+      ).toBe(false);
+      expect((await daemon.runDreamingNow({ gameActive: false, onAcPower: true })).ran).toBe(false);
 
       probeWindow = { ...probeWindow, gameActive: false, vramYielded: true };
       expect(((await rpcRun?.({}, { emitEvent: () => undefined })) as { ran: boolean }).ran).toBe(false);
 
       probeWindow = { ...probeWindow, vramYielded: false, onAcPower: false };
       expect(((await rpcRun?.({}, { emitEvent: () => undefined })) as { ran: boolean }).ran).toBe(false);
+      expect(
+        ((await rpcRun?.(
+          { window: { onAcPower: true, userAway: true } },
+          { emitEvent: () => undefined },
+        )) as { ran: boolean }).ran,
+      ).toBe(false);
+      expect((await daemon.runDreamingNow({ onAcPower: true })).ran).toBe(false);
 
       probeWindow = { ...probeWindow, onAcPower: true, gpuTempC: 76 };
       expect(((await rpcRun?.({}, { emitEvent: () => undefined })) as { ran: boolean }).ran).toBe(false);
