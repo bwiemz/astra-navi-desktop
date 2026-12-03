@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env as hfEnv } from "@huggingface/transformers";
@@ -133,11 +133,26 @@ async function seedLegacyV4Profile(
 
 interface BackupSqliteInfo {
   readonly path: string;
+  readonly encrypted: boolean;
   readonly userVersion: number;
   readonly turnCount: number;
 }
 
-async function findPreMigrationBackupSqliteFiles(dataDir: string): Promise<BackupSqliteInfo[]> {
+async function readSqliteBackupInfo(dbPath: string, encrypted: boolean): Promise<BackupSqliteInfo | null> {
+  const ro = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const userVersion = Number(ro.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    const turnCount = Number(ro.prepare("SELECT COUNT(*) AS c FROM turns").get()?.["c"] ?? 0);
+    return { path: dbPath, encrypted, userVersion, turnCount };
+  } finally {
+    ro.close();
+  }
+}
+
+async function findPreMigrationBackupSqliteFiles(
+  dataDir: string,
+  options?: { enc?: EncryptedStore; tmpDir?: string },
+): Promise<BackupSqliteInfo[]> {
   const found: BackupSqliteInfo[] = [];
 
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -159,15 +174,32 @@ async function findPreMigrationBackupSqliteFiles(dataDir: string): Promise<Backu
       const st = await stat(fullPath);
       if (st.size < SQLITE_HEADER.length) continue;
       const bytes = await readFile(fullPath);
-      if (!bytes.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) continue;
 
-      const ro = new DatabaseSync(fullPath, { readOnly: true });
-      try {
-        const userVersion = Number(ro.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
-        const turnCount = Number(ro.prepare("SELECT COUNT(*) AS c FROM turns").get()?.["c"] ?? 0);
-        found.push({ path: fullPath, userVersion, turnCount });
-      } finally {
-        ro.close();
+      if (entry.name.startsWith("pre-migration.her-db.") && entry.name.endsWith(".enc")) {
+        expect(
+          bytes.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER),
+          `Encrypted pre-migration backup ${entry.name} must not expose plaintext SQLite header on disk`,
+        ).toBe(false);
+        if (!options?.enc) continue;
+        const decrypted = options.enc.readEncryptedSync(entry.name);
+        if (!decrypted.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) continue;
+        const tempDbPath = join(options.tmpDir ?? dataDir, `decrypted-backup-${randomUUID()}.db`);
+        await writeFile(tempDbPath, decrypted, { mode: 0o600 });
+        try {
+          const info = await readSqliteBackupInfo(tempDbPath, true);
+          if (info) {
+            found.push({ ...info, path: fullPath });
+          }
+        } finally {
+          await rm(tempDbPath, { force: true });
+        }
+        continue;
+      }
+
+      if (!bytes.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) continue;
+      const info = await readSqliteBackupInfo(fullPath, false);
+      if (info) {
+        found.push(info);
       }
     }
   };
@@ -231,9 +263,12 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
       store.close();
     }
 
-    const backups = await findPreMigrationBackupSqliteFiles(env.dataDir);
+    const backups = await findPreMigrationBackupSqliteFiles(env.dataDir, {
+      enc,
+      tmpDir: env.tmpDir,
+    });
     expect(backups.length).toBeGreaterThanOrEqual(1);
-    expect(backups.some((b) => b.userVersion === 4 && b.turnCount >= 2)).toBe(true);
+    expect(backups.some((b) => b.encrypted && b.userVersion === 4 && b.turnCount >= 2)).toBe(true);
   });
 
   // F11-T1-02
@@ -514,10 +549,10 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
     const env = await makeIsolatedEnv("f11-t2-01");
     const { dbPath } = await seedLegacyV4Profile(env.dataDir);
 
-    // Inject conflicting v5 table while keeping user_version = 4 so step 5 fails inside transaction
+    // Inject conflicting v5 column on episodes while keeping user_version = 4 so step 5 fails inside transaction after backup
     const raw = new DatabaseSync(dbPath);
     try {
-      raw.exec("CREATE TABLE memory_facts (id TEXT PRIMARY KEY);");
+      raw.exec("ALTER TABLE episodes ADD COLUMN source_turn_id TEXT;");
       raw.exec("PRAGMA user_version = 4;");
     } finally {
       raw.close();
@@ -541,9 +576,12 @@ describe("E2E-M2 F11: Safe DB Migrations, VACUUM & Plaintext Canary", () => {
       verify.close();
     }
 
-    const backups = await findPreMigrationBackupSqliteFiles(env.dataDir);
+    const backups = await findPreMigrationBackupSqliteFiles(env.dataDir, {
+      enc,
+      tmpDir: env.tmpDir,
+    });
     expect(backups.length).toBeGreaterThanOrEqual(1);
-    expect(backups.some((b) => b.userVersion === 4 && b.turnCount >= 2)).toBe(true);
+    expect(backups.some((b) => b.encrypted && b.userVersion === 4 && b.turnCount >= 2)).toBe(true);
   });
 
   // F11-T2-02
