@@ -81,6 +81,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     orders: deps.orders,
     skills: deps.skills,
     traces: deps.traces,
+    onPluginsChanged: deps.onPluginsChanged,
     isAuthorizedSender: fromWorkbenchWindow,
   });
   const wave2Ipc = createWave2Ipc({

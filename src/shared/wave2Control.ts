@@ -41,6 +41,7 @@ export interface Wave2PluginView {
   defaultEnabled: boolean;
   enabled: boolean;
   approved?: boolean;
+  signedPluginsEnabled?: boolean;
   verifiedSignature?: boolean;
   platformSupported?: boolean;
   bwrapAvailable?: boolean;

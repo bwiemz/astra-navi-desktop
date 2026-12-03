@@ -24,7 +24,7 @@ const CalendarSchema = z.object({
     .refine((source) => whyNotThisCalendar(source) === null),
 });
 
-const ConfigSchema = z.object({
+export const ConfigSchema = z.object({
   /**
    * Which language model she thinks with: "auto" (picked for this computer), "small",
    * "standard", "large", "xl", or the full path of any GGUF model file.
@@ -366,7 +366,7 @@ const ConfigSchema = z.object({
         )
         .max(24)
         .default([]),
-      enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/)).max(32).default([]),
+      enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)).max(32).default([]),
     })
     .prefault({}),
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */

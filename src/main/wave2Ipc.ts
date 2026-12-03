@@ -268,6 +268,7 @@ export async function buildWave2Snapshot(
   });
 
   const enabledSet = new Set(wave2.enabledPlugins);
+  const signedPluginsEnabled = cfg.tier10.signedPlugins === true;
   const platform = deps.platform ?? process.platform;
   const platformSupported = platform === "linux";
   const platformCheck = await checkPluginPlatformSupport({
@@ -286,12 +287,15 @@ export async function buildWave2Snapshot(
       evalContext: evalCtx,
     });
     const verifiedSignature = verified.ok;
+    const isApproved = signedPluginsEnabled && enabledSet.has(manifest.id);
     const verificationError = !verified.ok
       ? verified.reason
       : !platformCheck.ok
         ? platformCheck.reason
-        : undefined;
-    const isEnabled = enabledSet.has(manifest.id) && verifiedSignature && platformCheck.ok;
+        : enabledSet.has(manifest.id) && !signedPluginsEnabled
+          ? "Global signedPlugins flag (tier10.signedPlugins) is disabled."
+          : undefined;
+    const isEnabled = isApproved && verifiedSignature && platformCheck.ok;
     plugins.push({
       id: manifest.id,
       name: manifest.name,
@@ -299,7 +303,8 @@ export async function buildWave2Snapshot(
       description: manifest.description,
       defaultEnabled: manifest.defaultEnabled ?? false,
       enabled: isEnabled,
-      approved: enabledSet.has(manifest.id),
+      approved: isApproved,
+      signedPluginsEnabled,
       verifiedSignature,
       platformSupported,
       bwrapAvailable,
@@ -570,6 +575,9 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (enabled) nextSet.add(cleanId);
         else nextSet.delete(cleanId);
         await deps.config.update({
+          ...(enabled
+            ? { tier10: { ...deps.config.value.tier10, signedPlugins: true } }
+            : {}),
           wave2: { ...deps.config.value.wave2, enabledPlugins: [...nextSet].sort() },
         });
         await deps.onPluginsChanged?.();
