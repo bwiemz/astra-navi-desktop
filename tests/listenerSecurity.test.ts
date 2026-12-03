@@ -10,6 +10,7 @@ import {
   PerClientRateLimiter,
   SseClientRegistry,
   applyHardenedHttpServerTimeouts,
+  buildHardenedHttpServerOptions,
   disableSocketTimeoutForSse,
   extractBearerToken,
   formatHostForUrl,
@@ -152,6 +153,16 @@ describe("listenerSecurity", () => {
         { mode: "loopback", expectedPort: 47822 },
       );
       expect(arrayHost.ok).toBe(false);
+
+      const dupRawHost = validateHttpHostHeader(
+        {
+          headers: { host: "127.0.0.1:47822" },
+          rawHeaders: ["Host", "127.0.0.1:47822", "host", "evil.com:47822"],
+        },
+        { mode: "loopback", expectedPort: 47822 },
+      );
+      expect(dupRawHost.ok).toBe(false);
+      if (!dupRawHost.ok) expect(dupRawHost.status).toBe(403);
     });
 
     it("allows absent Origin, allows exact same-port Origin, and blocks cross-origin / null / malformed Origins", () => {
@@ -185,6 +196,21 @@ describe("listenerSecurity", () => {
         expect(res.ok).toBe(false);
         if (!res.ok) expect(res.status).toBe(403);
       }
+
+      const dupRawOrigin = validateHttpOriginHeader(
+        {
+          headers: { origin: "http://127.0.0.1:47822" },
+          rawHeaders: [
+            "Origin",
+            "http://127.0.0.1:47822",
+            "origin",
+            "https://evil.com",
+          ],
+        },
+        { expectedPort: 47822 },
+      );
+      expect(dupRawOrigin.ok).toBe(false);
+      if (!dupRawOrigin.ok) expect(dupRawOrigin.status).toBe(403);
     });
   });
 
@@ -262,6 +288,16 @@ describe("listenerSecurity", () => {
           alexPrivateScope,
         ),
       ).toBe(false);
+
+      // Episode defaults: enabled only when un-namespaced/wildcard AND shared visibility included
+      expect(defaultScope.allowEpisodes).toBe(true);
+      expect(normalizeMemoryAccessScope({ namespaces: ["*"], visibilities: ["shared"] }).allowEpisodes).toBe(true);
+      expect(normalizeMemoryAccessScope({ namespaces: ["work"] }).allowEpisodes).toBe(false);
+      expect(normalizeMemoryAccessScope({ visibilities: ["public"] }).allowEpisodes).toBe(false);
+      expect(normalizeMemoryAccessScope({ visibilities: [] }).allowEpisodes).toBe(false);
+      expect(
+        normalizeMemoryAccessScope({ namespaces: ["work"], allowEpisodes: true }).allowEpisodes,
+      ).toBe(true);
     });
 
     it("persists optional visibility and sensitivity on MemoryStore.save()", async () => {
@@ -408,6 +444,30 @@ describe("listenerSecurity", () => {
         { setTimeout: (ms: number) => calls.push(ms) } as never,
       );
       expect(calls).toEqual([0, 0, 0]);
+
+      expect(buildHardenedHttpServerOptions()).toEqual({
+        connectionsCheckingInterval: 1_000,
+        headersTimeout: 10_000,
+        requestTimeout: 15_000,
+        keepAliveTimeout: 5_000,
+        maxHeadersCount: 40,
+      });
+      expect(
+        buildHardenedHttpServerOptions({ headersTimeoutMs: 150, requestTimeoutMs: 200 }),
+      ).toEqual({
+        connectionsCheckingInterval: 150,
+        headersTimeout: 150,
+        requestTimeout: 200,
+        keepAliveTimeout: 5_000,
+        maxHeadersCount: 40,
+      });
+      expect(
+        buildHardenedHttpServerOptions({
+          headersTimeoutMs: 150,
+          requestTimeoutMs: 200,
+          connectionsCheckingIntervalMs: 50,
+        }).connectionsCheckingInterval,
+      ).toBe(50);
     });
   });
 });

@@ -36,7 +36,7 @@ export interface MemoryAccessScope {
   visibilities?: readonly MemoryVisibility[];
   /** Allowed memory kinds. When omitted, all active kinds allowed by visibility/namespace are permitted. */
   kinds?: readonly MemoryKind[];
-  /** Whether episodic graph results may be returned on search. Default `true` when `read:memory` is granted. */
+  /** Whether episodic graph results may be returned on search. Defaults to `true` only when namespaces include `""` or `"*"` and visibilities include `"shared"`; defaults to `false` for scoped tokens. */
   allowEpisodes?: boolean;
 }
 
@@ -133,7 +133,20 @@ export interface HardenedHttpTimeoutOptions {
   keepAliveTimeoutMs?: number;
   maxHeadersCount?: number;
   maxConnections?: number;
+  connectionsCheckingIntervalMs?: number;
 }
+
+export interface HardenedHttpServerOptions {
+  connectionsCheckingInterval: number;
+  headersTimeout: number;
+  requestTimeout: number;
+  keepAliveTimeout: number;
+  maxHeadersCount: number;
+}
+
+export const DEFAULT_HTTP_HEADERS_TIMEOUT_MS = 10_000;
+export const DEFAULT_HTTP_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 
 const DEFAULT_MEMORY_VISIBILITIES: readonly MemoryVisibility[] = ["public", "shared"];
 const DEFAULT_MEMORY_NAMESPACES: readonly string[] = [""];
@@ -324,13 +337,30 @@ function hasControlOrWhitespace(value: string): boolean {
   return /\s/.test(value);
 }
 
+function countRawHeaderOccurrences(
+  rawHeaders: readonly string[] | undefined,
+  headerNameLower: string,
+): number {
+  if (!Array.isArray(rawHeaders)) return 0;
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i]?.trim().toLowerCase() === headerNameLower) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /**
  * Validates HTTP `Host` header against DNS rebinding and spoofed host attacks.
  */
 export function validateHttpHostHeader(
-  req: Pick<IncomingMessage, "headers">,
+  req: Pick<IncomingMessage, "headers"> & { rawHeaders?: readonly string[] },
   options: HttpHostValidationOptions,
 ): HttpHeaderValidationResult {
+  if (countRawHeaderOccurrences(req.rawHeaders, "host") > 1) {
+    return { ok: false, status: 403, reason: "Duplicate Host header." };
+  }
   const rawHost = req.headers.host;
   if (typeof rawHost !== "string" || Array.isArray(rawHost) || rawHost.trim() === "") {
     return { ok: false, status: 403, reason: "Missing or invalid Host header." };
@@ -404,9 +434,12 @@ function defaultLoopbackOriginsForPort(port: number): Set<string> {
  * - Never emits wildcard CORS.
  */
 export function validateHttpOriginHeader(
-  req: Pick<IncomingMessage, "headers">,
+  req: Pick<IncomingMessage, "headers"> & { rawHeaders?: readonly string[] },
   options: HttpOriginValidationOptions = {},
 ): HttpHeaderValidationResult {
+  if (countRawHeaderOccurrences(req.rawHeaders, "origin") > 1) {
+    return { ok: false, status: 403, reason: "Duplicate Origin header rejected." };
+  }
   const rawOrigin = req.headers.origin;
   if (rawOrigin === undefined) {
     return { ok: true, value: null };
@@ -500,12 +533,16 @@ export function normalizeMemoryAccessScope(input?: MemoryAccessScope): Normalize
   const kinds =
     input?.kinds && input.kinds.length > 0 ? ([...new Set(input.kinds)] as MemoryKind[]) : null;
 
+  const hasDefaultOrWildcardNamespace = allowAllNamespaces || namespaces.includes("");
+  const hasSharedVisibility = visibilities.includes("shared");
+  const defaultAllowEpisodes = hasDefaultOrWildcardNamespace && hasSharedVisibility;
+
   return {
     namespaces,
     allowAllNamespaces,
     visibilities,
     kinds,
-    allowEpisodes: input?.allowEpisodes ?? true,
+    allowEpisodes: input?.allowEpisodes ?? defaultAllowEpisodes,
   };
 }
 
@@ -864,6 +901,36 @@ export class SseClientRegistry<TIdentity = unknown> {
 }
 
 /**
+ * Builds hardened Node `http.createServer` / `https.createServer` options including
+ * `connectionsCheckingInterval` so configured `headersTimeout` and `requestTimeout`
+ * values are enforced promptly instead of waiting for Node's 30-second default sweep.
+ */
+export function buildHardenedHttpServerOptions(
+  options: HardenedHttpTimeoutOptions = {},
+): HardenedHttpServerOptions {
+  const headersTimeout = Math.max(100, options.headersTimeoutMs ?? DEFAULT_HTTP_HEADERS_TIMEOUT_MS);
+  const requestTimeout = Math.max(100, options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS);
+  const keepAliveTimeout = Math.max(
+    100,
+    options.keepAliveTimeoutMs ?? DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS,
+  );
+  const maxHeadersCount = Math.max(10, options.maxHeadersCount ?? 40);
+  const connectionsCheckingInterval = Math.max(
+    25,
+    options.connectionsCheckingIntervalMs !== undefined
+      ? Math.trunc(options.connectionsCheckingIntervalMs)
+      : Math.min(1_000, headersTimeout, requestTimeout),
+  );
+  return {
+    connectionsCheckingInterval,
+    headersTimeout,
+    requestTimeout,
+    keepAliveTimeout,
+    maxHeadersCount,
+  };
+}
+
+/**
  * Applies hardened timeouts and connection caps to Node HTTP/HTTPS servers
  * (matching Station baselines) to mitigate Slowloris and socket exhaustion.
  */
@@ -871,10 +938,11 @@ export function applyHardenedHttpServerTimeouts(
   server: HttpServer | HttpsServer,
   options: HardenedHttpTimeoutOptions = {},
 ): void {
-  server.headersTimeout = Math.max(100, options.headersTimeoutMs ?? 10_000);
-  server.requestTimeout = Math.max(100, options.requestTimeoutMs ?? 15_000);
-  server.keepAliveTimeout = Math.max(100, options.keepAliveTimeoutMs ?? 5_000);
-  server.maxHeadersCount = Math.max(10, options.maxHeadersCount ?? 40);
+  const built = buildHardenedHttpServerOptions(options);
+  server.headersTimeout = built.headersTimeout;
+  server.requestTimeout = built.requestTimeout;
+  server.keepAliveTimeout = built.keepAliveTimeout;
+  server.maxHeadersCount = built.maxHeadersCount;
   server.maxConnections = Math.max(4, options.maxConnections ?? 64);
 }
 
