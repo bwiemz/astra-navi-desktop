@@ -916,6 +916,23 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
       "C:/*/*/**",
       "C:/Users/*/*/**",
       "~/Downloads/../**",
+      "/**/*.*",
+      "/**/?*.*",
+      "~/**/*.*",
+      "/Users/*/**/*.*",
+      "/home/*/**/*.*",
+      "C:/**/*.*",
+      "/*/*.*",
+      "~/*.*",
+      "/**/**.*",
+      "/**/?*.?*",
+      "/**/?*.*.*",
+      "/**/.*.*",
+      "/**/.*",
+      "/**/*.*/*",
+      "/**/{*,**}",
+      `${home}/**/*.*`,
+      `${home}/*.*`,
     ]) {
       expect(
         () => store.issue({ taskId: "t1", tools: [TOOLS.readFile], pathGlobs: [badGlob] }),
@@ -927,8 +944,15 @@ describe("CapabilityGrantStore & F6.1 permissions integration", () => {
       ).toThrow(/wildcard/i);
     }
 
-    // Positive controls: scoped directory globs remain allowed
-    for (const okGlob of ["/etc/**", "/tmp/ws/**", "~/Downloads/**", "./src/**"]) {
+    // Positive controls: scoped directory and extension globs remain allowed
+    for (const okGlob of [
+      "/etc/**",
+      "/tmp/ws/**",
+      "~/Downloads/**",
+      "./src/**",
+      "/tmp/ws/*.ts",
+      "~/Downloads/*.pdf",
+    ]) {
       expect(
         () =>
           store.issue({

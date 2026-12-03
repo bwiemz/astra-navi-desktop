@@ -531,8 +531,25 @@ function isPureWildcardSegment(segment: string): boolean {
   return segment.length > 0 && /^[*?]+$/.test(segment);
 }
 
-function areAllPureWildcardSegments(segments: readonly string[]): boolean {
-  return segments.every((segment) => isPureWildcardSegment(segment));
+function isBlanketLeafWildcardSegment(segment: string): boolean {
+  if (isPureWildcardSegment(segment) || /^[*?]*(?:\.[*?]+)+$/.test(segment)) {
+    return true;
+  }
+  if (/^\{[^{}]+\}$/.test(segment)) {
+    const inner = segment
+      .slice(1, -1)
+      .split(",")
+      .map((s) => s.trim());
+    return (
+      inner.length > 0 &&
+      inner.some((alt) => isPureWildcardSegment(alt) || /^[*?]*(?:\.[*?]+)+$/.test(alt))
+    );
+  }
+  return false;
+}
+
+function areAllBlanketWildcardSegments(segments: readonly string[]): boolean {
+  return segments.every((segment) => isBlanketLeafWildcardSegment(segment));
 }
 
 function collapseGlobWildcardSegments(pattern: string): string {
@@ -611,14 +628,14 @@ function isBlanketWildcardPattern(pattern: string): boolean {
     rest = rest.slice(2);
   }
   const parts = rest.split("/").filter(Boolean);
-  if (parts.length === 0 || areAllPureWildcardSegments(parts)) {
+  if (parts.length === 0 || areAllBlanketWildcardSegments(parts)) {
     return true;
   }
   const first = parts[0]?.toLowerCase();
   if (
     (collapsed.startsWith("/") || /^[a-zA-Z]:\//.test(collapsed)) &&
     (first === "users" || first === "home") &&
-    areAllPureWildcardSegments(parts.slice(1))
+    areAllBlanketWildcardSegments(parts.slice(1))
   ) {
     return true;
   }
@@ -639,7 +656,7 @@ function isBlanketNormalizedPathGlob(rawGlob: string, normalizedGlob: string, ho
     const cmpPrefix = process.platform === "win32" ? prefix.toLowerCase() : prefix;
     if (cmpCollapsed.startsWith(cmpPrefix)) {
       const tailParts = collapsedNorm.slice(prefix.length).split("/").filter(Boolean);
-      if (areAllPureWildcardSegments(tailParts)) return true;
+      if (areAllBlanketWildcardSegments(tailParts)) return true;
     }
   }
   return false;
