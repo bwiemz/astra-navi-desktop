@@ -35,13 +35,21 @@ import {
   describeInferenceLocality,
   openAiSideQuestion,
   OpenAiCompatibleSession,
+  type BeforeModelStepHook,
+  type BeforeModelStepResult,
   type ChatSessionLike,
   type EffectiveInferenceLocality,
   type EffectiveInferenceLocalityInput,
   type InferenceBackendConfig,
 } from "./openaiBackend.ts";
-import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
-import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import {
+  DataRoutingPolicyViolationError,
+  type DataRoutingPolicy,
+} from "./dataRoutingPolicy.ts";
+import {
+  collectPrivacySignalsFromValue,
+  type ExclusionPolicy,
+} from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
@@ -155,6 +163,8 @@ export interface EngineOptions {
   fetchImpl?: typeof fetch;
   /** Optional multi-provider model router for per-task model switching & cascade routing. */
   modelRouter?: ModelRouter;
+  /** Optional exclusion policy enforcing local-only apps/URLs/paths/titles. */
+  exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforcing local-only locks (e.g. ~/finance/**). */
   dataRoutingPolicy?: DataRoutingPolicy;
   /** Optional offline reduced-mode coordinator. */
@@ -502,7 +512,7 @@ async function isFile(path: string): Promise<boolean> {
 
 /** A separate conversation with the model for work done beside the main one. */
 export interface EngineWorker {
-  session: LlamaChatSession | OpenAiCompatibleSession;
+  session: LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike;
   /** Fires when the work must stop: the model is being let go. */
   signal: AbortSignal;
   /** Frees the worker's memory. Must always be called, however the work ended. */
@@ -654,6 +664,7 @@ export class LocalEngine {
   private routedSessionWasIsolated = false;
   private routedSessionSyncedCount = 0;
   private modelRouter?: ModelRouter;
+  private exclusionPolicy?: ExclusionPolicy;
   private dataRoutingPolicy?: DataRoutingPolicy;
   private offlineCoordinator?: OfflineCoordinator;
   private activeTaskId: string;
@@ -700,9 +711,14 @@ export class LocalEngine {
   constructor(options: EngineOptions) {
     this.options = options;
     this.modelRouter = options.modelRouter;
+    this.exclusionPolicy = options.exclusionPolicy;
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? options.modelRouter?.getDataRoutingPolicy();
     this.offlineCoordinator = options.offlineCoordinator;
     this.activeTaskId = options.activeTaskId ?? "default";
+  }
+
+  setExclusionPolicy(policy: ExclusionPolicy | undefined): void {
+    this.exclusionPolicy = policy;
   }
 
   setModelRouter(router: ModelRouter | undefined): void {
@@ -1948,6 +1964,114 @@ export class LocalEngine {
     );
   }
 
+  private async assertOffMachinePayloadAllowed(
+    scope: "private-lan" | "remote-internet",
+    extraValues: readonly unknown[],
+    extraDataKinds: readonly string[] = [],
+  ): Promise<void> {
+    if (
+      this.offlineCoordinator &&
+      !this.offlineCoordinator.isProviderLocalityAvailable(scope)
+    ) {
+      throw new DataRoutingPolicyViolationError(
+        {
+          allowed: false,
+          mode: "local-only",
+          reason:
+            this.offlineCoordinator.getState().reason ??
+            `Offline reduced mode blocks off-machine provider "openai" (${scope}).`,
+          matchedRuleId: "offline-mode",
+        },
+        scope,
+        "openai",
+      );
+    }
+    const buckets = {
+      paths: new Set<string>(this.activeTaskContext.paths ?? []),
+      urls: new Set<string>(),
+      apps: new Set<string>(this.activeTaskContext.apps ?? []),
+      titles: new Set<string>(),
+      dataKinds: new Set<string>([
+        ...(this.activeTaskContext.dataKinds ?? []),
+        ...extraDataKinds,
+      ]),
+    };
+    for (const val of extraValues) {
+      collectPrivacySignalsFromValue(val, buckets, { scanAppsInStrings: true });
+    }
+    if (this.exclusionPolicy) {
+      for (const p of buckets.paths) {
+        if (this.exclusionPolicy.isExcluded({ path: p })) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
+              matchedRuleId: "exclusion-policy",
+            },
+            scope,
+            "openai",
+          );
+        }
+      }
+      for (const u of buckets.urls) {
+        if (this.exclusionPolicy.isExcluded({ url: u })) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `Excluded URL cannot be disclosed to off-machine model: ${u}`,
+              matchedRuleId: "exclusion-policy",
+            },
+            scope,
+            "openai",
+          );
+        }
+      }
+      for (const app of buckets.apps) {
+        if (this.exclusionPolicy.isExcluded({ app })) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `Excluded application cannot be disclosed to off-machine model: ${app}`,
+              matchedRuleId: "exclusion-policy",
+            },
+            scope,
+            "openai",
+          );
+        }
+      }
+      for (const title of buckets.titles) {
+        if (this.exclusionPolicy.isExcluded({ title })) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `Excluded window title cannot be disclosed to off-machine model: ${title}`,
+              matchedRuleId: "exclusion-policy",
+            },
+            scope,
+            "openai",
+          );
+        }
+      }
+    }
+    const policy = this.dataRoutingPolicy ?? this.modelRouter?.getDataRoutingPolicy();
+    if (policy) {
+      await policy.assertAllowedAsync({
+        paths: [...buckets.paths],
+        urls: [...buckets.urls],
+        apps: [...buckets.apps],
+        titles: [...buckets.titles],
+        provenance: this.activeTaskContext.provenance,
+        dataKinds: [...buckets.dataKinds],
+        targetProvider: "openai",
+        targetLocality: scope,
+      });
+    }
+  }
+
   /**
    * Asks the model one question outside the conversation and returns its answer. Used
    * for her after-conversation note-taking. The conversation never sees it.
@@ -1965,24 +2089,12 @@ export class LocalEngine {
       if (this.disposed || this.answering) return null;
       const checked = classifyInferenceEndpoint(remote.baseUrl);
       if (!checked.ok) return null;
-      if (checked.leavesMachine) {
-        if (this.dataRoutingPolicy) {
-          const refs = [
-            ...extractMemoryPathRefs({ sourceExcerpt: instructions }),
-            ...extractMemoryPathRefs({ sourceExcerpt: text }),
-          ];
-          const paths = refs.filter((r) => !r.isUrlField).map((r) => r.ref);
-          const urls = refs.filter((r) => r.isUrlField).map((r) => r.ref);
-          await this.dataRoutingPolicy.assertAllowedAsync({
-            paths: [...(this.activeTaskContext.paths ?? []), ...paths],
-            urls,
-            apps: this.activeTaskContext.apps,
-            provenance: this.activeTaskContext.provenance,
-            dataKinds: [...(this.activeTaskContext.dataKinds ?? []), "memory", "history"],
-            targetProvider: "openai",
-            targetLocality: checked.scope,
-          });
-        }
+      if (checked.leavesMachine && checked.scope !== "local-loopback") {
+        await this.assertOffMachinePayloadAllowed(
+          checked.scope,
+          [instructions, text],
+          ["memory", "history"],
+        );
       }
       const outInstructions = checked.leavesMachine
         ? scrubTextForCloud(instructions, new Map(), this.options.home, this.options.userName)
@@ -2072,29 +2184,61 @@ export class LocalEngine {
     const remote = this.activeRemoteConfig();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
-      if (checked.ok && checked.leavesMachine && this.dataRoutingPolicy) {
-        const refs = extractMemoryPathRefs({ sourceExcerpt: instructions });
-        const paths = refs.filter((r) => !r.isUrlField).map((r) => r.ref);
-        const urls = refs.filter((r) => r.isUrlField).map((r) => r.ref);
-        await this.dataRoutingPolicy.assertAllowedAsync({
-          paths: [...(this.activeTaskContext.paths ?? []), ...paths],
-          urls,
-          apps: this.activeTaskContext.apps,
-          provenance: this.activeTaskContext.provenance,
-          dataKinds: this.activeTaskContext.dataKinds,
-          targetProvider: "openai",
-          targetLocality: checked.scope,
-        });
+      const leavesMachine = checked.ok && checked.leavesMachine && checked.scope !== "local-loopback";
+      if (leavesMachine) {
+        await this.assertOffMachinePayloadAllowed(checked.scope, [instructions]);
       }
-      const outInstructions =
-        checked.ok && checked.leavesMachine
-          ? scrubTextForCloud(instructions, new Map(), this.options.home, this.options.userName)
-          : instructions;
+      const scrub = (raw: string): string =>
+        scrubTextForCloud(raw, new Map(), this.options.home, this.options.userName);
+      const outInstructions = leavesMachine ? scrub(instructions) : instructions;
       const stop = new AbortController();
       let finish: () => void = () => undefined;
       const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
       this.sideWorks.add(entry);
-      const session = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
+      const rawSession = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
+      const session: ChatSessionLike =
+        leavesMachine && checked.ok && checked.scope !== "local-loopback"
+          ? (() => {
+              const scope = checked.scope;
+              const mergeBeforeModelStep = (
+                callerHook?: BeforeModelStepHook,
+              ): BeforeModelStepHook => {
+                return async (ctx) => {
+                  await this.assertOffMachinePayloadAllowed(scope, [ctx.systemPrompt, ctx.messages]);
+                  const baseRes: BeforeModelStepResult = {
+                    systemPrompt: scrub(ctx.systemPrompt),
+                    scrubText: scrub,
+                  };
+                  if (!callerHook) return baseRes;
+                  const callerRes = await callerHook(ctx);
+                  if (!callerRes) return baseRes;
+                  const callerScrub = callerRes.scrubText;
+                  return {
+                    systemPrompt: scrub(callerRes.systemPrompt ?? ctx.systemPrompt),
+                    scrubText: callerScrub ? (s: string) => callerScrub(scrub(s)) : scrub,
+                  };
+                };
+              };
+              return {
+                getChatHistory: () => rawSession.getChatHistory(),
+                setChatHistory: (items) => rawSession.setChatHistory(items),
+                dispose: () => rawSession.dispose(),
+                prompt: async (text, options = {}) => {
+                  await this.assertOffMachinePayloadAllowed(scope, [text]);
+                  const safeText = scrub(text);
+                  return await rawSession.prompt(safeText, {
+                    ...options,
+                    beforeModelStep: mergeBeforeModelStep(options.beforeModelStep),
+                  });
+                },
+                decide: async (checkSpec, extra) =>
+                  await rawSession.decide(checkSpec, {
+                    ...extra,
+                    beforeModelStep: mergeBeforeModelStep(extra?.beforeModelStep),
+                  }),
+              };
+            })()
+          : rawSession;
       let closed = false;
       return {
         session,

@@ -6,6 +6,7 @@ import { describeLinks, guarded, type ToolHost, type WebAccess } from "./agentTo
 import type { ActionLog } from "./actionLog.ts";
 import { calculate } from "./calc.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { DataRoutingPolicyViolationError } from "./dataRoutingPolicy.ts";
 import type { EngineWorker } from "./engine.ts";
 import { LANGUAGES, type LanguageCode } from "./languages.ts";
 import type { MemoryStore } from "./memory.ts";
@@ -230,6 +231,7 @@ export class ResearchDesk {
           report = checked;
         }
       } catch (error) {
+        if (error instanceof DataRoutingPolicyViolationError) throw error;
         if (!signal.aborted) console.warn("[research] the self-check could not run:", error);
       }
       if (report.trim().length < 40) throw new Error("She could not put a report together.");

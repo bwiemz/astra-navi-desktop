@@ -838,6 +838,12 @@ export class AstraDaemon {
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
 
+    const exclusionPolicy = new ExclusionPolicy({
+      home: this.environment.home,
+      workspace: this.environment.workspace,
+      dataDir: this.dataPath,
+    });
+
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),
       choice:
@@ -854,6 +860,7 @@ export class AstraDaemon {
           : undefined,
       inference: this.config.value.inference,
       modelRouter: this.modelRouter,
+      exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
       providerConfigs: () => this.config.value.providers,
@@ -1128,11 +1135,6 @@ export class AstraDaemon {
     });
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
-    const exclusionPolicy = new ExclusionPolicy({
-      home: this.environment.home,
-      workspace: this.environment.workspace,
-      dataDir: this.dataPath,
-    });
 
     this.brain = new Brain({
       config: this.config,

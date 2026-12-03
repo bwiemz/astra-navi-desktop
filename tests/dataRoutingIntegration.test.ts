@@ -17,6 +17,7 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
+import { ResearchDesk } from "../src/core/research.ts";
 import { AnthropicAdapter } from "../src/core/providers/anthropic.ts";
 import { GeminiAdapter } from "../src/core/providers/gemini.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -1030,5 +1031,180 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     } finally {
       await daemon.stop();
     }
+  });
+
+  it("enforces per-step DataRoutingPolicy, ExclusionPolicy, and scrubbing inside LocalEngine.openWorker and ResearchDesk", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, dataDir: dir });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+
+    const bodies: string[] = [];
+    let mode: "scrub" | "bank" | "safe-research" = "scrub";
+    let step = 0;
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-worker.example.com/v1",
+        model: "qwen3.5:27b",
+        apiKey: "sk-worker-key-1234567890",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy,
+      home,
+      userName: "AliceOwner",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        bodies.push(body);
+        if (body.includes('"stream":false')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        step += 1;
+        if (mode === "scrub") {
+          return sseJsonResponse({ choices: [{ delta: { content: "Worker scrubbed ok." } }] });
+        }
+        if (step === 1) {
+          return sseJsonResponse({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_web_1",
+                      function: {
+                        name: "web_search",
+                        arguments: JSON.stringify({ query: "test" }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        return sseJsonResponse({
+          choices: [
+            {
+              delta: {
+                content: "## Answer\nDone.\n## What I found\n- Verified report entry [https://docs.example.org/guide].\n## Not sure about\nNothing.",
+              },
+            },
+          ],
+        });
+      },
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    // 1. Direct openWorker blocks restricted initial prompt before fetch and scrubs safe initial prompt
+    const worker = await engine.openWorker("Research assistant instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      await expect(
+        worker.session.prompt(`Inspect ${home}/finance/tax.csv`),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+      expect(bodies.length).toBe(0);
+
+      mode = "scrub";
+      const okOut = await worker.session.prompt(
+        `Email alice@example.com with sk-ant-api03-SECRETWORKERKEY1234567890 at ${home}/notes.txt`,
+      );
+      expect(okOut).toBe("Worker scrubbed ok.");
+      expect(bodies.length).toBe(1);
+      expect(bodies[0]).not.toContain("alice@example.com");
+      expect(bodies[0]).not.toContain("SECRETWORKERKEY1234567890");
+      expect(bodies[0]).not.toContain(home);
+    } finally {
+      await worker.close();
+    }
+
+    // 2. ResearchDesk multi-step tool loop: restricted URL from web_search aborts BEFORE step 2 fetch
+    const finishedJobs: Array<{ state: string; summary: string }> = [];
+    let finishWaiter: (() => void) | null = null;
+    let webMode: "bank" | "safe" = "bank";
+    const desk = new ResearchDesk({
+      openWorker: (inst) => engine.openWorker(inst),
+      web: {
+        search: async () =>
+          webMode === "bank"
+            ? [
+                {
+                  title: "Bank Portal",
+                  url: "https://bank.example.com/login",
+                  snippet: "Token sk-ant-api03-STEP1SECRET1234567890",
+                },
+              ]
+            : [
+                {
+                  title: "Docs Guide",
+                  url: "https://docs.example.org/guide",
+                  snippet: "Token sk-ant-api03-STEP1SECRET1234567890",
+                },
+              ],
+        read: async (url) => ({
+          url,
+          text: "Safe docs text",
+          shortened: false,
+          links: [],
+        }),
+      },
+      language: () => "en",
+      reportsDir: join(workspace, "reports"),
+      memory,
+      workspace,
+      onFinished: (job) => {
+        finishedJobs.push({ state: job.state, summary: job.summary });
+        finishWaiter?.();
+      },
+    });
+
+    const waitNextFinish = () =>
+      new Promise<void>((resolve) => {
+        finishWaiter = resolve;
+      });
+
+    bodies.length = 0;
+    step = 0;
+    mode = "bank";
+    webMode = "bank";
+    const bankDone = waitNextFinish();
+    desk.start("Check bank topic", "Check bank topic");
+    await bankDone;
+    expect(finishedJobs[0]?.state).toBe("failed");
+    // Only step 0 fetch happened; step 1 aborted BEFORE fetch when bank.example.com was in tool result
+    expect(bodies.length).toBe(1);
+
+    // 3. Safe URL + secret token scrubs secret before step 1 fetch and completes
+    bodies.length = 0;
+    step = 0;
+    mode = "safe-research";
+    webMode = "safe";
+    const safeDone = waitNextFinish();
+    desk.start("Check safe docs", "Check safe docs");
+    await safeDone;
+    expect(finishedJobs[1]?.state).toBe("done");
+    expect(bodies.length).toBeGreaterThanOrEqual(2);
+    for (const body of bodies) {
+      expect(body).not.toContain("STEP1SECRET1234567890");
+    }
+
+    // 4. sideQuestion blocks restricted URL/app via collectPrivacySignalsFromValue + ExclusionPolicy
+    await expect(
+      engine.sideQuestion("Summarize notes", "See https://bank.example.com/account"),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
   });
 });

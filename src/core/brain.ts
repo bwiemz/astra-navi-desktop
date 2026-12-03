@@ -22,7 +22,7 @@ import {
 } from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
 import type { LocalEngine } from "./engine.ts";
-import { extractMemoryPathRefs, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import { collectPrivacySignalsFromValue, type ExclusionPolicy } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
@@ -35,7 +35,6 @@ import {
   type BeforeModelStepContext,
   type BeforeModelStepResult,
 } from "./openaiBackend.ts";
-import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
@@ -840,83 +839,6 @@ export class Brain {
     );
   }
 
-  private collectPrivacySignalsFromValue(
-    value: unknown,
-    buckets: {
-      paths: Set<string>;
-      urls: Set<string>;
-      apps: Set<string>;
-      titles: Set<string>;
-      dataKinds: Set<string>;
-    },
-    options: { treatStringsAsTitles?: boolean; scanAppsInStrings?: boolean; depth?: number } = {},
-  ): void {
-    const depth = options.depth ?? 0;
-    if (depth > 4 || value === null || value === undefined) return;
-    if (typeof value === "string") {
-      const text = value.trim();
-      if (!text) return;
-      for (const ref of extractMemoryPathRefs({ sourceExcerpt: text })) {
-        if (ref.isUrlField) buckets.urls.add(ref.ref);
-        else buckets.paths.add(ref.ref);
-      }
-      for (const m of text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
-        buckets.urls.add(m);
-      }
-      if (options.treatStringsAsTitles) {
-        buckets.titles.add(text);
-      }
-      if (options.scanAppsInStrings) {
-        const lower = text.toLowerCase();
-        for (const appName of CANONICAL_PRIVATE_APPS) {
-          if (lower.includes(appName)) buckets.apps.add(appName);
-        }
-      }
-      return;
-    }
-    if (Array.isArray(value)) {
-      for (const item of value.slice(0, 30)) {
-        this.collectPrivacySignalsFromValue(item, buckets, { ...options, depth: depth + 1 });
-      }
-      return;
-    }
-    if (typeof value === "object") {
-      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-        const lowerKey = key.toLowerCase();
-        if (typeof entry === "string") {
-          const val = entry.trim();
-          if (!val) continue;
-          if (/^(path|file|dir|directory|target|cwd|destination|source|filename|filepath)$/.test(lowerKey)) {
-            buckets.paths.add(val);
-          } else if (/^(url|href|link|origin|site|domain|uri)$/.test(lowerKey)) {
-            if (/^file:/i.test(val)) buckets.paths.add(val);
-            else buckets.urls.add(val);
-          } else if (/^(app|appname|application|program|process|binary|exe|executable)$/.test(lowerKey)) {
-            buckets.apps.add(val);
-          } else if (/^(title|window|windowtitle|subject)$/.test(lowerKey)) {
-            buckets.titles.add(val);
-            buckets.apps.add(val);
-          }
-          if (lowerKey === "command" || lowerKey === "cmd") {
-            buckets.dataKinds.add("command");
-          }
-        }
-        this.collectPrivacySignalsFromValue(entry, buckets, {
-          ...options,
-          depth: depth + 1,
-          scanAppsInStrings:
-            options.scanAppsInStrings === true ||
-            lowerKey === "command" ||
-            lowerKey === "cmd" ||
-            lowerKey === "window" ||
-            lowerKey === "windows" ||
-            lowerKey === "app" ||
-            lowerKey === "title",
-        });
-      }
-    }
-  }
-
   /** Which optional abilities are switched on, for her instructions. */
   private abilities(): Abilities {
     const { deps } = this;
@@ -1182,11 +1104,11 @@ export class Brain {
         titles: turnTitles,
         dataKinds: turnDataKinds,
       };
-      this.collectPrivacySignalsFromValue(effectiveMessageText, privacyBuckets);
+      collectPrivacySignalsFromValue(effectiveMessageText, privacyBuckets);
       const onScreen = message.event ? "" : (deps.screen?.next() ?? "");
       if (onScreen) {
         turnDataKinds.add("screen");
-        this.collectPrivacySignalsFromValue(onScreen, privacyBuckets, {
+        collectPrivacySignalsFromValue(onScreen, privacyBuckets, {
           treatStringsAsTitles: true,
           scanAppsInStrings: true,
         });
@@ -1287,7 +1209,7 @@ export class Brain {
         const extraPaths = new Set(turnPaths);
         const extraUrls = new Set(turnUrls);
         if (extraValue !== undefined) {
-          this.collectPrivacySignalsFromValue(extraValue, {
+          collectPrivacySignalsFromValue(extraValue, {
             paths: extraPaths,
             urls: extraUrls,
             apps: turnApps,
@@ -1504,7 +1426,7 @@ export class Brain {
               ...def,
               handler: async (params: unknown) => {
                 for (const k of disclosedKindsForTool(toolName)) turnDataKinds.add(k);
-                this.collectPrivacySignalsFromValue(params, privacyBuckets, {
+                collectPrivacySignalsFromValue(params, privacyBuckets, {
                   scanAppsInStrings: isScreenOrWindowTool,
                   treatStringsAsTitles: isScreenOrWindowTool,
                 });
@@ -1515,7 +1437,7 @@ export class Brain {
                   dataKinds: [...turnDataKinds],
                 });
                 const result = await origHandler(params as never);
-                this.collectPrivacySignalsFromValue(result, privacyBuckets, {
+                collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: isScreenOrWindowTool,
                   treatStringsAsTitles: isScreenOrWindowTool,
                 });
