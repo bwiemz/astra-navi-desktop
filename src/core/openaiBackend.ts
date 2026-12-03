@@ -339,17 +339,16 @@ export function offMachineConsentKey(loc: {
 export function describeEffectiveInferenceLocality(
   input: EffectiveInferenceLocalityInput,
 ): EffectiveInferenceLocality {
-  if (input.inference.provider === "openai-compatible") {
-    return describeInferenceLocality(input.inference);
-  }
   const route =
-    input.activeRoute && input.activeRoute.provider !== "local-llama"
+    input.activeRoute &&
+    (input.activeRoute.provider !== "local-llama" || input.inference.provider === "openai-compatible")
       ? input.activeRoute
-      : input.binding && input.binding.provider !== "local-llama"
+      : input.binding &&
+          (input.binding.provider !== "local-llama" || input.inference.provider === "openai-compatible")
         ? input.binding
         : null;
   if (!route) {
-    return describeInferenceLocality({ ...input.inference, provider: "local" });
+    return describeInferenceLocality(input.inference);
   }
   const provider = route.provider;
   const modelLabel = route.modelId?.trim() || provider;

@@ -334,6 +334,14 @@ export class ModelRouter {
     return direct ? { ...direct } : undefined;
   }
 
+  getExplicitBinding(taskId = "default"): ModelBinding | undefined {
+    const key = taskId.trim() || "default";
+    const direct = this.bindings.get(key);
+    if (direct) return { ...direct };
+    const def = this.bindings.get("default");
+    return def ? { ...def, taskId: key } : undefined;
+  }
+
   restoreDirectBinding(taskId: string, previous: ModelBinding | undefined): void {
     const key = taskId.trim() || "default";
     if (previous) {

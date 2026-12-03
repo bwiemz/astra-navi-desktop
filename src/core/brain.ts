@@ -1775,10 +1775,18 @@ export class Brain {
       const brainLabel = needsTurnStats
         ? ((await deps.engine.brainInfo?.())?.label ?? "unknown")
         : "";
+      const effectiveRouteBinding =
+        routeInfo?.binding &&
+        !(
+          activeLocality?.provider === "openai-compatible" &&
+          routeInfo.binding.provider === "local-llama"
+        )
+          ? routeInfo.binding
+          : null;
       const traceProvider: ProviderKind =
-        routeInfo?.binding?.provider ?? toProviderKind(activeLocality?.provider) ?? "local-llama";
+        effectiveRouteBinding?.provider ?? toProviderKind(activeLocality?.provider) ?? "local-llama";
       const traceModelId =
-        routeInfo?.binding?.modelId ??
+        effectiveRouteBinding?.modelId ??
         (activeLocality?.provider === "openai-compatible" &&
         deps.config.value.inference.model.trim()
           ? deps.config.value.inference.model.trim()

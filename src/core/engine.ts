@@ -774,9 +774,16 @@ export class LocalEngine {
     binding: ModelBinding | null;
     offline: ReturnType<OfflineCoordinator["getState"]> | null;
   } {
+    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId) ?? null;
+    const binding =
+      this.options.inference?.provider === "openai-compatible"
+        ? explicitBinding
+        : this.modelRouter
+          ? this.modelRouter.getBinding(this.activeTaskId)
+          : null;
     return {
       activeTaskId: this.activeTaskId,
-      binding: this.modelRouter ? this.modelRouter.getBinding(this.activeTaskId) : null,
+      binding,
       offline: this.offlineCoordinator ? this.offlineCoordinator.getState() : null,
     };
   }
@@ -1200,10 +1207,11 @@ export class LocalEngine {
       model: "",
       apiKey: "",
     };
-    if (inf.provider === "openai-compatible") {
+    const explicitBinding = this.modelRouter?.getExplicitBinding(taskId) ?? null;
+    if (inf.provider === "openai-compatible" && !explicitBinding) {
       return describeInferenceLocality(inf);
     }
-    const binding = this.modelRouter ? this.modelRouter.getBinding(taskId) : null;
+    const binding = explicitBinding ?? (this.modelRouter ? this.modelRouter.getBinding(taskId) : null);
     let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
     if (this.modelRouter && binding) {
       try {
@@ -1280,7 +1288,8 @@ export class LocalEngine {
    * download of several gigabytes. Things she brings up by herself must never do that.
    */
   async isDownloaded(): Promise<boolean> {
-    if (this.options.inference?.provider === "openai-compatible") {
+    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       return this.activeRemoteConfig() !== null;
     }
     if (this.loaded) return true;
@@ -1314,7 +1323,8 @@ export class LocalEngine {
         loaded: true,
       };
     }
-    if (this.options.inference?.provider === "openai-compatible") {
+    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       const ready = this.activeRemoteConfig() !== null;
       return {
         label: this.inferenceLocality().label,
@@ -1550,7 +1560,11 @@ export class LocalEngine {
   ): Promise<LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike> {
     if (this.disposed) throw new Error("The engine has been shut down.");
     const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
-    if (this.modelRouter && this.options.inference?.provider !== "openai-compatible") {
+    const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    if (
+      this.modelRouter &&
+      (this.options.inference?.provider !== "openai-compatible" || Boolean(explicitBinding))
+    ) {
       const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
       if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
         this.cancelIdleUnload();
@@ -1569,6 +1583,13 @@ export class LocalEngine {
           needsHistoryTransferUpgrade
         ) {
           this.syncHistoryFromActiveSession();
+          if (this.remoteSession) {
+            this.remoteSession.dispose();
+            this.remoteSession = null;
+            this.remoteStale = false;
+            this.remoteSessionWasIsolated = false;
+            this.remoteSessionSyncedCount = 0;
+          }
           if (this.loaded) {
             if (!this.loaded.stale) this.loaded.session.dispose?.();
             this.loaded.stale = true;
@@ -1627,6 +1648,21 @@ export class LocalEngine {
       this.routedSessionWasIsolated = false;
       this.routedSessionSyncedCount = 0;
     }
+    if (explicitBinding) {
+      if (this.remoteSession) {
+        this.syncHistoryFromActiveSession();
+        this.remoteSession.dispose();
+        this.remoteSession = null;
+        this.remoteStale = false;
+        this.remoteSessionWasIsolated = false;
+        this.remoteSessionSyncedCount = 0;
+        if (this.loaded && !this.loaded.stale) {
+          this.loaded.session.dispose?.();
+          this.loaded.stale = true;
+        }
+      }
+      return this.nativeLocalSession(systemPrompt);
+    }
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
@@ -1650,6 +1686,10 @@ export class LocalEngine {
         this.history.length > 0;
       if (!this.remoteSession || this.remoteStale || needsRemoteTransferUpgrade) {
         this.syncHistoryFromActiveSession();
+        if (this.loaded) {
+          if (!this.loaded.stale) this.loaded.session.dispose?.();
+          this.loaded.stale = true;
+        }
         const effectiveSystem = remoteLeavesMachine
           ? scrubTextForCloud(systemPrompt, new Map(), this.options.home, this.options.userName)
           : systemPrompt;

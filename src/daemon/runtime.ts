@@ -661,7 +661,10 @@ export class AstraDaemon {
     }
     const cfg = this.config.value;
     const activeTask = taskId ?? "default";
-    const binding = this.modelRouter?.getBinding(activeTask) ?? cfg.routing.bindings[activeTask] ?? cfg.routing.bindings["default"];
+    const binding =
+      this.modelRouter?.getExplicitBinding(activeTask) ??
+      cfg.routing.bindings[activeTask] ??
+      cfg.routing.bindings["default"];
     return describeEffectiveInferenceLocality({
       inference: cfg.inference,
       binding: binding
@@ -1823,23 +1826,29 @@ export class AstraDaemon {
             modelId: parsedOverride.modelId,
           });
         }
-        this.activeTurnLocalityOverride = describeEffectiveInferenceLocality({
-          inference: {
-            ...this.config.value.inference,
-            provider: "local",
-          },
-          binding: {
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          },
-          providers: this.config.value.providers,
-        });
+        this.activeTurnLocalityOverride = this.engine
+          ? this.engine.effectiveLocality(taskId)
+          : describeEffectiveInferenceLocality({
+              inference: {
+                ...this.config.value.inference,
+                provider: "local",
+              },
+              binding: {
+                provider: parsedOverride.provider,
+                modelId: parsedOverride.modelId,
+              },
+              providers: this.config.value.providers,
+            });
         this.uiBridge.onRouteChanged?.();
       }
 
       try {
-        if (!parsedOverride && this.config.value.inference.provider !== "openai-compatible") {
-          const activeBinding = this.modelRouter?.getBinding(taskId);
+        if (
+          !parsedOverride &&
+          (this.config.value.inference.provider !== "openai-compatible" ||
+            Boolean(this.modelRouter?.getExplicitBinding(taskId)))
+        ) {
+          const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
           if (
             activeBinding &&
             (activeBinding.provider === "openai" ||
@@ -1864,11 +1873,12 @@ export class AstraDaemon {
         }
 
         if (dryRun) {
-          const routeBinding = this.modelRouter?.getBinding(taskId);
+          const routeBinding = this.modelRouter?.getExplicitBinding(taskId);
           const hasBoundNonLocal = Boolean(
             routeBinding && routeBinding.provider !== "local-llama",
           );
           const hasRemoteInference =
+            !routeBinding &&
             this.config.value.inference.provider === "openai-compatible" &&
             this.config.value.inference.baseUrl.trim().length > 0;
           const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
@@ -1936,7 +1946,11 @@ export class AstraDaemon {
           }
         }
 
+        const prevTaskId = this.engine?.getActiveTask();
         this.engine?.setActiveTask(taskId);
+        if (this.engine && prevTaskId !== taskId && !parsedOverride) {
+          this.uiBridge.onRouteChanged?.();
+        }
         const chunks: string[] = [];
         let turnError: string | null = null;
         const listener = (ev: BrainEvent): void => {
