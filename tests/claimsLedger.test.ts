@@ -1,0 +1,350 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+const ROOT = join(import.meta.dirname, "..");
+
+const ALLOWED_STATUSES = new Set([
+  "verified",
+  "planned (M2)",
+  "planned (M3)",
+  "planned (M4)",
+  "planned (M5)",
+  "downgraded",
+  "removed",
+]);
+
+const REQUIRED_SOURCE_DOCS = [
+  "README.md",
+  "PRIVACY.md",
+  "SECURITY.md",
+  "src/renderer/settings.html",
+  "src/shared/ipc.ts",
+  "src/core/persona.ts",
+] as const;
+
+interface ClaimRow {
+  id: string;
+  source: string;
+  sourceFile: string;
+  summary: string;
+  codeLocations: string;
+  provingTests: string;
+  status: string;
+}
+
+function parseClaimsLedger(markdown: string): { rows: ClaimRow[]; malformedRows: string[] } {
+  const rows: ClaimRow[] = [];
+  const malformedRows: string[] = [];
+
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("|")) continue;
+    if (/^\|\s*Claim ID\s*\|/i.test(line)) continue;
+    if (/^\|\s*[-: ]+\|/.test(line)) continue;
+
+    const cells = line
+      .slice(1, line.endsWith("|") ? -1 : undefined)
+      .split(/(?<!\\)\|/)
+      .map((cell) => cell.replaceAll("\\|", "|").trim());
+
+    if (cells.length !== 6) {
+      malformedRows.push(line);
+      continue;
+    }
+
+    const id = cells[0] ?? "";
+    const source = cells[1] ?? "";
+    const summary = cells[2] ?? "";
+    const codeLocations = cells[3] ?? "";
+    const provingTests = cells[4] ?? "";
+    const status = cells[5] ?? "";
+
+    if (!/^CLM-\d{2,}$/.test(id)) {
+      malformedRows.push(line);
+      continue;
+    }
+
+    const sourceMatch = /`([^`]+)`/.exec(source);
+    const sourceFile = sourceMatch?.[1] ?? "";
+
+    rows.push({
+      id,
+      source,
+      sourceFile,
+      summary,
+      codeLocations,
+      provingTests,
+      status,
+    });
+  }
+
+  return { rows, malformedRows };
+}
+
+function extractTestTitleSet(testFileText: string): Set<string> {
+  const titles = new Set<string>();
+  const titleCallRe =
+    /\b(?:describe|it)(?:\.(?:skip|only|todo))?\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g;
+  for (const match of testFileText.matchAll(titleCallRe)) {
+    const raw = match[1] ?? match[2] ?? match[3] ?? "";
+    titles.add(raw.replace(/\\(['"`\\])/g, "$1"));
+  }
+  return titles;
+}
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
+  const ledgerPath = join(ROOT, "docs/CLAIMS.md");
+  const pkgPath = join(ROOT, "package.json");
+
+  it("parses docs/CLAIMS.md cleanly with unique sequential Claim IDs, valid statuses, and matching package version", () => {
+    expect(existsSync(ledgerPath)).toBe(true);
+    const markdown = readFileSync(ledgerPath, "utf8");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    expect(typeof pkg.version).toBe("string");
+    expect(markdown).toContain(`\`${pkg.version}\``);
+
+    const { rows, malformedRows } = parseClaimsLedger(markdown);
+    expect(malformedRows).toEqual([]);
+    expect(rows.length).toBeGreaterThanOrEqual(45);
+
+    const seenIds = new Set<string>();
+    rows.forEach((row, index) => {
+      expect(seenIds.has(row.id), `Duplicate Claim ID: ${row.id}`).toBe(false);
+      seenIds.add(row.id);
+
+      const expectedId = `CLM-${String(index + 1).padStart(2, "0")}`;
+      expect(row.id).toBe(expectedId);
+      expect(ALLOWED_STATUSES.has(row.status), `Invalid status for ${row.id}: ${row.status}`).toBe(
+        true,
+      );
+      expect(row.sourceFile.length, `Missing source path in ${row.id}`).toBeGreaterThan(0);
+      expect(
+        existsSync(join(ROOT, row.sourceFile)),
+        `Source file does not exist for ${row.id}: ${row.sourceFile}`,
+      ).toBe(true);
+    });
+  });
+
+  it("covers every required source document (README, PRIVACY, SECURITY, settings.html, ipc.ts, persona.ts)", () => {
+    const markdown = readFileSync(ledgerPath, "utf8");
+    const { rows } = parseClaimsLedger(markdown);
+    const coveredSources = new Set(rows.map((r) => r.sourceFile));
+
+    for (const requiredDoc of REQUIRED_SOURCE_DOCS) {
+      expect(coveredSources.has(requiredDoc), `Missing required source doc: ${requiredDoc}`).toBe(
+        true,
+      );
+    }
+  });
+
+  it("verifies every 'verified' claim cites existing code files/symbols AND existing tests/ titles", () => {
+    const markdown = readFileSync(ledgerPath, "utf8");
+    const { rows } = parseClaimsLedger(markdown);
+
+    const codeRefRe =
+      /`([^`]+\.(?:ts|tsx|js|mjs|html|json|md|sh|py|kt|swift))`(?:\s*\(([^)]+)\))?/g;
+    const symbolTokenRe = /`([A-Za-z_][A-Za-z0-9_]*)`/g;
+    const testRefRe = /`(tests\/[^`]+\.(?:test|e2e)\.ts)`\s*::\s*"([^"]+)"/g;
+
+    const testTitleCache = new Map<string, Set<string>>();
+    const fileTextCache = new Map<string, string>();
+
+    const readCached = (relPath: string): string => {
+      const existing = fileTextCache.get(relPath);
+      if (existing !== undefined) return existing;
+      const content = readFileSync(join(ROOT, relPath), "utf8");
+      fileTextCache.set(relPath, content);
+      return content;
+    };
+
+    for (const row of rows) {
+      if (row.status !== "verified") continue;
+
+      const codeRefs = [...row.codeLocations.matchAll(codeRefRe)];
+      expect(
+        codeRefs.length,
+        `${row.id} is verified but cites no code file path`,
+      ).toBeGreaterThan(0);
+
+      for (const match of codeRefs) {
+        const codeFile = match[1] ?? "";
+        const symGroup = match[2] ?? "";
+        expect(
+          existsSync(join(ROOT, codeFile)),
+          `${row.id} cites missing code file: ${codeFile}`,
+        ).toBe(true);
+
+        if (codeFile.endsWith(".ts") && symGroup.length > 0) {
+          const sourceText = readCached(codeFile);
+          for (const symMatch of symGroup.matchAll(symbolTokenRe)) {
+            const sym = symMatch[1] ?? "";
+            const exportDeclRe = new RegExp(
+              `\\bexport\\s+(?:async\\s+)?(?:class|function|const)\\s+${escapeRegexLiteral(sym)}\\b`,
+            );
+            expect(
+              exportDeclRe.test(sourceText),
+              `${row.id} cites missing exported symbol '${sym}' in ${codeFile}`,
+            ).toBe(true);
+          }
+        }
+      }
+
+      const testRefs = [...row.provingTests.matchAll(testRefRe)];
+      expect(
+        testRefs.length,
+        `${row.id} is verified but cites no proving test under tests/`,
+      ).toBeGreaterThan(0);
+
+      for (const match of testRefs) {
+        const testFile = match[1] ?? "";
+        const testTitle = match[2] ?? "";
+        expect(
+          existsSync(join(ROOT, testFile)),
+          `${row.id} cites missing test file: ${testFile}`,
+        ).toBe(true);
+
+        let titleSet = testTitleCache.get(testFile);
+        if (!titleSet) {
+          titleSet = extractTestTitleSet(readCached(testFile));
+          testTitleCache.set(testFile, titleSet);
+        }
+        expect(
+          titleSet.has(testTitle),
+          `${row.id} cites missing test title "${testTitle}" in ${testFile}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("ensures M2–M5 unimplemented capabilities are marked planned/downgraded (never verified in M1)", () => {
+    const markdown = readFileSync(ledgerPath, "utf8");
+    const { rows } = parseClaimsLedger(markdown);
+
+    const requiredNonVerifiedBuckets: Array<{
+      label: string;
+      expectedStatus: string;
+      matcher: (row: ClaimRow) => boolean;
+    }> = [
+      {
+        label: "M2 EncryptedStore default daemon/safeStorage wiring & VACUUM",
+        expectedStatus: "planned (M2)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/encryptedStore.ts") &&
+          r.summary.includes("EncryptedStore"),
+      },
+      {
+        label: "M2 passphrase-encrypted .anprof Settings export & key-loss recovery",
+        expectedStatus: "planned (M2)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/profileBackup.ts") &&
+          r.summary.toLowerCase().includes("passphrase"),
+      },
+      {
+        label: "M3 LocalApiServer strictly read-only & McpServer opt-in hardening",
+        expectedStatus: "planned (M3)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/localApiServer.ts") &&
+          r.summary.includes("LocalApiServer"),
+      },
+      {
+        label: "M3 A2aTransport mandatory mTLS & replay nonces",
+        expectedStatus: "planned (M3)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/a2aTransport.ts") &&
+          r.summary.includes("A2aTransport"),
+      },
+      {
+        label: "M3 Wyoming auth/pairing & per-listener threat models",
+        expectedStatus: "planned (M3)",
+        matcher: (r) =>
+          r.codeLocations.includes("plugins/home-assistant-mqtt/wyoming.ts") &&
+          r.summary.includes("WyomingBridgeServer"),
+      },
+      {
+        label: "M4 Linux-only bwrap decoupled signed plugins",
+        expectedStatus: "planned (M4)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/pluginSandbox.ts") &&
+          r.summary.includes("Linux `bwrap`"),
+      },
+      {
+        label: "M4 WorkflowRunner preCheck gating, ReDoS & dryRun isolatedOnly",
+        expectedStatus: "planned (M4)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/workflowRunner.ts") &&
+          r.summary.includes("preCheck"),
+      },
+      {
+        label: "M4 AgentQueueManager real job execution",
+        expectedStatus: "planned (M4)",
+        matcher: (r) => r.codeLocations.includes("src/core/agentQueue.ts"),
+      },
+      {
+        label: "M5 MemoryConnectorManager opt-in daemon wiring",
+        expectedStatus: "planned (M5)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/memoryConnectors/index.ts") &&
+          r.summary.includes("connectors"),
+      },
+      {
+        label: "M5 RAM-only ScreenTimelineConnector",
+        expectedStatus: "planned (M5)",
+        matcher: (r) => r.codeLocations.includes("src/core/memoryConnectors/screenTimeline.ts"),
+      },
+      {
+        label: "M5 MemoryDreamer & MemorySyncBridge daemon wiring",
+        expectedStatus: "planned (M5)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/memoryDreamer.ts") &&
+          r.codeLocations.includes("src/core/sync/memorySyncBridge.ts"),
+      },
+      {
+        label: "M5 OpenClaw/Hermes migration & SKILL.md parity",
+        expectedStatus: "planned (M5)",
+        matcher: (r) =>
+          r.codeLocations.includes("src/core/migrationImport.ts") &&
+          r.codeLocations.includes("src/core/skillMdLoader.ts"),
+      },
+    ];
+
+    for (const bucket of requiredNonVerifiedBuckets) {
+      const matching = rows.filter(bucket.matcher);
+      expect(matching.length, `Missing ledger row for ${bucket.label}`).toBeGreaterThan(0);
+      for (const row of matching) {
+        expect(row.status, `${row.id} (${bucket.label}) must not be verified in M1`).toBe(
+          bucket.expectedStatus,
+        );
+      }
+    }
+  });
+
+  it("ensures every M1 F01–F08b fix has a verified claim in docs/CLAIMS.md", () => {
+    const markdown = readFileSync(ledgerPath, "utf8");
+    const { rows } = parseClaimsLedger(markdown);
+
+    const requiredM1Checks: Array<{ label: string; testFile: string }> = [
+      { label: "F01 cross-OS sensitive paths", testFile: "tests/permissions.test.ts" },
+      { label: "F01 startup folder write blocks & F04 grants", testFile: "tests/capabilityGrants.test.ts" },
+      { label: "F02 workspace undo safety", testFile: "tests/snapshotUndo.test.ts" },
+      { label: "F03 cloud routing & scrubbing", testFile: "tests/dataRoutingIntegration.test.ts" },
+      { label: "F03 off-machine badge & dynamic persona", testFile: "tests/remoteBadgeAndPersona.test.ts" },
+      { label: "F04 IPC socket/pipe ownership & F08a daemon isolation", testFile: "tests/daemonIsolation.test.ts" },
+      { label: "F05a Anti-Cheat Game Mode guard", testFile: "tests/antiCheatGameMode.test.ts" },
+      { label: "F05b support bundle key scrubbing", testFile: "tests/supportBundle.test.ts" },
+      { label: "F07 Electron security baseline", testFile: "tests/electronSecurityBaseline.test.ts" },
+      { label: "F08b default boot baseline", testFile: "tests/defaultBoot.test.ts" },
+    ];
+
+    for (const check of requiredM1Checks) {
+      const hasVerifiedRow = rows.some(
+        (r) => r.status === "verified" && r.provingTests.includes(`\`${check.testFile}\``),
+      );
+      expect(hasVerifiedRow, `Missing verified M1 claim for ${check.label}`).toBe(true);
+    }
+  });
+});

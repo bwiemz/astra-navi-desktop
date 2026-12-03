@@ -35,7 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **R7 — Multimodal Interaction, Presence & Accessibility (`src/core/spatialBinding.ts`, `src/core/voice/`, `src/core/attention.ts`, `src/core/guidedCoach.ts`):**
   - Point-and-talk `SpatialBinding`, interruptible full-duplex voice barge-in (`BargeInController` + NLMS AEC), focus-aware `AttentionArbiter` digests, non-destructive **"Show Me How"** `GuidedCoach` step overlays, and ARIA screen-reader live regions.
 - **R8 — Open Ecosystem (`src/core/mcpClient.ts`; M3/M4/M5 modules scaffolded):**
-  - **Live (M1):** Inbound `McpHub` (`stdio` & Streamable HTTP+SSE) with OWASP MCP10 `ToolSequenceGuard` and lockfiles, plus independent 5-tier opaque-box & adversarial security E2E suite (`vitest.e2e.config.ts`, `tests/e2e/`, `49` files).
+  - **Live (M1):** Inbound `McpHub` (`stdio` & Streamable HTTP+SSE) with OWASP MCP10 `ToolSequenceGuard` and lockfiles, plus independent 5-tier opaque-box & adversarial security E2E suite (`vitest.e2e.config.ts`, `tests/e2e/`, `49` files / `491` tests).
   - **Scaffolded / Planned:** Outbound loopback `McpServer`, strictly read-only `/v1/` `LocalApiServer`, mandatory-mTLS `A2aTransport` / `A2aPolicyEngine`, and authenticated `WyomingBridgeServer` (**planned M3**); decoupled signed Linux-only `bwrap` `PluginSandbox` & `plugins/` (**planned M4**); user-initiated OpenClaw/Hermes migration & `SKILL.md` wiring (**planned M5**).
 
 ### Added — Phases 0–4 Strategic Upgrades & Live Hardware Verification

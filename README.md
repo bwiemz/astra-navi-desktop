@@ -17,7 +17,7 @@ Everything runs on your own computer by default. There is no account to create, 
 
 | Platform / Feature | Status | Notes |
 | --- | --- | --- |
-| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**planned M4**); **`196/196`** unit suites and **`49/49`** E2E suites passing |
+| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**planned M4**); **`196/196`** unit suites (`3,141/3,141`) and **`49/49`** E2E suites (`491/491`) passing |
 | **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, Named Pipe IPC (user-SID scoped), zero-dependency pure-Node RFC 5280 TLS certs (no `openssl.exe` required), live Microsoft VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, `500/500` fuzz gate, `0` audit issues (plugins planned M4 as Linux-only) |
 | **macOS (`darwin`, Tahoe 26.3)** | **Verified Live (VM); Physical Apple Silicon MLX Pending** | Verified live on macOS Tahoe 26.3 (`Darwin 25.3.0`): `launchd` plist, live APFS `cp -c` clone snapshots + undo, `/private/etc` + SIP root symlink hardening, `UNIX_PATH_MAX` socket normalization, `500/500` fuzz gate, `125/128` E2E subset (3 Linux-only `bwrap`/`hands.py` tests excluded). Plugin sandboxing is **planned (M4, Linux-only `bwrap` — macOS/Windows fail closed)**. Physical Apple Silicon MLX GPU benchmarking awaits Apple Silicon hardware |
 | **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning, `BiometricPrompt` signed approval tokens, scoped `CAMERA` borrow, `AlertPollerService` (`ACCESS_NETWORK_STATE`), and offline outbox; verified live on Android 11 VM & Android 15 (API 35) emulator |
@@ -144,8 +144,8 @@ Full 212-case category breakdowns (including `100%` Vision Sidecar across all 3 
 ## Development & Repository Map
 
 ```sh
-npm run check                  # TypeScript (node + web), ESLint, and 196 Vitest unit suites
-npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites (487 tests)
+npm run check                  # TypeScript (node + web), ESLint, and 196 Vitest unit suites (3,141 tests)
+npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites (491 tests)
 npm run build                  # Electron main + preload + renderer bundle
 npm run benchmark:catalog      # Verify rolling model catalog, fuzz gate, and grammar/loop stress checks
 npm run check:model-sizes      # Verify all 24 catalog GGUF/mmproj asset byte sizes against remote headers
@@ -176,4 +176,4 @@ npm run package:dry            # Verify release packaging manifest & detected ov
 | `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
 | `docs/` | Claims ledger (`CLAIMS.md`), architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
 | `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
-| `tests/` | 196 unit suites + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`49` files) |
+| `tests/` | 196 unit suites (`3,141` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`49` files, `491` tests) |
