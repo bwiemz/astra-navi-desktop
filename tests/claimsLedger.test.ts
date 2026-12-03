@@ -85,7 +85,7 @@ function parseClaimsLedger(markdown: string): { rows: ClaimRow[]; malformedRows:
 function extractTestTitleSet(testFileText: string): Set<string> {
   const titles = new Set<string>();
   const titleCallRe =
-    /\b(?:describe|it)(?:\.(?:skip|only|todo))?\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g;
+    /\b(?:describe|it)\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g;
   for (const match of testFileText.matchAll(titleCallRe)) {
     const raw = match[1] ?? match[2] ?? match[3] ?? "";
     titles.add(raw.replace(/\\(['"`\\])/g, "$1"));
@@ -143,6 +143,27 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
   });
 
   it("verifies every 'verified' claim cites existing code files/symbols AND existing tests/ titles", () => {
+    const skippedSample = [
+      'describe("active suite", () => {',
+      '  it("active test", () => {});',
+      '  it.skip("skipped test", () => {});',
+      '  it.todo("todo test");',
+      '  it.only("only test", () => {});',
+      '});',
+      'describe.skip("skipped suite", () => {});',
+      'describe.todo("todo suite");',
+      'describe.only("only suite", () => {});',
+    ].join("\n");
+    const sampleTitles = extractTestTitleSet(skippedSample);
+    expect(sampleTitles.has("active suite")).toBe(true);
+    expect(sampleTitles.has("active test")).toBe(true);
+    expect(sampleTitles.has("skipped test")).toBe(false);
+    expect(sampleTitles.has("todo test")).toBe(false);
+    expect(sampleTitles.has("only test")).toBe(false);
+    expect(sampleTitles.has("skipped suite")).toBe(false);
+    expect(sampleTitles.has("todo suite")).toBe(false);
+    expect(sampleTitles.has("only suite")).toBe(false);
+
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
