@@ -105,6 +105,8 @@ export const WorkflowSpecSchema = z.object({
   requiredCapabilities: z.array(z.string().min(1).max(80)).max(30),
   provenanceClass: z.enum(PROVENANCE_CLASSES).default("owner_direct"),
   imported: z.boolean().optional(),
+  untrusted: z.boolean().optional(),
+  ratifiedAt: z.string().nullable().optional(),
   signature: z.string().max(512).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -558,6 +560,7 @@ export class WorkflowRecorder {
       requiredCapabilities: [...requiredCapabilities],
     };
 
+    const isTainted = session.provenanceClass === "outside_tainted";
     const spec = WorkflowSpecSchema.parse({
       schemaVersion: 2,
       id: session.id,
@@ -565,7 +568,7 @@ export class WorkflowRecorder {
       name: session.name,
       description: session.description,
       mode: session.mode,
-      status: "active",
+      status: isTainted ? "proposed" : "active",
       version: 1,
       revisions: [initialRevision],
       preChecks: session.preChecks,
@@ -574,6 +577,8 @@ export class WorkflowRecorder {
       paramsSchema: session.paramsSchema,
       requiredCapabilities,
       provenanceClass: session.provenanceClass,
+      untrusted: isTainted,
+      ratifiedAt: isTainted ? null : nowIso,
       createdAt: session.startedAt,
       updatedAt: nowIso,
     });
@@ -625,6 +630,8 @@ export class WorkflowRecorder {
       paramsSchema,
       requiredCapabilities: skill.requiredCapabilities,
     });
+    const prov = skill.provenanceClass ?? "owner_direct";
+    const isUntrustedProv = prov === "outside_tainted" || prov === "imported";
     return WorkflowSpecSchema.parse({
       schemaVersion: 2,
       id: skill.id,
@@ -632,7 +639,7 @@ export class WorkflowRecorder {
       name: skill.name,
       description: skill.description,
       mode: "agent_run",
-      status: skill.status,
+      status: isUntrustedProv ? "proposed" : skill.status,
       version: skill.version ?? 1,
       revisions: [
         {
@@ -651,7 +658,9 @@ export class WorkflowRecorder {
       params: structuredClone(skill.params),
       paramsSchema,
       requiredCapabilities: [...skill.requiredCapabilities],
-      provenanceClass: skill.provenanceClass ?? "owner_direct",
+      provenanceClass: prov,
+      untrusted: isUntrustedProv,
+      ratifiedAt: isUntrustedProv ? null : nowIso,
       createdAt: skill.createdAt || nowIso,
       updatedAt: skill.updatedAt || nowIso,
     });

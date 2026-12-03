@@ -246,12 +246,40 @@ function scrubValueForExport(value: unknown, keyName?: string): unknown {
   return value;
 }
 
-function restoreImportedDigests(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(restoreImportedDigests);
+function assertNoForbiddenKeys(value: unknown, path = "bundle"): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertNoForbiddenKeys(item, `${path}[${idx}]`));
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
+      assertNoForbiddenKeys(rec[k], `${path}.${k}`);
+    }
+  }
+}
+
+function restoreImportedDigests(value: unknown, path = "workflow"): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => restoreImportedDigests(item, `${path}[${idx}]`));
+  }
   if (typeof value === "object" && value !== null) {
     const rec = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
+      const v = rec[k];
       if (
         k === "digest" &&
         typeof v === "string" &&
@@ -259,7 +287,7 @@ function restoreImportedDigests(value: unknown): unknown {
       ) {
         out[k] = normalizeDigestHex(v);
       } else {
-        out[k] = restoreImportedDigests(v);
+        out[k] = restoreImportedDigests(v, `${path}.${k}`);
       }
     }
     return out;
@@ -302,14 +330,21 @@ function assertBundleClean(value: unknown, path = "workflow", keyName?: string):
     return;
   }
   if (typeof value === "object" && value !== null) {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const rec = value as Record<string, unknown>;
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
       if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
         throw new MemoryContractError(
           "POISON_PAYLOAD_BLOCKED",
           `Imported workflow contains forbidden secret field "${k}".`,
         );
       }
-      assertBundleClean(v, `${path}.${k}`, k);
+      assertBundleClean(rec[k], `${path}.${k}`, k);
     }
   }
 }
@@ -1116,7 +1151,12 @@ export class WorkflowRunner {
     const renderedCommand = step.command
       ? substituteTemplateString(step.command, step.id, params)
       : undefined;
-    const policy = this.policyContext();
+    const basePolicy = this.policyContext();
+    const isImportedWorkflow =
+      workflow.imported === true || workflow.provenanceClass === "imported";
+    const policy: PolicyContext = isImportedWorkflow
+      ? { ...basePolicy, readOutsideText: true }
+      : basePolicy;
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
         renderedArgs,
@@ -1366,6 +1406,14 @@ export class WorkflowRunner {
 
     if (loaded.status !== "active") {
       throw new Error(`Workflow "${loaded.id}" is "${loaded.status}" and cannot execute.`);
+    }
+    if (
+      loaded.untrusted === true ||
+      ((loaded.imported === true || loaded.provenanceClass === "imported") && !loaded.ratifiedAt)
+    ) {
+      throw new Error(
+        `Workflow "${loaded.id}" is untrusted/unratified and cannot execute until ratified.`,
+      );
     }
     validateWorkflowParams(loaded, params);
 
@@ -1654,6 +1702,8 @@ export class WorkflowRunner {
       throw new Error("Corrupted JSON in .astraworkflow.json bundle.");
     }
 
+    assertNoForbiddenKeys(parsedJson, "bundle");
+
     const bundle = AstraWorkflowBundleSchema.parse(parsedJson);
     assertBundleClean(bundle.workflow, "workflow");
 
@@ -1686,21 +1736,14 @@ export class WorkflowRunner {
       throw new Error("Workflow bundle Ed25519 signature verification failed.");
     }
 
-    const hasTrustedKeyRing = Boolean(
-      this.trustedPublicKeysPem && this.trustedPublicKeysPem.length > 0,
-    );
     const restoredWorkflow = restoreImportedDigests(bundle.workflow) as Record<string, unknown>;
-    const importedStatus =
-      restoredWorkflow["status"] === "revoked"
-        ? "revoked"
-        : hasTrustedKeyRing
-          ? restoredWorkflow["status"]
-          : "proposed";
     const validatedSpec = WorkflowSpecSchema.parse({
       ...restoredWorkflow,
-      status: importedStatus,
+      status: "proposed",
       imported: true,
       provenanceClass: "imported",
+      untrusted: true,
+      ratifiedAt: null,
       signature: bundle.signature,
     });
     if (this.dataDir) {
@@ -1718,10 +1761,13 @@ export class WorkflowRunner {
       throw new Error(`Workflow "${workflowId}" is revoked and cannot be ratified.`);
     }
     assertBundleClean(existing, "workflow");
+    const nowIso = this.now().toISOString();
     const updated: WorkflowSpec = {
       ...existing,
       status: "active",
-      updatedAt: this.now().toISOString(),
+      untrusted: false,
+      ratifiedAt: nowIso,
+      updatedAt: nowIso,
     };
     await this.recorder.save(updated);
     return updated;

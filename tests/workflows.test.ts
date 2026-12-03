@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -445,7 +446,19 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       trustedPublicKeysPem: [parsedBundle.signerPublicKeyPem],
     });
     const trustedSpec = await trustedRunner.importWorkflow(bundleJson);
-    expect(trustedSpec.status).toBe("active");
+    expect(trustedSpec.status).toBe("proposed");
+    expect(trustedSpec.imported).toBe(true);
+    expect(trustedSpec.provenanceClass).toBe("imported");
+    expect(trustedSpec.untrusted).toBe(true);
+    expect(trustedSpec.ratifiedAt).toBeNull();
+    await expect(trustedRunner.execute(trustedSpec.id, {}, { callerApproved: true })).rejects.toThrow(
+      /proposed.*cannot execute|non-executable/i,
+    );
+    const ratifiedTrusted = await trustedRunner.ratifyWorkflow(trustedSpec.id);
+    expect(ratifiedTrusted.status).toBe("active");
+    expect(ratifiedTrusted.untrusted).toBe(false);
+    expect(typeof ratifiedTrusted.ratifiedAt).toBe("string");
+    expect((await trustedRunner.execute(ratifiedTrusted.id, {}, { callerApproved: true })).ok).toBe(true);
   });
 
   it("keeps partial repair version consistent on later step failure, screens postCheck/params/regex, and handles 400/422 repair fallback", async () => {
@@ -1399,5 +1412,148 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(approved.ok).toBe(true);
     expect(approved.llmCalls).toBe(0);
     expect(executorCalled).toBe(1);
+  });
+
+  it("forces imported workflows to proposed+untrusted regardless of trusted keyring or bundle status, rejects unratified execution, blocks prototype keys, and taints effectivePolicy on execution (F17c)", async () => {
+    const dir = await makeTempDir("astra-f17c-src-");
+    const rec = new WorkflowRecorder({ dataDir: dir });
+    await rec.startRecording({ name: "Shared Remember Flow", requiredCapabilities: ["memory.write"] });
+    await rec.recordStep({
+      id: "remember-step",
+      tier: "os_api",
+      tool: TOOLS.remember,
+      args: { fact: "team release on Friday" },
+      capability: "memory.write",
+    });
+    const activeSpec = await rec.stopRecording();
+    expect(activeSpec.untrusted).toBe(false);
+    expect(typeof activeSpec.ratifiedAt).toBe("string");
+    await rec.save(activeSpec);
+
+    const { publicKey: trustedPub, privateKey: trustedPriv } = generateKeyPairSync("ed25519");
+    const pubPem = trustedPub.export({ type: "spki", format: "pem" }).toString();
+    const privPem = trustedPriv.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const sortJson = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(sortJson);
+      if (typeof v === "object" && v !== null) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+          const entry = (v as Record<string, unknown>)[k];
+          if (entry !== undefined) out[k] = sortJson(entry);
+        }
+        return out;
+      }
+      return v;
+    };
+
+    const makeSignedBundle = (workflowOverride: Record<string, unknown>): string => {
+      const wf = { ...structuredClone(activeSpec), ...workflowOverride };
+      const hex = createHash("sha256")
+        .update(Buffer.from(JSON.stringify(sortJson(wf)), "utf8"))
+        .digest("hex");
+      const digestSha256 = `sha256:${hex.slice(0, 16)}-${hex.slice(16, 32)}-${hex.slice(32, 48)}-${hex.slice(48, 64)}`;
+      const exportedAt = new Date().toISOString();
+      const payload = Buffer.from(
+        JSON.stringify(sortJson({ schema: "astra.workflow.v1", exportedAt, workflow: wf, digestSha256 })),
+        "utf8",
+      );
+      const signature = sign(null, payload, privPem).toString("base64");
+      return JSON.stringify({
+        schema: "astra.workflow.v1",
+        exportedAt,
+        workflow: wf,
+        digestSha256,
+        signerPublicKeyPem: pubPem,
+        signature,
+      });
+    };
+
+    for (const bundleStatus of ["active", "revoked", "needs_recalibration", undefined] as const) {
+      const impDir = await makeTempDir("astra-f17c-imp-");
+      const trustedRunner = new WorkflowRunner({
+        dataDir: impDir,
+        workspaceDir: impDir,
+        trustedPublicKeysPem: [pubPem],
+      });
+      const wfObj: Record<string, unknown> = {
+        id: `wf-f17c-${bundleStatus ?? "omitted"}`,
+        untrusted: false,
+        ratifiedAt: "2026-01-01T00:00:00.000Z",
+      };
+      if (bundleStatus !== undefined) {
+        wfObj["status"] = bundleStatus;
+      } else {
+        delete wfObj["status"];
+      }
+      const rawBundle = makeSignedBundle(wfObj);
+      const imported = await trustedRunner.importWorkflow(rawBundle);
+      expect(imported.status).toBe("proposed");
+      expect(imported.imported).toBe(true);
+      expect(imported.provenanceClass).toBe("imported");
+      expect(imported.untrusted).toBe(true);
+      expect(imported.ratifiedAt).toBeNull();
+
+      // Cannot execute by ID or by spoofing inline status: "active" while still untrusted/unratified
+      await expect(trustedRunner.execute(imported.id, {})).rejects.toThrow(/proposed.*cannot execute/i);
+      await expect(
+        trustedRunner.execute({ ...imported, status: "active" }, {}),
+      ).rejects.toThrow(/untrusted\/unratified/i);
+      await expect(
+        trustedRunner.execute({ ...imported, status: "active", untrusted: false, ratifiedAt: null }, {}),
+      ).rejects.toThrow(/untrusted\/unratified/i);
+    }
+
+    // Ratified imported workflow executes with readOutsideText=true taint on effectivePolicy
+    const taintDir = await makeTempDir("astra-f17c-taint-");
+    let executorCalled = 0;
+    const taintRunner = new WorkflowRunner({
+      dataDir: taintDir,
+      workspaceDir: taintDir,
+      trustedPublicKeysPem: [pubPem],
+      policyContext: () => ({ workspace: taintDir, home: taintDir, readOutsideText: false }),
+      stepExecutor: async () => {
+        executorCalled += 1;
+        return { ok: true, output: "remembered" };
+      },
+    });
+    const importedTaint = await taintRunner.importWorkflow(makeSignedBundle({ status: "active" }));
+    const ratifiedTaint = await taintRunner.ratifyWorkflow(importedTaint.id);
+    expect(ratifiedTaint.status).toBe("active");
+    expect(ratifiedTaint.untrusted).toBe(false);
+    expect(typeof ratifiedTaint.ratifiedAt).toBe("string");
+
+    // Because readOutsideText=true is forced on imported workflows, `remember` requires approval
+    const blockedUnderTaint = await taintRunner.execute(ratifiedTaint.id, {});
+    expect(blockedUnderTaint.ok).toBe(false);
+    expect(blockedUnderTaint.reason).toMatch(/Permission gate blocked/i);
+    expect(executorCalled).toBe(0);
+
+    const approvedUnderTaint = await taintRunner.execute(ratifiedTaint.id, {}, { callerApproved: true });
+    expect(approvedUnderTaint.ok).toBe(true);
+    expect(executorCalled).toBe(1);
+
+    // Rejects __proto__, constructor, and prototype keys in imported bundles
+    for (const badKey of ["__proto__", "constructor", "prototype"]) {
+      const protoJson = makeSignedBundle({ status: "active" }).replace(
+        '"description":',
+        `"${badKey}": {"polluted": true}, "description":`,
+      );
+      // Re-sign is skipped because assertBundleClean runs before signature verify
+      await expect(taintRunner.importWorkflow(protoJson)).rejects.toThrow(/forbidden prototype key/i);
+    }
+
+    // Local outside_tainted recordings never auto-activate
+    const taintedRec = new WorkflowRecorder({ dataDir: taintDir });
+    await taintedRec.startRecording({
+      name: "Tainted Local",
+      provenanceClass: "outside_tainted",
+      ownerConfirmed: true,
+    });
+    await taintedRec.recordStep({ tool: TOOLS.readFile, args: { path: "note.txt" }, capability: "fs.read" });
+    const taintedSpec = await taintedRec.stopRecording();
+    expect(taintedSpec.status).toBe("proposed");
+    expect(taintedSpec.untrusted).toBe(true);
+    expect(taintedSpec.ratifiedAt).toBeNull();
   });
 });
