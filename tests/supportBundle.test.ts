@@ -469,4 +469,62 @@ describe("redacted support bundle", () => {
     expect(equalLen.text).not.toContain("same-host");
     expect(equalLen.text).not.toContain("-host");
   });
+
+  it("handles <3-char prefix/suffix overlaps with underscore hostnames and prevents Pass 0 credentials from fracturing structural IPv4/user@ip/email spans (F05b)", () => {
+    // 4a: 2-char token overlap between special-char credential `secret@ab` and `[A-Za-z0-9_]+` hostname `ab_server12`
+    const shortLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "secret@ab" },
+      },
+      fleet: {
+        machines: [{ host: "ab_server12" }],
+      },
+    });
+    const shortOverlap = redactSupportText(
+      "Failed ssh secret@ab_server12",
+      shortLists.identifiers,
+      shortLists.mcpCredentials,
+      shortLists.credentials,
+    );
+    expect(shortOverlap.text).not.toContain("secret@ab");
+    expect(shortOverlap.text).not.toContain("ab_server12");
+    expect(shortOverlap.text).not.toContain("_server12");
+    expect(shortOverlap.text).toBe("Failed ssh [redacted]");
+
+    // 4b-1: `user@192` must not fracture `user@192.168.1.50` (both SSH target and URL user@ip)
+    const ipLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "user@192" },
+      },
+    });
+    const ipFracture = redactSupportText(
+      "Failed ssh user@192.168.1.50 and https://user@192.168.1.50/v1",
+      ipLists.identifiers,
+      ipLists.mcpCredentials,
+      ipLists.credentials,
+    );
+    expect(ipFracture.text).not.toContain("192.168.1.50");
+    expect(ipFracture.text).not.toContain(".168.1.50");
+    expect(ipFracture.text).not.toContain("user@");
+
+    // 4b-2: `user@priv` must not fracture structural email `user@priv.example.com`
+    const emailLists = collectConfigRedactionLists({
+      providers: {
+        openai: { apiKey: "user@priv" },
+      },
+    });
+    const emailFracture = redactSupportText(
+      "Contact user@priv.example.com",
+      emailLists.identifiers,
+      emailLists.mcpCredentials,
+      emailLists.credentials,
+    );
+    expect(emailFracture.text).not.toContain("user@priv");
+    expect(emailFracture.text).not.toContain(".example.com");
+    expect(emailFracture.text).toBe("Contact [redacted-email]");
+
+    // Bearer header whitespace must remain intact so downstream secret scrubbers stay idempotent
+    const bearerOut = redactSupportText("Authorization: Bearer sk-live-secret-token-1234567890");
+    expect(bearerOut.text).toBe("Authorization: [hidden] [hidden]");
+  });
 });

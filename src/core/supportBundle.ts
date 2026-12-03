@@ -1,4 +1,4 @@
-import { isIP, isIPv6 } from "node:net";
+import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
@@ -433,21 +433,8 @@ export function redactSupportText(
     return ordered;
   };
 
-  const scrubOrderedLiterals = (ordered: readonly string[]): void => {
-    for (const secret of ordered) {
-      if (secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)) {
-        replaceCount(
-          new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi"),
-          "[redacted]",
-        );
-      } else {
-        replaceCount(new RegExp(escapeRegexLiteral(secret), "gi"), "[redacted]");
-      }
-    }
-  };
-
   // Build combined longest-first literal list across strict credentials, non-exempt MCP credentials,
-  // and non-dictionary identifiers so short credentials (e.g. "nas") never fracture longer URLs/FQDNs.
+  // and non-dictionary identifiers.
   const combinedRaw = [
     ...strictCredentialSecrets.map((s) => s.trim()).filter((s) => s.length >= 2),
     ...credentialSecrets.map((s) => s.trim()).filter(shouldRedactCredentialLiteral),
@@ -461,98 +448,208 @@ export function redactSupportText(
     return true;
   });
 
-  // Pass 0: Configured literals containing URL/query/assignment/special characters (anything outside
-  // [A-Za-z0-9_.-]), non-IP domain/host/hyphenated literals containing `.` or `-`, and any longer
-  // literals overlapping tokens of special-character literals MUST all run together longest-first
-  // BEFORE `withoutSecrets` and Pass 1 URL/query scrubbers so embedded `user:pass@`, `token=...`,
-  // and `?` inside API keys/URLs never fracture longer FQDNs/hostnames (e.g. `user@priv` vs
-  // `priv-host.internal`), while plain usernames/IPs still defer to Pass 1 structural scrubbers.
-  const specialTokenPairs: [string, number][] = [];
-  for (const s of combinedOrdered) {
-    if (!/^[A-Za-z0-9_.-]+$/.test(s)) {
-      for (const tok of s.toLowerCase().split(/[^a-z0-9_]+/)) {
-        if (tok.length >= 3) {
-          specialTokenPairs.push([tok, s.length]);
-        }
+  // Collect all redaction spans across `withoutSecrets`, Pass 1 structural scrubbers, and
+  // configured non-dictionary literals on the original text, then resolve/merge overlaps
+  // longest-first so:
+  // 1. Short or special-char configured literals (e.g. `secret@ab`, `user@192`, `user@priv`)
+  //    NEVER fracture longer structural matches (`user@192.168.1.50`, `user@priv.example.com`)
+  //    or overlapping hostnames (`ab_server12`, `priv-host.internal`).
+  // 2. Full configured URLs/keys (`https://secret-proxy.internal/token=abc123/v1`, `a+b*c?12`)
+  //    NEVER get fractured by `withoutSecrets` or Pass 1 URL query/userinfo rules.
+  interface RedactionSpan {
+    start: number;
+    end: number;
+    replacement: string;
+    priority: number; // 3 = withoutSecrets, 2 = Pass 1 structural, 1 = configured literal
+  }
+
+  const spans: RedactionSpan[] = [];
+
+  const collectRegexSpans = (
+    pattern: RegExp,
+    priority: number,
+    build: (m: RegExpExecArray) => { start: number; end: number; replacement: string } | null,
+  ): void => {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(out)) !== null) {
+      if (match[0].length === 0) {
+        pattern.lastIndex += 1;
+        continue;
+      }
+      const span = build(match);
+      if (span && span.end > span.start) {
+        spans.push({ ...span, priority });
       }
     }
-  }
-  const isPreStructuralLiteral = (s: string): boolean => {
-    if (!/^[A-Za-z0-9_.-]+$/.test(s)) return true;
-    if (/[.-]/.test(s) && isIP(s) === 0) return true;
-    const lower = s.toLowerCase();
-    return specialTokenPairs.some(([tok, spLen]) => s.length >= spLen && lower.includes(tok));
   };
-  const preStructuralLiterals = combinedOrdered.filter(isPreStructuralLiteral);
-  const postStructuralLiterals = combinedOrdered.filter((s) => !isPreStructuralLiteral(s));
 
-  scrubOrderedLiterals(preStructuralLiterals);
+  const collectFullSpans = (pattern: RegExp, replacement: string, priority: number): void => {
+    collectRegexSpans(pattern, priority, (m) => ({
+      start: m.index,
+      end: m.index + m[0].length,
+      replacement,
+    }));
+  };
 
-  const afterWithoutSecrets = withoutSecrets(out);
-  if (afterWithoutSecrets !== out) {
-    count += 1;
-    out = afterWithoutSecrets;
-  }
+  const collectGroup2Spans = (pattern: RegExp, replacement: string, priority: number): void => {
+    collectRegexSpans(pattern, priority, (m) => {
+      const g1 = m[1] ?? "";
+      const g2 = m[2] ?? "";
+      if (!g2) return null;
+      const start = m.index + g1.length;
+      return { start, end: start + g2.length, replacement };
+    });
+  };
 
-  // --- Pass 1: Structural scrubbers (paths, keys, emails, URLs, IPv4, IPv6) ---
+  // Home directory collapse
   const currentHome = homedir();
-  if (currentHome && currentHome.length > 1 && out.includes(currentHome)) {
-    out = out.split(currentHome).join("~");
-    count += 1;
+  if (currentHome && currentHome.length > 1) {
+    let searchFrom = 0;
+    while (searchFrom < out.length) {
+      const idx = out.indexOf(currentHome, searchFrom);
+      if (idx === -1) break;
+      spans.push({
+        start: idx,
+        end: idx + currentHome.length,
+        replacement: "~",
+        priority: 2,
+      });
+      searchFrom = idx + currentHome.length;
+    }
   }
 
-  // PEM private key blocks, cloud API keys (Google AIza / AWS AKIA/ASIA), and OpenSSH public keys / host fingerprints
-  replaceCount(
+  // `withoutSecrets` rules (priority 3)
+  collectGroup2Spans(/\b((?:Bearer|Basic|token)\s+)([A-Za-z0-9._~+/=-]{12,})/gi, "[hidden]", 3);
+  collectGroup2Spans(
+    /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+    "[hidden]",
+    3,
+  );
+  collectGroup2Spans(
+    /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)("(?:[^"\\]|\\.)*")/gi,
+    '"[hidden]"',
+    3,
+  );
+  collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
+  collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
+  collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
+  collectFullSpans(
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     "[redacted-private-key]",
+    3,
   );
-  replaceCount(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]");
-  replaceCount(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]");
-  replaceCount(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]");
-  replaceCount(/ssh-(?:ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{16,}(?:\s+\S+)?/g, "[redacted-ssh-key]");
-  replaceCount(/SHA256:[A-Za-z0-9+/=]{16,}/g, "SHA256:[redacted]");
+  collectFullSpans(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted-private-key]", 3);
+  collectFullSpans(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]", 3);
 
-  // Windows and POSIX user profile paths (MUST run before literal pass so machine "Home" never breaks `/home/alice`;
-  // negative lookbehind `(?<![A-Za-z0-9_/])` avoids matching `http://home/api` as `/home/<user>`).
-  replaceCount(/[A-Za-z]:\\Users\\[^\\\s"':]+/gi, "C:\\Users\\[user]");
-  replaceCount(/[A-Za-z]:\/Users\/[^/\s"':]+/gi, "C:/Users/[user]");
-  replaceCount(/(?<![A-Za-z0-9_/])\/home\/[^/\s"':]+/g, "/home/[user]");
-  replaceCount(/(?<![A-Za-z0-9_/])\/Users\/[^/\s"':]+/g, "/Users/[user]");
+  // Pass 1 structural scrubbers (priority 2)
+  collectFullSpans(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[redacted-private-key]",
+    2,
+  );
+  collectFullSpans(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4000}/g, "[redacted-private-key]", 2);
+  collectFullSpans(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted-api-key]", 2);
+  collectFullSpans(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted-aws-key]", 2);
+  collectFullSpans(/ssh-(?:ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{16,}(?:\s+\S+)?/g, "[redacted-ssh-key]", 2);
+  collectGroup2Spans(/(SHA256:)([A-Za-z0-9+/=]{16,})/g, "[redacted]", 2);
 
-  // user@host / emails (MUST run before literal pass so "kenji" never leaves `[redacted]@Example.com`)
-  replaceCount(/\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "[redacted-email]");
-  replaceCount(
+  // Windows and POSIX user profile paths
+  collectGroup2Spans(/([A-Za-z]:\\Users\\)([^\\\s"':]+)/gi, "[user]", 2);
+  collectGroup2Spans(/([A-Za-z]:\/Users\/)([^/\s"':]+)/gi, "[user]", 2);
+  collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/home\/)([^/\s"':]+)/g, "[user]", 2);
+  collectGroup2Spans(/(?<![A-Za-z0-9_/])(\/Users\/)([^/\s"':]+)/g, "[user]", 2);
+
+  // Emails & user@ipv4
+  collectFullSpans(/\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "[redacted-email]", 2);
+  collectFullSpans(
     /\b[A-Za-z0-9._-]+@(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
     "[redacted-ssh-target]",
+    2,
   );
 
   // Embedded credentials and query parameters on HTTP(S) URLs
-  replaceCount(/(https?:\/\/)[^/\s@"'#?]+@/gi, "$1[redacted]@");
-  replaceCount(/(https?:\/\/[^\s"'?#]+)\?[^\s"'#]+/gi, "$1?[redacted-query]");
+  collectGroup2Spans(/(https?:\/\/)([^/\s@"'#?]+)@/gi, "[redacted]", 2);
+  collectGroup2Spans(/(https?:\/\/[^\s"'?#]+)(\?[^\s"'#]+)/gi, "?[redacted-query]", 2);
 
-  // IPv6 addresses validated with `net.isIPv6()` (runs BEFORE IPv4 so `::ffff:192.168.1.5`
-  // scrubs cleanly as one token). Full identifier boundaries prevent matching C++/Vulkan/Rust
-  // scope tokens like `std::bad_alloc`, `vk::Device::Create`, or `node::Start`; preserves `::` / `::1`.
-  replaceCount(
+  // IPv6 addresses validated with `net.isIPv6()`
+  collectRegexSpans(
     /(?<![A-Za-z0-9_:.])(?:[0-9a-fA-F:]{2,39}(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){0,3})(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])/g,
-    (match) => {
-      if (!match.includes(":")) return match;
-      const withoutZone = match.split("%")[0] ?? match;
+    2,
+    (m) => {
+      const raw = m[0];
+      if (!raw.includes(":")) return null;
+      const withoutZone = raw.split("%")[0] ?? raw;
       const lower = withoutZone.toLowerCase();
-      if (lower === "::" || lower === "::1") return match;
-      if (!isIPv6(withoutZone)) return match;
-      return "[redacted-ip]";
+      if (lower === "::" || lower === "::1") return null;
+      if (!isIPv6(withoutZone)) return null;
+      return { start: m.index, end: m.index + raw.length, replacement: "[redacted-ip]" };
     },
   );
 
   // IPv4 addresses (avoid matching leading-v version strings like v1.2.3.4)
-  replaceCount(
+  collectFullSpans(
     /(?<![vV.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/g,
     "[redacted-ip]",
+    2,
   );
 
-  // --- Pass 2: Remaining combined credentials & non-dictionary identifiers (longest-first, case-insensitive) ---
-  scrubOrderedLiterals(postStructuralLiterals);
+  // Configured non-dictionary literals (priority 1)
+  for (const secret of combinedOrdered) {
+    const pattern =
+      secret.length < 16 && /^[A-Za-z0-9_]+$/.test(secret)
+        ? new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(secret)}(?![A-Za-z0-9_])`, "gi")
+        : new RegExp(escapeRegexLiteral(secret), "gi");
+    collectFullSpans(pattern, "[redacted]", 1);
+  }
+
+  // Sort spans by start ascending, then longest length descending, then priority descending.
+  spans.sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    const lenDiff = (b.end - b.start) - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
+    return b.priority - a.priority;
+  });
+
+  // Merge overlapping spans: containment keeps the larger/higher-priority span; partial
+  // overlap merges into a single unified `[redacted]` span so nothing fractures or leaks.
+  const mergedSpans: RedactionSpan[] = [];
+  for (const span of spans) {
+    const prev = mergedSpans.at(-1);
+    if (!prev || span.start >= prev.end) {
+      mergedSpans.push({ ...span });
+      continue;
+    }
+    if (span.end <= prev.end) {
+      continue;
+    }
+    prev.end = span.end;
+    if (prev.replacement !== span.replacement) {
+      prev.replacement = "[redacted]";
+    }
+  }
+
+  if (mergedSpans.length > 0) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const span of mergedSpans) {
+      if (span.start > cursor) {
+        parts.push(out.slice(cursor, span.start));
+      }
+      parts.push(span.replacement);
+      cursor = span.end;
+    }
+    if (cursor < out.length) {
+      parts.push(out.slice(cursor));
+    }
+    const next = parts.join("");
+    if (next !== out) {
+      count += mergedSpans.length;
+      out = next;
+    }
+  }
 
   // --- Pass 3b: Dictionary-word identifiers (`home`, `Mark`, `Will`, etc.) ---
   // Redact exact-case matches when configured with uppercase (e.g. `Mark`, `Home`, `Will`)
