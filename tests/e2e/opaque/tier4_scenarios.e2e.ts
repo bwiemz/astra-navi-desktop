@@ -2798,13 +2798,15 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     await cfg.load();
     await cfg.update({
       providers: {
-        openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },
+        openai: { enabled: false, baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },
         anthropic: {
+          enabled: false,
           baseUrl: "https://api.anthropic.com",
           model: "claude-sonnet-4-5",
           apiKey: anthropicKey,
         },
         gemini: {
+          enabled: false,
           baseUrl: "https://generativelanguage.googleapis.com",
           model: "gemini-2.5-flash",
           apiKey: geminiKey,

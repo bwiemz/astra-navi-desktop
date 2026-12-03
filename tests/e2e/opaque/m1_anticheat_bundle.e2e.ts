@@ -374,9 +374,10 @@ describe("E2E-M1 F05: Anti-Cheat Game Mode Guard & Support Bundle Scrubbing", ()
     await config.load();
     await config.update({
       providers: {
-        openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },
-        anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5", apiKey: anthropicKey },
+        openai: { enabled: false, baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", apiKey: openaiKey },
+        anthropic: { enabled: false, baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5", apiKey: anthropicKey },
         gemini: {
+          enabled: false,
           baseUrl: "https://generativelanguage.googleapis.com",
           model: "gemini-2.5-flash",
           apiKey: geminiKey,
