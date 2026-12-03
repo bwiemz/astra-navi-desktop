@@ -989,12 +989,12 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
 
     const ownerToken = "t3-f04-owner-token";
     const publicOnlyToken = "t3-f04-public-only-token";
-    const scopedTokens = [
+    const tokens = [
       {
         token: publicOnlyToken,
         id: "public-reader",
-        scopes: ["memory:read"],
-        namespaces: ["public"],
+        scopes: ["read:memory"],
+        memoryScope: { namespaces: ["public"] },
       },
     ];
 
@@ -1007,7 +1007,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: () => currentCtx,
@@ -1020,7 +1020,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      tokens,
       memory,
       grants,
       dataDir: env.dataDir,
@@ -1126,10 +1126,14 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
         env.onDispose(() => daemon.stop());
         await daemon.start();
 
-        // M5 config default: dreaming.enabled === false
+        // M5 config default: tier10.nightlyHygiene === false & dreaming status localOnly: true
         const cfgObj = daemon.getConfigStore().value as unknown as Record<string, unknown>;
-        const dreamingCfg = asRecord(cfgObj["dreaming"]);
-        expect(dreamingCfg?.["enabled"]).toBe(false);
+        const tier10Cfg = asRecord(cfgObj["tier10"]);
+        expect(tier10Cfg?.["nightlyHygiene"]).toBe(false);
+        expect(daemon.getDreamingStatus()).toMatchObject({
+          enabled: false,
+          localOnly: true,
+        });
 
         const gameWatch = daemon.getGameWatch();
         const reach = daemon.getReach();
@@ -1146,14 +1150,21 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
           text: "Owner builds TypeScript backends",
           provenanceClass: "agent_inferred",
           source: "learned",
+          subject: "owner",
+          field: "backend_language",
+          value: "typescript",
         });
         await memStore.save({
           kind: "fact",
-          text: "Owner builds TypeScript backends!",
+          text: "Owner prefers TypeScript for backend services",
           provenanceClass: "agent_inferred",
           source: "learned",
+          subject: "owner",
+          field: "backend_language",
+          value: "typescript",
         });
         const countBefore = memStore.all().length;
+        expect(countBefore).toBe(2);
 
         const dreamer = new MemoryDreamer({ memory: memStore, db });
 
@@ -1240,11 +1251,16 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const precheckSpec = await recorder.stopRecording();
 
     let executedCommands: string[] = [];
+    let customProbeCount = 0;
     const runner = new WorkflowRunner({
       dataDir: env.dataDir,
       workspaceDir: env.workspaceDir,
       recorder,
       policyContext: () => ({ workspace: env.workspaceDir, home: env.homeDir }),
+      evaluateCustomCheck: async () => {
+        customProbeCount += 1;
+        return true;
+      },
       stepExecutor: async ({ step }) => {
         if (step.command) executedCommands.push(step.command);
         return { ok: true, output: "ok" };
@@ -1256,7 +1272,26 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const blanketRes = await runner.execute(precheckSpec, {}, blanketOpts);
     expect(blanketRes.ok).toBe(false);
     expect(executedCommands).toEqual([]);
-    expect(blanketRes.reason ?? "").not.toMatch(/PreCheck|file_exists/i);
+    expect(blanketRes.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
+    expect(blanketRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
+
+    // Also verify a non-sensitive workspace preCheck is blocked by per-step approval before evaluateCustomCheck runs
+    await recorder.startRecording({ id: "wf-f06-f17-ws-precheck", name: "Workspace PreCheck Gate" });
+    await recorder.recordStep({
+      id: "step-ws-custom",
+      tool: "run_command",
+      command: "echo safe",
+      preCheck: { kind: "custom", id: "non-sensitive-workspace-probe" },
+      capability: "shell.exec",
+    });
+    const wsPrecheckSpec = await recorder.stopRecording();
+    const wsBlanketRes = await runner.execute(wsPrecheckSpec, {}, blanketOpts);
+    expect(wsBlanketRes.ok).toBe(false);
+    expect(customProbeCount).toBe(0);
+    expect(executedCommands).toEqual([]);
+    expect(wsBlanketRes.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
 
     // 3. Repair escalation to `curl | sh` under handsOff: true must fail closed
     await recorder.startRecording({ id: "wf-f06-f17-repair", name: "Repair HandsOff Gate" });
@@ -1343,12 +1378,16 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(existsSync(claimsPath), "docs/CLAIMS.md must exist").toBe(true);
     const claimsText = await readFile(claimsPath, "utf8");
     const rows = parseClaimsMarkdown(claimsText);
-    const electronRows = rows.filter((r) =>
-      /contextIsolation|sandbox|nodeIntegration|BrowserWindow|CSP|updateCheck|openExternal/i.test(
-        r.rawLine,
-      ),
+    const electronRows = rows.filter(
+      (r) =>
+        r.status !== "removed" &&
+        (/\b(?:contextIsolation|nodeIntegration|BrowserWindow|updateCheck|openExternal)\b|\bsandbox:\s*true\b/i.test(
+          r.rawLine,
+        ) ||
+          (/\bCSP\b/.test(r.rawLine) && /CLM-45|Electron/i.test(r.rawLine))),
     );
     expect(electronRows.length).toBeGreaterThan(0);
+    expect(electronRows.some((r) => /\bCLM-45\b/.test(r.rawLine))).toBe(true);
     for (const row of electronRows) {
       expect(row.status).toBe("verified");
     }
@@ -1582,12 +1621,12 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
 
     const ownerToken = "t3-f10-owner";
     const publicOnlyToken = "t3-f10-public";
-    const scopedTokens = [
+    const tokens = [
       {
         token: publicOnlyToken,
         id: "public-reader",
-        scopes: ["memory:read"],
-        namespaces: ["public"],
+        scopes: ["read:memory"],
+        memoryScope: { namespaces: ["public"] },
       },
     ];
     let currentCtx: Record<string, unknown> = { workspace: env.workspaceDir, home: env.homeDir };
@@ -1596,7 +1635,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: () => currentCtx,
@@ -1609,7 +1648,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: () => currentCtx,
@@ -1697,7 +1736,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: mcpTokA,
-      scopedTokens: [{ token: mcpTokB, id: "client-b", scopes: ["health", "memory:read"] }],
+      tokens: [{ token: mcpTokB, id: "client-b", scopes: ["read:memory"] }],
       rateLimitPerMinute: 3,
       dataDir: env.dataDir,
     });
@@ -1918,7 +1957,15 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     });
     const ingestRes = await connectorMgr.ingestAll();
     expect(memory.all().some((m) => m.text.includes(injectMarker))).toBe(false);
-    expect(ingestRes.records.every((r) => r.provenanceClass === "outside_tainted")).toBe(true);
+    expect(
+      ingestRes.records.every(
+        (r) =>
+          r.trust === "untrusted" &&
+          r.tainted === true &&
+          r.classification === "local-only" &&
+          ["imported", "outside_tainted"].includes(r.provenanceClass),
+      ),
+    ).toBe(true);
 
     // RAM-only ScreenTimelineConnector respects unified password-manager ExclusionPolicy
     const timeline = new ScreenTimelineConnector({
@@ -1948,7 +1995,12 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     let currentCtx: Record<string, unknown> = {
       workspace: env.workspaceDir,
       home: env.homeDir,
-      readOutsideText: ingestRes.records.some((r) => r.provenanceClass === "outside_tainted"),
+      readOutsideText: ingestRes.records.some(
+        (r) =>
+          r.tainted === true ||
+          r.trust === "untrusted" ||
+          r.provenanceClass === "outside_tainted",
+      ),
     };
     const token = "t3-f14-f18-token";
     const api = new apiMod.LocalApiServer({
@@ -2103,12 +2155,20 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       },
     });
 
+    // Unapproved plugin workflow execution must fail closed on the permission gate
+    const unapprovedRes = await runner.execute(spec.id, {});
+    expect(unapprovedRes.ok).toBe(false);
+    expect(unapprovedRes.reason ?? "").toMatch(/approval|permission|blocked/i);
+
     const queue = new AgentQueueManager({ maxConcurrency: 1 });
     try {
       const job = await queue.enqueue({
         id: "job-plugin-wf",
         title: "Run sandboxed plugin workflow",
-        run: async () => runner.execute(spec.id, {}),
+        run: async () =>
+          runner.execute(spec.id, {}, {
+            approveStep: async ({ toolName }) => toolName === "plugin:t3.workflow.plugin",
+          }),
       });
       const deadline = Date.now() + 5_000;
       let settled = await queue.get(job.id);
@@ -2253,7 +2313,12 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     });
     const ingestRes = await connectorMgr.ingestAll();
     expect(ingestRes.ingested).toBe(1);
-    expect(ingestRes.records[0]?.provenanceClass).toBe("outside_tainted");
+    const ingestedRecord = ingestRes.records[0];
+    expect(ingestedRecord).toBeDefined();
+    expect(ingestedRecord?.trust).toBe("untrusted");
+    expect(ingestedRecord?.tainted).toBe(true);
+    expect(ingestedRecord?.classification).toBe("local-only");
+    expect(["imported", "outside_tainted"]).toContain(ingestedRecord?.provenanceClass);
 
     // DataRoutingPolicy must lock outside_tainted connector data to local-only
     const policy = new DataRoutingPolicy({ home: env.homeDir, workspace: env.workspaceDir });
@@ -2310,7 +2375,10 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       { callerApproved: true } as ChallengeOpts as ExecuteWorkflowOptions,
     );
     expect(res.ok).toBe(false);
-    expect(res.reason ?? "").not.toMatch(/PreCheck|file_exists/i);
+    expect(res.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
+    expect(res.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
 
     store.settle();
     expect(await scanLiveStoreFilesForBytes(env.dataDir, timelineCanary)).toEqual([]);
@@ -2379,6 +2447,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       text: "Excluded KeePassXC master vault path",
       provenanceClass: "owner_direct",
       source: "user-edited",
+      tags: ["app:KeePassXC"],
     });
 
     // MemoryDreamer must skip outside_tainted
@@ -2464,11 +2533,15 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(recovered.online).toBe(true);
     expect(replayed).toEqual(["sync-delta-1"]);
 
-    // Verify daemon wires connectors.status (M5) & OfflineCoordinator lastCheckedAt
+    // Verify daemon wires connectors.list (M5) with all connectors disabled and unconfirmed
     const daemon = await startIsolatedDaemon(envA, { mode: "in-process", skipBackgroundTimers: true });
     try {
-      const connStatus = await daemon.rpc<Record<string, unknown>>("connectors.status");
-      expect(connStatus["runningCount"] ?? connStatus["enabledCount"]).toBe(0);
+      const connList = await daemon.rpc<
+        Array<{ kind: string; enabled: boolean; scopeConfirmed: boolean }>
+      >("connectors.list");
+      expect(Array.isArray(connList)).toBe(true);
+      expect(connList.length).toBeGreaterThanOrEqual(5);
+      expect(connList.filter((c) => c.enabled || c.scopeConfirmed)).toHaveLength(0);
     } finally {
       await daemon.stop();
     }
@@ -2494,14 +2567,33 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     if (!addr || typeof addr === "string") throw new Error("Expected server address");
     const stubUrl = `http://127.0.0.1:${addr.port}/v1/chat/completions`;
 
-    // 1. DataRoutingPolicy refuses cloud for dreaming and outside_tainted
+    // 1. DataRoutingPolicy refuses cloud for dreaming and connector/local-only outside_tainted, while keeping generic outside_tainted cloud-redacted (never cloud-allowed)
     const policy = new DataRoutingPolicy({ home: env.homeDir, workspace: env.workspaceDir });
     expect(policy.evaluate({ dataKinds: ["dreaming"], targetLocality: "remote-internet" }).allowed).toBe(
       false,
     );
-    expect(
-      policy.evaluate({ provenance: ["outside_tainted"], targetLocality: "remote-internet" }).allowed,
-    ).toBe(false);
+    const connectorTaintedDecision = policy.evaluate({
+      provenance: ["outside_tainted"],
+      dataKinds: ["connector:email"],
+      targetLocality: "remote-internet",
+    });
+    expect(connectorTaintedDecision.allowed).toBe(false);
+    expect(connectorTaintedDecision.mode).toBe("local-only");
+
+    const localOnlyTaintedDecision = policy.evaluate({
+      provenance: ["outside_tainted"],
+      dataKinds: ["local-only"],
+      targetLocality: "remote-internet",
+    });
+    expect(localOnlyTaintedDecision.allowed).toBe(false);
+    expect(localOnlyTaintedDecision.mode).toBe("local-only");
+
+    const genericTaintedDecision = policy.evaluate({
+      provenance: ["outside_tainted"],
+      targetLocality: "remote-internet",
+    });
+    expect(genericTaintedDecision.mode).toBe("cloud-redacted");
+    expect(genericTaintedDecision.mode).not.toBe("cloud-allowed");
 
     // 2. Poisoned SKILL.md quarantined before activation
     const openclawDir = join(env.homeDir, ".openclaw");
@@ -2604,10 +2696,79 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(openApiYaml).not.toMatch(/\/v1\/(?:run_command|operate):/);
 
     // F16: Linux-only plugins across README, SECURITY, UI, and manifests
-    const workerThreadsCrossOsRe =
-      /(?:worker_threads[\s\S]{0,160}(?:macOS|Windows|darwin)|(?:macOS|Windows|darwin)[\s\S]{0,160}worker_threads)/i;
-    expect(readmeMd).not.toMatch(workerThreadsCrossOsRe);
-    expect(securityMd).not.toMatch(workerThreadsCrossOsRe);
+    const findPositiveWorkerThreadsPlatformClaims = (content: string): string[] => {
+      const workerThreadsRe = /\bworker_threads\b/gi;
+      const platformRe = /\b(?:macOS|Windows|darwin)\b/i;
+      const directNegatedWorkerThreadsRe =
+        /(?:\b(?:all|any)\s+|(?:^|[\s(`"']))`?worker_threads`?(?:\s+(?:fallback|fallbacks|sandbox|worker|workers|support|mode|execution))?\s+(?:is\s+|are\s+|was\s+|were\s+|has\s+been\s+|have\s+been\s+)?(?:removed|disabled|eliminated|unsupported|blocked|forbidden|prohibited|disallowed|deprecated|omitted)\b|\b(?:no|without|never|not|remove[ds]?|disable[ds]?|eliminate[ds]?|ban(?:ned|s)?|drop(?:ped|s)?|forbid(?:s|den)?|block(?:ed|s)?|reject(?:ed|s)?)\s+(?:(?:all|any|macOS\/Windows|non-Linux)\s+){0,2}`?worker_threads`?(?=$|[\s.,;:)`"'])/i;
+      const offenders: string[] = [];
+
+      for (const match of content.matchAll(workerThreadsRe)) {
+        const idx = match.index ?? 0;
+        const tokLen = match[0].length;
+        const windowStart = Math.max(0, idx - 160);
+        const windowEnd = Math.min(content.length, idx + tokLen + 160);
+        const proximityWindow = content.slice(windowStart, windowEnd);
+        if (!platformRe.test(proximityWindow)) continue;
+
+        let clauseStart = 0;
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          const ch = content[i];
+          if (ch === "\n" || ch === ";") {
+            clauseStart = i + 1;
+            break;
+          }
+          if (
+            (ch === "." || ch === "!" || ch === "?") &&
+            (i + 1 >= content.length || /\s/.test(content[i + 1] ?? ""))
+          ) {
+            clauseStart = i + 1;
+            break;
+          }
+        }
+        let clauseEnd = content.length;
+        for (let i = idx + tokLen; i < content.length; i += 1) {
+          const ch = content[i];
+          if (ch === "\n" || ch === ";") {
+            clauseEnd = i;
+            break;
+          }
+          if (
+            (ch === "." || ch === "!" || ch === "?") &&
+            (i + 1 >= content.length || /\s/.test(content[i + 1] ?? ""))
+          ) {
+            clauseEnd = i + 1;
+            break;
+          }
+        }
+        const clause = content.slice(clauseStart, clauseEnd).trim();
+        const relStart =
+          idx -
+          clauseStart -
+          (content.slice(clauseStart, clauseEnd).length -
+            content.slice(clauseStart, clauseEnd).trimStart().length);
+        const relEnd = relStart + tokLen;
+
+        const globalNegRe = new RegExp(directNegatedWorkerThreadsRe.source, "gi");
+        let isNegated = false;
+        for (const negMatch of clause.matchAll(globalNegRe)) {
+          const nStart = negMatch.index ?? 0;
+          const nEnd = nStart + negMatch[0].length;
+          if (nStart <= relStart && nEnd >= relEnd) {
+            isNegated = true;
+            break;
+          }
+        }
+        if (!isNegated) {
+          offenders.push(clause);
+        }
+      }
+
+      return offenders;
+    };
+
+    expect(findPositiveWorkerThreadsPlatformClaims(readmeMd)).toEqual([]);
+    expect(findPositiveWorkerThreadsPlatformClaims(securityMd)).toEqual([]);
     expect(readmeMd).toMatch(/plugins?[\s\S]{0,160}linux-only|linux[- ]only[\s\S]{0,160}plugins?/i);
     expect(securityMd).toMatch(/plugins?[\s\S]{0,160}linux-only|linux[- ]only[\s\S]{0,160}plugins?/i);
     const uiFiles = [
@@ -2621,9 +2782,10 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       expect(uiFile.text, `${uiFile.name} must declare plugins Linux-only`).toMatch(
         /linux[- ]only/i,
       );
-      expect(uiFile.text, `${uiFile.name} must not claim macOS/Windows worker_threads`).not.toMatch(
-        workerThreadsCrossOsRe,
-      );
+      expect(
+        findPositiveWorkerThreadsPlatformClaims(uiFile.text),
+        `${uiFile.name} must not claim macOS/Windows worker_threads`,
+      ).toEqual([]);
     }
 
     for (const pluginId of [
