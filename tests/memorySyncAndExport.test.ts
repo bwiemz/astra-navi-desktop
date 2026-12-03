@@ -1163,6 +1163,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       publicKeyPem: kp.publicKeyPem,
     });
 
+    let serverRequests = 0;
     let hookCalls = 0;
     let releaseFirst: () => void = () => undefined;
     const firstGate = new Promise<void>((resolve) => {
@@ -1170,6 +1171,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     });
 
     const server = createServer((req, res) => {
+      serverRequests += 1;
       void engine.handleHttpRequest(req, res, {
         beforeExport: async () => {
           hookCalls += 1;
@@ -1187,10 +1189,12 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     try {
       const p1 = fetch(`http://127.0.0.1:${addr.port}/sync/state`);
       const p2 = fetch(`http://127.0.0.1:${addr.port}/sync/state`);
-      // Wait until the first request has entered beforeExport before releasing.
-      while (hookCalls === 0) {
+      // Wait until BOTH requests have entered createServer/handleHttpRequest AND the first
+      // request has entered beforeExport before releasing the coalescing gate.
+      while (serverRequests < 2 || hookCalls === 0) {
         await new Promise((r) => setTimeout(r, 5));
       }
+      await new Promise((r) => setTimeout(r, 10));
       releaseFirst();
       const [r1, r2] = await Promise.all([p1, p2]);
       expect(r1.status).toBe(200);
