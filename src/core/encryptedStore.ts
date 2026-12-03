@@ -6,7 +6,17 @@ import {
   randomBytes,
   scryptSync,
 } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import {
   chmod,
   constants as fsConstants,
@@ -18,6 +28,7 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -169,13 +180,14 @@ function extractSealedEnvelopesFromWal(
     searchFrom = start;
 
     let pos = start;
-    let decoded = "";
+    const decodedChunks: Buffer[] = [];
+    let totalDecodedBytes = 0;
     let depth = 0;
     let inString = false;
     let escaped = false;
     let closedAt = -1;
     let invalid = false;
-    const maxEnd = Math.min(buf.length, start + 64 * 1024);
+    const maxEnd = Math.min(buf.length, start + 1024 * 1024);
 
     while (pos + 4 <= maxEnd) {
       const b0 = buf[pos] ?? -1;
@@ -186,36 +198,37 @@ function extractSealedEnvelopesFromWal(
         break;
       }
       const chunkStr = buf.subarray(pos, pos + 4).toString("ascii");
-      const chunkText = Buffer.from(chunkStr, "base64").toString("utf8");
-      if (pos === start && !chunkText.startsWith("{")) {
+      const chunkBytes = Buffer.from(chunkStr, "base64");
+      if (pos === start && chunkBytes[0] !== 0x7b) {
         invalid = true;
         break;
       }
-      const baseLen = decoded.length;
-      decoded += chunkText;
+      const baseByteLen = totalDecodedBytes;
+      decodedChunks.push(chunkBytes);
+      totalDecodedBytes += chunkBytes.length;
 
-      for (let i = 0; i < chunkText.length; i += 1) {
-        const ch = chunkText[i] ?? "";
+      for (let i = 0; i < chunkBytes.length; i += 1) {
+        const b = chunkBytes[i] ?? -1;
         if (escaped) {
           escaped = false;
           continue;
         }
         if (inString) {
-          if (ch === "\\") {
+          if (b === 0x5c) {
             escaped = true;
-          } else if (ch === '"') {
+          } else if (b === 0x22) {
             inString = false;
           }
           continue;
         }
-        if (ch === '"') {
+        if (b === 0x22) {
           inString = true;
-        } else if (ch === "{") {
+        } else if (b === 0x7b) {
           depth += 1;
-        } else if (ch === "}") {
+        } else if (b === 0x7d) {
           depth -= 1;
           if (depth === 0) {
-            closedAt = baseLen + i + 1;
+            closedAt = baseByteLen + i + 1;
             break;
           }
           if (depth < 0) {
@@ -232,7 +245,7 @@ function extractSealedEnvelopesFromWal(
     }
 
     if (!invalid && closedAt !== -1) {
-      const rawJson = decoded.slice(0, closedAt);
+      const rawJson = Buffer.concat(decodedChunks).subarray(0, closedAt).toString("utf8");
       try {
         const env = parseEnvelope(rawJson);
         found.push({ rawJson, ...(env.context ? { context: env.context } : {}) });
@@ -246,45 +259,86 @@ function extractSealedEnvelopesFromWal(
   return found;
 }
 
-function hasSealedRowsInSqlite(dbPath: string): boolean {
-  let stSize: number;
+function walContainsSealedMarker(walPath: string): boolean {
   try {
-    stSize = statSync(dbPath).size;
+    if (!existsSync(walPath) || statSync(walPath).size === 0) return false;
+    const buf = readFileSync(walPath);
+    return buf.includes(Buffer.from(SEALED_FIELD_PREFIX, "utf8"));
   } catch {
     return false;
   }
-  const walPath = `${dbPath}-wal`;
-  let walSize: number;
+}
+
+function hasSqliteWalHeader(walPath: string): boolean {
   try {
-    walSize = existsSync(walPath) ? statSync(walPath).size : 0;
+    const buf = readFileSync(walPath);
+    if (buf.length < 4) return false;
+    const magic = buf.readUInt32BE(0);
+    return magic === 0x377f0682 || magic === 0x377f0683;
+  } catch {
+    return false;
+  }
+}
+
+function withSqliteProbeHandle<T>(
+  dbPath: string,
+  fn: (db: DatabaseSync) => T,
+):
+  | { ok: true; value: T; hadWal: boolean; empty: boolean }
+  | { ok: false; error: unknown; hadWal: boolean; empty: boolean } {
+  let stSize: number;
+  try {
+    const st = lstatSync(dbPath);
+    if (st.isSymbolicLink()) {
+      return {
+        ok: false,
+        error: new Error(`Refused symlink SQLite database "${basename(dbPath)}".`),
+        hadWal: false,
+        empty: false,
+      };
+    }
+    stSize = st.size;
+  } catch (error) {
+    return { ok: false, error, hadWal: false, empty: true };
+  }
+
+  const walPath = `${dbPath}-wal`;
+  let walSize = 0;
+  try {
+    if (existsSync(walPath)) {
+      const walSt = lstatSync(walPath);
+      if (walSt.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: new Error(`Refused symlink WAL file "${basename(walPath)}".`),
+          hadWal: true,
+          empty: false,
+        };
+      }
+      walSize = walSt.size;
+    }
   } catch {
     walSize = 0;
   }
-  if (stSize === 0 && walSize === 0) return false;
 
-  if (stSize > 0) {
-    // Always use ?immutable=1 so read-only probing never creates her.db-wal or her.db-shm.
+  if (stSize === 0 && walSize === 0) {
+    return {
+      ok: false,
+      error: new Error("SQLite database is empty."),
+      hadWal: false,
+      empty: true,
+    };
+  }
+
+  if (walSize === 0) {
+    // No WAL to replay: always use ?immutable=1 so read-only probing never creates -wal/-shm.
     const target = `${pathToFileURL(dbPath).href}?immutable=1`;
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(target, { readOnly: true });
-      const tables = new Set(
-        (
-          db
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .all() as { name?: unknown }[]
-        )
-          .map((row) => (typeof row.name === "string" ? row.name : ""))
-          .filter(Boolean),
-      );
-      for (const check of SEALED_SQLITE_CHECKS) {
-        if (!tables.has(check.table)) continue;
-        if (db.prepare(check.sql).get() !== undefined) {
-          return true;
-        }
-      }
-    } catch {
-      // Fall through to read-only WAL inspection if any.
+      return { ok: true, value: fn(db), hadWal: false, empty: false };
+    } catch (error) {
+      return { ok: false, error, hadWal: false, empty: false };
     } finally {
       try {
         db?.close();
@@ -294,8 +348,68 @@ function hasSealedRowsInSqlite(dbPath: string): boolean {
     }
   }
 
-  if (walSize > 0) {
-    return extractSealedEnvelopesFromWal(walPath).length > 0;
+  // Non-empty her.db-wal: copy her.db + her.db-wal into an ephemeral 0o700 temp directory
+  // so SQLite replays overflow pages & UTF-8 rows natively without creating her.db-shm in dataDir.
+  let probeDir: string | null = null;
+  let db: DatabaseSync | null = null;
+  try {
+    probeDir = mkdtempSync(join(tmpdir(), "astra-wal-probe-"));
+    chmodSync(probeDir, 0o700);
+    const tmpDbPath = join(probeDir, "her.db");
+    const tmpWalPath = `${tmpDbPath}-wal`;
+    copyFileSync(dbPath, tmpDbPath);
+    copyFileSync(walPath, tmpWalPath);
+    db = new DatabaseSync(tmpDbPath);
+    return { ok: true, value: fn(db), hadWal: true, empty: false };
+  } catch (error) {
+    return { ok: false, error, hadWal: true, empty: false };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors during temp WAL probe
+    }
+    if (probeDir) {
+      try {
+        rmSync(probeDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp dir cleanup errors
+      }
+    }
+  }
+}
+
+function hasSealedRowsInSqlite(dbPath: string): boolean {
+  if (!existsSync(dbPath)) return false;
+  const walPath = `${dbPath}-wal`;
+  const probe = withSqliteProbeHandle(dbPath, (db) => {
+    const tables = new Set(
+      (
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as { name?: unknown }[]
+      )
+        .map((row) => (typeof row.name === "string" ? row.name : ""))
+        .filter(Boolean),
+    );
+    for (const check of SEALED_SQLITE_CHECKS) {
+      if (!tables.has(check.table)) continue;
+      if (db.prepare(check.sql).get() !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  if (probe.empty) return false;
+  if (probe.ok && probe.value) return true;
+  if (probe.hadWal) {
+    if (!probe.ok) {
+      return extractSealedEnvelopesFromWal(walPath).length > 0 || walContainsSealedMarker(walPath);
+    }
+    if (!hasSqliteWalHeader(walPath)) {
+      return extractSealedEnvelopesFromWal(walPath).length > 0 || walContainsSealedMarker(walPath);
+    }
   }
   return false;
 }
@@ -582,186 +696,189 @@ export class EncryptedStore {
     if (!existsSync(dbPath)) return;
 
     const verifiedPrefixes = new Set<string>();
-    let dbSize: number;
-    try {
-      dbSize = statSync(dbPath).size;
-    } catch {
-      dbSize = 0;
-    }
+    const walPath = `${dbPath}-wal`;
+    let decrypting = false;
+    const probe = withSqliteProbeHandle(dbPath, (db) => {
+      const tables = new Set(
+        (
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as { name?: unknown }[]
+        )
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean),
+      );
 
-    if (dbSize > 0) {
-      const target = `${pathToFileURL(dbPath).href}?immutable=1`;
-      let db: DatabaseSync | null = null;
-      try {
-        db = new DatabaseSync(target, { readOnly: true });
-        const tables = new Set(
-          (
-            db
-              .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-              .all() as { name?: unknown }[]
+      if (tables.has("turns")) {
+        const row = db
+          .prepare(
+            "SELECT id, said, reply FROM turns WHERE said LIKE 'enc:v1:%' OR reply LIKE 'enc:v1:%' LIMIT 1",
           )
-            .map((row) => (typeof row.name === "string" ? row.name : ""))
-            .filter(Boolean),
-        );
-
-        if (tables.has("turns")) {
-          const row = db
-            .prepare(
-              "SELECT id, said, reply FROM turns WHERE said LIKE 'enc:v1:%' OR reply LIKE 'enc:v1:%' LIMIT 1",
-            )
-            .get() as { id: number; said: string; reply: string } | undefined;
-          if (row) {
-            if (typeof row.said === "string" && this.isSealedField(row.said)) {
-              this.unsealField(row.said, "turn:said");
-            }
-            if (typeof row.reply === "string" && this.isSealedField(row.reply)) {
-              this.unsealField(row.reply, "turn:reply");
-            }
-            verifiedPrefixes.add("turn");
+          .get() as { id: number; said: string; reply: string } | undefined;
+        if (row) {
+          decrypting = true;
+          if (typeof row.said === "string" && this.isSealedField(row.said)) {
+            this.unsealField(row.said, "turn:said");
           }
-        }
-
-        if (tables.has("memory_facts")) {
-          const row = db
-            .prepare(
-              "SELECT id, subject, field, value, text FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
-            )
-            .get() as
-            | { id: string; subject: string; field: string; value: string; text: string }
-            | undefined;
-          if (row) {
-            if (typeof row.text === "string" && this.isSealedField(row.text)) {
-              this.unsealField(row.text, `fact:${row.id}:text`);
-            }
-            if (typeof row.subject === "string" && this.isSealedField(row.subject)) {
-              this.unsealField(row.subject, `fact:${row.id}:subject`);
-            }
-            if (typeof row.field === "string" && this.isSealedField(row.field)) {
-              this.unsealField(row.field, `fact:${row.id}:field`);
-            }
-            if (typeof row.value === "string" && this.isSealedField(row.value)) {
-              this.unsealField(row.value, `fact:${row.id}:value`);
-            }
-            verifiedPrefixes.add("fact");
+          if (typeof row.reply === "string" && this.isSealedField(row.reply)) {
+            this.unsealField(row.reply, "turn:reply");
           }
+          decrypting = false;
+          verifiedPrefixes.add("turn");
         }
+      }
 
-        if (tables.has("episodes")) {
-          const row = db
-            .prepare("SELECT id, summary FROM episodes WHERE summary LIKE 'enc:v1:%' LIMIT 1")
-            .get() as { id: number; summary: string } | undefined;
-          if (row && typeof row.summary === "string" && this.isSealedField(row.summary)) {
-            this.unsealField(row.summary, `ep:${row.id}:summary`);
-            verifiedPrefixes.add("ep_summary");
+      if (tables.has("memory_facts")) {
+        const row = db
+          .prepare(
+            "SELECT id, subject, field, value, text FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
+          )
+          .get() as
+          | { id: string; subject: string; field: string; value: string; text: string }
+          | undefined;
+        if (row) {
+          decrypting = true;
+          if (typeof row.text === "string" && this.isSealedField(row.text)) {
+            this.unsealField(row.text, `fact:${row.id}:text`);
           }
+          if (typeof row.subject === "string" && this.isSealedField(row.subject)) {
+            this.unsealField(row.subject, `fact:${row.id}:subject`);
+          }
+          if (typeof row.field === "string" && this.isSealedField(row.field)) {
+            this.unsealField(row.field, `fact:${row.id}:field`);
+          }
+          if (typeof row.value === "string" && this.isSealedField(row.value)) {
+            this.unsealField(row.value, `fact:${row.id}:value`);
+          }
+          decrypting = false;
+          verifiedPrefixes.add("fact");
         }
+      }
 
-        if (tables.has("episode_contexts")) {
-          const row = db
-            .prepare(
-              "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts WHERE window_title LIKE 'enc:v1:%' OR file_uri LIKE 'enc:v1:%' OR calendar_event LIKE 'enc:v1:%' OR participants_json LIKE 'enc:v1:%' OR transcript_excerpt LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' LIMIT 1",
-            )
-            .get() as
-            | {
-                episode_id: number;
-                window_title: string;
-                file_uri: string;
-                calendar_event: string;
-                participants_json: string;
-                transcript_excerpt: string;
-                url: string;
-              }
-            | undefined;
-          if (row) {
-            const fields: readonly [string, string][] = [
-              [row.window_title, `ep:${row.episode_id}:window_title`],
-              [row.file_uri, `ep:${row.episode_id}:file_uri`],
-              [row.calendar_event, `ep:${row.episode_id}:calendar_event`],
-              [row.participants_json, `ep:${row.episode_id}:participants`],
-              [row.transcript_excerpt, `ep:${row.episode_id}:transcript`],
-              [row.url, `ep:${row.episode_id}:url`],
-            ];
-            for (const [val, ctx] of fields) {
-              if (typeof val === "string" && this.isSealedField(val)) {
-                this.unsealField(val, ctx);
-              }
+      if (tables.has("episodes")) {
+        const row = db
+          .prepare("SELECT id, summary FROM episodes WHERE summary LIKE 'enc:v1:%' LIMIT 1")
+          .get() as { id: number; summary: string } | undefined;
+        if (row && typeof row.summary === "string" && this.isSealedField(row.summary)) {
+          decrypting = true;
+          this.unsealField(row.summary, `ep:${row.id}:summary`);
+          decrypting = false;
+          verifiedPrefixes.add("ep_summary");
+        }
+      }
+
+      if (tables.has("episode_contexts")) {
+        const row = db
+          .prepare(
+            "SELECT episode_id, window_title, file_uri, calendar_event, participants_json, transcript_excerpt, url FROM episode_contexts WHERE window_title LIKE 'enc:v1:%' OR file_uri LIKE 'enc:v1:%' OR calendar_event LIKE 'enc:v1:%' OR participants_json LIKE 'enc:v1:%' OR transcript_excerpt LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' LIMIT 1",
+          )
+          .get() as
+          | {
+              episode_id: number;
+              window_title: string;
+              file_uri: string;
+              calendar_event: string;
+              participants_json: string;
+              transcript_excerpt: string;
+              url: string;
             }
-            verifiedPrefixes.add("ep_ctx");
-          }
-        }
-
-        if (tables.has("connector_items")) {
-          const row = db
-            .prepare(
-              "SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items WHERE source_uri LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR text LIKE 'enc:v1:%' OR tags_json LIKE 'enc:v1:%' OR metadata_json LIKE 'enc:v1:%' LIMIT 1",
-            )
-            .get() as
-            | {
-                id: string;
-                source_uri: string;
-                title: string;
-                text: string;
-                tags_json: string;
-                metadata_json: string;
-              }
-            | undefined;
-          if (row) {
-            const fields: readonly [string, string][] = [
-              [row.source_uri, `conn:${row.id}:source_uri`],
-              [row.title, `conn:${row.id}:title`],
-              [row.text, `conn:${row.id}:text`],
-              [row.tags_json, `conn:${row.id}:tags`],
-              [row.metadata_json, `conn:${row.id}:metadata`],
-            ];
-            for (const [val, ctx] of fields) {
-              if (typeof val === "string" && this.isSealedField(val)) {
-                this.unsealField(val, ctx);
-              }
+          | undefined;
+        if (row) {
+          const fields: readonly [string, string][] = [
+            [row.window_title, `ep:${row.episode_id}:window_title`],
+            [row.file_uri, `ep:${row.episode_id}:file_uri`],
+            [row.calendar_event, `ep:${row.episode_id}:calendar_event`],
+            [row.participants_json, `ep:${row.episode_id}:participants`],
+            [row.transcript_excerpt, `ep:${row.episode_id}:transcript`],
+            [row.url, `ep:${row.episode_id}:url`],
+          ];
+          decrypting = true;
+          for (const [val, ctx] of fields) {
+            if (typeof val === "string" && this.isSealedField(val)) {
+              this.unsealField(val, ctx);
             }
-            verifiedPrefixes.add("conn");
           }
+          decrypting = false;
+          verifiedPrefixes.add("ep_ctx");
         }
+      }
 
-        if (tables.has("screen_timeline")) {
-          const row = db
-            .prepare(
-              "SELECT id, app, title, url, path FROM screen_timeline WHERE app LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' OR path LIKE 'enc:v1:%' LIMIT 1",
-            )
-            .get() as
-            | { id: number; app: string; title: string; url: string; path: string }
-            | undefined;
-          if (row) {
-            const fields: readonly [string, string][] = [
-              [row.app, `st:${row.id}:app`],
-              [row.title, `st:${row.id}:title`],
-              [row.url, `st:${row.id}:url`],
-              [row.path, `st:${row.id}:path`],
-            ];
-            for (const [val, ctx] of fields) {
-              if (typeof val === "string" && this.isSealedField(val)) {
-                this.unsealField(val, ctx);
-              }
+      if (tables.has("connector_items")) {
+        const row = db
+          .prepare(
+            "SELECT id, source_uri, title, text, tags_json, metadata_json FROM connector_items WHERE source_uri LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR text LIKE 'enc:v1:%' OR tags_json LIKE 'enc:v1:%' OR metadata_json LIKE 'enc:v1:%' LIMIT 1",
+          )
+          .get() as
+          | {
+              id: string;
+              source_uri: string;
+              title: string;
+              text: string;
+              tags_json: string;
+              metadata_json: string;
             }
-            verifiedPrefixes.add("st");
+          | undefined;
+        if (row) {
+          const fields: readonly [string, string][] = [
+            [row.source_uri, `conn:${row.id}:source_uri`],
+            [row.title, `conn:${row.id}:title`],
+            [row.text, `conn:${row.id}:text`],
+            [row.tags_json, `conn:${row.id}:tags`],
+            [row.metadata_json, `conn:${row.id}:metadata`],
+          ];
+          decrypting = true;
+          for (const [val, ctx] of fields) {
+            if (typeof val === "string" && this.isSealedField(val)) {
+              this.unsealField(val, ctx);
+            }
           }
+          decrypting = false;
+          verifiedPrefixes.add("conn");
         }
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // ignore close errors during read-only verification
+      }
+
+      if (tables.has("screen_timeline")) {
+        const row = db
+          .prepare(
+            "SELECT id, app, title, url, path FROM screen_timeline WHERE app LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' OR path LIKE 'enc:v1:%' LIMIT 1",
+          )
+          .get() as
+          | { id: number; app: string; title: string; url: string; path: string }
+          | undefined;
+        if (row) {
+          const fields: readonly [string, string][] = [
+            [row.app, `st:${row.id}:app`],
+            [row.title, `st:${row.id}:title`],
+            [row.url, `st:${row.id}:url`],
+            [row.path, `st:${row.id}:path`],
+          ];
+          decrypting = true;
+          for (const [val, ctx] of fields) {
+            if (typeof val === "string" && this.isSealedField(val)) {
+              this.unsealField(val, ctx);
+            }
+          }
+          decrypting = false;
+          verifiedPrefixes.add("st");
         }
+      }
+    });
+
+    if (probe.empty) return;
+    if (!probe.ok) {
+      if (decrypting || !probe.hadWal) {
+        throw probe.error;
       }
     }
 
-    const walPath = `${dbPath}-wal`;
-    if (existsSync(walPath)) {
+    if (probe.hadWal && (!probe.ok || !hasSqliteWalHeader(walPath))) {
       const walEnvelopes = extractSealedEnvelopesFromWal(walPath);
       const latestByPrefix = new Map<string, { rawJson: string; context?: string }>();
       for (const env of walEnvelopes) {
         const prefix = env.context?.split(":")[0] ?? "field";
         latestByPrefix.set(prefix, env);
       }
+      let unsealedFromWal = 0;
       for (const [prefix, env] of latestByPrefix.entries()) {
         if (
           (prefix === "turn" && verifiedPrefixes.has("turn")) ||
@@ -773,6 +890,15 @@ export class EncryptedStore {
           continue;
         }
         this.unseal(env.rawJson, env.context);
+        unsealedFromWal += 1;
+      }
+      if (unsealedFromWal === 0 && walContainsSealedMarker(walPath)) {
+        throw new Error(
+          `Encrypted WAL data in "${basename(walPath)}" could not be replayed or verified.`,
+        );
+      }
+      if (!probe.ok && walEnvelopes.length === 0) {
+        throw probe.error;
       }
     }
   }
