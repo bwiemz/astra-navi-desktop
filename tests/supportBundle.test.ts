@@ -421,4 +421,52 @@ describe("redacted support bundle", () => {
     expect(json).not.toContain("tail1234.ts.net");
     expect(json).not.toMatch(/\bnas\b/i);
   });
+
+  it("keeps Pass 0 special-char credentials and longer Pass 2 hostnames in unified longest-first order (F05b)", () => {
+    const lists = collectConfigRedactionLists({
+      providers: {
+        openai: {
+          apiKey: "user@priv",
+          baseUrl: "https://priv-host.internal",
+        },
+        anthropic: {
+          apiKey: "user:pass@priv",
+          baseUrl: "https://priv-host.internal",
+        },
+        gemini: {
+          apiKey: "tok@same",
+          baseUrl: "https://same-host",
+        },
+      },
+    });
+
+    const first = redactSupportText(
+      "Failed https://user@priv-host.internal/v1",
+      lists.identifiers,
+      lists.mcpCredentials,
+      lists.credentials,
+    );
+    expect(first.text).not.toContain("priv-host");
+    expect(first.text).not.toContain("-host.internal");
+    expect(first.text).not.toContain("user@");
+
+    const second = redactSupportText(
+      "Failed https://user:pass@priv-host.internal/v1",
+      lists.identifiers,
+      lists.mcpCredentials,
+      lists.credentials,
+    );
+    expect(second.text).not.toContain("priv-host");
+    expect(second.text).not.toContain("-host.internal");
+    expect(second.text).not.toContain("user:pass");
+
+    const equalLen = redactSupportText(
+      "Failed https://tok@same-host/v1",
+      ["same-host"],
+      [],
+      ["tok@same"],
+    );
+    expect(equalLen.text).not.toContain("same-host");
+    expect(equalLen.text).not.toContain("-host");
+  });
 });

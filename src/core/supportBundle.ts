@@ -1,4 +1,4 @@
-import { isIPv6 } from "node:net";
+import { isIP, isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import type { BootstrapStatusView, HardwareRecommendationView } from "../shared/settings.ts";
 import type { SelfCheckResult } from "./selfCheck.ts";
@@ -424,7 +424,12 @@ export function redactSupportText(
       seenExact.add(secret);
       ordered.push(secret);
     }
-    ordered.sort((a, b) => b.length - a.length);
+    ordered.sort((a, b) => {
+      if (b.length !== a.length) return b.length - a.length;
+      const aPlain = /^[A-Za-z0-9_.-]+$/.test(a) ? 0 : 1;
+      const bPlain = /^[A-Za-z0-9_.-]+$/.test(b) ? 0 : 1;
+      return aPlain - bPlain;
+    });
     return ordered;
   };
 
@@ -457,10 +462,29 @@ export function redactSupportText(
   });
 
   // Pass 0: Configured literals containing URL/query/assignment/special characters (anything outside
-  // [A-Za-z0-9_.-]) MUST run longest-first BEFORE `withoutSecrets` and Pass 1 URL/query scrubbers
-  // so embedded `user:pass@`, `token=...`, and `?` inside API keys/URLs never break full URL matching.
-  const preStructuralLiterals = combinedOrdered.filter((s) => !/^[A-Za-z0-9_.-]+$/.test(s));
-  const postStructuralLiterals = combinedOrdered.filter((s) => /^[A-Za-z0-9_.-]+$/.test(s));
+  // [A-Za-z0-9_.-]), non-IP domain/host/hyphenated literals containing `.` or `-`, and any longer
+  // literals overlapping tokens of special-character literals MUST all run together longest-first
+  // BEFORE `withoutSecrets` and Pass 1 URL/query scrubbers so embedded `user:pass@`, `token=...`,
+  // and `?` inside API keys/URLs never fracture longer FQDNs/hostnames (e.g. `user@priv` vs
+  // `priv-host.internal`), while plain usernames/IPs still defer to Pass 1 structural scrubbers.
+  const specialTokenPairs: [string, number][] = [];
+  for (const s of combinedOrdered) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(s)) {
+      for (const tok of s.toLowerCase().split(/[^a-z0-9_]+/)) {
+        if (tok.length >= 3) {
+          specialTokenPairs.push([tok, s.length]);
+        }
+      }
+    }
+  }
+  const isPreStructuralLiteral = (s: string): boolean => {
+    if (!/^[A-Za-z0-9_.-]+$/.test(s)) return true;
+    if (/[.-]/.test(s) && isIP(s) === 0) return true;
+    const lower = s.toLowerCase();
+    return specialTokenPairs.some(([tok, spLen]) => s.length >= spLen && lower.includes(tok));
+  };
+  const preStructuralLiterals = combinedOrdered.filter(isPreStructuralLiteral);
+  const postStructuralLiterals = combinedOrdered.filter((s) => !isPreStructuralLiteral(s));
 
   scrubOrderedLiterals(preStructuralLiterals);
 
