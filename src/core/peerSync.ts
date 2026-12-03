@@ -136,6 +136,7 @@ export class PeerStateSyncEngine {
   private readonly seenEnvelopeNonces = new Map<string, number>();
   private readonly now: () => number;
   private readonly maxClockSkewMs: number;
+  private inFlightBeforeExport: Promise<void> | null = null;
 
   constructor(options: PeerSyncOptions) {
     if (options.sharedSecret.length !== 32) {
@@ -388,6 +389,21 @@ export class PeerStateSyncEngine {
     }
   }
 
+  private async runBeforeExport(hook?: () => Promise<void> | void): Promise<void> {
+    if (!hook) return;
+    if (!this.inFlightBeforeExport) {
+      const pending = Promise.resolve()
+        .then(() => hook())
+        .finally(() => {
+          if (this.inFlightBeforeExport === pending) {
+            this.inFlightBeforeExport = null;
+          }
+        });
+      this.inFlightBeforeExport = pending;
+    }
+    await this.inFlightBeforeExport;
+  }
+
   /** Handles HTTP LAN peer sync endpoints (`/sync/state`, `/sync/merge`). */
   async handleHttpRequest(
     req: IncomingMessage,
@@ -407,7 +423,7 @@ export class PeerStateSyncEngine {
     };
 
     if (req.method === "GET" && req.url === "/sync/state") {
-      await hooks?.beforeExport?.();
+      await this.runBeforeExport(hooks?.beforeExport);
       sendJson(200, { ok: true, nodeId: this.nodeId, envelope: this.exportEncryptedEnvelope() });
       return;
     }

@@ -1153,4 +1153,56 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       await daemonA.stop();
     }
   }, 15_000);
+
+  it("coalesces concurrent GET /sync/state beforeExport hooks while running sequential polls immediately", async () => {
+    const kp = generatePeerKeypair("coalesce-node");
+    const engine = new PeerStateSyncEngine({
+      nodeId: "coalesce-node",
+      sharedSecret: new Uint8Array(32).fill(0x55),
+      privateKeyPem: kp.privateKeyPem,
+      publicKeyPem: kp.publicKeyPem,
+    });
+
+    let hookCalls = 0;
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const server = createServer((req, res) => {
+      void engine.handleHttpRequest(req, res, {
+        beforeExport: async () => {
+          hookCalls += 1;
+          if (hookCalls === 1) {
+            await firstGate;
+          }
+          engine.put(`k-${hookCalls}`, "facts", { seq: hookCalls });
+        },
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+
+    try {
+      const p1 = fetch(`http://127.0.0.1:${addr.port}/sync/state`);
+      const p2 = fetch(`http://127.0.0.1:${addr.port}/sync/state`);
+      // Wait until the first request has entered beforeExport before releasing.
+      while (hookCalls === 0) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      releaseFirst();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(hookCalls).toBe(1);
+
+      // Subsequent sequential poll immediately triggers a fresh beforeExport run.
+      const r3 = await fetch(`http://127.0.0.1:${addr.port}/sync/state`);
+      expect(r3.status).toBe(200);
+      expect(hookCalls).toBe(2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

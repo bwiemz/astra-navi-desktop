@@ -49,6 +49,7 @@ import { sanitizeExtractedValue, type QuarantinedReader } from "./quarantinedRea
 import type { Recall } from "./recall.ts";
 import {
   frameUntrustedSkillInstructions,
+  sanitizeSkillFragment,
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
 import {
@@ -1350,10 +1351,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           if (input.action === "list") {
             if (entries.length === 0) return "No SKILL.md skills discovered.";
             return entries
-              .map(
-                (e) =>
-                  `- ${e.name}: ${e.description} [activatable=${e.activatable}, untrusted=${e.untrusted}, quarantined=${e.quarantined}${e.importedFrom ? `, from=${e.importedFrom}` : ""}]`,
-              )
+              .map((e) => {
+                const safeName = sanitizeSkillFragment(e.name, 80);
+                const safeDesc = e.quarantined
+                  ? "[quarantined — description redacted]"
+                  : sanitizeSkillFragment(e.description, 240);
+                return `- ${safeName}: ${safeDesc} [activatable=${e.activatable}, untrusted=${e.untrusted}, quarantined=${e.quarantined}${e.importedFrom ? `, from=${e.importedFrom}` : ""}]`;
+              })
               .join("\n");
           }
           const skillName = typeof input.name === "string" ? input.name.trim() : "";

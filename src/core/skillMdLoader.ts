@@ -796,8 +796,8 @@ export class SkillMdLoader {
                   tainted?: unknown;
                   importedFrom?: unknown;
                 };
-                untrusted = meta.untrusted !== false;
-                tainted = meta.tainted !== false;
+                untrusted = isDataDirRoot || meta.untrusted !== false;
+                tainted = isDataDirRoot || meta.tainted !== false;
                 importedFrom =
                   meta.importedFrom === "openclaw" || meta.importedFrom === "hermes"
                     ? meta.importedFrom

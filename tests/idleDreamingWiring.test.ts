@@ -153,18 +153,27 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
     });
     await daemon.start();
     try {
-      // 1. Default-off on boot.
+      // 1. Default-off on boot — including refusing dreaming.run RPC window.enabled bypass.
       expect(daemon.getDreamingStatus().enabled).toBe(false);
       const disabledRun = await daemon.runDreamingNow();
       expect(disabledRun.ran).toBe(false);
       expect(disabledRun.localOnly).toBe(true);
       expect(disabledRun.reason).toContain("disabled");
 
-      // 2. Enable via RPC and verify gating on Game Mode, VRAM yield, battery, thermal, and user presence.
       const rpcStatus = daemon.getRegisteredRpcHandler("dreaming.setEnabled");
       const rpcRun = daemon.getRegisteredRpcHandler("dreaming.run");
       expect(rpcStatus).toBeTypeOf("function");
       expect(rpcRun).toBeTypeOf("function");
+
+      const bypassAttempt = (await rpcRun?.(
+        { window: { enabled: true, localOnly: false, inferenceLocalityLeavesMachine: true } },
+        { emitEvent: () => undefined },
+      )) as { ran: boolean; localOnly: boolean; reason: string };
+      expect(bypassAttempt.ran).toBe(false);
+      expect(bypassAttempt.localOnly).toBe(true);
+      expect(bypassAttempt.reason).toContain("disabled");
+
+      // 2. Enable via RPC and verify gating on Game Mode, VRAM yield, battery, thermal, and user presence.
 
       await rpcStatus?.({ enabled: true }, { emitEvent: () => undefined });
       expect(daemon.getDreamingStatus().enabled).toBe(true);

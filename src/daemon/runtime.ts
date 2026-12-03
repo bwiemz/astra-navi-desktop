@@ -1389,7 +1389,6 @@ export class AstraDaemon {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
     this.offlineCoordinator?.setAutoDetect(cfg.offline.autoDetect);
-    this.syncOfflineTimer();
     if (this.dataRoutingPolicy) {
       this.dataRoutingPolicy.setRules(cfg.routing.rules, true);
     }
@@ -1755,9 +1754,9 @@ export class AstraDaemon {
     }
     this.dreamingRunning = true;
     try {
-      const enabled = overrideWindow?.enabled ?? this.isDreamingEnabled();
+      const enabled = this.isDreamingEnabled();
       this.lastDreamingCheckedAt = new Date().toISOString();
-      if (!enabled && !overrideWindow) {
+      if (!enabled) {
         const disabledWindow: DreamingWindowState = {
           enabled: false,
           localOnly: true,
@@ -1783,11 +1782,9 @@ export class AstraDaemon {
         ...customProbe,
         ...(overrideWindow ?? {}),
         enabled,
-        localOnly: overrideWindow?.localOnly ?? customProbe.localOnly ?? true,
+        localOnly: customProbe.localOnly ?? true,
         inferenceLocalityLeavesMachine:
-          overrideWindow?.inferenceLocalityLeavesMachine ??
-          customProbe.inferenceLocalityLeavesMachine ??
-          false,
+          customProbe.inferenceLocalityLeavesMachine ?? false,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);
@@ -3661,10 +3658,14 @@ export class AstraDaemon {
       },
       "dreaming.run": async (params) => {
         const rawWindow = params["window"];
-        const windowOverride =
-          typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)
-            ? (rawWindow as Partial<DreamingWindowState>)
-            : undefined;
+        let windowOverride: Partial<DreamingWindowState> | undefined;
+        if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
+          const filtered = { ...(rawWindow as Partial<DreamingWindowState>) };
+          delete filtered.enabled;
+          delete filtered.localOnly;
+          delete filtered.inferenceLocalityLeavesMachine;
+          windowOverride = filtered;
+        }
         return this.runDreamingNow(windowOverride);
       },
       "skills.list": () => this.listSkills(),
