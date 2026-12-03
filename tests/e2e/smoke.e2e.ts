@@ -727,6 +727,7 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
     const runner = await createTestDryRunner(sb);
     const dryRes = await runner.dryRunShellPipeline({
       targetDir: dryTargetDir,
+      isolatedOnly: false,
       steps: [{ title: "Append line", command: "echo modified-in-clone >> config.txt" }],
       postConditions: [{ kind: "file_contains", path: "config.txt", pattern: "modified-in-clone" }],
     });

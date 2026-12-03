@@ -98,6 +98,7 @@ describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
 
     const result = await runner.dryRunShellPipeline({
       targetDir: src,
+      isolatedOnly: false,
       steps: [
         {
           title: "Update config",
@@ -155,6 +156,7 @@ describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
     });
     const result = await runner.dryRunShellPipeline({
       targetDir: src,
+      isolatedOnly: false,
       steps: [
         { title: "Write temp", command: "echo v2 > app.txt" },
         { title: "Failing check", command: "exit 2" },
@@ -244,5 +246,68 @@ describe("CoW Causal Dry-Run Engine (Tier 10 §5.1)", () => {
     expect(diffs).toEqual([
       { path: "bin.dat", status: "modified", added: 0, removed: 0, diff: "(binary file modified)", binary: true },
     ]);
+  });
+
+  it("defaults dryRunShellPipeline to isolatedOnly: true and fails closed when bwrap is unavailable", async () => {
+    const src = await makeTempDir("ai-chan-dry-f17b-nobwrap-");
+    await writeFile(join(src, "note.txt"), "hello\n", "utf8");
+    const runBwrap = vi.fn(async () => ({ exitCode: 0, output: "ran", timedOut: false }));
+    const runner = new CausalDryRunner({
+      probeBwrap: async () => false,
+      runBwrap,
+    });
+
+    const result = await runner.dryRunShellPipeline({
+      targetDir: src,
+      steps: [{ title: "List workspace", command: "ls" }],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.abortedReason).toMatch(/bwrap/i);
+    expect(result.summary).toContain("Dry-run (shell, non-executing): Failed closed");
+    expect(result.steps).toHaveLength(1);
+    expect(result.steps[0]?.ok).toBe(false);
+    expect(result.steps[0]?.exitCode).toBeNull();
+    expect(runBwrap).not.toHaveBeenCalled();
+  });
+
+  it("fails closed under default isolatedOnly: true for mutating commands even when bwrap is available", async () => {
+    const src = await makeTempDir("ai-chan-dry-f17b-mutate-");
+    const runBwrap = vi.fn(async () => ({ exitCode: 0, output: "ran", timedOut: false }));
+    const runner = new CausalDryRunner({
+      probeBwrap: async () => true,
+      runBwrap,
+    });
+
+    const result = await runner.dryRunShellPipeline({
+      targetDir: src,
+      steps: [{ title: "Mutate", command: "echo x > y.txt" }],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.abortedReason).toBeTruthy();
+    expect(result.steps[0]?.ok).toBe(false);
+    expect(result.steps[0]?.exitCode).toBeNull();
+    expect(existsSync(join(src, "y.txt"))).toBe(false);
+    expect(runBwrap).not.toHaveBeenCalled();
+  });
+
+  it("returns ok: false when isolatedOnly: true and postConditions is empty on bwrap refusal", async () => {
+    const src = await makeTempDir("ai-chan-dry-f17b-empty-conds-");
+    const runner = new CausalDryRunner({
+      probeBwrap: async () => false,
+    });
+
+    const result = await runner.dryRunShellPipeline({
+      targetDir: src,
+      isolatedOnly: true,
+      steps: [{ title: "List", command: "ls" }],
+      postConditions: [],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.abortedReason).toMatch(/bwrap/i);
+    expect(result.steps[0]?.ok).toBe(false);
+    expect(result.steps[0]?.exitCode).toBeNull();
   });
 });

@@ -2296,6 +2296,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     const dryRunner = await createTestDryRunner(sb);
     const shellPreview = await dryRunner.dryRunShellPipeline({
       targetDir: sb.workspaceDir,
+      isolatedOnly: false,
       steps: [{ title: "Simulate overwrite", command: "echo mutated > target.txt" }],
       postConditions: [
         { kind: "exit_zero" },

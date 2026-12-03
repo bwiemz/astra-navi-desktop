@@ -2380,7 +2380,8 @@ export class CausalDryRunner {
     const usingCustomRunShell = Boolean(this.deps.runShell);
     const bwrapOk = usingCustomRunShell ? false : await this.canUseBwrap();
 
-    if (request.isolatedOnly === true) {
+    const isolatedOnly = request.isolatedOnly ?? true;
+    if (isolatedOnly) {
       let unsafeReason: string | undefined;
       for (const step of request.steps) {
         const safety = await assessDryRunCommandSafety(
@@ -2402,10 +2403,10 @@ export class CausalDryRunner {
           index,
           title: step.title,
           command: step.command,
-          exitCode: 0,
+          exitCode: null,
           output: `Dry-run simulated without live execution (${reason}).`,
           timedOut: false,
-          ok: true,
+          ok: false,
         }));
         const postConditions = (request.postConditions ?? []).map((condition) => ({
           condition,
@@ -2418,11 +2419,12 @@ export class CausalDryRunner {
           targetDir: resolvedTarget,
           startedAt,
           finishedAt: this.nowIso(),
-          ok: postConditions.length === 0,
+          ok: false,
+          abortedReason: reason,
           steps: outcomes,
           postConditions,
           diffs: [],
-          summary: `Dry-run (shell, non-executing): Simulated ${request.steps.length} step(s) in ${resolvedTarget} with zero host/network/external side effects (${reason}).`,
+          summary: `Dry-run (shell, non-executing): Failed closed — refused ${request.steps.length} step(s) in ${resolvedTarget} with zero host/network/external side effects (${reason}).`,
         };
       }
     }

@@ -251,6 +251,7 @@ describe("Windows ReFS / Dev Drive Copy-on-Write Fast Staging", () => {
     });
     const result = await runner.dryRunShellPipeline({
       targetDir: src,
+      isolatedOnly: false,
       steps: [
         {
           title: "Flip mode",
