@@ -4,7 +4,11 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
-import type { DataRoutingRule, RoutingMode } from "../core/dataRoutingPolicy.ts";
+import {
+  isLockedDefaultRuleId,
+  type DataRoutingRule,
+  type RoutingMode,
+} from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
@@ -365,15 +369,18 @@ export async function runCli(
             await cfg.update({
               routing: {
                 ...cfg.value.routing,
-                rules: policy.getRules().map((r) => ({
-                  id: r.id,
-                  priority: r.priority,
-                  ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
-                  ...(r.appNames ? { appNames: r.appNames } : {}),
-                  ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
-                  mode: r.mode,
-                  ...(r.reason ? { reason: r.reason } : {}),
-                })),
+                rules: policy
+                  .getRules()
+                  .filter((r) => !isLockedDefaultRuleId(r.id))
+                  .map((r) => ({
+                    id: r.id,
+                    priority: r.priority,
+                    ...(r.pathGlobs ? { pathGlobs: r.pathGlobs } : {}),
+                    ...(r.appNames ? { appNames: r.appNames } : {}),
+                    ...(r.dataKinds ? { dataKinds: r.dataKinds } : {}),
+                    mode: r.mode,
+                    ...(r.reason ? { reason: r.reason } : {}),
+                  })),
               },
             });
             return { rules: policy.getRules() };

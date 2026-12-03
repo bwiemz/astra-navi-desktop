@@ -388,7 +388,7 @@ const ConfigSchema = z.object({
             id: z.string().max(80),
             priority: z.number().int().min(0).max(10_000).default(100),
             pathGlobs: z.array(z.string().max(300)).max(20).optional(),
-            appNames: z.array(z.string().max(80)).max(20).optional(),
+            appNames: z.array(z.string().max(80)).max(64).optional(),
             dataKinds: z.array(z.string().max(80)).max(20).optional(),
             mode: z.enum(["local-only", "local-or-lan", "cloud-redacted", "cloud-allowed"]),
             reason: z.string().max(240).optional(),
