@@ -1,15 +1,7 @@
-import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { realpathSync } from "node:fs";
-import { BlockList } from "node:net";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-// src/core/riskRules.ts
-/**
-* What makes a thing she might touch risky: a path where passwords, keys or sign-in
-* data are kept, a shell command that reaches such a place or cannot be read, a web
-* address that points back at this computer or network. `permissions.ts` turns these
-* into allow or ask; nothing here decides.
-*/
-/** Places that hold passwords, keys, tokens, messages or browser sessions. Touching them always asks. */
+// plugins/creative-pipeline/index.ts
 const SENSITIVE_PATTERNS = [
 	/(^|\/)\.ssh(\/|$)/,
 	/(^|\/)\.gnupg(\/|$)/,
@@ -178,30 +170,6 @@ function isInside(path, folder) {
 	const f = normalizeComparePath(folder);
 	return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
 }
-const GIT_GLOBAL_OPTS = "(?:\\s+(?:-[Cc](?:\\s+\\S+|\\S+)|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)|-[pP]))*";
-const GIT_DESTRUCTIVE_SOURCE = `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n;|&]*(?:--force(?:-with-lease)?|\\s-f(?:\\s|$))|reset\\s+--hard\\b|clean\\b[^\\n;|&]*-[a-zA-Z]*f)`;
-new RegExp(GIT_DESTRUCTIVE_SOURCE, "i");
-new RegExp(`\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n]*(?:--force(?:-with-lease)?|\\s-f\\b)|reset\\s+--hard|clean\\b)`, "i");
-new BlockList().addSubnet("2000::", 3, "ipv6");
-/** Ranges inside the global block that are tunnels or reserved, and can lead back to a private IPv4 address. */
-const NOT_REALLY_GLOBAL = new BlockList();
-NOT_REALLY_GLOBAL.addSubnet("2002::", 16, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001::", 32, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001:db8::", 32, "ipv6");
-Object.freeze([]);
-[.../* @__PURE__ */ new Set([
-	"psql",
-	"sqlite3",
-	"mysql",
-	"mariadb",
-	"duckdb",
-	"sqlcmd",
-	"usql",
-	"pgcli",
-	"mycli"
-])];
-new RegExp(`(?:^|[;&|(\\n]\\s*)(?:rm|rmdir|mv|dd|mkfs(?:\\.[a-z0-9]+)?|shred|truncate|killall|pkill|format|diskpart)\\b|(?:^|[;&|(\\n]\\s*)kill\\s+-9\\b|(?:^|[;&|(\\n]\\s*)find\\b[^\\n;|&]*(?:\\s-delete\\b|\\s-(?:exec|execdir|ok|okdir)\\s+(?:[^\\s;|&]*\\/)?(?:rm|rmdir|mv|shred|truncate|dd)\\b)|${GIT_DESTRUCTIVE_SOURCE}|\\b(?:chmod|chown)\\b[^\\n;|&]*(?:\\s-[a-zA-Z]*[rR][a-zA-Z]*\\b|\\s--recursive\\b)|\\bsystemctl\\s+(?:stop|disable|mask)\\b|\\b(?:DROP\\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\\s+TABLE|DELETE\\s+FROM)\\b`, "i");
-// plugins/creative-pipeline/index.ts
 function createCreativePipelinePlugin(deps) {
 	const jobs = /* @__PURE__ */ new Map();
 	function validateOutputDir(dirPath) {

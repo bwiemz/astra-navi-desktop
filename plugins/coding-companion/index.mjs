@@ -1,49 +1,13 @@
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { BlockList } from "node:net";
 import { fileURLToPath } from "node:url";
-[
-	/(^|\/)\.ssh(\/|$)/,
-	/(^|\/)\.gnupg(\/|$)/,
-	/(^|\/)\.(aws|azure|kube)(\/|$)/,
-	/(^|\/)\.docker\/config\.json$/,
-	/(^|\/)\.claude(\/|$)/,
-	/(^|\/)\.config\/(anthropic|gh|gcloud|rclone|fish|discord|Signal|Element|Slack|telegram-desktop|1Password|Bitwarden|keepassxc)(\/|$)/i,
-	/(^|\/)\.password-store(\/|$)/,
-	/(^|\/)\.config\/(git\/credentials|sops|kwalletrc)(\/|$)/,
-	/(^|\/)\.local\/share\/(keyrings|kwalletd|fish|TelegramDesktop)(\/|$)/,
-	/(^|\/)\.(mozilla|librewolf|thunderbird|zen)(\/|$)/,
-	/(^|\/)\.var\/app(\/|$)/,
-	/(^|\/)\.config\/(google-chrome|chromium|BraveSoftware|vivaldi|microsoft-edge|opera)[^/]*(\/|$)/i,
-	/(^|\/)\.(netrc|git-credentials|pgpass|npmrc|pypirc)$/,
-	/(^|\/)\.(bash|zsh|python|node_repl|psql|mysql|sqlite)_history$/,
-	/(^|\/)\.env(\.[\w.-]+)?$/,
-	/(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,
-	/\.(pem|key|p12|pfx|kdbx)$/i,
-	/^\/(?:private\/)?etc\/(shadow|gshadow|sudoers|master\.passwd)(\b|\.d\/)/,
-	/^\/proc\/(?!(?:cpuinfo|meminfo|version|uptime|loadavg|stat|mounts|partitions|swaps)$)/,
-	/(^|\/)\.(bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin|xprofile|pam_environment)$/,
-	/(^|\/)\.gitconfig$/,
-	/(^|\/)\.config\/(git\/config|environment\.d)(\/|$)/,
-	/^\/run\/user\/\d+(\/|$)/,
-	/(credentials|secrets?)\.(json|ya?ml|toml|ini)$/i,
-	/(^|\/)\.local\/share\/(?:astra-navi|ai-chan)(\/|$)/,
-	/(^|\/)AppData\/(?:Local|Roaming)\/(?:astra-navi|ai-chan)(\/|$)/i,
-	/(^|\/)Library\/Keychains(\/|$)/i,
-	/^\/private\/var\/db\/SystemKeychain(\/|$)/i,
-	/(^|\/)Library\/Messages(\/|$)/i,
-	/(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
-	/(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
-	/(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
-	/(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
-	/(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
-	/(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
-	/(^|\/)\.config\/(autostart|systemd)(\/|$)/,
-	/(^|\/)\.local\/share\/applications(\/|$)/,
-	/^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)/,
-	/(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
-	/(^|\/)Start Menu\/Programs\/Startup(\/|$)/i
-].map((pattern) => pattern.ignoreCase ? pattern : new RegExp(pattern.source, `${pattern.flags}i`));
+// plugins/coding-companion/index.ts
+/**
+* Optional Coding Companion Creator Plugin Pack (defaultEnabled: false).
+*
+* Provides read-only git diff summarization and LSP diagnostic grouping inside the
+* approved workspace plus an approval-gated test runner trigger.
+*/
 function safePercentDecode(raw, maxPasses = 64) {
 	let cur = raw;
 	for (let pass = 0; pass < maxPasses; pass += 1) {
@@ -129,36 +93,6 @@ function isInside(path, folder) {
 	const f = normalizeComparePath(folder);
 	return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
 }
-const GIT_GLOBAL_OPTS = "(?:\\s+(?:-[Cc](?:\\s+\\S+|\\S+)|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)|-[pP]))*";
-const GIT_DESTRUCTIVE_SOURCE = `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n;|&]*(?:--force(?:-with-lease)?|\\s-f(?:\\s|$))|reset\\s+--hard\\b|clean\\b[^\\n;|&]*-[a-zA-Z]*f)`;
-new RegExp(GIT_DESTRUCTIVE_SOURCE, "i");
-new RegExp(`\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n]*(?:--force(?:-with-lease)?|\\s-f\\b)|reset\\s+--hard|clean\\b)`, "i");
-new BlockList().addSubnet("2000::", 3, "ipv6");
-/** Ranges inside the global block that are tunnels or reserved, and can lead back to a private IPv4 address. */
-const NOT_REALLY_GLOBAL = new BlockList();
-NOT_REALLY_GLOBAL.addSubnet("2002::", 16, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001::", 32, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001:db8::", 32, "ipv6");
-Object.freeze([]);
-[.../* @__PURE__ */ new Set([
-	"psql",
-	"sqlite3",
-	"mysql",
-	"mariadb",
-	"duckdb",
-	"sqlcmd",
-	"usql",
-	"pgcli",
-	"mycli"
-])];
-new RegExp(`(?:^|[;&|(\\n]\\s*)(?:rm|rmdir|mv|dd|mkfs(?:\\.[a-z0-9]+)?|shred|truncate|killall|pkill|format|diskpart)\\b|(?:^|[;&|(\\n]\\s*)kill\\s+-9\\b|(?:^|[;&|(\\n]\\s*)find\\b[^\\n;|&]*(?:\\s-delete\\b|\\s-(?:exec|execdir|ok|okdir)\\s+(?:[^\\s;|&]*\\/)?(?:rm|rmdir|mv|shred|truncate|dd)\\b)|${GIT_DESTRUCTIVE_SOURCE}|\\b(?:chmod|chown)\\b[^\\n;|&]*(?:\\s-[a-zA-Z]*[rR][a-zA-Z]*\\b|\\s--recursive\\b)|\\bsystemctl\\s+(?:stop|disable|mask)\\b|\\b(?:DROP\\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\\s+TABLE|DELETE\\s+FROM)\\b`, "i");
-// plugins/coding-companion/index.ts
-/**
-* Optional Coding Companion Creator Plugin Pack (defaultEnabled: false).
-*
-* Provides read-only git diff summarization and LSP diagnostic grouping inside the
-* approved workspace plus an approval-gated test runner trigger.
-*/
 const ALLOWED_TEST_COMMAND_PREFIXES = [
 	"npm test",
 	"npm run test",
