@@ -2109,4 +2109,187 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       await runArrayTruncationBrainProbe(providerKind);
     }
   });
+
+  it("blocks excluded password-manager app mentions in arbitrary Brain.runTurn step-0 tool arguments via scanAppsInStrings", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "Users", "Alice");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, dataDir: dir });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    const toolArgs = { note: "reading keepassxc database" };
+
+    for (const providerKind of ["openai", "anthropic", "gemini"] as const) {
+      const config = new ConfigStore(join(dir, `cfg-app-${providerKind}-${Math.random()}.json`));
+      await config.load();
+      await config.update({
+        providers: {
+          ...config.value.providers,
+          [providerKind]: {
+            ...config.value.providers[providerKind],
+            enabled: true,
+            apiKey: `sk-${providerKind}-app-key-1234567890`,
+            model:
+              providerKind === "openai"
+                ? "gpt-4.1"
+                : providerKind === "anthropic"
+                  ? "claude-sonnet-4-5"
+                  : "gemini-2.5-flash",
+          },
+        },
+      });
+      const memory = new MemoryStore(join(dir, `mem-app-${providerKind}-${Math.random()}.json`));
+      await memory.load();
+
+      let fetchCount = 0;
+      const router = new ModelRouter({ dataRoutingPolicy });
+      if (providerKind === "openai") {
+        router.registerProvider(
+          new OpenAiAdapter({
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-openai-app-key-1234567890",
+            fetchImpl: async (_input, init) => {
+              const body = typeof init?.body === "string" ? init.body : "";
+              if (body.includes('"stream":false')) {
+                return new Response(
+                  JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              fetchCount += 1;
+              return sseJsonResponse({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: "call_app_note",
+                          function: {
+                            name: "unregistered_probe",
+                            arguments: JSON.stringify(toolArgs),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              });
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+      } else if (providerKind === "anthropic") {
+        router.registerProvider(
+          new AnthropicAdapter({
+            apiKey: "sk-ant-app-key-1234567890",
+            model: "claude-sonnet-4-5",
+            fetchImpl: async () => {
+              fetchCount += 1;
+              return new Response(
+                JSON.stringify({
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "toolu_app_note",
+                      name: "unregistered_probe",
+                      input: toolArgs,
+                    },
+                  ],
+                  usage: { input_tokens: 10, output_tokens: 5 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+      } else {
+        router.registerProvider(
+          new GeminiAdapter({
+            apiKey: "AIzaSyAppKey1234567890abcdef",
+            model: "gemini-2.5-flash",
+            fetchImpl: async () => {
+              fetchCount += 1;
+              return new Response(
+                JSON.stringify({
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          {
+                            functionCall: {
+                              name: "unregistered_probe",
+                              args: toolArgs,
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                  usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "gemini", modelId: "gemini-2.5-flash" });
+      }
+
+      const engine = new LocalEngine({
+        modelsDir: join(dir, "models"),
+        choice: "small",
+        contextSize: 4096,
+        idleUnloadMs: 60_000,
+        modelRouter: router,
+        exclusionPolicy,
+        dataRoutingPolicy,
+        providerConfigs: () => config.value.providers,
+        home,
+        userName: "AliceOwner",
+        onStatus: () => undefined,
+        onDownloadUpdate: () => undefined,
+      });
+
+      const events: { type: string; message?: string }[] = [];
+      const brain = new Brain({
+        config,
+        memory,
+        environment: makeEnv(home, workspace),
+        engine,
+        historyFile: join(dir, `hist-app-${providerKind}-${Math.random()}.json`),
+        exclusionPolicy,
+        dataRoutingPolicy,
+        canPromptOffMachineConsent: false,
+        emit: (ev) => events.push(ev as { type: string; message?: string }),
+        lab: {
+          tools: () => ({
+            safe_noop: defineChatSessionFunction({
+              description: "Noop",
+              params: { type: "object", properties: {} },
+              handler: async () => "ok",
+            }),
+          }),
+        },
+      });
+
+      try {
+        brain.send("Hello", { cloudConsent: true });
+        await brain.whenIdle();
+        expect(fetchCount).toBe(1);
+        expect(
+          events.some(
+            (e) =>
+              e.type === "error" &&
+              (e.message ?? "").includes("Data routing policy blocked"),
+          ),
+        ).toBe(true);
+      } finally {
+        await brain.dispose();
+      }
+    }
+  });
 });

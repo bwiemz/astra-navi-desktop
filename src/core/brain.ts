@@ -1211,13 +1211,17 @@ export class Brain {
         const extraUrls = new Set(turnUrls);
         for (const extraValue of extraValues) {
           if (extraValue !== undefined) {
-            collectPrivacySignalsFromValue(extraValue, {
-              paths: extraPaths,
-              urls: extraUrls,
-              apps: turnApps,
-              titles: turnTitles,
-              dataKinds: turnDataKinds,
-            });
+            collectPrivacySignalsFromValue(
+              extraValue,
+              {
+                paths: extraPaths,
+                urls: extraUrls,
+                apps: turnApps,
+                titles: turnTitles,
+                dataKinds: turnDataKinds,
+              },
+              { scanAppsInStrings: true },
+            );
           }
         }
         if (this.exclusionPolicy) {
