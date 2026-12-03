@@ -533,6 +533,337 @@ export function extractShellCommandCandidates(command: string): ParsedShellCandi
   };
 }
 
+export interface CommandSnapshotTargetPlan {
+  determinable: boolean;
+  candidates: { path: string; includeIfMissing: boolean }[];
+  reason?: string;
+}
+
+const OPAQUE_SNAPSHOT_BINS = new Set([
+  "python", "python2", "python3", "py",
+  "node", "nodejs", "deno", "bun",
+  "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish",
+  "pwsh", "powershell", "cmd",
+  "perl", "ruby", "php", "lua", "awk", "gawk", "mawk", "nawk",
+  "eval", "source", ".", "exec",
+  "xargs", "find",
+  "make", "cmake", "ninja", "npm", "pnpm", "yarn", "cargo",
+  "pip", "pip3", "uv", "poetry", "gradle", "mvn", "go", "rustc", "gcc", "g++", "clang",
+  "tar", "unzip", "7z", "zip", "patch", "rsync", "scp",
+  "sqlite3", "psql", "mysql",
+  "docker", "podman", "kubectl", "systemctl",
+  "apt", "apt-get", "pacman", "yay", "paru", "brew", "dnf", "yum", "winget", "choco",
+  "sudo", "su", "doas", "pkexec",
+  "curl", "wget", "fetch", "aria2c", "axel", "iwr", "irm",
+  "invoke-webrequest", "invoke-restmethod", "iex", "invoke-expression",
+]);
+
+const FILE_MUTATING_SNAPSHOT_BINS = new Set([
+  "touch", "cp", "mv", "ln", "install", "mkdir", "rmdir", "rm",
+  "truncate", "tee", "chmod", "chown", "chgrp", "shred",
+]);
+
+const SNAPSHOT_WRAPPER_BINS = new Set([
+  "env", "command", "nohup", "nice", "ionice", "time", "timeout", "stdbuf",
+]);
+
+const GIT_READONLY_SUBCOMMANDS = new Set([
+  "status", "log", "diff", "show", "branch", "tag", "rev-parse", "ls-files", "describe", "remote",
+]);
+
+function unwrapSegmentForSnapshot(bin: string, args: readonly string[]): {
+  ok: boolean;
+  bin: string;
+  args: string[];
+  reason?: string;
+} {
+  let curBin = bin;
+  let curArgs = [...args];
+  for (let depth = 0; depth < 6; depth += 1) {
+    const base = posix.basename(curBin).replace(/\.exe$/i, "").toLowerCase();
+    if (!SNAPSHOT_WRAPPER_BINS.has(base)) {
+      return { ok: true, bin: base, args: curArgs };
+    }
+    let idx = 0;
+    if (base === "env") {
+      while (idx < curArgs.length) {
+        const tok = curArgs[idx] ?? "";
+        if (tok === "--") {
+          idx += 1;
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          if (/[S]/.test(tok) || tok.startsWith("--split-string")) {
+            return { ok: false, bin: base, args: curArgs, reason: "env -S/--split-string is opaque" };
+          }
+          if (tok === "-u" || tok === "-C" || tok === "--unset" || tok === "--chdir") {
+            idx += 2;
+            continue;
+          }
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+    } else {
+      while (idx < curArgs.length) {
+        const tok = curArgs[idx] ?? "";
+        if (tok === "--") {
+          idx += 1;
+          break;
+        }
+        if (tok.startsWith("-")) {
+          if (
+            (base === "timeout" && (tok === "-k" || tok === "-s" || tok === "--signal" || tok === "--kill-after")) ||
+            (base === "nice" && (tok === "-n" || tok === "--adjustment")) ||
+            (base === "ionice" && (tok === "-c" || tok === "-n" || tok === "-p")) ||
+            (base === "stdbuf" && (tok === "-i" || tok === "-o" || tok === "-e"))
+          ) {
+            idx += 2;
+            continue;
+          }
+          idx += 1;
+          continue;
+        }
+        if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(tok)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+    }
+    if (idx >= curArgs.length) {
+      return { ok: false, bin: base, args: curArgs, reason: `wrapper "${base}" has no determinable target command` };
+    }
+    curBin = curArgs[idx] ?? "";
+    curArgs = curArgs.slice(idx + 1);
+  }
+  return { ok: false, bin: curBin, args: curArgs, reason: "excessive wrapper nesting" };
+}
+
+function extractFileMutatingTargets(bin: string, args: readonly string[]): string[] {
+  const out: string[] = [];
+  let pastDoubleDash = false;
+  let positionalIndex = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!pastDoubleDash && arg === "--") {
+      pastDoubleDash = true;
+      continue;
+    }
+    if (!pastDoubleDash && arg.startsWith("-") && arg !== "-") {
+      if (
+        (bin === "truncate" && (arg === "-s" || arg === "--size" || arg === "-r" || arg === "--reference")) ||
+        ((bin === "cp" || bin === "mv" || bin === "ln" || bin === "install") &&
+          (arg === "-t" || arg === "--target-directory" || arg === "-S" || arg === "--suffix")) ||
+        ((bin === "chmod" || bin === "chown" || bin === "chgrp") && arg === "--reference")
+      ) {
+        if (arg === "-t" || arg === "--target-directory" || arg === "--reference") {
+          const val = args[i + 1];
+          if (val) out.push(val);
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (bin === "chmod" && positionalIndex === 0) {
+      positionalIndex += 1;
+      continue;
+    }
+    if ((bin === "chown" || bin === "chgrp") && positionalIndex === 0) {
+      positionalIndex += 1;
+      continue;
+    }
+    positionalIndex += 1;
+    out.push(arg);
+  }
+  return out;
+}
+
+function extractSedInPlaceTargets(args: readonly string[]): { determinable: boolean; targets: string[] } {
+  const targets: string[] = [];
+  let hasInPlace = false;
+  let hasExplicitScriptFlag = false;
+  let pastDoubleDash = false;
+  let skippedInlineScript = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!pastDoubleDash && arg === "--") {
+      pastDoubleDash = true;
+      continue;
+    }
+    if (!pastDoubleDash && arg.startsWith("-") && arg !== "-") {
+      if (arg === "-i" || arg.startsWith("-i") || arg === "--in-place" || arg.startsWith("--in-place=")) {
+        hasInPlace = true;
+      } else if (arg === "-e" || arg === "--expression") {
+        hasExplicitScriptFlag = true;
+        i += 1;
+      } else if (arg === "-f" || arg === "--file") {
+        hasExplicitScriptFlag = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (!hasExplicitScriptFlag && !skippedInlineScript) {
+      skippedInlineScript = true;
+      continue;
+    }
+    targets.push(arg);
+  }
+  if (!hasInPlace) return { determinable: true, targets: [] };
+  if (targets.length === 0) return { determinable: false, targets: [] };
+  return { determinable: true, targets };
+}
+
+/**
+ * Analyzes a shell command to determine whether its mutated filesystem targets can
+ * be reliably enumerated ahead of time for pre-change snapshotting (F02).
+ */
+export function analyzeCommandSnapshotTargets(command: string): CommandSnapshotTargetPlan {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    return { determinable: false, candidates: [], reason: "empty or invalid shell command" };
+  }
+  if (hasShellExpansion(command)) {
+    return {
+      determinable: false,
+      candidates: [],
+      reason: "shell expansion, variables, or globs prevent determining target paths ahead of time",
+    };
+  }
+  const parsed = extractShellCommandCandidates(command);
+  if (!parsed.ok || parsed.hasBackgroundAmp || parsed.hasComment || parsed.hasEmptyChain) {
+    return {
+      determinable: false,
+      candidates: [],
+      reason: "complex or unparseable shell syntax prevents determining target paths ahead of time",
+    };
+  }
+
+  const candidates: { path: string; includeIfMissing: boolean }[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (path: string, includeIfMissing: boolean): void => {
+    if (!path || /[\r\n]/.test(path)) return;
+    const key = `${path}\u0000${includeIfMissing ? "1" : "0"}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ path, includeIfMissing });
+  };
+
+  for (const redir of parsed.redirectTargets) {
+    if (/^~[^/\\]/.test(redir)) {
+      return {
+        determinable: false,
+        candidates: [],
+        reason: "other-user home redirection cannot be deterministically snapshotted",
+      };
+    }
+    addCandidate(redir, true);
+  }
+
+  for (const seg of parsed.segments) {
+    if (seg.args.some((a) => /^~[^/\\]/.test(a))) {
+      return {
+        determinable: false,
+        candidates: [],
+        reason: "other-user home argument cannot be deterministically snapshotted",
+      };
+    }
+    if (!seg.bin) {
+      if (seg.redirects.length === 0) {
+        return { determinable: false, candidates: [], reason: "no target command or redirection" };
+      }
+      continue;
+    }
+    const unwrapped = unwrapSegmentForSnapshot(seg.bin, seg.args);
+    if (!unwrapped.ok) {
+      return { determinable: false, candidates: [], reason: unwrapped.reason };
+    }
+    const { bin, args } = unwrapped;
+    if (OPAQUE_SNAPSHOT_BINS.has(bin)) {
+      return {
+        determinable: false,
+        candidates: [],
+        reason: `command "${bin}" may touch arbitrary paths not enumerated on the command line`,
+      };
+    }
+    if (bin === "git") {
+      // Inspect git subcommand (skipping global flags such as -C/-c/--git-dir).
+      let sub = "";
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i] ?? "";
+        if (a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree") {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("-")) continue;
+        sub = a.toLowerCase();
+        break;
+      }
+      if (!sub || !GIT_READONLY_SUBCOMMANDS.has(sub)) {
+        return {
+          determinable: false,
+          candidates: [],
+          reason: `git "${sub || "unknown"}" modifies repository internals or multiple paths`,
+        };
+      }
+      continue;
+    }
+    if (bin === "sed") {
+      const sedPlan = extractSedInPlaceTargets(args);
+      if (!sedPlan.determinable) {
+        return {
+          determinable: false,
+          candidates: [],
+          reason: "sed -i target files could not be determined",
+        };
+      }
+      for (const target of sedPlan.targets) {
+        addCandidate(target, false);
+      }
+      continue;
+    }
+    if (bin === "dd") {
+      const ofArg = args.find((a) => a.startsWith("of="));
+      const ofPath = ofArg ? ofArg.slice(3) : "";
+      if (!ofPath || ofPath.startsWith("/dev/")) {
+        return {
+          determinable: false,
+          candidates: [],
+          reason: "dd destination path is missing or targets a device",
+        };
+      }
+      addCandidate(ofPath, true);
+      continue;
+    }
+    if (FILE_MUTATING_SNAPSHOT_BINS.has(bin)) {
+      for (const target of extractFileMutatingTargets(bin, args)) {
+        addCandidate(target, true);
+      }
+      continue;
+    }
+    for (const arg of args) {
+      if (arg.startsWith("-")) continue;
+      if (looksLikePathToken(arg) && !/[\s;'"]/.test(arg)) {
+        addCandidate(arg, false);
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      determinable: false,
+      candidates: [],
+      reason: "no target paths could be determined ahead of time",
+    };
+  }
+  return { determinable: true, candidates };
+}
+
 function expandUserHome(raw: string, home: string): string {
   if (raw === "~") return home;
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));

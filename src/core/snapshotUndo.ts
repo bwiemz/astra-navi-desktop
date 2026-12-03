@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
-import type { ActionLog } from "./actionLog.ts";
+import type { ActionEntry, ActionLog } from "./actionLog.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   buildRefsCloneContract,
@@ -63,6 +63,11 @@ export interface SnapshotTargetEntry {
   dirTruncated?: boolean;
   dirPreExistingPaths?: string[];
   dirInventoryTruncated?: boolean;
+  postRecorded?: boolean;
+  kindAfter?: "file" | "directory" | "missing" | "symlink";
+  sha256After?: string | null;
+  dirAfterHashes?: Record<string, string>;
+  captureErrors?: { path: string; reason: string }[];
 }
 
 export interface SnapshotRecord {
@@ -75,6 +80,10 @@ export interface SnapshotRecord {
   workspace?: string;
   actionSeq?: number;
   undoneAt?: string;
+  postChangeRecordedAt?: string;
+  partial?: boolean;
+  preUndoSnapshotId?: string;
+  allowPrivate?: boolean;
   targets: SnapshotTargetEntry[];
 }
 
@@ -86,6 +95,11 @@ export interface CapturePreChangeRequest {
   allowPrivate?: boolean;
 }
 
+export interface UndoOptions {
+  asked?: boolean;
+  by?: ActionEntry["by"];
+}
+
 export interface UndoResult {
   ok: boolean;
   snapshotId: string;
@@ -93,6 +107,9 @@ export interface UndoResult {
   restoredPaths: string[];
   removedPaths: string[];
   skippedPaths: { path: string; reason: string }[];
+  conflicts?: { path: string; reason: string }[];
+  partial?: boolean;
+  preUndoSnapshotId?: string;
   error?: string;
 }
 
@@ -116,6 +133,10 @@ export interface SnapshotUndoManagerOptions {
   enableVss?: boolean;
   maxFilesPerDir?: number;
   maxTotalBytesPerDir?: number;
+  maxTotalSnapshotBytes?: number;
+  maxSnapshotCount?: number;
+  maxTmutilSnapshots?: number;
+  tmutilCooldownMs?: number;
   ignoreDirNames?: readonly string[];
   platform?: NodeJS.Platform;
   exec?: SnapshotExecFn;
@@ -137,8 +158,51 @@ function assertValidSnapshotId(snapshotId: unknown): asserts snapshotId is strin
 }
 const DEFAULT_MAX_FILES = 500;
 const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_SNAPSHOT_COUNT = 200;
+const DEFAULT_MAX_TMUTIL_SNAPSHOTS = 3;
+const DEFAULT_TMUTIL_COOLDOWN_MS = 10 * 60_000;
 const MAX_INVENTORY_ENTRIES = 50_000;
 const DEFAULT_IGNORE_DIRS = [".git", "node_modules"];
+
+function extractTmutilDate(nativeRef: string | undefined): string | null {
+  if (!nativeRef) return null;
+  const match = /\b(\d{4}-\d{2}-\d{2}(?:-\d{6})?)\b/.exec(nativeRef);
+  return match?.[1] ?? null;
+}
+
+async function lstatSafe(targetPath: string): Promise<{ stat: Stats | null; error?: string }> {
+  try {
+    return { stat: await lstat(targetPath) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { stat: null };
+    }
+    return { stat: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function computeDirSizeBytes(dirPath: string): Promise<number> {
+  let total = 0;
+  const queue: string[] = [dirPath];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur) continue;
+    const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(cur, entry.name);
+      if (entry.isDirectory()) {
+        queue.push(full);
+      } else if (entry.isFile()) {
+        const st = await lstat(full).catch(() => null);
+        if (st && !st.isSymbolicLink()) total += st.size;
+      }
+    }
+  }
+  return total;
+}
 
 function defaultExec(
   program: string,
@@ -226,6 +290,10 @@ export class SnapshotUndoManager {
   private readonly enableVss: boolean;
   private readonly maxFilesPerDir: number;
   private readonly maxTotalBytesPerDir: number;
+  private readonly maxTotalSnapshotBytes: number;
+  private readonly maxSnapshotCount: number;
+  private readonly maxTmutilSnapshots: number;
+  private readonly tmutilCooldownMs: number;
   private readonly ignoreDirNames: ReadonlySet<string>;
   private readonly platform: NodeJS.Platform;
   private readonly exec: SnapshotExecFn;
@@ -241,6 +309,11 @@ export class SnapshotUndoManager {
     this.enableVss = options.enableVss ?? false;
     this.maxFilesPerDir = options.maxFilesPerDir ?? DEFAULT_MAX_FILES;
     this.maxTotalBytesPerDir = options.maxTotalBytesPerDir ?? DEFAULT_MAX_TOTAL_BYTES;
+    this.maxTotalSnapshotBytes =
+      options.maxTotalSnapshotBytes ?? DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES;
+    this.maxSnapshotCount = options.maxSnapshotCount ?? DEFAULT_MAX_SNAPSHOT_COUNT;
+    this.maxTmutilSnapshots = options.maxTmutilSnapshots ?? DEFAULT_MAX_TMUTIL_SNAPSHOTS;
+    this.tmutilCooldownMs = options.tmutilCooldownMs ?? DEFAULT_TMUTIL_COOLDOWN_MS;
     this.ignoreDirNames = new Set(options.ignoreDirNames ?? DEFAULT_IGNORE_DIRS);
     this.platform = options.platform ?? process.platform;
     this.exec = options.exec ?? defaultExec;
@@ -435,6 +508,38 @@ export class SnapshotUndoManager {
     }
 
     if (this.platform === "darwin") {
+      if (this.maxTmutilSnapshots <= 0) return null;
+      const existingTmutil = (await this.listSnapshots(Math.max(this.maxSnapshotCount, 200)))
+        .filter((rec) => rec.backend === "apfs-tmutil");
+      if (existingTmutil.length > 0) {
+        const latestMs = Date.parse(existingTmutil[0]?.createdAt ?? "");
+        if (
+          Number.isFinite(latestMs) &&
+          this.tmutilCooldownMs > 0 &&
+          this.now().getTime() - latestMs < this.tmutilCooldownMs
+        ) {
+          return null;
+        }
+      }
+      if (existingTmutil.length >= this.maxTmutilSnapshots) {
+        const oldestFirst = [...existingTmutil].sort((a, b) =>
+          a.createdAt.localeCompare(b.createdAt),
+        );
+        while (oldestFirst.length >= this.maxTmutilSnapshots) {
+          const oldest = oldestFirst.shift();
+          if (!oldest) break;
+          const dateToken = extractTmutilDate(oldest.nativeRef);
+          if (dateToken) {
+            await this.exec("tmutil", ["deletelocalsnapshots", dateToken], {
+              timeoutMs: 8000,
+            }).catch(() => undefined);
+          }
+          const oldManifestPath = join(this.snapshotRoot, oldest.snapshotId, "manifest.json");
+          const updatedOld: SnapshotRecord = { ...oldest, backend: "cow-journal" };
+          delete updatedOld.nativeRef;
+          await writeJsonAtomic(oldManifestPath, updatedOld).catch(() => undefined);
+        }
+      }
       try {
         const out = await this.exec("tmutil", ["localsnapshot"], { timeoutMs: 8000 });
         const ref = out.stdout.trim() || `tmutil:${snapshotId}`;
@@ -482,6 +587,7 @@ export class SnapshotUndoManager {
     allRelPaths: string[];
     truncated: boolean;
     inventoryTruncated: boolean;
+    captureErrors: { path: string; reason: string }[];
   }> {
     const copyLimit = options.copyLimit ?? this.maxFilesPerDir;
     const byteLimit = options.byteLimit ?? this.maxTotalBytesPerDir;
@@ -489,6 +595,7 @@ export class SnapshotUndoManager {
     const rootCanon = await canonical(dirPath);
     const files: { relPath: string; absPath: string; sizeBytes: number; mode: number }[] = [];
     const allRelPaths: string[] = [];
+    const captureErrors: { path: string; reason: string }[] = [];
     const queue: string[] = [""];
     let totalBytes = 0;
     let truncated = false;
@@ -498,7 +605,18 @@ export class SnapshotUndoManager {
       const relDir = queue.shift();
       if (relDir === undefined) break;
       const absDir = relDir === "" ? rootCanon : join(rootCanon, relDir);
-      const entries = await readdir(absDir, { withFileTypes: true }).catch(() => []);
+      let entries;
+      try {
+        entries = await readdir(absDir, { withFileTypes: true });
+      } catch (err) {
+        captureErrors.push({
+          path: absDir,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        truncated = true;
+        inventoryTruncated = true;
+        continue;
+      }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
         if (entry.isSymbolicLink()) continue;
@@ -521,7 +639,12 @@ export class SnapshotUndoManager {
             truncated = true;
             continue;
           }
-          const st = await lstat(abs).catch(() => null);
+          const { stat: st, error: stErr } = await lstatSafe(abs);
+          if (stErr) {
+            captureErrors.push({ path: abs, reason: stErr });
+            truncated = true;
+            continue;
+          }
           if (!st || st.isSymbolicLink() || !st.isFile()) continue;
           if (totalBytes + st.size > byteLimit) {
             truncated = true;
@@ -538,10 +661,75 @@ export class SnapshotUndoManager {
       }
       if (inventoryTruncated) break;
     }
-    return { files, allRelPaths, truncated, inventoryTruncated };
+    return { files, allRelPaths, truncated, inventoryTruncated, captureErrors };
+  }
+
+  private async pruneSnapshots(preserveIds: ReadonlySet<string> = new Set()): Promise<void> {
+    const dirs = await readdir(this.snapshotRoot, { withFileTypes: true }).catch(() => []);
+    const entries: {
+      snapshotId: string;
+      dir: string;
+      bytes: number;
+      sortKey: string;
+      record: SnapshotRecord | null;
+    }[] = [];
+
+    for (const d of dirs) {
+      if (!d.isDirectory() || !SNAPSHOT_ID_RE.test(d.name)) continue;
+      const snapDir = join(this.snapshotRoot, d.name);
+      const record = await this.getSnapshot(d.name).catch(() => null);
+      const st = await lstat(snapDir).catch(() => null);
+      const bytes = await computeDirSizeBytes(snapDir);
+      const sortKey = record?.createdAt ?? (st ? new Date(st.mtimeMs).toISOString() : "");
+      entries.push({
+        snapshotId: d.name,
+        dir: snapDir,
+        bytes,
+        sortKey,
+        record,
+      });
+    }
+
+    const protectedIds = new Set<string>(preserveIds);
+    for (const entry of entries) {
+      if (protectedIds.has(entry.snapshotId) && entry.record?.preUndoSnapshotId) {
+        protectedIds.add(entry.record.preUndoSnapshotId);
+      }
+    }
+
+    entries.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+    let totalBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
+
+    while (totalBytes > this.maxTotalSnapshotBytes || entries.length > this.maxSnapshotCount) {
+      const idx = entries.findIndex((e) => !protectedIds.has(e.snapshotId));
+      if (idx === -1) break;
+      const [victim] = entries.splice(idx, 1);
+      if (!victim) break;
+      if (victim.record?.backend === "apfs-tmutil") {
+        const dateToken = extractTmutilDate(victim.record.nativeRef);
+        if (dateToken) {
+          await this.exec("tmutil", ["deletelocalsnapshots", dateToken], {
+            timeoutMs: 8000,
+          }).catch(() => undefined);
+        }
+      } else if (victim.record?.backend === "btrfs-subvolume" && victim.record.nativeRef) {
+        await this.exec("btrfs", ["subvolume", "delete", victim.record.nativeRef], {
+          timeoutMs: 8000,
+        }).catch(() => undefined);
+      }
+      await rm(victim.dir, { recursive: true, force: true }).catch(() => undefined);
+      totalBytes -= victim.bytes;
+    }
   }
 
   async capturePreChange(req: CapturePreChangeRequest): Promise<SnapshotRecord> {
+    return this.capturePreChangeInternal(req, {});
+  }
+
+  private async capturePreChangeInternal(
+    req: CapturePreChangeRequest,
+    options: { skipNativeSnapshots?: boolean; preserveSnapshotIds?: ReadonlySet<string> },
+  ): Promise<SnapshotRecord> {
     const snapshotId = `snap-${this.now().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
     const snapshotDir = join(this.snapshotRoot, snapshotId);
     const filesBackupDir = join(snapshotDir, "files");
@@ -557,13 +745,29 @@ export class SnapshotUndoManager {
     let nativeRef: string | undefined;
     let sawReflink = false;
     let sawApfsClone = false;
+    let partial = false;
     const targets: SnapshotTargetEntry[] = [];
 
     for (let idx = 0; idx < uniqueRawPaths.length; idx += 1) {
       const raw = uniqueRawPaths[idx];
       if (!raw) continue;
       const resolved = await this.assertSafeTarget(raw, req.workspace, req.allowPrivate === true);
-      const lInfo = await lstat(resolved).catch(() => null);
+      const { stat: lInfo, error: lErr } = await lstatSafe(resolved);
+
+      if (lErr) {
+        partial = true;
+        targets.push({
+          path: resolved,
+          existedBefore: true,
+          kind: "file",
+          sha256Before: null,
+          sizeBytes: null,
+          mode: null,
+          backupRelPath: null,
+          captureErrors: [{ path: resolved, reason: lErr }],
+        });
+        continue;
+      }
 
       if (!lInfo) {
         targets.push({
@@ -585,24 +789,43 @@ export class SnapshotUndoManager {
       if (lInfo.isFile()) {
         const backupRelPath = `files/t${idx}`;
         const backupAbs = join(snapshotDir, backupRelPath);
-        const cloneInfo = await this.copyWithCow(resolved, backupAbs);
-        if (cloneInfo.usedReflink) sawReflink = true;
-        if (cloneInfo.usedApfsClone) sawApfsClone = true;
-        const hash = await sha256File(backupAbs);
-        targets.push({
-          path: resolved,
-          existedBefore: true,
-          kind: "file",
-          sha256Before: hash,
-          sizeBytes: lInfo.size,
-          mode: lInfo.mode & 0o777,
-          backupRelPath,
-        });
+        try {
+          const cloneInfo = await this.copyWithCow(resolved, backupAbs);
+          if (cloneInfo.usedReflink) sawReflink = true;
+          if (cloneInfo.usedApfsClone) sawApfsClone = true;
+          const hash = await sha256File(backupAbs);
+          targets.push({
+            path: resolved,
+            existedBefore: true,
+            kind: "file",
+            sha256Before: hash,
+            sizeBytes: lInfo.size,
+            mode: lInfo.mode & 0o777,
+            backupRelPath,
+          });
+        } catch (err) {
+          partial = true;
+          targets.push({
+            path: resolved,
+            existedBefore: true,
+            kind: "file",
+            sha256Before: null,
+            sizeBytes: lInfo.size,
+            mode: lInfo.mode & 0o777,
+            backupRelPath: null,
+            captureErrors: [
+              {
+                path: resolved,
+                reason: err instanceof Error ? err.message : String(err),
+              },
+            ],
+          });
+        }
         continue;
       }
 
       if (lInfo.isDirectory()) {
-        if (!nativeRef) {
+        if (!nativeRef && !options.skipNativeSnapshots) {
           const native = await this.tryNativeDirectorySnapshot(resolved, snapshotDir, snapshotId);
           if (native) {
             backend = native.backend;
@@ -611,22 +834,34 @@ export class SnapshotUndoManager {
         }
         const inv = await this.collectDirectoryInventory(resolved, snapshotRootCanonical);
         const dirManifest: SnapshotDirFileEntry[] = [];
+        const captureErrors = [...inv.captureErrors];
         for (let fIdx = 0; fIdx < inv.files.length; fIdx += 1) {
           const item = inv.files[fIdx];
           if (!item) continue;
           const backupRelPath = `files/d${idx}/${item.relPath}`;
           const backupAbs = join(snapshotDir, backupRelPath);
-          const cloneInfo = await this.copyWithCow(item.absPath, backupAbs);
-          if (cloneInfo.usedReflink) sawReflink = true;
-          if (cloneInfo.usedApfsClone) sawApfsClone = true;
-          const hash = await sha256File(backupAbs);
-          dirManifest.push({
-            relPath: item.relPath,
-            sha256: hash,
-            sizeBytes: item.sizeBytes,
-            mode: item.mode,
-            backupRelPath,
-          });
+          try {
+            const cloneInfo = await this.copyWithCow(item.absPath, backupAbs);
+            if (cloneInfo.usedReflink) sawReflink = true;
+            if (cloneInfo.usedApfsClone) sawApfsClone = true;
+            const hash = await sha256File(backupAbs);
+            dirManifest.push({
+              relPath: item.relPath,
+              sha256: hash,
+              sizeBytes: item.sizeBytes,
+              mode: item.mode,
+              backupRelPath,
+            });
+          } catch (err) {
+            captureErrors.push({
+              path: item.absPath,
+              reason: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        const dirTruncated = inv.truncated || captureErrors.length > 0;
+        if (dirTruncated || inv.inventoryTruncated || captureErrors.length > 0) {
+          partial = true;
         }
         targets.push({
           path: resolved,
@@ -637,11 +872,12 @@ export class SnapshotUndoManager {
           mode: lInfo.mode & 0o777,
           backupRelPath: null,
           dirManifest,
-          ...(inv.truncated ? { dirTruncated: true } : {}),
-          ...(inv.truncated && !inv.inventoryTruncated
+          ...(dirTruncated ? { dirTruncated: true } : {}),
+          ...(dirTruncated && !inv.inventoryTruncated
             ? { dirPreExistingPaths: inv.allRelPaths }
             : {}),
           ...(inv.inventoryTruncated ? { dirInventoryTruncated: true } : {}),
+          ...(captureErrors.length > 0 ? { captureErrors } : {}),
         });
       }
     }
@@ -659,11 +895,200 @@ export class SnapshotUndoManager {
       backend,
       ...(nativeRef ? { nativeRef } : {}),
       ...(req.workspace ? { workspace: await canonical(req.workspace) } : {}),
+      ...(req.allowPrivate === true ? { allowPrivate: true } : {}),
+      ...(partial ? { partial: true } : {}),
       targets,
     };
 
     await writeJsonAtomic(join(snapshotDir, "manifest.json"), record);
+    const preserve = new Set<string>(options.preserveSnapshotIds ?? []);
+    preserve.add(snapshotId);
+    await this.pruneSnapshots(preserve);
     return record;
+  }
+
+  private withSnapshotLock<T>(snapshotId: string, fn: () => Promise<T>): Promise<T> {
+    assertValidSnapshotId(snapshotId);
+    const prev = this.undoLocks.get(snapshotId) ?? Promise.resolve();
+    const current = prev.catch(() => undefined).then(fn);
+    const lockTail = current.catch(() => undefined);
+    this.undoLocks.set(snapshotId, lockTail);
+    return current.finally(() => {
+      if (this.undoLocks.get(snapshotId) === lockTail) {
+        this.undoLocks.delete(snapshotId);
+      }
+    });
+  }
+
+  async recordPostChange(snapshotId: string): Promise<SnapshotRecord | null> {
+    return this.withSnapshotLock(snapshotId, async () => {
+      const snapshotDir = join(this.snapshotRoot, snapshotId);
+      const manifestPath = join(snapshotDir, "manifest.json");
+      const raw = await readFile(manifestPath, "utf8").catch(() => null);
+      if (!raw) return null;
+      const record = JSON.parse(raw) as SnapshotRecord;
+      if (record.undoneAt) return null;
+
+      const snapshotRootCanonical = await canonical(this.snapshotRoot);
+      let partial = Boolean(record.partial);
+      const updatedTargets: SnapshotTargetEntry[] = [];
+
+      for (const target of record.targets) {
+        const nextErrors = [...(target.captureErrors ?? [])];
+        if (target.kind === "file" || target.kind === "missing") {
+          const { stat: st, error: stErr } = await lstatSafe(target.path);
+          if (stErr) {
+            nextErrors.push({ path: target.path, reason: stErr });
+            partial = true;
+            updatedTargets.push({
+              ...target,
+              postRecorded: true,
+              sha256After: null,
+              captureErrors: nextErrors,
+            });
+            continue;
+          }
+          if (!st) {
+            updatedTargets.push({
+              ...target,
+              postRecorded: true,
+              kindAfter: "missing",
+              sha256After: null,
+            });
+          } else if (st.isSymbolicLink()) {
+            updatedTargets.push({
+              ...target,
+              postRecorded: true,
+              kindAfter: "symlink",
+              sha256After: null,
+            });
+          } else if (st.isDirectory()) {
+            updatedTargets.push({
+              ...target,
+              postRecorded: true,
+              kindAfter: "directory",
+              sha256After: null,
+            });
+          } else if (st.isFile()) {
+            let hash: string | null = null;
+            try {
+              hash = await sha256File(target.path);
+            } catch (err) {
+              nextErrors.push({
+                path: target.path,
+                reason: err instanceof Error ? err.message : String(err),
+              });
+              partial = true;
+            }
+            updatedTargets.push({
+              ...target,
+              postRecorded: true,
+              kindAfter: "file",
+              sha256After: hash,
+              ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
+            });
+          }
+          continue;
+        }
+
+        // target.kind === "directory"
+        const { stat: dirSt, error: dirErr } = await lstatSafe(target.path);
+        if (dirErr) {
+          nextErrors.push({ path: target.path, reason: dirErr });
+          partial = true;
+          updatedTargets.push({
+            ...target,
+            postRecorded: true,
+            sha256After: null,
+            captureErrors: nextErrors,
+          });
+          continue;
+        }
+        if (!dirSt) {
+          updatedTargets.push({
+            ...target,
+            postRecorded: true,
+            kindAfter: "missing",
+            sha256After: null,
+          });
+          continue;
+        }
+        if (dirSt.isSymbolicLink()) {
+          updatedTargets.push({
+            ...target,
+            postRecorded: true,
+            kindAfter: "symlink",
+            sha256After: null,
+          });
+          continue;
+        }
+        if (!dirSt.isDirectory()) {
+          let hash: string | null = null;
+          try {
+            hash = await sha256File(target.path);
+          } catch (err) {
+            nextErrors.push({
+              path: target.path,
+              reason: err instanceof Error ? err.message : String(err),
+            });
+            partial = true;
+          }
+          updatedTargets.push({
+            ...target,
+            postRecorded: true,
+            kindAfter: "file",
+            sha256After: hash,
+            ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
+          });
+          continue;
+        }
+
+        const inv = await this.collectDirectoryInventory(target.path, snapshotRootCanonical, {
+          copyLimit: 0,
+          byteLimit: 0,
+          maxInventory: MAX_INVENTORY_ENTRIES,
+        });
+        if (inv.captureErrors.length > 0) {
+          nextErrors.push(...inv.captureErrors);
+          partial = true;
+        }
+        let dirInventoryTruncated = Boolean(target.dirInventoryTruncated);
+        if (inv.inventoryTruncated) {
+          dirInventoryTruncated = true;
+          partial = true;
+        }
+        const dirAfterHashes: Record<string, string> = {};
+        for (const relPath of inv.allRelPaths) {
+          const absPath = join(target.path, relPath);
+          try {
+            dirAfterHashes[relPath] = await sha256File(absPath);
+          } catch (err) {
+            nextErrors.push({
+              path: absPath,
+              reason: err instanceof Error ? err.message : String(err),
+            });
+            partial = true;
+          }
+        }
+        updatedTargets.push({
+          ...target,
+          postRecorded: true,
+          kindAfter: "directory",
+          dirAfterHashes,
+          ...(dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
+          ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
+        });
+      }
+
+      const updated: SnapshotRecord = {
+        ...record,
+        postChangeRecordedAt: this.now().toISOString(),
+        ...(partial ? { partial: true } : {}),
+        targets: updatedTargets,
+      };
+      await writeJsonAtomic(manifestPath, updated);
+      return updated;
+    });
   }
 
   async getSnapshot(snapshotId: string): Promise<SnapshotRecord | null> {
@@ -686,22 +1111,11 @@ export class SnapshotUndoManager {
     return records.slice(0, Math.max(0, limit));
   }
 
-  async undo(snapshotId: string): Promise<UndoResult> {
-    assertValidSnapshotId(snapshotId);
-    const prev = this.undoLocks.get(snapshotId) ?? Promise.resolve();
-    const current = prev.catch(() => undefined).then(() => this.executeUndo(snapshotId));
-    const lockTail = current.catch(() => undefined);
-    this.undoLocks.set(snapshotId, lockTail);
-    try {
-      return await current;
-    } finally {
-      if (this.undoLocks.get(snapshotId) === lockTail) {
-        this.undoLocks.delete(snapshotId);
-      }
-    }
+  async undo(snapshotId: string, options?: UndoOptions): Promise<UndoResult> {
+    return this.withSnapshotLock(snapshotId, () => this.executeUndo(snapshotId, options));
   }
 
-  private async executeUndo(snapshotId: string): Promise<UndoResult> {
+  private async executeUndo(snapshotId: string, options?: UndoOptions): Promise<UndoResult> {
     const snapshotDir = join(this.snapshotRoot, snapshotId);
     const manifestPath = join(snapshotDir, "manifest.json");
     const raw = await readFile(manifestPath, "utf8").catch(() => null);
@@ -730,10 +1144,13 @@ export class SnapshotUndoManager {
       };
     }
 
-    // Phase 1: Verify SHA-256 integrity of EVERY backup artifact before touching disk.
+    // Phase 1: Verify SHA-256 integrity of EVERY captured backup artifact before touching disk.
     for (const target of record.targets) {
       if (target.kind === "file") {
         if (!target.backupRelPath || !target.sha256Before) {
+          if (target.captureErrors && target.captureErrors.length > 0) {
+            continue;
+          }
           return {
             ok: false,
             snapshotId,
@@ -779,9 +1196,36 @@ export class SnapshotUndoManager {
     const restoredPaths: string[] = [];
     const removedPaths: string[] = [];
     const skippedPaths: { path: string; reason: string }[] = [];
+    const conflicts: { path: string; reason: string }[] = [];
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
 
-    // Phase 2: Perform atomic restoration & cleanup.
+    type PlannedOp =
+      | { kind: "remove-file"; path: string }
+      | { kind: "restore-file"; target: SnapshotTargetEntry; curIsDir: boolean }
+      | { kind: "prepare-dir"; path: string; removeNonDir: boolean; mkdirNeeded: boolean }
+      | {
+          kind: "restore-dir-item";
+          targetDir: string;
+          item: SnapshotDirFileEntry;
+          dstPath: string;
+          curIsDir: boolean;
+        };
+
+    const plannedOps: PlannedOp[] = [];
+    const preUndoPaths: string[] = [];
+    const preUndoPathSet = new Set<string>();
+    const addPreUndoPath = (p: string): void => {
+      if (!preUndoPathSet.has(p)) {
+        preUndoPathSet.add(p);
+        preUndoPaths.push(p);
+      }
+    };
+    const recordConflict = (path: string, reason: string): void => {
+      conflicts.push({ path, reason });
+      skippedPaths.push({ path, reason });
+    };
+
+    // Planning & conflict-detection pass (no live disk mutations yet).
     for (const target of record.targets) {
       if (target.kind === "missing") {
         if (await hasAncestorSymlink(target.path, record.workspace)) {
@@ -791,7 +1235,11 @@ export class SnapshotUndoManager {
           });
           continue;
         }
-        const cur = await lstat(target.path).catch(() => null);
+        const { stat: cur, error: curErr } = await lstatSafe(target.path);
+        if (curErr) {
+          skippedPaths.push({ path: target.path, reason: curErr });
+          continue;
+        }
         if (!cur) continue;
         if (cur.isSymbolicLink() || cur.isDirectory()) {
           skippedPaths.push({
@@ -802,14 +1250,35 @@ export class SnapshotUndoManager {
           });
           continue;
         }
-        await rm(target.path, { force: true });
-        removedPaths.push(target.path);
+        if (target.postRecorded) {
+          if (target.kindAfter !== "file" || !target.sha256After) {
+            recordConflict(
+              target.path,
+              "Target file was created after the action; refusing destructive removal.",
+            );
+            continue;
+          }
+          const liveHash = await sha256File(target.path).catch(() => null);
+          if (liveHash !== target.sha256After) {
+            recordConflict(
+              target.path,
+              "Target file was modified externally after the action; refusing destructive removal.",
+            );
+            continue;
+          }
+        }
+        addPreUndoPath(target.path);
+        plannedOps.push({ kind: "remove-file", path: target.path });
         continue;
       }
 
       if (target.kind === "file") {
         if (!target.backupRelPath) {
-          skippedPaths.push({ path: target.path, reason: "Missing backup path." });
+          skippedPaths.push({
+            path: target.path,
+            reason:
+              target.captureErrors?.[0]?.reason ?? "Missing backup path from partial capture.",
+          });
           continue;
         }
         if (await hasAncestorSymlink(target.path, record.workspace)) {
@@ -819,12 +1288,311 @@ export class SnapshotUndoManager {
           });
           continue;
         }
-        const cur = await lstat(target.path).catch(() => null);
+        const { stat: cur, error: curErr } = await lstatSafe(target.path);
+        if (curErr) {
+          skippedPaths.push({ path: target.path, reason: curErr });
+          continue;
+        }
         if (cur?.isSymbolicLink()) {
           skippedPaths.push({ path: target.path, reason: "Target is a symbolic link; refused overwrite." });
           continue;
         }
-        if (cur?.isDirectory()) {
+        if (target.postRecorded) {
+          if (target.kindAfter === "missing") {
+            if (cur) {
+              recordConflict(
+                target.path,
+                "Target file was created externally after being deleted by the action; refusing overwrite.",
+              );
+              continue;
+            }
+          } else if (target.kindAfter === "file") {
+            if (!cur || !cur.isFile()) {
+              recordConflict(
+                target.path,
+                "Target file changed type or was deleted externally after the action; refusing overwrite.",
+              );
+              continue;
+            }
+            const liveHash = await sha256File(target.path).catch(() => null);
+            if (!target.sha256After || liveHash !== target.sha256After) {
+              recordConflict(
+                target.path,
+                "Target file was modified externally after the action (hash mismatch); refusing overwrite.",
+              );
+              continue;
+            }
+          } else if (target.kindAfter === "directory") {
+            if (!cur || !cur.isDirectory()) {
+              recordConflict(
+                target.path,
+                "Target path changed externally after the action; refusing overwrite.",
+              );
+              continue;
+            }
+          } else {
+            recordConflict(
+              target.path,
+              "Target post-action state could not be verified; refusing overwrite.",
+            );
+            continue;
+          }
+        }
+        addPreUndoPath(target.path);
+        plannedOps.push({ kind: "restore-file", target, curIsDir: Boolean(cur?.isDirectory()) });
+        continue;
+      }
+
+      if (target.kind === "directory") {
+        if (await hasAncestorSymlink(target.path, record.workspace)) {
+          skippedPaths.push({
+            path: target.path,
+            reason: "Target directory path traverses a symbolic link; refused overwrite.",
+          });
+          continue;
+        }
+        const { stat: dirInfo, error: dirErr } = await lstatSafe(target.path);
+        if (dirErr) {
+          skippedPaths.push({ path: target.path, reason: dirErr });
+          continue;
+        }
+        if (dirInfo?.isSymbolicLink()) {
+          skippedPaths.push({
+            path: target.path,
+            reason: "Target directory became a symbolic link; refused overwrite.",
+          });
+          continue;
+        }
+        if (target.postRecorded) {
+          if (target.kindAfter === "missing" && dirInfo) {
+            recordConflict(
+              target.path,
+              "Target directory was recreated externally after the action; refusing overwrite.",
+            );
+            continue;
+          }
+          if (target.kindAfter === "symlink") {
+            recordConflict(
+              target.path,
+              "Target directory post-action state was a symlink; refusing overwrite.",
+            );
+            continue;
+          }
+          if (target.kindAfter === "file") {
+            const liveHash = dirInfo?.isFile()
+              ? await sha256File(target.path).catch(() => null)
+              : null;
+            if (!dirInfo?.isFile() || !target.sha256After || liveHash !== target.sha256After) {
+              recordConflict(
+                target.path,
+                "Target path was modified externally after the action; refusing overwrite.",
+              );
+              continue;
+            }
+          }
+        }
+
+        const removeNonDir = Boolean(dirInfo && !dirInfo.isDirectory());
+        const mkdirNeeded = !dirInfo || !dirInfo.isDirectory();
+        if (removeNonDir) {
+          addPreUndoPath(target.path);
+        }
+        if (removeNonDir || mkdirNeeded) {
+          plannedOps.push({
+            kind: "prepare-dir",
+            path: target.path,
+            removeNonDir,
+            mkdirNeeded,
+          });
+        }
+
+        const expectedByRel = new Map(
+          (target.dirManifest ?? []).map((entry) => [entry.relPath, entry]),
+        );
+
+        // Evaluate files added inside the directory after the snapshot.
+        if (
+          target.dirInventoryTruncated ||
+          (target.dirTruncated && !target.dirPreExistingPaths)
+        ) {
+          skippedPaths.push({
+            path: target.path,
+            reason:
+              "Directory capture was truncated without full inventory; skipped deleting added files to protect pre-existing files.",
+          });
+        } else if (dirInfo?.isDirectory()) {
+          const knownPreExisting = new Set<string>([
+            ...expectedByRel.keys(),
+            ...(target.dirPreExistingPaths ?? []),
+          ]);
+          const curInv = await this.collectDirectoryInventory(
+            target.path,
+            snapshotRootCanonical,
+            { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
+          );
+          if (curInv.captureErrors.length > 0) {
+            for (const err of curInv.captureErrors) {
+              skippedPaths.push(err);
+            }
+          }
+          for (const relPath of curInv.allRelPaths) {
+            if (!knownPreExisting.has(relPath)) {
+              const absPath = join(target.path, relPath);
+              if (target.postRecorded) {
+                const afterHash =
+                  target.dirAfterHashes && Object.hasOwn(target.dirAfterHashes, relPath)
+                    ? target.dirAfterHashes[relPath]
+                    : undefined;
+                if (afterHash === undefined) {
+                  // File was created AFTER the action (e.g. new-chapter.md): NEVER delete.
+                  recordConflict(
+                    absPath,
+                    "File was created after the action; preserved without deletion.",
+                  );
+                  continue;
+                }
+                const liveHash = await sha256File(absPath).catch(() => null);
+                if (liveHash !== afterHash) {
+                  recordConflict(
+                    absPath,
+                    "File created during action was modified externally afterward; preserved without deletion.",
+                  );
+                  continue;
+                }
+              }
+              addPreUndoPath(absPath);
+              plannedOps.push({ kind: "remove-file", path: absPath });
+            }
+          }
+        }
+
+        // Plan restoration for all files captured in dirManifest.
+        for (const item of target.dirManifest ?? []) {
+          const dstPath = join(target.path, item.relPath);
+          if (await hasSymlinkComponent(target.path, item.relPath)) {
+            skippedPaths.push({
+              path: dstPath,
+              reason: "Destination path traverses a symbolic link; refused overwrite.",
+            });
+            continue;
+          }
+          const { stat: cur, error: curErr } = await lstatSafe(dstPath);
+          if (curErr) {
+            skippedPaths.push({ path: dstPath, reason: curErr });
+            continue;
+          }
+          if (cur?.isSymbolicLink()) {
+            skippedPaths.push({ path: dstPath, reason: "Destination is a symbolic link; refused overwrite." });
+            continue;
+          }
+          if (target.postRecorded) {
+            const afterHash =
+              target.dirAfterHashes && Object.hasOwn(target.dirAfterHashes, item.relPath)
+                ? target.dirAfterHashes[item.relPath]
+                : undefined;
+            if (afterHash === undefined) {
+              if (cur) {
+                recordConflict(
+                  dstPath,
+                  "File was recreated externally after the action; refusing overwrite.",
+                );
+                continue;
+              }
+            } else {
+              if (!cur || !cur.isFile()) {
+                recordConflict(
+                  dstPath,
+                  "File changed type or was deleted externally after the action; refusing overwrite.",
+                );
+                continue;
+              }
+              const liveHash = await sha256File(dstPath).catch(() => null);
+              if (liveHash !== afterHash) {
+                recordConflict(
+                  dstPath,
+                  "File was modified externally after the action (hash mismatch); refusing overwrite.",
+                );
+                continue;
+              }
+            }
+          }
+          addPreUndoPath(dstPath);
+          plannedOps.push({
+            kind: "restore-dir-item",
+            targetDir: target.path,
+            item,
+            dstPath,
+            curIsDir: Boolean(cur?.isDirectory()),
+          });
+        }
+      }
+    }
+
+    // Capture a pre-undo snapshot of all safe mutable targets before touching live disk.
+    let preUndoSnapshotId: string | undefined;
+    if (preUndoPaths.length > 0) {
+      try {
+        const preUndoRec = await this.capturePreChangeInternal(
+          {
+            tool: "snapshot_undo",
+            paths: preUndoPaths,
+            reason: `pre-undo:${snapshotId}`,
+            workspace: record.workspace,
+            allowPrivate: record.allowPrivate ?? true,
+          },
+          {
+            skipNativeSnapshots: true,
+            preserveSnapshotIds: new Set([snapshotId]),
+          },
+        );
+        if (preUndoRec.partial) {
+          return {
+            ok: false,
+            snapshotId,
+            backend: record.backend,
+            restoredPaths: [],
+            removedPaths: [],
+            skippedPaths,
+            ...(conflicts.length > 0 ? { conflicts } : {}),
+            partial: true,
+            error: `Pre-undo snapshot for "${snapshotId}" was partial; aborted undo without modifying live files.`,
+          };
+        }
+        preUndoSnapshotId = preUndoRec.snapshotId;
+      } catch (err) {
+        return {
+          ok: false,
+          snapshotId,
+          backend: record.backend,
+          restoredPaths: [],
+          removedPaths: [],
+          skippedPaths,
+          ...(conflicts.length > 0 ? { conflicts } : {}),
+          error: `Pre-undo snapshot failed (${err instanceof Error ? err.message : String(err)}); aborted undo without modifying live files.`,
+        };
+      }
+    }
+
+    // Phase 2: Perform atomic restoration & cleanup.
+    for (const op of plannedOps) {
+      if (op.kind === "remove-file") {
+        await rm(op.path, { force: true });
+        removedPaths.push(op.path);
+        continue;
+      }
+      if (op.kind === "prepare-dir") {
+        if (op.removeNonDir) {
+          await rm(op.path, { force: true });
+        }
+        if (op.mkdirNeeded) {
+          await mkdir(op.path, { recursive: true });
+        }
+        continue;
+      }
+      if (op.kind === "restore-file") {
+        const target = op.target;
+        if (!target.backupRelPath) continue;
+        if (op.curIsDir) {
           await rm(target.path, { recursive: true, force: true });
         }
         const backupAbs = join(snapshotDir, target.backupRelPath);
@@ -843,122 +1611,90 @@ export class SnapshotUndoManager {
         restoredPaths.push(target.path);
         continue;
       }
-
-      if (target.kind === "directory") {
-        if (await hasAncestorSymlink(target.path, record.workspace)) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target directory path traverses a symbolic link; refused overwrite.",
-          });
-          continue;
+      if (op.kind === "restore-dir-item") {
+        if (op.curIsDir) {
+          await rm(op.dstPath, { recursive: true, force: true });
         }
-        const dirInfo = await lstat(target.path).catch(() => null);
-        if (dirInfo?.isSymbolicLink()) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target directory became a symbolic link; refused overwrite.",
-          });
-          continue;
+        const backupAbs = join(snapshotDir, op.item.backupRelPath);
+        await mkdir(dirname(op.dstPath), { recursive: true });
+        const tmpDst = `${op.dstPath}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
+        try {
+          await copyFile(backupAbs, tmpDst);
+          await chmod(tmpDst, op.item.mode).catch(() => undefined);
+          await rename(tmpDst, op.dstPath);
+        } catch (err) {
+          await rm(tmpDst, { force: true }).catch(() => undefined);
+          throw err;
         }
-        if (dirInfo && !dirInfo.isDirectory()) {
-          await rm(target.path, { force: true });
-        }
-        if (!dirInfo || !dirInfo.isDirectory()) {
-          await mkdir(target.path, { recursive: true });
-        }
-        const expectedByRel = new Map(
-          (target.dirManifest ?? []).map((entry) => [entry.relPath, entry]),
-        );
-
-        // Remove files added inside the directory after the snapshot.
-        // If directory capture was truncated without a complete pre-existing inventory,
-        // skip deleting extra files so uncaptured pre-existing files are never lost.
-        if (
-          target.dirInventoryTruncated ||
-          (target.dirTruncated && !target.dirPreExistingPaths)
-        ) {
-          skippedPaths.push({
-            path: target.path,
-            reason:
-              "Directory capture was truncated without full inventory; skipped deleting added files to protect pre-existing files.",
-          });
-        } else {
-          const knownPreExisting = new Set<string>([
-            ...expectedByRel.keys(),
-            ...(target.dirPreExistingPaths ?? []),
-          ]);
-          const curInv = await this.collectDirectoryInventory(
-            target.path,
-            snapshotRootCanonical,
-            { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
-          );
-          for (const relPath of curInv.allRelPaths) {
-            if (!knownPreExisting.has(relPath)) {
-              const absPath = join(target.path, relPath);
-              await rm(absPath, { force: true });
-              removedPaths.push(absPath);
-            }
-          }
-        }
-
-        // Restore all files captured in dirManifest.
-        for (const item of target.dirManifest ?? []) {
-          const dstPath = join(target.path, item.relPath);
-          if (await hasSymlinkComponent(target.path, item.relPath)) {
-            skippedPaths.push({
-              path: dstPath,
-              reason: "Destination path traverses a symbolic link; refused overwrite.",
-            });
-            continue;
-          }
-          const cur = await lstat(dstPath).catch(() => null);
-          if (cur?.isSymbolicLink()) {
-            skippedPaths.push({ path: dstPath, reason: "Destination is a symbolic link; refused overwrite." });
-            continue;
-          }
-          if (cur?.isDirectory()) {
-            await rm(dstPath, { recursive: true, force: true });
-          }
-          const backupAbs = join(snapshotDir, item.backupRelPath);
-          await mkdir(dirname(dstPath), { recursive: true });
-          const tmpDst = `${dstPath}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
-          try {
-            await copyFile(backupAbs, tmpDst);
-            await chmod(tmpDst, item.mode).catch(() => undefined);
-            await rename(tmpDst, dstPath);
-          } catch (err) {
-            await rm(tmpDst, { force: true }).catch(() => undefined);
-            throw err;
-          }
-          restoredPaths.push(dstPath);
-        }
+        restoredPaths.push(op.dstPath);
       }
     }
 
+    const hasPartialCapture =
+      record.partial === true ||
+      record.targets.some((t) =>
+        Boolean(
+          t.dirTruncated ||
+            t.dirInventoryTruncated ||
+            (t.captureErrors && t.captureErrors.length > 0),
+        ),
+      );
+    const hasFailure = skippedPaths.length > 0 || conflicts.length > 0 || hasPartialCapture;
+    const ok = !hasFailure;
+
     const undoneAt = this.now().toISOString();
-    const updated: SnapshotRecord = {
-      ...record,
-      undoneAt,
-    };
-    await writeJsonAtomic(manifestPath, updated);
+    const shouldMarkUndone = restoredPaths.length > 0 || removedPaths.length > 0 || ok;
+    if (shouldMarkUndone || preUndoSnapshotId) {
+      const updated: SnapshotRecord = {
+        ...record,
+        ...(preUndoSnapshotId ? { preUndoSnapshotId } : {}),
+        ...(shouldMarkUndone ? { undoneAt } : {}),
+      };
+      await writeJsonAtomic(manifestPath, updated);
+    }
+
+    const failureParts: string[] = [];
+    if (conflicts.length > 0) {
+      failureParts.push(
+        `${conflicts.length} conflict(s): ${conflicts.map((c) => `${c.path} (${c.reason})`).join("; ")}`,
+      );
+    }
+    if (skippedPaths.length > conflicts.length) {
+      const nonConflictSkipped = skippedPaths.filter(
+        (s) => !conflicts.some((c) => c.path === s.path && c.reason === s.reason),
+      );
+      if (nonConflictSkipped.length > 0) {
+        failureParts.push(
+          `${nonConflictSkipped.length} skipped path(s): ${nonConflictSkipped.map((s) => `${s.path} (${s.reason})`).join("; ")}`,
+        );
+      }
+    }
+    if (hasPartialCapture) {
+      failureParts.push("snapshot capture was partial or truncated");
+    }
+    const error = failureParts.length > 0 ? `Undo incomplete/failed: ${failureParts.join("; ")}` : undefined;
 
     this.actionLog?.add({
       at: undoneAt,
       tool: "snapshot_undo",
-      detail: `Undid ${snapshotId} (restored ${restoredPaths.length}, removed ${removedPaths.length})`,
-      outcome: skippedPaths.length === 0 ? "done" : "done",
-      asked: true,
-      by: "her",
+      detail: `Undid ${snapshotId} (restored ${restoredPaths.length}, removed ${removedPaths.length}${conflicts.length > 0 ? `, conflicts ${conflicts.length}` : ""}${skippedPaths.length > 0 ? `, skipped ${skippedPaths.length}` : ""})`,
+      outcome: ok ? "done" : "failed",
+      asked: options?.asked ?? false,
+      by: options?.by ?? "system",
       snapshotId,
     });
 
     return {
-      ok: true,
+      ok,
       snapshotId,
       backend: record.backend,
       restoredPaths,
       removedPaths,
       skippedPaths,
+      ...(conflicts.length > 0 ? { conflicts } : {}),
+      ...(hasPartialCapture ? { partial: true } : {}),
+      ...(preUndoSnapshotId ? { preUndoSnapshotId } : {}),
+      ...(error ? { error } : {}),
     };
   }
 }

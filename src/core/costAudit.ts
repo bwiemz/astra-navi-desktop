@@ -761,7 +761,7 @@ export function registerSafetySubsystem(
           unknown
         >;
         const snapshotId = typeof rec["snapshotId"] === "string" ? rec["snapshotId"] : "";
-        return snapshotUndo.undo(snapshotId);
+        return snapshotUndo.undo(snapshotId, { by: "user", asked: false });
       },
       "safety.audit": (params) => {
         if (!costAudit) {

@@ -10,10 +10,10 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { CostAuditInput } from "./costAudit.ts";
 import { isDocument, readDocument } from "./documents.ts";
 import {
+  analyzeCommandSnapshotTargets,
   assessDryRunCommandSafety,
   type CausalDryRunner,
   computeDryRunWritePreview,
-  extractShellCommandCandidates,
 } from "./dryRun.ts";
 import { NOTE_KINDS, type Memory, type MemoryStore } from "./memory.ts";
 import {
@@ -225,7 +225,9 @@ export interface ToolHost {
     command?: string;
     workspace?: string;
     reason: string;
-  }): Promise<{ snapshotId: string } | null>;
+  }): Promise<{ snapshotId: string; partial?: boolean } | null>;
+  /** Records post-mutation file hashes for conflict detection during undo (F02). */
+  snapshotAfterChange?(snapshotId: string): Promise<void>;
   /** Records a cost/seen-content/disclosure/dry-run event to CostAuditLog (F6.5). */
   recordAuditEvent?(ev: CostAuditInput): void;
   /** True for work done alone in the background: `ask` always answers no without showing anything. */
@@ -761,85 +763,97 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         (input) => input.why || "Running a command",
         async (input) => {
           const policy = host.policy();
+          let capturedSnapshotId: string | undefined;
+          let undoWarning = "";
+          let partialSnapWarning = "";
           if (!isReadOnlyCommand(input.command) && host.snapshotBeforeChange) {
             const home = policy.home ?? homedir();
-            const parsed = extractShellCommandCandidates(input.command);
-            const candidatePaths: string[] = [];
-            const seen = new Set<string>();
-            const addSafeCandidate = async (
-              rawPath: string,
-              includeIfMissing: boolean,
-            ): Promise<void> => {
-              if (!rawPath || /^~[^/]/.test(rawPath)) return;
-              const expanded =
-                rawPath === "~"
-                  ? home
-                  : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
-                    ? join(home, rawPath.slice(2))
-                    : rawPath;
-              const absRaw = isAbsolute(expanded)
-                ? expanded
-                : resolve(policy.workspace, expanded);
-              const lInfo = await lstat(absRaw).catch(() => null);
-              if (lInfo?.isSymbolicLink()) return;
-              if (!lInfo && !includeIfMissing) return;
-              const resolved = await canonical(absRaw);
-              if (
-                isBroadPath(resolved, home) ||
-                isSensitivePath(resolved) ||
-                isPrivatePath(resolved, policy)
-              ) {
-                return;
-              }
-              if (!seen.has(resolved)) {
-                seen.add(resolved);
-                candidatePaths.push(resolved);
-              }
-            };
+            const targetPlan = analyzeCommandSnapshotTargets(input.command);
+            if (!targetPlan.determinable) {
+              undoWarning = `Warning: Undo is unavailable for this command because its target paths could not be determined ahead of time (${targetPlan.reason ?? "unknown targets"}).`;
+            } else {
+              const candidatePaths: string[] = [];
+              const seen = new Set<string>();
+              const addSafeCandidate = async (
+                rawPath: string,
+                includeIfMissing: boolean,
+              ): Promise<void> => {
+                if (!rawPath || /^~[^/]/.test(rawPath)) return;
+                const expanded =
+                  rawPath === "~"
+                    ? home
+                    : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+                      ? join(home, rawPath.slice(2))
+                      : rawPath;
+                const absRaw = isAbsolute(expanded)
+                  ? expanded
+                  : resolve(policy.workspace, expanded);
+                const lInfo = await lstat(absRaw).catch(() => null);
+                if (lInfo?.isSymbolicLink()) return;
+                if (!lInfo && !includeIfMissing) return;
+                const resolved = await canonical(absRaw);
+                if (
+                  isBroadPath(resolved, home) ||
+                  isSensitivePath(resolved) ||
+                  isPrivatePath(resolved, policy)
+                ) {
+                  return;
+                }
+                if (!seen.has(resolved)) {
+                  seen.add(resolved);
+                  candidatePaths.push(resolved);
+                }
+              };
 
-            if (parsed.ok) {
-              for (const redir of parsed.redirectTargets) {
-                await addSafeCandidate(redir, true);
+              for (const cand of targetPlan.candidates) {
+                await addSafeCandidate(cand.path, cand.includeIfMissing);
               }
-              for (const arg of parsed.argTargets) {
-                const looksLikePath =
-                  isAbsolute(arg) ||
-                  arg.startsWith("./") ||
-                  arg.startsWith("../") ||
-                  arg.startsWith("~/") ||
-                  arg.includes("/") ||
-                  arg.includes("\\");
-                await addSafeCandidate(arg, looksLikePath);
+              if (candidatePaths.length > 0) {
+                const snap = await host
+                  .snapshotBeforeChange({
+                    tool: TOOLS.runCommand,
+                    paths: candidatePaths,
+                    command: input.command,
+                    workspace: policy.workspace,
+                    reason: input.why || "run_command",
+                  })
+                  .catch(() => null);
+                const slot = callSnapshotStore.getStore();
+                if (snap?.snapshotId) {
+                  capturedSnapshotId = snap.snapshotId;
+                  if (slot) slot.snapshotId = snap.snapshotId;
+                }
+                if (snap?.partial) {
+                  partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
+                }
+              } else {
+                undoWarning =
+                  "Warning: Undo is unavailable for this command because no snapshot-eligible target paths could be determined ahead of time.";
               }
-            }
-            if (policy.workspace) {
-              await addSafeCandidate(policy.workspace, true);
-            }
-            if (candidatePaths.length > 0) {
-              const snap = await host
-                .snapshotBeforeChange({
-                  tool: TOOLS.runCommand,
-                  paths: candidatePaths,
-                  command: input.command,
-                  workspace: policy.workspace,
-                  reason: input.why || "run_command",
-                })
-                .catch(() => null);
-              const slot = callSnapshotStore.getStore();
-              if (slot && snap?.snapshotId) slot.snapshotId = snap.snapshotId;
             }
           }
-          const result = await runCommand(input.command, {
-            cwd: policy.workspace,
-            timeoutMs: COMMAND_TIMEOUT_MS,
-            signal: host.signal(),
-          });
+          let result;
+          try {
+            result = await runCommand(input.command, {
+              cwd: policy.workspace,
+              timeoutMs: COMMAND_TIMEOUT_MS,
+              signal: host.signal(),
+            });
+          } finally {
+            if (capturedSnapshotId && host.snapshotAfterChange) {
+              await host.snapshotAfterChange(capturedSnapshotId).catch(() => undefined);
+            }
+          }
           if (mayPrintOutsideText(input.command)) host.noteOutsideText();
           if (!isReadOnlyCommand(input.command)) host.noteChange(input.command);
           const status = result.timedOut
             ? "It was stopped after running too long."
             : `Exit code ${result.exitCode ?? "unknown"}${result.exitCode === 0 ? " (success)" : " (failed)"}.`;
-          return `${status}\n${result.output || "(no output)"}`;
+          const warnings = [undoWarning, partialSnapWarning].filter(Boolean);
+          const body = result.output || "(no output)";
+          return warnings.length > 0
+            ? `${status}\n${body}\n${warnings.join("\n")}`
+            : `${status}\n${body}`;
         },
       ),
     }),
@@ -972,6 +986,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          let capturedSnapshotId: string | undefined;
           if (host.snapshotBeforeChange) {
             const snap = await host
               .snapshotBeforeChange({
@@ -982,10 +997,19 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               })
               .catch(() => null);
             const slot = callSnapshotStore.getStore();
-            if (slot && snap?.snapshotId) slot.snapshotId = snap.snapshotId;
+            if (snap?.snapshotId) {
+              capturedSnapshotId = snap.snapshotId;
+              if (slot) slot.snapshotId = snap.snapshotId;
+            }
           }
-          await mkdir(dirname(path), { recursive: true });
-          await writeFile(path, input.content, "utf8");
+          try {
+            await mkdir(dirname(path), { recursive: true });
+            await writeFile(path, input.content, "utf8");
+          } finally {
+            if (capturedSnapshotId && host.snapshotAfterChange) {
+              await host.snapshotAfterChange(capturedSnapshotId).catch(() => undefined);
+            }
+          }
           host.noteChange();
           return `Saved ${path} (${input.content.length} characters).`;
         },

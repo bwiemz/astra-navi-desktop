@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ActionLog } from "../src/core/actionLog.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
-import { TOOLS } from "../src/core/permissions.ts";
+import { buildActionPreview, TOOLS } from "../src/core/permissions.ts";
 import { buildVssShadowCreateContract } from "../src/core/platform/winSandbox.ts";
 import { canonical } from "../src/core/riskRules.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
@@ -70,6 +70,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
           reason: req.reason,
           workspace: req.workspace ?? workspace,
         }),
+      snapshotAfterChange: (id) => manager.recordPostChange(id).then(() => undefined),
       audit: (entry) =>
         actionLog.add({
           ...entry,
@@ -159,6 +160,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
           reason: req.reason,
           workspace: req.workspace ?? workspace,
         }),
+      snapshotAfterChange: (id) => manager.recordPostChange(id).then(() => undefined),
       audit: (entry) =>
         actionLog.add({
           ...entry,
@@ -367,7 +369,9 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(join(bigDir, "new-created.txt"), "remove-me", "utf8");
 
     const bigUndo = await cappedMgr.undo(bigSnap.snapshotId);
-    expect(bigUndo.ok).toBe(true);
+    expect(bigUndo.ok).toBe(false);
+    expect(bigUndo.partial).toBe(true);
+    expect(bigUndo.error).toMatch(/partial|truncated/i);
     expect(await readFile(join(bigDir, "f01.txt"), "utf8")).toBe("val-1");
     expect(existsSync(join(bigDir, "new-created.txt"))).toBe(false);
     for (let i = 6; i <= 8; i += 1) {
@@ -440,6 +444,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
           reason: req.reason,
           workspace: req.workspace ?? workspace,
         }),
+      snapshotAfterChange: (id) => redirMgr.recordPostChange(id).then(() => undefined),
       audit: (entry) =>
         actionLog.add({
           ...entry,
@@ -496,7 +501,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await symlink(outsideVictimDir, fileAttackSub);
 
     const fileUndo = await mgr.undo(fileSnap.snapshotId);
-    expect(fileUndo.ok).toBe(true);
+    expect(fileUndo.ok).toBe(false);
+    expect(fileUndo.error).toMatch(/skipped/i);
     expect(fileUndo.restoredPaths).toEqual([]);
     expect(fileUndo.skippedPaths).toHaveLength(1);
     expect(fileUndo.skippedPaths[0]?.path).toBe(fileTarget);
@@ -517,7 +523,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await symlink(outsideVictimDir, missAttackSub);
 
     const missUndo = await mgr.undo(missSnap.snapshotId);
-    expect(missUndo.ok).toBe(true);
+    expect(missUndo.ok).toBe(false);
+    expect(missUndo.error).toMatch(/skipped/i);
     expect(missUndo.removedPaths).toEqual([]);
     expect(missUndo.skippedPaths).toHaveLength(1);
     expect(missUndo.skippedPaths[0]?.path).toBe(missTarget);
@@ -539,7 +546,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await symlink(outsideVictimDir, dirParent);
 
     const dirUndo = await mgr.undo(dirSnap.snapshotId);
-    expect(dirUndo.ok).toBe(true);
+    expect(dirUndo.ok).toBe(false);
+    expect(dirUndo.error).toMatch(/skipped/i);
     expect(dirUndo.restoredPaths).toEqual([]);
     expect(dirUndo.skippedPaths).toHaveLength(1);
     expect(dirUndo.skippedPaths[0]?.path).toBe(dirTarget);
@@ -553,6 +561,315 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     for (const bad of badInputs) {
       await expect(mgr.undo(bad as string)).rejects.toThrow(/Invalid snapshotId/i);
       await expect(mgr.getSnapshot(bad as string)).rejects.toThrow(/Invalid snapshotId/i);
+    }
+  });
+
+  it("passes permanent essay.md / new-chapter.md regression (target-only snapshot, post-action conflict detection, safe new file, pre-undo snapshot, accurate audit)", async () => {
+    const dbPath = join(root, "her.db");
+    const store = new HerStore(dbPath);
+    const actionLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, store);
+    await actionLog.load();
+
+    const manager = new SnapshotUndoManager({
+      snapshotRoot,
+      actionLog,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+
+    const essayPath = join(workspace, "essay.md");
+    const newChapterPath = join(workspace, "new-chapter.md");
+    await writeFile(essayPath, "Chapter 1 original draft.\n", "utf8");
+
+    let steps = 0;
+    const capturedRequests: { tool: string; paths: readonly string[] }[] = [];
+    const host: ToolHost = {
+      policy: () => ({ workspace, home: root }),
+      memory: undefined as never,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      snapshotBeforeChange: async (req) => {
+        capturedRequests.push({ tool: req.tool, paths: [...req.paths] });
+        return manager.capturePreChange({
+          tool: req.tool,
+          paths: req.paths,
+          reason: req.reason,
+          workspace: req.workspace ?? workspace,
+        });
+      },
+      snapshotAfterChange: (id) => manager.recordPostChange(id).then(() => undefined),
+      audit: (entry) =>
+        actionLog.add({
+          ...entry,
+          at: new Date().toISOString(),
+          by: "her",
+        }),
+      ask: async () => true,
+      step: () => (steps += 1),
+    };
+
+    const tools = createTools(host);
+    const runCmdTool = tools[TOOLS.runCommand];
+    if (!runCmdTool) throw new Error("Expected run_command tool");
+
+    // 1. AI runs command editing essay.md -> ONLY essay.md is snapshotted (NEVER whole workspace).
+    const cmdOut = await runCmdTool.handler({
+      command: "echo 'AI revision' > essay.md",
+      why: "Update essay",
+    });
+    expect(cmdOut).toContain("Exit code 0 (success)");
+    expect(capturedRequests).toHaveLength(1);
+    const canonEssay = await canonical(essayPath);
+    const canonWs = await canonical(workspace);
+    expect(capturedRequests[0]?.paths).toEqual([canonEssay]);
+    expect(capturedRequests[0]?.paths).not.toContain(canonWs);
+
+    const snapId = actionLog.recent(1)[0]?.snapshotId ?? "";
+    expect(snapId).toMatch(/^snap-/);
+    const recorded = await manager.getSnapshot(snapId);
+    expect(recorded?.targets[0]?.postRecorded).toBe(true);
+    expect(recorded?.targets[0]?.sha256After).toBeTruthy();
+
+    // 2. User edits essay.md externally AND creates new-chapter.md after the AI command.
+    await writeFile(essayPath, "User carefully rewrote essay.md!\n", "utf8");
+    await writeFile(newChapterPath, "Brand new chapter written by user!\n", "utf8");
+
+    // 3. Undo detects conflict on essay.md, skips clobbering it, preserves new-chapter.md,
+    //    returns ok: false, and logs asked: false, by: "user", outcome: "failed".
+    const undoConflict = await manager.undo(snapId, { by: "user", asked: false });
+    expect(undoConflict.ok).toBe(false);
+    expect(undoConflict.conflicts?.length).toBeGreaterThan(0);
+    expect(undoConflict.conflicts?.[0]?.path).toBe(canonEssay);
+    expect(undoConflict.restoredPaths).toEqual([]);
+    expect(await readFile(essayPath, "utf8")).toBe("User carefully rewrote essay.md!\n");
+    expect(await readFile(newChapterPath, "utf8")).toBe("Brand new chapter written by user!\n");
+
+    const undoAudit = actionLog.recent(1)[0];
+    expect(undoAudit?.tool).toBe("snapshot_undo");
+    expect(undoAudit?.asked).toBe(false);
+    expect(undoAudit?.by).toBe("user");
+    expect(undoAudit?.outcome).toBe("failed");
+
+    // 4. Inside an explicitly snapshotted directory: action edits essay.md, post-change recorded,
+    //    then user creates new-chapter.md -> undo restores essay.md, NEVER deletes new-chapter.md,
+    //    and creates a preUndoSnapshotId.
+    await writeFile(essayPath, "Before explicit dir snap\n", "utf8");
+    await rm(newChapterPath, { force: true });
+    const dirSnap = await manager.capturePreChange({
+      tool: "manual",
+      paths: [workspace],
+      workspace,
+      reason: "explicit-dir-test",
+    });
+    await writeFile(essayPath, "Action edited inside dir\n", "utf8");
+    await manager.recordPostChange(dirSnap.snapshotId);
+    await writeFile(newChapterPath, "Post-snapshot new-chapter.md\n", "utf8");
+
+    const dirUndo = await manager.undo(dirSnap.snapshotId);
+    expect(dirUndo.ok).toBe(false);
+    expect(await readFile(essayPath, "utf8")).toBe("Before explicit dir snap\n");
+    expect(await readFile(newChapterPath, "utf8")).toBe("Post-snapshot new-chapter.md\n");
+    expect(dirUndo.removedPaths).toEqual([]);
+    expect(dirUndo.conflicts?.some((c) => c.path.endsWith("new-chapter.md"))).toBe(true);
+    expect(dirUndo.preUndoSnapshotId).toMatch(/^snap-/);
+
+    // Reverting via preUndoSnapshotId restores the pre-undo state of essay.md!
+    const preUndoSnapId = dirUndo.preUndoSnapshotId ?? "";
+    const revertUndo = await manager.undo(preUndoSnapId);
+    expect(revertUndo.ok).toBe(true);
+    expect(await readFile(essayPath, "utf8")).toBe("Action edited inside dir\n");
+    expect(await readFile(newChapterPath, "utf8")).toBe("Post-snapshot new-chapter.md\n");
+
+    // Verify ActionLog hash chain survives SQLite reload with new "user"/"system" `by` values!
+    expect(actionLog.verifyChain().ok).toBe(true);
+    store.close();
+
+    const reloadedStore = new HerStore(dbPath);
+    const reloadedLog = new ActionLog(join(root, "actions-essay.jsonl"), 100, reloadedStore);
+    await reloadedLog.load();
+    expect(reloadedLog.verifyChain().ok).toBe(true);
+    const reloadedUndo = reloadedLog.recent(10).find((e) => e.tool === "snapshot_undo");
+    expect(reloadedUndo).toBeDefined();
+    reloadedStore.close();
+  });
+
+  it("warns when run_command targets cannot be determined ahead of time without snapshotting workspace", async () => {
+    const manager = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+    let snapshotCalls = 0;
+    let steps = 0;
+    const host: ToolHost = {
+      policy: () => ({ workspace, home: root }),
+      memory: undefined as never,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      snapshotBeforeChange: async (req) => {
+        snapshotCalls += 1;
+        return manager.capturePreChange({
+          tool: req.tool,
+          paths: req.paths,
+          reason: req.reason,
+          workspace: req.workspace ?? workspace,
+        });
+      },
+      snapshotAfterChange: (id) => manager.recordPostChange(id).then(() => undefined),
+      ask: async () => true,
+      step: () => (steps += 1),
+    };
+
+    const tools = createTools(host);
+    const runCmdTool = tools[TOOLS.runCommand];
+    if (!runCmdTool) throw new Error("Expected run_command tool");
+
+    // Inline script (python3 / sh -c), glob expansion, variable expansion -> no snapshot + warning
+    const inlineOut = await runCmdTool.handler({
+      command: `python3 -c "open('essay.md','w').write('inline')"`,
+      why: "Run inline python",
+    });
+    expect(snapshotCalls).toBe(0);
+    expect(inlineOut).toMatch(/Exit code \d+/);
+    expect(inlineOut).toMatch(/undo is unavailable/i);
+
+    const globOut = await runCmdTool.handler({
+      command: "rm *.nonexistent_ext",
+      why: "Remove glob",
+    });
+    expect(snapshotCalls).toBe(0);
+    expect(globOut).toMatch(/^Exit code \S+ \(failed\)\./);
+    expect(globOut).toMatch(/undo is unavailable/i);
+
+    const previewUnknown = buildActionPreview(TOOLS.runCommand, {
+      command: `python3 -c "open('essay.md','w').write('inline')"`,
+    });
+    expect(previewUnknown.previewPayload["snapshotBacked"]).toBe(false);
+    expect(previewUnknown.previewPayload["undoUnavailable"]).toBe(true);
+    expect(previewUnknown.summary).toMatch(/undo unavailable/i);
+
+    const previewKnown = buildActionPreview(TOOLS.runCommand, {
+      command: "echo hi > essay.md",
+    });
+    expect(previewKnown.previewPayload["snapshotBacked"]).toBe(true);
+    expect(previewKnown.previewPayload["undoUnavailable"]).toBeUndefined();
+  });
+
+  it("caps total snapshot storage size and count, bounds tmutil localsnapshots, and reports captureErrors as ok: false", async () => {
+    // 1. Storage size and count pruning
+    const nowMs = [Date.parse("2026-12-01T00:00:00.000Z")];
+    const sizedMgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+      maxSnapshotCount: 2,
+      maxTotalSnapshotBytes: 25_000,
+      now: () => new Date(nowMs[0] ?? Date.now()),
+    });
+    const f1 = join(workspace, "f1.bin");
+    const f2 = join(workspace, "f2.bin");
+    const f3 = join(workspace, "f3.bin");
+    await writeFile(f1, "A".repeat(10_000), "utf8");
+    await writeFile(f2, "B".repeat(10_000), "utf8");
+    await writeFile(f3, "C".repeat(10_000), "utf8");
+
+    const s1 = await sizedMgr.capturePreChange({ tool: "edit", paths: [f1], workspace, reason: "1" });
+    nowMs[0] = (nowMs[0] ?? 0) + 1000;
+    const s2 = await sizedMgr.capturePreChange({ tool: "edit", paths: [f2], workspace, reason: "2" });
+    nowMs[0] = (nowMs[0] ?? 0) + 1000;
+    const s3 = await sizedMgr.capturePreChange({ tool: "edit", paths: [f3], workspace, reason: "3" });
+
+    const remaining = await sizedMgr.listSnapshots(10);
+    expect(remaining.length).toBeLessThanOrEqual(2);
+    expect(remaining.some((r) => r.snapshotId === s1.snapshotId)).toBe(false);
+    expect(remaining.some((r) => r.snapshotId === s3.snapshotId)).toBe(true);
+    expect(s2.snapshotId).toBeTruthy();
+
+    // 2. Bounded tmutil localsnapshot (cooldown + maxTmutilSnapshots + deletelocalsnapshots)
+    const tmutilCalls: string[][] = [];
+    const macNowMs = [Date.parse("2026-12-01T12:00:00.000Z")];
+    const macSnapRoot = join(root, "mac-snaps");
+    await mkdir(macSnapRoot, { recursive: true });
+    let snapIdx = 0;
+    const macMgr = new SnapshotUndoManager({
+      snapshotRoot: macSnapRoot,
+      home: root,
+      platform: "darwin",
+      maxTmutilSnapshots: 2,
+      tmutilCooldownMs: 60_000,
+      now: () => new Date(macNowMs[0] ?? Date.now()),
+      exec: async (prog, args) => {
+        if (prog === "tmutil") {
+          tmutilCalls.push([...args]);
+          if (args[0] === "localsnapshot") {
+            snapIdx += 1;
+            return {
+              stdout: `Created local snapshot with date: 2026-12-01-12000${snapIdx}\n`,
+              stderr: "",
+            };
+          }
+          if (args[0] === "deletelocalsnapshots") {
+            return { stdout: "", stderr: "" };
+          }
+        }
+        throw new Error(`unexpected ${prog}`);
+      },
+    });
+    const m1 = await macMgr.capturePreChange({ tool: "t", paths: [workspace], workspace, reason: "m1" });
+    expect(m1.backend).toBe("apfs-tmutil");
+    // Within cooldown -> skips tmutil localsnapshot
+    macNowMs[0] = (macNowMs[0] ?? 0) + 10_000;
+    const m2 = await macMgr.capturePreChange({ tool: "t", paths: [workspace], workspace, reason: "m2" });
+    expect(m2.backend).not.toBe("apfs-tmutil");
+    // Past cooldown -> creates second tmutil snapshot
+    macNowMs[0] = (macNowMs[0] ?? 0) + 120_000;
+    const m3 = await macMgr.capturePreChange({ tool: "t", paths: [workspace], workspace, reason: "m3" });
+    expect(m3.backend).toBe("apfs-tmutil");
+    // Past cooldown and at maxTmutilSnapshots (2) -> prunes oldest via deletelocalsnapshots before creating 3rd
+    macNowMs[0] = (macNowMs[0] ?? 0) + 120_000;
+    const m4 = await macMgr.capturePreChange({ tool: "t", paths: [workspace], workspace, reason: "m4" });
+    expect(m4.backend).toBe("apfs-tmutil");
+    expect(tmutilCalls.some((a) => a[0] === "deletelocalsnapshots")).toBe(true);
+
+    // 3. Partial capture with captureErrors (unreadable directory inside snapshotted dir) -> ok: false
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      const partialDir = join(workspace, "partial-err-dir");
+      const lockedSub = join(partialDir, "locked");
+      await mkdir(lockedSub, { recursive: true });
+      await writeFile(join(partialDir, "ok.txt"), "before", "utf8");
+      await writeFile(join(lockedSub, "hidden.txt"), "secret", "utf8");
+      await chmod(lockedSub, 0o000);
+      try {
+        const partialMgr = new SnapshotUndoManager({
+          snapshotRoot: join(root, "partial-snaps"),
+          home: root,
+          enableNativeSnapshots: false,
+        });
+        const pSnap = await partialMgr.capturePreChange({
+          tool: "manual",
+          paths: [partialDir],
+          workspace,
+          reason: "partial-error-test",
+        });
+        expect(pSnap.partial).toBe(true);
+        expect(pSnap.targets[0]?.captureErrors?.length).toBeGreaterThan(0);
+
+        await writeFile(join(partialDir, "ok.txt"), "after", "utf8");
+        const pUndo = await partialMgr.undo(pSnap.snapshotId);
+        expect(pUndo.ok).toBe(false);
+        expect(pUndo.partial).toBe(true);
+        expect(await readFile(join(partialDir, "ok.txt"), "utf8")).toBe("before");
+      } finally {
+        await chmod(lockedSub, 0o755);
+      }
     }
   });
 });

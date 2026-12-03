@@ -1741,6 +1741,11 @@ export class Brain {
                 workspace: req.workspace ?? deps.environment.workspace,
               });
             },
+            snapshotAfterChange: (snapshotId) => {
+              const undoMgr = this.snapshotUndo;
+              if (!undoMgr) return Promise.resolve();
+              return undoMgr.recordPostChange(snapshotId).then(() => undefined);
+            },
           }
         : {}),
       ...(this.costAudit

@@ -3603,6 +3603,57 @@ function classifyShellBlastRadius(command: string, targets: readonly string[]): 
   return targets.length > 1 ? "directory" : "single_item";
 }
 
+const OPAQUE_SNAPSHOT_PREVIEW_BINS = new Set([
+  "python", "python2", "python3", "py",
+  "node", "nodejs", "deno", "bun",
+  "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish",
+  "pwsh", "powershell", "cmd",
+  "perl", "ruby", "php", "lua", "awk", "gawk", "mawk", "nawk",
+  "eval", "source", ".", "exec", "xargs",
+  "make", "cmake", "ninja", "npm", "pnpm", "yarn", "cargo",
+  "pip", "pip3", "uv", "poetry", "gradle", "mvn", "go", "rustc", "gcc", "g++", "clang",
+  "tar", "unzip", "7z", "zip", "patch", "rsync", "scp",
+  "sqlite3", "psql", "mysql",
+  "docker", "podman", "kubectl", "systemctl",
+  "apt", "apt-get", "pacman", "yay", "paru", "brew", "dnf", "yum", "winget", "choco",
+  "sudo", "su", "doas", "pkexec",
+  "curl", "wget", "fetch", "aria2c", "axel", "iwr", "irm",
+  "invoke-webrequest", "invoke-restmethod", "iex", "invoke-expression",
+]);
+
+function isShellSnapshotDeterminableForPreview(
+  rawCommand: string,
+  targets: readonly string[],
+): boolean {
+  const trimmed = rawCommand.trim();
+  if (!trimmed || hasShellExpansion(rawCommand)) return false;
+  const unwrapped = extractUnwrappedTokenLists(rawCommand);
+  if (unwrapped.length === 0) return false;
+  for (const tokenList of unwrapped) {
+    const first = tokenList[0]?.value ?? "";
+    const bin = posix.basename(first.replace(/\\/g, "/")).replace(/\.exe$/i, "").toLowerCase();
+    if (!bin) return false;
+    if (OPAQUE_SNAPSHOT_PREVIEW_BINS.has(bin)) return false;
+    if (
+      bin === "find" &&
+      tokenList.some((t) => /^-(?:delete|exec|execdir|ok|okdir)$/i.test(t.value))
+    ) {
+      return false;
+    }
+    if (bin === "git") {
+      const sub = tokenList.slice(1).find((t) => !t.value.startsWith("-"))?.value.toLowerCase();
+      if (
+        !sub ||
+        !["status", "log", "diff", "show", "branch", "tag", "rev-parse", "ls-files"].includes(sub)
+      ) {
+        return false;
+      }
+    }
+  }
+  const hasRedir = /(?:^|[^<])>{1,2}\s*\S+/.test(trimmed);
+  return targets.length > 0 || hasRedir;
+}
+
 /**
  * Builds a structured, secret-scrubbed `ActionPreview` describing reversibility,
  * targets, blast radius, and payload preview for permission prompts (F6.4).
@@ -3652,6 +3703,13 @@ export function buildActionPreview(
             : "";
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
     const targets = extractCommandTargets(rawCommand);
+    const isRemote = toolName === "remote";
+    const snapshotDeterminable =
+      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand, targets);
+    const undoUnavailable = !isRemote && !snapshotDeterminable;
+    const undoWarning = undoUnavailable
+      ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."
+      : undefined;
     const destructive = normalizeShellForPreview(rawCommand).some((v) =>
       DESTRUCTIVE_SHELL_RE.test(v),
     );
@@ -3661,12 +3719,14 @@ export function buildActionPreview(
         irreversible: true,
         actionType: "shell_destructive",
         targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
-        summary: `Irreversible shell command (${blastRadius.replace("_", " ")}): ${scrubPreviewText(scrubbedCommand, 180)}`,
+        summary: `Irreversible shell command (${blastRadius.replace("_", " ")}): ${scrubPreviewText(scrubbedCommand, 180)}${undoUnavailable ? " [Undo unavailable]" : ""}`,
         blastRadius,
         previewPayload: {
           command: scrubPreviewText(scrubbedCommand, 800),
+          snapshotBacked: false,
+          ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
           ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
-          ...(toolName === "remote" && typeof rec["machine"] === "string"
+          ...(isRemote && typeof rec["machine"] === "string"
             ? { machine: scrubPreviewText(rec["machine"], 80) }
             : {}),
         },
@@ -3674,12 +3734,14 @@ export function buildActionPreview(
     }
     return {
       irreversible: false,
-      actionType: toolName === "remote" ? "remote_action" : "other",
+      actionType: isRemote ? "remote_action" : "other",
       targets: targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)],
-      summary: `Shell command: ${scrubPreviewText(scrubbedCommand, 180)}`,
-      blastRadius: toolName === "remote" ? "external_recipients" : "single_item",
+      summary: `Shell command: ${scrubPreviewText(scrubbedCommand, 180)}${undoUnavailable ? " [Undo unavailable: target paths cannot be determined ahead of time]" : ""}`,
+      blastRadius: isRemote ? "external_recipients" : "single_item",
       previewPayload: {
         command: scrubPreviewText(scrubbedCommand, 800),
+        snapshotBacked: snapshotDeterminable,
+        ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
         ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
       },
     };
