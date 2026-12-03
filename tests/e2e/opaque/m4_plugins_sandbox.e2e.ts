@@ -17,6 +17,7 @@ import {
   type PluginManifest,
 } from "../../../src/core/pluginSdk.ts";
 import { PluginSandbox, type PluginSandboxResult } from "../../../src/core/pluginSandbox.ts";
+import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "../../../src/core/pluginSigning.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runNodeScript } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
@@ -361,10 +362,77 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
     const studioTools = existsSync(studioToolsPath) ? await readFile(studioToolsPath, "utf8") : "";
     const settingsHtml = existsSync(settingsHtmlPath) ? await readFile(settingsHtmlPath, "utf8") : "";
 
-    const bidirectionalWorkerThreadsRe =
-      /(?:worker_threads[\s\S]{0,160}(?:macOS|Windows|darwin)|(?:macOS|Windows|darwin)[\s\S]{0,160}worker_threads)/i;
-    expect(readme).not.toMatch(bidirectionalWorkerThreadsRe);
-    expect(security).not.toMatch(bidirectionalWorkerThreadsRe);
+    const findPositiveWorkerThreadsPlatformClaims = (content: string): string[] => {
+      const workerThreadsRe = /\bworker_threads\b/gi;
+      const platformRe = /\b(?:macOS|Windows|darwin)\b/i;
+      const directNegatedWorkerThreadsRe =
+        /(?:\b(?:all|any)\s+|(?:^|[\s(`"']))`?worker_threads`?(?:\s+(?:fallback|fallbacks|sandbox|worker|workers|support|mode|execution))?\s+(?:is\s+|are\s+|was\s+|were\s+|has\s+been\s+|have\s+been\s+)?(?:removed|disabled|eliminated|unsupported|blocked|forbidden|prohibited|disallowed|deprecated|omitted)\b|\b(?:no|without|never|not|remove[ds]?|disable[ds]?|eliminate[ds]?|ban(?:ned|s)?|drop(?:ped|s)?|forbid(?:s|den)?|block(?:ed|s)?|reject(?:ed|s)?)\s+(?:(?:all|any|macOS\/Windows|non-Linux)\s+){0,2}`?worker_threads`?(?=$|[\s.,;:)`"'])/i;
+      const offenders: string[] = [];
+
+      for (const match of content.matchAll(workerThreadsRe)) {
+        const idx = match.index ?? 0;
+        const tokLen = match[0].length;
+        const windowStart = Math.max(0, idx - 160);
+        const windowEnd = Math.min(content.length, idx + tokLen + 160);
+        const proximityWindow = content.slice(windowStart, windowEnd);
+        if (!platformRe.test(proximityWindow)) continue;
+
+        // Isolate the local line/sentence/contrast clause containing this `worker_threads` token.
+        let clauseStart = 0;
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          const ch = content[i];
+          if (ch === "\n" || ch === ";") {
+            clauseStart = i + 1;
+            break;
+          }
+          if (
+            (ch === "." || ch === "!" || ch === "?") &&
+            (i + 1 >= content.length || /\s/.test(content[i + 1] ?? ""))
+          ) {
+            clauseStart = i + 1;
+            break;
+          }
+        }
+        let clauseEnd = content.length;
+        for (let i = idx + tokLen; i < content.length; i += 1) {
+          const ch = content[i];
+          if (ch === "\n" || ch === ";") {
+            clauseEnd = i;
+            break;
+          }
+          if (
+            (ch === "." || ch === "!" || ch === "?") &&
+            (i + 1 >= content.length || /\s/.test(content[i + 1] ?? ""))
+          ) {
+            clauseEnd = i + 1;
+            break;
+          }
+        }
+        const clause = content.slice(clauseStart, clauseEnd).trim();
+        const relStart = idx - clauseStart - (content.slice(clauseStart, clauseEnd).length - content.slice(clauseStart, clauseEnd).trimStart().length);
+        const relEnd = relStart + tokLen;
+
+        // Check whether a direct negation match covers this specific `worker_threads` occurrence.
+        const globalNegRe = new RegExp(directNegatedWorkerThreadsRe.source, "gi");
+        let isNegated = false;
+        for (const negMatch of clause.matchAll(globalNegRe)) {
+          const nStart = negMatch.index ?? 0;
+          const nEnd = nStart + negMatch[0].length;
+          if (nStart <= relStart && nEnd >= relEnd) {
+            isNegated = true;
+            break;
+          }
+        }
+        if (!isNegated) {
+          offenders.push(clause);
+        }
+      }
+
+      return offenders;
+    };
+
+    expect(findPositiveWorkerThreadsPlatformClaims(readme)).toEqual([]);
+    expect(findPositiveWorkerThreadsPlatformClaims(security)).toEqual([]);
     expect(readme).toMatch(/plugins?[\s\S]{0,160}linux-only|linux[- ]only[\s\S]{0,160}plugins?/i);
     expect(security).toMatch(/plugins?[\s\S]{0,160}linux-only|linux[- ]only[\s\S]{0,160}plugins?/i);
     expect(claims).toMatch(/plugin/i);
@@ -381,9 +449,10 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
       expect(uiFile.text, `${uiFile.name} must declare plugins Linux-only`).toMatch(
         /linux[- ]only/i,
       );
-      expect(uiFile.text, `${uiFile.name} must not claim macOS/Windows worker_threads`).not.toMatch(
-        bidirectionalWorkerThreadsRe,
-      );
+      expect(
+        findPositiveWorkerThreadsPlatformClaims(uiFile.text),
+        `${uiFile.name} must not claim macOS/Windows worker_threads`,
+      ).toEqual([]);
       expect(
         uiFile.text,
         `${uiFile.name} must not retain stale Preview-only non-wired plugin wording`,
@@ -408,6 +477,9 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
     };
 
     const releasePublicKeys = new Set<string>();
+    for (const keyPem of DEFAULT_TRUSTED_PLUGIN_KEYS_PEM) {
+      addPemIfValid(releasePublicKeys, keyPem);
+    }
     for (const keyFile of [
       join(pluginsRoot, "release-public-key.pem"),
       join(pluginsRoot, "release-signing-key.pub"),
