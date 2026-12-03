@@ -2,10 +2,10 @@
 
 This specification defines the open protocols, security invariants, schemas, and local developer interfaces for Astra Navi's ecosystem layer (**R8** and **R2 Memory Portability**).
 
-> **M1 Implementation Status (`docs/CLAIMS.md`):**
+> **Implementation Status (`docs/CLAIMS.md`):**
 > - **Live (M1):** §1.1 Inbound `McpHub` (`src/core/mcpClient.ts`) and §4 Open Memory Format `astra.memory.v1` (`src/core/memoryExport.ts`).
-> - **Planned (M3 — disabled/unwired in M1):** §1.2 Outbound `McpServer`, §2 `A2aTransport` / `A2aPolicyEngine` (hardened in M3 to require mandatory mTLS with no plain `http:`), and §5 Strictly Read-Only `LocalApiServer` (mutating `POST /v1/tasks` & `POST /v1/workflows/:id/run` scheduled for removal in M3).
-> - **Planned (M4 — disabled/unwired in M1):** §3 `PluginSandbox` & bundled plugins (hardened in M4 as **Linux-only `bwrap`**, failing closed on macOS/Windows and without `bwrap`, removing `worker_threads` fallback).
+> - **Live (M3 — Off by default):** §1.2 Outbound `McpServer` (`src/core/mcpServer.ts`, loopback `127.0.0.1:47823`), §2 `A2aTransport` / `A2aPolicyEngine` (`src/core/a2aTransport.ts`, `src/core/a2aPolicyEngine.ts`, default `127.0.0.1:47824`, explicit `lanOptIn`, HTTPS + mandatory mTLS + bearer auth), §5 Strictly Read-Only `LocalApiServer` (`src/core/localApiServer.ts`, loopback `127.0.0.1:47822`, mutating routes disabled), and §6 `WyomingBridgeServer` (`plugins/home-assistant-mqtt/wyoming.ts`, default `127.0.0.1:10700`, explicit `lanOptIn`, pre-auth handshake).
+> - **Planned (M4 — disabled/unwired):** §3 `PluginSandbox` & bundled plugins (hardened in M4 as **Linux-only `bwrap`**, failing closed on macOS/Windows and without `bwrap`, removing `worker_threads` fallback).
 
 ## 1. Two-Way Model Context Protocol (MCP `2026-07-28`)
 
@@ -18,27 +18,29 @@ This specification defines the open protocols, security invariants, schemas, and
   - `normalizeMcpParamsSchema` enforces bounded linear `$ref` expansion (`<= 12,288` serialized bytes) without schema-level turn tainting.
   - `callPrefixedTool` enforces the MCP10 dual-gate (`{ policyContext, callerApproved: true }`, `ToolSequenceGuard`, and `readOutsideText` taint latch on tool results).
 
-### 1.2 Outbound Authorized MCP Server (`McpServer`) — Planned (M3)
+### 1.2 Outbound Authorized MCP Server (`McpServer`) — Live (M3, Off by Default)
 - **Transports**:
-  - `stdio`: newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`.
-  - `http`: loopback-only (`127.0.0.1` / `::1`) Streamable HTTP + SSE (`application/json` and `text/event-stream`), issuing `Mcp-Session-Id` on `initialize`.
+  - `stdio`: newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` bound to local process identity (`mcp:stdio` or configured `principal`).
+  - `http`: strictly loopback-only (`127.0.0.1` / `::1` / `localhost`, default port `47823`) Streamable HTTP + SSE (`application/json` and `text/event-stream`), enforcing `rawHeaders` `Host`/`Origin`/`OPTIONS` checks (`403`) and binding `Mcp-Session-Id` to `(principal, tokenId, boundTaskId)`. Client-supplied `taskId` in `initialize` is rejected (`-32602`).
 - **Authentication & Authorization**:
-  - Constant-time HTTP bearer credential check on **every** HTTP request (`Mcp-Session-Id` alone is never sufficient; invalid auth returns HTTP `401` with zero secret echo).
-  - Read-only surface only (`memory_search`, `memory_get`, `episodic_search`, and `astra://memory/<id>` / `astra://coach/current` resources). Privileged owner tools (`run_command`, `operate`) are never exposed.
-  - Strictly filters out `quarantined`, invalidated (`validUntil != null`), `outside_tainted`, and `ExclusionPolicy`-matched records on every list, search, and read path, and scrubs outputs with `withoutSecrets()`.
-  - Enforces `PolicyContext.handsOff`, `CapabilityGrantStore` invocation quotas (`consume(grantId)`), `ToolSequenceGuard`, and `ActionLog` / `CostAuditLog` auditing.
+  - Constant-time SHA-256 HTTP bearer credential check (`ListenerTokenRegistry`) on **every** HTTP request (`Mcp-Session-Id` alone is never sufficient; invalid auth returns HTTP `401` with zero secret echo).
+  - Scoped token permissions (`McpServerScope`: `read:memory`, `read:episodes`, `read:coach`, `read:events`) and `MemoryAccessScope` (`namespaces`, monotonic `visibility`, `sensitivity`, `allowEpisodes`).
+  - Read-only surface only (`memory_search`, `memory_get`, `episodic_search` with `limit` `1..25`, and `astra://memory/<id>` / `astra://coach/current` resources). Privileged owner tools (`run_command`, `operate`) are never exposed.
+  - Strictly filters out `quarantined`, invalidated (`validUntil != null`), `outside_tainted`, `isSensitiveFilePattern`, and `ExclusionPolicy`-matched records on every list, search, and read path, and scrubs outputs with `withoutSecrets()`.
+  - Hard-blocks `handsOff`, `visualTaint`, `sight.isVisuallyTainted()`, and ungranted `readOutsideText` (`-32003` / `403`); enforces `CapabilityGrantStore` invocation quotas (`consume(grantId)`), `ToolSequenceGuard`, and `ActionLog` / `CostAuditLog` auditing attributed to `grantCheck.taskId`.
+  - Bounds & limits: `256 KiB` body cap (`413`), `120/min` post-auth (`max(2*rate, 60)/min` pre-auth) sliding-window rate limits (`429`), `16` global / `4` per-client SSE caps (`503`/`429`), `10s` header / `15s` request timeouts (`408`), and `64` `maxConnections`.
 
-## 2. Rule-Governed Inter-Person A2A (`A2aPolicyEngine`, `A2aTransport`, `A2aTaskBroker`) — Planned (M3)
+## 2. Rule-Governed Inter-Person A2A (`A2aPolicyEngine`, `A2aTransport`) — Live (M3, Off by Default)
 
-- **Agent Card (`/.well-known/agent.json`)**: A2A v1.0 card enforcing `privacyPolicy: { lanOnly: true, sharesCredentials: false, sharesPrivateMemory: false, sharesScreenCaptures: false }` and omitting `OWNER_ONLY_TOOLS`.
+- **Daemon Transport vs. Helper (`A2aTransport` vs. `a2aAgentCard.ts`)**: `AstraDaemon` wires **only** `A2aTransport` (`src/core/a2aTransport.ts`, default `127.0.0.1:47824`, `lanOptIn: false`) + `A2aPolicyEngine` (`src/core/a2aPolicyEngine.ts`). `src/core/a2aAgentCard.ts` provides payload/secret guards (`guardA2aTaskPayload`, `containsCredentialOrSecret`) and `A2aAgentCard` / `A2aTaskBroker` / `startA2aLanServer` standalone test/protocol helpers (unwired in `AstraDaemon`).
 - **Declarative Policy Engine (`A2aPolicyEngine`)**:
   - Contact trust tiers: `trusted`, `household`, `colleague`, `limited`, `untrusted` (unknown and `untrusted` fail closed).
-  - Rule evaluation: deny-precedence rules, per-skill / per-intent allowlists, disclosure modes (`free_busy_only` strips event titles, attendees, locations, and notes; `full_calendar`; `custom`), `allowFields` / `denyFields`, `maxSpendUsd` limits, and `CapabilityGrantStore` integration.
-  - Local-only path locks: `~/finance/**`, `isPrivatePath`, and `DEFAULT_LOCKED_ROUTING_RULES` hard-deny outbound sharing when `sourcePaths` or retained payload values reference protected paths or secrets, with zero filename/secret echoes in rejection reasons.
+  - Rule evaluation: deny-precedence rules, per-skill / per-intent allowlists, disclosure modes (`free_busy_only` strips event titles, attendees, locations, and notes; `full_calendar`; `custom`), `allowFields` / `denyFields`, `maxSpendUsd` limits, and `CapabilityGrantStore` integration (`OWNER_ONLY_TOOLS` blocked).
+  - Local-only path locks: `~/finance/**`, `isSensitivePath`, `isPrivatePath`, and `DEFAULT_LOCKED_ROUTING_RULES` hard-deny outbound sharing when `sourcePaths` or retained payload values reference protected paths or secrets, with zero filename/secret echoes in rejection reasons.
 - **Authenticated Transport (`A2aTransport`)**:
-  - Mutual Ed25519 envelope signatures (`canonicalJsonBytes`), timestamp skew enforcement (`<= 120s`), and replay nonce tracking (`409` on replay).
-  - Pre-transmit SSRF protection (`validateA2aPeerUrl`) blocking `0.0.0.0`, `169.254.169.254`, `[::ffff:169.254.169.254]`, `fe80:`, and public URLs unless an explicit HTTPS relay (`allowPublicRelay: true`) is configured.
-  - Supports pinned mTLS HTTPS (`certDerSha256` verification on `secureConnect` before writing HTTP bytes), optional HTTPS relay, and local/offline outbox queueing (M3 enforces mandatory mTLS and rejects plain `http:`).
+  - **HTTPS + mTLS + Bearer + Ed25519**: Rejects `mode: "http"` and plain `http:` URLs; requires `tls.keyPem`, `tls.certPem`, trust anchor (`caPem` / `trustedPeerCerts` / `allowedClientCertSha256`), `senderId` <-> cert SHA-256 binding, constant-time HTTP Bearer credential auth (`ListenerTokenRegistry`, `401`), mutual Ed25519 envelope signatures (`canonicalJsonBytes`), timestamp skew enforcement (`<= 120s`), and durable `0o600` replay-nonce tracking (`a2a-nonces.json`, `10,000`-entry cap, `409` on replay).
+  - **Bind Policy & Pre-Transmit SSRF Protection**: Loopback by default; private LAN binding & inbound private-LAN client IPs require explicit `lanOptIn: true` (unspecified/link-local/metadata/multicast always rejected; public IPs rejected unless `allowPublicRelay: true`). `validateA2aPeerUrl` and `resolveAndValidatePeerIp` block `http:`, `0.0.0.0`, `169.254.169.254`, special-use/transition IPv6, DNS rebinding, and 3xx redirects, verifying pinned `certDerSha256` on `secureConnect` before writing HTTP bytes.
+  - **Caps & Timeouts**: `128 KiB` inbound payload / outbound response caps (`413`/`502`), `120/min` post-auth (`max(2*rate, 60)/min` pre-auth) rate limits (`429`), `10s` header / `15s` request timeouts (`408`), and `64` `maxConnections`.
 
 ## 3. Signed, Sandboxed Plugins (`PluginSdk`, `PluginSandbox`, `MicroSandbox`) — Planned (M4, Linux-Only `bwrap`)
 
@@ -53,13 +55,20 @@ This specification defines the open protocols, security invariants, schemas, and
 - Owned memory bundles exported via `exportMemoryBundle` / `importMemoryBundle` use schema identifier `astra.memory.v1` in JSON-LD and Markdown+YAML representations.
 - Bundles preserve provenance (`owner_direct`, `agent_inferred`, `imported`), bi-temporal validity (`validFrom`, `validUntil`), and contextual `EpisodicGraph` links while excluding `ExclusionPolicy` matches and `outside_tainted` / `quarantined` entries.
 
-## 5. Local Developer API (`/v1/`)
+## 5. Local Developer API (`/v1/`, `LocalApiServer`) — Live (M3, Off by Default)
 
-- Versioned loopback REST + SSE interface (`docs/api/openapi.yaml`, `LocalApiServer`):
-  - `GET /v1/health` — Runtime and `OfflineCoordinator` status.
-  - `GET /v1/events` — Authenticated `text/event-stream` SSE feed of sanitized ecosystem events.
-  - `GET /v1/memory`, `GET /v1/memory/:id`, `POST /v1/memory/search` — Read-only owned memory & episode queries honoring `ExclusionPolicy`, quarantine/taint filters, and `withoutSecrets()`.
-  - `GET /v1/tasks` — Background `AgentQueueManager` task inspection (`POST /v1/tasks` is **deprecated / scheduled for removal in M3** so `LocalApiServer` is strictly read-only per `SECURITY.md`).
-  - `GET /v1/workflows` — Recorded workflow listing (`POST /v1/workflows/:id/run` is **deprecated / scheduled for removal in M3** so `LocalApiServer` is strictly read-only per `SECURITY.md`).
-  - `GET /v1/mcp`, `GET /v1/a2a` — Redacted MCP and A2A subsystem status.
-- All `/v1/` endpoints enforce loopback binding, constant-time HTTP bearer credential checks (`401`), sliding-window rate limiting (`429`), bounded request bodies (`413`), and strict JSON validation (`400`).
+- Versioned loopback-only (`127.0.0.1:47822`, Off by default), **strictly read-only** REST + SSE interface (`docs/api/openapi.yaml`, `src/core/localApiServer.ts`):
+  - `GET /v1/health` — Runtime and `OfflineCoordinator` status (`read:health`).
+  - `GET /v1/events` — Authenticated `text/event-stream` SSE feed of sanitized, scope-filtered ecosystem events (`read:events`, suppressed under `handsOff`/taint).
+  - `GET /v1/memory`, `GET /v1/memory/:id`, `POST /v1/memory/search` — Read-only owned memory & episode queries honoring `MemoryAccessScope`, `ExclusionPolicy`, quarantine/taint filters, and `withoutSecrets()` (`read:memory`).
+  - `GET /v1/tasks` — Read-only `AgentQueueManager` task inspection (`read:tasks`; mutating `POST /v1/tasks` is disabled and returns `405 Method Not Allowed`, `Allow: GET`).
+  - `GET /v1/workflows` — Read-only recorded workflow listing (`read:workflows`; `POST /v1/workflows/:id/run` and `/v1/run_command`, `/v1/operate`, `/v1/commands`, `/v1/tools/*` are disabled and return `404 Not Found`).
+  - `GET /v1/mcp`, `GET /v1/a2a` — Redacted MCP (`read:mcp`) and A2A (`read:a2a`) subsystem status.
+- All `/v1/` endpoints enforce strict loopback binding, `rawHeaders` `Host`/`Origin`/`OPTIONS` checks (`403`), constant-time SHA-256 bearer credential checks (`401`), `handsOff`/taint enforcement (`403`), sliding-window per-client rate limiting (`120/min` post-auth -> `429`), SSE client caps (`16` global / `4` per client -> `503`/`429`), bounded `256 KiB` request bodies (`413`), `10s`/`15s` timeouts (`408`), `64` `maxConnections`, and strict JSON validation (`400`).
+
+## 6. Wyoming Voice Bridge (`WyomingBridgeServer`) — Live (M3, Off by Default)
+
+- Authenticated TCP JSONL+binary framing bridge (`plugins/home-assistant-mqtt/wyoming.ts`, default `127.0.0.1:10700`, `lanOptIn: false`):
+  - **Bind & IP Policy**: Loopback-only by default; private LAN binding and non-loopback private-LAN `remoteAddress` connections require explicit `lanOptIn: true` (unspecified/link-local/multicast/public hosts rejected).
+  - **Mandatory Pre-Auth Handshake**: Requires `auth` or `authenticate` frame verified via constant-time SHA-256 `ListenerTokenRegistry` within `5s` (`auth_timeout`); unauthenticated frames close the socket (`unauthorized`) with zero `LocalEventBus` emissions or secret echoes.
+  - **Caps & Limits**: `16 KiB` header line, `64 KiB` data, `2 MiB` payload/response/TTS audio, `32 KiB` transcript, `10 MiB` utterance audio, `64` pending frames, `1 MiB` socket backpressure, `5s` auth / `30s` idle / `15s` handler timeouts, `16` global / `4` per-IP connection limits, and `120/min` control / `600/min` `audio-chunk` rate limits.

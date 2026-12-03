@@ -3,14 +3,14 @@ info:
   title: Astra Navi Local Developer API
   version: "1.0.0"
   description: >
-    Authenticated loopback-only REST and Server-Sent Events (SSE) API specification for
-    AstraDaemon / LocalApiServer for third-party builders, owned memory queries, and
-    ecosystem telemetry. Planned (M3): LocalApiServer is disabled/unwired in M1 and will
-    be strictly read-only in M3 (mutating POST /v1/tasks and POST /v1/workflows/{id}/run
-    are deprecated and scheduled for removal in M3 per SECURITY.md).
+    Live (M3, Off by default): Authenticated loopback-only, strictly read-only REST and
+    Server-Sent Events (SSE) API specification for AstraDaemon / LocalApiServer for
+    third-party builders, owned memory queries, and ecosystem telemetry. Mutating routes
+    (POST /v1/tasks, POST /v1/workflows/{id}/run, /v1/run_command, /v1/operate) are
+    disabled and rejected with 405 or 404 per SECURITY.md.
 servers:
-  - url: http://127.0.0.1:47900
-    description: Local loopback Astra API server
+  - url: http://127.0.0.1:47822
+    description: Local loopback Astra API server (Off by default; Settings -> Listeners)
 security:
   - bearerAuth: []
 paths:
@@ -27,6 +27,10 @@ paths:
                 $ref: "#/components/schemas/HealthResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
         "429":
           $ref: "#/components/responses/RateLimited"
   /v1/events:
@@ -42,15 +46,21 @@ paths:
                 type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
         "429":
           $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/memory:
     get:
       summary: List active, non-excluded, non-quarantined memories
       operationId: listMemories
       responses:
         "200":
-          description: Active sanitized memory records
+          description: Active sanitized memory records within caller MemoryAccessScope
           content:
             application/json:
               schema:
@@ -62,6 +72,12 @@ paths:
                       $ref: "#/components/schemas/MemoryRecord"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/memory/{id}:
     get:
       summary: Inspect a single active memory record by ID
@@ -82,13 +98,21 @@ paths:
                 properties:
                   memory:
                     $ref: "#/components/schemas/MemoryRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/memory/search:
     post:
-      summary: Search active owned memories and contextual episodes
+      summary: Search active owned memories and contextual episodes (read-only)
       operationId: searchMemory
       requestBody:
         required: true
@@ -125,11 +149,20 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/tasks:
     get:
-      summary: List queued and running background agent tasks
+      summary: List queued and running background agent tasks (read-only; POST /v1/tasks returns 405)
+      description: >
+        Strictly read-only task inspection. Mutating requests such as POST /v1/tasks are
+        disabled and rejected with 405 Method Not Allowed (Allow: GET).
       operationId: listTasks
       responses:
         "200":
@@ -145,48 +178,20 @@ paths:
                       type: object
         "401":
           $ref: "#/components/responses/Unauthorized"
-    post:
-      deprecated: true
-      summary: "[Deprecated — Scheduled for Removal in M3] Enqueue a new background agent task"
-      description: >
-        Deprecated in M1 and scheduled for removal in M3 so LocalApiServer remains strictly
-        read-only per SECURITY.md.
-      operationId: createTask
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - title
-              properties:
-                title:
-                  type: string
-                task:
-                  type: string
-                priority:
-                  type: integer
-                workspaceId:
-                  type: string
-                workflowId:
-                  type: string
-      responses:
-        "201":
-          description: Created task record
-          content:
-            application/json:
-              schema:
-                type: object
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/workflows:
     get:
-      summary: List recorded deterministic workflows
+      summary: List recorded deterministic workflows (read-only; workflow run routes return 404)
+      description: >
+        Strictly read-only workflow listing. Mutating execution routes such as
+        POST /v1/workflows/{id}/run are removed and return 404 Not Found.
       operationId: listWorkflows
       responses:
         "200":
@@ -202,45 +207,12 @@ paths:
                       type: object
         "401":
           $ref: "#/components/responses/Unauthorized"
-  /v1/workflows/{id}/run:
-    post:
-      deprecated: true
-      summary: "[Deprecated — Scheduled for Removal in M3] Execute a deterministic workflow by ID"
-      description: >
-        Deprecated in M1 and scheduled for removal in M3 so LocalApiServer remains strictly
-        read-only per SECURITY.md.
-      operationId: runWorkflow
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                params:
-                  type: object
-                  additionalProperties: true
-      responses:
-        "200":
-          description: Workflow execution result
-          content:
-            application/json:
-              schema:
-                type: object
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/mcp:
     get:
       summary: Inspect inbound MCP tools and outbound MCP server status
@@ -254,6 +226,12 @@ paths:
                 type: object
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /v1/a2a:
     get:
       summary: Inspect rule-governed A2A peer policies and transport status
@@ -267,6 +245,12 @@ paths:
                 type: object
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 components:
   securitySchemes:
     bearerAuth:
@@ -287,25 +271,43 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Forbidden:
-      description: Blocked by hands-off mode or policy rules
+      description: Blocked by Host/Origin check, token scope, hands-off mode, taint latch, or policy rules
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     NotFound:
-      description: Resource or endpoint not found
+      description: Resource or endpoint not found (including disabled mutating routes)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    MethodNotAllowed:
+      description: Method not allowed on strictly read-only endpoint (Allow GET)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    RequestTimeout:
+      description: Request or header timeout exceeded
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     PayloadTooLarge:
-      description: Request body exceeded bounded payload limit
+      description: Request body exceeded bounded payload limit (256 KiB)
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     RateLimited:
-      description: Sliding-window rate limit exceeded
+      description: Sliding-window per-client rate limit exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailable:
+      description: Concurrent SSE client limit exceeded
       content:
         application/json:
           schema:
@@ -351,6 +353,19 @@ components:
           type: string
         provenanceClass:
           type: string
+        namespace:
+          type: string
+        visibility:
+          type: string
+          enum:
+            - public
+            - shared
+            - private
+        sensitivity:
+          type: string
+          enum:
+            - normal
+            - sensitive
         tags:
           type: array
           items:

@@ -578,8 +578,13 @@ function normalizeIp(raw: string | undefined): string {
 }
 
 /**
- * Starts an opt-in LAN-only HTTP server serving `GET /.well-known/agent.json` and
+ * Starts an opt-in LAN-only plain-HTTP server serving `GET /.well-known/agent.json` and
  * bounded JSON-RPC `POST /a2a` (`tasks/send`, `tasks/get`, `tasks/cancel`).
+ *
+ * SECURITY NOTE: This is an unwired plain-HTTP test/protocol helper not started by
+ * `AstraDaemon`, `src/main/`, or `src/cli/`. Production/daemon A2A runs exclusively over
+ * `A2aTransport` (`src/core/a2aTransport.ts`) with mandatory HTTPS, mTLS, bearer auth,
+ * Ed25519 signatures, and durable replay-nonce protection.
  */
 export interface A2aLanServerHandle {
   url: string;
