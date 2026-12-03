@@ -1284,39 +1284,56 @@ export class SnapshotUndoManager {
     const plannedOps: PlannedOp[] = [];
     const preUndoPaths: string[] = [];
     const preUndoPathSet = new Set<string>();
+    const blockedPaths = new Set<string>();
+    const deferredMissingDirSkips: { path: string; reason: string }[] = [];
     const addPreUndoPath = (p: string): void => {
       if (!preUndoPathSet.has(p)) {
         preUndoPathSet.add(p);
         preUndoPaths.push(p);
       }
     };
+    const addBlockedPath = (p: string): void => {
+      blockedPaths.add(resolve(p));
+    };
+    const pushUniqueSkip = (path: string, reason: string): void => {
+      const res = resolve(path);
+      if (!skippedPaths.some((s) => resolve(s.path) === res && s.reason === reason)) {
+        skippedPaths.push({ path, reason });
+      }
+    };
     const recordConflict = (path: string, reason: string): void => {
-      conflicts.push({ path, reason });
-      skippedPaths.push({ path, reason });
+      const res = resolve(path);
+      if (!conflicts.some((c) => resolve(c.path) === res && c.reason === reason)) {
+        conflicts.push({ path, reason });
+      }
+      pushUniqueSkip(path, reason);
+      blockedPaths.add(res);
     };
 
     // Planning & conflict-detection pass (no live disk mutations yet).
     for (const target of record.targets) {
       if (target.kind === "missing") {
         if (await hasAncestorSymlink(target.path, record.workspace)) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target path traverses a symbolic link; refused removal.",
-          });
+          pushUniqueSkip(target.path, "Target path traverses a symbolic link; refused removal.");
+          addBlockedPath(target.path);
           continue;
         }
         const { stat: cur, error: curErr } = await lstatSafe(target.path);
         if (curErr) {
-          skippedPaths.push({ path: target.path, reason: curErr });
+          pushUniqueSkip(target.path, curErr);
+          addBlockedPath(target.path);
           continue;
         }
         if (!cur) continue;
-        if (cur.isSymbolicLink() || cur.isDirectory()) {
-          skippedPaths.push({
+        if (cur.isSymbolicLink()) {
+          pushUniqueSkip(target.path, "Target became a symlink; refused removal.");
+          addBlockedPath(target.path);
+          continue;
+        }
+        if (cur.isDirectory()) {
+          deferredMissingDirSkips.push({
             path: target.path,
-            reason: cur.isSymbolicLink()
-              ? "Target became a symlink; refused removal."
-              : "Target became a directory; refused recursive removal.",
+            reason: "Target became a directory; refused recursive removal.",
           });
           continue;
         }
@@ -1344,27 +1361,27 @@ export class SnapshotUndoManager {
 
       if (target.kind === "file") {
         if (!target.backupRelPath) {
-          skippedPaths.push({
-            path: target.path,
-            reason:
-              target.captureErrors?.[0]?.reason ?? "Missing backup path from partial capture.",
-          });
+          pushUniqueSkip(
+            target.path,
+            target.captureErrors?.[0]?.reason ?? "Missing backup path from partial capture.",
+          );
+          addBlockedPath(target.path);
           continue;
         }
         if (await hasAncestorSymlink(target.path, record.workspace)) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target path traverses a symbolic link; refused overwrite.",
-          });
+          pushUniqueSkip(target.path, "Target path traverses a symbolic link; refused overwrite.");
+          addBlockedPath(target.path);
           continue;
         }
         const { stat: cur, error: curErr } = await lstatSafe(target.path);
         if (curErr) {
-          skippedPaths.push({ path: target.path, reason: curErr });
+          pushUniqueSkip(target.path, curErr);
+          addBlockedPath(target.path);
           continue;
         }
         if (cur?.isSymbolicLink()) {
-          skippedPaths.push({ path: target.path, reason: "Target is a symbolic link; refused overwrite." });
+          pushUniqueSkip(target.path, "Target is a symbolic link; refused overwrite.");
+          addBlockedPath(target.path);
           continue;
         }
         if (target.postRecorded) {
@@ -1461,6 +1478,7 @@ export class SnapshotUndoManager {
               }
             }
             if (dirConflict) {
+              addBlockedPath(target.path);
               continue;
             }
           } else {
@@ -1478,22 +1496,25 @@ export class SnapshotUndoManager {
 
       if (target.kind === "directory") {
         if (await hasAncestorSymlink(target.path, record.workspace)) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target directory path traverses a symbolic link; refused overwrite.",
-          });
+          pushUniqueSkip(
+            target.path,
+            "Target directory path traverses a symbolic link; refused overwrite.",
+          );
+          addBlockedPath(target.path);
           continue;
         }
         const { stat: dirInfo, error: dirErr } = await lstatSafe(target.path);
         if (dirErr) {
-          skippedPaths.push({ path: target.path, reason: dirErr });
+          pushUniqueSkip(target.path, dirErr);
+          addBlockedPath(target.path);
           continue;
         }
         if (dirInfo?.isSymbolicLink()) {
-          skippedPaths.push({
-            path: target.path,
-            reason: "Target directory became a symbolic link; refused overwrite.",
-          });
+          pushUniqueSkip(
+            target.path,
+            "Target directory became a symbolic link; refused overwrite.",
+          );
+          addBlockedPath(target.path);
           continue;
         }
         if (target.postRecorded) {
@@ -1548,11 +1569,10 @@ export class SnapshotUndoManager {
           target.dirInventoryTruncated ||
           (target.dirTruncated && !target.dirPreExistingPaths)
         ) {
-          skippedPaths.push({
-            path: target.path,
-            reason:
-              "Directory capture was truncated without full inventory; skipped deleting added files to protect pre-existing files.",
-          });
+          pushUniqueSkip(
+            target.path,
+            "Directory capture was truncated without full inventory; skipped deleting added files to protect pre-existing files.",
+          );
         } else if (dirInfo?.isDirectory()) {
           const knownPreExisting = new Set<string>([
             ...expectedByRel.keys(),
@@ -1565,7 +1585,8 @@ export class SnapshotUndoManager {
           );
           if (curInv.captureErrors.length > 0) {
             for (const err of curInv.captureErrors) {
-              skippedPaths.push(err);
+              pushUniqueSkip(err.path, err.reason);
+              addBlockedPath(err.path);
             }
           }
           for (const relPath of curInv.allRelPaths) {
@@ -1603,19 +1624,22 @@ export class SnapshotUndoManager {
         for (const item of target.dirManifest ?? []) {
           const dstPath = join(target.path, item.relPath);
           if (await hasSymlinkComponent(target.path, item.relPath)) {
-            skippedPaths.push({
-              path: dstPath,
-              reason: "Destination path traverses a symbolic link; refused overwrite.",
-            });
+            pushUniqueSkip(
+              dstPath,
+              "Destination path traverses a symbolic link; refused overwrite.",
+            );
+            addBlockedPath(dstPath);
             continue;
           }
           const { stat: cur, error: curErr } = await lstatSafe(dstPath);
           if (curErr) {
-            skippedPaths.push({ path: dstPath, reason: curErr });
+            pushUniqueSkip(dstPath, curErr);
+            addBlockedPath(dstPath);
             continue;
           }
           if (cur?.isSymbolicLink()) {
-            skippedPaths.push({ path: dstPath, reason: "Destination is a symbolic link; refused overwrite." });
+            pushUniqueSkip(dstPath, "Destination is a symbolic link; refused overwrite.");
+            addBlockedPath(dstPath);
             continue;
           }
           if (target.postRecorded) {
@@ -1663,43 +1687,226 @@ export class SnapshotUndoManager {
       }
     }
 
-    const dirItemDstSet = new Set(
-      plannedOps
-        .filter((op): op is Extract<PlannedOp, { kind: "restore-dir-item" }> => op.kind === "restore-dir-item")
-        .map((op) => resolve(op.dstPath)),
-    );
-    const prepareDirRemoveNonDirSet = new Set(
-      plannedOps
-        .filter(
-          (op): op is Extract<PlannedOp, { kind: "prepare-dir" }> =>
-            op.kind === "prepare-dir" && op.removeNonDir,
-        )
-        .map((op) => resolve(op.path)),
-    );
-    const blockedAncestorSet = new Set(
-      skippedPaths
-        .map((s) => resolve(s.path))
-        .filter((p) => !prepareDirRemoveNonDirSet.has(p)),
-    );
+    // Deduplicate overlapping operations before conflict-ancestor and intermediate-component filtering.
+    const dedupedPrepareDirs = new Map<string, Extract<PlannedOp, { kind: "prepare-dir" }>>();
+    const dedupedDirItems = new Map<string, Extract<PlannedOp, { kind: "restore-dir-item" }>>();
+    const dedupedRestoreFiles = new Map<string, Extract<PlannedOp, { kind: "restore-file" }>>();
+    const dedupedRemoveFiles = new Map<string, Extract<PlannedOp, { kind: "remove-file" }>>();
+
+    for (const op of plannedOps) {
+      if (op.kind === "prepare-dir") {
+        const res = resolve(op.path);
+        const existing = dedupedPrepareDirs.get(res);
+        if (existing) {
+          existing.removeNonDir = existing.removeNonDir || op.removeNonDir;
+          existing.mkdirNeeded = existing.mkdirNeeded || op.mkdirNeeded;
+        } else {
+          dedupedPrepareDirs.set(res, { ...op });
+        }
+      } else if (op.kind === "restore-dir-item") {
+        const resDst = resolve(op.dstPath);
+        const existing = dedupedDirItems.get(resDst);
+        if (!existing) {
+          dedupedDirItems.set(resDst, op);
+        } else {
+          // Prefer deepest (most specific) targetDir deterministically across nested directory targets.
+          const existingLen = resolve(existing.targetDir).length;
+          const nextLen = resolve(op.targetDir).length;
+          if (
+            nextLen > existingLen ||
+            (nextLen === existingLen && resolve(op.targetDir) < resolve(existing.targetDir))
+          ) {
+            dedupedDirItems.set(resDst, op);
+          }
+        }
+      } else if (op.kind === "restore-file") {
+        const res = resolve(op.target.path);
+        if (!dedupedRestoreFiles.has(res)) {
+          dedupedRestoreFiles.set(res, op);
+        }
+      } else if (op.kind === "remove-file") {
+        const res = resolve(op.path);
+        if (!dedupedRemoveFiles.has(res)) {
+          dedupedRemoveFiles.set(res, op);
+        }
+      }
+    }
+
+    const dedupedPlannedOps: PlannedOp[] = [
+      ...dedupedPrepareDirs.values(),
+      ...[...dedupedRemoveFiles.entries()]
+        .filter(([res]) => !dedupedPrepareDirs.has(res))
+        .map(([, op]) => op),
+      ...[...dedupedRestoreFiles.entries()]
+        .filter(([res]) => !dedupedDirItems.has(res))
+        .map(([, op]) => op),
+      ...dedupedDirItems.values(),
+    ];
+
+    const opPrimaryPath = (op: PlannedOp): string => {
+      switch (op.kind) {
+        case "prepare-dir":
+        case "remove-file":
+          return op.path;
+        case "restore-file":
+          return op.target.path;
+        case "restore-dir-item":
+          return op.dstPath;
+      }
+    };
+
+    const findBlockedAncestor = (resPath: string): string | undefined => {
+      for (const anc of blockedPaths) {
+        if (anc === resPath || isInside(resPath, anc)) {
+          return anc;
+        }
+      }
+      return undefined;
+    };
+
+    const blockedChildPaths = new Set<string>();
+    const step1Ops: PlannedOp[] = [];
+    for (const op of dedupedPlannedOps) {
+      const opPath = opPrimaryPath(op);
+      const resOpPath = resolve(opPath);
+      let blockedAnc = findBlockedAncestor(resOpPath);
+      if (!blockedAnc && op.kind === "restore-dir-item") {
+        blockedAnc = findBlockedAncestor(resolve(op.targetDir));
+      }
+      if (blockedAnc) {
+        blockedChildPaths.add(resOpPath);
+        if (blockedAnc !== resOpPath) {
+          pushUniqueSkip(
+            opPath,
+            "Ancestor directory could not be restored; skipped child restoration.",
+          );
+        }
+        continue;
+      }
+      step1Ops.push(op);
+    }
+
+    const scheduledRemovalSet = new Set<string>();
+    for (const op of step1Ops) {
+      if (op.kind === "remove-file") {
+        scheduledRemovalSet.add(resolve(op.path));
+      } else if (op.kind === "prepare-dir" && op.removeNonDir) {
+        scheduledRemovalSet.add(resolve(op.path));
+      }
+    }
+
+    const wsResolved = record.workspace ? resolve(record.workspace) : null;
+    const checkIntermediateDirs = async (
+      dirToCheck: string,
+    ): Promise<
+      | { ok: true }
+      | { ok: false; kind: "conflict" | "symlink" | "error"; blockingPath: string; reason: string }
+    > => {
+      const resolvedDir = resolve(dirToCheck);
+      const useWsBase =
+        wsResolved !== null && (resolvedDir === wsResolved || isInside(resolvedDir, wsResolved));
+      const base = useWsBase ? wsResolved : parse(resolvedDir).root;
+
+      const checkOneComponent = async (
+        cur: string,
+      ): Promise<
+        | "dir"
+        | "missing"
+        | { kind: "conflict" | "symlink" | "error"; blockingPath: string; reason: string }
+      > => {
+        const resCur = resolve(cur);
+        if (blockedPaths.has(resCur)) {
+          return {
+            kind: "conflict",
+            blockingPath: resCur,
+            reason:
+              "Intermediate directory path is blocked by an unresolved conflict; refusing overwrite.",
+          };
+        }
+        const { stat: st, error: stErr } = await lstatSafe(resCur);
+        if (stErr) {
+          return { kind: "error", blockingPath: resCur, reason: stErr };
+        }
+        if (!st) {
+          return "missing";
+        }
+        if (st.isDirectory()) {
+          return "dir";
+        }
+        if (st.isSymbolicLink()) {
+          if (await isDarwinRootSystemSymlink(resCur)) {
+            return "dir";
+          }
+          return {
+            kind: "symlink",
+            blockingPath: resCur,
+            reason: "Intermediate directory path traverses a symbolic link; refused overwrite.",
+          };
+        }
+        if (scheduledRemovalSet.has(resCur)) {
+          return "dir";
+        }
+        return {
+          kind: "conflict",
+          blockingPath: resCur,
+          reason:
+            "Intermediate directory path is an existing non-directory file not scheduled for removal; refusing overwrite.",
+        };
+      };
+
+      if (useWsBase) {
+        const baseCheck = await checkOneComponent(base);
+        if (baseCheck === "missing") return { ok: true };
+        if (baseCheck !== "dir") return { ok: false, ...baseCheck };
+      }
+
+      const rel = relative(base, resolvedDir);
+      if (!rel || rel === ".") {
+        return { ok: true };
+      }
+      let cur = base;
+      for (const part of rel.split(/[/\\]/)) {
+        if (!part || part === ".") continue;
+        cur = join(cur, part);
+        const res = await checkOneComponent(cur);
+        if (res === "missing") {
+          return { ok: true };
+        }
+        if (res !== "dir") {
+          return { ok: false, ...res };
+        }
+      }
+      return { ok: true };
+    };
 
     const finalPlannedOps: PlannedOp[] = [];
-    const blockedChildPaths = new Set<string>();
-    for (const op of plannedOps) {
-      if (op.kind === "restore-file") {
-        const resTarget = resolve(op.target.path);
-        if (dirItemDstSet.has(resTarget)) {
-          continue;
-        }
-        const hasBlockedAncestor = [...blockedAncestorSet].some(
-          (anc) => anc !== resTarget && isInside(resTarget, anc),
-        );
-        if (hasBlockedAncestor) {
-          blockedChildPaths.add(resTarget);
-          skippedPaths.push({
-            path: op.target.path,
-            reason: "Ancestor directory could not be restored; skipped child file restoration.",
-          });
-          continue;
+    for (const op of step1Ops) {
+      if (op.kind === "prepare-dir" || op.kind === "restore-file" || op.kind === "restore-dir-item") {
+        const opPath = opPrimaryPath(op);
+        const resOpPath = resolve(opPath);
+        const dirToCheck = dirname(resOpPath);
+        const canSkipParentCheck =
+          op.kind === "prepare-dir" &&
+          (resOpPath === parse(resOpPath).root ||
+            (wsResolved !== null && resOpPath === wsResolved));
+        if (!canSkipParentCheck) {
+          const check = await checkIntermediateDirs(dirToCheck);
+          if (!check.ok) {
+            blockedChildPaths.add(resOpPath);
+            if (check.kind === "conflict") {
+              if (!blockedPaths.has(check.blockingPath)) {
+                recordConflict(check.blockingPath, check.reason);
+              }
+              pushUniqueSkip(
+                opPath,
+                "Intermediate directory path is blocked by an existing non-directory file; skipped restoration.",
+              );
+            } else {
+              addBlockedPath(check.blockingPath);
+              pushUniqueSkip(opPath, check.reason);
+            }
+            continue;
+          }
         }
       }
       finalPlannedOps.push(op);
@@ -1707,9 +1914,9 @@ export class SnapshotUndoManager {
 
     const opPhaseOrder = (op: PlannedOp): number => {
       switch (op.kind) {
-        case "prepare-dir":
-          return 0;
         case "remove-file":
+          return 0;
+        case "prepare-dir":
           return 1;
         case "restore-file":
           return 2;
@@ -1727,19 +1934,37 @@ export class SnapshotUndoManager {
       return 0;
     });
 
+    const survivingDirToFileAncestors = finalPlannedOps
+      .filter(
+        (op): op is Extract<PlannedOp, { kind: "restore-file" }> =>
+          op.kind === "restore-file" && op.curIsDir,
+      )
+      .map((op) => resolve(op.target.path));
+    for (const entry of deferredMissingDirSkips) {
+      const resEntry = resolve(entry.path);
+      const coveredByRestoreFile = survivingDirToFileAncestors.some(
+        (anc) => anc === resEntry || isInside(resEntry, anc),
+      );
+      if (!coveredByRestoreFile) {
+        pushUniqueSkip(entry.path, entry.reason);
+      }
+    }
+
     const replacedAncestors = finalPlannedOps
       .filter(
-        (op): op is Extract<PlannedOp, { kind: "restore-file" | "prepare-dir" }> =>
+        (op): op is Extract<PlannedOp, { kind: "restore-file" | "prepare-dir" | "remove-file" }> =>
           (op.kind === "restore-file" && op.curIsDir) ||
-          (op.kind === "prepare-dir" && op.removeNonDir),
+          (op.kind === "prepare-dir" && op.removeNonDir) ||
+          op.kind === "remove-file",
       )
-      .map((op) => (op.kind === "restore-file" ? op.target.path : op.path));
+      .map((op) => resolve(op.kind === "restore-file" ? op.target.path : op.path));
     const effectivePreUndoPaths = preUndoPaths.filter((p) => {
       const resP = resolve(p);
       if (blockedChildPaths.has(resP)) return false;
-      if (
-        replacedAncestors.some((anc) => resP !== resolve(anc) && isInside(resP, anc))
-      ) {
+      if ([...blockedPaths].some((anc) => resP === anc || isInside(resP, anc))) {
+        return false;
+      }
+      if (replacedAncestors.some((anc) => resP !== anc && isInside(resP, anc))) {
         return false;
       }
       return true;

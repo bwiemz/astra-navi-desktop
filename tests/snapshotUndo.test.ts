@@ -1309,4 +1309,299 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(conflictUndo.conflicts?.length).toBeGreaterThan(0);
     expect(await readFile(conflictDir, "utf8")).toBe("USER EDITED FILE");
   });
+
+  it("handles nested dir<->file conflicts without ENOTDIR/EEXIST, deduplicates nested restore-dir-item, and suppresses redundant child missing->dir skips (F02)", async () => {
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+
+    // 1A. Nested dir -> file conflict (rm a/b/c.txt && rmdir a/b && rmdir a && touch a + external edit to a)
+    {
+      const ws = join(workspace, "case1a");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "NESTED SECRET\n", "utf8");
+
+      const cmd = "rm a/b/c.txt && rmdir a/b && rmdir a && touch a";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "nested-d2f-conflict-a",
+      });
+      await rm(abc, { force: true });
+      await rm(ab, { recursive: true, force: true });
+      await rm(a, { recursive: true, force: true });
+      await writeFile(a, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(a, "EXTERNAL USER DATA\n", "utf8");
+      const undoRes = await mgr.undo(rec.snapshotId);
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.conflicts?.some((c) => c.path.endsWith("/a") || c.path.endsWith("\\a"))).toBe(true);
+      expect(undoRes.restoredPaths).toEqual([]);
+      expect(await readFile(a, "utf8")).toBe("EXTERNAL USER DATA\n");
+    }
+
+    // 1B. Nested dir -> file conflict (rm -rf a/b && rmdir a && touch a + external edit to a)
+    {
+      const ws = join(workspace, "case1b");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "NESTED SECRET B\n", "utf8");
+
+      const cmd = "rm -rf a/b && rmdir a && touch a";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "nested-d2f-conflict-b",
+      });
+      await rm(ab, { recursive: true, force: true });
+      await rm(a, { recursive: true, force: true });
+      await writeFile(a, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(a, "EXTERNAL EDIT ON a\n", "utf8");
+      const undoRes = await mgr.undo(rec.snapshotId);
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.conflicts?.some((c) => c.path.endsWith("/a") || c.path.endsWith("\\a"))).toBe(true);
+      expect(undoRes.restoredPaths).toEqual([]);
+      expect(await readFile(a, "utf8")).toBe("EXTERNAL EDIT ON a\n");
+    }
+
+    // 2A. Intermediate subdirectory a/b replaced by regular file and externally modified (EEXIST guard)
+    {
+      const ws = join(workspace, "case2a");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "DEEP FILE\n", "utf8");
+
+      const cmd = "rm -rf a && mkdir a && touch a/b";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "intermediate-file-conflict-2a",
+      });
+      await rm(a, { recursive: true, force: true });
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(ab, "USER EDITED FILE b\n", "utf8");
+      const undoRes = await mgr.undo(rec.snapshotId);
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.conflicts?.some((c) => c.path.endsWith("/b") || c.path.endsWith("\\b"))).toBe(true);
+      expect(undoRes.restoredPaths).toEqual([]);
+      expect(await readFile(ab, "utf8")).toBe("USER EDITED FILE b\n");
+    }
+
+    // 2A-clean. Intermediate regular file a/b WITHOUT external edit restores cleanly without EISDIR/EEXIST
+    {
+      const ws = join(workspace, "case2a_clean");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "CLEAN DEEP FILE\n", "utf8");
+
+      const cmd = "rm -rf a && mkdir a && touch a/b";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "intermediate-file-clean-2a",
+      });
+      await rm(a, { recursive: true, force: true });
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(await readFile(abc, "utf8")).toBe("CLEAN DEEP FILE\n");
+      expect(u1.restoredPaths.filter((p) => p.endsWith("c.txt"))).toHaveLength(1);
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect((await stat(ab)).isFile()).toBe(true);
+      expect(await readFile(ab, "utf8")).toBe("");
+    }
+
+    // 2B. Post-action externally created intermediate regular file a/b (EEXIST guard)
+    {
+      const ws = join(workspace, "case2b");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "DEEP FILE B\n", "utf8");
+
+      const cmd = "rm -rf a && mkdir a";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "intermediate-file-conflict-2b",
+      });
+      await rm(a, { recursive: true, force: true });
+      await mkdir(a, { recursive: true });
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(ab, "USER FILE b\n", "utf8");
+      const undoRes = await mgr.undo(rec.snapshotId);
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.conflicts?.some((c) => c.path.endsWith("/b") || c.path.endsWith("\\b"))).toBe(true);
+      expect(undoRes.restoredPaths).toEqual([]);
+      expect(await readFile(ab, "utf8")).toBe("USER FILE b\n");
+    }
+
+    // 2C. Standalone restore-file target a/b/c.txt when intermediate parent a/b on disk is an unscheduled regular file
+    {
+      const ws = join(workspace, "case2c");
+      const ab = join(ws, "a", "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "STANDALONE FILE\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: [abc],
+        workspace: ws,
+        reason: "standalone-file-blocked-parent",
+      });
+      await rm(ab, { recursive: true, force: true });
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(ab, "UNTRACKED BLOCKING FILE\n", "utf8");
+      const undoRes = await mgr.undo(rec.snapshotId);
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.conflicts?.some((c) => c.path.endsWith("/b") || c.path.endsWith("\\b"))).toBe(true);
+      expect(undoRes.restoredPaths).toEqual([]);
+      expect(await readFile(ab, "utf8")).toBe("UNTRACKED BLOCKING FILE\n");
+    }
+
+    // 3. Clean nested dir -> file deduplicates restore-dir-item across nested directory targets (depth 3+)
+    {
+      const ws = join(workspace, "case3");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c");
+      const abcd = join(abc, "d.txt");
+      await mkdir(abc, { recursive: true });
+      await writeFile(abcd, "DEPTH3 CONTENT\n", "utf8");
+
+      const cmd = "rm a/b/c/d.txt && rmdir a/b/c && rmdir a/b && rmdir a && touch a";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "clean-nested-d2f-dedup",
+      });
+      await rm(a, { recursive: true, force: true });
+      await writeFile(a, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(u1.restoredPaths.filter((p) => p.endsWith("d.txt"))).toHaveLength(1);
+      expect(new Set(u1.restoredPaths).size).toBe(u1.restoredPaths.length);
+      expect(await readFile(abcd, "utf8")).toBe("DEPTH3 CONTENT\n");
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect((await stat(a)).isFile()).toBe(true);
+      expect(await readFile(a, "utf8")).toBe("");
+    }
+
+    // 4. Clean file -> nested dir suppresses redundant child missing->directory skippedPaths
+    {
+      const ws = join(workspace, "case4");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      await mkdir(ws, { recursive: true });
+      await writeFile(a, "ORIG FILE a\n", "utf8");
+
+      const cmd = "rm a && mkdir -p a/b && touch a/b/c.txt";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "clean-file-to-nested-dir",
+      });
+      await rm(a, { force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(u1.restoredPaths).toHaveLength(1);
+      expect((await stat(a)).isFile()).toBe(true);
+      expect(await readFile(a, "utf8")).toBe("ORIG FILE a\n");
+      expect(u1.preUndoSnapshotId).toBeTruthy();
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect(u2.skippedPaths).toEqual([]);
+      expect((await stat(abc)).isFile()).toBe(true);
+      expect(await readFile(abc, "utf8")).toBe("");
+    }
+
+    // 4-conflict. file -> nested dir with external file inside a/b/extra.txt STILL refuses removal
+    {
+      const ws = join(workspace, "case4_conflict");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abc = join(ab, "c.txt");
+      const extra = join(ab, "extra.txt");
+      await mkdir(ws, { recursive: true });
+      await writeFile(a, "ORIG FILE a\n", "utf8");
+
+      const cmd = "rm a && mkdir -p a/b && touch a/b/c.txt";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "file-to-nested-dir-conflict",
+      });
+      await rm(a, { force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abc, "", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(extra, "USER EXTRA\n", "utf8");
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(false);
+      expect(u1.conflicts?.some((c) => c.path.endsWith("extra.txt"))).toBe(true);
+      expect(await readFile(extra, "utf8")).toBe("USER EXTRA\n");
+      expect(await readFile(abc, "utf8")).toBe("");
+    }
+  });
 });
