@@ -8,6 +8,7 @@ import {
   type DesktopRunner,
 } from "./desktop.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 export interface SpatialCoordinates {
@@ -78,13 +79,7 @@ const MAX_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_MAX_TEXT_CHARS = 256;
 
 const DEFAULT_EXCLUDED_APPS = [
-  "keepassxc",
-  "1password",
-  "bitwarden",
-  "gnome-keyring",
-  "kwalletmanager",
-  "seahorse",
-  "pass",
+  ...new Set([...CANONICAL_PASSWORD_MANAGER_APPS, "kwalletmanager", "pass"]),
 ];
 
 const DEICTIC_RE =

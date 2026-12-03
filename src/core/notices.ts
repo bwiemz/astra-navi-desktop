@@ -61,15 +61,11 @@ const MAX_APP_CHARS = 60;
 /** A line from the monitor longer than this is not a notification anyone meant to be read. */
 const MAX_LINE_CHARS = 200_000;
 
+import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
+
 /** Programs whose notifications are never read, whatever the user's own list says. */
 export const NEVER_READ_BY_DEFAULT: readonly string[] = [
-  "keepassxc",
-  "bitwarden",
-  "1password",
-  "kwallet",
-  "gnome-keyring",
-  "polkit",
-  "authenticator",
+  ...CANONICAL_PASSWORD_MANAGER_APPS,
 ];
 
 /** The command that shows the calls, and nothing else that passes on the bus. */

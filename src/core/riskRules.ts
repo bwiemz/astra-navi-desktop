@@ -243,7 +243,8 @@ function normalizeForSensitiveMatch(candidate: string): string {
 }
 
 export function isSensitivePath(path: string): boolean {
-  const decoded = decodeFileUriInput(path);
+  const pctDecoded = safePercentDecode(path);
+  const decoded = decodeFileUriInput(pctDecoded);
   const check = (candidate: string): boolean => {
     const normalized = normalizeForSensitiveMatch(candidate);
     const patterns = hasWindowsPathSyntax(candidate)
@@ -252,10 +253,13 @@ export function isSensitivePath(path: string): boolean {
     return patterns.some((pattern) => pattern.test(normalized));
   };
   if (check(path)) return true;
-  if (decoded !== path) {
-    if (check(decoded)) return true;
-    const winStripped = decoded.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
-    if (winStripped !== decoded && check(winStripped)) return true;
+  if (pctDecoded !== path && check(pctDecoded)) return true;
+  if (decoded !== path && decoded !== pctDecoded && check(decoded)) return true;
+  for (const variant of [pctDecoded, decoded]) {
+    if (variant !== path) {
+      const winStripped = variant.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
+      if (winStripped !== variant && check(winStripped)) return true;
+    }
   }
   return false;
 }
@@ -388,7 +392,8 @@ export function globOverlapsStartupPersistence(
 
 /** As `isSensitivePath`, and also true inside her own data folders, wherever those are. */
 export function isPrivatePath(path: string, context: PolicyContext): boolean {
-  const decoded = decodeFileUriInput(path);
+  const pctDecoded = safePercentDecode(path);
+  const decoded = decodeFileUriInput(pctDecoded);
   const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
   let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
   if (process.platform !== "win32") {
@@ -396,6 +401,7 @@ export function isPrivatePath(path: string, context: PolicyContext): boolean {
   }
   if (
     isSensitivePath(path) ||
+    (pctDecoded !== path && isSensitivePath(pctDecoded)) ||
     (decoded !== path && isSensitivePath(decoded)) ||
     (slashNorm !== decoded && isSensitivePath(slashNorm)) ||
     (winStripped !== slashNorm && isSensitivePath(winStripped))

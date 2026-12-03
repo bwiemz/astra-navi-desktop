@@ -1,4 +1,5 @@
 import type { Mood } from "../shared/ipc.ts";
+import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
 import { computeRms } from "./voice/aec.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
@@ -594,8 +595,10 @@ const VISION_MODE_FPS: Record<VisionStreamMode, number> = {
   coaching: 4,
 };
 
-export const SENSITIVE_WINDOW_RE =
-  /\b(?:keepass(?:xc)?|1password|bitwarden|lastpass|private\s+browsing|incognito|inprivate|password|passkey)\b/i;
+export const SENSITIVE_WINDOW_RE = new RegExp(
+  `\\b(?:${CANONICAL_PASSWORD_MANAGER_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}|private\\s+browsing|private\\s+window|incognito|inprivate|password|passkey)\\b`,
+  "i",
+);
 
 /** Downsamples a grayscale frame into an `8x8` (or `cols x rows`) average luminance grid. */
 export function computeBlockGridLuma(

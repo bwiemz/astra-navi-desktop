@@ -3,6 +3,7 @@ import type { Config } from "./config.ts";
 import type { Machine } from "./fleet.ts";
 import { isRemoteSecret, isStatusCommand } from "./fleetRules.ts";
 import { forbidden, type OperateAction } from "./operateRules.ts";
+import { CANONICAL_PASSWORD_MANAGER_APPS } from "./privacyDefaults.ts";
 import { hasShellExpansion, isSensitivePath } from "./riskRules.ts";
 import { isReadOnlyCommand } from "./shell.ts";
 import type { CompiledSkill } from "./skillCompiler.ts";
@@ -78,7 +79,10 @@ export interface RuleAuditReport {
 
 const AUTOSTART_OR_SYSTEMD =
   /(^|\/)\.(?:config\/(?:autostart|systemd))(\/|$)|^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)|(^|\/)\.local\/share\/applications(\/|$)|(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)|(^|\/)Start Menu\/Programs\/Startup(\/|$)/i;
-const CRITICAL_APP_SKIP = /(keepass|1password|bitwarden|kwallet|polkit|pinentry|keyring)/i;
+const CRITICAL_APP_SKIP = new RegExp(
+  `(${CANONICAL_PASSWORD_MANAGER_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`,
+  "i",
+);
 const WINDOWS_TERMINALS =
   /(?:^|[\\/._-])(wt|windowsterminal|cmd|powershell|pwsh|conhost)(?:\.exe)?$/i;
 

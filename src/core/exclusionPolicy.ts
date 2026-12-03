@@ -13,6 +13,13 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
+import {
+  CANONICAL_BANKING_DOMAINS,
+  CANONICAL_PASSWORD_MANAGER_APPS,
+  CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
+  isBankingHostname,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { decodeFileUriInput, safePercentDecode } from "./riskRules.ts";
 
 export interface ExclusionRule {
@@ -20,6 +27,7 @@ export interface ExclusionRule {
   apps: string[];
   urls: string[];
   paths: string[];
+  titles?: string[];
   reason?: string;
   locked: boolean;
   createdAt: string;
@@ -30,6 +38,7 @@ export interface ExclusionRuleInput {
   apps?: readonly string[];
   urls?: readonly string[];
   paths?: readonly string[];
+  titles?: readonly string[];
   reason?: string;
 }
 
@@ -37,6 +46,7 @@ export interface ExclusionTarget {
   app?: string;
   url?: string;
   path?: string;
+  title?: string;
 }
 
 export interface ExclusionPolicyOptions {
@@ -106,25 +116,29 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
   },
   {
     id: "locked-default-password-managers",
-    apps: [
-      "1password",
-      "bitwarden",
-      "keepass",
-      "keepassxc",
-      "kwallet",
-      "seahorse",
-      "lastpass",
-      "dashlane",
-      "nordpass",
-      "protonpass",
-      "proton-pass",
-      "pinentry",
-      "ksshaskpass",
-      "polkit",
-    ],
+    apps: [...CANONICAL_PASSWORD_MANAGER_APPS],
     urls: [],
     paths: [],
     reason: "Password managers and system secret prompts are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-private-windows",
+    apps: [],
+    urls: [],
+    paths: [],
+    titles: [...CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS],
+    reason: "Private and incognito browser windows are permanently excluded.",
+    locked: true,
+    createdAt: "1970-01-01T00:00:00.000Z",
+  },
+  {
+    id: "locked-default-banking-sites",
+    apps: [],
+    urls: [...CANONICAL_BANKING_DOMAINS],
+    paths: [],
+    reason: "Banking and financial sites are permanently excluded.",
     locked: true,
     createdAt: "1970-01-01T00:00:00.000Z",
   },
@@ -461,6 +475,7 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
     apps: [...rule.apps],
     urls: [...rule.urls],
     paths: [...rule.paths],
+    ...(rule.titles && rule.titles.length > 0 ? { titles: [...rule.titles] } : {}),
     ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
     locked: rule.locked,
     createdAt: rule.createdAt,
@@ -478,7 +493,7 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
     t === "~" ||
     t.startsWith("~/") ||
     t.startsWith("~\\") ||
-    /^[a-zA-Z]:(?:[\\/]|~(?:[\\/]|$))/.test(t)
+    /^[a-zA-Z]:(?:[\\/]|~(?:[\\/]|$)|[^/\s:]*[\\/.])/.test(t)
   ) {
     return "path";
   }
@@ -1136,8 +1151,9 @@ export class ExclusionPolicy {
     if (process.platform !== "win32") {
       const decoded = decodeFileUrlInput(trimmed).trim().replace(/^\/([a-zA-Z]:[\\/])/, "$1");
       for (const item of [...candidates, decoded]) {
-        if (/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/.test(item)) {
-          candidates.add(item.replace(/^[A-Za-z]:(?=[\\/]|~(?:[\\/]|$))/, ""));
+        if (/^[A-Za-z]:/.test(item)) {
+          const stripped = item.replace(/^[A-Za-z]:/, "");
+          if (stripped) candidates.add(stripped);
         }
       }
     }
@@ -1326,6 +1342,10 @@ export class ExclusionPolicy {
       }
     }
 
+    for (const hostLower of hostCandidates) {
+      if (isBankingHostname(hostLower)) return true;
+    }
+
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pat of rule.urls) {
         const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
@@ -1356,9 +1376,24 @@ export class ExclusionPolicy {
     return false;
   }
 
-  /** Evaluates whether an app, URL, or file path is excluded by locked or user rules. */
+  private matchesTitle(title: string): boolean {
+    const clean = title.trim();
+    if (!clean) return false;
+    if (isPrivateWindowTitle(clean)) return true;
+    const lower = clean.toLowerCase();
+    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const pat of rule.titles ?? []) {
+        const lowerPat = pat.trim().toLowerCase();
+        if (lowerPat && lower.includes(lowerPat)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Evaluates whether an app, URL, window title, or file path is excluded by locked or user rules. */
   isExcluded(target: ExclusionTarget): boolean {
     if (target.app !== undefined && this.matchesApp(target.app)) return true;
+    if (target.title !== undefined && this.matchesTitle(target.title)) return true;
     if (target.path !== undefined && this.matchesPath(target.path)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url)) return true;
     return false;
@@ -1490,6 +1525,7 @@ export class ExclusionPolicy {
     if (
       this.isExcluded({
         app: episode.activeApp,
+        title: episode.context?.windowTitle,
         url: episode.context?.url,
         path: episode.context?.fileUri,
       })
