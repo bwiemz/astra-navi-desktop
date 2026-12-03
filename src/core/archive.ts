@@ -322,6 +322,20 @@ export class ConversationArchive {
           this.loaded = true;
           this.loadError = null;
           if (turns.length > this.limit) await this.rewrite();
+          if (encName !== basename(this.file)) {
+            try {
+              await createEncryptedPreMigrationBackup(
+                "conversations",
+                this.file,
+                this.encryptedStore,
+              );
+              await rm(this.file, { force: true });
+            } catch (cleanupError) {
+              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw cleanupError;
+              }
+            }
+          }
           return;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {

@@ -882,6 +882,16 @@ export class MemoryStore {
           this.rules = parsed.data.ownerRules ?? [];
           this.edges = parsed.data.edges ?? [];
           this.syncToStore();
+          if (encName !== basename(this.file)) {
+            try {
+              await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
+              await rm(this.file, { force: true });
+            } catch (cleanupError) {
+              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw cleanupError;
+              }
+            }
+          }
           this.loaded = true;
           this.loadError = null;
           return;
