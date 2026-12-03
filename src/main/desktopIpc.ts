@@ -27,6 +27,7 @@ import type {
 import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
 import { clampModelFraming } from "../shared/spatialStage.ts";
 import type { VoiceController } from "./voiceControl.ts";
+import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
 /**
  * What her own desktop window may ask of the main process. Only messages coming from
@@ -143,7 +144,8 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   });
   ipcMain.on("link:open", (event, url: unknown) => {
     if (!fromMainWindow(event)) return;
-    if (typeof url === "string" && /^https?:\/\//i.test(url)) void shell.openExternal(url);
+    const safeUrl = sanitizeExternalOpenUrl(url);
+    if (safeUrl) void shell.openExternal(safeUrl);
   });
   ipcMain.on("model:error", (event, message: unknown) => {
     if (!fromMainWindow(event)) return;

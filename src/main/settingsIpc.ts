@@ -58,6 +58,7 @@ import {
 } from "../core/supportBundle.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { checkGithubReleaseUpdate, type UpdateCheckResult } from "../core/updateCheck.ts";
+import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { wakeAliasWarnings } from "../core/wakeName.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import {
@@ -856,14 +857,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       autoHideMenuBar: true,
       backgroundColor: "#59c8f5",
       title: "Astra Navi Desktop settings",
-      webPreferences: {
+      webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        devTools: !app.isPackaged,
-      },
+        isPackaged: app.isPackaged,
+      }),
     });
     settingsWindow = window;
     window.removeMenu();
@@ -872,8 +869,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       if (settingsWindow === window) settingsWindow = null;
     });
     // The page is the app's own and goes nowhere else.
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    window.webContents.on("will-navigate", (event) => event.preventDefault());
+    attachNavigationGuards(window.webContents, { kind: "deny-all" });
     void window.loadURL(`${deps.appOrigin}/settings.html`);
   }
 

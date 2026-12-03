@@ -83,6 +83,11 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import {
+  attachNavigationGuards,
+  buildHardenedWebPreferences,
+  isWebContentsGuarded,
+} from "./windowSecurity.ts";
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
@@ -319,15 +324,11 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     alwaysOnTop: !solidDocked,
     show: false,
     title: WINDOW_TITLE,
-    webPreferences: {
+    webPreferences: buildHardenedWebPreferences({
       preload: join(import.meta.dirname, "../preload/index.cjs"),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      devTools: !app.isPackaged,
+      isPackaged: app.isPackaged,
       backgroundThrottling: false,
-    },
+    }),
   });
   mainWindow = window;
   if (!solidDocked) {
@@ -359,9 +360,10 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
-  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event, url) => {
-    if (!url.startsWith(`${APP_ORIGIN}/`)) event.preventDefault();
+  attachNavigationGuards(window.webContents, {
+    kind: "app-origin",
+    appOrigin: APP_ORIGIN,
+    allowedPathnames: ["/", "/index.html"],
   });
   void window.loadURL(`${APP_ORIGIN}/index.html`);
   return window;
@@ -967,6 +969,17 @@ async function main(): Promise<void> {
     event.preventDefault();
     cleanedUp = true;
     void shutDown().finally(() => app.quit());
+  });
+
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-attach-webview", (ev) => ev.preventDefault());
+    contents.on("will-navigate", (ev) => {
+      if (!isWebContentsGuarded(contents)) ev.preventDefault();
+    });
+    contents.on("will-redirect", (ev) => {
+      if (!isWebContentsGuarded(contents)) ev.preventDefault();
+    });
   });
 
   await app.whenReady();

@@ -23,7 +23,15 @@ import {
 import { buildPairingUri, encodeQrMatrix } from "../src/core/qrCode.ts";
 import { StartupGuard } from "../src/core/safeMode.ts";
 import { resolveLocalSecretBackend } from "../src/core/secrets.ts";
-import { checkGithubReleaseUpdate } from "../src/core/updateCheck.ts";
+import {
+  checkGithubReleaseUpdate,
+  compareSemver,
+  parseSha256Sums,
+  sanitizePinnedAssetUrl,
+  signUpdateManifest,
+  verifySignedUpdateManifest,
+  verifyUpdateArtifactBytes,
+} from "../src/core/updateCheck.ts";
 import { detectDistributionChannel } from "../src/shared/edition.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -478,5 +486,155 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
     ]) {
       expect(gitignore).toContain(rule);
     }
+  });
+
+  it("enforces prerelease SemVer precedence, downgrade blocking, origin/asset checks, and SHA-256 + Ed25519 manifest integrity (F07)", async () => {
+    expect(compareSemver("1.0.0", "1.0.0-rc.1")).toBeGreaterThan(0);
+    expect(compareSemver("1.0.0-rc.2", "1.0.0-rc.1")).toBeGreaterThan(0);
+    expect(compareSemver("1.0.0-rc.1", "1.0.0")).toBeLessThan(0);
+
+    // 1.0.0-rc.1 -> 1.0.0 GA upgrade detected
+    const gaFromRc = await checkGithubReleaseUpdate({
+      currentVersion: "1.0.0-rc.1",
+      env: {},
+      exists: () => false,
+      fetchImpl: vi.fn(async () => {
+        const res = new Response(
+          JSON.stringify({
+            tag_name: "v1.0.0",
+            html_url: "https://github.com/bwiemz/astra-navi-desktop/releases/tag/v1.0.0",
+            assets: [
+              {
+                name: "astra-navi-1.0.0.AppImage",
+                browser_download_url:
+                  "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0/astra-navi-1.0.0.AppImage",
+                digest: `sha256:${"a".repeat(64)}`,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+        Object.defineProperty(res, "url", {
+          value: "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest",
+        });
+        return res;
+      }) as unknown as typeof fetch,
+    });
+    expect(gaFromRc.status).toBe("update-available");
+    expect(gaFromRc.latestVersion).toBe("1.0.0");
+
+    // Downgrade feed rejected (fail closed)
+    const downgrade = await checkGithubReleaseUpdate({
+      currentVersion: "1.0.0",
+      env: {},
+      exists: () => false,
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(JSON.stringify({ tag_name: "v0.9.0" }), { status: 200 }),
+      ) as unknown as typeof fetch,
+    });
+    expect(downgrade.status).toBe("error");
+    expect(downgrade.reason).toMatch(/downgrade/i);
+
+    // Spoofed response.url on same API prefix rejected
+    const spoofedPath = await checkGithubReleaseUpdate({
+      currentVersion: "1.0.0-rc.1",
+      env: {},
+      exists: () => false,
+      fetchImpl: vi.fn(async () => {
+        const res = new Response(JSON.stringify({ tag_name: "v2.0.0" }), { status: 200 });
+        Object.defineProperty(res, "url", {
+          value: "https://api.github.com/repos/bwiemz/astra-navi-desktop/evil",
+        });
+        return res;
+      }) as unknown as typeof fetch,
+    });
+    expect(spoofedPath.status).toBe("error");
+    expect(spoofedPath.reason).toMatch(/unexpected update response/i);
+
+    // Untrusted asset download URL rejected
+    const badAssetUrl = await checkGithubReleaseUpdate({
+      currentVersion: "1.0.0-rc.1",
+      env: {},
+      exists: () => false,
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              tag_name: "v1.0.0",
+              assets: [
+                {
+                  name: "evil.exe",
+                  browser_download_url: "https://evil.example/evil.exe",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      ) as unknown as typeof fetch,
+    });
+    expect(badAssetUrl.status).toBe("error");
+    expect(badAssetUrl.reason).toMatch(/untrusted release asset/i);
+
+    expect(sanitizePinnedAssetUrl("https://evil.example/a.exe")).toBeNull();
+    expect(
+      sanitizePinnedAssetUrl(
+        "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0/app.AppImage",
+      ),
+    ).toBe("https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0/app.AppImage");
+
+    // SHA256SUMS + Ed25519 manifest + artifact bytes verification
+    const payload = Buffer.from("authentic-installer-bytes", "utf8");
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const sums = parseSha256Sums(`${digest}  astra-navi-1.0.0.AppImage\n`);
+    expect(sums.get("astra-navi-1.0.0.AppImage")).toBe(digest);
+    expect(() => parseSha256Sums(`${digest}  ../escape.AppImage\n`)).toThrow(/Unsafe filename/);
+
+    expect(verifyUpdateArtifactBytes(payload, digest).ok).toBe(true);
+    expect(verifyUpdateArtifactBytes(Buffer.from("tampered"), digest).ok).toBe(false);
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const unsigned = {
+      version: "1.0.0",
+      tag: "v1.0.0",
+      releaseUrl: "https://github.com/bwiemz/astra-navi-desktop/releases/tag/v1.0.0",
+      assets: [
+        {
+          name: "astra-navi-1.0.0.AppImage",
+          url: "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0/astra-navi-1.0.0.AppImage",
+          sha256: digest,
+        },
+      ],
+      issuedAt: "2026-12-01T00:00:00.000Z",
+    };
+    const sig = signUpdateManifest(unsigned, privPem);
+    const signed = { ...unsigned, signature: sig };
+
+    const verified = verifySignedUpdateManifest(signed, {
+      currentVersion: "1.0.0-rc.1",
+      trustedPublicKeysPem: [pubPem],
+    });
+    expect(verified.ok).toBe(true);
+    if (verified.ok) expect(verified.updateAvailable).toBe(true);
+
+    // Tampered manifest fails closed
+    const tampered = { ...signed, version: "9.9.9" };
+    expect(
+      verifySignedUpdateManifest(tampered, {
+        currentVersion: "1.0.0-rc.1",
+        trustedPublicKeysPem: [pubPem],
+      }).ok,
+    ).toBe(false);
+
+    // Downgrade manifest fails closed even with valid signature
+    expect(
+      verifySignedUpdateManifest(signed, {
+        currentVersion: "1.1.0",
+        trustedPublicKeysPem: [pubPem],
+      }).ok,
+    ).toBe(false);
   });
 });

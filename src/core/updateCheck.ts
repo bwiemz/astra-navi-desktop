@@ -1,3 +1,4 @@
+import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   detectDistributionChannel,
@@ -9,24 +10,57 @@ export type { UpdateCheckResult };
 
 const GITHUB_RELEASES_API =
   "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest";
-const PINNED_API_PREFIX = "https://api.github.com/repos/bwiemz/astra-navi-desktop/";
+const PINNED_API_HOST = "api.github.com";
+const PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest";
 export const PINNED_RELEASES_BASE =
   "https://github.com/bwiemz/astra-navi-desktop/releases";
+const PINNED_DOWNLOAD_PREFIX = "/bwiemz/astra-navi-desktop/releases/download/";
 const MAX_RELEASE_RESPONSE_BYTES = 256 * 1024;
+const SEMVER_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+export interface SignedUpdateAsset {
+  name: string;
+  url: string;
+  sha256: string;
+  sizeBytes?: number;
+}
+
+export interface SignedUpdateManifest {
+  version: string;
+  tag: string;
+  releaseUrl: string;
+  assets: SignedUpdateAsset[];
+  issuedAt: string;
+  signature: string;
+}
 
 export function sanitizePinnedReleaseUrl(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim()) return PINNED_RELEASES_BASE;
+  const trimmed = raw.trim();
+  if (trimmed.includes("\\") || /%2e/i.test(trimmed)) return PINNED_RELEASES_BASE;
   let parsed: URL;
   try {
-    parsed = new URL(raw.trim());
+    parsed = new URL(trimmed);
   } catch {
     return PINNED_RELEASES_BASE;
   }
   if (
     parsed.protocol !== "https:" ||
     parsed.hostname.toLowerCase() !== "github.com" ||
+    parsed.port !== "" ||
     parsed.username ||
     parsed.password ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
     parsed.pathname.includes("..")
   ) {
     return PINNED_RELEASES_BASE;
@@ -40,22 +74,284 @@ export function sanitizePinnedReleaseUrl(raw: unknown): string {
   return parsed.toString();
 }
 
-export function parseSemver(version: string): [number, number, number] | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+export function sanitizePinnedAssetUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  if (trimmed.includes("\\") || /%2e/i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname.toLowerCase() !== "github.com" ||
+    parsed.port !== "" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname.includes("..") ||
+    !parsed.pathname.startsWith(PINNED_DOWNLOAD_PREFIX)
+  ) {
+    return null;
+  }
+  const rest = parsed.pathname.slice(PINNED_DOWNLOAD_PREFIX.length);
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  return parsed.toString();
 }
 
-/** Returns >0 if `a > b`, <0 if `a < b`, 0 if equal. */
+function isPinnedApiResponseUrl(rawUrl: string): boolean {
+  if (!rawUrl) return true; // Synthetic `new Response(...)` in tests has empty url
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "https:" &&
+    parsed.hostname.toLowerCase() === PINNED_API_HOST &&
+    parsed.port === "" &&
+    !parsed.username &&
+    !parsed.password &&
+    parsed.pathname === PINNED_API_PATH
+  );
+}
+
+export function parseSemverFull(version: string): ParsedSemver | null {
+  const match = SEMVER_RE.exec(version.trim());
+  if (!match) return null;
+  const prerelease = match[4] ? match[4].split(".") : [];
+  for (const id of prerelease) {
+    if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) {
+      return null; // SemVer 2.0.0 forbids leading zeroes on numeric prerelease identifiers
+    }
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease,
+  };
+}
+
+export function parseSemver(version: string): [number, number, number] | null {
+  const parsed = parseSemverFull(version);
+  if (!parsed) return null;
+  return [parsed.major, parsed.minor, parsed.patch];
+}
+
+/** SemVer 2.0.0 comparison (prerelease-aware). Returns >0 if `a > b`, <0 if `a < b`, 0 if equal. */
 export function compareSemver(a: string, b: string): number {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
+  const pa = parseSemverFull(a);
+  const pb = parseSemverFull(b);
   if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
+  const coreDiff =
+    pa.major - pb.major || pa.minor - pb.minor || pa.patch - pb.patch;
+  if (coreDiff !== 0) return coreDiff;
+
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
   }
   return 0;
+}
+
+export function parseSha256Sums(content: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const lines = content.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx]?.trim() ?? "";
+    if (!rawLine) continue;
+    const match = /^([0-9a-fA-F]{64})\s+\*?(\S+)$/.exec(rawLine);
+    if (!match) {
+      throw new Error(`Malformed SHA256SUMS line ${idx + 1}.`);
+    }
+    const digest = match[1]?.toLowerCase() ?? "";
+    const fileName = match[2] ?? "";
+    if (!fileName || fileName.includes("/") || fileName.includes("\\") || fileName.includes("..")) {
+      throw new Error(`Unsafe filename "${fileName}" in SHA256SUMS line ${idx + 1}.`);
+    }
+    if (map.has(fileName)) {
+      throw new Error(`Duplicate SHA256SUMS entry for "${fileName}".`);
+    }
+    map.set(fileName, digest);
+  }
+  return map;
+}
+
+export function verifyUpdateArtifactBytes(
+  bytes: Uint8Array,
+  expectedSha256Hex: string,
+): { ok: boolean; actualSha256: string; reason?: string } {
+  const actualBuf = createHash("sha256").update(bytes).digest();
+  const actualSha256 = actualBuf.toString("hex");
+  const normalized = expectedSha256Hex.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(normalized)) {
+    return {
+      ok: false,
+      actualSha256,
+      reason: "Expected SHA-256 digest is missing or malformed.",
+    };
+  }
+  const expectedBuf = Buffer.from(normalized, "hex");
+  if (!timingSafeEqual(actualBuf, expectedBuf)) {
+    return {
+      ok: false,
+      actualSha256,
+      reason: `SHA-256 mismatch (expected ${normalized}, got ${actualSha256}).`,
+    };
+  }
+  return { ok: true, actualSha256 };
+}
+
+function canonicalSortValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalSortValue);
+  if (val && typeof val === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(val as Record<string, unknown>).sort()) {
+      const v = (val as Record<string, unknown>)[key];
+      if (v !== undefined) sorted[key] = canonicalSortValue(v);
+    }
+    return sorted;
+  }
+  return val;
+}
+
+function unsignedUpdateManifestBytes(manifest: Omit<SignedUpdateManifest, "signature">): Buffer {
+  return Buffer.from(JSON.stringify(canonicalSortValue(manifest)), "utf8");
+}
+
+export function signUpdateManifest(
+  manifest: Omit<SignedUpdateManifest, "signature">,
+  privateKeyPem: string,
+): string {
+  return sign(null, unsignedUpdateManifestBytes(manifest), privateKeyPem).toString("base64");
+}
+
+export function verifySignedUpdateManifest(
+  rawManifest: unknown,
+  options: {
+    currentVersion: string;
+    trustedPublicKeysPem: readonly string[];
+  },
+):
+  | { ok: true; manifest: SignedUpdateManifest; updateAvailable: boolean }
+  | { ok: false; reason: string } {
+  if (!parseSemverFull(options.currentVersion)) {
+    return { ok: false, reason: "Current application version is not valid SemVer." };
+  }
+  if (!Array.isArray(options.trustedPublicKeysPem) || options.trustedPublicKeysPem.length === 0) {
+    return { ok: false, reason: "No trusted update signing public keys are configured." };
+  }
+  if (!rawManifest || typeof rawManifest !== "object") {
+    return { ok: false, reason: "Update manifest is missing or malformed." };
+  }
+  const rec = rawManifest as Record<string, unknown>;
+  const version = typeof rec["version"] === "string" ? rec["version"].trim() : "";
+  const tag = typeof rec["tag"] === "string" ? rec["tag"].trim() : "";
+  const releaseUrlRaw = typeof rec["releaseUrl"] === "string" ? rec["releaseUrl"].trim() : "";
+  const issuedAt = typeof rec["issuedAt"] === "string" ? rec["issuedAt"].trim() : "";
+  const signature = typeof rec["signature"] === "string" ? rec["signature"].trim() : "";
+  const rawAssets = rec["assets"];
+
+  if (!parseSemverFull(version) || !tag || !issuedAt || !signature) {
+    return { ok: false, reason: "Update manifest is missing required metadata or signature." };
+  }
+  if (compareSemver(version, options.currentVersion) < 0) {
+    return {
+      ok: false,
+      reason: `Refused signed manifest downgrade from v${options.currentVersion} to v${version}.`,
+    };
+  }
+  const pinnedReleaseUrl = sanitizePinnedReleaseUrl(releaseUrlRaw);
+  if (releaseUrlRaw !== pinnedReleaseUrl) {
+    return { ok: false, reason: "Update manifest releaseUrl is not a pinned official release URL." };
+  }
+  if (!Array.isArray(rawAssets) || rawAssets.length === 0) {
+    return { ok: false, reason: "Update manifest contains no release assets." };
+  }
+  const assets: SignedUpdateAsset[] = [];
+  for (const item of rawAssets) {
+    if (!item || typeof item !== "object") {
+      return { ok: false, reason: "Update manifest contains a malformed asset entry." };
+    }
+    const a = item as Record<string, unknown>;
+    const name = typeof a["name"] === "string" ? a["name"].trim() : "";
+    const url = sanitizePinnedAssetUrl(a["url"]);
+    const sha256 = typeof a["sha256"] === "string" ? a["sha256"].trim().toLowerCase() : "";
+    const sizeBytes = typeof a["sizeBytes"] === "number" ? a["sizeBytes"] : undefined;
+    if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) {
+      return { ok: false, reason: "Update manifest asset has an invalid filename." };
+    }
+    if (!url) {
+      return { ok: false, reason: `Update manifest asset "${name}" has an untrusted download URL.` };
+    }
+    if (!SHA256_HEX_RE.test(sha256)) {
+      return { ok: false, reason: `Update manifest asset "${name}" is missing a valid SHA-256 digest.` };
+    }
+    assets.push({
+      name,
+      url,
+      sha256,
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    });
+  }
+
+  let sigBytes: Buffer;
+  try {
+    sigBytes = Buffer.from(signature, "base64");
+  } catch {
+    return { ok: false, reason: "Update manifest signature is not valid base64." };
+  }
+  const unsigned: Omit<SignedUpdateManifest, "signature"> = {
+    version,
+    tag,
+    releaseUrl: pinnedReleaseUrl,
+    assets,
+    issuedAt,
+  };
+  const payload = unsignedUpdateManifestBytes(unsigned);
+  let verified = false;
+  for (const keyPem of options.trustedPublicKeysPem) {
+    try {
+      if (verify(null, payload, keyPem, sigBytes)) {
+        verified = true;
+        break;
+      }
+    } catch {
+      // Try next configured public key.
+    }
+  }
+  if (!verified) {
+    return { ok: false, reason: "Update manifest Ed25519 signature verification failed." };
+  }
+
+  return {
+    ok: true,
+    manifest: { ...unsigned, signature },
+    updateAvailable: compareSemver(version, options.currentVersion) > 0,
+  };
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -134,7 +430,7 @@ export async function checkGithubReleaseUpdate(options: {
       },
       signal: controller.signal,
     });
-    if (response.url && !response.url.startsWith(PINNED_API_PREFIX)) {
+    if (response.url && !isPinnedApiResponseUrl(response.url)) {
       return {
         status: "error",
         channel,
@@ -156,6 +452,7 @@ export async function checkGithubReleaseUpdate(options: {
       html_url?: unknown;
       draft?: unknown;
       prerelease?: unknown;
+      assets?: unknown;
     };
     if (data.draft === true || data.prerelease === true) {
       return {
@@ -167,10 +464,54 @@ export async function checkGithubReleaseUpdate(options: {
         reason: "Ignored draft or pre-release tag from GitHub Releases feed.",
       };
     }
+    if (data.assets !== undefined) {
+      if (!Array.isArray(data.assets)) {
+        return {
+          status: "error",
+          channel,
+          currentVersion: options.currentVersion,
+          reason: "Malformed release assets metadata in GitHub Releases response.",
+        };
+      }
+      for (const asset of data.assets) {
+        if (!asset || typeof asset !== "object") {
+          return {
+            status: "error",
+            channel,
+            currentVersion: options.currentVersion,
+            reason: "Malformed release asset entry in GitHub Releases response.",
+          };
+        }
+        const assetRec = asset as Record<string, unknown>;
+        if (assetRec["browser_download_url"] !== undefined) {
+          if (!sanitizePinnedAssetUrl(assetRec["browser_download_url"])) {
+            return {
+              status: "error",
+              channel,
+              currentVersion: options.currentVersion,
+              reason: "Refused untrusted release asset download URL.",
+            };
+          }
+        }
+        if (assetRec["digest"] !== undefined && assetRec["digest"] !== null) {
+          if (
+            typeof assetRec["digest"] !== "string" ||
+            !/^sha256:[0-9a-f]{64}$/i.test(assetRec["digest"].trim())
+          ) {
+            return {
+              status: "error",
+              channel,
+              currentVersion: options.currentVersion,
+              reason: "Malformed release asset SHA-256 digest.",
+            };
+          }
+        }
+      }
+    }
     const tag = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
     const latestVersion = tag.replace(/^v/i, "");
     const releaseUrl = sanitizePinnedReleaseUrl(data.html_url);
-    if (!parseSemver(latestVersion)) {
+    if (!parseSemverFull(latestVersion)) {
       return {
         status: "error",
         channel,
@@ -178,7 +519,24 @@ export async function checkGithubReleaseUpdate(options: {
         reason: "Could not parse latest release version from GitHub response.",
       };
     }
-    if (compareSemver(latestVersion, options.currentVersion) > 0) {
+    if (!parseSemverFull(options.currentVersion)) {
+      return {
+        status: "error",
+        channel,
+        currentVersion: options.currentVersion,
+        reason: "Current application version is not valid SemVer.",
+      };
+    }
+    const cmp = compareSemver(latestVersion, options.currentVersion);
+    if (cmp < 0) {
+      return {
+        status: "error",
+        channel,
+        currentVersion: options.currentVersion,
+        reason: `Refused update metadata offering older version v${latestVersion} (downgrade from v${options.currentVersion} blocked).`,
+      };
+    }
+    if (cmp > 0) {
       return {
         status: "update-available",
         channel,
