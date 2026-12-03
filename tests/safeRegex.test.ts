@@ -57,6 +57,12 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       "(?i:a|A)+$",
       "(?i:(a|A))+$",
       "(?i:[a-z]|[A-Z])+$",
+      "(?i:\\u00e9|\\u00c9)+$",
+      "(?i:\\u03b1|\\u0391)+$",
+      "(?i:\\u0430|\\u0410)+$",
+      "(?i:[\\u00e8-\\u00ea]|\\u00c9)+$",
+      "(?i:[^\\u00e9]|\\u00e8)+$",
+      "(?i:[^\\u00e9]|[^\\u00c9])+$",
     ];
 
     for (const pattern of bypassVectors) {
@@ -108,6 +114,22 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       "\\s*[A-Za-z0-9_]*\\s*=",
       "a+(b|a)a+=",
       "(?s:.*)a.*=",
+      ".{0,10000}.{0,10000}.{0,10000}=",
+      ".{1,10000}.{1,10000}.{1,10000}=",
+      "a{0,10000}a{0,10000}a{0,10000}=",
+      "a{1,10000}a{1,10000}a{1,10000}=",
+      ".*.{0,10000}=",
+      ".*.{1,10000}=",
+      "\\w{1,10000}a\\w{1,10000}=",
+      "(?:a|b){1,10000}(?:a|b){1,10000}(?:a|b){1,10000}=",
+      "a{0,100}a{0,100}a{0,100}a{0,100}=",
+      ".{0,50}.{0,50}.{0,50}=",
+      ".*.{0,50}=",
+      "\\w{1,50}a\\w{1,50}=",
+      "(?:a|b){1,50}(?:a|b){1,50}(?:a|b){1,50}=",
+      "a{0,30}a{0,30}a{0,30}a{0,30}=",
+      "a{257}",
+      "a{0,65}",
     ];
 
     for (const pattern of polynomialVectors) {
@@ -185,6 +207,21 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
         sample: `${"foooo"}-${"quxxx"}`,
         expected: true,
       },
+      {
+        pattern: "\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}",
+        sample: "192.168.1",
+        expected: true,
+      },
+      {
+        pattern: "(?i:a|b)+$",
+        sample: "aBbAa",
+        expected: true,
+      },
+      {
+        pattern: "(?i:[^\\u00e9]|\\u00c9)+$",
+        sample: `${"a".repeat(10000)}\u00e9\u00c9`,
+        expected: true,
+      },
     ];
 
     for (const { pattern, sample, expected } of validPatterns) {
@@ -195,7 +232,7 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     }
   });
 
-  it("rejects [^](a+)+$, ((a|a))+$, and .*a.*a.*= across all 5 F17e entry points in < 50ms", async () => {
+  it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, and non-ASCII (?i:...) across all 5 F17e entry points in < 50ms", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");
     const wsDir = join(dir, "ws");
@@ -203,7 +240,13 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     await mkdir(wsDir, { recursive: true });
     await writeFile(join(wsDir, "payload.txt"), "x" + "a".repeat(30) + "!\n", "utf8");
 
-    const vectors = ["[^](a+)+$", "((a|a))+$", ".*a.*a.*="];
+    const vectors = [
+      "[^](a+)+$",
+      "((a|a))+$",
+      ".*a.*a.*=",
+      ".{0,10000}.{0,10000}.{0,10000}=",
+      "(?i:\\u00e9|\\u00c9)+$",
+    ];
     const rec = new WorkflowRecorder({ dataDir });
     await rec.startRecording({ name: "Base Flow", requiredCapabilities: ["fs.read"] });
     await rec.recordStep({

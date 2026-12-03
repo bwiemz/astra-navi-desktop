@@ -2,6 +2,8 @@ export const MAX_SAFE_REGEX_LENGTH = 240;
 export const MAX_SAFE_REGEX_GROUP_DEPTH = 4;
 export const MAX_SAFE_REGEX_QUANTIFIERS = 12;
 export const MAX_SAFE_REGEX_UNBOUNDED_PER_BRANCH = 3;
+export const MAX_SAFE_REGEX_FIXED_REPEAT = 256;
+export const MAX_SAFE_REGEX_VARIABLE_REPEAT = 64;
 
 type CharInterval = readonly [number, number];
 
@@ -113,18 +115,95 @@ function intervalsEqual(a: readonly CharInterval[], b: readonly CharInterval[]):
   return true;
 }
 
-function expandAsciiCaseInsensitive(intervals: readonly CharInterval[]): CharInterval[] {
+interface CaseFoldEntry {
+  code: number;
+  intervals: CharInterval[];
+}
+
+interface CaseFoldTable {
+  byCode: Map<number, CharInterval[]>;
+  entries: CaseFoldEntry[];
+}
+
+let cachedCaseFoldTable: CaseFoldTable | null = null;
+
+function canonicalizeNonUnicode(code: number): number {
+  const upper = String.fromCharCode(code).toUpperCase();
+  if (upper.length !== 1) return code;
+  const cu = upper.charCodeAt(0);
+  if (code >= 128 && cu < 128) return code;
+  return cu;
+}
+
+function getCaseFoldTable(): CaseFoldTable {
+  if (cachedCaseFoldTable) return cachedCaseFoldTable;
+  const groups = new Map<number, number[]>();
+  for (let code = 0; code <= 0xffff; code += 1) {
+    const canon = canonicalizeNonUnicode(code);
+    let bucket = groups.get(canon);
+    if (!bucket) {
+      bucket = [code];
+      groups.set(canon, bucket);
+    } else {
+      bucket.push(code);
+    }
+  }
+  const byCode = new Map<number, CharInterval[]>();
+  for (const bucket of groups.values()) {
+    if (bucket.length <= 1) continue;
+    const intervals = normalizeIntervals(bucket.map((c): CharInterval => [c, c]));
+    for (const c of bucket) {
+      byCode.set(c, intervals);
+    }
+  }
+  const entries: CaseFoldEntry[] = [];
+  const sortedCodes = Array.from(byCode.keys()).sort((a, b) => a - b);
+  for (const code of sortedCodes) {
+    const intervals = byCode.get(code);
+    if (intervals) {
+      entries.push({ code, intervals });
+    }
+  }
+  cachedCaseFoldTable = { byCode, entries };
+  return cachedCaseFoldTable;
+}
+
+function lowerBoundCaseFold(entries: readonly CaseFoldEntry[], target: number): number {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const entry = entries[mid];
+    if (entry && entry.code < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function expandCaseInsensitive(intervals: readonly CharInterval[]): CharInterval[] {
+  if (intervals.length === 0) return [];
+  if (intervals.length === 1 && intervals[0]?.[0] === 0 && intervals[0]?.[1] === 0xffff) {
+    return ALL_INTERVALS;
+  }
+  const { byCode, entries } = getCaseFoldTable();
   const extra: CharInterval[] = [...intervals];
   for (const [lo, hi] of intervals) {
-    const upperLo = Math.max(lo, 65);
-    const upperHi = Math.min(hi, 90);
-    if (upperLo <= upperHi) {
-      extra.push([upperLo + 32, upperHi + 32]);
-    }
-    const lowerLo = Math.max(lo, 97);
-    const lowerHi = Math.min(hi, 122);
-    if (lowerLo <= lowerHi) {
-      extra.push([lowerLo - 32, lowerHi - 32]);
+    if (hi - lo <= 64) {
+      for (let c = lo; c <= hi; c += 1) {
+        const equiv = byCode.get(c);
+        if (equiv) {
+          extra.push(...equiv);
+        }
+      }
+    } else {
+      for (let idx = lowerBoundCaseFold(entries, lo); idx < entries.length; idx += 1) {
+        const entry = entries[idx];
+        if (!entry || entry.code > hi) break;
+        extra.push(...entry.intervals);
+      }
     }
   }
   return normalizeIntervals(extra);
@@ -190,7 +269,7 @@ function parseHexEscapeCode(
 
 function makeLiteralIntervals(code: number, flags: ParserFlags): CharInterval[] {
   const base: CharInterval[] = [[code, code]];
-  return flags.caseInsensitive ? expandAsciiCaseInsensitive(base) : base;
+  return flags.caseInsensitive ? expandCaseInsensitive(base) : base;
 }
 
 function readEscape(
@@ -335,7 +414,7 @@ function readCharClass(
     if (pattern[i] === "]") {
       let intervals = normalizeIntervals(raw);
       if (flags.caseInsensitive) {
-        intervals = expandAsciiCaseInsensitive(intervals);
+        intervals = expandCaseInsensitive(intervals);
       }
       if (negated) {
         intervals = invertIntervals(intervals);
@@ -373,6 +452,7 @@ function readCharClass(
 function readQuantifier(
   pattern: string,
   pos: number,
+  label: string,
 ): { q: RegexQuantifier; next: number } | null {
   const ch = pattern[pos];
   let q: RegexQuantifier | null = null;
@@ -392,6 +472,18 @@ function readQuantifier(
       const min = Number.parseInt(m[1] ?? "0", 10);
       const max =
         m[2] === undefined ? min : m[2] === "" ? Infinity : Number.parseInt(m[2], 10);
+      if (max !== Infinity) {
+        if (min === max && max > MAX_SAFE_REGEX_FIXED_REPEAT) {
+          throw new Error(
+            `Unsafe regular expression in ${label}: fixed repetition count {${min}} exceeds maximum of ${MAX_SAFE_REGEX_FIXED_REPEAT}.`,
+          );
+        }
+        if (min !== max && max > MAX_SAFE_REGEX_VARIABLE_REPEAT) {
+          throw new Error(
+            `Unsafe regular expression in ${label}: variable repetition range {${min},${max}} exceeds maximum of ${MAX_SAFE_REGEX_VARIABLE_REPEAT}.`,
+          );
+        }
+      }
       q = { min, max };
       next = pos + m[0].length;
     }
@@ -511,7 +603,7 @@ function parseGroupBranches(
       };
     }
 
-    const qRes = readQuantifier(pattern, pos);
+    const qRes = readQuantifier(pattern, pos, label);
     if (qRes) {
       if (atom.kind === "anchor" && (qRes.q.min !== 1 || qRes.q.max !== 1)) {
         throw new Error(
@@ -687,8 +779,10 @@ function analyzeSequence(
       continue;
     }
 
+    const isVariableRepeat = atom.max === Infinity || (atom.max > 1 && atom.min !== atom.max);
+
     if (atom.kind === "charset") {
-      if (atom.max === Infinity) {
+      if (isVariableRepeat) {
         if (activeUnbounded.some((u) => intervalsOverlap(u, atom.intervals))) {
           throw new Error(
             `Unsafe regular expression in ${label}: overlapping unbounded quantifiers are not allowed.`,
@@ -711,7 +805,7 @@ function analyzeSequence(
     }
 
     // atom.kind === "group"
-    if (atom.max === Infinity) {
+    if (isVariableRepeat) {
       const groupChars = collectGroupCharIntervals(atom.branches);
       if (activeUnbounded.some((u) => intervalsOverlap(u, groupChars))) {
         throw new Error(
@@ -729,7 +823,7 @@ function analyzeSequence(
       }
       addUniqueIntervalSet(activeUnbounded, groupChars);
     } else if (atom.max > 1) {
-      // groupHasInnerQuantifier guarantees 0 inner quantifiers here
+      // fixed repeat (min === max > 1); groupHasInnerQuantifier guarantees 0 inner quantifiers here
       if (atom.min >= 1) {
         activeUnbounded = filterActiveThroughGroupOnce(atom.branches, activeUnbounded, label);
       }
