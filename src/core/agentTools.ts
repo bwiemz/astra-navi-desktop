@@ -809,6 +809,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 await addSafeCandidate(cand.path, cand.includeIfMissing);
               }
               if (candidatePaths.length > 0) {
+                let snapFailed = false;
                 const snap = await host
                   .snapshotBeforeChange({
                     tool: TOOLS.runCommand,
@@ -817,11 +818,18 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                     workspace: policy.workspace,
                     reason: input.why || "run_command",
                   })
-                  .catch(() => null);
+                  .catch(() => {
+                    snapFailed = true;
+                    return null;
+                  });
                 const slot = callSnapshotStore.getStore();
                 if (snap?.snapshotId) {
                   capturedSnapshotId = snap.snapshotId;
                   if (slot) slot.snapshotId = snap.snapshotId;
+                } else {
+                  undoWarning = snapFailed
+                    ? "Warning: Undo is unavailable for this command because creating the pre-change snapshot failed."
+                    : "Warning: Undo is unavailable for this command because no pre-change snapshot was created.";
                 }
                 if (snap?.partial) {
                   partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
@@ -987,7 +995,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
           let capturedSnapshotId: string | undefined;
+          let undoWarning = "";
+          let partialSnapWarning = "";
           if (host.snapshotBeforeChange) {
+            let snapFailed = false;
             const snap = await host
               .snapshotBeforeChange({
                 tool: TOOLS.writeFile,
@@ -995,11 +1006,21 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 workspace: policy.workspace,
                 reason: "write_file",
               })
-              .catch(() => null);
+              .catch(() => {
+                snapFailed = true;
+                return null;
+              });
             const slot = callSnapshotStore.getStore();
             if (snap?.snapshotId) {
               capturedSnapshotId = snap.snapshotId;
               if (slot) slot.snapshotId = snap.snapshotId;
+            } else {
+              undoWarning = snapFailed
+                ? "Warning: Undo is unavailable for this write because creating the pre-change snapshot failed."
+                : "Warning: Undo is unavailable for this write because no pre-change snapshot was created.";
+            }
+            if (snap?.partial) {
+              partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
             }
           }
           try {
@@ -1011,7 +1032,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             }
           }
           host.noteChange();
-          return `Saved ${path} (${input.content.length} characters).`;
+          const warnings = [undoWarning, partialSnapWarning].filter(Boolean);
+          return warnings.length > 0
+            ? `Saved ${path} (${input.content.length} characters).\n${warnings.join("\n")}`
+            : `Saved ${path} (${input.content.length} characters).`;
         },
       ),
     }),

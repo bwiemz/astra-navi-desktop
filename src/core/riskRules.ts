@@ -5,7 +5,10 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
+import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
+
+export { hasShellExpansion };
 
 /**
  * What makes a thing she might touch risky: a path where passwords, keys or sign-in
@@ -516,33 +519,6 @@ export function isInside(path: string, folder: string): boolean {
 
 // ---------- shell commands ----------
 
-/**
- * True when the shell would build file names or commands at run time: wildcards,
- * variables, command substitution. Quoting is honoured the way the shell honours it,
- * so `find . -name "*.mp4"` (the pattern goes to `find` untouched) is not expansion.
- */
-export function hasShellExpansion(command: string): boolean {
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const char = command[i] ?? "";
-    if (quote === "'") {
-      if (char === "'") quote = null;
-      continue;
-    }
-    if (char === "\\") {
-      i += 1; // the next character is taken literally
-      continue;
-    }
-    if (char === "$" || char === "`") return true; // these expand even inside double quotes
-    if (quote === '"') {
-      if (char === '"') quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"') quote = char;
-    else if ("*?[]{}".includes(char)) return true;
-  }
-  return false;
-}
 
 const GLOB_CHARACTERS = /[*?[\]{}$`]/;
 /** Commands that read or copy file contents, possibly a whole tree of them. */
@@ -3603,55 +3579,10 @@ function classifyShellBlastRadius(command: string, targets: readonly string[]): 
   return targets.length > 1 ? "directory" : "single_item";
 }
 
-const OPAQUE_SNAPSHOT_PREVIEW_BINS = new Set([
-  "python", "python2", "python3", "py",
-  "node", "nodejs", "deno", "bun",
-  "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish",
-  "pwsh", "powershell", "cmd",
-  "perl", "ruby", "php", "lua", "awk", "gawk", "mawk", "nawk",
-  "eval", "source", ".", "exec", "xargs",
-  "make", "cmake", "ninja", "npm", "pnpm", "yarn", "cargo",
-  "pip", "pip3", "uv", "poetry", "gradle", "mvn", "go", "rustc", "gcc", "g++", "clang",
-  "tar", "unzip", "7z", "zip", "patch", "rsync", "scp",
-  "sqlite3", "psql", "mysql",
-  "docker", "podman", "kubectl", "systemctl",
-  "apt", "apt-get", "pacman", "yay", "paru", "brew", "dnf", "yum", "winget", "choco",
-  "sudo", "su", "doas", "pkexec",
-  "curl", "wget", "fetch", "aria2c", "axel", "iwr", "irm",
-  "invoke-webrequest", "invoke-restmethod", "iex", "invoke-expression",
-]);
-
 function isShellSnapshotDeterminableForPreview(
   rawCommand: string,
-  targets: readonly string[],
 ): boolean {
-  const trimmed = rawCommand.trim();
-  if (!trimmed || hasShellExpansion(rawCommand)) return false;
-  const unwrapped = extractUnwrappedTokenLists(rawCommand);
-  if (unwrapped.length === 0) return false;
-  for (const tokenList of unwrapped) {
-    const first = tokenList[0]?.value ?? "";
-    const bin = posix.basename(first.replace(/\\/g, "/")).replace(/\.exe$/i, "").toLowerCase();
-    if (!bin) return false;
-    if (OPAQUE_SNAPSHOT_PREVIEW_BINS.has(bin)) return false;
-    if (
-      bin === "find" &&
-      tokenList.some((t) => /^-(?:delete|exec|execdir|ok|okdir)$/i.test(t.value))
-    ) {
-      return false;
-    }
-    if (bin === "git") {
-      const sub = tokenList.slice(1).find((t) => !t.value.startsWith("-"))?.value.toLowerCase();
-      if (
-        !sub ||
-        !["status", "log", "diff", "show", "branch", "tag", "rev-parse", "ls-files"].includes(sub)
-      ) {
-        return false;
-      }
-    }
-  }
-  const hasRedir = /(?:^|[^<])>{1,2}\s*\S+/.test(trimmed);
-  return targets.length > 0 || hasRedir;
+  return analyzeCommandSnapshotTargets(rawCommand).determinable;
 }
 
 /**
@@ -3705,7 +3636,7 @@ export function buildActionPreview(
     const targets = extractCommandTargets(rawCommand);
     const isRemote = toolName === "remote";
     const snapshotDeterminable =
-      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand, targets);
+      !isRemote && isShellSnapshotDeterminableForPreview(rawCommand);
     const undoUnavailable = !isRemote && !snapshotDeterminable;
     const undoWarning = undoUnavailable
       ? "Undo is unavailable for this command because target paths cannot be determined ahead of time."

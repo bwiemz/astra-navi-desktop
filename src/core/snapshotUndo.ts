@@ -268,6 +268,23 @@ async function hasAncestorSymlink(targetPath: string, workspace?: string): Promi
   return hasSymlinkComponent(fsRoot, relFromRoot);
 }
 
+async function hasAnySymlinkInDir(dirPath: string): Promise<boolean> {
+  const queue: string[] = [dirPath];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur) continue;
+    const entries = await readdir(cur, { withFileTypes: true }).catch(() => null);
+    if (!entries) return true;
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) return true;
+      if (entry.isDirectory()) {
+        queue.push(join(cur, entry.name));
+      }
+    }
+  }
+  return false;
+}
+
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -920,6 +937,49 @@ export class SnapshotUndoManager {
     });
   }
 
+  private async captureDirAfterState(
+    dirPath: string,
+    snapshotRootCanonical: string,
+    existingErrors: readonly { path: string; reason: string }[],
+    existingInventoryTruncated: boolean,
+  ): Promise<{
+    dirAfterHashes: Record<string, string>;
+    dirInventoryTruncated: boolean;
+    captureErrors: { path: string; reason: string }[];
+    partial: boolean;
+  }> {
+    const nextErrors = [...existingErrors];
+    let partial = false;
+    const inv = await this.collectDirectoryInventory(dirPath, snapshotRootCanonical, {
+      copyLimit: 0,
+      byteLimit: 0,
+      maxInventory: MAX_INVENTORY_ENTRIES,
+    });
+    if (inv.captureErrors.length > 0) {
+      nextErrors.push(...inv.captureErrors);
+      partial = true;
+    }
+    let dirInventoryTruncated = existingInventoryTruncated;
+    if (inv.inventoryTruncated) {
+      dirInventoryTruncated = true;
+      partial = true;
+    }
+    const dirAfterHashes: Record<string, string> = {};
+    for (const relPath of inv.allRelPaths) {
+      const absPath = join(dirPath, relPath);
+      try {
+        dirAfterHashes[relPath] = await sha256File(absPath);
+      } catch (err) {
+        nextErrors.push({
+          path: absPath,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        partial = true;
+      }
+    }
+    return { dirAfterHashes, dirInventoryTruncated, captureErrors: nextErrors, partial };
+  }
+
   async recordPostChange(snapshotId: string): Promise<SnapshotRecord | null> {
     return this.withSnapshotLock(snapshotId, async () => {
       const snapshotDir = join(this.snapshotRoot, snapshotId);
@@ -963,11 +1023,21 @@ export class SnapshotUndoManager {
               sha256After: null,
             });
           } else if (st.isDirectory()) {
+            const dirAfter = await this.captureDirAfterState(
+              target.path,
+              snapshotRootCanonical,
+              nextErrors,
+              Boolean(target.dirInventoryTruncated),
+            );
+            if (dirAfter.partial) partial = true;
             updatedTargets.push({
               ...target,
               postRecorded: true,
               kindAfter: "directory",
               sha256After: null,
+              dirAfterHashes: dirAfter.dirAfterHashes,
+              ...(dirAfter.dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
+              ...(dirAfter.captureErrors.length > 0 ? { captureErrors: dirAfter.captureErrors } : {}),
             });
           } else if (st.isFile()) {
             let hash: string | null = null;
@@ -1330,6 +1400,69 @@ export class SnapshotUndoManager {
               );
               continue;
             }
+            if (
+              target.dirInventoryTruncated ||
+              !target.dirAfterHashes ||
+              (target.captureErrors && target.captureErrors.length > 0)
+            ) {
+              recordConflict(
+                target.path,
+                "Post-action replacement directory state was incomplete; refusing destructive recursive removal.",
+              );
+              continue;
+            }
+            const curInv = await this.collectDirectoryInventory(
+              target.path,
+              snapshotRootCanonical,
+              { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
+            );
+            if (
+              curInv.inventoryTruncated ||
+              curInv.captureErrors.length > 0 ||
+              (await hasAnySymlinkInDir(target.path))
+            ) {
+              recordConflict(
+                target.path,
+                "Replacement directory contains unverified entries or symlinks; refusing destructive recursive removal.",
+              );
+              continue;
+            }
+            const curRelSet = new Set(curInv.allRelPaths);
+            let dirConflict = false;
+            for (const relPath of curInv.allRelPaths) {
+              const absPath = join(target.path, relPath);
+              const afterHash = Object.hasOwn(target.dirAfterHashes, relPath)
+                ? target.dirAfterHashes[relPath]
+                : undefined;
+              if (afterHash === undefined) {
+                recordConflict(
+                  absPath,
+                  "File was created inside replacement directory after the action; preserved without deletion.",
+                );
+                dirConflict = true;
+                continue;
+              }
+              const liveHash = await sha256File(absPath).catch(() => null);
+              if (liveHash !== afterHash) {
+                recordConflict(
+                  absPath,
+                  "File inside replacement directory was modified externally after the action; preserved without deletion.",
+                );
+                dirConflict = true;
+              }
+            }
+            for (const relPath of Object.keys(target.dirAfterHashes)) {
+              if (!curRelSet.has(relPath)) {
+                recordConflict(
+                  join(target.path, relPath),
+                  "File inside replacement directory was deleted externally after the action; refusing destructive recursive removal.",
+                );
+                dirConflict = true;
+              }
+            }
+            if (dirConflict) {
+              continue;
+            }
           } else {
             recordConflict(
               target.path,
@@ -1628,6 +1761,10 @@ export class SnapshotUndoManager {
         }
         restoredPaths.push(op.dstPath);
       }
+    }
+
+    if (preUndoSnapshotId) {
+      await this.recordPostChange(preUndoSnapshotId);
     }
 
     const hasPartialCapture =

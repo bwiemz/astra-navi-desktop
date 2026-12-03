@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ActionLog } from "../src/core/actionLog.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { analyzeCommandSnapshotTargets } from "../src/core/dryRun.ts";
 import { buildActionPreview, TOOLS } from "../src/core/permissions.ts";
 import { buildVssShadowCreateContract } from "../src/core/platform/winSandbox.ts";
 import { canonical } from "../src/core/riskRules.ts";
@@ -871,5 +872,221 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
         await chmod(lockedSub, 0o755);
       }
     }
+  });
+
+  it("blocks F02 target-discovery bypasses (env -C, cp -t/--target-directory, chmod --reference, sed -ni/--expression/-i.bak, unlisted bins, find preview, snapshotBeforeChange throw)", async () => {
+    // 1. env -C / --chdir / -S fail closed in both analyzeCommandSnapshotTargets and buildActionPreview
+    for (const badEnvCmd of [
+      "env -C /tmp/other rm essay.md",
+      "env --chdir=/tmp/other rm essay.md",
+      "env --chdir /tmp/other rm essay.md",
+      'env -iS"rm essay.md"',
+      "env --unknown-flag rm essay.md",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(badEnvCmd).determinable, badEnvCmd).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: badEnvCmd });
+      expect(preview.previewPayload["snapshotBacked"], badEnvCmd).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], badEnvCmd).toBe(true);
+    }
+
+    // 2. Allowlist enforcement: unlisted/versioned bins & find fail closed in both analyzer and ActionPreview
+    for (const opaqueCmd of [
+      "npx tsx ./scripts/wipe.ts",
+      "python3.12 ./wipe.py",
+      "prettier --write ./src/foo.ts",
+      "eslint --fix ./src/foo.ts",
+      "node20 ./wipe.js",
+      "bun run wipe.ts",
+      "deno run wipe.ts",
+      "find . -name '*.ts'",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(opaqueCmd).determinable, opaqueCmd).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: opaqueCmd });
+      expect(preview.previewPayload["snapshotBacked"], opaqueCmd).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], opaqueCmd).toBe(true);
+    }
+
+    // 3. chmod/chown/chgrp --reference= does not drop positional 0; unknown flags fail closed
+    const chmodRef = analyzeCommandSnapshotTargets("chmod --reference=ref.txt secret1.txt secret2.txt");
+    expect(chmodRef.determinable).toBe(true);
+    expect(chmodRef.candidates.map((c) => c.path)).toEqual(["secret1.txt", "secret2.txt"]);
+    const chownRef = analyzeCommandSnapshotTargets("chown --reference ref.txt secret1.txt secret2.txt");
+    expect(chownRef.determinable).toBe(true);
+    expect(chownRef.candidates.map((c) => c.path)).toEqual(["secret1.txt", "secret2.txt"]);
+    expect(analyzeCommandSnapshotTargets("chmod --unknown-flag 644 secret1.txt").determinable).toBe(false);
+
+    // 4. cp/mv --target-directory= / -t resolves destination inside target directory; ambiguous flags fail closed
+    const cpTargetPlan = analyzeCommandSnapshotTargets("cp --target-directory=./dest ./src/a.txt");
+    expect(cpTargetPlan.determinable).toBe(true);
+    expect(cpTargetPlan.candidates.map((c) => c.path)).toEqual(["dest/a.txt"]);
+    expect(analyzeCommandSnapshotTargets("cp --parents ./src/a.txt ./dest").determinable).toBe(false);
+
+    // 5. sed -ni, sed -i --expression=, sed -i.bak, and unknown sed flags
+    const sedNi = analyzeCommandSnapshotTargets("sed -ni 's/a/b/' essay.md && touch marker.txt");
+    expect(sedNi.determinable).toBe(true);
+    expect(sedNi.candidates.map((c) => c.path)).toEqual(["essay.md", "marker.txt"]);
+
+    const sedExpr = analyzeCommandSnapshotTargets("sed -i --expression='s/a/b/' essay.md other.md");
+    expect(sedExpr.determinable).toBe(true);
+    expect(sedExpr.candidates.map((c) => c.path)).toEqual(["essay.md", "other.md"]);
+
+    const sedBak = analyzeCommandSnapshotTargets("sed -i.bak 's/a/b/' essay.md");
+    expect(sedBak.determinable).toBe(true);
+    expect(sedBak.candidates).toEqual([
+      { path: "essay.md", includeIfMissing: false },
+      { path: "essay.md.bak", includeIfMissing: true },
+    ]);
+    expect(analyzeCommandSnapshotTargets("sed -i --unknown-flag 's/a/b/' essay.md").determinable).toBe(false);
+
+    // 6. End-to-end cp --target-directory, sed -ni, sed -i.bak, and snapshotBeforeChange throw warning via run_command
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+    const capturedIds: string[] = [];
+    let forceThrow = false;
+    let steps = 0;
+    const host: ToolHost = {
+      policy: () => ({ workspace, home: root }),
+      memory: undefined as never,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      snapshotBeforeChange: async (req) => {
+        if (forceThrow) throw new Error("disk full");
+        const rec = await mgr.capturePreChange({
+          tool: req.tool,
+          paths: req.paths,
+          reason: req.reason,
+          workspace: req.workspace ?? workspace,
+        });
+        capturedIds.push(rec.snapshotId);
+        return rec;
+      },
+      snapshotAfterChange: (id) => mgr.recordPostChange(id).then(() => undefined),
+      ask: async () => true,
+      step: () => (steps += 1),
+    };
+    const tools = createTools(host);
+    const runCmd = tools[TOOLS.runCommand];
+    if (!runCmd) throw new Error("Expected run_command tool");
+
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await mkdir(join(workspace, "dest"), { recursive: true });
+    await writeFile(join(workspace, "src", "a.txt"), "NEW", "utf8");
+    await writeFile(join(workspace, "dest", "a.txt"), "ORIGINAL DEST", "utf8");
+    await runCmd.handler({ command: "cp --target-directory=./dest ./src/a.txt", why: "copy into dest" });
+    expect(await readFile(join(workspace, "dest", "a.txt"), "utf8")).toBe("NEW");
+    const cpUndo = await mgr.undo(capturedIds.at(-1) ?? "");
+    expect(cpUndo.ok).toBe(true);
+    expect(await readFile(join(workspace, "dest", "a.txt"), "utf8")).toBe("ORIGINAL DEST");
+
+    await writeFile(join(workspace, "essay.md"), "ORIGINAL\n", "utf8");
+    await runCmd.handler({
+      command: "sed -ni 's/ORIGINAL/WIPED/p' essay.md && touch marker.txt",
+      why: "sed -ni",
+    });
+    expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("WIPED\n");
+    const sedNiUndo = await mgr.undo(capturedIds.at(-1) ?? "");
+    expect(sedNiUndo.ok).toBe(true);
+    expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
+    expect(existsSync(join(workspace, "marker.txt"))).toBe(false);
+
+    await runCmd.handler({
+      command: "sed -i.bak 's/ORIGINAL/BAKED/' essay.md",
+      why: "sed -i.bak",
+    });
+    expect(existsSync(join(workspace, "essay.md.bak"))).toBe(true);
+    const sedBakUndo = await mgr.undo(capturedIds.at(-1) ?? "");
+    expect(sedBakUndo.ok).toBe(true);
+    expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
+    expect(existsSync(join(workspace, "essay.md.bak"))).toBe(false);
+
+    forceThrow = true;
+    const throwOut = await runCmd.handler({ command: "rm essay.md", why: "delete essay" });
+    expect(throwOut).toMatch(/Warning: Undo is unavailable/i);
+  });
+
+  it("enforces file->directory replacement conflict checks and records post-change state on preUndoSnapshotId (F02)", async () => {
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+
+    // 1. file -> directory replacement: external edit or new-chapter.md inside replacement dir causes conflict & preserves both
+    const essayPath = join(workspace, "essay.md");
+    await writeFile(essayPath, "original essay\n", "utf8");
+    const rec1 = await mgr.capturePreChange({
+      tool: TOOLS.runCommand,
+      paths: [essayPath],
+      workspace,
+      reason: "replace-file-with-dir",
+    });
+    await rm(essayPath, { force: true });
+    await mkdir(essayPath, { recursive: true });
+    await writeFile(join(essayPath, "a.txt"), "action-created", "utf8");
+    await mgr.recordPostChange(rec1.snapshotId);
+
+    // User modifies a.txt and creates new-chapter.md inside essay.md/
+    await writeFile(join(essayPath, "a.txt"), "user-edited-a", "utf8");
+    await writeFile(join(essayPath, "new-chapter.md"), "user-new-chapter", "utf8");
+
+    const conflictUndo = await mgr.undo(rec1.snapshotId);
+    expect(conflictUndo.ok).toBe(false);
+    expect(conflictUndo.restoredPaths).toEqual([]);
+    expect(conflictUndo.conflicts?.length).toBeGreaterThanOrEqual(2);
+    expect(await readFile(join(essayPath, "a.txt"), "utf8")).toBe("user-edited-a");
+    expect(await readFile(join(essayPath, "new-chapter.md"), "utf8")).toBe("user-new-chapter");
+
+    // When unmodified after post-change recording, file -> directory restores cleanly
+    const cleanFile = join(workspace, "clean.md");
+    await writeFile(cleanFile, "clean-before", "utf8");
+    const recClean = await mgr.capturePreChange({
+      tool: TOOLS.runCommand,
+      paths: [cleanFile],
+      workspace,
+      reason: "clean-file-to-dir",
+    });
+    await rm(cleanFile, { force: true });
+    await mkdir(cleanFile, { recursive: true });
+    await writeFile(join(cleanFile, "x.txt"), "x", "utf8");
+    await mgr.recordPostChange(recClean.snapshotId);
+    const cleanUndo = await mgr.undo(recClean.snapshotId);
+    expect(cleanUndo.ok).toBe(true);
+    expect(await readFile(cleanFile, "utf8")).toBe("clean-before");
+
+    // 2. preUndoSnapshotId has post-change hashes recorded so external edits after undo trigger conflict
+    const emptyFile = join(workspace, "empty.txt");
+    await writeFile(emptyFile, "before", "utf8");
+    const rec2 = await mgr.capturePreChange({
+      tool: TOOLS.writeFile,
+      paths: [emptyFile],
+      workspace,
+      reason: "wipe-empty",
+    });
+    await writeFile(emptyFile, "", "utf8");
+    await mgr.recordPostChange(rec2.snapshotId);
+
+    const undoRes = await mgr.undo(rec2.snapshotId);
+    expect(undoRes.ok).toBe(true);
+    expect(await readFile(emptyFile, "utf8")).toBe("before");
+    const preUndoId = undoRes.preUndoSnapshotId ?? "";
+    expect(preUndoId).toMatch(/^snap-/);
+
+    const preUndoRecord = await mgr.getSnapshot(preUndoId);
+    expect(preUndoRecord?.targets[0]?.postRecorded).toBe(true);
+    expect(preUndoRecord?.targets[0]?.sha256After).toBeTruthy();
+
+    // User writes to empty.txt after undo -> undoing preUndoSnapshotId must refuse overwrite!
+    await writeFile(emptyFile, "user wrote after undo!", "utf8");
+    const undoPreUndo = await mgr.undo(preUndoId);
+    expect(undoPreUndo.ok).toBe(false);
+    expect(undoPreUndo.conflicts?.length).toBeGreaterThan(0);
+    expect(await readFile(emptyFile, "utf8")).toBe("user wrote after undo!");
   });
 });
