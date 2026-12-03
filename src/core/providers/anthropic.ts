@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } fr
 import {
   buildOpenAiToolNameMap,
   parseClaimDecisionScore,
+  type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
@@ -167,9 +168,37 @@ class AnthropicChatSession implements ChatSessionLike {
 
     for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
       if (options.signal?.aborted) break;
+      let effectiveSystem = this.systemPrompt;
+      if (options.beforeModelStep) {
+        const hookRes = await options.beforeModelStep({
+          step,
+          kind: "prompt",
+          provider: "anthropic",
+          locality: this.adapter.locality,
+          systemPrompt: effectiveSystem,
+          messages: wire,
+        });
+        if (hookRes?.systemPrompt !== undefined) {
+          effectiveSystem = hookRes.systemPrompt;
+        }
+        if (hookRes?.scrubText) {
+          const scrub = hookRes.scrubText;
+          effectiveSystem = scrub(effectiveSystem);
+          for (const msg of wire) {
+            if (typeof msg.content === "string") {
+              msg.content = scrub(msg.content);
+            } else if (Array.isArray(msg.content)) {
+              for (const block of msg.content) {
+                if (typeof block.text === "string") block.text = scrub(block.text);
+                if (typeof block.content === "string") block.content = scrub(block.content);
+              }
+            }
+          }
+        }
+      }
       const stepRes = await this.adapter.sendMessagesRequest({
         modelId: this.modelId,
-        system: this.systemPrompt,
+        system: effectiveSystem,
         messages: wire,
         tools,
         dataClassification: this.dataClassification,
@@ -233,7 +262,7 @@ class AnthropicChatSession implements ChatSessionLike {
 
   async decide(
     checkSpec: unknown,
-    extra?: { signal?: AbortSignal },
+    extra?: { signal?: AbortSignal; beforeModelStep?: BeforeModelStepHook },
   ): Promise<{ claimed: { value: number } }> {
     const lastModel = [...this.history].reverse().find((item) => item.type === "model");
     const lastReply =
@@ -253,10 +282,37 @@ class AnthropicChatSession implements ChatSessionLike {
         ? claimed["instruction"]
         : "Does the reply claim an action was carried out?";
 
+    let decideSystem = 'Reply ONLY with JSON {"claimed": <number 0.0..1.0>} and nothing else.';
+    const decideMessages: AnthropicWireMessage[] = [
+      { role: "user", content: `${instruction}\n\nReply:\n${lastReply.slice(0, 4000)}` },
+    ];
+    if (extra?.beforeModelStep) {
+      const hookRes = await extra.beforeModelStep({
+        step: 0,
+        kind: "decide",
+        provider: "anthropic",
+        locality: this.adapter.locality,
+        systemPrompt: decideSystem,
+        messages: decideMessages,
+      });
+      if (hookRes?.systemPrompt !== undefined) {
+        decideSystem = hookRes.systemPrompt;
+      }
+      if (hookRes?.scrubText) {
+        const scrub = hookRes.scrubText;
+        decideSystem = scrub(decideSystem);
+        for (const msg of decideMessages) {
+          if (typeof msg.content === "string") {
+            msg.content = scrub(msg.content);
+          }
+        }
+      }
+    }
+
     const res = await this.adapter.sendMessagesRequest({
       modelId: this.modelId,
-      system: 'Reply ONLY with JSON {"claimed": <number 0.0..1.0>} and nothing else.',
-      messages: [{ role: "user", content: `${instruction}\n\nReply:\n${lastReply.slice(0, 4000)}` }],
+      system: decideSystem,
+      messages: decideMessages,
       tools: [],
       dataClassification: this.dataClassification,
       maxTokens: 256,

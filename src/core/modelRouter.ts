@@ -11,10 +11,13 @@ import {
   DataRoutingPolicyViolationError,
   type DataRoutingDecision,
 } from "./dataRoutingPolicy.ts";
+import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
+  type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiServerPreset,
@@ -75,17 +78,26 @@ export interface ModelRouterOptions {
 
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
-  private readonly escalateSessionFactory?: () => {
+  private readonly escalateSessionFactory?: (input: {
+    text: string;
+    primaryReply: string;
+    toolResults: readonly { tool: string; result: string }[];
+  }) => Promise<{
     session: ChatSessionLike;
     targetLabel: string;
-  } | null;
+    leavesMachine: boolean;
+  } | null>;
   private readonly cascadeConfig: CascadeConfig;
   private readonly userAddress?: () => string;
 
   constructor(
     primary: ChatSessionLike,
     cascadeConfig: CascadeConfig,
-    escalateSessionFactory?: () => { session: ChatSessionLike; targetLabel: string } | null,
+    escalateSessionFactory?: (input: {
+      text: string;
+      primaryReply: string;
+      toolResults: readonly { tool: string; result: string }[];
+    }) => Promise<{ session: ChatSessionLike; targetLabel: string; leavesMachine: boolean } | null>,
     userAddress?: () => string,
   ) {
     this.primary = primary;
@@ -136,21 +148,32 @@ class CascadeAwareSession implements ChatSessionLike {
       return primaryReply;
     }
 
-    const target = this.escalateSessionFactory();
+    const target = await this.escalateSessionFactory({ text, primaryReply, toolResults });
     if (!target) {
       return primaryReply;
     }
 
     try {
-      target.session.setChatHistory(history.slice(0, -1));
-      const stitchedPrompt = buildStitchPrompt(
+      if (!target.leavesMachine) {
+        target.session.setChatHistory(history.slice(0, -1));
+      }
+      const rawStitchedPrompt = buildStitchPrompt(
         text,
         primaryReply,
         toolResults,
         this.userAddress?.(),
       );
+      const stitchedPrompt = target.leavesMachine
+        ? scrubTextForCloud(rawStitchedPrompt)
+        : rawStitchedPrompt;
       const escalatedReply = await target.session.prompt(stitchedPrompt, options);
-      this.primary.setChatHistory(target.session.getChatHistory());
+      if (!target.leavesMachine) {
+        this.primary.setChatHistory(target.session.getChatHistory());
+      } else {
+        const systemItems = history.filter((item) => item.type === "system");
+        const escalatedTurns = target.session.getChatHistory().filter((item) => item.type !== "system");
+        this.primary.setChatHistory([...systemItems, ...history.slice(0, -1).filter((item) => item.type !== "system"), ...escalatedTurns]);
+      }
       return escalatedReply || primaryReply;
     } finally {
       target.session.dispose();
@@ -159,7 +182,11 @@ class CascadeAwareSession implements ChatSessionLike {
 
   decide(
     options: unknown,
-    extra?: { functions?: ChatSessionPromptOptions["functions"]; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionPromptOptions["functions"];
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ) {
     return this.primary.decide(options, extra);
   }
@@ -577,11 +604,25 @@ export class ModelRouter {
     const wrapped = new CascadeAwareSession(
       primary,
       this.cascadeConfig,
-      () => {
+      async (escalationInput) => {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
-        const decision = this.dataRoutingPolicy.evaluate({
-          paths: options.context?.paths,
+        const dynamicPaths = new Set<string>(options.context?.paths ?? []);
+        const dynamicUrls = new Set<string>();
+        const sources = [
+          escalationInput.text,
+          escalationInput.primaryReply,
+          ...escalationInput.toolResults.map((t) => `${t.tool} ${t.result}`),
+        ];
+        for (const src of sources) {
+          for (const ref of extractMemoryPathRefs({ sourceExcerpt: src })) {
+            if (ref.isUrlField) dynamicUrls.add(ref.ref);
+            else dynamicPaths.add(ref.ref);
+          }
+        }
+        const decision = await this.dataRoutingPolicy.evaluateAsync({
+          paths: [...dynamicPaths],
+          urls: [...dynamicUrls],
           apps: options.context?.apps,
           provenance: options.context?.provenance,
           dataKinds: options.context?.dataKinds,
@@ -595,12 +636,16 @@ export class ModelRouter {
         ) {
           return null;
         }
+        const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
         return {
           targetLabel: `${targetAdapter.id}:${escTarget.modelId}`,
+          leavesMachine,
           session: targetAdapter.createSession({
             taskId: options.taskId,
             modelId: escTarget.modelId,
-            systemPrompt: options.systemPrompt,
+            systemPrompt: leavesMachine
+              ? scrubTextForCloud(options.systemPrompt)
+              : options.systemPrompt,
             dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
           }),
         };

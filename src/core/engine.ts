@@ -41,8 +41,11 @@ import {
   type InferenceBackendConfig,
 } from "./openaiBackend.ts";
 import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
+import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { isLocalOnlyLocality } from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
@@ -160,6 +163,9 @@ export interface EngineOptions {
   activeTaskId?: string;
   /** Optional provider endpoint configs for effective locality reporting. */
   providerConfigs?: () => EffectiveInferenceLocalityInput["providers"];
+  /** Optional user/home info for HybridPipeline cloud history scrubbing. */
+  home?: string;
+  userName?: string;
   onStatus(status: EngineStatus): void;
   onDownloadUpdate?(state: ModelDownloadState): void;
 }
@@ -585,6 +591,48 @@ function instructionsAlone(
   return withTools.slice(0, shared);
 }
 
+export function sanitizeHistoryForCloud(
+  items: readonly ChatHistoryItem[],
+  homeDir?: string,
+  userName?: string,
+): ChatHistoryItem[] {
+  const out: ChatHistoryItem[] = [];
+  for (const item of items) {
+    if (item.type === "system") continue;
+    if (item.type === "user") {
+      out.push({
+        type: "user",
+        text: scrubTextForCloud(item.text, new Map(), homeDir, userName),
+      });
+      continue;
+    }
+    if (item.type === "model") {
+      const hadUnsaved = item.response.some(
+        (part) =>
+          typeof part === "object" && part.type === "functionCall" && part.name === "notifications",
+      );
+      if (hadUnsaved) {
+        out.push({
+          type: "model",
+          response: ["(ephemeral notification exchange omitted)"],
+        });
+        continue;
+      }
+      const textParts: string[] = [];
+      for (const part of item.response) {
+        if (typeof part === "string" && part.trim().length > 0) {
+          textParts.push(scrubTextForCloud(part, new Map(), homeDir, userName));
+        }
+      }
+      out.push({
+        type: "model",
+        response: textParts.length > 0 ? textParts : ["[local tool activity omitted]"],
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Runs the language model on this computer. The model is downloaded once, loaded when
  * first needed, and unloaded again after a while idle so its memory goes back to games
@@ -598,9 +646,13 @@ export class LocalEngine {
   /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
   private remoteSession: OpenAiCompatibleSession | null = null;
   private remoteStale = false;
+  private remoteSessionWasIsolated = false;
+  private remoteSessionSyncedCount = 0;
   /** Active routed provider session when `modelRouter` selects non-local provider for activeTaskId. */
   private routedSession: { key: string; session: ChatSessionLike; label: string } | null = null;
   private routedStale = false;
+  private routedSessionWasIsolated = false;
+  private routedSessionSyncedCount = 0;
   private modelRouter?: ModelRouter;
   private dataRoutingPolicy?: DataRoutingPolicy;
   private offlineCoordinator?: OfflineCoordinator;
@@ -746,13 +798,29 @@ export class LocalEngine {
 
   private syncHistoryFromActiveSession(): void {
     if (this.routedSession && !this.routedStale) {
-      this.history = this.routedSession.session
+      const items = this.routedSession.session
         .getChatHistory()
         .filter((item) => item.type !== "system");
+      if (this.routedSessionWasIsolated) {
+        if (items.length > this.routedSessionSyncedCount) {
+          this.history.push(...items.slice(this.routedSessionSyncedCount));
+          this.routedSessionSyncedCount = items.length;
+        }
+      } else {
+        this.history = items;
+      }
       return;
     }
     if (this.remoteSession && !this.remoteStale) {
-      this.history = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      const items = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      if (this.remoteSessionWasIsolated) {
+        if (items.length > this.remoteSessionSyncedCount) {
+          this.history.push(...items.slice(this.remoteSessionSyncedCount));
+          this.remoteSessionSyncedCount = items.length;
+        }
+      } else {
+        this.history = items;
+      }
       return;
     }
     if (this.loaded && !this.loaded.stale) {
@@ -1184,9 +1252,13 @@ export class LocalEngine {
     this.routedSession?.session.dispose();
     this.routedSession = null;
     this.routedStale = false;
+    this.routedSessionWasIsolated = false;
+    this.routedSessionSyncedCount = 0;
     this.remoteSession?.dispose();
     this.remoteSession = null;
     this.remoteStale = false;
+    this.remoteSessionWasIsolated = false;
+    this.remoteSessionSyncedCount = 0;
     if (inference.provider === "openai-compatible") {
       await this.unload();
       const loc = this.inferenceLocality();
@@ -1299,10 +1371,20 @@ export class LocalEngine {
   /** The conversation without its system prompt. */
   getHistory(): ChatHistoryItem[] {
     if (this.routedSession && !this.routedStale) {
-      return this.routedSession.session.getChatHistory().filter((item) => item.type !== "system");
+      const items = this.routedSession.session
+        .getChatHistory()
+        .filter((item) => item.type !== "system");
+      if (this.routedSessionWasIsolated) {
+        return [...this.history, ...items.slice(this.routedSessionSyncedCount)];
+      }
+      return items;
     }
     if (this.remoteSession && !this.remoteStale) {
-      return this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      const items = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      if (this.remoteSessionWasIsolated) {
+        return [...this.history, ...items.slice(this.remoteSessionSyncedCount)];
+      }
+      return items;
     }
     const items =
       this.loaded && !this.loaded.stale ? this.loaded.session.getChatHistory() : this.history;
@@ -1315,11 +1397,35 @@ export class LocalEngine {
       const system = this.routedSession.session
         .getChatHistory()
         .filter((item) => item.type === "system");
-      this.routedSession.session.setChatHistory([...system, ...this.history]);
+      if (this.routedSessionWasIsolated) {
+        const current = this.routedSession.session
+          .getChatHistory()
+          .filter((item) => item.type !== "system");
+        const sanitized = sanitizeHistoryForCloud(
+          current,
+          this.options.home,
+          this.options.userName,
+        );
+        this.routedSession.session.setChatHistory([...system, ...sanitized]);
+        this.routedSessionSyncedCount = sanitized.length;
+      } else {
+        this.routedSession.session.setChatHistory([...system, ...this.history]);
+      }
     }
     if (this.remoteSession && !this.remoteStale) {
       const system = this.remoteSession.getChatHistory().filter((item) => item.type === "system");
-      this.remoteSession.setChatHistory([...system, ...this.history]);
+      if (this.remoteSessionWasIsolated) {
+        const current = this.remoteSession.getChatHistory().filter((item) => item.type !== "system");
+        const sanitized = sanitizeHistoryForCloud(
+          current,
+          this.options.home,
+          this.options.userName,
+        );
+        this.remoteSession.setChatHistory([...system, ...sanitized]);
+        this.remoteSessionSyncedCount = sanitized.length;
+      } else {
+        this.remoteSession.setChatHistory([...system, ...this.history]);
+      }
     }
     if (this.loaded && !this.loaded.stale) {
       const system = this.loaded.session.getChatHistory().filter((item) => item.type === "system");
@@ -1440,34 +1546,70 @@ export class LocalEngine {
    */
   async session(
     systemPrompt: string,
+    sessionOptions: { allowHistoryTransfer?: boolean } = {},
   ): Promise<LlamaChatSession | OpenAiCompatibleSession | ChatSessionLike> {
     if (this.disposed) throw new Error("The engine has been shut down.");
+    const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
     if (this.modelRouter && this.options.inference?.provider !== "openai-compatible") {
       const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
       if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
         this.cancelIdleUnload();
         this.resting = false;
+        const routeLeavesMachine = !isLocalOnlyLocality(route.adapter.locality);
         const routeKey = `${this.activeTaskId}:${route.adapter.id}:${route.binding.modelId}:${route.dataClassification}`;
-        if (!this.routedSession || this.routedStale || this.routedSession.key !== routeKey) {
+        const needsHistoryTransferUpgrade =
+          allowHistoryTransfer &&
+          this.routedSessionWasIsolated &&
+          this.routedSessionSyncedCount === 0 &&
+          this.history.length > 0;
+        if (
+          !this.routedSession ||
+          this.routedStale ||
+          this.routedSession.key !== routeKey ||
+          needsHistoryTransferUpgrade
+        ) {
           this.syncHistoryFromActiveSession();
           if (this.loaded) {
             if (!this.loaded.stale) this.loaded.session.dispose?.();
             this.loaded.stale = true;
           }
           this.routedSession?.session.dispose();
+          const effectiveSystem = routeLeavesMachine
+            ? scrubTextForCloud(systemPrompt, new Map(), this.options.home, this.options.userName)
+            : systemPrompt;
           const created = this.modelRouter.createSessionForTask({
             taskId: this.activeTaskId,
-            systemPrompt,
+            systemPrompt: effectiveSystem,
             context: this.activeTaskContext,
           });
           const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;
           this.routedSession = { key: routeKey, session: created.session, label };
           this.routedStale = false;
-          if (this.history.length > 0) {
-            this.routedSession.session.setChatHistory([
-              { type: "system", text: systemPrompt },
-              ...this.history,
-            ]);
+          if (routeLeavesMachine) {
+            this.routedSessionWasIsolated = true;
+            if (allowHistoryTransfer && this.history.length > 0) {
+              const sanitized = sanitizeHistoryForCloud(
+                this.history,
+                this.options.home,
+                this.options.userName,
+              );
+              this.routedSession.session.setChatHistory([
+                { type: "system", text: effectiveSystem },
+                ...sanitized,
+              ]);
+              this.routedSessionSyncedCount = sanitized.length;
+            } else {
+              this.routedSessionSyncedCount = 0;
+            }
+          } else {
+            this.routedSessionWasIsolated = false;
+            this.routedSessionSyncedCount = 0;
+            if (this.history.length > 0) {
+              this.routedSession.session.setChatHistory([
+                { type: "system", text: effectiveSystem },
+                ...this.history,
+              ]);
+            }
           }
           this.options.onStatus({ stage: "ready", label });
         } else if (this.loaded) {
@@ -1482,36 +1624,66 @@ export class LocalEngine {
       this.routedSession.session.dispose();
       this.routedSession = null;
       this.routedStale = false;
+      this.routedSessionWasIsolated = false;
+      this.routedSessionSyncedCount = 0;
     }
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
-      if (this.dataRoutingPolicy) {
-        const checked = classifyInferenceEndpoint(remote.baseUrl);
-        if (checked.ok) {
-          this.dataRoutingPolicy.assertAllowed({
-            paths: this.activeTaskContext.paths,
-            apps: this.activeTaskContext.apps,
-            provenance: this.activeTaskContext.provenance,
-            dataKinds: this.activeTaskContext.dataKinds,
-            targetProvider: "openai",
-            targetLocality: checked.scope,
-          });
-        }
+      const checked = classifyInferenceEndpoint(remote.baseUrl);
+      if (this.dataRoutingPolicy && checked.ok) {
+        this.dataRoutingPolicy.assertAllowed({
+          paths: this.activeTaskContext.paths,
+          apps: this.activeTaskContext.apps,
+          provenance: this.activeTaskContext.provenance,
+          dataKinds: this.activeTaskContext.dataKinds,
+          targetProvider: "openai",
+          targetLocality: checked.scope,
+        });
       }
+      const remoteLeavesMachine = checked.ok && checked.leavesMachine;
       this.cancelIdleUnload();
       this.resting = false;
-      if (!this.remoteSession || this.remoteStale) {
+      const needsRemoteTransferUpgrade =
+        allowHistoryTransfer &&
+        this.remoteSessionWasIsolated &&
+        this.remoteSessionSyncedCount === 0 &&
+        this.history.length > 0;
+      if (!this.remoteSession || this.remoteStale || needsRemoteTransferUpgrade) {
+        this.syncHistoryFromActiveSession();
+        const effectiveSystem = remoteLeavesMachine
+          ? scrubTextForCloud(systemPrompt, new Map(), this.options.home, this.options.userName)
+          : systemPrompt;
         this.remoteSession = new OpenAiCompatibleSession(
           remote,
-          systemPrompt,
+          effectiveSystem,
           this.options.fetchImpl,
         );
         this.remoteStale = false;
-        if (this.history.length > 0) {
-          this.remoteSession.setChatHistory([
-            { type: "system", text: systemPrompt },
-            ...this.history,
-          ]);
+        if (remoteLeavesMachine) {
+          this.remoteSessionWasIsolated = true;
+          if (allowHistoryTransfer && this.history.length > 0) {
+            const sanitized = sanitizeHistoryForCloud(
+              this.history,
+              this.options.home,
+              this.options.userName,
+            );
+            this.remoteSession.setChatHistory([
+              { type: "system", text: effectiveSystem },
+              ...sanitized,
+            ]);
+            this.remoteSessionSyncedCount = sanitized.length;
+          } else {
+            this.remoteSessionSyncedCount = 0;
+          }
+        } else {
+          this.remoteSessionWasIsolated = false;
+          this.remoteSessionSyncedCount = 0;
+          if (this.history.length > 0) {
+            this.remoteSession.setChatHistory([
+              { type: "system", text: effectiveSystem },
+              ...this.history,
+            ]);
+          }
         }
         this.options.onStatus({ stage: "ready", label: this.inferenceLocality().label });
       }
@@ -1563,11 +1735,15 @@ export class LocalEngine {
       this.routedSession = null;
       this.routedStale = true;
     }
+    this.routedSessionWasIsolated = false;
+    this.routedSessionSyncedCount = 0;
     if (this.remoteSession) {
       this.remoteSession.dispose();
       this.remoteSession = null;
       this.remoteStale = true;
     }
+    this.remoteSessionWasIsolated = false;
+    this.remoteSessionSyncedCount = 0;
     if (!this.loaded || this.loaded.stale) return;
     this.loaded.session.dispose();
     this.loaded.stale = true;
@@ -1747,9 +1923,36 @@ export class LocalEngine {
     const remote = this.activeRemoteConfig();
     if (remote) {
       if (this.disposed || this.answering) return null;
+      const checked = classifyInferenceEndpoint(remote.baseUrl);
+      if (!checked.ok) return null;
+      if (checked.leavesMachine) {
+        if (this.dataRoutingPolicy) {
+          const refs = [
+            ...extractMemoryPathRefs({ sourceExcerpt: instructions }),
+            ...extractMemoryPathRefs({ sourceExcerpt: text }),
+          ];
+          const paths = refs.filter((r) => !r.isUrlField).map((r) => r.ref);
+          const urls = refs.filter((r) => r.isUrlField).map((r) => r.ref);
+          await this.dataRoutingPolicy.assertAllowedAsync({
+            paths: [...(this.activeTaskContext.paths ?? []), ...paths],
+            urls,
+            apps: this.activeTaskContext.apps,
+            provenance: this.activeTaskContext.provenance,
+            dataKinds: [...(this.activeTaskContext.dataKinds ?? []), "memory", "history"],
+            targetProvider: "openai",
+            targetLocality: checked.scope,
+          });
+        }
+      }
+      const outInstructions = checked.leavesMachine
+        ? scrubTextForCloud(instructions, new Map(), this.options.home, this.options.userName)
+        : instructions;
+      const outText = checked.leavesMachine
+        ? scrubTextForCloud(text, new Map(), this.options.home, this.options.userName)
+        : text;
       this.answering = true;
       try {
-        return await openAiSideQuestion(remote, instructions, text, signal, this.options.fetchImpl);
+        return await openAiSideQuestion(remote, outInstructions, outText, signal, this.options.fetchImpl);
       } finally {
         this.answering = false;
       }
@@ -1828,11 +2031,30 @@ export class LocalEngine {
     if (this.disposed || this.unloading) return null;
     const remote = this.activeRemoteConfig();
     if (remote) {
+      const checked = classifyInferenceEndpoint(remote.baseUrl);
+      if (checked.ok && checked.leavesMachine && this.dataRoutingPolicy) {
+        const refs = extractMemoryPathRefs({ sourceExcerpt: instructions });
+        const paths = refs.filter((r) => !r.isUrlField).map((r) => r.ref);
+        const urls = refs.filter((r) => r.isUrlField).map((r) => r.ref);
+        await this.dataRoutingPolicy.assertAllowedAsync({
+          paths: [...(this.activeTaskContext.paths ?? []), ...paths],
+          urls,
+          apps: this.activeTaskContext.apps,
+          provenance: this.activeTaskContext.provenance,
+          dataKinds: this.activeTaskContext.dataKinds,
+          targetProvider: "openai",
+          targetLocality: checked.scope,
+        });
+      }
+      const outInstructions =
+        checked.ok && checked.leavesMachine
+          ? scrubTextForCloud(instructions, new Map(), this.options.home, this.options.userName)
+          : instructions;
       const stop = new AbortController();
       let finish: () => void = () => undefined;
       const entry = { done: new Promise<void>((resolve) => (finish = resolve)), stop };
       this.sideWorks.add(entry);
-      const session = new OpenAiCompatibleSession(remote, instructions, this.options.fetchImpl);
+      const session = new OpenAiCompatibleSession(remote, outInstructions, this.options.fetchImpl);
       let closed = false;
       return {
         session,
@@ -1999,9 +2221,13 @@ export class LocalEngine {
     this.routedSession?.session.dispose();
     this.routedSession = null;
     this.routedStale = false;
+    this.routedSessionWasIsolated = false;
+    this.routedSessionSyncedCount = 0;
     this.remoteSession?.dispose();
     this.remoteSession = null;
     this.remoteStale = false;
+    this.remoteSessionWasIsolated = false;
+    this.remoteSessionSyncedCount = 0;
     const loaded = this.loaded;
     if (!loaded) return;
     if (!loaded.stale) {

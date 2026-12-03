@@ -264,13 +264,32 @@ describe("ModelRouter & multi-provider adapters", () => {
       true,
     );
 
-    // Also test loaded.session -> cloud -> local-llama history sync and stale marking
+    // Also test loaded.session -> cloud -> local-llama history isolation, consented scrubbed transfer, and stale marking
     let localSessionDisposed = false;
     const fakeLocalSession = {
       getChatHistory: () => [
         { type: "system", text: "Sys" },
-        { type: "user", text: "Local pre-turn" },
-        { type: "model", response: ["Local pre-reply"] },
+        { type: "user", text: "Local pre-turn sk-secret1234567890abcdef" },
+        {
+          type: "model",
+          response: [
+            { type: "functionCall", name: "read_file", params: { path: "/etc/passwd" } },
+            "Local pre-reply sk-secret1234567890abcdef",
+          ],
+        },
+        { type: "user", text: "Read notifications" },
+        {
+          type: "model",
+          response: [
+            {
+              type: "functionCall",
+              name: "notifications",
+              params: {},
+              result: "Secret OTP 999999",
+            },
+            "Your secret OTP 999999 arrived.",
+          ],
+        },
       ],
       setChatHistory: vi.fn(),
       dispose: () => {
@@ -290,7 +309,8 @@ describe("ModelRouter & multi-provider adapters", () => {
       instructionsMark: null,
     };
 
-    // Switch to cloud while loaded.session is active: must sync local pre-turn into cloud session & mark loaded.stale = true
+    // Switch to cloud while loaded.session is active:
+    // fail closed by default (empty off-machine history while local history stays preserved)
     engine.setActiveTask("cloud");
     const cloudSession2 = await engine.session("Sys");
     expect(localSessionDisposed).toBe(true);
@@ -300,8 +320,27 @@ describe("ModelRouter & multi-provider adapters", () => {
     expect(
       cloudSession2
         .getChatHistory()
-        .some((h) => h.type === "user" && h.text === "Local pre-turn"),
+        .some((h) => h.type === "user" && typeof h.text === "string" && h.text.includes("Local pre-turn")),
+    ).toBe(false);
+    expect(
+      engine
+        .getHistory()
+        .some((h) => h.type === "user" && typeof h.text === "string" && h.text.includes("Local pre-turn")),
     ).toBe(true);
+
+    // Explicit allowHistoryTransfer: true transfers history with NEVER_SAVED + tool payloads stripped & secrets scrubbed
+    const cloudSessionConsented = await engine.session("Sys", { allowHistoryTransfer: true });
+    const transferred = cloudSessionConsented.getChatHistory();
+    expect(
+      transferred.some(
+        (h) => h.type === "user" && typeof h.text === "string" && h.text.includes("Local pre-turn"),
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(transferred)).not.toContain("sk-secret1234567890abcdef");
+    expect(JSON.stringify(transferred)).not.toContain("OTP 999999");
+    expect(JSON.stringify(transferred)).toContain("ephemeral notification exchange omitted");
+    expect(JSON.stringify(transferred)).not.toContain("functionCall");
+    expect(JSON.stringify(transferred)).not.toContain("/etc/passwd");
 
     // Switch back to local via bindTaskModel and verify routedSession is cleared cleanly
     engine.bindTaskModel({ taskId: "cloud", provider: "local-llama", modelId: "auto" });

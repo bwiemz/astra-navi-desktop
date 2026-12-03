@@ -834,6 +834,8 @@ export class AstraDaemon {
       dataRoutingPolicy: this.dataRoutingPolicy,
       offlineCoordinator: this.offlineCoordinator,
       providerConfigs: () => this.config.value.providers,
+      home: this.environment.home,
+      userName: this.environment.userName,
       fetchImpl: this.options.fetchImpl,
       onStatus: (status) => this.uiBridge.onEngineStatus?.(status),
       onDownloadUpdate: (dl) => this.uiBridge.onDownloadUpdate?.(dl),
@@ -859,7 +861,10 @@ export class AstraDaemon {
     this.learner = new Learner({
       memory,
       recall: this.recall,
-      ask: (instructions, text, signal) => thinker.sideQuestion(instructions, text, signal),
+      ask: (instructions, text, signal) =>
+        thinker.effectiveLocality?.().leavesMachine
+          ? Promise.resolve(null)
+          : thinker.sideQuestion(instructions, text, signal),
       journalFile: journalFile(this.dataPath),
       quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
       userAddress: () => this.config.value.character.userAddress,
@@ -1100,6 +1105,11 @@ export class AstraDaemon {
     });
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
+    const exclusionPolicy = new ExclusionPolicy({
+      home: this.environment.home,
+      workspace: this.environment.workspace,
+      dataDir: this.dataPath,
+    });
 
     this.brain = new Brain({
       config: this.config,
@@ -1136,6 +1146,9 @@ export class AstraDaemon {
       compiledSkills: this.compiledSkills ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
+      exclusionPolicy,
+      dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
+      offlineCoordinator: this.offlineCoordinator ?? undefined,
       onTrace: (trace) => {
         const ttsMs = this.uiBridge.getTtsMsThisTurn?.() ?? 0;
         const enriched: TurnTrace =
@@ -1212,11 +1225,6 @@ export class AstraDaemon {
 
     // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
     if (!this.subsystems.has("memory")) {
-      const exclusionPolicy = new ExclusionPolicy({
-        home: this.environment.home,
-        workspace: this.environment.workspace,
-        dataDir: this.dataPath,
-      });
       const vaultRag =
         this.config.value.wave2.vaultRoots.length > 0
           ? new VaultRagIndex({

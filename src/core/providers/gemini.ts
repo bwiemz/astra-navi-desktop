@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } fr
 import {
   buildOpenAiToolNameMap,
   parseClaimDecisionScore,
+  type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
@@ -158,9 +159,40 @@ class GeminiChatSession implements ChatSessionLike {
 
     for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
       if (options.signal?.aborted) break;
+      let effectiveSystem = this.systemPrompt;
+      if (options.beforeModelStep) {
+        const hookRes = await options.beforeModelStep({
+          step,
+          kind: "prompt",
+          provider: "gemini",
+          locality: this.adapter.locality,
+          systemPrompt: effectiveSystem,
+          messages: contents,
+        });
+        if (hookRes?.systemPrompt !== undefined) {
+          effectiveSystem = hookRes.systemPrompt;
+        }
+        if (hookRes?.scrubText) {
+          const scrub = hookRes.scrubText;
+          effectiveSystem = scrub(effectiveSystem);
+          for (const entry of contents) {
+            for (const part of entry.parts) {
+              if (typeof part.text === "string") {
+                part.text = scrub(part.text);
+              }
+              if (part.functionResponse?.response) {
+                const resp = part.functionResponse.response;
+                if (typeof resp["result"] === "string") {
+                  resp["result"] = scrub(resp["result"]);
+                }
+              }
+            }
+          }
+        }
+      }
       const stepRes = await this.adapter.sendGenerateRequest({
         modelId: this.modelId,
-        system: this.systemPrompt,
+        system: effectiveSystem,
         contents,
         tools,
         dataClassification: this.dataClassification,
@@ -220,7 +252,7 @@ class GeminiChatSession implements ChatSessionLike {
 
   async decide(
     checkSpec: unknown,
-    extra?: { signal?: AbortSignal },
+    extra?: { signal?: AbortSignal; beforeModelStep?: BeforeModelStepHook },
   ): Promise<{ claimed: { value: number } }> {
     const lastModel = [...this.history].reverse().find((item) => item.type === "model");
     const lastReply =
@@ -240,12 +272,39 @@ class GeminiChatSession implements ChatSessionLike {
         ? claimed["instruction"]
         : "Does the reply claim an action was carried out?";
 
+    let decideSystem = 'Reply ONLY with JSON {"claimed": <number 0.0..1.0>} and nothing else.';
+    const decideContents: GeminiContent[] = [
+      { role: "user", parts: [{ text: `${instruction}\n\nReply:\n${lastReply.slice(0, 4000)}` }] },
+    ];
+    if (extra?.beforeModelStep) {
+      const hookRes = await extra.beforeModelStep({
+        step: 0,
+        kind: "decide",
+        provider: "gemini",
+        locality: this.adapter.locality,
+        systemPrompt: decideSystem,
+        messages: decideContents,
+      });
+      if (hookRes?.systemPrompt !== undefined) {
+        decideSystem = hookRes.systemPrompt;
+      }
+      if (hookRes?.scrubText) {
+        const scrub = hookRes.scrubText;
+        decideSystem = scrub(decideSystem);
+        for (const entry of decideContents) {
+          for (const part of entry.parts) {
+            if (typeof part.text === "string") {
+              part.text = scrub(part.text);
+            }
+          }
+        }
+      }
+    }
+
     const res = await this.adapter.sendGenerateRequest({
       modelId: this.modelId,
-      system: 'Reply ONLY with JSON {"claimed": <number 0.0..1.0>} and nothing else.',
-      contents: [
-        { role: "user", parts: [{ text: `${instruction}\n\nReply:\n${lastReply.slice(0, 4000)}` }] },
-      ],
+      system: decideSystem,
+      contents: decideContents,
       tools: [],
       dataClassification: this.dataClassification,
       maxTokens: 256,

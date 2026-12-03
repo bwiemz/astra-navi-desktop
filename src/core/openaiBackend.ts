@@ -667,6 +667,24 @@ export async function openAiSideQuestion(
   }
 }
 
+export interface BeforeModelStepContext {
+  step: number;
+  kind: "prompt" | "decide";
+  provider?: "openai" | "anthropic" | "gemini" | "mlx" | "local-llama";
+  locality?: InferenceScope;
+  systemPrompt: string;
+  messages: unknown[];
+}
+
+export interface BeforeModelStepResult {
+  systemPrompt?: string;
+  scrubText?: (text: string) => string;
+}
+
+export type BeforeModelStepHook = (
+  ctx: BeforeModelStepContext,
+) => Promise<BeforeModelStepResult | void> | BeforeModelStepResult | void;
+
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
   maxParallelFunctionCalls?: number;
@@ -679,6 +697,7 @@ export interface ChatSessionPromptOptions {
   topK?: number;
   tokenBias?: unknown;
   budgets?: unknown;
+  beforeModelStep?: BeforeModelStepHook;
   onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
   onFunctionCallParamsChunk?: (chunk: {
     callIndex: number;
@@ -696,7 +715,11 @@ export interface ChatSessionLike {
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   decide(
     options: unknown,
-    extra?: { functions?: ChatSessionModelFunctions; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionModelFunctions;
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ): Promise<{ claimed: { value: number } }>;
   dispose(): void;
 }
@@ -836,7 +859,11 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
   async decide(
     checkSpec: unknown,
-    extra?: { functions?: ChatSessionModelFunctions; signal?: AbortSignal },
+    extra?: {
+      functions?: ChatSessionModelFunctions;
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
   ): Promise<{ claimed: { value: number } }> {
     const lastModel = [...this.history].reverse().find((item) => item.type === "model");
     const lastReply =
@@ -901,6 +928,25 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       max_tokens: 1_024,
       stream: false,
     };
+
+    if (extra?.beforeModelStep) {
+      const hookRes = await extra.beforeModelStep({
+        step: 0,
+        kind: "decide",
+        provider: "openai",
+        locality: this.locality.scope,
+        systemPrompt: basePayload.messages[0]?.content ?? "",
+        messages: basePayload.messages,
+      });
+      if (hookRes?.systemPrompt !== undefined && basePayload.messages[0]) {
+        basePayload.messages[0].content = hookRes.systemPrompt;
+      }
+      if (hookRes?.scrubText) {
+        for (const msg of basePayload.messages) {
+          msg.content = hookRes.scrubText(msg.content);
+        }
+      }
+    }
 
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
@@ -978,6 +1024,32 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     try {
       for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
         if (options.signal?.aborted) break;
+
+        if (options.beforeModelStep) {
+          const currentSystem = wire[0]?.role === "system" ? (wire[0].content ?? "") : this.systemPrompt;
+          const hookRes = await options.beforeModelStep({
+            step,
+            kind: "prompt",
+            provider: "openai",
+            locality: this.locality.scope,
+            systemPrompt: currentSystem,
+            messages: wire,
+          });
+          if (hookRes?.systemPrompt !== undefined) {
+            if (wire[0]?.role === "system") {
+              wire[0].content = hookRes.systemPrompt;
+            } else if (hookRes.systemPrompt.trim()) {
+              wire.unshift({ role: "system", content: hookRes.systemPrompt });
+            }
+          }
+          if (hookRes?.scrubText) {
+            for (const msg of wire) {
+              if (typeof msg.content === "string") {
+                msg.content = hookRes.scrubText(msg.content);
+              }
+            }
+          }
+        }
 
         const stepResult = await this.streamOneStep(wire, tools, options, nameMap);
         if (stepResult.text) {
