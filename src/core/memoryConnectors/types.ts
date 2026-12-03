@@ -152,7 +152,7 @@ const CONNECTOR_KIND_ALIASES: Readonly<Record<string, ConnectorKind>> = {
 export function normalizeConnectorKind(raw: string): ConnectorKind | null {
   const key = raw.trim().toLowerCase();
   if (!key || key === "all" || key === "*") return null;
-  return CONNECTOR_KIND_ALIASES[key] ?? null;
+  return Object.hasOwn(CONNECTOR_KIND_ALIASES, key) ? (CONNECTOR_KIND_ALIASES[key] ?? null) : null;
 }
 
 export function requireSingleConnectorKind(raw: unknown): ConnectorKind {

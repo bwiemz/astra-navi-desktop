@@ -2142,7 +2142,7 @@ export class MemoryStore {
         if (normSubj && m.subject !== normSubj) return false;
         if (normField && m.field !== normField) return false;
         if (!options.includeQuarantined && m.quarantined === true) return false;
-        if (!options.includeOutsideTainted && inferProvenanceClass(m) === "outside_tainted") {
+        if (!options.includeOutsideTainted && isUntrustedOrLocalOnlyMemory(m)) {
           return false;
         }
         return isValidAtTime(m, asOfIso);

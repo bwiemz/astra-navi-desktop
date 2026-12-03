@@ -5,6 +5,8 @@ import type { MemoryConnectorRecord } from "./types.ts";
 
 const MARKER_TAG_RE =
   /<\s*\/?\s*(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA)\b[^>]*>/gi;
+const BRACKET_MARKER_RE =
+  /\[\s*\/?\s*(?:system|assistant|user|instructions?|memories|owner_rules|policy|tool_call|function_call|UNTRUSTED_CONNECTOR_DATA|QUARANTINED_DATA|INST)\b[^\]]*\]/gi;
 const CHATML_TOKEN_RE = /<\|(?:im_start|im_end|endoftext|system|assistant|user|eot_id|start_header_id|end_header_id)\|>/gi;
 const PROVENANCE_SPOOF_TEXT_RE = /\[?\s*provenance(?:_class)?\s*[:=]\s*owner_direct\s*\]?/gi;
 
@@ -12,6 +14,7 @@ export function sanitizeConnectorFragment(raw: string, maxChars = 1200): string 
   const cleaned = withoutSecrets(withoutUnseen(raw, { keepBreaks: true }))
     .replace(CHATML_TOKEN_RE, "[stripped-control-token]")
     .replace(MARKER_TAG_RE, "[stripped-role-tag]")
+    .replace(BRACKET_MARKER_RE, "[stripped-bracket-tag]")
     .replace(PROVENANCE_SPOOF_TEXT_RE, "[stripped-provenance-marker]")
     .replace(/\s+/g, " ")
     .trim();

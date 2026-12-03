@@ -54,6 +54,7 @@ import {
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
+import type { OfflineState } from "../core/offlineCoordinator.ts";
 import { dataDir, memoryFile, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
@@ -105,12 +106,14 @@ import type {
   HardwareRecommendationView,
   ListenerTargetId,
   ModelDownloadStatusView,
+  OfflineSettingsView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
   ProfileRestoreActionResult,
   SettingsPatch,
   SettingsView,
   SupportBundleResultView,
+  SyncSettingsSummaryView,
 } from "../shared/settings.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
@@ -209,6 +212,16 @@ export interface SettingsIpcDeps {
   dreamingStatus?(): DreamingStatusView;
   onDreamingChanged?(): void;
   runDreamingNow?(): Promise<DreamingReport>;
+  offlineState?(): OfflineState | null;
+  onOfflineChanged?(): void;
+  checkConnectivity?(): Promise<OfflineState | null>;
+  replayOfflineOutbox?(): Promise<{
+    replayed: number;
+    failed: number;
+    remaining: number;
+    skippedOffline: boolean;
+  }>;
+  syncStatus?(): SyncSettingsSummaryView;
   listSkills?(): Promise<SkillIndexEntry[]>;
   previewMigration?(input: {
     from: MigrationSourceKind;
@@ -706,6 +719,27 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         lastCheckedAt: null,
         lastReport: null,
       },
+      offline: (() => {
+        const st = deps.offlineState?.();
+        return {
+          online: st?.online ?? !config.value.offline.forced,
+          mode: st?.mode ?? (config.value.offline.forced ? "offline_reduced" : "normal"),
+          forced: st?.forcedOffline ?? config.value.offline.forced,
+          autoDetect: st?.autoDetect ?? config.value.offline.autoDetect,
+          queuedJobs: st?.queuedJobs ?? 0,
+          lastCheckedAt: st?.lastCheckedAt ?? null,
+          reason: st?.reason ?? null,
+        };
+      })(),
+      sync: deps.syncStatus?.() ?? {
+        initialized: false,
+        nodeId: null,
+        pairedPeers: config.value.wave2.lanPeers.length,
+        recordCount: 0,
+        listenerEnabled: config.value.listeners.sync.enabled,
+        listenerRunning: false,
+        listenerUrl: null,
+      },
       tier10: { ...config.value.tier10 },
     };
   }
@@ -1098,6 +1132,17 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             })(),
           }
         : {}),
+      ...(patch.offline !== undefined
+        ? {
+            offline: {
+              ...config.value.offline,
+              ...(patch.offline.forced !== undefined ? { forced: patch.offline.forced } : {}),
+              ...(patch.offline.autoDetect !== undefined
+                ? { autoDetect: patch.offline.autoDetect }
+                : {}),
+            },
+          }
+        : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -1168,6 +1213,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.tier10?.nightlyHygiene !== undefined) {
       deps.onDreamingChanged?.();
+    }
+    if (patch.offline !== undefined) {
+      deps.onOfflineChanged?.();
     }
     if (patch.startAtLogin !== undefined) {
       await setStartAtLogin(patch.startAtLogin);
@@ -2415,6 +2463,46 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             error: error instanceof Error ? error.message : String(error),
           };
         }
+      },
+    );
+    ipcMain.handle(
+      "settings:check-connectivity",
+      async (event): Promise<{ state: OfflineSettingsView; view: SettingsView }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.checkConnectivity) {
+          await deps.checkConnectivity();
+        }
+        const view = settingsView();
+        return {
+          state: view.offline ?? {
+            online: !config.value.offline.forced,
+            mode: config.value.offline.forced ? "offline_reduced" : "normal",
+            forced: config.value.offline.forced,
+            autoDetect: config.value.offline.autoDetect,
+            queuedJobs: 0,
+            lastCheckedAt: null,
+            reason: null,
+          },
+          view,
+        };
+      },
+    );
+    ipcMain.handle(
+      "settings:replay-offline-outbox",
+      async (
+        event,
+      ): Promise<{
+        replayed: number;
+        failed: number;
+        remaining: number;
+        skippedOffline: boolean;
+        view: SettingsView;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const res = deps.replayOfflineOutbox
+          ? await deps.replayOfflineOutbox()
+          : { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+        return { ...res, view: settingsView() };
       },
     );
     ipcMain.handle("settings:list-skills", async (event): Promise<SkillIndexEntry[]> => {

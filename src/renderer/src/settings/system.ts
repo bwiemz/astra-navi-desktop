@@ -170,6 +170,25 @@ export function showSystem(view: SettingsView): void {
   } else {
     updateBtn.disabled = false;
   }
+
+  const offlineStatus = document.getElementById("offline-status");
+  const offlineForced = document.getElementById("offlineForced") as HTMLInputElement | null;
+  const offlineAutoDetect = document.getElementById("offlineAutoDetect") as HTMLInputElement | null;
+  if (view.offline) {
+    if (offlineForced) offlineForced.checked = view.offline.forced;
+    if (offlineAutoDetect) offlineAutoDetect.checked = view.offline.autoDetect;
+    if (offlineStatus) {
+      offlineStatus.classList.remove("mcp-badge-ok", "mcp-badge-off", "mcp-badge-err");
+      offlineStatus.classList.add(view.offline.online ? "mcp-badge-ok" : "mcp-badge-off");
+      const modeText = view.offline.forced
+        ? "Forced Offline (Reduced)"
+        : view.offline.online
+          ? "Online · Normal"
+          : "Offline · Reduced";
+      const q = view.offline.queuedJobs > 0 ? ` · ${view.offline.queuedJobs} queued` : "";
+      offlineStatus.textContent = `${modeText}${q}`;
+    }
+  }
 }
 
 export function wireSystem(
@@ -443,6 +462,50 @@ export function wireSystem(
       })
       .finally(() => {
         exportBundleBtn.disabled = false;
+      });
+  });
+
+  const offlineForced = document.getElementById("offlineForced") as HTMLInputElement | null;
+  offlineForced?.addEventListener("change", () => {
+    void savePatch({ offline: { forced: offlineForced.checked } });
+  });
+
+  const offlineAutoDetect = document.getElementById("offlineAutoDetect") as HTMLInputElement | null;
+  offlineAutoDetect?.addEventListener("change", () => {
+    void savePatch({ offline: { autoDetect: offlineAutoDetect.checked } });
+  });
+
+  const offlineCheckBtn = document.getElementById("offline-check-btn") as HTMLButtonElement | null;
+  offlineCheckBtn?.addEventListener("click", () => {
+    offlineCheckBtn.disabled = true;
+    void bridge
+      .checkConnectivity()
+      .then((res) => {
+        onView(res.view);
+        stamp(res.state.online ? "Connectivity verified (online)" : "Offline reduced mode active");
+      })
+      .catch(() => stamp("Could not check connectivity.", true))
+      .finally(() => {
+        offlineCheckBtn.disabled = false;
+      });
+  });
+
+  const offlineReplayBtn = document.getElementById("offline-replay-btn") as HTMLButtonElement | null;
+  offlineReplayBtn?.addEventListener("click", () => {
+    offlineReplayBtn.disabled = true;
+    void bridge
+      .replayOfflineOutbox()
+      .then((res) => {
+        onView(res.view);
+        stamp(
+          res.skippedOffline
+            ? "Skipped outbox replay while offline"
+            : `Replayed ${res.replayed} queued job(s) (${res.remaining} remaining)`,
+        );
+      })
+      .catch(() => stamp("Could not replay offline outbox.", true))
+      .finally(() => {
+        offlineReplayBtn.disabled = false;
       });
   });
 }

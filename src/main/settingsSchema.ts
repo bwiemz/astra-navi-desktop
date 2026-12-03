@@ -239,14 +239,30 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
-    connectors: z.strictObject({
-      files: FilesConnectorPatchSchema.optional(),
-      email: ConnectorSinglePatchSchema.optional(),
-      chat: ConnectorSinglePatchSchema.optional(),
-      browser: ConnectorSinglePatchSchema.optional(),
-      calendar: ConnectorSinglePatchSchema.optional(),
-      transcript: ConnectorSinglePatchSchema.optional(),
-      screenTimeline: ConnectorSinglePatchSchema.optional(),
+    connectors: z
+      .strictObject({
+        files: FilesConnectorPatchSchema.optional(),
+        email: ConnectorSinglePatchSchema.optional(),
+        chat: ConnectorSinglePatchSchema.optional(),
+        browser: ConnectorSinglePatchSchema.optional(),
+        calendar: ConnectorSinglePatchSchema.optional(),
+        transcript: ConnectorSinglePatchSchema.optional(),
+        screenTimeline: ConnectorSinglePatchSchema.optional(),
+      })
+      .superRefine((val, ctx) => {
+        const enabledEntries = Object.entries(val).filter(
+          ([, entry]) => entry !== undefined && entry.enabled === true,
+        );
+        if (enabledEntries.length > 1) {
+          ctx.addIssue({
+            code: "custom",
+            message: "Only one connector may be enabled per explicit opt-in change.",
+          });
+        }
+      }),
+    offline: z.strictObject({
+      forced: z.boolean().optional(),
+      autoDetect: z.boolean().optional(),
     }),
   })
   .partial()

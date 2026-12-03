@@ -175,8 +175,32 @@ export interface SettingsView {
   connectors: ConnectorStatusView[];
   /** Idle memory dreaming status (default-off, local-only, gated on AC/game/VRAM). */
   dreaming?: DreamingStatusView;
+  /** Offline mode, auto-detection & outbox queue state. */
+  offline?: OfflineSettingsView;
+  /** Lazy E2E encrypted LAN sync summary (metadata only; never includes keys). */
+  sync?: SyncSettingsSummaryView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
+}
+
+export interface OfflineSettingsView {
+  online: boolean;
+  mode: "normal" | "offline_reduced";
+  forced: boolean;
+  autoDetect: boolean;
+  queuedJobs: number;
+  lastCheckedAt: string | null;
+  reason: string | null;
+}
+
+export interface SyncSettingsSummaryView {
+  initialized: boolean;
+  nodeId: string | null;
+  pairedPeers: number;
+  recordCount: number;
+  listenerEnabled: boolean;
+  listenerRunning: boolean;
+  listenerUrl: string | null;
 }
 
 export interface DreamingStatusView {
@@ -502,6 +526,10 @@ export interface SettingsPatch {
   tier10?: Partial<Tier10Settings>;
   listeners?: ListenersSettingsPatch;
   connectors?: ConnectorsSettingsPatch;
+  offline?: Partial<{
+    forced: boolean;
+    autoDetect: boolean;
+  }>;
 }
 
 export type SettingsPage = "learned" | "actions" | "self-check";
@@ -698,6 +726,14 @@ export interface SettingsBridge {
     { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
   >;
   listSkills(): Promise<SkillIndexEntry[]>;
+  checkConnectivity(): Promise<{ state: OfflineSettingsView; view: SettingsView }>;
+  replayOfflineOutbox(): Promise<{
+    replayed: number;
+    failed: number;
+    remaining: number;
+    skippedOffline: boolean;
+    view: SettingsView;
+  }>;
   previewMigration(input: {
     from: MigrationSourceKind;
     sourceDir?: string;

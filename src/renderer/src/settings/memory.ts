@@ -276,6 +276,19 @@ export function showDreamingStatus(view: SettingsView): void {
   } else {
     statusEl.textContent = "Enabled · waiting for idle AC window (local-only)";
   }
+
+  const syncStatusEl = document.getElementById("sync-summary-status");
+  if (syncStatusEl && view.sync) {
+    const listenerState = view.sync.listenerRunning
+      ? `listener ${view.sync.listenerUrl ?? "on"}`
+      : view.sync.listenerEnabled
+        ? "listener enabled (stopped)"
+        : "/sync listener off by default";
+    const initLabel = view.sync.initialized
+      ? `Active (${view.sync.nodeId ?? "local"})`
+      : "Lazy (not initialized)";
+    syncStatusEl.textContent = `${initLabel} · ${view.sync.pairedPeers} paired peer(s) · ${view.sync.recordCount} record(s) · ${listenerState}`;
+  }
 }
 
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {

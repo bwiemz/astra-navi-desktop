@@ -757,11 +757,13 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     const renderedText = root.allText();
     expect(renderedText).toContain("Plugins Live on Linux");
     expect(renderedText).toContain("rootless Linux bubblewrap (bwrap)");
-    expect(renderedText).toContain("M5 Chat Preview");
-    expect(renderedText).toContain("M5 Preview");
+    expect(renderedText).toContain("M5 Live Integration");
+    expect(renderedText).toContain("Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)");
+    expect(renderedText).toContain("sync-identity.enc");
     expect(renderedText).not.toContain("Experimental Preview — Not Connected to Live Chat Yet");
     expect(renderedText).not.toContain("not wired into live chat tools yet");
     expect(renderedText).not.toContain("node identity resets on restart");
+    expect(renderedText).not.toContain("no inbound /sync listener yet");
 
     expect(renderedText).toContain("Linux-only (bwrap required)");
     expect(renderedText).toContain("bwrap Unavailable");

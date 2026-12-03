@@ -19,6 +19,7 @@ import type {
   McpServerAddRequest,
   MemoryManagerSnapshot,
   ModelDownloadStatusView,
+  OfflineSettingsView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
   ProfileRestoreActionResult,
@@ -228,6 +229,19 @@ const bridge: SettingsBridge = {
       { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
     >,
   listSkills: () => ipcRenderer.invoke("settings:list-skills") as Promise<SkillIndexEntry[]>,
+  checkConnectivity: () =>
+    ipcRenderer.invoke("settings:check-connectivity") as Promise<{
+      state: OfflineSettingsView;
+      view: SettingsView;
+    }>,
+  replayOfflineOutbox: () =>
+    ipcRenderer.invoke("settings:replay-offline-outbox") as Promise<{
+      replayed: number;
+      failed: number;
+      remaining: number;
+      skippedOffline: boolean;
+      view: SettingsView;
+    }>,
   previewMigration: (input: { from: MigrationSourceKind; sourceDir?: string }) =>
     ipcRenderer.invoke("settings:preview-migration", input) as Promise<
       { ok: true; report: MigrationImportReport } | { ok: false; error: string }

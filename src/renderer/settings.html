@@ -1033,6 +1033,13 @@
           <span class="what">Manual dreaming check</span>
           <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
         </div>
+        <h3>Encrypted LAN Sync</h3>
+        <div class="row">
+          <span class="what">Peer sync status</span>
+          <span id="sync-summary-status" class="why" role="status" aria-live="polite"
+            >Lazy (not initialized) · 0 paired peer(s) · /sync listener off by default</span
+          >
+        </div>
       </section>
 
       <section id="sec-search" class="panel advanced-only">
@@ -1318,6 +1325,22 @@
             >Exports hardware, self-check, bootstrap status, and redacted recent errors. Never
             includes chat history, memory, SSH hosts, or keys.</span
           >
+        </div>
+        <div class="row">
+          <span class="what">Offline reduced mode</span>
+          <span id="offline-status" class="mcp-badge mcp-badge-ok">Online · Normal</span>
+          <div class="backup-actions">
+            <button id="offline-check-btn" type="button" class="quiet">Check Connectivity</button>
+            <button id="offline-replay-btn" type="button" class="quiet">Replay Outbox</button>
+          </div>
+          <label class="row switch">
+            <input id="offlineForced" type="checkbox" />
+            <span class="what">Force offline reduced mode (block cloud &amp; remote MCP)</span>
+          </label>
+          <label class="row switch">
+            <input id="offlineAutoDetect" type="checkbox" />
+            <span class="what">Auto-detect connectivity (passive NIC check + active probe when enabled)</span>
+          </label>
         </div>
         <label class="row switch advanced-only">
           <input id="leanMemory" type="checkbox" />

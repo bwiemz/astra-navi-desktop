@@ -27,7 +27,7 @@ export function renderWorkbenchWave2Panel(
     el(
       "p",
       "muted",
-      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG auto-recall and inbound LAN Peer Sync (/sync listener) remain M5 previews.",
+      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline, and LAN Peer Sync supports encrypted CRDT deltas (inbound /sync listener is opt-in and off by default).",
     ),
   );
   wrap.append(previewBanner);
@@ -37,11 +37,11 @@ export function renderWorkbenchWave2Panel(
   const vaultHead = el("div", "card-header");
   const vaultTitle = el("div");
   vaultTitle.append(
-    el("h2", undefined, "Local Vault & Codebase RAG Folders (M5 Chat Preview)"),
+    el("h2", undefined, "Local Vault & Codebase RAG Folders (M5 Live Integration)"),
     el(
       "p",
       "muted",
-      "M5 preview (indexed locally for memory.search RPC; not auto-injected into live chat prompts yet): approve and locally index Markdown, code, or PDF folders. Symlink escapes, .env, SSH keys, and broad home directories are always blocked.",
+      "Wired into Recall, memory.search RPC, and HybridPipeline local-first retrieval: approve and locally index Markdown, code, or PDF folders. Symlink escapes, .env, SSH keys, and broad home directories are always blocked.",
     ),
   );
   const reindexBtn = el("button", undefined, "Reindex All Approved");
@@ -113,11 +113,11 @@ export function renderWorkbenchWave2Panel(
   const syncHead = el("div", "card-header");
   const syncTitle = el("div");
   syncTitle.append(
-    el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (M5 Preview)"),
+    el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)"),
     el(
       "p",
       "muted",
-      `M5 preview (no inbound /sync listener yet; node identity persists locally) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
+      `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
     ),
   );
   syncHead.append(syncTitle);

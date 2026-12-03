@@ -860,6 +860,30 @@ const settings = createSettingsController({
     }
     return daemon.runDreamingNow();
   },
+  offlineState: () => daemon?.getOfflineCoordinator()?.getState() ?? null,
+  onOfflineChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  checkConnectivity: async () => {
+    const coord = daemon?.getOfflineCoordinator();
+    if (!coord) return null;
+    return coord.checkConnectivity({ forceProbe: true });
+  },
+  replayOfflineOutbox: async () => {
+    const coord = daemon?.getOfflineCoordinator();
+    if (!coord) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+    return coord.replayOutbox();
+  },
+  syncStatus: () =>
+    daemon?.getSyncStatus() ?? {
+      initialized: false,
+      nodeId: null,
+      pairedPeers: config.value.wave2.lanPeers.length,
+      recordCount: 0,
+      listenerEnabled: config.value.listeners.sync.enabled,
+      listenerRunning: false,
+      listenerUrl: null,
+    },
   listSkills: async () => daemon?.listSkills() ?? [],
   previewMigration: async (input) => {
     if (!daemon) throw new Error("AstraDaemon is not running.");
