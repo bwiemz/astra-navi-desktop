@@ -1,6 +1,6 @@
 # Astra Navi (`astra-navi-desktop`) — Architectural Upgrade Plan (Pillars R1–R8)
 
-**Status:** Target R1–R8 Blueprint — Milestone M1 (Live Security, Privacy, Routing Fixes, Electron Baseline, Test Isolation & Docs Truth Pass) Complete; Milestones M2–M5 Hardening & Wiring Planned (see [`docs/CLAIMS.md`](CLAIMS.md))  
+**Status:** Target R1–R8 Blueprint — Milestones M1–M2 (Live Security, Privacy, Routing Fixes, Electron Baseline, Test Isolation, Encryption at Rest & Migrations) Complete; Milestones M3–M5 Hardening & Wiring Planned (see [`docs/CLAIMS.md`](CLAIMS.md))  
 **Base Platform:** `astra-navi-desktop` v1.0.0-rc.1 (`main`, R1–R8 universal runtime + Phases 0–4 baseline)  
 **Primary Runtime Target:** Node 24+ TypeScript (`erasableSyntaxOnly`), Electron 45+ thin desktop shell, Linux (X11 & Wayland), Windows 11, macOS, Android (`phone-app/`), iOS (`ios-app/`)
 

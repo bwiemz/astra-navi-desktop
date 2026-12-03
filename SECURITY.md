@@ -48,7 +48,7 @@ npm run eval -- --fuzz
 # Static rule-conflict and policy audit against configuration & standing orders
 npm run eval -- --audit
 
-# Full TypeScript typecheck, ESLint, and 196 Vitest unit test suites (3,141 tests)
+# Full TypeScript typecheck, ESLint, and 200 Vitest unit test suites (3,181 tests)
 npm run check
 
 # 49 independent 5-tier E2E & Tier-5 adversarial security suites (491 tests)

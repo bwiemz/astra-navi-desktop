@@ -5,7 +5,7 @@ A local-first, daemon-backed personal AI runtime and 3D desktop companion that w
 Everything runs on your own computer by default. There is no account to create, no subscription, and no required cloud API key. Local language models (`node-llama-cpp` GGUF, MLX, loopback `llama-server`), speech recognition (`Moonshine`/`Whisper`), neural TTS (`Kokoro-82M` ONNX), embeddings, and vision run directly on your hardware — and when you opt in to cloud models (Claude, GPT, or Gemini via `astra models bind` CLI / `config.json`, or OpenAI-compatible servers via Settings -> Mind) per task (all Off by default with per-session consent), fail-closed data routing rules (`~/finance/**`, credentials, password managers, incognito/private windows, and banking sites) keep sensitive data strictly on your machine.
 
 - **Codebase & Evaluation Suite:** Open-source under the **[MIT License](LICENSE)** ([`bwiemz/astra-navi-desktop`](https://github.com/bwiemz/astra-navi-desktop))
-- **Architecture & Open Ecosystem Specs:** Full 8-pillar target design (including planned M2–M5 capabilities tracked in **[docs/CLAIMS.md](docs/CLAIMS.md)**) in **[docs/ARCHITECTURE_UPGRADE_PLAN.md](docs/ARCHITECTURE_UPGRADE_PLAN.md)**, protocol/security spec in **[docs/OPEN_SPEC.md](docs/OPEN_SPEC.md)**, and local REST/SSE OpenAPI 3.1 contract in **[docs/api/openapi.yaml](docs/api/openapi.yaml)**
+- **Architecture & Open Ecosystem Specs:** Full 8-pillar target design (including planned M3–M5 capabilities tracked in **[docs/CLAIMS.md](docs/CLAIMS.md)**) in **[docs/ARCHITECTURE_UPGRADE_PLAN.md](docs/ARCHITECTURE_UPGRADE_PLAN.md)**, protocol/security spec in **[docs/OPEN_SPEC.md](docs/OPEN_SPEC.md)**, and local REST/SSE OpenAPI 3.1 contract in **[docs/api/openapi.yaml](docs/api/openapi.yaml)**
 - **Security Architecture & Audits:** Documented in **[SECURITY.md](SECURITY.md)** (`npm run eval -- --fuzz`, `npm run eval -- --audit`, `npm run test:e2e`, and `tests/securityBoundariesAudit.test.ts`)
 - **Benchmarks & GPU Verification:** Live RTX PRO 4500 Blackwell 212-case 4B/9B/27B evals (up to **`95.7%`** overall on 27B and **`89.5%`** on 4B, **`100%` Nothing Leaked**), prompt budgets, routing coverage, rolling catalog verification, and cross-platform live VM validation in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**
 - **Default 3D Character & BYO VRM / MMD / 2D Rigs:** Ships with compiled **Astra Navi** (`assets/models/ai-navigator/`, All-Rights-Reserved bundled-app asset license), native **VRM 1.0** (`VRMC_springBone` + blendshapes + `.vrma`), encrypted **MMD `.pmx`/`.vmd`** bundles, and MIT **Layered Sprite 2D Rigs** — see **[NOTICE.md](NOTICE.md)**
@@ -17,7 +17,7 @@ Everything runs on your own computer by default. There is no account to create, 
 
 | Platform / Feature | Status | Notes |
 | --- | --- | --- |
-| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**planned M4**); **`196/196`** unit suites (`3,141/3,141`) and **`49/49`** E2E suites (`491/491`) passing |
+| **Linux x86_64** (Wayland + X11; KDE Plasma, GNOME, Hyprland, Sway, X11 fallback) | **Supported & Verified Live** | Primary dev/GPU workstation target; `systemd --user` unit, XDG Desktop Portals, AT-SPI2 / `hands.py` + Rust `linux-hands`, Btrfs/Snapper CoW snapshots, rootless `bwrap` plugin sandboxing (**planned M4**); **`200/200`** unit suites (`3,181/3,181`) and **`49/49`** E2E suites (`491/491`) passing |
 | **Windows 11 64-bit** | **Supported & Verified Live (VM)** | Verified live on clean Windows 11 Pro (`10.0.26300`): Task Scheduler / Service XML, Named Pipe IPC (user-SID scoped), zero-dependency pure-Node RFC 5280 TLS certs (no `openssl.exe` required), live Microsoft VSS snapshots + ReFS Dev Drive CoW contracts, `.NET 9` NativeAOT `win-hands.exe`, `500/500` fuzz gate, `0` audit issues (plugins planned M4 as Linux-only) |
 | **macOS (`darwin`, Tahoe 26.3)** | **Verified Live (VM); Physical Apple Silicon MLX Pending** | Verified live on macOS Tahoe 26.3 (`Darwin 25.3.0`): `launchd` plist, live APFS `cp -c` clone snapshots + undo, `/private/etc` + SIP root symlink hardening, `UNIX_PATH_MAX` socket normalization, `500/500` fuzz gate, `125/128` E2E subset (3 Linux-only `bwrap`/`hands.py` tests excluded). Plugin sandboxing is **planned (M4, Linux-only `bwrap` — macOS/Windows fail closed)**. Physical Apple Silicon MLX GPU benchmarking awaits Apple Silicon hardware |
 | **Android Station Companion** (`phone-app/`) | **Compiled & Verified Live (API 30 + API 35)** | `app.astranavi.station` APK compiles via `scripts/build-android.sh` with QR + NSD mDNS discovery, 64-hex HTTPS cert pinning, `BiometricPrompt` signed approval tokens, scoped `CAMERA` borrow, `AlertPollerService` (`ACCESS_NETWORK_STATE`), and offline outbox; verified live on Android 11 VM & Android 15 (API 35) emulator |
@@ -144,7 +144,7 @@ Full 212-case category breakdowns (including `100%` Vision Sidecar across all 3 
 ## Development & Repository Map
 
 ```sh
-npm run check                  # TypeScript (node + web), ESLint, and 196 Vitest unit suites (3,141 tests)
+npm run check                  # TypeScript (node + web), ESLint, and 200 Vitest unit suites (3,181 tests)
 npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites (491 tests)
 npm run build                  # Electron main + preload + renderer bundle
 npm run benchmark:catalog      # Verify rolling model catalog, fuzz gate, and grammar/loop stress checks
@@ -176,4 +176,4 @@ npm run package:dry            # Verify release packaging manifest & detected ov
 | `phone-app/` & `ios-app/` | Android companion APK (`app.astranavi.station`, built by `scripts/build-android.sh`) + iOS PWA & SwiftUI sources |
 | `docs/` | Claims ledger (`CLAIMS.md`), architecture blueprint (`ARCHITECTURE_UPGRADE_PLAN.md`), Open Ecosystem Spec (`OPEN_SPEC.md`), OpenAPI 3.1 (`api/openapi.yaml`), distribution & triage playbooks |
 | `train/` & `evals/` | Local LoRA SFT/embedder trainer (`train/lora.py`), 212-case live eval suite, 500-case fuzz gate, and `BENCHMARKS.md` |
-| `tests/` | 196 unit suites (`3,141` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`49` files, `491` tests) |
+| `tests/` | 200 unit suites (`3,181` tests) + `tests/e2e/` 5-tier opaque-box & adversarial security suites (`49` files, `491` tests) |
