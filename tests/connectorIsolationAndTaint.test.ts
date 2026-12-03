@@ -716,4 +716,119 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
 
     store.close();
   });
+
+  it("excludes quarantined and untrusted/tainted/local-only records by default in hybridSearch without asOf while surfacing them when audit flags are explicitly set", async () => {
+    const root = await makeTempDir("astra-hybrid-audit-");
+    const dataDir = join(root, "data");
+    const store = new HerStore(join(dataDir, "her.db"));
+    const memory = new MemoryStore(join(dataDir, "memory.json"), store);
+    await memory.load();
+
+    const recallLex = new Recall(memory, offlineEmbedder, store);
+
+    const mTrusted = (
+      await memory.save({
+        kind: "fact",
+        text: "Project canaryalpha owner verified architecture note",
+        provenanceClass: "owner_direct",
+      })
+    ).memory;
+
+    const mQuarantined = (
+      await memory.save({
+        kind: "fact",
+        text: "Project canaryalpha quarantined note",
+        provenanceClass: "owner_direct",
+      })
+    ).memory;
+    expect(await recallLex.quarantineAndDrop(mQuarantined.id, "manual audit quarantine")).toBe(true);
+
+    const mTaintedCand = await memory.quarantineTaintedCandidate({
+      kind: "fact",
+      text: "Project canaryalpha tainted candidate note",
+      reason: "Extracted from untrusted mail",
+    });
+
+    const mOutside = (
+      await memory.save({
+        kind: "fact",
+        text: "Project canaryalpha external untrusted connector email",
+        source: "imported",
+        provenanceClass: "imported",
+        trust: "untrusted",
+        tainted: true,
+        classification: "local-only",
+        connectorKind: "email",
+        tags: ["connector"],
+      })
+    ).memory;
+
+    // 1. Default lexical-fallback hybridSearch WITHOUT asOf returns ONLY mTrusted.
+    const defaultLex = await recallLex.hybridSearch("canaryalpha", {
+      allowLexicalFallback: true,
+      limit: 10,
+    });
+    expect(defaultLex.results.map((r) => r.memory.id)).toEqual([mTrusted.id]);
+
+    // 2. Partial flag checks WITHOUT asOf preserve strict boundaries for the unset flag.
+    const onlyQuarantined = await recallLex.hybridSearch("canaryalpha", {
+      allowLexicalFallback: true,
+      limit: 10,
+      includeQuarantined: true,
+    });
+    expect(new Set(onlyQuarantined.results.map((r) => r.memory.id))).toEqual(
+      new Set([mTrusted.id, mQuarantined.id]),
+    );
+
+    const onlyOutside = await recallLex.hybridSearch("canaryalpha", {
+      allowLexicalFallback: true,
+      limit: 10,
+      includeOutsideTainted: true,
+    });
+    expect(new Set(onlyOutside.results.map((r) => r.memory.id))).toEqual(
+      new Set([mTrusted.id, mOutside.id]),
+    );
+
+    // 3. Full audit lexical-fallback hybridSearch WITHOUT asOf returns all 4 records.
+    const auditLex = await recallLex.hybridSearch("canaryalpha", {
+      allowLexicalFallback: true,
+      limit: 10,
+      includeQuarantined: true,
+      includeOutsideTainted: true,
+    });
+    expect(new Set(auditLex.results.map((r) => r.memory.id))).toEqual(
+      new Set([mTrusted.id, mQuarantined.id, mTaintedCand.id, mOutside.id]),
+    );
+
+    // 4. Semantic-mode Recall WITHOUT asOf: strict default isolation + full audit surfacing.
+    const semanticEmbedder: Embedder = {
+      async embed(texts) {
+        return texts.map((t) => {
+          const lower = t.toLowerCase();
+          return lower.includes("canaryalpha")
+            ? new Float32Array([0.9, 0.4358899, 0, 0])
+            : new Float32Array([0, 0, 1, 0]);
+        });
+      },
+    };
+    const recallSem = new Recall(memory, semanticEmbedder, store);
+
+    const defaultSemBefore = await recallSem.hybridSearch("canaryalpha", { limit: 10 });
+    expect(defaultSemBefore.results.map((r) => r.memory.id)).toEqual([mTrusted.id]);
+
+    const auditSem = await recallSem.hybridSearch("canaryalpha", {
+      limit: 10,
+      includeQuarantined: true,
+      includeOutsideTainted: true,
+    });
+    expect(new Set(auditSem.results.map((r) => r.memory.id))).toEqual(
+      new Set([mTrusted.id, mQuarantined.id, mTaintedCand.id, mOutside.id]),
+    );
+
+    // Cached semantic vectors for quarantined/tainted entries must never leak back into default queries.
+    const defaultSemAfter = await recallSem.hybridSearch("canaryalpha", { limit: 10 });
+    expect(defaultSemAfter.results.map((r) => r.memory.id)).toEqual([mTrusted.id]);
+
+    store.close();
+  });
 });

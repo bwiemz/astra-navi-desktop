@@ -529,6 +529,8 @@ export class Recall {
           includeInvalidated: options.includeInvalidated,
           includeQuarantined: options.includeQuarantined,
           includeOutsideTainted: options.includeOutsideTainted,
+          includeUntrusted: options.includeOutsideTainted,
+          includeLocalOnly: options.includeOutsideTainted,
         });
     const pool = rawPool.filter(
       (m) =>
@@ -579,7 +581,12 @@ export class Recall {
     const queryTokens = meaningfulTokens(query);
     const trigramTerms = extractTrigramTerms(query);
 
-    if (!options.asOf && !options.includeInvalidated) {
+    if (
+      !options.asOf &&
+      !options.includeInvalidated &&
+      !options.includeQuarantined &&
+      !options.includeOutsideTainted
+    ) {
       const wordMatches = this.store
         .scored(query, options.namespace)
         .filter((entry) => poolIds.has(entry.memory.id));
@@ -622,8 +629,9 @@ export class Recall {
         }
       }
     } else {
-      // Historical point-in-time query (`asOf`): score lexical & trigram strictly over the
-      // temporally valid candidate pool so invalidated memories never need active FTS rows.
+      // Historical point-in-time (`asOf`) or explicit audit queries (`includeInvalidated`,
+      // `includeQuarantined`, `includeOutsideTainted`): score lexical & trigram strictly over
+      // the candidate pool so invalidated, quarantined, or tainted records do not need active FTS rows.
       for (const memory of pool) {
         const text = searchableText(memory);
         const memTokens = new Set(tokenize(text));
