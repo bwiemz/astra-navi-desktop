@@ -278,10 +278,7 @@ export class ConversationArchive {
           raw = (await readFileNoFollow(this.file)).toString("utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            console.warn("[archive] could not read past conversations:", error);
-            this.loaded = true;
-            this.loadError = null;
-            return;
+            throw error;
           }
         }
         const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
@@ -380,12 +377,14 @@ export class ConversationArchive {
     try {
       raw = (await readFileNoFollow(this.file)).toString("utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[archive] could not read past conversations:", error);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.loaded = true;
+        this.loadError = null;
+        return;
       }
-      this.loaded = true;
-      this.loadError = null;
-      return;
+      this.loaded = false;
+      this.loadError = error;
+      throw error;
     }
     const turns = this.parseLegacy(raw);
     this.turns = turns.slice(-this.limit);

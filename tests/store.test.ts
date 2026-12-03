@@ -719,4 +719,48 @@ describe("records backed by HerStore", () => {
       expect(() => new HerStore(fifoDb)).toThrow(/Refused non-regular WAL file/i);
     }
   });
+
+  it("fails closed on non-ENOENT errors (symlink/FIFO) in unencrypted ConversationArchive.load()", async () => {
+    if (process.platform === "win32") return;
+    const embedder = makeTestEmbedder();
+
+    // 1. File-only unencrypted ConversationArchive refuses symlink & FIFO without marking loaded
+    const realFile = join(dir, "real-conv.jsonl");
+    await writeFile(realFile, '{"at":"2026-12-01T00:00:00Z","said":"hi","reply":"ok"}\n');
+    const symFile = join(dir, "sym-conversations.jsonl");
+    symlinkSync(realFile, symFile);
+
+    const fileArchive = new ConversationArchive(symFile, embedder, 100);
+    await expect(fileArchive.load()).rejects.toThrow(/Refused symlink/i);
+    await expect(
+      fileArchive.add({
+        at: "2026-12-01T00:01:00Z",
+        said: "new",
+        reply: "msg",
+        outside: false,
+      }),
+    ).rejects.toThrow(/failed load\(\)/i);
+
+    const fifoFile = join(dir, "fifo-conversations.jsonl");
+    execFileSync("mkfifo", [fifoFile]);
+    const fifoArchive = new ConversationArchive(fifoFile, embedder, 100);
+    await expect(fifoArchive.load()).rejects.toThrow(/Refused non-regular/i);
+
+    // 2. HerStore-backed unencrypted ConversationArchive refuses symlinked legacy conversations.jsonl
+    const store = new HerStore(dbFile);
+    try {
+      const storeArchive = new ConversationArchive(symFile, embedder, 100, store);
+      await expect(storeArchive.load()).rejects.toThrow(/Refused symlink/i);
+      await expect(
+        storeArchive.add({
+          at: "2026-12-01T00:01:00Z",
+          said: "new",
+          reply: "msg",
+          outside: false,
+        }),
+      ).rejects.toThrow(/failed load\(\)/i);
+    } finally {
+      store.close();
+    }
+  });
 });
