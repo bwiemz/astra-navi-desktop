@@ -299,4 +299,73 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
       await daemon.stop();
     }
   });
+
+  it("propagates live daemon RPC errors (e.g. consent required) without silently falling back to a standalone AstraDaemon", async () => {
+    const daemonDir = await makeTempDir("astra-cli-daemon-");
+    const localCliDir = await makeTempDir("astra-cli-local-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = localCliDir;
+    const sockPath = join(daemonDir, "daemon.sock");
+    const tokenFile = join(daemonDir, "daemon.token");
+
+    let remoteFetches = 0;
+    const daemon = new AstraDaemon({
+      dataDirOverride: daemonDir,
+      socketPath: sockPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+      fetchImpl: async () => {
+        remoteFetches += 1;
+        return sseReply("[[neutral]] Should not be called without consent.");
+      },
+    });
+    await daemon.start();
+
+    try {
+      await daemon.getConfigStore().update({
+        providers: {
+          ...daemon.getConfigStore().value.providers,
+          openai: {
+            enabled: true,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-cli-rpc-prop-1234567890",
+          },
+        },
+        routing: {
+          ...daemon.getConfigStore().value.routing,
+          bindings: {
+            default: { provider: "openai", modelId: "gpt-4.1" },
+          },
+        },
+      });
+      daemon.syncRoutingAndOfflineFromConfig();
+
+      let standaloneCreated = 0;
+      const out = captureStream();
+      const err = captureStream();
+      const nonTtyStdin = Object.assign(Readable.from([]), { isTTY: false });
+
+      const code = await runCli(["chat", "hello"], {
+        stdout: out.stream,
+        stderr: err.stream,
+        stdin: nonTtyStdin,
+        createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+        createDaemon: () => {
+          standaloneCreated += 1;
+          return new AstraDaemon({
+            dataDirOverride: localCliDir,
+            startIpcServer: false,
+            skipBackgroundTimers: true,
+          });
+        },
+      });
+
+      expect(code).toBe(1);
+      expect(standaloneCreated).toBe(0);
+      expect(remoteFetches).toBe(0);
+      expect(err.text()).toContain("Off-machine inference consent required");
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

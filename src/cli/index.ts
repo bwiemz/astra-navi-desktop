@@ -117,16 +117,20 @@ async function withClientOrStandalone<T>(
 ): Promise<{ via: "daemon" | "standalone"; result: T }> {
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+    let connected = false;
     try {
       await client.connect();
+      connected = true;
+    } catch {
+      await client.close().catch(() => undefined);
+    }
+    if (connected) {
       try {
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
-        await client.close();
+        await client.close().catch(() => undefined);
       }
-    } catch {
-      await client.close().catch(() => undefined);
     }
   }
 
