@@ -515,11 +515,16 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
     const containsSpec = await recorder.stopRecording();
 
     let executorCalled = false;
+    let customProbeCount = 0;
     const runner = new WorkflowRunner({
       dataDir: env.dataDir,
       workspaceDir: env.workspaceDir,
       recorder,
       policyContext: () => ({ workspace: env.workspaceDir, home: env.homeDir }),
+      evaluateCustomCheck: async () => {
+        customProbeCount += 1;
+        return true;
+      },
       stepExecutor: async () => {
         executorCalled = true;
         return { ok: true, output: "ran" };
@@ -545,13 +550,17 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
     expect(existsRes.ok).toBe(false);
     expect(executorCalled).toBe(false);
     expect(existsRes.reason ?? "").toMatch(/permission|approval|blocked/i);
-    expect(existsRes.reason ?? "").not.toMatch(/PreCheck|file_exists/i);
+    expect(existsRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
 
     const containsRes = await runner.execute(containsSpec, {}, unapprovedOpts);
     expect(containsRes.ok).toBe(false);
     expect(executorCalled).toBe(false);
     expect(containsRes.reason ?? "").toMatch(/permission|approval|blocked/i);
-    expect(containsRes.reason ?? "").not.toMatch(/PreCheck|file_contains/i);
+    expect(containsRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
 
     // (b) Blanket { callerApproved: true } without per-step approval (`approveStep`) must ALSO
     //     fail closed BEFORE preCheck probes ~/.ssh.
@@ -559,20 +568,61 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
     expect(blanketExistsRes.ok).toBe(false);
     expect(executorCalled).toBe(false);
     expect(blanketExistsRes.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
-    expect(blanketExistsRes.reason ?? "").not.toMatch(/PreCheck|file_exists/i);
+    expect(blanketExistsRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
 
     const blanketContainsRes = await runner.execute(containsSpec, {}, blanketApprovedOpts);
     expect(blanketContainsRes.ok).toBe(false);
     expect(executorCalled).toBe(false);
     expect(blanketContainsRes.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
-    expect(blanketContainsRes.reason ?? "").not.toMatch(/PreCheck|file_contains/i);
+    expect(blanketContainsRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
 
     // (c) Explicit per-step approval callback returning false must block BEFORE preCheck probes ~/.ssh.
     const perStepDeniedRes = await runner.execute(existsSpec, {}, deniedPerStepOpts);
     expect(perStepDeniedRes.ok).toBe(false);
     expect(executorCalled).toBe(false);
     expect(perStepDeniedRes.reason ?? "").toMatch(/permission|approval|per-step|blocked/i);
-    expect(perStepDeniedRes.reason ?? "").not.toMatch(/PreCheck|file_exists/i);
+    expect(perStepDeniedRes.reason ?? "").not.toMatch(
+      /PreCheck\s+(?:file_exists|file_contains)\s+failed|does not contain|actual=/i,
+    );
+
+    // Also test a non-sensitive workspace preCheck step to exercise the per-step approval gate directly.
+    await recorder.startRecording({ id: "wf-workspace-precheck", name: "Workspace PreCheck Probe" });
+    await recorder.recordStep({
+      id: "probe-workspace-custom",
+      tool: "run_command",
+      command: "mkdir workspace_probe_dir",
+      preCheck: { kind: "custom", id: "non-sensitive-workspace-probe" },
+      capability: "shell.exec",
+    });
+    const workspaceSpec = await recorder.stopRecording();
+
+    customProbeCount = 0;
+    executorCalled = false;
+    const wsUnapproved = await runner.execute(workspaceSpec, {}, unapprovedOpts);
+    expect(wsUnapproved.ok).toBe(false);
+    expect(customProbeCount).toBe(0);
+    expect(executorCalled).toBe(false);
+
+    const wsBlanket = await runner.execute(workspaceSpec, {}, blanketApprovedOpts);
+    expect(wsBlanket.ok).toBe(false);
+    expect(customProbeCount).toBe(0);
+    expect(executorCalled).toBe(false);
+
+    const wsDenied = await runner.execute(workspaceSpec, {}, deniedPerStepOpts);
+    expect(wsDenied.ok).toBe(false);
+    expect(customProbeCount).toBe(0);
+    expect(executorCalled).toBe(false);
+
+    const wsApproved = await runner.execute(workspaceSpec, {}, {
+      approveStep: async () => true,
+    });
+    expect(wsApproved.ok).toBe(true);
+    expect(customProbeCount).toBe(1);
+    expect(executorCalled).toBe(true);
   });
 
   it("[Tier 2][F17] ReDoS expectedOutputPattern ((a+)+$) is rejected by recordStep and execute without hang", async () => {

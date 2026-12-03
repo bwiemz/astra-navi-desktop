@@ -165,11 +165,80 @@ function splitMarkdownTableCells(trimmedLine: string): string[] {
   return cells;
 }
 
+function unfoldDocProseLines(content: string): string[] {
+  const rawLines = content.split(/\r?\n/);
+  const logicalLines: string[] = [];
+  let yamlBlock: { indent: number; lines: string[] } | null = null;
+  let proseBuffer: string[] = [];
+
+  const flushProse = (): void => {
+    if (proseBuffer.length > 0) {
+      logicalLines.push(proseBuffer.join(" "));
+      proseBuffer = [];
+    }
+  };
+
+  const flushYamlLines = (): void => {
+    if (yamlBlock && yamlBlock.lines.length > 0) {
+      logicalLines.push(yamlBlock.lines.join(" "));
+      yamlBlock.lines = [];
+    }
+  };
+
+  for (const rawLine of rawLines) {
+    const normalized = rawLine.replace(/^\t+/, (tabs) => "  ".repeat(tabs.length));
+    const indent = /^( *)/.exec(normalized)?.[1]?.length ?? 0;
+    const trimmed = normalized.trim();
+
+    if (yamlBlock) {
+      if (trimmed === "") {
+        flushYamlLines();
+        logicalLines.push("");
+        continue;
+      }
+      if (indent > yamlBlock.indent) {
+        yamlBlock.lines.push(trimmed);
+        continue;
+      }
+      flushYamlLines();
+      yamlBlock = null;
+    }
+
+    if (/^[A-Za-z0-9_.-]+:\s*[>|][+-]?\d*\s*$/.test(trimmed)) {
+      flushProse();
+      logicalLines.push(normalized);
+      yamlBlock = { indent, lines: [] };
+      continue;
+    }
+
+    const isStructuredOrBreak =
+      trimmed === "" ||
+      trimmed.startsWith("|") ||
+      trimmed.startsWith(">") ||
+      trimmed.startsWith("```") ||
+      /^#{1,6}\s/.test(trimmed) ||
+      /^( *)(?:[-*+]|\d+[.)])\s+/.test(normalized) ||
+      /^[A-Za-z0-9_.-]+:(?:\s|$)/.test(trimmed);
+
+    if (isStructuredOrBreak) {
+      flushProse();
+      logicalLines.push(normalized);
+      continue;
+    }
+
+    proseBuffer.push(trimmed);
+  }
+
+  flushYamlLines();
+  flushProse();
+  return logicalLines;
+}
+
 function findPositiveDocClaims(content: string, claimPattern: RegExp): string[] {
   const positives: string[] = [];
   let negatedListState: { headerIndent: number; seenItem: boolean } | null = null;
 
-  for (const rawLine of content.split(/\r?\n/)) {
+  for (const rawLine of unfoldDocProseLines(content)) {
     const normalizedLine = rawLine.replace(/^\t+/, (tabs) => "  ".repeat(tabs.length));
     const trimmed = normalizedLine.trim();
 
@@ -421,7 +490,12 @@ describe("E2E-M2 F15: Per-Listener Threat Models & Claims Ledger", () => {
       { path: "docs/api/openapi.yaml", content: openApiHeader },
       { path: "docs/OPEN_SPEC.md", content: await readRepoDoc("docs/OPEN_SPEC.md") },
       { path: "README.md", content: await readRepoDoc("README.md") },
-      { path: "docs/CLAIMS.md", content: await readClaimsOrFail() },
+      {
+        path: "docs/CLAIMS.md",
+        // Exclude verbatim unit-test title citations (`tests/... :: "..."`) such as F02/dryRun
+        // run_command tests so only actual product claims in docs/CLAIMS.md are evaluated.
+        content: (await readClaimsOrFail()).replace(/`tests\/[^`]+`\s*::\s*"[^"]*"/g, ""),
+      },
     ];
 
     const forbiddenPositiveClaims: Array<{ label: string; pattern: RegExp }> = [

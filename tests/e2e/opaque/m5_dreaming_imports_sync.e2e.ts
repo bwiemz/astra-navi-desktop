@@ -542,20 +542,45 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
       expect(rep.ran).toBe(false);
     }
 
-    // Cloud route refusal in MemoryDreamer / canRunMemoryDreaming
-    const cloudRouteWindow = {
-      enabled: true,
-      userAway: true,
-      gameActive: false,
-      conversationActive: false,
-      idleMinutes: 30,
-      onAcPower: true,
-      gpuTempC: 50,
+    // Cloud route refusal in MemoryDreamer / canRunMemoryDreaming and DataRoutingPolicy
+    const cloudRouteWindows: readonly DreamingWindowState[] = [
+      {
+        enabled: true,
+        userAway: true,
+        gameActive: false,
+        conversationActive: false,
+        idleMinutes: 30,
+        onAcPower: true,
+        gpuTempC: 50,
+        inferenceLocalityLeavesMachine: true,
+      },
+      {
+        enabled: true,
+        userAway: true,
+        gameActive: false,
+        conversationActive: false,
+        idleMinutes: 30,
+        onAcPower: true,
+        gpuTempC: 50,
+        localOnly: false,
+      },
+    ];
+    for (const cloudWin of cloudRouteWindows) {
+      expect(canRunMemoryDreaming(cloudWin).allowed).toBe(false);
+      const cloudRep = await dreamer.dream(cloudWin);
+      expect(cloudRep.ran).toBe(false);
+    }
+
+    const dreamingPolicy = new DataRoutingPolicy({
+      home: env.homeDir,
+      workspace: env.workspaceDir,
+    });
+    const dreamingRemoteDecision = dreamingPolicy.evaluate({
+      dataKinds: ["dreaming"],
       targetLocality: "remote-internet",
-    } as unknown as DreamingWindowState;
-    expect(canRunMemoryDreaming(cloudRouteWindow).allowed).toBe(false);
-    const cloudRep = await dreamer.dream(cloudRouteWindow);
-    expect(cloudRep.ran).toBe(false);
+    });
+    expect(dreamingRemoteDecision.allowed).toBe(false);
+    expect(dreamingRemoteDecision.mode).toBe("local-only");
 
     // Zero memories mutated across all refused runs
     expect(memStore.all()).toHaveLength(initialCount);

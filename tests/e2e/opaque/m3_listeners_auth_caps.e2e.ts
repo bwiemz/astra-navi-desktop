@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
+import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { assertNoSecretsInOutput } from "../helpers/assertions.ts";
 import { CONTRACT_TARGETS, probeContractTarget, probeTargetModule } from "../helpers/contractProbe.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
@@ -60,6 +61,7 @@ interface A2aTransportModuleLike extends Record<string, unknown> {
 
 interface A2aAgentCardModuleLike extends Record<string, unknown> {
   A2aTaskBroker?: new (options?: Record<string, unknown>) => { enabled: boolean };
+  buildAstraAgentCard?: (options?: Record<string, unknown>) => Record<string, unknown>;
   startA2aLanServer?: (options: Record<string, unknown>) => Promise<{
     url: string;
     port: number;
@@ -896,14 +898,18 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     const ownerToken = "f14-t2-owner-token";
     const healthOnlyToken = "f14-t2-health-only";
     const publicOnlyToken = "f14-t2-public-only";
-    const scopedTokens = [
-      { token: healthOnlyToken, id: "health-only", scopes: ["health"] },
+    const ownerMemoryScope = {
+      namespaces: ["*"],
+      visibilities: ["public", "shared", "private"] as const,
+      allowEpisodes: true,
+    };
+    const tokens = [
+      { token: healthOnlyToken, id: "health-only", scopes: ["read:health"] },
       {
         token: publicOnlyToken,
         id: "public-only",
-        scopes: ["memory:read"],
-        pathGlobs: [join(env.workspaceDir, "public", "**")],
-        namespaces: ["public"],
+        scopes: ["read:memory"],
+        memoryScope: { namespaces: ["public"] },
       },
     ];
 
@@ -911,7 +917,8 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      bearerTokenMemoryScope: ownerMemoryScope,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: { workspace: env.workspaceDir, home: env.homeDir },
@@ -954,7 +961,8 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: ownerToken,
-      scopedTokens,
+      bearerTokenMemoryScope: ownerMemoryScope,
+      tokens,
       memory,
       dataDir: env.dataDir,
       policyContext: { workspace: env.workspaceDir, home: env.homeDir },
@@ -1010,16 +1018,16 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     const tokOwner = "f14-t2-owner-taint-token";
     const tokA = "f14-t2-rate-client-a";
     const tokB = "f14-t2-rate-client-b";
-    const scopedTokens = [
-      { token: tokA, id: "client-a", scopes: ["health", "memory:read"] },
-      { token: tokB, id: "client-b", scopes: ["health", "memory:read"] },
+    const tokens = [
+      { token: tokA, id: "client-a", scopes: ["read:health", "read:memory"] },
+      { token: tokB, id: "client-b", scopes: ["read:health", "read:memory"] },
     ];
 
     const api = new apiMod.LocalApiServer({
       host: "127.0.0.1",
       port: 0,
       bearerToken: tokOwner,
-      scopedTokens,
+      tokens,
       rateLimitPerMinute: 60,
       memory,
       dataDir: env.dataDir,
@@ -1033,7 +1041,7 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       host: "127.0.0.1",
       port: 0,
       bearerToken: tokOwner,
-      scopedTokens,
+      tokens,
       rateLimitPerMinute: 60,
       memory,
       dataDir: env.dataDir,
@@ -1154,8 +1162,8 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     const apiRate = new apiMod.LocalApiServer({
       host: "127.0.0.1",
       port: 0,
-      bearerToken: tokA,
-      scopedTokens,
+      bearerToken: tokOwner,
+      tokens,
       rateLimitPerMinute: 3,
       memory,
       dataDir: env.dataDir,
@@ -1168,8 +1176,8 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       transport: "http",
       host: "127.0.0.1",
       port: 0,
-      bearerToken: tokA,
-      scopedTokens,
+      bearerToken: tokOwner,
+      tokens,
       rateLimitPerMinute: 3,
       memory,
       dataDir: env.dataDir,
@@ -1212,9 +1220,15 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     const a2aCardMod = await probeTargetModule<A2aAgentCardModuleLike>(
       "src/core/a2aAgentCard.ts",
       "A2aAgentCard",
-      ["A2aTaskBroker", "startA2aLanServer"],
+      ["A2aTaskBroker", "buildAstraAgentCard", "startA2aLanServer"],
     );
-    if (!a2aMod.A2aTransport || !a2aMod.validateA2aPeerUrl || !a2aCardMod.A2aTaskBroker || !a2aCardMod.startA2aLanServer) {
+    if (
+      !a2aMod.A2aTransport ||
+      !a2aMod.validateA2aPeerUrl ||
+      !a2aCardMod.A2aTaskBroker ||
+      !a2aCardMod.buildAstraAgentCard ||
+      !a2aCardMod.startA2aLanServer
+    ) {
       throw new Error("Missing A2A exports.");
     }
 
@@ -1269,13 +1283,17 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
     });
     expect(sendPlainRes.ok).toBe(false);
 
-    // 4. startA2aLanServer refuses plain http: without TLS
-    const broker = new a2aCardMod.A2aTaskBroker({ nodeId: "broker-no-http", enabled: true });
+    // 4. A2aTaskBroker uses validated AgentCard, startA2aLanServer rejects non-LAN public hosts,
+    //    and AstraDaemon wires only https: A2aTransport (never plain-HTTP startA2aLanServer)
+    const card = a2aCardMod.buildAstraAgentCard({ url: "https://127.0.0.1:47824" });
+    const broker = new a2aCardMod.A2aTaskBroker({ card, enabled: true });
+    expect(broker.enabled).toBe(true);
+
     let lanHandle: { url: string; close(): Promise<void> } | null = null;
     let lanErr: unknown;
     try {
       lanHandle = await a2aCardMod.startA2aLanServer({
-        host: "127.0.0.1",
+        host: "8.8.8.8",
         port: 0,
         broker,
         bearerToken: "f14-a2a-token",
@@ -1286,6 +1304,38 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       if (lanHandle) await lanHandle.close().catch(() => undefined);
     }
     expect(lanErr).toBeInstanceOf(Error);
+
+    await env.scopedProcessEnv(async () => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: env.dataDir,
+        workspaceDirOverride: env.workspaceDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      env.onDispose(() => daemon.stop());
+      await daemon.start();
+      await daemon.getConfigStore().update({
+        listeners: {
+          ...daemon.getConfigStore().value.listeners,
+          a2a: {
+            enabled: true,
+            lanOptIn: false,
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: "f14-a2a-token",
+            allowPublicRelay: false,
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig();
+
+      const status = daemon.getListenersStatus().a2a;
+      expect(status.running).toBe(true);
+      expect(status.baseUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
+
+      const plainHttpUrl = (status.baseUrl ?? "").replace(/^https:/, "http:");
+      await expect(fetch(`${plainHttpUrl}/a2a`, { method: "POST", body: "{}" })).rejects.toThrow();
+    });
   });
 
   it("[Tier 2][F14] A2aTransport rejects untrusted/missing mTLS cert, missing/wrong Bearer token, replay nonce (409), and oversized payload (413)", async () => {

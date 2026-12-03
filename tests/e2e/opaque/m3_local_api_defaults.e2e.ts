@@ -1347,7 +1347,7 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
     expect((lanWyErr as Error).message).not.toMatch(/EADDRNOTAVAIL/i);
     expect((lanWyErr as Error).message).toMatch(/lan|opt-in|loopback|refused/i);
 
-    // 3. With explicit allowLan: true, RFC1918 LAN bind passes policy validation
+    // 3. With explicit lanOptIn: true, RFC1918 LAN bind passes policy validation
     let optInA2a: A2aTransportLike | null = null;
     try {
       optInA2a = new a2aMod.A2aTransport({
@@ -1355,7 +1355,7 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
         host: "192.168.1.50",
         port: 0,
         mode: "https",
-        allowLan: true,
+        lanOptIn: true,
         privateKeyPem: keys.privateKey,
         publicKeyPem: keys.publicKey,
         bearerToken: "f13-token",
@@ -1380,7 +1380,7 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
       optInWy = new wyMod.WyomingBridgeServer({
         host: "192.168.1.50",
         port: 0,
-        allowLan: true,
+        lanOptIn: true,
         authToken: "f13-token",
       });
       await optInWy.start();

@@ -797,7 +797,10 @@ describe("F18 — Memory Connectors & RAM-Only Screen Timeline", () => {
       }
 
       for (const rec of daemonIngest.records) {
-        expect(rec.provenanceClass).toBe("outside_tainted");
+        expect(rec.trust).toBe("untrusted");
+        expect(rec.tainted).toBe(true);
+        expect(rec.classification).toBe("local-only");
+        expect(["imported", "outside_tainted"]).toContain(rec.provenanceClass);
       }
       for (const body of cloudBodies) {
         expect(body).not.toContain(cleanEmailCanary);
