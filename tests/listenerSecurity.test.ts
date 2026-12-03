@@ -289,6 +289,63 @@ describe("listenerSecurity", () => {
         ),
       ).toBe(false);
 
+      // Monotonic visibility: visibility:public tag must NEVER downgrade explicit private/shared visibility
+      const publicOnlyScope = normalizeMemoryAccessScope({ visibilities: ["public"] });
+      const sharedOnlyScope = normalizeMemoryAccessScope({ visibilities: ["shared"] });
+      const privateOnlyScope = normalizeMemoryAccessScope({ visibilities: ["private"] });
+
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "private", tags: ["visibility:public"] },
+          publicOnlyScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "private", tags: ["visibility:public"] },
+          defaultScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "private", tags: ["visibility:public"] },
+          privateOnlyScope,
+        ),
+      ).toBe(true);
+
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "shared", tags: ["visibility:public"] },
+          publicOnlyScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "shared", tags: ["visibility:public"] },
+          sharedOnlyScope,
+        ),
+      ).toBe(true);
+
+      // Undefined visibility can still adopt visibility:public unless private/sensitive escalates it
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", tags: ["visibility:public"] },
+          publicOnlyScope,
+        ),
+      ).toBe(true);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "public", tags: ["private"] },
+          publicOnlyScope,
+        ),
+      ).toBe(false);
+      expect(
+        isMemoryInAccessScope(
+          { kind: "fact", visibility: "public", sensitivity: "sensitive" },
+          defaultScope,
+        ),
+      ).toBe(false);
+
       // Episode defaults: enabled only when un-namespaced/wildcard AND shared visibility included
       expect(defaultScope.allowEpisodes).toBe(true);
       expect(normalizeMemoryAccessScope({ namespaces: ["*"], visibilities: ["shared"] }).allowEpisodes).toBe(true);

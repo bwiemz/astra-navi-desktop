@@ -769,6 +769,299 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     }
   });
 
+  it("enforces monotonic visibility when visibility:public tag appears on private or shared memories and SSE events", async () => {
+    const dir = await makeTempDir("astra-local-api-monotonic-vis-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+
+    const privateWithPubTag = await memory.save({
+      kind: "fact",
+      text: "MONOTONIC_PRIV_WITH_PUB_TAG",
+      provenanceClass: "owner_direct",
+      visibility: "private",
+      tags: ["visibility:public"],
+    });
+    const sharedWithPubTag = await memory.save({
+      kind: "fact",
+      text: "MONOTONIC_SHARED_WITH_PUB_TAG",
+      provenanceClass: "owner_direct",
+      visibility: "shared",
+      tags: ["visibility:public"],
+    });
+    const untaggedPubTag = await memory.save({
+      kind: "fact",
+      text: "MONOTONIC_UNTAGGED_PUB_TAG",
+      provenanceClass: "owner_direct",
+      tags: ["visibility:public"],
+    });
+
+    const publicOnlyToken = generateListenerToken();
+    const legacyToken = generateListenerToken();
+    const api = new LocalApiServer({
+      memory,
+      tokens: [
+        {
+          id: "tok-public-only",
+          token: publicOnlyToken,
+          scopes: ["read:health", "read:memory", "read:events"],
+          memoryScope: { visibilities: ["public"] },
+        },
+        {
+          id: "tok-legacy",
+          token: legacyToken,
+          scopes: ["read:health", "read:memory", "read:events"],
+        },
+      ],
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    // GET /v1/memory with public-only token
+    const pubListRes = await fetch(`${api.baseUrl}/v1/memory`, {
+      headers: { Authorization: `Bearer ${publicOnlyToken}` },
+    });
+    expect(pubListRes.status).toBe(200);
+    const pubListText = await pubListRes.text();
+    expect(pubListText).not.toContain(privateWithPubTag.memory.id);
+    expect(pubListText).not.toContain("MONOTONIC_PRIV_WITH_PUB_TAG");
+    expect(pubListText).not.toContain(sharedWithPubTag.memory.id);
+    expect(pubListText).not.toContain("MONOTONIC_SHARED_WITH_PUB_TAG");
+    expect(pubListText).toContain(untaggedPubTag.memory.id);
+
+    // GET /v1/memory/:id -> 404 for downgraded private/shared under public-only token
+    expect(
+      (
+        await fetch(`${api.baseUrl}/v1/memory/${privateWithPubTag.memory.id}`, {
+          headers: { Authorization: `Bearer ${publicOnlyToken}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(`${api.baseUrl}/v1/memory/${sharedWithPubTag.memory.id}`, {
+          headers: { Authorization: `Bearer ${publicOnlyToken}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    // GET /v1/memory/:id -> 404 for private-with-public-tag under legacy token (public+shared)
+    expect(
+      (
+        await fetch(`${api.baseUrl}/v1/memory/${privateWithPubTag.memory.id}`, {
+          headers: { Authorization: `Bearer ${legacyToken}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(`${api.baseUrl}/v1/memory/${sharedWithPubTag.memory.id}`, {
+          headers: { Authorization: `Bearer ${legacyToken}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    // POST /v1/memory/search under public-only token
+    const pubSearchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${publicOnlyToken}`,
+      },
+      body: JSON.stringify({ query: "MONOTONIC_" }),
+    });
+    expect(pubSearchRes.status).toBe(200);
+    const pubSearchText = await pubSearchRes.text();
+    expect(pubSearchText).not.toContain("MONOTONIC_PRIV_WITH_PUB_TAG");
+    expect(pubSearchText).not.toContain("MONOTONIC_SHARED_WITH_PUB_TAG");
+    expect(pubSearchText).toContain("MONOTONIC_UNTAGGED_PUB_TAG");
+
+    // POST /v1/memory/search under legacy token
+    const legSearchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${legacyToken}`,
+      },
+      body: JSON.stringify({ query: "MONOTONIC_" }),
+    });
+    expect(legSearchRes.status).toBe(200);
+    const legSearchText = await legSearchRes.text();
+    expect(legSearchText).not.toContain("MONOTONIC_PRIV_WITH_PUB_TAG");
+    expect(legSearchText).toContain("MONOTONIC_SHARED_WITH_PUB_TAG");
+
+    // SSE /v1/events enforcement
+    const controller = new AbortController();
+    const sseRes = await fetch(`${api.baseUrl}/v1/events`, {
+      headers: { Authorization: `Bearer ${publicOnlyToken}` },
+      signal: controller.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    if (!reader) throw new Error("Missing SSE body reader");
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    void (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) sseBuf += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // Abort closes stream
+      }
+    })();
+
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      api.emitEvent("memory.saved", {
+        visibility: "private",
+        tags: ["visibility:public"],
+        text: "SSE_MONOTONIC_PRIV_WITH_PUB_TAG",
+      });
+      api.emitEvent("memory.saved", {
+        visibility: "shared",
+        tags: ["visibility:public"],
+        text: "SSE_MONOTONIC_SHARED_WITH_PUB_TAG",
+      });
+      api.emitEvent("memory.saved", {
+        tags: ["visibility:public"],
+        text: "SSE_MONOTONIC_UNTAGGED_PUB_TAG",
+      });
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(sseBuf).not.toContain("SSE_MONOTONIC_PRIV_WITH_PUB_TAG");
+      expect(sseBuf).not.toContain("SSE_MONOTONIC_SHARED_WITH_PUB_TAG");
+      expect(sseBuf).toContain("SSE_MONOTONIC_UNTAGGED_PUB_TAG");
+    } finally {
+      controller.abort();
+    }
+  });
+
+  it("filters LocalEventBus-bridged events (<source>.<topic>) by domain segment scopes", async () => {
+    const eventBus = new LocalEventBus({ enabled: true });
+    const eventsOnlyToken = generateListenerToken();
+    const workMemEventsToken = generateListenerToken();
+    const api = new LocalApiServer({
+      eventBus,
+      tokens: [
+        {
+          id: "tok-bus-events-only",
+          token: eventsOnlyToken,
+          scopes: ["read:events"],
+        },
+        {
+          id: "tok-bus-work-mem",
+          token: workMemEventsToken,
+          scopes: ["read:events", "read:memory"],
+          memoryScope: { namespaces: ["work"], visibilities: ["public", "shared"] },
+        },
+      ],
+    });
+    closers.push(() => api.stop());
+    await api.start();
+
+    const openSse = async (token: string): Promise<{ controller: AbortController; getText: () => string }> => {
+      const controller = new AbortController();
+      const res = await fetch(`${api.baseUrl}/v1/events`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Missing SSE body reader");
+      const decoder = new TextDecoder();
+      let buf = "";
+      void (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) buf += decoder.decode(value, { stream: true });
+          }
+        } catch {
+          // Abort closes stream
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 30));
+      return { controller, getText: () => buf };
+    };
+
+    const eventsOnlyStream = await openSse(eventsOnlyToken);
+    const workMemStream = await openSse(workMemEventsToken);
+    try {
+      eventBus.emit({
+        source: "mqtt",
+        topic: "memory.saved",
+        payload: { namespace: "personal", tags: ["private"], text: "MQTT_MEMORY_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "memory.saved",
+        payload: { namespace: "work", visibility: "shared", text: "ECO_WORK_MEMORY_EVENT" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "mcp.called",
+        payload: { tool: "ECO_MCP_CALLED_LEAK" },
+      });
+      eventBus.emit({
+        source: "webhook",
+        topic: "a2a.message",
+        payload: { peer: "WEBHOOK_A2A_LEAK" },
+      });
+      eventBus.emit({
+        source: "dbus",
+        topic: "health.changed",
+        payload: { ok: false, secretFlag: "DBUS_HEALTH_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "task.created",
+        payload: { id: "ECO_TASK_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "workflows.updated",
+        payload: { id: "ECO_WORKFLOW_LEAK" },
+      });
+      eventBus.emit({
+        source: "ecosystem",
+        topic: "system.ping",
+        payload: { msg: "BUS_SYSTEM_PING_ALLOWED" },
+      });
+      api.emitEvent("system.ping", { msg: "SYSTEM_PING_ALLOWED" });
+
+      await new Promise((r) => setTimeout(r, 60));
+
+      const eventsOnlyText = eventsOnlyStream.getText();
+      expect(eventsOnlyText).not.toContain("MQTT_MEMORY_LEAK");
+      expect(eventsOnlyText).not.toContain("ECO_WORK_MEMORY_EVENT");
+      expect(eventsOnlyText).not.toContain("ECO_MCP_CALLED_LEAK");
+      expect(eventsOnlyText).not.toContain("WEBHOOK_A2A_LEAK");
+      expect(eventsOnlyText).not.toContain("DBUS_HEALTH_LEAK");
+      expect(eventsOnlyText).not.toContain("ECO_TASK_LEAK");
+      expect(eventsOnlyText).not.toContain("ECO_WORKFLOW_LEAK");
+      expect(eventsOnlyText).toContain("BUS_SYSTEM_PING_ALLOWED");
+      expect(eventsOnlyText).toContain("SYSTEM_PING_ALLOWED");
+
+      const workMemText = workMemStream.getText();
+      expect(workMemText).not.toContain("MQTT_MEMORY_LEAK");
+      expect(workMemText).toContain("ECO_WORK_MEMORY_EVENT");
+      expect(workMemText).not.toContain("ECO_MCP_CALLED_LEAK");
+      expect(workMemText).not.toContain("WEBHOOK_A2A_LEAK");
+      expect(workMemText).not.toContain("DBUS_HEALTH_LEAK");
+      expect(workMemText).toContain("SYSTEM_PING_ALLOWED");
+    } finally {
+      eventsOnlyStream.controller.abort();
+      workMemStream.controller.abort();
+    }
+  });
+
   it("enforces Slowloris and Slow-POST timeouts promptly while keeping SSE streams open", async () => {
     const token = generateListenerToken();
     const api = new LocalApiServer({

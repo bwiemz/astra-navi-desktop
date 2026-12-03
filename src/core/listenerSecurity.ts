@@ -586,7 +586,7 @@ export function isMemoryInAccessScope(
     tagsLower.has("private")
   ) {
     effectiveVisibility = "private";
-  } else if (tagsLower.has("visibility:public")) {
+  } else if (memory.visibility === undefined && tagsLower.has("visibility:public")) {
     effectiveVisibility = "public";
   }
 

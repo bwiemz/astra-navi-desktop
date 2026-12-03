@@ -452,8 +452,17 @@ export class LocalApiServer {
     data: Record<string, unknown>,
     identity: VerifiedListenerToken,
   ): boolean {
-    const normalized = eventName.trim().toLowerCase();
-    if (normalized.startsWith("memory.")) {
+    if (!this.tokenRegistry.hasScope(identity, "read:events")) {
+      return false;
+    }
+    const segments = eventName
+      .trim()
+      .toLowerCase()
+      .split(/[./:]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (segments.includes("memory")) {
       if (!this.tokenRegistry.hasScope(identity, "read:memory")) return false;
       if (!isMemoryInAccessScope(toMemoryScopeCandidate(data), identity.memoryScope)) {
         return false;
@@ -470,22 +479,21 @@ export class LocalApiServer {
       ) {
         return false;
       }
-      return true;
     }
-    if (normalized.startsWith("task.")) {
-      return this.tokenRegistry.hasScope(identity, "read:tasks");
+    if (segments.includes("task") || segments.includes("tasks")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:tasks")) return false;
     }
-    if (normalized.startsWith("workflow.")) {
-      return this.tokenRegistry.hasScope(identity, "read:workflows");
+    if (segments.includes("workflow") || segments.includes("workflows")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:workflows")) return false;
     }
-    if (normalized.startsWith("mcp.")) {
-      return this.tokenRegistry.hasScope(identity, "read:mcp");
+    if (segments.includes("mcp")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:mcp")) return false;
     }
-    if (normalized.startsWith("a2a.")) {
-      return this.tokenRegistry.hasScope(identity, "read:a2a");
+    if (segments.includes("a2a")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:a2a")) return false;
     }
-    if (normalized.startsWith("health.")) {
-      return this.tokenRegistry.hasScope(identity, "read:health");
+    if (segments.includes("health")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:health")) return false;
     }
     return true;
   }
