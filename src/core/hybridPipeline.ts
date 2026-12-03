@@ -16,6 +16,9 @@ export interface HybridContextItem {
   path?: string;
   candidatePaths?: readonly string[];
   app?: string;
+  apps?: readonly string[];
+  urls?: readonly string[];
+  titles?: readonly string[];
   dataKind?: string;
   dataKinds?: readonly string[];
   provenance?: ProvenanceClass;
@@ -59,9 +62,29 @@ export interface HybridPipelineOptions {
   vaultRag?: VaultRagIndex;
   vaultRoots?: readonly string[];
   recall?: Recall;
-  readLocalScreen?: () => Promise<{ app?: string; title?: string; text: string } | null>;
+  readLocalScreen?: () => Promise<{ app?: string; title?: string; url?: string; text: string } | null>;
   home?: string;
   userName?: string;
+}
+
+function extractUrlsFromTextFields(fields: readonly (string | undefined)[]): string[] {
+  const urls = new Set<string>();
+  for (const field of fields) {
+    const trimmed = field?.trim();
+    if (!trimmed) continue;
+    for (const r of extractMemoryPathRefs({ sourceExcerpt: trimmed })) {
+      if (r.isUrlField && r.ref.trim()) {
+        urls.add(r.ref.trim());
+      }
+    }
+    for (const m of trimmed.matchAll(
+      /(?:https?:\/\/|file:(?:\/\/|\/|(?:~|%7e))|file%3a)[^\s"'`()<>[\]{},;]+/gi,
+    )) {
+      const val = m[0]?.trim();
+      if (val) urls.add(val);
+    }
+  }
+  return [...urls];
 }
 
 function escapeRegExpLiteral(value: string): string {
@@ -159,6 +182,7 @@ export class HybridPipeline {
   private readLocalScreen?: () => Promise<{
     app?: string;
     title?: string;
+    url?: string;
     text: string;
   } | null>;
   private readonly home: string;
@@ -188,7 +212,9 @@ export class HybridPipeline {
   }
 
   setReadLocalScreen(
-    reader: (() => Promise<{ app?: string; title?: string; text: string } | null>) | undefined,
+    reader:
+      | (() => Promise<{ app?: string; title?: string; url?: string; text: string } | null>)
+      | undefined,
   ): void {
     this.readLocalScreen = reader;
   }
@@ -240,10 +266,21 @@ export class HybridPipeline {
     if (req.useScreen && this.readLocalScreen) {
       const screen = await this.readLocalScreen().catch(() => null);
       if (screen && screen.text.trim()) {
+        const screenApp = screen.app?.trim();
+        const screenTitle = screen.title?.trim();
+        const screenUrlField = typeof screen.url === "string" ? screen.url.trim() : "";
+        const screenUrls = new Set<string>(
+          extractUrlsFromTextFields([screenUrlField, screenTitle, screen.text]),
+        );
+        if (screenUrlField) {
+          screenUrls.add(screenUrlField);
+        }
         collected.push({
           id: "screen-front",
           sourceKind: "screen",
-          app: screen.app,
+          ...(screenApp ? { app: screenApp, apps: [screenApp] } : {}),
+          ...(screenTitle ? { titles: [screenTitle] } : {}),
+          ...(screenUrls.size > 0 ? { urls: [...screenUrls] } : {}),
           provenance: "outside_tainted",
           text: `${screen.title ? `Window "${screen.title}": ` : ""}${screen.text}`,
         });
@@ -294,15 +331,27 @@ export class HybridPipeline {
       for (const item of recalled) {
         const mem = item.memory;
         const candidateSet = new Set<string>();
+        const urlSet = new Set<string>();
         if (typeof mem.connectorUri === "string" && mem.connectorUri.trim()) {
-          candidateSet.add(mem.connectorUri.trim());
+          const uri = mem.connectorUri.trim();
+          candidateSet.add(uri);
+          if (/^(?:https?|file):/i.test(uri) || /^file%3a/i.test(uri)) {
+            urlSet.add(uri);
+          }
+          for (const u of extractUrlsFromTextFields([uri])) {
+            urlSet.add(u);
+          }
         }
         for (const r of extractMemoryPathRefs({
           tags: mem.tags,
           sourceExcerpt: mem.sourceExcerpt,
         })) {
-          if (!r.isUrlField && r.ref.trim()) {
-            candidateSet.add(r.ref.trim());
+          const ref = r.ref.trim();
+          if (!ref) continue;
+          if (r.isUrlField) {
+            urlSet.add(ref);
+          } else {
+            candidateSet.add(ref);
           }
         }
         const textSources = [
@@ -317,16 +366,45 @@ export class HybridPipeline {
         );
         for (const textSrc of textSources) {
           for (const r of extractMemoryPathRefs({ sourceExcerpt: textSrc })) {
-            if (!r.isUrlField && r.ref.trim()) {
-              candidateSet.add(r.ref.trim());
+            const ref = r.ref.trim();
+            if (!ref) continue;
+            if (r.isUrlField) {
+              urlSet.add(ref);
+            } else {
+              candidateSet.add(ref);
             }
           }
         }
-        const appTags = mem.tags
-          .map((t) => t.trim())
-          .filter((t) => t.toLowerCase().startsWith("app:"))
-          .map((t) => t.slice(4).trim())
-          .filter(Boolean);
+        for (const u of extractUrlsFromTextFields([mem.sourceExcerpt, mem.text])) {
+          urlSet.add(u);
+        }
+        const appTags = [
+          ...new Set(
+            mem.tags
+              .map((t) => t.trim())
+              .filter((t) => t.toLowerCase().startsWith("app:"))
+              .map((t) => t.slice(4).trim())
+              .filter(Boolean),
+          ),
+        ];
+        const titleSet = new Set<string>();
+        for (const rawTag of mem.tags) {
+          const trimmedTag = rawTag.trim();
+          const lowerTag = trimmedTag.toLowerCase();
+          if (lowerTag.startsWith("url:")) {
+            const payload = trimmedTag.slice(4).trim();
+            if (payload) urlSet.add(payload);
+          } else if (lowerTag.startsWith("title:")) {
+            const payload = trimmedTag.slice(6).trim();
+            if (payload) titleSet.add(payload);
+          }
+        }
+        if (typeof mem.sourceExcerpt === "string" && mem.sourceExcerpt.trim()) {
+          titleSet.add(mem.sourceExcerpt.trim());
+        }
+        if (typeof mem.text === "string" && mem.text.trim()) {
+          titleSet.add(mem.text.trim());
+        }
         const itemDataKinds: string[] = [];
         if (mem.classification === "local-only") {
           itemDataKinds.push("local-only");
@@ -357,11 +435,15 @@ export class HybridPipeline {
           mem.provenanceClass ??
           (mem.tainted === true || mem.trust === "untrusted" ? "outside_tainted" : "agent_inferred");
         const candidatePaths = [...candidateSet];
+        const urls = [...urlSet];
+        const titles = [...titleSet];
         collected.push({
           id: `memory:${mem.id}`,
           sourceKind: "memory",
           ...(candidatePaths.length > 0 ? { candidatePaths } : {}),
-          ...(appTags[0] ? { app: appTags[0] } : {}),
+          ...(appTags.length > 0 ? { app: appTags[0], apps: appTags } : {}),
+          ...(urls.length > 0 ? { urls } : {}),
+          ...(titles.length > 0 ? { titles } : {}),
           ...(uniqueDataKinds.length > 0
             ? { dataKind: uniqueDataKinds[0], dataKinds: uniqueDataKinds }
             : {}),
@@ -412,9 +494,24 @@ export class HybridPipeline {
         ...(item.dataKind ? [item.dataKind] : []),
         ...(item.dataKinds ?? []),
       ];
+      const evalApps = [
+        ...new Set(
+          [...(item.app ? [item.app] : []), ...(item.apps ?? [])]
+            .map((a) => a.trim())
+            .filter(Boolean),
+        ),
+      ];
+      const evalUrls = [
+        ...new Set((item.urls ?? []).map((u) => u.trim()).filter(Boolean)),
+      ];
+      const evalTitles = [
+        ...new Set((item.titles ?? []).map((t) => t.trim()).filter(Boolean)),
+      ];
       const itemDecision = await this.policy.evaluateAsync({
         paths: evalPaths,
-        apps: item.app ? [item.app] : undefined,
+        apps: evalApps.length > 0 ? evalApps : undefined,
+        urls: evalUrls.length > 0 ? evalUrls : undefined,
+        titles: evalTitles.length > 0 ? evalTitles : undefined,
         dataKinds: evalDataKinds.length > 0 ? [...new Set(evalDataKinds)] : undefined,
         provenance: item.provenance ? [item.provenance] : undefined,
         targetProvider: cloudAdapter.id,
@@ -424,7 +521,10 @@ export class HybridPipeline {
         const firstCandidate = item.candidatePaths?.[0];
         if (item.path) excludedPaths.push(item.path);
         else if (firstCandidate) excludedPaths.push(firstCandidate);
-        else if (item.app) excludedPaths.push(`app:${item.app}`);
+        else if (itemDecision.matchedRuleId === "default-banking-sites" && evalUrls[0]) {
+          excludedPaths.push(evalUrls[0]);
+        } else if (evalApps[0]) excludedPaths.push(`app:${evalApps[0]}`);
+        else if (evalUrls[0]) excludedPaths.push(evalUrls[0]);
         else excludedPaths.push(item.id);
         continue;
       }

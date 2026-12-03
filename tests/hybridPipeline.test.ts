@@ -417,6 +417,12 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(memory.all(undefined, { includeUntrusted: true }).map((m) => m.id)).not.toContain(
       localOnlyTagMem.memory.id,
     );
+    const dreamingTagMem = await memory.save({
+      kind: "fact",
+      text: "DREAMING_TAG_SECRET module boundary",
+      provenanceClass: "agent_inferred",
+      tags: ["dreaming"],
+    });
 
     const offlineEmbedder = {
       async embed(): Promise<Float32Array[]> {
@@ -456,23 +462,26 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       localAdapter,
       cloudAdapter,
       dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
-      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
       recall,
       home: dir,
     });
 
     const realRecallRes = await realPipeline.run({
       taskId: "real-recall-connector-block",
-      query: "SAFE_PUBLIC_FACT module boundary",
+      query: "module boundary",
       useRecall: true,
     });
     expect(realRecallRes.usedCloud).toBe(true);
+    expect(realRecallRes.scrubbedItemsCount).toBe(1);
+    expect(realRecallRes.scrubbedBrief).toContain("SAFE_PUBLIC_FACT");
+    expect(realRecallRes.excludedPaths).toContain(`memory:${dreamingTagMem.memory.id}`);
     expect(cloudPayloads).toHaveLength(1);
     expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_FACT");
     expect(cloudPayloads[0]).not.toContain("CONNECTOR_TAG_ONLY_SECRET");
     expect(cloudPayloads[0]).not.toContain("TIMELINE_TAG_ONLY_SECRET");
     expect(cloudPayloads[0]).not.toContain("LOCAL_ONLY_TAG_SECRET");
     expect(cloudPayloads[0]).not.toContain("FULL_CONNECTOR_EMAIL_SECRET");
+    expect(cloudPayloads[0]).not.toContain("DREAMING_TAG_SECRET");
 
     // 2. Defense-in-depth: even if a Recall stub returns connector/local-only memories directly,
     // HybridPipeline propagates classification/connectorKind/tainted/trust/tags/connectorUri into policy evaluation
@@ -589,5 +598,174 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(cloudPayloads[0]).not.toContain("STUB_CONN_URI_PAYLOAD");
 
     store.close();
+  });
+
+  it("forwards multi-app tags, URLs, and window titles to DataRoutingPolicy while allowing benign screens and memories", async () => {
+    const dir = await makeTempDir();
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-forward-test-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    // 1. Multi-app tags: ["app:Chrome", "app:1Password"] must block cloud dispatch
+    const db1 = new HerStore(join(dir, "multi-app.db"));
+    const mem1 = new MemoryStore(join(dir, "multi-app.json"), db1);
+    await mem1.load();
+    await mem1.save({
+      kind: "fact",
+      text: "MULTI_APP_VAULT_SECRET master password entry",
+      provenanceClass: "owner_direct",
+      tags: ["app:Chrome", "app:1Password"],
+    });
+    const p1 = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem1, offlineEmbedder, db1),
+      home: dir,
+    });
+    const r1 = await p1.run({
+      taskId: "multi-app-block",
+      query: "master password",
+      useRecall: true,
+    });
+    expect(r1.usedCloud).toBe(false);
+    expect(cloudCalls).toBe(0);
+    db1.close();
+
+    // 2. Banking URL in tags + sourceExcerpt must block cloud dispatch via default-banking-sites
+    const db2 = new HerStore(join(dir, "bank-url.db"));
+    const mem2 = new MemoryStore(join(dir, "bank-url.json"), db2);
+    await mem2.load();
+    await mem2.save({
+      kind: "fact",
+      text: "BANK_ACCOUNT_BALANCE checking $50000",
+      provenanceClass: "owner_direct",
+      tags: ["url:https://chase.com/accounts"],
+      sourceExcerpt: "https://chase.com/accounts",
+    });
+    const p2 = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem2, offlineEmbedder, db2),
+      home: dir,
+    });
+    const r2 = await p2.run({
+      taskId: "bank-url-block",
+      query: "checking",
+      useRecall: true,
+    });
+    expect(r2.usedCloud).toBe(false);
+    expect(r2.excludedPaths).toContain("https://chase.com/accounts");
+    expect(cloudCalls).toBe(0);
+    db2.close();
+
+    // 3. Incognito screen in useScreen: true must block cloud dispatch via default-private-windows
+    const p3 = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      readLocalScreen: async () => ({
+        app: "Google Chrome",
+        title: "My Account - Incognito",
+        text: "INCOGNITO_SCREEN_SECRET_777",
+      }),
+      home: dir,
+    });
+    const r3 = await p3.run({
+      taskId: "incognito-screen-block",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(r3.usedCloud).toBe(false);
+    expect(cloudCalls).toBe(0);
+
+    // 3b. Banking URL in useScreen: true must also block cloud dispatch
+    const p3b = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      readLocalScreen: async () => ({
+        app: "Google Chrome",
+        title: "Account Summary",
+        url: "https://chase.com/accounts",
+        text: "Checking $50000",
+      }),
+      home: dir,
+    });
+    const r3b = await p3b.run({
+      taskId: "bank-screen-block",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(r3b.usedCloud).toBe(false);
+    expect(cloudCalls).toBe(0);
+
+    // 4. Negative control: benign normal screen & benign memory are allowed cleanly
+    const db4 = new HerStore(join(dir, "benign.db"));
+    const mem4 = new MemoryStore(join(dir, "benign.json"), db4);
+    await mem4.load();
+    await mem4.save({
+      kind: "fact",
+      text: "BENIGN_ARCHITECTURE_NOTE clean module layering",
+      provenanceClass: "owner_direct",
+      tags: ["app:VS Code", "title:notes.md", "url:https://docs.astranavi.local/guide"],
+      sourceExcerpt: "https://docs.astranavi.local/guide",
+    });
+    const p4 = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem4, offlineEmbedder, db4),
+      readLocalScreen: async () => ({
+        app: "VS Code",
+        title: "notes.md",
+        text: "Clean adapter boundary for TypeScript modules",
+      }),
+      home: dir,
+    });
+    const r4 = await p4.run({
+      taskId: "benign-screen-and-memory",
+      query: "module layering",
+      useScreen: true,
+      useRecall: true,
+    });
+    expect(r4.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(r4.scrubbedBrief).toContain("BENIGN_ARCHITECTURE_NOTE");
+    expect(r4.scrubbedBrief).toContain("Clean adapter boundary");
+    expect(cloudPayloads[0]).toContain("BENIGN_ARCHITECTURE_NOTE");
+    db4.close();
   });
 });
