@@ -299,7 +299,8 @@ export function resizeAboutCorner(
 
 export const APP_NOTICE =
   "Astra Navi Desktop is an open-source, local-first AI desktop companion. " +
-  "Everything stays on your own hardware: local LLM inference, local voice, local memory, and explicit user approvals.";
+  "Local LLM inference, local voice, local memory, and explicit user approvals run on your own hardware by default; " +
+  "data leaves this computer only when you explicitly opt into a LAN or cloud provider, public web lookup, or paired device.";
 
 /** Alias retained for existing imports across main/station/tests. */
 export const UNOFFICIAL_NOTICE = APP_NOTICE;
