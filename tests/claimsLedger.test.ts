@@ -242,7 +242,7 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures M3–M5 unimplemented capabilities remain marked planned/downgraded while M2 is verified", () => {
+  it("ensures M4–M5 unimplemented capabilities remain marked planned/downgraded while M2–M3 are verified", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
@@ -251,27 +251,6 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       expectedStatus: string;
       matcher: (row: ClaimRow) => boolean;
     }> = [
-      {
-        label: "M3 LocalApiServer strictly read-only & McpServer opt-in hardening",
-        expectedStatus: "planned (M3)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/localApiServer.ts") &&
-          r.summary.includes("LocalApiServer"),
-      },
-      {
-        label: "M3 A2aTransport mandatory mTLS & replay nonces",
-        expectedStatus: "planned (M3)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/a2aTransport.ts") &&
-          r.summary.includes("A2aTransport"),
-      },
-      {
-        label: "M3 Wyoming auth/pairing & per-listener threat models",
-        expectedStatus: "planned (M3)",
-        matcher: (r) =>
-          r.codeLocations.includes("plugins/home-assistant-mqtt/wyoming.ts") &&
-          r.summary.includes("WyomingBridgeServer"),
-      },
       {
         label: "M4 Linux-only bwrap decoupled signed plugins",
         expectedStatus: "planned (M4)",
@@ -330,7 +309,7 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures every M1 F01–F08b and M2 F10–F12 fix has a verified claim in docs/CLAIMS.md", () => {
+  it("ensures every M1 F01–F08b, M2 F10–F12, and M3 F13–F15 fix has a verified claim in docs/CLAIMS.md", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
@@ -350,6 +329,11 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       { label: "F11 safe DB migrations, VACUUM & plaintext canary", testFile: "tests/plaintextCanary.test.ts" },
       { label: "F12 passphrase .anprof & key-loss recovery", testFile: "tests/profileBackupAndRecovery.test.ts" },
       { label: "F12 Settings IPC backup & recovery handlers", testFile: "tests/settingsIpcHandlers.test.ts" },
+      { label: "F13a listener opt-in defaults & daemon lifecycle", testFile: "tests/listenerDefaultsAndDaemon.test.ts" },
+      { label: "F13b/F14a strictly read-only LocalApiServer hardening", testFile: "tests/localApiServer.test.ts" },
+      { label: "F14b outbound McpServer hardening", testFile: "tests/mcpServer.test.ts" },
+      { label: "F14c WyomingBridgeServer auth, caps & rate limits", testFile: "tests/wyomingSecurity.test.ts" },
+      { label: "F14d A2aTransport mTLS, HTTPS-only, bearer & nonces", testFile: "tests/a2aTransportSecurity.test.ts" },
     ];
 
     for (const check of requiredVerifiedChecks) {
