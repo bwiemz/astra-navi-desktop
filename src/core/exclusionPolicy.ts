@@ -503,7 +503,7 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
 const DOMAIN_CANDIDATE_RE =
   /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:\/[^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@])/gi;
 
-function extractDomainCandidates(text: string): string[] {
+export function extractDomainCandidates(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const line of text.split(/\r?\n/)) {

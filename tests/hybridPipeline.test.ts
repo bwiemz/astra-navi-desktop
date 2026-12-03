@@ -768,4 +768,311 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(cloudPayloads[0]).toContain("BENIGN_ARCHITECTURE_NOTE");
     db4.close();
   });
+
+  it("blocks {text}-only useScreen private-window, sensitive-path, and bare banking captures while preserving benign filenames and TODO comments", async () => {
+    const dir = await makeTempDir();
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only screen fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-screen-text-only-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud screen answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const mkPipe = (text: string) =>
+      new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ text }),
+        home: dir,
+      });
+
+    const rIncognito = await mkPipe("My Account - Incognito\nPrivate session secret note").run({
+      taskId: "screen-text-incognito",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rIncognito.usedCloud).toBe(false);
+    expect(rIncognito.excludedPaths).toEqual(["screen-front"]);
+
+    const rInPrivate = await mkPipe("InPrivate\nConfidential secret draft").run({
+      taskId: "screen-text-inprivate",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rInPrivate.usedCloud).toBe(false);
+    expect(rInPrivate.excludedPaths).toEqual(["screen-front"]);
+
+    const rSensitivePath = await mkPipe("Inspecting ~/.ssh/id_rsa and ~/finance/taxes.csv").run({
+      taskId: "screen-text-sensitive-path",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rSensitivePath.usedCloud).toBe(false);
+    expect(rSensitivePath.excludedPaths.length).toBe(1);
+
+    const rBareBank = await mkPipe("Sign in to chase.com/accounts balance $50000").run({
+      taskId: "screen-text-bare-bank",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rBareBank.usedCloud).toBe(false);
+    expect(rBareBank.excludedPaths).toContain("chase.com/accounts");
+    expect(cloudCalls).toBe(0);
+
+    // Benign negative control preserves filenames, benign local domain, and // TODO: comment verbatim
+    const rBenign = await mkPipe(
+      "Review README.md and package.json via docs.astranavi.local\n// TODO: refactor",
+    ).run({
+      taskId: "screen-text-benign",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("README.md");
+    expect(rBenign.scrubbedBrief).toContain("package.json");
+    expect(rBenign.scrubbedBrief).toContain("docs.astranavi.local");
+    expect(rBenign.scrubbedBrief).toContain("// TODO: refactor");
+    expect(cloudPayloads[0]).toContain("// TODO: refactor");
+  });
+
+  it("blocks bare banking domains and private-window strings across useRecall text, points, and uri tags while allowing benign memories", async () => {
+    const dir = await makeTempDir();
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only recall fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-recall-bare-domain-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud recall answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const runMemoryCase = async (
+      name: string,
+      query: string,
+      input: Parameters<MemoryStore["save"]>[0],
+    ) => {
+      const db = new HerStore(join(dir, `${name}.db`));
+      const mem = new MemoryStore(join(dir, `${name}.json`), db);
+      await mem.load();
+      await mem.save(input);
+      const pipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        recall: new Recall(mem, offlineEmbedder, db),
+        home: dir,
+      });
+      const res = await pipe.run({ taskId: name, query, useRecall: true });
+      db.close();
+      return res;
+    };
+
+    const rMemText = await runMemoryCase("mem-text-bare-bank", "balance", {
+      kind: "fact",
+      text: "BANK_TEXT_BARE balance at chase.com/accounts",
+      provenanceClass: "owner_direct",
+    });
+    expect(rMemText.usedCloud).toBe(false);
+    expect(rMemText.excludedPaths).toContain("chase.com/accounts");
+
+    const rMemPoints = await runMemoryCase("mem-points-bare-bank", "checking", {
+      kind: "fact",
+      text: "Checking account reminder",
+      points: ["Sign in at chase.com/accounts for statements"],
+      provenanceClass: "owner_direct",
+    });
+    expect(rMemPoints.usedCloud).toBe(false);
+    expect(rMemPoints.excludedPaths).toContain("chase.com/accounts");
+
+    const rUriBare = await runMemoryCase("mem-uri-bare-bank", "balance", {
+      kind: "fact",
+      text: "URI_BARE_BANK balance",
+      provenanceClass: "owner_direct",
+      tags: ["uri:chase.com/accounts"],
+    });
+    expect(rUriBare.usedCloud).toBe(false);
+    expect(rUriBare.excludedPaths).toContain("chase.com/accounts");
+
+    const rUriEncoded = await runMemoryCase("mem-uri-encoded-bank", "balance", {
+      kind: "fact",
+      text: "URI_ENC_BANK balance",
+      provenanceClass: "owner_direct",
+      tags: ["uri:chase.com%2faccounts"],
+    });
+    expect(rUriEncoded.usedCloud).toBe(false);
+    expect(rUriEncoded.excludedPaths).toContain("chase.com/accounts");
+
+    const rPointsPrivate = await runMemoryCase("mem-points-private-window", "session", {
+      kind: "fact",
+      text: "Browser session notes",
+      points: ["My Account - Incognito"],
+      provenanceClass: "owner_direct",
+    });
+    expect(rPointsPrivate.usedCloud).toBe(false);
+    expect(cloudCalls).toBe(0);
+
+    // Benign negative control
+    const rBenign = await runMemoryCase("mem-benign", "SAFE_PUBLIC_FACT", {
+      kind: "fact",
+      text: "SAFE_PUBLIC_FACT README.md notes.md index.ts package.json docs.astranavi.local",
+      provenanceClass: "owner_direct",
+    });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("SAFE_PUBLIC_FACT");
+    expect(rBenign.scrubbedBrief).toContain("README.md");
+    expect(rBenign.scrubbedBrief).toContain("docs.astranavi.local");
+    expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_FACT");
+  });
+
+  it("blocks Vault chunks with bare banking domains, private-window strings, or sensitive paths while preserving benign TODO comments and filenames", async () => {
+    const dir = await makeTempDir();
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only vault fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-vault-content-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud vault answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const mkVaultPipe = (snippet: string, heading: string | null = null) =>
+      new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        vaultRag: {
+          status: () => ({ files: 1, chunks: 1, roots: [dir] }),
+          search: async () => [
+            {
+              chunkId: "chunk-1",
+              relativePath: "project/notes.md",
+              heading,
+              startLine: 1,
+              endLine: 3,
+              score: 10,
+              snippet,
+              framedText: "",
+              outsideText: true as const,
+            },
+          ],
+        } as never,
+        home: dir,
+      });
+
+    const rBank = await mkVaultPipe("Check balance at chase.com/accounts").run({
+      taskId: "vault-bare-bank",
+      query: "balance",
+      useVault: true,
+    });
+    expect(rBank.usedCloud).toBe(false);
+    expect(rBank.excludedPaths).toContain(resolve(dir, "project/notes.md"));
+
+    const rPrivate = await mkVaultPipe("Opened My Account - Incognito tab").run({
+      taskId: "vault-private-window",
+      query: "tab",
+      useVault: true,
+    });
+    expect(rPrivate.usedCloud).toBe(false);
+    expect(rPrivate.excludedPaths).toContain(resolve(dir, "project/notes.md"));
+
+    const rSensPath = await mkVaultPipe("Backup located at ~/finance/taxes.csv").run({
+      taskId: "vault-sensitive-path",
+      query: "backup",
+      useVault: true,
+    });
+    expect(rSensPath.usedCloud).toBe(false);
+    expect(rSensPath.excludedPaths).toContain(resolve(dir, "project/notes.md"));
+    expect(cloudCalls).toBe(0);
+
+    // Benign negative control preserves // TODO: comment and benign filenames/domains
+    const rBenign = await mkVaultPipe(
+      "// TODO: clean up imports\nSee README.md, index.ts, package.json, and docs.astranavi.local",
+      "Architecture Notes",
+    ).run({
+      taskId: "vault-benign",
+      query: "imports",
+      useVault: true,
+    });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: clean up imports");
+    expect(rBenign.scrubbedBrief).toContain("README.md");
+    expect(rBenign.scrubbedBrief).toContain("index.ts");
+    expect(rBenign.scrubbedBrief).toContain("package.json");
+    expect(rBenign.scrubbedBrief).toContain("docs.astranavi.local");
+    expect(cloudPayloads[0]).toContain("// TODO: clean up imports");
+  });
 });
