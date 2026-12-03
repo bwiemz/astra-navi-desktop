@@ -79,6 +79,16 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "privateKey",
   "stationAccount",
   "password",
+  "apiKey",
+  "openaiApiKey",
+  "anthropicApiKey",
+  "geminiApiKey",
+  "providers",
+  "headers",
+  "env",
+  "credentialLiterals",
+  "extraSecretLiterals",
+  "mcpEnvLiterals",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -125,10 +135,10 @@ const COMMON_NON_SECRET_LITERALS = new Set([
  * Common English dictionary words that may appear as machine nicknames or first names
  * ("Home", "Will", "May", "Work", "Main") — left to the structural path/email/IP/URL
  * pass in Pass 1 so prose ("I will check", "at home") and paths aren't mangled.
- * Never includes short host/user identifiers like `admin`, `nas`, `pve`, or `kenji`.
+ * Never includes short host/user identifiers like `admin`, `nas`, `pve`, or `kenji`,
+ * and never includes `COMMON_NON_SECRET_LITERALS` (`true`/`info` exemptions apply to MCP env only).
  */
 const COMMON_IDENTIFIER_DICTIONARY_WORDS = new Set([
-  ...COMMON_NON_SECRET_LITERALS,
   "home",
   "will",
   "may",
@@ -213,6 +223,103 @@ export function collectMcpEnvSecrets(
   return [...credentials, ...identifiers];
 }
 
+export interface ConfigRedactionSource {
+  search?: { braveApiKey?: string | null; searxngUrl?: string | null };
+  inference?: { apiKey?: string | null; baseUrl?: string | null };
+  providers?: {
+    openai?: { apiKey?: string | null; baseUrl?: string | null };
+    anthropic?: { apiKey?: string | null; baseUrl?: string | null };
+    gemini?: { apiKey?: string | null; baseUrl?: string | null };
+  };
+  routing?: {
+    bindings?: Record<string, { baseUrl?: string | null }>;
+  };
+  agenda?: {
+    calendars?: readonly { source?: string | null }[];
+  };
+  fleet?: {
+    machines?: readonly { name?: string | null; host?: string | null; user?: string | null }[];
+  };
+  wave2?: {
+    lanPeers?: readonly { id?: string | null; label?: string | null; endpoint?: string | null }[];
+  };
+  mcp?: {
+    servers?: readonly {
+      url?: string | null;
+      headers?: Record<string, string>;
+      env?: Record<string, string>;
+    }[];
+  };
+}
+
+/**
+ * Collects ALL provider keys, search/inference secrets, MCP secrets, and custom endpoints/identifiers
+ * from config for redaction in support bundles and AI incident reports (F05b).
+ */
+export function collectConfigRedactionLists(
+  config: ConfigRedactionSource,
+  options: { stationUsername?: string | null } = {},
+): { credentials: string[]; mcpCredentials: string[]; identifiers: string[] } {
+  const mcpServers = config.mcp?.servers ?? [];
+  const mcpRedaction = collectMcpRedactionLists(mcpServers);
+
+  const nonEmpty = (values: readonly (string | null | undefined)[]): string[] =>
+    values
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+
+  const credentials = nonEmpty([
+    config.search?.braveApiKey,
+    config.inference?.apiKey,
+    config.providers?.openai?.apiKey,
+    config.providers?.anthropic?.apiKey,
+    config.providers?.gemini?.apiKey,
+  ]);
+
+  const rawIdentifiers = nonEmpty([
+    config.search?.searxngUrl,
+    config.inference?.baseUrl,
+    config.providers?.openai?.baseUrl,
+    config.providers?.anthropic?.baseUrl,
+    config.providers?.gemini?.baseUrl,
+    ...Object.values(config.routing?.bindings ?? {}).map((b) => b?.baseUrl),
+    ...(config.agenda?.calendars ?? []).map((c) => c?.source),
+    ...mcpServers.map((s) => s?.url),
+    ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
+    options.stationUsername,
+    ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
+    ...mcpRedaction.identifiers,
+  ]);
+
+  // Also include origin+pathname for URLs that carry query/credential components so Pass 1
+  // query stripping cannot prevent Pass 3 from scrubbing private URL paths (e.g., calendar feeds).
+  const identifiers: string[] = [];
+  const seenId = new Set<string>();
+  const addId = (val: string): void => {
+    if (!val || seenId.has(val)) return;
+    seenId.add(val);
+    identifiers.push(val);
+  };
+  for (const item of rawIdentifiers) {
+    addId(item);
+    if (/^https?:\/\//i.test(item)) {
+      try {
+        const parsed = new URL(item);
+        const withoutQuery = `${parsed.origin}${parsed.pathname}`;
+        if (withoutQuery && withoutQuery !== item) addId(withoutQuery);
+      } catch {
+        // Not a parseable URL; keep raw item.
+      }
+    }
+  }
+
+  return {
+    credentials,
+    mcpCredentials: nonEmpty(mcpRedaction.credentials),
+    identifiers,
+  };
+}
+
 function escapeRegexLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -258,6 +365,7 @@ export function redactSupportText(
   text: string,
   identifierSecrets: readonly string[] = [],
   credentialSecrets: readonly string[] = [],
+  strictCredentialSecrets: readonly string[] = [],
 ): { text: string; count: number } {
   let out = withoutSecrets(text);
   let count = out === text ? 0 : 1;
@@ -370,7 +478,13 @@ export function redactSupportText(
   };
 
   // --- Pass 2: Credentials ALWAYS (longest-first, case-insensitive) ---
-  scrubLiteralList(credentialSecrets, shouldRedactCredentialLiteral);
+  // Strict credentials (explicit API keys/passwords/PINs) are NEVER exempted by COMMON_NON_SECRET_LITERALS;
+  // legacy/MCP env credentials (`credentialSecrets`) retain COMMON_NON_SECRET_LITERALS exemptions for DEBUG=true / LOG_LEVEL=info.
+  const combinedCredentials = [
+    ...strictCredentialSecrets.map((s) => s.trim()).filter((s) => s.length >= 2),
+    ...credentialSecrets.map((s) => s.trim()).filter(shouldRedactCredentialLiteral),
+  ];
+  scrubLiteralList(combinedCredentials, (s) => s.length >= 2);
 
   // --- Pass 3a: Non-dictionary identifiers (longest-first, case-insensitive) ---
   scrubLiteralList(identifierSecrets, shouldRedactIdentifierLiteral);
@@ -410,13 +524,11 @@ export function redactSupportText(
 
 export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedSupportBundle {
   let redactionsApplied = 0;
-  const credentials = [
-    ...(input.credentialLiterals ?? []),
-    ...(input.mcpEnvLiterals ?? []),
-  ];
+  const strictCredentials = input.credentialLiterals ?? [];
+  const mcpCredentials = input.mcpEnvLiterals ?? [];
   const identifiers = input.extraSecretLiterals ?? [];
   const scrub = (value: string): string => {
-    const res = redactSupportText(value, identifiers, credentials);
+    const res = redactSupportText(value, identifiers, mcpCredentials, strictCredentials);
     redactionsApplied += res.count;
     return res.text;
   };
@@ -496,13 +608,31 @@ export function buildRedactedSupportBundle(input: SupportBundleInput): RedactedS
   };
 }
 
+function findForbiddenField(value: unknown, forbiddenSet: ReadonlySet<string>): string | null {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenField(item, forbiddenSet);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (forbiddenSet.has(key)) return key;
+    const hit = findForbiddenField(obj[key], forbiddenSet);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /** Verifies serialized bundle JSON contains no forbidden private fields or raw secret patterns. */
 export function assertSupportBundleSafe(jsonText: string): void {
   const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-  for (const forbidden of FORBIDDEN_BUNDLE_FIELDS) {
-    if (forbidden in parsed) {
-      throw new Error(`Unsafe support bundle: forbidden field "${forbidden}" present.`);
-    }
+  const forbiddenSet = new Set<string>(FORBIDDEN_BUNDLE_FIELDS);
+  const hit = findForbiddenField(parsed, forbiddenSet);
+  if (hit) {
+    throw new Error(`Unsafe support bundle: forbidden field "${hit}" present.`);
   }
   if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(jsonText)) {
     throw new Error("Unsafe support bundle: private key material detected.");

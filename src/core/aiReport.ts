@@ -38,6 +38,7 @@ export interface AiOutputReportInput {
   inferenceScope: string;
   extraSecrets?: readonly string[];
   mcpEnvSecrets?: readonly string[];
+  credentialSecrets?: readonly string[];
 }
 
 export interface AiOutputReportRecord {
@@ -81,8 +82,14 @@ function scrub(
   maxChars: number,
   extraSecrets?: readonly string[],
   mcpEnvSecrets?: readonly string[],
+  credentialSecrets?: readonly string[],
 ): string {
-  const clean = redactSupportText(text, extraSecrets ?? [], mcpEnvSecrets ?? []).text;
+  const clean = redactSupportText(
+    text,
+    extraSecrets ?? [],
+    mcpEnvSecrets ?? [],
+    credentialSecrets ?? [],
+  ).text;
   return clean.replace(/\s+/g, " ").trim().slice(0, maxChars);
 }
 
@@ -93,11 +100,23 @@ export function buildAiOutputReport(input: AiOutputReportInput): AiOutputReportR
     : "other";
   const replyExcerpt =
     input.includeExcerpt && input.replyExcerpt?.trim()
-      ? scrub(input.replyExcerpt, 1200, input.extraSecrets, input.mcpEnvSecrets)
+      ? scrub(
+          input.replyExcerpt,
+          1200,
+          input.extraSecrets,
+          input.mcpEnvSecrets,
+          input.credentialSecrets,
+        )
       : null;
   const userPromptExcerpt =
     input.includeExcerpt && input.userPromptExcerpt?.trim()
-      ? scrub(input.userPromptExcerpt, 600, input.extraSecrets, input.mcpEnvSecrets)
+      ? scrub(
+          input.userPromptExcerpt,
+          600,
+          input.extraSecrets,
+          input.mcpEnvSecrets,
+          input.credentialSecrets,
+        )
       : null;
 
   return {
@@ -111,16 +130,24 @@ export function buildAiOutputReport(input: AiOutputReportInput): AiOutputReportR
       120,
       input.extraSecrets,
       input.mcpEnvSecrets,
+      input.credentialSecrets,
     ),
     inferenceScope: scrub(
       input.inferenceScope || "local-gguf",
       64,
       input.extraSecrets,
       input.mcpEnvSecrets,
+      input.credentialSecrets,
     ),
     category,
     categoryLabel: AI_REPORT_CATEGORY_LABELS[category],
-    note: scrub(input.note || "", 1200, input.extraSecrets, input.mcpEnvSecrets),
+    note: scrub(
+      input.note || "",
+      1200,
+      input.extraSecrets,
+      input.mcpEnvSecrets,
+      input.credentialSecrets,
+    ),
     replyExcerpt,
     userPromptExcerpt,
   };

@@ -367,4 +367,91 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect((await mcDelete(validEvent, mcNoteId) as { ok: boolean }).ok).toBe(true);
     expect(dirtyCalls).toBe(4);
   });
+
+  it("scrubs providers.{openai,anthropic,gemini}.apiKey, short/numeric secrets, and custom endpoints from exported support bundles", async () => {
+    const dir = await makeTempDir("astra-settings-bundle-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        openai: {
+          baseUrl: "https://custom-openai-gw.example/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-openai-live-987654",
+        },
+        anthropic: {
+          baseUrl: "https://custom-anthropic-gw.example",
+          model: "claude-sonnet-4-5",
+          apiKey: "k9x",
+        },
+        gemini: {
+          baseUrl: "https://custom-gemini-gw.example",
+          model: "gemini-2.5-flash",
+          apiKey: "4829",
+        },
+      },
+      agenda: {
+        calendars: [
+          {
+            name: "Private Cal",
+            source: "https://cal.example.net/feed/secret-calendar-slug.ics?token=caltok",
+          },
+        ],
+        headsUpMinutes: 15,
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => memory,
+      archive: () => null,
+      traces: new TraceKeeper(10),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      recentErrors: () => [
+        "OpenAI request failed with key sk-openai-live-987654 on https://custom-openai-gw.example/v1",
+        "Anthropic short key k9x rejected at https://custom-anthropic-gw.example",
+        "Gemini numeric key 4829 rejected at https://custom-gemini-gw.example",
+        "Calendar fetch failed for https://cal.example.net/feed/secret-calendar-slug.ics?token=caltok",
+      ],
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    controller.openSettings();
+    controller.registerSettingsIpc();
+
+    const exportBundleHandler = invokeHandlers.get("settings:export-support-bundle");
+    if (!exportBundleHandler) throw new Error("Expected settings:export-support-bundle handler.");
+    const exported = (await exportBundleHandler({ sender: mockWebContents })) as { path: string };
+    const bundleText = await readFile(exported.path, "utf8");
+
+    expect(bundleText).not.toContain("sk-openai-live-987654");
+    expect(bundleText).not.toContain("k9x");
+    expect(bundleText).not.toContain("4829");
+    expect(bundleText).not.toContain("custom-openai-gw.example");
+    expect(bundleText).not.toContain("custom-anthropic-gw.example");
+    expect(bundleText).not.toContain("custom-gemini-gw.example");
+    expect(bundleText).not.toContain("secret-calendar-slug.ics");
+  });
 });

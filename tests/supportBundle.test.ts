@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
+  collectConfigRedactionLists,
   collectMcpEnvSecrets,
   collectMcpRedactionLists,
   formatSupportBundleJson,
@@ -259,7 +260,109 @@ describe("redacted support bundle", () => {
       assertSupportBundleSafe(JSON.stringify({ conversations: ["secret user chat"] })),
     ).toThrow(/forbidden field "conversations"/);
     expect(() =>
+      assertSupportBundleSafe(JSON.stringify({ nested: { apiKey: "abc" } })),
+    ).toThrow(/forbidden field "apiKey"/);
+    expect(() =>
       assertSupportBundleSafe(JSON.stringify({ err: "ghp_123456789012345678901234" })),
     ).toThrow(/unredacted API token/);
+  });
+
+  it("collectConfigRedactionLists extracts all provider keys, short/numeric secrets, and custom endpoints, and scopes true/info exemptions strictly to mcpEnvLiterals", () => {
+    const lists = collectConfigRedactionLists(
+      {
+        search: {
+          braveApiKey: "bsa-secret-999",
+          searxngUrl: "https://searx.private.lan:8888",
+        },
+        inference: {
+          apiKey: "inf-key-888",
+          baseUrl: "https://vllm.internal:8000/v1",
+        },
+        providers: {
+          openai: { apiKey: "sk-openai-test-111", baseUrl: "https://openai-proxy.internal/v1" },
+          anthropic: { apiKey: "sk1", baseUrl: "https://anthropic-proxy.internal" },
+          gemini: { apiKey: "4829", baseUrl: "https://gemini-proxy.internal" },
+        },
+        routing: {
+          bindings: {
+            coding: { baseUrl: "https://coder-box.tail1234.ts.net/v1" },
+          },
+        },
+        agenda: {
+          calendars: [{ source: "https://cal.example.org/private/alice-secret-feed.ics?token=abc" }],
+        },
+        fleet: {
+          machines: [{ name: "server", host: "pve.home.arpa", user: "ops" }],
+        },
+        wave2: {
+          lanPeers: [{ id: "peer-1", label: "Workstation", endpoint: "https://192.168.1.99:9443" }],
+        },
+        mcp: {
+          servers: [
+            {
+              url: "https://mcp.internal/sse",
+              headers: { Authorization: "Bearer mcp-tok-222" },
+              env: { DEBUG: "true", LOG_LEVEL: "info", API_PIN: "9191" },
+            },
+          ],
+        },
+      },
+      { stationUsername: "station-owner" },
+    );
+
+    expect(lists.credentials).toEqual(
+      expect.arrayContaining([
+        "bsa-secret-999",
+        "inf-key-888",
+        "sk-openai-test-111",
+        "sk1",
+        "4829",
+      ]),
+    );
+    expect(lists.mcpCredentials).toEqual(expect.arrayContaining(["Bearer mcp-tok-222", "9191"]));
+    expect(lists.identifiers).toEqual(
+      expect.arrayContaining([
+        "https://openai-proxy.internal/v1",
+        "https://anthropic-proxy.internal",
+        "https://gemini-proxy.internal",
+        "https://coder-box.tail1234.ts.net/v1",
+        "https://cal.example.org/private/alice-secret-feed.ics",
+        "https://mcp.internal/sse",
+        "station-owner",
+        "server",
+      ]),
+    );
+
+    const bundle = buildRedactedSupportBundle({
+      appVersion: "1.0.0-rc.1",
+      edition: "community",
+      platform: "linux",
+      arch: "x64",
+      nodeVersion: "24.0.0",
+      recentErrors: [
+        "OpenAI key sk-openai-test-111 failed at https://openai-proxy.internal/v1",
+        "Anthropic short key sk1 failed at https://anthropic-proxy.internal",
+        "Gemini numeric PIN 4829 failed at https://gemini-proxy.internal",
+        "Calendar sync failed on https://cal.example.org/private/alice-secret-feed.ics?token=abc",
+        "Explicit cred true and info vs MCP debug=true log=info on server",
+      ],
+      credentialLiterals: [...lists.credentials, "true"],
+      mcpEnvLiterals: lists.mcpCredentials,
+      extraSecretLiterals: lists.identifiers,
+    });
+
+    const json = formatSupportBundleJson(bundle);
+    expect(json).not.toContain("sk-openai-test-111");
+    expect(json).not.toContain("sk1");
+    expect(json).not.toContain("4829");
+    expect(json).not.toContain("openai-proxy.internal");
+    expect(json).not.toContain("anthropic-proxy.internal");
+    expect(json).not.toContain("gemini-proxy.internal");
+    expect(json).not.toContain("alice-secret-feed.ics");
+    // Hostname/identifier "server" is NOT exempted by COMMON_NON_SECRET_LITERALS
+    expect(json).not.toContain("on server");
+    // Explicit credentialLiteral "true" IS scrubbed, while MCP env LOG_LEVEL="info" stays exempted
+    expect(json).toContain("log=info");
+    expect(json).not.toContain("Explicit cred true");
   });
 });

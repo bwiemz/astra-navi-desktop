@@ -63,6 +63,7 @@ export interface DesktopIpcDeps {
     inferenceScope: string;
     extraSecrets?: readonly string[];
     mcpEnvSecrets?: readonly string[];
+    credentialSecrets?: readonly string[];
   };
 }
 
@@ -270,6 +271,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         inferenceScope: ctx.inferenceScope,
         extraSecrets: ctx.extraSecrets,
         mcpEnvSecrets: ctx.mcpEnvSecrets,
+        credentialSecrets: ctx.credentialSecrets,
       });
       const filePath = await saveAiOutputReport(ctx.reportsDir, report);
       const issueUrl = buildGithubReportIssueUrl(report);

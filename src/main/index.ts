@@ -34,7 +34,7 @@ import {
 } from "../core/paths.ts";
 import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
-import { collectMcpRedactionLists } from "../core/supportBundle.ts";
+import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -1217,31 +1217,17 @@ async function main(): Promise<void> {
         config.value.inference.provider === "openai-compatible"
           ? `${config.value.inference.model.trim() || "OpenAI-compatible model"} (${loc.scope})`
           : localBrainLabel;
-      const mcpRedaction = collectMcpRedactionLists(config.value.mcp.servers);
-      const extraSecrets = [
-        config.value.search.searxngUrl,
-        config.value.providers.openai.baseUrl,
-        config.value.providers.anthropic.baseUrl,
-        config.value.providers.gemini.baseUrl,
-        settings.stationUsername(),
-        ...config.value.fleet.machines.flatMap((m) => [m.name, m.host, m.user]),
-        ...mcpRedaction.identifiers,
-      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-      const mcpEnvSecrets = [
-        config.value.search.braveApiKey,
-        config.value.inference.apiKey,
-        config.value.providers.openai.apiKey,
-        config.value.providers.anthropic.apiKey,
-        config.value.providers.gemini.apiKey,
-        ...mcpRedaction.credentials,
-      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      const redaction = collectConfigRedactionLists(config.value, {
+        stationUsername: settings.stationUsername(),
+      });
       return {
         appVersion: app.getVersion(),
         reportsDir: join(dataDir(), "ai-reports"),
         brainLabel,
         inferenceScope: loc.scope,
-        extraSecrets,
-        mcpEnvSecrets,
+        extraSecrets: redaction.identifiers,
+        mcpEnvSecrets: redaction.mcpCredentials,
+        credentialSecrets: redaction.credentials,
       };
     },
   });
