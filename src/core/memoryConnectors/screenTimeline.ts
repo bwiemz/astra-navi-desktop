@@ -6,6 +6,8 @@ import type { HerStore } from "../store.ts";
 import { withoutUnseen } from "../unseen.ts";
 import { isPrivate } from "../watch.ts";
 
+const MAX_RAM_TIMELINE_ENTRIES = 1000;
+
 export interface ScreenTimelineEntry {
   readonly app: string;
   readonly title: string;
@@ -16,7 +18,7 @@ export interface ScreenTimelineEntry {
 
 export interface ScreenTimelineConnectorOptions {
   dataDir: string;
-  memoryStore: MemoryStore;
+  memoryStore?: MemoryStore;
   store?: HerStore;
   encryptedStore?: EncryptedStore;
   exclusionPolicy?: ExclusionPolicy;
@@ -28,9 +30,7 @@ export class ScreenTimelineConnector {
   readonly dataDir: string;
   private _enabled: boolean;
 
-  private readonly memoryStore: MemoryStore;
-  private readonly store?: HerStore;
-  private readonly encryptedStore?: EncryptedStore;
+  private readonly memoryStore?: MemoryStore;
   private readonly exclusionPolicy?: ExclusionPolicy;
   private readonly recorded: ScreenTimelineEntry[] = [];
   private active = false;
@@ -38,8 +38,6 @@ export class ScreenTimelineConnector {
   constructor(options: ScreenTimelineConnectorOptions) {
     this.dataDir = options.dataDir;
     this.memoryStore = options.memoryStore;
-    this.store = options.store;
-    this.encryptedStore = options.encryptedStore ?? options.store?.getEncryptedStore() ?? undefined;
     this.exclusionPolicy = options.exclusionPolicy;
     this._enabled = options.enabled === true;
   }
@@ -72,17 +70,17 @@ export class ScreenTimelineConnector {
 
   async start(): Promise<void> {
     this.assertEnabled();
-    this.store?.ensureM2Tables();
     this.active = true;
   }
 
   async stop(): Promise<void> {
     this.active = false;
+    this.recorded.length = 0;
   }
 
-  async captureFrame(): Promise<{ persisted: boolean }> {
+  async captureFrame(): Promise<{ persisted: boolean; recorded: boolean }> {
     this.assertEnabled();
-    return { persisted: this.active && false };
+    return { persisted: false, recorded: false };
   }
 
   private isEntryExcluded(entry: {
@@ -91,14 +89,15 @@ export class ScreenTimelineConnector {
     url?: string;
     path?: string;
   }): boolean {
-    if (!this.exclusionPolicy) return false;
+    const policy = this.exclusionPolicy ?? this.memoryStore?.getExclusionPolicy() ?? null;
+    if (!policy) return false;
     const app = entry.app.trim();
     const title = entry.title.trim();
     const cleanTitle = withoutSecrets(withoutUnseen(title)).replace(/\s+/g, " ").trim();
     const cleanUrl = entry.url ? withoutSecrets(withoutUnseen(entry.url)).trim() : "";
     const cleanPath = entry.path ? withoutSecrets(withoutUnseen(entry.path)).trim() : "";
     if (
-      this.exclusionPolicy.isExcluded({
+      policy.isExcluded({
         app,
         url: entry.url,
         path: entry.path,
@@ -106,8 +105,8 @@ export class ScreenTimelineConnector {
     ) {
       return true;
     }
-    if (cleanUrl && this.exclusionPolicy.isExcluded({ url: cleanUrl })) return true;
-    if (cleanPath && this.exclusionPolicy.isExcluded({ path: cleanPath })) return true;
+    if (cleanUrl && policy.isExcluded({ url: cleanUrl })) return true;
+    if (cleanPath && policy.isExcluded({ path: cleanPath })) return true;
     const tags = [
       "screen-timeline",
       `app:${app}`,
@@ -116,7 +115,7 @@ export class ScreenTimelineConnector {
       ...(cleanUrl && cleanUrl !== entry.url ? [`url:${cleanUrl}`] : []),
       ...(cleanPath && cleanPath !== entry.path ? [`path:${cleanPath}`] : []),
     ];
-    return this.exclusionPolicy.isMemoryExcluded({
+    return policy.isMemoryExcluded({
       sourceUri: entry.url ?? entry.path,
       text: title,
       sourceExcerpt: cleanTitle || title,
@@ -125,7 +124,9 @@ export class ScreenTimelineConnector {
     });
   }
 
-  async recordActivity(entry: ScreenTimelineEntry): Promise<{ persisted: boolean }> {
+  async recordActivity(
+    entry: ScreenTimelineEntry,
+  ): Promise<{ persisted: boolean; recorded: boolean }> {
     this.assertEnabled();
     const app = entry.app.trim();
     const title = entry.title.trim();
@@ -141,7 +142,7 @@ export class ScreenTimelineConnector {
         path: entry.path,
       })
     ) {
-      return { persisted: false };
+      return { persisted: false, recorded: false };
     }
 
     const cleanTitle = withoutSecrets(withoutUnseen(title)).replace(/\s+/g, " ").trim();
@@ -152,78 +153,7 @@ export class ScreenTimelineConnector {
       [cleanUrl, cleanPath].filter(Boolean),
     );
     if (poison.poisoned) {
-      return { persisted: false };
-    }
-
-    const memText = cleanTitle
-      ? `Screen timeline (${app}): ${cleanTitle} at ${timestamp}`
-      : `Screen timeline (${app}) at ${timestamp}`;
-    const tags = [
-      "screen-timeline",
-      `app:${app}`,
-      ...(cleanUrl ? [`url:${cleanUrl}`] : []),
-      ...(cleanPath ? [`path:${cleanPath}`] : []),
-    ];
-    const sourceExcerpt = `${app} — ${cleanTitle || "(untitled)"} (${timestamp})`;
-    if (
-      this.exclusionPolicy?.isMemoryExcluded({
-        text: memText,
-        tags,
-        sourceExcerpt,
-      })
-    ) {
-      return { persisted: false };
-    }
-
-    await this.memoryStore.save({
-      kind: "episode",
-      text: memText,
-      source: "imported",
-      provenanceClass: "imported",
-      trust: "untrusted",
-      tainted: true,
-      classification: "local-only",
-      connectorKind: "screen_timeline",
-      tags,
-      sourceExcerpt,
-      validFrom: timestamp,
-      ingestedAt: timestamp,
-      enforcePoisonCheck: true,
-    });
-
-    if (this.store && this.store.isOpen) {
-      const store = this.store;
-      store.ensureM2Tables();
-      const enc = this.encryptedStore ?? store.getEncryptedStore();
-      if (enc) {
-        store.together(() => {
-          const rowId = store.run(
-            `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
-             VALUES ('', '', '', '', ?, ?)`,
-            timestamp,
-            0,
-          );
-          store.run(
-            `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?`,
-            enc.sealField(app, `st:${rowId}:app`),
-            cleanTitle ? enc.sealField(cleanTitle, `st:${rowId}:title`) : "",
-            cleanUrl ? enc.sealField(cleanUrl, `st:${rowId}:url`) : "",
-            cleanPath ? enc.sealField(cleanPath, `st:${rowId}:path`) : "",
-            rowId,
-          );
-        });
-      } else {
-        store.run(
-          `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          app,
-          cleanTitle,
-          cleanUrl,
-          cleanPath,
-          timestamp,
-          0,
-        );
-      }
+      return { persisted: false, recorded: false };
     }
 
     const stored: ScreenTimelineEntry = {
@@ -233,9 +163,12 @@ export class ScreenTimelineConnector {
       ...(cleanUrl ? { url: cleanUrl } : {}),
       ...(cleanPath ? { path: cleanPath } : {}),
     };
+    while (this.recorded.length >= MAX_RAM_TIMELINE_ENTRIES) {
+      this.recorded.shift();
+    }
     this.recorded.push(stored);
 
-    return { persisted: true };
+    return { persisted: false, recorded: true };
   }
 
   entries(): readonly ScreenTimelineEntry[] {

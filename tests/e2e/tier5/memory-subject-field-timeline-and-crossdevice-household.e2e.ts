@@ -740,10 +740,17 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
     }
 
     expect(timeline.entries()).toEqual([]);
-    expect(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n).toBe(0);
+    const hasTable1 = Boolean(
+      store.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
+      ),
+    );
+    expect(
+      hasTable1 ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? 0) : 0,
+    ).toBe(0);
     expect(memory.all()).toEqual([]);
 
-    // Even when ScreenTimelineConnector itself has NO ExclusionPolicy, if MemoryStore rejects via its ExclusionPolicy,
+    // Even when ScreenTimelineConnector itself has NO ExclusionPolicy, if MemoryStore carries an ExclusionPolicy,
     // neither timeline.entries() nor SQLite screen_timeline may retain the entry.
     const sbNoConnExcl = await makeSandbox("t5-screen-timeline-mem-excl");
     const store2 = await openTestStore(sbNoConnExcl);
@@ -759,27 +766,42 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
       enabled: true,
     });
     await timeline2.start();
-    await expect(
-      timeline2.recordActivity({
-        app: "org.kde.kate",
-        title: "notes - ~/finance/tax.pdf",
-        timestamp: "2026-12-02T01:05:00.000Z",
-      }),
-    ).rejects.toThrow(/ExclusionPolicy/i);
+    const blockedByMemPolicy = await timeline2.recordActivity({
+      app: "org.kde.kate",
+      title: "notes - ~/finance/tax.pdf",
+      timestamp: "2026-12-02T01:05:00.000Z",
+    });
+    expect(blockedByMemPolicy.persisted).toBe(false);
     expect(timeline2.entries()).toEqual([]);
-    expect(store2.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n).toBe(0);
+    const hasTable2 = Boolean(
+      store2.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
+      ),
+    );
+    expect(
+      hasTable2 ? (store2.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? 0) : 0,
+    ).toBe(0);
     expect(memory2.all()).toEqual([]);
 
-    // Positive control: benign title persists cleanly to entries(), SQLite, and MemoryStore
+    // Positive control: benign title stays strictly in RAM entries() and NEVER writes to SQLite or MemoryStore (F18c)
     const okRes = await timeline.recordActivity({
       app: "org.kde.kate",
       title: "architecture-notes.md (C++ / Rust)",
       timestamp: "2026-12-02T01:10:00.000Z",
     });
-    expect(okRes.persisted).toBe(true);
+    expect(okRes.persisted).toBe(false);
     expect(timeline.entries()).toHaveLength(1);
-    expect(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n).toBe(1);
-    expect(memory.search("architecture-notes", 5)).toHaveLength(1);
+    const hasTableAfterOk = Boolean(
+      store.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
+      ),
+    );
+    expect(
+      hasTableAfterOk
+        ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? 0)
+        : 0,
+    ).toBe(0);
+    expect(memory.search("architecture-notes", 5)).toEqual([]);
 
     // Retroactive rule hides matching title from timeline.entries()
     const ok2 = await timeline.recordActivity({
@@ -787,7 +809,7 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
       title: "notes on secret-retro.local",
       timestamp: "2026-12-02T01:12:00.000Z",
     });
-    expect(ok2.persisted).toBe(true);
+    expect(ok2.persisted).toBe(false);
     expect(timeline.entries()).toHaveLength(2);
     policy.addRule({ urls: ["secret-retro.local"] });
     expect(timeline.entries()).toHaveLength(1);
