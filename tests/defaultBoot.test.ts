@@ -27,6 +27,18 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
     expect(defaults.providers.openai.enabled).toBe(false);
     expect(defaults.providers.anthropic.enabled).toBe(false);
     expect(defaults.providers.gemini.enabled).toBe(false);
+    expect(defaults.listeners.localApi.enabled).toBe(false);
+    expect(defaults.listeners.localApi.host).toBe("127.0.0.1");
+    expect(defaults.listeners.localApi.bearerToken).toBe("");
+    expect(defaults.listeners.mcpServer.enabled).toBe(false);
+    expect(defaults.listeners.mcpServer.host).toBe("127.0.0.1");
+    expect(defaults.listeners.mcpServer.bearerToken).toBe("");
+    expect(defaults.listeners.a2a.enabled).toBe(false);
+    expect(defaults.listeners.a2a.lanOptIn).toBe(false);
+    expect(defaults.listeners.a2a.host).toBe("127.0.0.1");
+    expect(defaults.listeners.wyoming.enabled).toBe(false);
+    expect(defaults.listeners.wyoming.lanOptIn).toBe(false);
+    expect(defaults.listeners.wyoming.host).toBe("127.0.0.1");
   });
 
   it("boots AstraDaemon with zero cloud providers registered and local-gguf effective locality", async () => {
@@ -87,6 +99,29 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       ).rejects.toThrow();
 
       expect(fetchCalls).toBe(0);
+
+      const listenersStatus = daemon.getListenersStatus();
+      expect(listenersStatus.localApi.enabled).toBe(false);
+      expect(listenersStatus.localApi.running).toBe(false);
+      expect(listenersStatus.localApi.baseUrl).toBeNull();
+      expect(listenersStatus.mcpServer.enabled).toBe(false);
+      expect(listenersStatus.mcpServer.running).toBe(false);
+      expect(listenersStatus.mcpServer.baseUrl).toBeNull();
+      expect(listenersStatus.a2a.enabled).toBe(false);
+      expect(listenersStatus.a2a.running).toBe(false);
+      expect(listenersStatus.a2a.baseUrl).toBeNull();
+      expect(listenersStatus.wyoming.enabled).toBe(false);
+      expect(listenersStatus.wyoming.running).toBe(false);
+      expect(listenersStatus.wyoming.baseUrl).toBeNull();
+
+      const ecoHealth = (await daemon.getRegisteredRpcHandler("ecosystem.health")?.(
+        {},
+        { emitEvent: () => undefined },
+      )) as Record<string, unknown>;
+      expect(ecoHealth.apiUrl).toBeNull();
+      expect(ecoHealth.mcpUrl).toBeNull();
+      expect(ecoHealth.a2aUrl).toBeNull();
+      expect(ecoHealth.wyomingAddress).toBeNull();
     } finally {
       await daemon.stop();
     }
@@ -147,6 +182,29 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
         }),
       ).rejects.toThrow();
       expect(fetchCalls).toBe(0);
+
+      const listenersStatus = daemon.getListenersStatus();
+      expect(listenersStatus.localApi.enabled).toBe(false);
+      expect(listenersStatus.localApi.running).toBe(false);
+      expect(listenersStatus.localApi.baseUrl).toBeNull();
+      expect(listenersStatus.mcpServer.enabled).toBe(false);
+      expect(listenersStatus.mcpServer.running).toBe(false);
+      expect(listenersStatus.mcpServer.baseUrl).toBeNull();
+      expect(listenersStatus.a2a.enabled).toBe(false);
+      expect(listenersStatus.a2a.running).toBe(false);
+      expect(listenersStatus.a2a.baseUrl).toBeNull();
+      expect(listenersStatus.wyoming.enabled).toBe(false);
+      expect(listenersStatus.wyoming.running).toBe(false);
+      expect(listenersStatus.wyoming.baseUrl).toBeNull();
+
+      const ecoHealth = (await daemon.getRegisteredRpcHandler("ecosystem.health")?.(
+        {},
+        { emitEvent: () => undefined },
+      )) as Record<string, unknown>;
+      expect(ecoHealth.apiUrl).toBeNull();
+      expect(ecoHealth.mcpUrl).toBeNull();
+      expect(ecoHealth.a2aUrl).toBeNull();
+      expect(ecoHealth.wyomingAddress).toBeNull();
     } finally {
       await daemon.stop();
     }

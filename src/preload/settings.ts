@@ -8,6 +8,7 @@ import type {
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
+  ListenerTargetId,
   MachineFound,
   McpServerAddRequest,
   MemoryManagerSnapshot,
@@ -192,6 +193,12 @@ const bridge: SettingsBridge = {
       listener(status),
     );
   },
+  generateListenerToken: (listener: ListenerTargetId) =>
+    ipcRenderer.invoke("settings:generate-listener-token", listener) as Promise<
+      { ok: true; token: string; view: SettingsView } | { ok: false; error: string }
+    >,
+  clearListenerToken: (listener: ListenerTargetId) =>
+    ipcRenderer.invoke("settings:clear-listener-token", listener) as Promise<SettingsView>,
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

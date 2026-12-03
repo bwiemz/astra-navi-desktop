@@ -18,6 +18,7 @@ import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
+import { validateListenerBindHost } from "./listenerSecurity.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { isPrivateIpv4, isPublicIp } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -70,6 +71,7 @@ export interface A2aTransportOptions {
   nodeId: string;
   host?: string;
   port?: number;
+  lanOptIn?: boolean;
   privateKeyPem: string;
   publicKeyPem: string;
   trustedPeers?: Readonly<Record<string, string>>;
@@ -360,6 +362,7 @@ export class A2aTransport {
   private readonly tls?: A2aTransportTlsOptions;
   private readonly relayUrl?: string;
   private readonly allowPublicRelay: boolean;
+  private readonly lanOptIn: boolean;
   private readonly trustedRelays?: readonly string[];
   private readonly mode: "http" | "https" | "relay" | "local";
   private readonly offlineQueue: boolean;
@@ -393,8 +396,19 @@ export class A2aTransport {
     this.tls = options.tls;
     this.relayUrl = options.relayUrl;
     this.allowPublicRelay = options.allowPublicRelay ?? false;
+    this.lanOptIn = options.lanOptIn ?? false;
     this.trustedRelays = options.trustedRelays;
     this.mode = options.mode ?? (options.tls ? "https" : "http");
+    if (this.mode !== "local") {
+      const bindCheck = validateListenerBindHost("a2a", this.host, {
+        lanOptIn: this.lanOptIn,
+        allowPublicHostPolicy: this.allowPublicRelay,
+      });
+      if (!bindCheck.ok) {
+        throw new Error(`Refused A2A transport bind host "${this.host}": ${bindCheck.reason}`);
+      }
+      this.host = bindCheck.host;
+    }
     this.offlineQueue = options.offlineQueue ?? false;
     this.hasCustomFetchImpl = typeof options.fetchImpl === "function";
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -561,11 +575,20 @@ export class A2aTransport {
       return { url: this.listenUrl, port: 0 };
     }
 
+    const bindCheck = validateListenerBindHost("a2a", this.host, {
+      lanOptIn: this.lanOptIn,
+      allowPublicHostPolicy: this.allowPublicRelay,
+    });
+    if (!bindCheck.ok) {
+      throw new Error(`Refused A2A transport bind host "${this.host}": ${bindCheck.reason}`);
+    }
     const formattedHost = this.host.includes(":") && !this.host.startsWith("[")
       ? `[${this.host}]`
       : this.host;
-    const bindUrlCheck = validateA2aPeerUrl(`http://${formattedHost}:1`);
-    if (!bindUrlCheck.ok || !bindUrlCheck.isLan) {
+    const bindUrlCheck = validateA2aPeerUrl(`http://${formattedHost}:1`, {
+      allowPublicRelay: this.allowPublicRelay,
+    });
+    if (!bindUrlCheck.ok || (!bindUrlCheck.isLan && !this.allowPublicRelay)) {
       throw new Error(`Refused non-LAN A2A transport bind host "${this.host}".`);
     }
 

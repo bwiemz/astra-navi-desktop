@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { LANGUAGE_CODES } from "../core/languages.ts";
+import { isStrictLoopbackHost, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
 
 /**
@@ -122,9 +123,77 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    listeners: z
+      .object({
+        localApi: z
+          .object({
+            enabled: z.boolean(),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => isStrictLoopbackHost(h), {
+                message: "Local API host must be strict loopback (127.0.0.1, ::1, or localhost).",
+              }),
+            port: z.number().int().min(0).max(65535),
+            allowedNamespaces: z.array(z.string().max(64)).max(16),
+            allowedVisibilities: z.array(z.enum(["public", "shared", "private"])).max(3),
+          })
+          .partial()
+          .strict(),
+        mcpServer: z
+          .object({
+            enabled: z.boolean(),
+            transport: z.enum(["http", "stdio"]),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => isStrictLoopbackHost(h), {
+                message: "MCP Server host must be strict loopback (127.0.0.1, ::1, or localhost).",
+              }),
+            port: z.number().int().min(0).max(65535),
+          })
+          .partial()
+          .strict(),
+        a2a: z
+          .object({
+            enabled: z.boolean(),
+            lanOptIn: z.boolean(),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => validateListenerBindHost("a2a", h, { lanOptIn: true }).ok, {
+                message: "A2A bind host must be loopback or a private LAN IP.",
+              }),
+            port: z.number().int().min(0).max(65535),
+          })
+          .partial()
+          .strict(),
+        wyoming: z
+          .object({
+            enabled: z.boolean(),
+            lanOptIn: z.boolean(),
+            host: z
+              .string()
+              .trim()
+              .max(120)
+              .refine((h) => validateListenerBindHost("wyoming", h, { lanOptIn: true }).ok, {
+                message: "Wyoming bind host must be loopback or a private LAN IP.",
+              }),
+            port: z.number().int().min(0).max(65535),
+          })
+          .partial()
+          .strict(),
+      })
+      .partial()
+      .strict(),
   })
   .partial()
   .strict();
+
+export const ListenerTargetSchema = z.enum(["localApi", "mcpServer", "a2a", "wyoming"]);
 
 export const ProfileBackupPassphraseSchema = z
   .object({

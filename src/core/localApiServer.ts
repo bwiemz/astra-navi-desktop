@@ -1,10 +1,10 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { generateKeyPairSync, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
-import type { A2aTransport } from "./a2aTransport.ts";
+import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { AgentQueueManager } from "./agentQueue.ts";
 import {
@@ -13,11 +13,13 @@ import {
   RequestPathDepthError,
   type CapabilityGrantStore,
 } from "./capabilityGrants.ts";
+import type { Config } from "./config.ts";
 import type { CostAuditLog } from "./costAudit.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
 import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import { formatHostForUrl, validateListenerBindHost } from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { extractMemoryPathRefs, McpServer, type McpServerOptions } from "./mcpServer.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
@@ -30,6 +32,7 @@ import {
   withoutSecrets,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
+import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -74,11 +77,6 @@ interface LocalTaskFallback {
 
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
-
-function isLoopbackHost(rawHost: string): boolean {
-  const clean = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
-}
 
 function safeDecodePathParam(raw: string): string | null {
   try {
@@ -136,7 +134,12 @@ export class LocalApiServer {
       throw new Error("LocalApiServer requires a non-empty bearerToken.");
     }
     this.options = options;
-    this.host = (options.host ?? "127.0.0.1").trim();
+    const rawHost = (options.host ?? "127.0.0.1").trim();
+    const bindCheck = validateListenerBindHost("localApi", rawHost);
+    if (!bindCheck.ok) {
+      throw new Error(`Refused non-loopback LocalApiServer bind host "${rawHost}": ${bindCheck.reason}`);
+    }
+    this.host = bindCheck.host;
     this.requestedPort = options.port ?? 0;
     this.rateLimitPerMinute = Math.max(
       1,
@@ -888,7 +891,8 @@ export class LocalApiServer {
 
   async start(): Promise<void> {
     if (this.server) return;
-    if (!isLoopbackHost(this.host)) {
+    const bindCheck = validateListenerBindHost("localApi", this.host);
+    if (!bindCheck.ok) {
       throw new Error(`Refused non-loopback LocalApiServer bind host "${this.host}".`);
     }
     await this.ensureStoresLoaded();
@@ -958,6 +962,29 @@ export class LocalApiServer {
   }
 }
 
+export interface WyomingBridgeLike {
+  start(): Promise<{ host: string; port: number }>;
+  stop(): Promise<void>;
+  address(): { host: string; port: number } | null;
+}
+
+export interface ListenerRuntimeState {
+  enabled: boolean;
+  running: boolean;
+  host: string;
+  port: number;
+  baseUrl: string | null;
+  lanOptIn?: boolean;
+  error: string | null;
+}
+
+export interface ListenersRuntimeStatus {
+  localApi: ListenerRuntimeState;
+  mcpServer: ListenerRuntimeState;
+  a2a: ListenerRuntimeState;
+  wyoming: ListenerRuntimeState;
+}
+
 export interface EcosystemSubsystemDeps {
   eventBus?: LocalEventBus;
   enableEventBus?: boolean;
@@ -969,6 +996,15 @@ export interface EcosystemSubsystemDeps {
   startLocalApi?: boolean;
   a2aPolicy?: A2aPolicyEngine;
   a2aTransport?: A2aTransport;
+  a2aFactory?: (opts: Partial<A2aTransportOptions> & { host: string; port: number; lanOptIn: boolean; bearerToken: string; allowPublicRelay: boolean }) => Promise<A2aTransport> | A2aTransport;
+  wyomingBridge?: WyomingBridgeLike;
+  wyomingFactory?: (opts: {
+    host: string;
+    port: number;
+    lanOptIn: boolean;
+    bus: LocalEventBus;
+    authToken: string;
+  }) => Promise<WyomingBridgeLike> | WyomingBridgeLike;
   pluginSandbox?: PluginSandbox;
   exclusionPolicy?: ExclusionPolicy;
 }
@@ -979,22 +1015,350 @@ export interface EcosystemSubsystemHandle {
   localApiServer: LocalApiServer | null;
   a2aPolicy: A2aPolicyEngine | null;
   a2aTransport: A2aTransport | null;
+  wyomingBridge: WyomingBridgeLike | null;
   pluginSandbox: PluginSandbox | null;
+  syncFromConfig(cfg: Config): Promise<void>;
+  getListenersStatus(): ListenersRuntimeStatus;
 }
 
 /**
  * Registers the M6 Ecosystem subsystem (`"ecosystem"`) onto `AstraDaemon`, wiring
- * `LocalEventBus`, optional `McpServer`, `LocalApiServer`, `A2aPolicyEngine`,
- * `A2aTransport`, and `PluginSandbox` without modifying `src/daemon/runtime.ts`.
+ * `LocalEventBus`, opt-in `McpServer`, `LocalApiServer`, `A2aPolicyEngine`,
+ * `A2aTransport`, `WyomingBridgeServer`, and `PluginSandbox`.
+ * By default (when `listeners.*.enabled === false` and no explicit test overrides
+ * are passed), ZERO TCP/HTTP listeners are created or bound on daemon boot.
  */
 export function registerEcosystemSubsystem(
   daemon: AstraDaemon,
   deps: EcosystemSubsystemDeps = {},
 ): EcosystemSubsystemHandle {
   const eventBus = deps.eventBus ?? new LocalEventBus({ enabled: deps.enableEventBus ?? false });
+  const externalMcp = Boolean(deps.mcpServer || deps.startMcpServer || deps.mcpServerOptions);
+  const externalLocalApi = Boolean(deps.localApiServer || deps.startLocalApi || deps.localApiOptions);
+  const externalA2a = Boolean(deps.a2aTransport);
+  const externalWyoming = Boolean(deps.wyomingBridge);
+
   let mcpServer: McpServer | null = deps.mcpServer ?? null;
   let localApiServer: LocalApiServer | null = deps.localApiServer ?? null;
+  let a2aTransport: A2aTransport | null = deps.a2aTransport ?? null;
+  let wyomingBridge: WyomingBridgeLike | null = deps.wyomingBridge ?? null;
   let ctxRef: DaemonSubsystemContext | null = null;
+
+  let activeLocalApiSig = "";
+  let activeMcpSig = "";
+  let activeA2aSig = "";
+  let activeWyomingSig = "";
+
+  const listenerErrors: Record<"localApi" | "mcpServer" | "a2a" | "wyoming", string | null> = {
+    localApi: null,
+    mcpServer: null,
+    a2a: null,
+    wyoming: null,
+  };
+
+  const livePolicyContext = (ctx: DaemonSubsystemContext): (() => PolicyContext) => {
+    return () => ({
+      workspace: daemon.getWorkspaceDir(),
+      home: daemon.getEnvironment()?.home,
+      privateDirs: [ctx.dataDir],
+      handsOff: daemon.getConfigStore().value.handsOff,
+      sight: daemon.getSight() ?? undefined,
+    });
+  };
+
+  const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
+    if (!ctxRef) return;
+    const ctx = ctxRef;
+    const listeners = cfg.listeners;
+    const errors: Error[] = [];
+
+    if (!externalMcp) {
+      const mc = listeners.mcpServer;
+      if (!mc.enabled) {
+        if (mcpServer) {
+          await mcpServer.stop().catch(() => undefined);
+          mcpServer = null;
+        }
+        activeMcpSig = "";
+        listenerErrors.mcpServer = null;
+      } else {
+        const sig = JSON.stringify([mc.transport, mc.host, mc.port, mc.bearerToken]);
+        if (!mcpServer || sig !== activeMcpSig) {
+          if (mcpServer) {
+            await mcpServer.stop().catch(() => undefined);
+            mcpServer = null;
+          }
+          try {
+            if (mc.transport === "http") {
+              const bindCheck = validateListenerBindHost("mcpServer", mc.host);
+              if (!bindCheck.ok) throw new Error(bindCheck.reason);
+              if (!mc.bearerToken.trim()) {
+                throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
+              }
+            }
+            const nextMcp = new McpServer({
+              transport: mc.transport,
+              host: mc.host,
+              port: mc.port,
+              ...(mc.transport === "http" ? { bearerToken: mc.bearerToken.trim() } : {}),
+              dataDir: ctx.dataDir,
+              encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
+              memory: ctx.memory,
+              episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
+              exclusionPolicy: deps.exclusionPolicy,
+              policyContext: livePolicyContext(ctx),
+            });
+            await nextMcp.start();
+            mcpServer = nextMcp;
+            activeMcpSig = sig;
+            listenerErrors.mcpServer = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.mcpServer = msg;
+            activeMcpSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalA2a) {
+      const ac = listeners.a2a;
+      if (!ac.enabled) {
+        if (a2aTransport) {
+          await a2aTransport.close().catch(() => undefined);
+          a2aTransport = null;
+        }
+        activeA2aSig = "";
+        listenerErrors.a2a = null;
+      } else {
+        const sig = JSON.stringify([ac.lanOptIn, ac.host, ac.port, ac.bearerToken, ac.allowPublicRelay]);
+        if (!a2aTransport || sig !== activeA2aSig) {
+          if (a2aTransport) {
+            await a2aTransport.close().catch(() => undefined);
+            a2aTransport = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("a2a", ac.host, {
+              lanOptIn: ac.lanOptIn,
+              allowPublicHostPolicy: ac.allowPublicRelay,
+            });
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!ac.bearerToken.trim()) {
+              throw new Error("A2A listener requires an explicit bearer token before enabling.");
+            }
+            let nextA2a: A2aTransport;
+            if (deps.a2aFactory) {
+              nextA2a = await deps.a2aFactory({
+                host: bindCheck.host,
+                port: ac.port,
+                lanOptIn: ac.lanOptIn,
+                bearerToken: ac.bearerToken.trim(),
+                allowPublicRelay: ac.allowPublicRelay,
+              });
+            } else {
+              const kp = generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+              });
+              const tlsCert = generateSelfSignedCertPem({
+                commonName: "astra-a2a",
+                ipAddresses: [bindCheck.host],
+                days: 30,
+              });
+              nextA2a = new A2aTransport({
+                nodeId: "astra-local",
+                host: bindCheck.host,
+                port: ac.port,
+                lanOptIn: ac.lanOptIn,
+                allowPublicRelay: ac.allowPublicRelay,
+                mode: "https",
+                tls: {
+                  keyPem: tlsCert.keyPem,
+                  certPem: tlsCert.certPem,
+                  requestCert: true,
+                },
+                privateKeyPem: kp.privateKey,
+                publicKeyPem: kp.publicKey,
+                policyEngine: deps.a2aPolicy,
+              });
+            }
+            await nextA2a.start();
+            a2aTransport = nextA2a;
+            activeA2aSig = sig;
+            listenerErrors.a2a = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.a2a = msg;
+            activeA2aSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalWyoming) {
+      const wc = listeners.wyoming;
+      if (!wc.enabled) {
+        if (wyomingBridge) {
+          await wyomingBridge.stop().catch(() => undefined);
+          wyomingBridge = null;
+        }
+        activeWyomingSig = "";
+        listenerErrors.wyoming = null;
+      } else {
+        const sig = JSON.stringify([wc.lanOptIn, wc.host, wc.port, wc.authToken]);
+        if (!wyomingBridge || sig !== activeWyomingSig) {
+          if (wyomingBridge) {
+            await wyomingBridge.stop().catch(() => undefined);
+            wyomingBridge = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("wyoming", wc.host, {
+              lanOptIn: wc.lanOptIn,
+            });
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!wc.authToken.trim()) {
+              throw new Error("Wyoming listener requires an explicit auth token before enabling.");
+            }
+            const nextWyoming = deps.wyomingFactory
+              ? await deps.wyomingFactory({
+                  host: bindCheck.host,
+                  port: wc.port,
+                  lanOptIn: wc.lanOptIn,
+                  bus: eventBus,
+                  authToken: wc.authToken.trim(),
+                })
+              : await (async () => {
+                  const mod = await import("../../plugins/home-assistant-mqtt/wyoming.ts");
+                  return new mod.WyomingBridgeServer({
+                    host: bindCheck.host,
+                    port: wc.port,
+                    lanOptIn: wc.lanOptIn,
+                    bus: eventBus,
+                  });
+                })();
+            await nextWyoming.start();
+            wyomingBridge = nextWyoming;
+            activeWyomingSig = sig;
+            listenerErrors.wyoming = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.wyoming = msg;
+            activeWyomingSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalLocalApi) {
+      const lc = listeners.localApi;
+      if (!lc.enabled) {
+        if (localApiServer) {
+          await localApiServer.stop().catch(() => undefined);
+          localApiServer = null;
+        }
+        activeLocalApiSig = "";
+        listenerErrors.localApi = null;
+      } else {
+        const sig = JSON.stringify([
+          lc.host,
+          lc.port,
+          lc.bearerToken,
+          lc.allowedNamespaces,
+          lc.allowedVisibilities,
+        ]);
+        if (!localApiServer || sig !== activeLocalApiSig) {
+          if (localApiServer) {
+            await localApiServer.stop().catch(() => undefined);
+            localApiServer = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("localApi", lc.host);
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!lc.bearerToken.trim()) {
+              throw new Error("Local API listener requires an explicit bearer token before enabling.");
+            }
+            const nextLocalApi = new LocalApiServer({
+              host: bindCheck.host,
+              port: lc.port,
+              bearerToken: lc.bearerToken.trim(),
+              dataDir: ctx.dataDir,
+              encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
+              memory: ctx.memory,
+              episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
+              exclusionPolicy: deps.exclusionPolicy,
+              offlineCoordinator: ctx.offlineCoordinator,
+              mcpHub: ctx.mcpHub,
+              mcpServer: mcpServer ?? undefined,
+              a2aPolicy: deps.a2aPolicy,
+              a2aTransport: a2aTransport ?? undefined,
+              eventBus,
+              policyContext: livePolicyContext(ctx),
+            });
+            await nextLocalApi.start();
+            localApiServer = nextLocalApi;
+            activeLocalApiSig = sig;
+            listenerErrors.localApi = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.localApi = msg;
+            activeLocalApiSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (throwOnError && errors.length > 0) {
+      throw errors[0];
+    }
+  };
+
+  const getListenersStatus = (): ListenersRuntimeStatus => {
+    const cfg = daemon.getConfigStore().value.listeners;
+    const wyomingAddr = wyomingBridge?.address() ?? null;
+    const wyomingUrl = wyomingAddr
+      ? `wyoming://${formatHostForUrl(wyomingAddr.host)}:${wyomingAddr.port}`
+      : null;
+    return {
+      localApi: {
+        enabled: cfg.localApi.enabled || Boolean(localApiServer),
+        running: Boolean(localApiServer?.baseUrl),
+        host: cfg.localApi.host,
+        port: cfg.localApi.port,
+        baseUrl: localApiServer?.baseUrl || null,
+        error: listenerErrors.localApi,
+      },
+      mcpServer: {
+        enabled: cfg.mcpServer.enabled || Boolean(mcpServer),
+        running: Boolean(mcpServer?.baseUrl),
+        host: cfg.mcpServer.host,
+        port: cfg.mcpServer.port,
+        baseUrl: mcpServer?.baseUrl || null,
+        error: listenerErrors.mcpServer,
+      },
+      a2a: {
+        enabled: cfg.a2a.enabled || Boolean(a2aTransport),
+        running: Boolean(a2aTransport?.url),
+        host: cfg.a2a.host,
+        port: cfg.a2a.port,
+        baseUrl: a2aTransport?.url || null,
+        lanOptIn: cfg.a2a.lanOptIn,
+        error: listenerErrors.a2a,
+      },
+      wyoming: {
+        enabled: cfg.wyoming.enabled || Boolean(wyomingBridge),
+        running: Boolean(wyomingAddr),
+        host: cfg.wyoming.host,
+        port: wyomingAddr?.port ?? cfg.wyoming.port,
+        baseUrl: wyomingUrl,
+        lanOptIn: cfg.wyoming.lanOptIn,
+        error: listenerErrors.wyoming,
+      },
+    };
+  };
 
   daemon.registerSubsystem("ecosystem", {
     async start(ctx) {
@@ -1012,11 +1376,7 @@ export function registerEcosystemSubsystem(
           memory: ctx.memory,
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
           exclusionPolicy: deps.exclusionPolicy,
-          policyContext: {
-            workspace: ctx.workspaceDir,
-            home: daemon.getEnvironment()?.home,
-            privateDirs: [ctx.dataDir],
-          },
+          policyContext: livePolicyContext(ctx),
           ...deps.mcpServerOptions,
           ...(mcpTransport === "http" ? { bearerToken: mcpToken } : {}),
         });
@@ -1036,38 +1396,46 @@ export function registerEcosystemSubsystem(
           mcpHub: ctx.mcpHub,
           mcpServer: mcpServer ?? undefined,
           a2aPolicy: deps.a2aPolicy,
-          a2aTransport: deps.a2aTransport,
+          a2aTransport: a2aTransport ?? undefined,
           eventBus,
-          policyContext: {
-            workspace: ctx.workspaceDir,
-            home: daemon.getEnvironment()?.home,
-            privateDirs: [ctx.dataDir],
-          },
+          policyContext: livePolicyContext(ctx),
         });
         await localApiServer.start();
       }
+      await syncFromConfig(ctx.config.value, false);
     },
     async stop() {
-      await localApiServer?.stop();
-      await mcpServer?.stop();
-      await deps.a2aTransport?.close();
-      await deps.pluginSandbox?.dispose();
+      await localApiServer?.stop().catch(() => undefined);
+      localApiServer = null;
+      await mcpServer?.stop().catch(() => undefined);
+      mcpServer = null;
+      await a2aTransport?.close().catch(() => undefined);
+      a2aTransport = null;
+      await wyomingBridge?.stop().catch(() => undefined);
+      wyomingBridge = null;
+      await deps.pluginSandbox?.dispose().catch(() => undefined);
       eventBus.dispose();
     },
     health() {
       return {
         ok: true,
-        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"})`,
+        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"}, a2a=${a2aTransport?.url || "off"}, wyoming=${wyomingBridge?.address() ? "on" : "off"})`,
       };
     },
     rpcHandlers: {
-      "ecosystem.health": async () => ({
-        ok: true,
-        apiUrl: localApiServer?.baseUrl || null,
-        mcpUrl: mcpServer?.baseUrl || null,
-        eventBusEnabled: eventBus.isEnabled(),
-        offline: ctxRef?.offlineCoordinator.getState() ?? null,
-      }),
+      "ecosystem.health": async () => {
+        const status = getListenersStatus();
+        return {
+          ok: true,
+          apiUrl: status.localApi.baseUrl,
+          mcpUrl: status.mcpServer.baseUrl,
+          a2aUrl: status.a2a.baseUrl,
+          wyomingAddress: wyomingBridge?.address() ?? null,
+          listeners: status,
+          eventBusEnabled: eventBus.isEnabled(),
+          offline: ctxRef?.offlineCoordinator.getState() ?? null,
+        };
+      },
       "ecosystem.events.publish": async (params) => {
         const eventName = typeof params["event"] === "string" ? params["event"] : "ecosystem.event";
         const data =
@@ -1099,10 +1467,21 @@ export function registerEcosystemSubsystem(
 
   return {
     eventBus,
-    mcpServer,
-    localApiServer,
+    get mcpServer() {
+      return mcpServer;
+    },
+    get localApiServer() {
+      return localApiServer;
+    },
     a2aPolicy: deps.a2aPolicy ?? null,
-    a2aTransport: deps.a2aTransport ?? null,
+    get a2aTransport() {
+      return a2aTransport;
+    },
+    get wyomingBridge() {
+      return wyomingBridge;
+    },
     pluginSandbox: deps.pluginSandbox ?? null,
+    syncFromConfig: (cfg: Config) => syncFromConfig(cfg, true),
+    getListenersStatus,
   };
 }

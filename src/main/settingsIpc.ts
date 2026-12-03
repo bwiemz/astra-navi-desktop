@@ -31,6 +31,8 @@ import {
   recoverEncryptedStoreAccess,
 } from "../core/keyRecovery.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
+import { generateListenerToken, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
@@ -83,6 +85,7 @@ import type {
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
+  ListenerTargetId,
   ModelDownloadStatusView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
@@ -94,6 +97,7 @@ import type {
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
+  ListenerTargetSchema,
   ProfileBackupPassphraseSchema,
   QuarantineLockedDataSchema,
   RecoverEncryptionSchema,
@@ -178,6 +182,8 @@ export interface SettingsIpcDeps {
   onMemoryChanged?(): void;
   onCharacterReset?(): Promise<void>;
   onInferenceChanged?(): Promise<void>;
+  onListenersChanged?(): Promise<void>;
+  listenersStatus?(): ListenersRuntimeStatus;
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
@@ -572,6 +578,54 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
       ...(lastBootstrapStatus ? { bootstrapStatus: lastBootstrapStatus } : {}),
       encryption: encryptionStatusNow(),
+      listeners: (() => {
+        const lc = config.value.listeners;
+        const rt = deps.listenersStatus?.();
+        return {
+          localApi: {
+            enabled: lc.localApi.enabled,
+            running: rt?.localApi.running ?? false,
+            host: lc.localApi.host,
+            port: lc.localApi.port,
+            baseUrl: rt?.localApi.baseUrl ?? null,
+            hasToken: lc.localApi.bearerToken.trim().length > 0,
+            error: rt?.localApi.error ?? null,
+            allowedNamespaces: [...lc.localApi.allowedNamespaces],
+            allowedVisibilities: [...lc.localApi.allowedVisibilities],
+          },
+          mcpServer: {
+            enabled: lc.mcpServer.enabled,
+            running: rt?.mcpServer.running ?? false,
+            host: lc.mcpServer.host,
+            port: lc.mcpServer.port,
+            baseUrl: rt?.mcpServer.baseUrl ?? null,
+            hasToken: lc.mcpServer.bearerToken.trim().length > 0,
+            error: rt?.mcpServer.error ?? null,
+            transport: lc.mcpServer.transport,
+          },
+          a2a: {
+            enabled: lc.a2a.enabled,
+            running: rt?.a2a.running ?? false,
+            host: lc.a2a.host,
+            port: lc.a2a.port,
+            baseUrl: rt?.a2a.baseUrl ?? null,
+            hasToken: lc.a2a.bearerToken.trim().length > 0,
+            lanOptIn: lc.a2a.lanOptIn,
+            allowPublicRelay: lc.a2a.allowPublicRelay,
+            error: rt?.a2a.error ?? null,
+          },
+          wyoming: {
+            enabled: lc.wyoming.enabled,
+            running: rt?.wyoming.running ?? false,
+            host: lc.wyoming.host,
+            port: rt?.wyoming.port ?? lc.wyoming.port,
+            baseUrl: rt?.wyoming.baseUrl ?? null,
+            hasToken: lc.wyoming.authToken.trim().length > 0,
+            lanOptIn: lc.wyoming.lanOptIn,
+            error: rt?.wyoming.error ?? null,
+          },
+        };
+      })(),
       tier10: { ...config.value.tier10 },
     };
   }
@@ -699,6 +753,78 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             nextInference.apiKey !== prevInference.apiKey)));
 
     const leanWas = config.value.leanMemory;
+    const nextListeners = patch.listeners
+      ? (() => {
+          const cur = config.value.listeners;
+          const next = {
+            localApi: {
+              ...cur.localApi,
+              ...(patch.listeners?.localApi ?? {}),
+              ...(patch.listeners?.localApi?.host !== undefined
+                ? { host: patch.listeners.localApi.host.trim() }
+                : {}),
+            },
+            mcpServer: {
+              ...cur.mcpServer,
+              ...(patch.listeners?.mcpServer ?? {}),
+              ...(patch.listeners?.mcpServer?.host !== undefined
+                ? { host: patch.listeners.mcpServer.host.trim() }
+                : {}),
+            },
+            a2a: {
+              ...cur.a2a,
+              ...(patch.listeners?.a2a ?? {}),
+              ...(patch.listeners?.a2a?.host !== undefined
+                ? { host: patch.listeners.a2a.host.trim() }
+                : {}),
+            },
+            wyoming: {
+              ...cur.wyoming,
+              ...(patch.listeners?.wyoming ?? {}),
+              ...(patch.listeners?.wyoming?.host !== undefined
+                ? { host: patch.listeners.wyoming.host.trim() }
+                : {}),
+            },
+          };
+
+          const checks = [
+            validateListenerBindHost("localApi", next.localApi.host),
+            validateListenerBindHost("mcpServer", next.mcpServer.host),
+            validateListenerBindHost("a2a", next.a2a.host, {
+              lanOptIn: next.a2a.lanOptIn,
+              allowPublicHostPolicy: next.a2a.allowPublicRelay,
+            }),
+            validateListenerBindHost("wyoming", next.wyoming.host, {
+              lanOptIn: next.wyoming.lanOptIn,
+            }),
+          ];
+          for (const c of checks) {
+            if (!c.ok) throw new Error(c.reason);
+          }
+          next.localApi.host = (checks[0] as { ok: true; host: string }).host;
+          next.mcpServer.host = (checks[1] as { ok: true; host: string }).host;
+          next.a2a.host = (checks[2] as { ok: true; host: string }).host;
+          next.wyoming.host = (checks[3] as { ok: true; host: string }).host;
+
+          if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
+            throw new Error("Generate a bearer token before enabling Local API.");
+          }
+          if (
+            next.mcpServer.enabled &&
+            next.mcpServer.transport === "http" &&
+            !next.mcpServer.bearerToken.trim()
+          ) {
+            throw new Error("Generate a bearer token before enabling the HTTP MCP server.");
+          }
+          if (next.a2a.enabled && !next.a2a.bearerToken.trim()) {
+            throw new Error("Generate a bearer token before enabling A2A.");
+          }
+          if (next.wyoming.enabled && !next.wyoming.authToken.trim()) {
+            throw new Error("Generate an auth token before enabling Wyoming.");
+          }
+          return next;
+        })()
+      : undefined;
     // Plain values first, in one write.
     const voice = { ...config.value.voice };
     if (patch.speed !== undefined) voice.speed = patch.speed;
@@ -832,6 +958,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.tier10 !== undefined
         ? { tier10: { ...config.value.tier10, ...patch.tier10 } }
         : {}),
+      ...(nextListeners !== undefined ? { listeners: nextListeners } : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -890,6 +1017,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await attempt(() => setReadingNotices(patch.readNotices === true));
     }
     if (patch.station !== undefined) await attempt(() => setStationOpen(patch.station === true));
+    if (patch.listeners !== undefined) {
+      await attempt(async () => {
+        await deps.onListenersChanged?.();
+      });
+    }
     if (patch.startAtLogin !== undefined) {
       await setStartAtLogin(patch.startAtLogin);
       startAtLogin = patch.startAtLogin;
@@ -1060,7 +1192,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ipcMain.handle("settings:save", async (event, patch: unknown): Promise<SettingsView> => {
       if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
       const parsed = SettingsPatchSchema.safeParse(patch);
-      if (!parsed.success) throw new Error("That setting could not be understood.");
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const detail = issue?.code === "custom" && issue.message ? issue.message : null;
+        throw new Error(detail ?? "That setting could not be understood.");
+      }
       await applySettings(parsed.data);
       return settingsView();
     });
@@ -1897,6 +2033,63 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             error: error instanceof Error ? error.message : String(error),
           };
         }
+      },
+    );
+    ipcMain.handle(
+      "settings:generate-listener-token",
+      async (
+        event,
+        rawTarget: unknown,
+      ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = ListenerTargetSchema.safeParse(rawTarget);
+        if (!parsed.success) {
+          return { ok: false, error: "Invalid listener target." };
+        }
+        const target: ListenerTargetId = parsed.data;
+        const token = generateListenerToken();
+        const cur = config.value.listeners;
+        const updatedListeners =
+          target === "localApi"
+            ? { ...cur, localApi: { ...cur.localApi, bearerToken: token } }
+            : target === "mcpServer"
+              ? { ...cur, mcpServer: { ...cur.mcpServer, bearerToken: token } }
+              : target === "a2a"
+                ? { ...cur, a2a: { ...cur.a2a, bearerToken: token } }
+                : { ...cur, wyoming: { ...cur.wyoming, authToken: token } };
+        await config.update({ listeners: updatedListeners });
+        try {
+          await deps.onListenersChanged?.();
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        return { ok: true, token, view: settingsView() };
+      },
+    );
+    ipcMain.handle(
+      "settings:clear-listener-token",
+      async (event, rawTarget: unknown): Promise<SettingsView> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = ListenerTargetSchema.safeParse(rawTarget);
+        if (!parsed.success) {
+          throw new Error("Invalid listener target.");
+        }
+        const target: ListenerTargetId = parsed.data;
+        const cur = config.value.listeners;
+        const updatedListeners =
+          target === "localApi"
+            ? { ...cur, localApi: { ...cur.localApi, enabled: false, bearerToken: "" } }
+            : target === "mcpServer"
+              ? { ...cur, mcpServer: { ...cur.mcpServer, enabled: false, bearerToken: "" } }
+              : target === "a2a"
+                ? { ...cur, a2a: { ...cur.a2a, enabled: false, bearerToken: "" } }
+                : { ...cur, wyoming: { ...cur.wyoming, enabled: false, authToken: "" } };
+        await config.update({ listeners: updatedListeners });
+        await deps.onListenersChanged?.().catch(() => undefined);
+        return settingsView();
       },
     );
   }

@@ -24,6 +24,7 @@ import {
   type MemoryRefTarget,
 } from "./exclusionPolicy.ts";
 import type { GuidedCoach } from "./guidedCoach.ts";
+import { validateListenerBindHost } from "./listenerSecurity.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
 import { isPrivatePath, isSensitivePath, type PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, safePercentDecode, type ToolSequenceGuard } from "./riskRules.ts";
@@ -130,11 +131,6 @@ const EXPOSED_TOOLS: readonly McpToolDef[] = [
   },
 ];
 
-function isLoopbackHost(rawHost: string): boolean {
-  const clean = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
-}
-
 function bearerTokensMatch(authHeader: string | undefined, expectedToken: string): boolean {
   if (!authHeader || !expectedToken || !expectedToken.trim()) return false;
   const prefix = "Bearer ";
@@ -189,6 +185,13 @@ export class McpServer {
       throw new Error('McpServer requires a non-empty bearerToken when transport is "http".');
     }
     this.host = (options.host ?? "127.0.0.1").trim();
+    if (this.transport === "http") {
+      const bindCheck = validateListenerBindHost("mcpServer", this.host);
+      if (!bindCheck.ok) {
+        throw new Error(`Refused non-loopback McpServer bind host "${this.host}": ${bindCheck.reason}`);
+      }
+      this.host = bindCheck.host;
+    }
     this.requestedPort = options.port ?? 0;
     this.serverInfo = options.serverInfo ?? { name: "astra-navi-mcp", version: "1.0.0" };
     this.memory = options.memory ?? null;
@@ -1439,7 +1442,8 @@ export class McpServer {
     if (!hasBindings && (!this.options.bearerToken || !this.options.bearerToken.trim())) {
       throw new Error('McpServer requires a non-empty bearerToken when transport is "http".');
     }
-    if (!isLoopbackHost(this.host)) {
+    const bindCheck = validateListenerBindHost("mcpServer", this.host);
+    if (!bindCheck.ok) {
       throw new Error(`Refused non-loopback McpServer bind host "${this.host}".`);
     }
 

@@ -257,6 +257,12 @@ export interface ConfigRedactionSource {
       env?: Record<string, string>;
     }[];
   };
+  listeners?: {
+    localApi?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
+    mcpServer?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
+    a2a?: { bearerToken?: string | null; privateKeyPem?: string | null };
+    wyoming?: { authToken?: string | null; psk?: string | null; bearerToken?: string | null };
+  };
 }
 
 /**
@@ -281,6 +287,15 @@ export function collectConfigRedactionLists(
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
+    config.listeners?.localApi?.bearerToken,
+    ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),
+    config.listeners?.mcpServer?.bearerToken,
+    ...(config.listeners?.mcpServer?.tokens ?? []).map((t) => t?.token),
+    config.listeners?.a2a?.bearerToken,
+    config.listeners?.a2a?.privateKeyPem,
+    config.listeners?.wyoming?.authToken,
+    config.listeners?.wyoming?.psk,
+    config.listeners?.wyoming?.bearerToken,
   ]);
 
   const rawIdentifiers = nonEmpty([

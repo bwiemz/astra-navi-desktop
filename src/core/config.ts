@@ -5,6 +5,7 @@ import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
+import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
@@ -433,6 +434,83 @@ const ConfigSchema = z.object({
     .object({
       forced: z.boolean().default(false),
       autoDetect: z.boolean().default(true),
+    })
+    .prefault({}),
+  /** Optional local & LAN listener servers: ALL Off by default until explicitly enabled in Settings. */
+  listeners: z
+    .object({
+      localApi: z
+        .object({
+          enabled: z.boolean().default(false),
+          host: z
+            .string()
+            .trim()
+            .max(120)
+            .default("127.0.0.1")
+            .refine((h) => isStrictLoopbackHost(h), {
+              message: "localApi.host must be a strict loopback address (127.0.0.1, ::1, localhost).",
+            }),
+          port: z.number().int().min(0).max(65535).default(47822),
+          bearerToken: z.string().max(512).default(""),
+          allowedNamespaces: z.array(z.string().max(64)).max(16).default([""]),
+          allowedVisibilities: z
+            .array(z.enum(["public", "shared", "private"]))
+            .max(3)
+            .default(["public", "shared"]),
+        })
+        .prefault({}),
+      mcpServer: z
+        .object({
+          enabled: z.boolean().default(false),
+          transport: z.enum(["http", "stdio"]).default("http"),
+          host: z
+            .string()
+            .trim()
+            .max(120)
+            .default("127.0.0.1")
+            .refine((h) => isStrictLoopbackHost(h), {
+              message: "mcpServer.host must be a strict loopback address (127.0.0.1, ::1, localhost).",
+            }),
+          port: z.number().int().min(0).max(65535).default(47823),
+          bearerToken: z.string().max(512).default(""),
+        })
+        .prefault({}),
+      a2a: z
+        .object({
+          enabled: z.boolean().default(false),
+          lanOptIn: z.boolean().default(false),
+          host: z.string().trim().max(120).default("127.0.0.1"),
+          port: z.number().int().min(0).max(65535).default(47824),
+          bearerToken: z.string().max(512).default(""),
+          allowPublicRelay: z.boolean().default(false),
+        })
+        .prefault({})
+        .superRefine((val, ctx) => {
+          const check = validateListenerBindHost("a2a", val.host, {
+            lanOptIn: val.lanOptIn,
+            allowPublicHostPolicy: val.allowPublicRelay,
+          });
+          if (!check.ok) {
+            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
+          }
+        }),
+      wyoming: z
+        .object({
+          enabled: z.boolean().default(false),
+          lanOptIn: z.boolean().default(false),
+          host: z.string().trim().max(120).default("127.0.0.1"),
+          port: z.number().int().min(0).max(65535).default(10700),
+          authToken: z.string().max(512).default(""),
+        })
+        .prefault({})
+        .superRefine((val, ctx) => {
+          const check = validateListenerBindHost("wyoming", val.host, {
+            lanOptIn: val.lanOptIn,
+          });
+          if (!check.ok) {
+            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
+          }
+        }),
     })
     .prefault({}),
 });

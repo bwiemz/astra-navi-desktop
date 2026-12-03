@@ -6,6 +6,7 @@ import {
   type Socket,
 } from "node:net";
 import type { LocalEventBus } from "../../src/core/eventBus.ts";
+import { validateListenerBindHost } from "../../src/core/listenerSecurity.ts";
 import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
 
 /**
@@ -54,8 +55,10 @@ export interface WyomingServiceInfo {
 }
 
 export interface WyomingBridgeOptions {
-  /** Bind host — must be loopback or a private LAN IP (default `127.0.0.1`). */
+  /** Bind host — must be loopback or (when `lanOptIn: true`) a private LAN IP (default `127.0.0.1`). */
   host?: string;
+  /** Explicit LAN bind opt-in; defaults to false (loopback only). */
+  lanOptIn?: boolean;
   /** TCP listen port (default `10700`; pass `0` for ephemeral test port). */
   port?: number;
   bus?: LocalEventBus;
@@ -220,6 +223,7 @@ export class WyomingFrameParser {
  */
 export class WyomingBridgeServer {
   private readonly host: string;
+  private readonly lanOptIn: boolean;
   private readonly requestedPort: number;
   private readonly bus?: LocalEventBus;
   private readonly info: WyomingServiceInfo;
@@ -230,13 +234,17 @@ export class WyomingBridgeServer {
   private readonly sockets = new Set<Socket>();
 
   constructor(options: WyomingBridgeOptions = {}) {
-    const host = (options.host ?? "127.0.0.1").trim();
-    if (!isPrivateLanHost(host)) {
+    const rawHost = (options.host ?? "127.0.0.1").trim();
+    this.lanOptIn = options.lanOptIn ?? false;
+    const bindCheck = validateListenerBindHost("wyoming", rawHost, {
+      lanOptIn: this.lanOptIn,
+    });
+    if (!bindCheck.ok) {
       throw new Error(
-        `Refused non-LAN Wyoming bind host "${host}"; Wyoming satellite bridge is LAN/loopback only.`,
+        `Refused non-LAN Wyoming bind host "${rawHost}": ${bindCheck.reason}`,
       );
     }
-    this.host = host;
+    this.host = bindCheck.host;
     this.requestedPort = options.port ?? 10_700;
     this.bus = options.bus;
     this.info = {
@@ -260,6 +268,12 @@ export class WyomingBridgeServer {
     if (this.server) {
       const addr = this.server.address() as AddressInfo | null;
       return { host: this.host, port: addr?.port ?? this.requestedPort };
+    }
+    const bindCheck = validateListenerBindHost("wyoming", this.host, {
+      lanOptIn: this.lanOptIn,
+    });
+    if (!bindCheck.ok) {
+      throw new Error(`Refused Wyoming bind host "${this.host}": ${bindCheck.reason}`);
     }
     const server = createServer((socket) => this.handleConnection(socket));
     this.server = server;
