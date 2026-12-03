@@ -15,7 +15,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
 } from "node:fs";
 import {
   chmod,
@@ -158,12 +157,56 @@ function isBase64Byte(b: number): boolean {
   );
 }
 
+function checkSqliteSymlinkError(dbPath: string): Error | null {
+  const targets: readonly [string, string][] = [
+    [dbPath, "SQLite database"],
+    [`${dbPath}-wal`, "WAL file"],
+    [`${dbPath}-shm`, "SHM file"],
+  ];
+  for (const [candidate, label] of targets) {
+    try {
+      if (lstatSync(candidate).isSymbolicLink()) {
+        return new Error(`Refused symlink ${label} "${basename(candidate)}".`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return error instanceof Error ? error : new Error(String(error));
+      }
+    }
+  }
+  return null;
+}
+
+function assertNoSymlinkFilesInDataDir(dataDir: string): void {
+  if (!existsSync(dataDir)) return;
+  try {
+    const entries = readdirSync(dataDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      const targetPath = join(dataDir, entry.name);
+      if (lstatSync(targetPath).isSymbolicLink()) {
+        throw new Error(`Refused symlink target "${entry.name}".`);
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Refused symlink ")) {
+      throw error;
+    }
+    // Non-directory or unreadable; let normal callers handle.
+  }
+  const sqliteSymErr = checkSqliteSymlinkError(join(dataDir, "her.db"));
+  if (sqliteSymErr) {
+    throw sqliteSymErr;
+  }
+}
+
 function extractSealedEnvelopesFromWal(
   walPath: string,
 ): { rawJson: string; context?: string }[] {
   let buf: Buffer;
   try {
-    if (statSync(walPath).size === 0) return [];
+    const st = lstatSync(walPath);
+    if (st.isSymbolicLink() || st.size === 0) return [];
     buf = readFileSync(walPath);
   } catch {
     return [];
@@ -261,7 +304,8 @@ function extractSealedEnvelopesFromWal(
 
 function walContainsSealedMarker(walPath: string): boolean {
   try {
-    if (!existsSync(walPath) || statSync(walPath).size === 0) return false;
+    const st = lstatSync(walPath);
+    if (st.isSymbolicLink() || st.size === 0) return false;
     const buf = readFileSync(walPath);
     return buf.includes(Buffer.from(SEALED_FIELD_PREFIX, "utf8"));
   } catch {
@@ -271,6 +315,7 @@ function walContainsSealedMarker(walPath: string): boolean {
 
 function hasSqliteWalHeader(walPath: string): boolean {
   try {
+    if (lstatSync(walPath).isSymbolicLink()) return false;
     const buf = readFileSync(walPath);
     if (buf.length < 4) return false;
     const magic = buf.readUInt32BE(0);
@@ -285,7 +330,7 @@ function withSqliteProbeHandle<T>(
   fn: (db: DatabaseSync) => T,
 ):
   | { ok: true; value: T; hadWal: boolean; empty: boolean }
-  | { ok: false; error: unknown; hadWal: boolean; empty: boolean } {
+  | { ok: false; error: unknown; hadWal: boolean; empty: boolean; symlinkRefused?: boolean } {
   let stSize: number;
   try {
     const st = lstatSync(dbPath);
@@ -295,30 +340,67 @@ function withSqliteProbeHandle<T>(
         error: new Error(`Refused symlink SQLite database "${basename(dbPath)}".`),
         hadWal: false,
         empty: false,
+        symlinkRefused: true,
       };
     }
     stSize = st.size;
   } catch (error) {
+    const sidecarSymErr = checkSqliteSymlinkError(dbPath);
+    if (sidecarSymErr) {
+      let walPresent: boolean;
+      try {
+        walPresent = lstatSync(`${dbPath}-wal`).isSymbolicLink();
+      } catch {
+        walPresent = false;
+      }
+      return {
+        ok: false,
+        error: sidecarSymErr,
+        hadWal: walPresent,
+        empty: false,
+        symlinkRefused: true,
+      };
+    }
     return { ok: false, error, hadWal: false, empty: true };
   }
 
   const walPath = `${dbPath}-wal`;
-  let walSize = 0;
+  let walSize: number;
   try {
-    if (existsSync(walPath)) {
-      const walSt = lstatSync(walPath);
-      if (walSt.isSymbolicLink()) {
-        return {
-          ok: false,
-          error: new Error(`Refused symlink WAL file "${basename(walPath)}".`),
-          hadWal: true,
-          empty: false,
-        };
-      }
-      walSize = walSt.size;
+    const walSt = lstatSync(walPath);
+    if (walSt.isSymbolicLink()) {
+      return {
+        ok: false,
+        error: new Error(`Refused symlink WAL file "${basename(walPath)}".`),
+        hadWal: true,
+        empty: false,
+        symlinkRefused: true,
+      };
     }
-  } catch {
+    walSize = walSt.size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, error, hadWal: true, empty: false };
+    }
     walSize = 0;
+  }
+
+  const shmPath = `${dbPath}-shm`;
+  try {
+    const shmSt = lstatSync(shmPath);
+    if (shmSt.isSymbolicLink()) {
+      return {
+        ok: false,
+        error: new Error(`Refused symlink SHM file "${basename(shmPath)}".`),
+        hadWal: walSize > 0,
+        empty: false,
+        symlinkRefused: true,
+      };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, error, hadWal: walSize > 0, empty: false };
+    }
   }
 
   if (stSize === 0 && walSize === 0) {
@@ -380,6 +462,7 @@ function withSqliteProbeHandle<T>(
 }
 
 function hasSealedRowsInSqlite(dbPath: string): boolean {
+  if (checkSqliteSymlinkError(dbPath)) return false;
   if (!existsSync(dbPath)) return false;
   const walPath = `${dbPath}-wal`;
   const probe = withSqliteProbeHandle(dbPath, (db) => {
@@ -401,7 +484,7 @@ function hasSealedRowsInSqlite(dbPath: string): boolean {
     return false;
   });
 
-  if (probe.empty) return false;
+  if (probe.empty || (!probe.ok && probe.symlinkRefused)) return false;
   if (probe.ok && probe.value) return true;
   if (probe.hadWal) {
     if (!probe.ok) {
@@ -653,6 +736,7 @@ export class EncryptedStore {
         });
       }
 
+      assertNoSymlinkFilesInDataDir(this.dataDir);
       const generated = randomBytes(KEY_LENGTH);
       try {
         this.keyring.setSecret(id, generated);
@@ -678,6 +762,7 @@ export class EncryptedStore {
 
   private verifyExistingCiphertextAccess(): void {
     if (!existsSync(this.dataDir)) return;
+    assertNoSymlinkFilesInDataDir(this.dataDir);
 
     const entries = readdirSync(this.dataDir, { withFileTypes: true });
     for (const entry of entries) {
@@ -864,6 +949,9 @@ export class EncryptedStore {
       }
     });
 
+    if (!probe.ok && probe.symlinkRefused) {
+      throw probe.error;
+    }
     if (probe.empty) return;
     if (!probe.ok) {
       if (decrypting || !probe.hadWal) {
@@ -908,6 +996,7 @@ export class EncryptedStore {
    * sealed `her.db` rows) without creating sibling key files or WAL/SHM sidecars.
    */
   verifyKeyAccess(): KeyAvailabilityStatus {
+    assertNoSymlinkFilesInDataDir(this.dataDir);
     const material = this.ensureKeyMaterial();
     if (material.mode === "scrypt") {
       this.fieldSalt ??= randomBytes(SALT_LENGTH);

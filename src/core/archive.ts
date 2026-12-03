@@ -138,18 +138,16 @@ export class ConversationArchive {
         cause: this.loadError,
       });
     }
-    if (!this.store) {
-      const encPath = this.encryptedFilePath();
-      if (!this.encryptedStore && existsSync(encPath)) {
-        throw new Error(
-          `Refusing to write ConversationArchive while encrypted archive "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
-        );
-      }
-      if (!this.loaded && this.encryptedStore && existsSync(encPath)) {
-        throw new Error(
-          `Refusing to overwrite existing encrypted archive "${this.encryptedEntryName()}" before load() has succeeded.`,
-        );
-      }
+    const encPath = this.encryptedFilePath();
+    if (!this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to write ConversationArchive while encrypted archive "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+      );
+    }
+    if (!this.loaded && this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to overwrite existing encrypted archive "${this.encryptedEntryName()}" before load() has succeeded.`,
+      );
     }
   }
 
