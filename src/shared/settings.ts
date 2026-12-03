@@ -14,6 +14,7 @@ import type { UpdateCheckResult } from "./edition.ts";
 export interface ProfileBackupSummary {
   version: 1;
   exportedAt: string;
+  storeKeyMode?: "raw" | "backup-passphrase";
   files: { name: string; bytes: number; sha256: string }[];
   totalBytes: number;
 }

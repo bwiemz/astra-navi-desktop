@@ -1279,6 +1279,32 @@ export class EncryptedStore {
     return this.getKeyStatus();
   }
 
+  /**
+   * Returns a copy of the resolved key material (passphrase or 32-byte master key) so
+   * staging operations (such as portable `.anprof` re-sealing) can run in a temp dir
+   * without mutating `sourceDataDir` or the OS keyring.
+   */
+  getStagingKeyMaterial():
+    | { mode: "passphrase"; passphrase: string }
+    | { mode: "raw-key"; key: Buffer } {
+    const material = this.ensureKeyMaterial();
+    if (material.mode === "scrypt" && typeof material.secret === "string") {
+      return { mode: "passphrase", passphrase: material.secret };
+    }
+    return { mode: "raw-key", key: Buffer.from(material.secret as Buffer) };
+  }
+
+  /**
+   * Clones this store's resolved key material into an isolated staging directory with
+   * no OS keyring handle so `rotateKey()` never mutates the live keyring.
+   */
+  cloneForStaging(stageDir: string): EncryptedStore {
+    const material = this.getStagingKeyMaterial();
+    return material.mode === "passphrase"
+      ? new EncryptedStore({ dataDir: stageDir, passphrase: material.passphrase })
+      : new EncryptedStore({ dataDir: stageDir, key: material.key });
+  }
+
   /** Non-throwing inspection of key material availability and existing ciphertext. */
   getKeyStatus(): KeyAvailabilityStatus {
     const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);

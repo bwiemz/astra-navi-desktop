@@ -330,13 +330,24 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
       await writeFile(join(srcDir, "memory.json"), '{"notes":[]}\n', "utf8");
       await writeFile(join(dstDir, "config.json"), '{"brain":"small"}\n', "utf8");
 
-      const exported = await exportProfileBackup(srcDir, archivePath);
+      const passphrase = "release-hardening-profile-pass";
+      await expect(exportProfileBackup(srcDir, archivePath)).rejects.toThrow(/passphrase/i);
+      await expect(exportProfileBackup(srcDir, archivePath, { passphrase: "   \t " })).rejects.toThrow(
+        /passphrase/i,
+      );
+
+      const exported = await exportProfileBackup(srcDir, archivePath, { passphrase });
       expect(exported.files.map((f) => f.name)).toEqual(["config.json", "memory.json"]);
 
-      const inspected = await inspectProfileBackup(archivePath);
+      const rawArchiveBytes = await readFile(archivePath);
+      expect(rawArchiveBytes.includes(Buffer.from("ASTRANAVI_PROFILE_V1", "utf8"))).toBe(false);
+      expect(rawArchiveBytes.includes(Buffer.from("standard", "utf8"))).toBe(false);
+
+      await expect(inspectProfileBackup(archivePath)).rejects.toThrow(/passphrase/i);
+      const inspected = await inspectProfileBackup(archivePath, { passphrase });
       expect(inspected.totalBytes).toBe(exported.totalBytes);
 
-      const restored = await importProfileBackup(archivePath, dstDir);
+      const restored = await importProfileBackup(archivePath, dstDir, { passphrase });
       expect(restored.restoredFiles).toEqual(["config.json", "memory.json"]);
       expect(restored.backupSnapshotDir).not.toBeNull();
       expect(await readFile(join(dstDir, "config.json"), "utf8")).toBe('{"brain":"standard"}\n');
@@ -346,18 +357,24 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
         '{"brain":"small"}\n',
       );
 
-      // Corrupt byte in archive must be rejected before modifying destination
+      // Tampering with encrypted archive ciphertext must be rejected before modifying destination
       const { gunzipSync, gzipSync } = await import("node:zlib");
-      const raw = JSON.parse(gunzipSync(await readFile(archivePath)).toString("utf8")) as {
+      const raw = JSON.parse(gunzipSync(rawArchiveBytes).toString("utf8")) as {
         magic: string;
         version: number;
-        exportedAt: string;
-        files: { name: string; sha256: string; bytes: number; dataBase64: string }[];
+        alg: string;
+        salt: string;
+        iv: string;
+        tag: string;
+        ciphertext: string;
       };
-      if (raw.files[0]) raw.files[0].sha256 = "f".repeat(64);
+      expect(raw.magic).toBe("ASTRANAVI_PROFILE_ENC_V1");
+      const ctBuf = Buffer.from(raw.ciphertext, "base64");
+      ctBuf[0] = (ctBuf[0] ?? 0) ^ 0xff;
+      raw.ciphertext = ctBuf.toString("base64");
       const tampered = join(root, "tampered.anprof");
       await writeFile(tampered, gzipSync(Buffer.from(JSON.stringify(raw), "utf8")));
-      await expect(importProfileBackup(tampered, dstDir)).rejects.toThrow(/Integrity check failed/i);
+      await expect(importProfileBackup(tampered, dstDir, { passphrase })).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

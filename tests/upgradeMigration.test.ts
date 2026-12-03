@@ -201,7 +201,10 @@ describe("v1.0 -> v1.1 Upgrade & Data-Migration Suite", () => {
     const dir = copyFixtureToTemp();
     const archivePath = join(dir, "v1.0-profile.astranavi-backup");
 
-    const info = await inspectProfileBackup(archivePath);
+    // Unencrypted v1.0 legacy archive fails closed by default unless allowUnencryptedLegacy is explicit
+    await expect(inspectProfileBackup(archivePath)).rejects.toThrow(/Unencrypted profile backup/i);
+
+    const info = await inspectProfileBackup(archivePath, { allowUnencryptedLegacy: true });
     expect(info.version).toBe(1);
     expect(info.files.map((f) => f.name)).toEqual(
       expect.arrayContaining(["config.json", "memory.json", "missions.json", "standing-orders.json", "her.db"]),
@@ -215,7 +218,12 @@ describe("v1.0 -> v1.1 Upgrade & Data-Migration Suite", () => {
     await prevCfg.update({ brain: "large", onboardingComplete: true });
     writeFileSync(join(restoreDir, "memory.json"), JSON.stringify({ version: 1, memories: [] }));
 
-    const result = await importProfileBackup(archivePath, restoreDir);
+    await expect(importProfileBackup(archivePath, restoreDir)).rejects.toThrow(
+      /Unencrypted profile backup/i,
+    );
+    const result = await importProfileBackup(archivePath, restoreDir, {
+      allowUnencryptedLegacy: true,
+    });
     expect(result.restoredFiles).toEqual(
       expect.arrayContaining(["config.json", "memory.json", "her.db"]),
     );
@@ -240,10 +248,16 @@ describe("v1.0 -> v1.1 Upgrade & Data-Migration Suite", () => {
       restoredStore.close();
     }
 
-    // Export from restored state produces a valid v1.1 archive too
+    // Export from restored state produces a valid encrypted v1.1 archive too
     const reExport = join(restoreDir, "v1.1-after-upgrade.astranavi-backup");
-    const reSummary = await exportProfileBackup(restoreDir, reExport);
+    const reSummary = await exportProfileBackup(restoreDir, reExport, {
+      passphrase: "re-export-upgrade-pass",
+    });
     expect(reSummary.files.some((f) => f.name === "her.db")).toBe(true);
+    const reInspected = await inspectProfileBackup(reExport, {
+      passphrase: "re-export-upgrade-pass",
+    });
+    expect(reInspected.files.some((f) => f.name === "her.db")).toBe(true);
   });
 
   it("rolls back cleanly on mid-migration failure and refuses future layouts or corrupted backups without losing existing data", async () => {
