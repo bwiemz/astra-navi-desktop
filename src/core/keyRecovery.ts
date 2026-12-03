@@ -45,7 +45,7 @@ export interface QuarantineLockedDataDirResult {
   movedFiles: string[];
 }
 
-function isRecoveryEnvelopeTarget(name: string): boolean {
+export function isRecoveryEnvelopeTarget(name: string): boolean {
   return (
     name.endsWith(".enc") ||
     name === "her.db" ||

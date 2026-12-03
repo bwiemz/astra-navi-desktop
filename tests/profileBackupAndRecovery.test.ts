@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -686,5 +686,70 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
     const errText = stderrChunks.join("");
     expect(errText).toContain("ASTRA_NAVI_PASSPHRASE");
     expect(errText).toContain("ANRK1-");
+  });
+
+  it("rolls back quarantined-locked files back to targetDataDir if commit fails after quarantine during lockedRecoveryKeyring import", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+
+    const root = await makeTempDir("astra-bkp-quarantine-rollback-");
+    const srcDir = join(root, "src");
+    const dstDir = join(root, "dst");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(dstDir, { recursive: true });
+
+    const srcKeyring = makeMemoryKeyring();
+    const srcEnc = new EncryptedStore({
+      dataDir: srcDir,
+      keyring: srcKeyring,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+    });
+    const srcDb = new HerStore(join(srcDir, "her.db"), { encryptedStore: srcEnc });
+    const srcMem = new MemoryStore(join(srcDir, "memory.json"), srcDb, { encryptedStore: srcEnc });
+    await srcMem.load();
+    await srcMem.save({ kind: "fact", text: "Backup payload", pinned: true });
+    srcDb.close();
+
+    const archivePath = join(root, "backup.anprof");
+    await exportProfileBackup(srcDir, archivePath, {
+      passphrase: "rollback-pass",
+      encryptedStore: srcEnc,
+    });
+
+    const dstKeyring = makeMemoryKeyring();
+    const dstEnc = new EncryptedStore({
+      dataDir: dstDir,
+      keyring: dstKeyring,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+    });
+    const dstDb = new HerStore(join(dstDir, "her.db"), { encryptedStore: dstEnc });
+    const dstMem = new MemoryStore(join(dstDir, "memory.json"), dstDb, { encryptedStore: dstEnc });
+    await dstMem.load();
+    await dstMem.save({ kind: "fact", text: "Original locked payload", pinned: true });
+    await dstEnc.createRecoveryEnvelope("dst-rec-pass");
+    dstDb.close();
+    await writeFile(join(dstDir, "config.json"), '{"brain":"small"}\n', { mode: 0o600 });
+    dstKeyring.map.clear();
+
+    // Make pre-restore-backups read-only so pre-flight passes but snapshotting config.json fails after quarantine
+    await mkdir(join(dstDir, "pre-restore-backups"), { mode: 0o500 });
+    try {
+      await expect(
+        importProfileBackup(archivePath, dstDir, {
+          passphrase: "rollback-pass",
+          lockedRecoveryKeyring: {
+            keyring: dstKeyring,
+            secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+          },
+        }),
+      ).rejects.toThrow();
+
+      // Original locked files and recovery-envelope.json must be rolled back into dstDir
+      expect(existsSync(join(dstDir, "memory.enc"))).toBe(true);
+      expect(existsSync(join(dstDir, "her.db"))).toBe(true);
+      expect(hasRecoveryEnvelope(dstDir)).toBe(true);
+      expect(existsSync(join(dstDir, "quarantined-locked"))).toBe(false);
+    } finally {
+      await chmod(join(dstDir, "pre-restore-backups"), 0o700).catch(() => undefined);
+    }
   });
 });

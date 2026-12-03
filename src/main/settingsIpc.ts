@@ -18,7 +18,8 @@ import {
 import type { ConfigStore } from "../core/config.ts";
 import {
   detectExistingCiphertextSync,
-  EncryptedStore,
+  KeyUnavailableError,
+  type EncryptedStore,
   type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
 import type { LocalEngine } from "../core/engine.ts";
@@ -1612,7 +1613,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return { ok: false, canceled: true };
         }
         try {
-          const summary = await exportProfileBackup(dataDir(), picked.filePath, {
+          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
+          const summary = await exportProfileBackup(targetDir, picked.filePath, {
             passphrase: parsed.data.passphrase,
             encryptedStore: deps.encryptedStore?.() ?? undefined,
           });
@@ -1673,23 +1675,31 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           if (response !== 0) return { ok: false, canceled: true };
           await deps.beforeProfileRestore?.();
 
-          let targetEncryptedStore = deps.encryptedStore?.() ?? undefined;
+          const targetDir = deps.encryptionLockState?.()?.dataDir || dataDir();
+          const targetEncryptedStore = deps.encryptedStore?.() ?? undefined;
           const isLocked = Boolean(deps.encryptionLockState?.()?.locked);
+          let lockedRecoveryKeyring:
+            | { keyring: KeyringSecretBackend; secretBackend?: LocalSecretBackendProbe }
+            | undefined;
           if (!targetEncryptedStore && isLocked) {
             const keyringCtx = deps.recoveryTargetKeyring?.();
-            if (keyringCtx?.keyring) {
-              await quarantineLockedDataDir(dataDir(), { confirmQuarantine: true });
-              targetEncryptedStore = new EncryptedStore({
-                dataDir: dataDir(),
-                keyring: keyringCtx.keyring,
-                secretBackend: keyringCtx.secretBackend,
+            if (!keyringCtx?.keyring) {
+              throw new KeyUnavailableError({
+                reason: "keyring_unavailable",
+                dataDir: targetDir,
+                existingCiphertextFiles: detectExistingCiphertextSync(targetDir),
               });
             }
+            lockedRecoveryKeyring = {
+              keyring: keyringCtx.keyring,
+              secretBackend: keyringCtx.secretBackend,
+            };
           }
 
-          const result = await importProfileBackup(filePath, dataDir(), {
+          const result = await importProfileBackup(filePath, targetDir, {
             passphrase: parsed.data.passphrase,
             ...(targetEncryptedStore ? { targetEncryptedStore } : {}),
+            ...(lockedRecoveryKeyring ? { lockedRecoveryKeyring } : {}),
           });
           setTimeout(() => deps.relaunchAfterRestore?.(), 250);
           return { ok: true, canceled: false, path: filePath, result };
