@@ -26,6 +26,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -34,6 +35,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
     }): CapabilityGrantRecordLike;
     match(query: {
       taskId: string;
+      principal?: string;
       toolName: string;
       paths?: readonly string[];
       requiresPathMatch?: boolean;
@@ -126,6 +128,7 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t5-gap1-task",
+      principal: "mcp:t5-gap1",
       tools: ["files_read", "memory_search"],
       pathGlobs: [join(wsDir, "**")],
       workspace: wsDir,
@@ -185,6 +188,7 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
       expect(
         grants.match({
           taskId: "t5-gap1-task",
+          principal: "mcp:t5-gap1",
           toolName: "files_read",
           paths: [p],
           requiresPathMatch: true,
@@ -212,6 +216,7 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
       expect(
         grants.match({
           taskId: "t5-gap1-task",
+          principal: "mcp:t5-gap1",
           toolName: "files_read",
           paths: [p],
           requiresPathMatch: true,
@@ -236,7 +241,9 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: bearerStore,
+      tokenBindings: {
+        [bearerStore]: { principal: "mcp:t5-gap1", taskId: "t5-gap1-task" },
+      },
       memory,
       grants,
       policyContext: { workspace: wsDir, home: sb.homeDir },
@@ -259,7 +266,6 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-gap1-task",
               arguments: { query: "Alpha", path: p },
             },
           },
@@ -282,7 +288,6 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-gap1-task",
               arguments: { query: "Alpha", path: p },
             },
           },
@@ -294,6 +299,7 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
     // Standalone activeGrant without store
     const standaloneGrant = grants.issue({
       taskId: "t5-gap1-active",
+      principal: "mcp:t5-gap1-active",
       tools: ["memory_search"],
       pathGlobs: [join(wsDir, "**")],
       workspace: wsDir,
@@ -306,7 +312,9 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: bearerActive,
+      tokenBindings: {
+        [bearerActive]: { principal: "mcp:t5-gap1-active", taskId: "t5-gap1-active" },
+      },
       memory,
       activeGrant: standaloneGrant,
       policyContext: { workspace: wsDir, home: sb.homeDir },
@@ -329,7 +337,6 @@ describe("Tier 5 Adversarial — Grant Chain ~/Drive Escapes & Memory Sync/Expor
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-gap1-active",
               arguments: { query: "Alpha", path: p },
             },
           },

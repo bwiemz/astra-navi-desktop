@@ -16,6 +16,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -362,6 +363,7 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t-pub",
+      principal: "mcp:t-pub",
       tools: ["memory_search", "memory_get", "memory_read", "episodic_search"],
       pathGlobs: [`${pubDir}/**`],
       maxInvocations: 200,
@@ -372,7 +374,9 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: mcpToken,
+      tokenBindings: {
+        [mcpToken]: { principal: "mcp:t-pub", taskId: "t-pub" },
+      },
       memory,
       episodicGraph: episodic,
       exclusionPolicy: exclPolicy,
@@ -394,7 +398,6 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
         id: 1,
         method: "tools/call",
         params: {
-          taskId: "t-pub",
           name: "memory_search",
           paths: [pubFile],
           arguments: { query: "secret", limit: 25 },
@@ -423,7 +426,6 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
           id: 2,
           method: "tools/call",
           params: {
-            taskId: "t-pub",
             name: "memory_get",
             paths: [pubFile],
             arguments: { id: blk.memory.id },
@@ -445,7 +447,6 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
           id: 3,
           method: "tools/call",
           params: {
-            taskId: "t-pub",
             name: "memory_search",
             paths: [pubFile],
             arguments: { query: "public", limit: 25 },
@@ -464,7 +465,7 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
         jsonrpc: "2.0",
         id: 4,
         method: "resources/list",
-        params: { taskId: "t-pub", paths: [pubFile] },
+        params: { paths: [pubFile] },
       },
     });
     const mcpListText = JSON.stringify(mcpListRes.json().result ?? {});
@@ -492,7 +493,6 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
         id: 5,
         method: "tools/call",
         params: {
-          taskId: "t-pub",
           name: "episodic_search",
           paths: [pubFile],
           arguments: { query: "review", limit: 25 },

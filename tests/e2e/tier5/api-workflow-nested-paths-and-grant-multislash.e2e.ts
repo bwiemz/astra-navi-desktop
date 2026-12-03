@@ -27,6 +27,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -36,6 +37,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
     get(grantId: string): { remainingInvocations: number } | null;
     match(query: {
       taskId: string;
+      principal?: string;
       toolName: string;
       paths?: readonly string[];
       requiresPathMatch?: boolean;
@@ -196,6 +198,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const apiGrant = grants.issue({
       taskId: "api-scoped-task",
+      principal: "mcp:api-scoped",
       tools: ["workflow.run", "task.create", "memory_search"],
       pathGlobs: [join(wsDir, "**")],
       workspace: wsDir,
@@ -316,6 +319,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         expect(
           grants.match({
             taskId: "api-scoped-task",
+            principal: "mcp:api-scoped",
             toolName: "workflow.run",
             paths: extracted,
             requiresPathMatch: true,
@@ -407,6 +411,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       expect(
         grants.match({
           taskId: "api-scoped-task",
+          principal: "mcp:api-scoped",
           toolName: "workflow.run",
           paths: extracted,
           requiresPathMatch: true,
@@ -488,6 +493,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       expect(
         grants.match({
           taskId: "api-scoped-task",
+          principal: "mcp:api-scoped",
           toolName: "task.create",
           paths: extracted,
           requiresPathMatch: true,
@@ -515,6 +521,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       expect(
         grants.match({
           taskId: "api-scoped-task",
+          principal: "mcp:api-scoped",
           toolName: "task.create",
           paths: grantsMod.extractPolicyRequestPaths([okBody]),
           requiresPathMatch: true,
@@ -537,7 +544,9 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: mcpToken,
+      tokenBindings: {
+        [mcpToken]: { principal: "mcp:api-scoped", taskId: "api-scoped-task" },
+      },
       memory,
       grants,
       policyContext: { workspace: wsDir, home: sb.homeDir },
@@ -578,7 +587,6 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "api-scoped-task",
               arguments: tc.arguments,
             },
           },
@@ -600,7 +608,6 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
           method: "tools/call",
           params: {
             name: "memory_search",
-            taskId: "api-scoped-task",
             arguments: {
               query: "Alpha",
               filePath: allowedCppPath,
@@ -643,6 +650,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t5-ms-task",
+      principal: "mcp:t5-ms",
       tools: ["files_read", "memory_search"],
       pathGlobs: [join(wsDir, "**")],
       workspace: wsDir,
@@ -661,6 +669,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       expect(
         grants.match({
           taskId: "t5-ms-task",
+          principal: "mcp:t5-ms",
           toolName: "files_read",
           paths: [p],
           requiresPathMatch: true,
@@ -691,6 +700,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       expect(
         grants.match({
           taskId: "t5-ms-task",
+          principal: "mcp:t5-ms",
           toolName: "files_read",
           paths: [p],
           requiresPathMatch: true,
@@ -714,7 +724,9 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: storeToken,
+      tokenBindings: {
+        [storeToken]: { principal: "mcp:t5-ms", taskId: "t5-ms-task" },
+      },
       memory,
       grants,
       policyContext: { workspace: wsDir, home: sb.homeDir },
@@ -737,7 +749,6 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-ms-task",
               arguments: { query: "Multi-slash", path: p },
             },
           },
@@ -759,7 +770,6 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-ms-task",
               arguments: { query: "Multi-slash", path: p },
             },
           },
@@ -770,6 +780,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
 
     const activeGrant = grants.issue({
       taskId: "t5-ms-active",
+      principal: "mcp:t5-ms-active",
       tools: ["memory_search"],
       pathGlobs: [join(wsDir, "**")],
       workspace: wsDir,
@@ -782,7 +793,9 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: activeToken,
+      tokenBindings: {
+        [activeToken]: { principal: "mcp:t5-ms-active", taskId: "t5-ms-active" },
+      },
       memory,
       activeGrant,
       policyContext: { workspace: wsDir, home: sb.homeDir },
@@ -805,7 +818,6 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-ms-active",
               arguments: { query: "Multi-slash", path: p },
             },
           },

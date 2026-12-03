@@ -30,6 +30,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -257,13 +258,19 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t5-uri-ws-only",
+      principal: "mcp:t5-uri-ws",
       tools: ["open", "memory_search", "memory_get", "memory_read", "episodic_search", "task.create"],
       pathGlobs: [join(sb.workspaceDir, "**")],
       home: sb.homeDir,
       workspace: sb.workspaceDir,
       maxInvocations: 200,
     });
-    const grantedCtx = { ...baseCtx, taskId: "t5-uri-ws-only", capabilityGrants: grants };
+    const grantedCtx = {
+      ...baseCtx,
+      taskId: "t5-uri-ws-only",
+      principal: "mcp:t5-uri-ws",
+      capabilityGrants: grants,
+    };
 
     const exclPolicy = new exclMod.ExclusionPolicy({
       home: sb.homeDir,
@@ -482,7 +489,9 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: mcpToken,
+      tokenBindings: {
+        [mcpToken]: { principal: "mcp:t5-uri-ws", taskId: "t5-uri-ws-only" },
+      },
       memory,
       episodicGraph: episodic,
       exclusionPolicy: exclPolicy,
@@ -504,7 +513,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
         id: 1,
         method: "tools/call",
         params: {
-          taskId: "t5-uri-ws-only",
           name: "memory_search",
           path: wsHello,
           arguments: { query: "ALPHA", limit: 25 },
@@ -525,7 +533,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 2,
           method: "tools/call",
           params: {
-            taskId: "t5-uri-ws-only",
             name: "memory_get",
             path: wsHello,
             arguments: { id: blockedMem.memory.id },
@@ -543,7 +550,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 3,
           method: "resources/read",
           params: {
-            taskId: "t5-uri-ws-only",
             path: wsHello,
             uri: `astra://memory/${blockedMem.memory.id}`,
           },
@@ -561,7 +567,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
         id: 4,
         method: "tools/call",
         params: {
-          taskId: "t5-uri-ws-only",
           name: "episodic_search",
           path: wsHello,
           arguments: { query: "ALPHA_EP", limit: 25 },
@@ -582,7 +587,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 5,
           method: "tools/call",
           params: {
-            taskId: "t5-uri-ws-only",
             name: "memory_search",
             path: badReqPath,
             arguments: { query: "ALPHA", limit: 10 },
@@ -779,6 +783,7 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t-space",
+      principal: "mcp:t-space",
       tools: ["memory_search", "memory_get", "memory_read", "episodic_search", "task.create"],
       pathGlobs: [join(aiChanDir, "**")],
       home: sb.homeDir,
@@ -797,7 +802,9 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: mcpToken,
+      tokenBindings: {
+        [mcpToken]: { principal: "mcp:t-space", taskId: "t-space" },
+      },
       memory,
       episodicGraph: episodic,
       exclusionPolicy: exclPolicy,
@@ -819,7 +826,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
         id: 1,
         method: "tools/call",
         params: {
-          taskId: "t-space",
           name: "memory_search",
           path: spaceNotes,
           arguments: { query: "SPACE_WS", limit: 25 },
@@ -847,7 +853,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 2,
           method: "tools/call",
           params: {
-            taskId: "t-space",
             name: "memory_get",
             path: reqPath,
             arguments: { id: okMem.memory.id },
@@ -865,7 +870,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 3,
           method: "resources/read",
           params: {
-            taskId: "t-space",
             path: reqPath,
             uri: `astra://memory/${okMem.memory.id}`,
           },
@@ -884,7 +888,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
           id: 4,
           method: "tools/call",
           params: {
-            taskId: "t-space",
             name: "memory_get",
             path: spaceNotes,
             arguments: { id: badMem.memory.id },
@@ -903,7 +906,6 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
         id: 5,
         method: "tools/call",
         params: {
-          taskId: "t-space",
           name: "episodic_search",
           path: spaceCppNotes,
           arguments: { query: "SPACE_EP", limit: 25 },
