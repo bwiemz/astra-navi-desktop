@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, statSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -936,6 +936,229 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     const wrongWalEnc = new EncryptedStore({ dataDir: walDir, passphrase: "wrong-wal-pass" });
     expect(() => wrongWalEnc.verifyKeyAccess()).toThrow();
     expect(existsSync(`${walDbPath}-shm`)).toBe(false);
+  });
+
+  it("handles uncheckpointed her.db-wal SQLite overflow pages (>= 2.9 KB) and UTF-8 envelope contexts without creating her.db-shm", async () => {
+    // 1. Overflow-page sealed field (4500 chars) in uncheckpointed her.db-wal (schema-only her.db, no -shm)
+    const srcDir = await makeTempDir("astra-wal-ovf-src-");
+    const unchkDir = await makeTempDir("astra-wal-ovf-unchk-");
+    const rightEnc = new EncryptedStore({ dataDir: srcDir, passphrase: "wal-overflow-pass" });
+    const srcDbPath = join(srcDir, "her.db");
+    const srcDb = new HerStore(srcDbPath, { encryptedStore: rightEnc });
+    srcDb.ensureM2Tables();
+    srcDb.settle();
+
+    const longText = "overflow-secret-".repeat(285); // ~4560 chars -> exceeds SQLite inline page size
+    expect(longText.length).toBeGreaterThan(2900);
+    srcDb.run(
+      "INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)",
+      "2026-12-03T06:00:00.000Z",
+      rightEnc.sealField(longText, "turn:said"),
+      rightEnc.sealField("short reply", "turn:reply"),
+      0,
+    );
+    srcDb.run(
+      `INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, tags_json, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "conn-ovf-1",
+      "email",
+      rightEnc.sealField("imap://inbox/1", "conn:conn-ovf-1:source_uri"),
+      "2026-12-03T06:00:00.000Z",
+      rightEnc.sealField("Subject", "conn:conn-ovf-1:title"),
+      rightEnc.sealField("connector-ovf-".repeat(220), "conn:conn-ovf-1:text"),
+      rightEnc.sealField("[]", "conn:conn-ovf-1:tags"),
+      rightEnc.sealField("{}", "conn:conn-ovf-1:metadata"),
+    );
+
+    // Snapshot uncheckpointed her.db + her.db-wal WITHOUT her.db-shm
+    expect(statSync(`${srcDbPath}-wal`).size).toBeGreaterThan(0);
+    copyFileSync(srcDbPath, join(unchkDir, "her.db"));
+    copyFileSync(`${srcDbPath}-wal`, join(unchkDir, "her.db-wal"));
+    srcDb.close();
+
+    expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
+    expect(detectExistingCiphertextSync(unchkDir)).toEqual(["her.db"]);
+    expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
+
+    // Right passphrase succeeds
+    const validProbeEnc = new EncryptedStore({ dataDir: unchkDir, passphrase: "wal-overflow-pass" });
+    expect(validProbeEnc.verifyKeyAccess().available).toBe(true);
+    expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
+
+    // Wrong passphrase fails closed
+    const wrongProbeEnc = new EncryptedStore({ dataDir: unchkDir, passphrase: "wrong-overflow-pass" });
+    expect(() => wrongProbeEnc.verifyKeyAccess()).toThrow();
+    expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
+
+    // Missing keyring key fails closed with KeyUnavailableError and 0 setSecret calls
+    let setSecretCalls = 0;
+    const missingRingEnc = new EncryptedStore({
+      dataDir: unchkDir,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+      keyring: {
+        getSecret: () => null,
+        setSecret: () => {
+          setSecretCalls += 1;
+        },
+      },
+    });
+    expect(() => missingRingEnc.verifyKeyAccess()).toThrowError(
+      expect.objectContaining({
+        code: "KEY_UNAVAILABLE",
+        reason: "key_missing_for_existing_ciphertext",
+      }),
+    );
+    expect(setSecretCalls).toBe(0);
+    expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
+
+    // 2. Multi-byte UTF-8 envelope context (fact:café-日本語-id:text) in uncheckpointed WAL & synthetic WAL fallback
+    const utfSrcDir = await makeTempDir("astra-wal-utf8-src-");
+    const utfUnchkDir = await makeTempDir("astra-wal-utf8-unchk-");
+    const utfEnc = new EncryptedStore({ dataDir: utfSrcDir, passphrase: "utf8-wal-pass" });
+    const utfDbPath = join(utfSrcDir, "her.db");
+    const utfDb = new HerStore(utfDbPath, { encryptedStore: utfEnc });
+    utfDb.ensureM2Tables();
+    utfDb.settle();
+
+    const utfId = "café-日本語-id";
+    utfDb.run(
+      `INSERT INTO memory_facts (id, kind, subject, field, value, text, valid_from, ingested_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      utfId,
+      "fact",
+      utfEnc.sealField("subj", `fact:${utfId}:subject`),
+      utfEnc.sealField("fld", `fact:${utfId}:field`),
+      utfEnc.sealField("val", `fact:${utfId}:value`),
+      utfEnc.sealField("UTF8 wal secret text", `fact:${utfId}:text`),
+      "2026-12-03T06:00:00.000Z",
+      "2026-12-03T06:00:00.000Z",
+    );
+    copyFileSync(utfDbPath, join(utfUnchkDir, "her.db"));
+    copyFileSync(`${utfDbPath}-wal`, join(utfUnchkDir, "her.db-wal"));
+    utfDb.close();
+
+    const utfVerifyRight = new EncryptedStore({ dataDir: utfUnchkDir, passphrase: "utf8-wal-pass" });
+    expect(utfVerifyRight.verifyKeyAccess().available).toBe(true);
+    const utfVerifyWrong = new EncryptedStore({ dataDir: utfUnchkDir, passphrase: "wrong-utf8-pass" });
+    expect(() => utfVerifyWrong.verifyKeyAccess()).toThrow();
+    expect(existsSync(join(utfUnchkDir, "her.db-shm"))).toBe(false);
+
+    // Synthetic WAL fallback with multi-byte UTF-8 context also verifies cleanly under right passphrase
+    const synthDir = await makeTempDir("astra-wal-utf8-synth-");
+    const synthEnc = new EncryptedStore({ dataDir: synthDir, passphrase: "synth-utf8-pass" });
+    const synthDbPath = join(synthDir, "her.db");
+    const synthDb = new HerStore(synthDbPath, { encryptedStore: synthEnc });
+    synthDb.ensureM2Tables();
+    synthDb.close();
+    const utfSealed = synthEnc.sealField("synth utf8 secret", `fact:${utfId}:text`);
+    await writeFile(`${synthDbPath}-wal`, Buffer.from(`WALHDR\0${utfSealed}\0`, "utf8"));
+    expect(detectExistingCiphertextSync(synthDir)).toEqual(["her.db"]);
+    const synthVerifyRight = new EncryptedStore({ dataDir: synthDir, passphrase: "synth-utf8-pass" });
+    expect(synthVerifyRight.verifyKeyAccess().available).toBe(true);
+    const synthVerifyWrong = new EncryptedStore({ dataDir: synthDir, passphrase: "wrong-synth-pass" });
+    expect(() => synthVerifyWrong.verifyKeyAccess()).toThrow();
+  });
+
+  it("guards ConversationArchive.clear() after failed/un-loaded load and auto-resolves EncryptedStore in MemoryStore with in-memory HerStore", async () => {
+    const sha256 = async (path: string) =>
+      createHash("sha256").update(await readFile(path)).digest("hex");
+
+    // 1. ConversationArchive.clear() refuses to delete conversations.enc after failed load or un-loaded state
+    const arcDir = await makeTempDir("astra-arc-clear-guard-");
+    const rightArcEnc = new EncryptedStore({ dataDir: arcDir, passphrase: "right-clear-pass" });
+    const seedArc = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: rightArcEnc },
+    );
+    await seedArc.load();
+    await seedArc.add({
+      at: "2026-12-03T06:10:00.000Z",
+      said: "do not delete me",
+      reply: "preserved",
+      outside: false,
+    });
+    const arcEncPath = join(arcDir, "conversations.enc");
+    const arcHash = await sha256(arcEncPath);
+
+    const wrongArc = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: new EncryptedStore({ dataDir: arcDir, passphrase: "wrong-clear-pass" }) },
+    );
+    await expect(wrongArc.load()).rejects.toThrow();
+    await expect(wrongArc.clear()).rejects.toThrow(/failed load\(\)/i);
+    expect(existsSync(arcEncPath)).toBe(true);
+    expect(await sha256(arcEncPath)).toBe(arcHash);
+
+    const unloadedArc = new ConversationArchive(
+      join(arcDir, "conversations.jsonl"),
+      makeStubEmbedder(),
+      50,
+      undefined,
+      { encryptedStore: rightArcEnc },
+    );
+    await expect(unloadedArc.clear()).rejects.toThrow(/before load\(\)/i);
+    expect(existsSync(arcEncPath)).toBe(true);
+    expect(await sha256(arcEncPath)).toBe(arcHash);
+
+    // 2. MemoryStore(path, new HerStore(":memory:")) auto-resolves EncryptedStore when memory.enc exists
+    const memDir = await makeTempDir("astra-mem-inmem-db-");
+    const memEnc = new EncryptedStore({ dataDir: memDir, passphrase: "mem-inmem-pass" });
+    const memSeed = new MemoryStore(join(memDir, "memory.json"), undefined, {
+      encryptedStore: memEnc,
+    });
+    await memSeed.load();
+    await memSeed.save({
+      kind: "fact",
+      text: "encrypted memory survives in-memory HerStore attachment",
+      provenanceClass: "owner_direct",
+    });
+
+    const prevPass = process.env["ASTRA_NAVI_PASSPHRASE"];
+    try {
+      // With matching passphrase env, load() auto-resolves EncryptedStore even when db is HerStore(":memory:")
+      process.env["ASTRA_NAVI_PASSPHRASE"] = "mem-inmem-pass";
+      const inMemDb1 = new HerStore(":memory:");
+      const memWithInMemDb = new MemoryStore(join(memDir, "memory.json"), inMemDb1);
+      await memWithInMemDb.load();
+      expect(memWithInMemDb.getEncryptedStore()).not.toBeNull();
+      expect(memWithInMemDb.all()[0]?.text).toBe(
+        "encrypted memory survives in-memory HerStore attachment",
+      );
+      await memWithInMemDb.save({
+        kind: "fact",
+        text: "second encrypted memory",
+        provenanceClass: "owner_direct",
+      });
+      expect(existsSync(join(memDir, "memory.json"))).toBe(false);
+      inMemDb1.close();
+
+      // Without credentials, MemoryStore(path, new HerStore(":memory:")) fails closed and never writes memory.json
+      delete process.env["ASTRA_NAVI_PASSPHRASE"];
+      const inMemDb2 = new HerStore(":memory:");
+      const memNoCreds = new MemoryStore(join(memDir, "memory.json"), inMemDb2);
+      await expect(memNoCreds.load()).rejects.toThrow(KeyUnavailableError);
+      await expect(
+        memNoCreds.save({
+          kind: "fact",
+          text: "should never write plaintext",
+          provenanceClass: "owner_direct",
+        }),
+      ).rejects.toThrow();
+      expect(existsSync(join(memDir, "memory.json"))).toBe(false);
+      inMemDb2.close();
+    } finally {
+      if (prevPass === undefined) {
+        delete process.env["ASTRA_NAVI_PASSPHRASE"];
+      } else {
+        process.env["ASTRA_NAVI_PASSPHRASE"] = prevPass;
+      }
+    }
   });
 });
 

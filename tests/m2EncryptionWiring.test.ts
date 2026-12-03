@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { copyFileSync, existsSync, statSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -399,5 +399,66 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
       }),
     ).rejects.toThrow(KeyUnavailableError);
     expect(await readdir(noCredsDir)).toEqual([]);
+  });
+
+  it("fails closed in AstraDaemon.start() on uncheckpointed overflow-page her.db-wal without mutating dataDir or creating her.db-shm", async () => {
+    const srcDir = await makeTempDir("astra-daemon-wal-src-");
+    const dataDir = await makeTempDir("astra-daemon-wal-target-");
+    const rightEnc = new EncryptedStore({ dataDir: srcDir, passphrase: "daemon-wal-ovf-pass" });
+    const srcDbPath = join(srcDir, "her.db");
+    const srcDb = new HerStore(srcDbPath, { encryptedStore: rightEnc });
+    srcDb.ensureM2Tables();
+    srcDb.settle();
+
+    srcDb.run(
+      `INSERT INTO connector_items (id, source_kind, source_uri, timestamp, title, text, tags_json, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "conn-daemon-ovf",
+      "email",
+      rightEnc.sealField("imap://daemon/1", "conn:conn-daemon-ovf:source_uri"),
+      "2026-12-03T06:20:00.000Z",
+      rightEnc.sealField("Overflow", "conn:conn-daemon-ovf:title"),
+      rightEnc.sealField("daemon-wal-ovf-".repeat(220), "conn:conn-daemon-ovf:text"),
+      rightEnc.sealField("[]", "conn:conn-daemon-ovf:tags"),
+      rightEnc.sealField("{}", "conn:conn-daemon-ovf:metadata"),
+    );
+    expect(statSync(`${srcDbPath}-wal`).size).toBeGreaterThan(0);
+    copyFileSync(srcDbPath, join(dataDir, "her.db"));
+    copyFileSync(`${srcDbPath}-wal`, join(dataDir, "her.db-wal"));
+    srcDb.close();
+
+    // Missing keyring key -> AstraDaemon fails closed with 0 setSecret calls and 0 new files
+    let setSecretCalls = 0;
+    const dMissing = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring: {
+        getSecret: () => null,
+        setSecret: () => {
+          setSecretCalls += 1;
+        },
+      },
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+    });
+    await expect(dMissing.start()).rejects.toMatchObject({
+      code: "KEY_UNAVAILABLE",
+      reason: "key_missing_for_existing_ciphertext",
+      ciphertextDetected: true,
+    });
+    expect(setSecretCalls).toBe(0);
+    expect((await readdir(dataDir)).sort()).toEqual(["her.db", "her.db-wal"]);
+
+    // Wrong passphrase -> AstraDaemon fails closed without creating config.json, startup-state.json, or her.db-shm
+    const dWrong = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "wrong-daemon-wal-pass",
+    });
+    await expect(dWrong.start()).rejects.toThrow();
+    expect((await readdir(dataDir)).sort()).toEqual(["her.db", "her.db-wal"]);
   });
 });
