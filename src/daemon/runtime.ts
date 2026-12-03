@@ -2018,6 +2018,9 @@ export class AstraDaemon {
       onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
     });
     await this.offlineCoordinator.load();
+    if (this.config.value.offline.autoDetect) {
+      this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
+    }
 
     this.modelRouter = new ModelRouter({
       dataRoutingPolicy: this.dataRoutingPolicy,
