@@ -862,8 +862,87 @@ function collectCallArgumentLists(cleanSource: string, methodPattern: RegExp): s
   return results;
 }
 
+function extractFunctionBodyBlock(cleanSource: string, fnName: string): string {
+  const fnRe = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(`);
+  const fnMatch = fnRe.exec(cleanSource);
+  if (!fnMatch) return "";
+  const openParenIdx = cleanSource.indexOf("(", fnMatch.index);
+  if (openParenIdx === -1) return "";
+  let parenDepth = 0;
+  let bodySearchStart = -1;
+  for (let i = openParenIdx; i < cleanSource.length; i += 1) {
+    const ch = cleanSource[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        bodySearchStart = i + 1;
+        break;
+      }
+    }
+  }
+  if (bodySearchStart === -1) return "";
+  const bodyBraceIdx = cleanSource.indexOf("{", bodySearchStart);
+  if (bodyBraceIdx === -1) return "";
+  return extractBalancedBraceBlock(cleanSource, bodyBraceIdx) ?? "";
+}
+
+function extractFunctionReturnObjectBlock(cleanSource: string, fnName: string): string {
+  const fnBody = extractFunctionBodyBlock(cleanSource, fnName);
+  if (!fnBody) return "";
+  const retMatch = /\breturn\s*\{/.exec(fnBody);
+  if (!retMatch) return "";
+  const retBraceIdx = fnBody.indexOf("{", retMatch.index);
+  return extractBalancedBraceBlock(fnBody, retBraceIdx) ?? "";
+}
+
 export async function inspectBrowserWindowConfigs(): Promise<readonly WindowSecuritySpec[]> {
   const results: WindowSecuritySpec[] = [];
+
+  const winSecAbs = resolve(REPO_ROOT, "src/main/windowSecurity.ts");
+  const winSecClean = existsSync(winSecAbs)
+    ? stripJsComments(await readFile(winSecAbs, "utf8"))
+    : "";
+  const hardenedWebPrefsBlock = extractFunctionReturnObjectBlock(
+    winSecClean,
+    "buildHardenedWebPreferences",
+  );
+  const hardenedContextIsolation = parseBooleanProp(hardenedWebPrefsBlock, "contextIsolation");
+  const hardenedSandbox = parseBooleanProp(hardenedWebPrefsBlock, "sandbox");
+  const hardenedNodeIntegration = parseBooleanProp(hardenedWebPrefsBlock, "nodeIntegration");
+  const hardenedWebSecurity = parseBooleanProp(hardenedWebPrefsBlock, "webSecurity");
+  const hardenedDevToolsExpr = extractObjectPropertyExpression(hardenedWebPrefsBlock, "devTools");
+
+  const attachNavBody = extractFunctionBodyBlock(winSecClean, "attachNavigationGuards");
+  const guardWindowOpenCalls = collectCallArgumentLists(
+    attachNavBody,
+    /\bsetWindowOpenHandler\s*\(/g,
+  );
+  const guardHasWindowOpenDeny =
+    guardWindowOpenCalls.length > 0 &&
+    guardWindowOpenCalls.every((args) => {
+      const handler = args[0] ?? "";
+      return (
+        /\baction\s*:\s*["']deny["']/.test(handler) &&
+        !/\baction\s*:\s*["']allow["']/.test(handler)
+      );
+    });
+  const guardOnCalls = collectCallArgumentLists(attachNavBody, /\.on\s*\(/g);
+  const guardWillNavigateCalls = guardOnCalls.filter((args) =>
+    /^["']will-navigate["']$/.test(args[0]?.trim() ?? ""),
+  );
+  const guardHasWillNavigateGuard =
+    guardWillNavigateCalls.length > 0 &&
+    guardWillNavigateCalls.every(
+      (args) =>
+        /\.preventDefault\s*\(/.test(args[1] ?? "") &&
+        /\bisAllowedNavigationUrl\s*\(/.test(args[1] ?? ""),
+    );
+  const isAllowedNavBody = extractFunctionBodyBlock(winSecClean, "isAllowedNavigationUrl");
+  const helperAllowsHttpHttpsOnly =
+    /policy\.kind\s*===\s*["']http-https-only["']/.test(isAllowedNavBody) &&
+    /["']https:["']/.test(isAllowedNavBody) &&
+    /["']http:["']/.test(isAllowedNavBody);
 
   for (const target of WINDOW_TARGETS) {
     const absPath = resolve(REPO_ROOT, target.relPath);
@@ -871,24 +950,54 @@ export async function inspectBrowserWindowConfigs(): Promise<readonly WindowSecu
     const cleanContent = stripJsComments(content);
     const bwIdx = cleanContent.indexOf("new BrowserWindow(");
     let webPrefsBlock = "";
+    let usedHardenedHelper = false;
+    let hardenedCallOptionsBlock = "";
     if (bwIdx !== -1) {
       const braceIdx = cleanContent.indexOf("{", bwIdx);
       const bwBlock = braceIdx !== -1 ? (extractBalancedBraceBlock(cleanContent, braceIdx) ?? "") : "";
-      const wpMatch = /\bwebPreferences\s*:\s*\{/.exec(bwBlock);
-      if (wpMatch) {
-        const wpBraceIdx = bwBlock.indexOf("{", wpMatch.index);
-        webPrefsBlock = extractBalancedBraceBlock(bwBlock, wpBraceIdx) ?? "";
+      const wpExpr = extractObjectPropertyExpression(bwBlock, "webPreferences");
+      if (wpExpr?.startsWith("{")) {
+        webPrefsBlock = wpExpr;
+      } else if (wpExpr && /^buildHardenedWebPreferences\s*\(/.test(wpExpr)) {
+        const parenIdx = wpExpr.indexOf("(");
+        const wpArgs = parenIdx !== -1 ? extractBalancedParenArgs(wpExpr, parenIdx) : null;
+        const firstArg = wpArgs?.[0]?.trim() ?? "";
+        if (firstArg.startsWith("{") && hardenedWebPrefsBlock.startsWith("{")) {
+          usedHardenedHelper = true;
+          hardenedCallOptionsBlock = firstArg;
+        }
       }
     }
 
-    const preloadPath = extractObjectPropertyExpression(webPrefsBlock, "preload");
-    const devToolsExpression = extractObjectPropertyExpression(webPrefsBlock, "devTools");
+    const preloadPath = usedHardenedHelper
+      ? extractObjectPropertyExpression(hardenedCallOptionsBlock, "preload")
+      : extractObjectPropertyExpression(webPrefsBlock, "preload");
+    let devToolsExpression: string | null;
+    if (usedHardenedHelper) {
+      const isPackagedExpr = extractObjectPropertyExpression(
+        hardenedCallOptionsBlock,
+        "isPackaged",
+      );
+      if (hardenedDevToolsExpr === "!options.isPackaged" && isPackagedExpr) {
+        devToolsExpression = /^[A-Za-z_$][\w$.]*$/.test(isPackagedExpr)
+          ? `!${isPackagedExpr}`
+          : `!(${isPackagedExpr})`;
+      } else {
+        devToolsExpression = hardenedDevToolsExpr;
+      }
+    } else {
+      devToolsExpression = extractObjectPropertyExpression(webPrefsBlock, "devTools");
+    }
 
     const windowOpenCalls = collectCallArgumentLists(
       cleanContent,
       /\bsetWindowOpenHandler\s*\(/g,
     );
-    const hasWindowOpenDeny =
+    const attachGuardCalls = collectCallArgumentLists(
+      cleanContent,
+      /\battachNavigationGuards\s*\(/g,
+    );
+    const inlineWindowOpenDeny =
       windowOpenCalls.length > 0 &&
       windowOpenCalls.every((args) => {
         const handler = args[0] ?? "";
@@ -897,26 +1006,47 @@ export async function inspectBrowserWindowConfigs(): Promise<readonly WindowSecu
           !/\baction\s*:\s*["']allow["']/.test(handler)
         );
       });
+    const hasWindowOpenDeny =
+      windowOpenCalls.length > 0
+        ? inlineWindowOpenDeny && (attachGuardCalls.length === 0 || guardHasWindowOpenDeny)
+        : attachGuardCalls.length > 0 && guardHasWindowOpenDeny;
 
     const onCalls = collectCallArgumentLists(cleanContent, /\.on\s*\(/g);
     const willNavigateCalls = onCalls.filter((args) =>
       /^["']will-navigate["']$/.test(args[0]?.trim() ?? ""),
     );
-    const hasWillNavigateGuard =
+    const inlineWillNavigateGuard =
       willNavigateCalls.length > 0 &&
       willNavigateCalls.every((args) => /\.preventDefault\s*\(/.test(args[1] ?? ""));
+    const hasWillNavigateGuard =
+      willNavigateCalls.length > 0
+        ? inlineWillNavigateGuard && (attachGuardCalls.length === 0 || guardHasWillNavigateGuard)
+        : attachGuardCalls.length > 0 && guardHasWillNavigateGuard;
 
     const allowsRemoteNavigation =
-      target.windowName === "browser" &&
-      willNavigateCalls.some((args) => /https\?:/i.test(args[1] ?? ""));
+      (target.windowName === "browser" &&
+        willNavigateCalls.some((args) => /https\?:/i.test(args[1] ?? ""))) ||
+      (attachGuardCalls.some((args) =>
+        /\bkind\s*:\s*["']http-https-only["']/.test(args[1] ?? ""),
+      ) &&
+        guardHasWillNavigateGuard &&
+        helperAllowsHttpHttpsOnly);
 
     results.push({
       windowName: target.windowName,
       file: target.relPath,
-      contextIsolation: parseBooleanProp(webPrefsBlock, "contextIsolation"),
-      sandbox: parseBooleanProp(webPrefsBlock, "sandbox"),
-      nodeIntegration: parseBooleanProp(webPrefsBlock, "nodeIntegration"),
-      webSecurity: parseBooleanProp(webPrefsBlock, "webSecurity"),
+      contextIsolation: usedHardenedHelper
+        ? hardenedContextIsolation
+        : parseBooleanProp(webPrefsBlock, "contextIsolation"),
+      sandbox: usedHardenedHelper
+        ? hardenedSandbox
+        : parseBooleanProp(webPrefsBlock, "sandbox"),
+      nodeIntegration: usedHardenedHelper
+        ? hardenedNodeIntegration
+        : parseBooleanProp(webPrefsBlock, "nodeIntegration"),
+      webSecurity: usedHardenedHelper
+        ? hardenedWebSecurity
+        : parseBooleanProp(webPrefsBlock, "webSecurity"),
       devToolsExpression,
       preloadPath,
       hasWindowOpenDeny,
@@ -1104,9 +1234,17 @@ export async function inspectUpdateCheckPolicy(): Promise<UpdateCheckPolicyAudit
   const hasPinnedApiPrefix = cleanContent.includes(
     "https://api.github.com/repos/bwiemz/astra-navi-desktop/",
   );
+  const checksPinnedResponseFn =
+    /\bisPinnedApiResponseUrl\s*\(\s*[A-Za-z_$][\w$]*\.url\s*\)/.test(cleanContent) &&
+    /function\s+isPinnedApiResponseUrl\b[\s\S]*?\bhttps:[\s\S]*?\bPINNED_API_HOST\b[\s\S]*?\bPINNED_API_PATH\b/.test(
+      cleanContent,
+    ) &&
+    cleanContent.includes('PINNED_API_HOST = "api.github.com"') &&
+    cleanContent.includes('PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest"');
   const checksResponseUrl =
     /\b[A-Za-z_$][\w$]*\.url\b[\s\S]{0,80}\.startsWith\s*\(/.test(cleanContent) ||
-    /\bnew\s+URL\s*\(\s*[A-Za-z_$][\w$]*\.url\b/.test(cleanContent);
+    /\bnew\s+URL\s*\(\s*[A-Za-z_$][\w$]*\.url\b/.test(cleanContent) ||
+    checksPinnedResponseFn;
 
   const pinsReleaseHostAndPath =
     cleanContent.includes("https://github.com/bwiemz/astra-navi-desktop/releases") &&

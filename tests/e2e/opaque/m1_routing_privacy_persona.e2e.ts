@@ -4,9 +4,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../../src/cli/index.ts";
 import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
+import type { EnvironmentFacts } from "../../../src/core/environment.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
-import { buildSystemPrompt } from "../../../src/core/persona.ts";
+import { buildSystemPrompt, type Abilities } from "../../../src/core/persona.ts";
 import type { ProviderAdapter } from "../../../src/core/providers/types.ts";
 import { isPrivate } from "../../../src/core/watch.ts";
 import { DaemonIpcClient } from "../../../src/daemon/ipcServer.ts";
@@ -210,6 +211,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
         skipBackgroundTimers: true,
         fetchImpl: spy.fetchImpl,
         uiBridge: {
+          supportsPermissionPrompts: true,
           onAskUserStep: async (card) => {
             if (
               /cloud|off-machine|remote|provider|consent/i.test(
@@ -253,7 +255,10 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
           if (/cloud|off-machine|remote|provider|consent/i.test(text)) {
             consentPromptsSeen += 1;
           }
-          daemon.getBrain()?.answerPermission(p.request.id, allowConsent ? "allow" : "deny");
+          daemon.getBrain()?.answerPermission(
+            p.request.id,
+            allowConsent ? "allow-session" : "deny",
+          );
         }
       };
 
@@ -270,13 +275,24 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
       expect(spy.calls.filter((c) => c.url.includes("/chat/completions"))).toHaveLength(0);
       expect(consentPromptsSeen).toBeGreaterThanOrEqual(1);
 
-      // Turn 2: consent granted -> succeeds and subsequent turn in same session reuses consent
+      // Turn 2: session consent granted -> succeeds and subsequent turn in same session reuses consent
       allowConsent = true;
       await daemon.sendChat(
         { taskId: "consent-task", text: "Approved off-machine message" },
         handleConsentEvent,
       );
-      expect(spy.calls.filter((c) => c.url.includes("/chat/completions")).length).toBeGreaterThanOrEqual(1);
+      const countAfterTurn2 = spy.calls.filter((c) => c.url.includes("/chat/completions")).length;
+      expect(countAfterTurn2).toBeGreaterThanOrEqual(1);
+
+      const promptsBeforeTurn3 = consentPromptsSeen;
+      await daemon.sendChat(
+        { taskId: "consent-task", text: "Follow-up in same consented session" },
+        handleConsentEvent,
+      );
+      expect(consentPromptsSeen).toBe(promptsBeforeTurn3);
+      expect(spy.calls.filter((c) => c.url.includes("/chat/completions")).length).toBeGreaterThan(
+        countAfterTurn2,
+      );
 
       // New session resets consent gate -> denying again must block outbound HTTP
       await daemon.getBrain()?.newConversation();
@@ -312,6 +328,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
         skipBackgroundTimers: true,
         fetchImpl: spy.fetchImpl,
         uiBridge: {
+          supportsPermissionPrompts: true,
           onAskUserStep: async () => true,
         },
       });
@@ -496,6 +513,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
         startIpcServer: true,
         skipBackgroundTimers: true,
         uiBridge: {
+          supportsPermissionPrompts: true,
           onAskUserStep: async () => true,
         },
       });
@@ -566,43 +584,15 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
     const env = await makeIsolatedEnv("f03-badge-persona");
 
     // 1. Persona prompt check: when off-machine, prompt must NOT falsely claim "You run locally on an open AI model on this computer"
-    const promptFn = buildSystemPrompt as unknown as (
-      envFacts: {
-        userName: string;
-        platform: string;
-        desktop: string;
-        home: string;
-        workspace: string;
-        dataDir: string;
-        tools: readonly string[];
-      },
-      memories: { pinned: readonly string[]; recalled: readonly string[] },
-      language: "en" | "ja" | "zh",
-      daysAboard: number,
-      abilities: {
-        operate: boolean;
-        watch: boolean;
-        listen: boolean;
-        notices: boolean;
-        machines: boolean;
-        machineNames: readonly string[];
-        phone: boolean;
-        station: boolean;
-      },
-      characterOverride?: unknown,
-      locality?: unknown,
-    ) => string;
-
-    const envFacts = {
+    const envFacts: EnvironmentFacts = {
       userName: "Captain",
-      platform: process.platform,
-      desktop: "KDE",
       home: env.homeDir,
       workspace: env.workspaceDir,
-      dataDir: env.dataDir,
-      tools: [],
+      osName: "Linux",
+      desktop: "KDE",
+      commands: new Set(),
     };
-    const emptyAbilities = {
+    const emptyAbilities: Abilities = {
       operate: false,
       watch: false,
       listen: false,
@@ -651,15 +641,21 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
       );
     });
 
-    // Also verify direct buildSystemPrompt with off-machine locality metadata if accepted
-    const directRemotePrompt = promptFn(
+    // Also verify direct buildSystemPrompt with off-machine locality metadata
+    const directRemotePrompt = buildSystemPrompt(
       envFacts,
-      { pinned: [], recalled: [] },
+      "",
       "en",
       1,
       emptyAbilities,
       undefined,
-      { leavesMachine: true, scope: "remote-internet", provider: "openai", modelId: "gpt-4.1" },
+      {
+        leavesMachine: true,
+        scope: "remote-internet",
+        provider: "openai",
+        host: "api.openai.com",
+        label: "openai (gpt-4.1)",
+      },
     );
     expect(directRemotePrompt).not.toContain(
       "You run locally on an open AI model on this computer",
@@ -730,6 +726,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
         skipBackgroundTimers: true,
         fetchImpl: spy.fetchImpl,
         uiBridge: {
+          supportsPermissionPrompts: true,
           onAskUserStep: async () => true,
         },
       });
@@ -1048,7 +1045,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
         url: "about:privatebrowsing",
       }) ||
         exclusion.isExcluded({
-          app: "Private Browsing — Mozilla Firefox",
+          title: "Private Browsing — Mozilla Firefox",
         }),
     ).toBe(true);
     expect(

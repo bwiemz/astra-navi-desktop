@@ -49,6 +49,7 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     const xdgBefore = await snapshotDataDir(env.xdgDataHome);
     const defaultDataBefore = await snapshotDataDir(env.dataDir);
 
+    let hasEncryptedMemory = false;
     await env.scopedProcessEnv(async () => {
       const hadAstraEnv = Object.hasOwn(process.env, "ASTRA_NAVI_DATA_DIR");
       const prevAstraEnv = process.env["ASTRA_NAVI_DATA_DIR"];
@@ -74,6 +75,7 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
           text: "Override directory isolation check",
           tags: ["isolation"],
         });
+        hasEncryptedMemory = daemon.getMemoryStore()?.getEncryptedStore() !== null;
         const status = await daemon.status();
         expect(status.dataDir).toBe(customDataDir);
       } finally {
@@ -90,7 +92,12 @@ describe("F08: Test Data Isolation, CI Hygiene & Cross-Cutting Regression Tests"
     // All daemon state files must be inside customDataDir, with ZERO leaks into XDG_DATA_HOME or env.dataDir
     expect(existsSync(join(customDataDir, "config.json"))).toBe(true);
     expect(existsSync(join(customDataDir, "her.db"))).toBe(true);
-    expect(existsSync(join(customDataDir, "memory.json"))).toBe(true);
+    if (hasEncryptedMemory) {
+      expect(existsSync(join(customDataDir, "memory.enc"))).toBe(true);
+      expect(existsSync(join(customDataDir, "memory.json"))).toBe(false);
+    } else {
+      expect(existsSync(join(customDataDir, "memory.json"))).toBe(true);
+    }
 
     const xdgAfter = await snapshotDataDir(env.xdgDataHome);
     const defaultDataAfter = await snapshotDataDir(env.dataDir);

@@ -6,6 +6,7 @@ import {
   PINNED_RELEASES_BASE,
   sanitizePinnedReleaseUrl,
 } from "../../../src/core/updateCheck.ts";
+import { sanitizeExternalOpenUrl } from "../../../src/main/windowSecurity.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import {
   findOpenExternalCallSites,
@@ -88,7 +89,14 @@ describe("F07: Electron Security Baseline", () => {
     }
 
     const mainSrc = await readFile(resolve(REPO_ROOT, "src/main/index.ts"), "utf8");
-    expect(mainSrc).toContain('window.webContents.on("will-navigate"');
+    const winSecSrc = await readFile(resolve(REPO_ROOT, "src/main/windowSecurity.ts"), "utf8");
+    expect(
+      mainSrc.includes('window.webContents.on("will-navigate"') ||
+        (mainSrc.includes("attachNavigationGuards(window.webContents") &&
+          mainSrc.includes('kind: "app-origin"') &&
+          winSecSrc.includes('.on("will-navigate"') &&
+          winSecSrc.includes("isAllowedNavigationUrl")),
+    ).toBe(true);
     expect(mainSrc).toContain("APP_ORIGIN");
   });
 
@@ -135,14 +143,20 @@ describe("F07: Electron Security Baseline", () => {
     expect(linkOpenMatch).not.toBeNull();
     const handlerBody = linkOpenMatch?.[0] ?? "";
     expect(handlerBody).toContain("fromMainWindow(event)");
-    expect(handlerBody).toContain("/^https?:\\/\\//i.test(url)");
+    expect(handlerBody).toContain("sanitizeExternalOpenUrl(url)");
 
-    // Ensure unsafe protocols cannot pass the protocol regex
-    const allowedRe = /^https?:\/\//i;
-    expect(allowedRe.test("file:///etc/passwd")).toBe(false);
-    expect(allowedRe.test("javascript:alert(1)")).toBe(false);
-    expect(allowedRe.test("data:text/html,<script>alert(1)</script>")).toBe(false);
-    expect(allowedRe.test("https://github.com/bwiemz/astra-navi-desktop")).toBe(true);
+    // Directly test sanitizeExternalOpenUrl against unsafe protocols, credentials, and private/metadata IPs
+    expect(sanitizeExternalOpenUrl("file:///etc/passwd")).toBeNull();
+    expect(sanitizeExternalOpenUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeExternalOpenUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeExternalOpenUrl("https://user:pass@github.com/bwiemz/astra-navi-desktop")).toBeNull();
+    expect(sanitizeExternalOpenUrl("http://127.0.0.1:8080/admin")).toBeNull();
+    expect(sanitizeExternalOpenUrl("http://169.254.169.254/latest/meta-data/")).toBeNull();
+    expect(sanitizeExternalOpenUrl("http://192.168.1.1/")).toBeNull();
+    expect(sanitizeExternalOpenUrl("http://localhost:3000/")).toBeNull();
+    expect(sanitizeExternalOpenUrl("https://github.com/bwiemz/astra-navi-desktop")).toBe(
+      "https://github.com/bwiemz/astra-navi-desktop",
+    );
   });
 
   it("[Tier 2][F07] Renderer CSP rejects unsafe-eval and remote script-src or connect-src origins", async () => {

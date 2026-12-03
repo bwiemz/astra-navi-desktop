@@ -114,8 +114,13 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
     expect(content.trim().length).toBeGreaterThan(200);
     const rows = parseClaimsMarkdown(content);
     expect(rows.length).toBeGreaterThanOrEqual(5);
-    expect(rows.some((r) => r.status === "verified")).toBe(true);
-    expect(rows.some((r) => r.status === "planned")).toBe(true);
+    expect(rows.every((r) => r.status !== "unknown")).toBe(true);
+    expect(rows.filter((r) => r.status === "verified").length).toBeGreaterThanOrEqual(5);
+    for (const row of rows) {
+      if (row.status === "verified") {
+        expect(row.cells.every((c) => c.trim().length > 0)).toBe(true);
+      }
+    }
   });
 
   it("[Tier 1][F09] Every verified claim in docs/CLAIMS.md maps to at least one code path and one test path", async () => {
@@ -138,8 +143,8 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
     }
   });
 
-  it("[Tier 1][F09] Unfinished M2-M5 capabilities are marked planned (not verified) in docs/CLAIMS.md during M1", async () => {
-    await makeIsolatedEnv("f09-m2-m5-planned");
+  it("[Tier 1][F09] Completed M2-M5 capabilities are tracked and verified with code and test refs in docs/CLAIMS.md", async () => {
+    await makeIsolatedEnv("f09-m2-m5-verified");
     const claimsPath = resolve(REPO_ROOT, "docs/CLAIMS.md");
     expect(existsSync(claimsPath), "docs/CLAIMS.md must exist").toBe(true);
 
@@ -171,15 +176,22 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
       const matching = rows.filter(
         (r) => pattern.re.test(r.rawLine) && !(pattern.exclude?.test(r.rawLine) ?? false),
       );
+      const activeMatching = matching.filter((r) => r.status !== "removed");
       expect(
-        matching.length,
-        `docs/CLAIMS.md must track ${pattern.label}`,
+        activeMatching.length,
+        `docs/CLAIMS.md must track active verified coverage for ${pattern.label}`,
       ).toBeGreaterThan(0);
-      for (const row of matching) {
+      for (const row of activeMatching) {
         expect(
           row.status,
-          `Unfinished ${pattern.label} must not be marked verified in M1: ${row.rawLine}`,
-        ).toBe("planned");
+          `Completed ${pattern.label} must be verified (not planned/unknown) in post-M5 docs/CLAIMS.md: ${row.rawLine}`,
+        ).toBe("verified");
+        const hasCodeRef = /\b(?:src|plugins|hands|browser-bridge|scripts)\/[A-Za-z0-9_./-]+/.test(
+          row.rawLine,
+        );
+        const hasTestRef = /\b(?:tests|evals)\/[A-Za-z0-9_./-]+/.test(row.rawLine);
+        expect(hasCodeRef, `M2-M5 claim missing code ref: ${row.rawLine}`).toBe(true);
+        expect(hasTestRef, `M2-M5 claim missing test ref: ${row.rawLine}`).toBe(true);
       }
     }
   });
@@ -202,7 +214,9 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
     const privacy = await readFile(resolve(REPO_ROOT, "PRIVACY.md"), "utf8");
     const lower = privacy.toLowerCase();
 
-    expect(lower).toMatch(/other people(?:'s|’s)? (?:data|messages|content|emails?|chats?)/);
+    expect(lower).toMatch(
+      /(?:other people(?:'s|’s)? (?:data|messages|content|emails?|chats?|utterances?)|(?:personal )?data belonging to other people)/,
+    );
     expect(lower).toMatch(/connector/);
     expect(lower).toMatch(/local[- ]only|off by default|not (?:uploaded|sent|shared)/);
   });
@@ -219,12 +233,21 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
     const readme = await readFile(resolve(REPO_ROOT, "README.md"), "utf8");
     // M4 declares plugins Linux-only; README must NOT claim macOS/Windows worker_threads plugin execution as live
     expect(readme).not.toMatch(/worker_threads.*macOS\/Windows/i);
-    // README must not falsely present unimplemented M2 store-wide encryption at rest as unconditionally live without planned qualification
+    // README AES-256-GCM claim matches verified M2 EncryptedStore status in docs/CLAIMS.md
     const encryptedLine = readme
       .split(/\r?\n/)
       .find((line) => /AES-256-GCM/i.test(line) && /HerStore|MemoryStore|EncryptedStore/i.test(line));
+    expect(encryptedLine).toBeDefined();
     if (encryptedLine) {
-      expect(encryptedLine.toLowerCase()).toMatch(/planned|preview|opt-in/);
+      expect(encryptedLine.toLowerCase()).toMatch(/live\s*\(m2\)/);
+      expect(
+        claimsRows.some(
+          (r) =>
+            r.status === "verified" &&
+            /CLM-11/.test(r.rawLine) &&
+            /EncryptedStore/.test(r.rawLine),
+        ),
+      ).toBe(true);
     }
   });
 
