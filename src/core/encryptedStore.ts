@@ -214,7 +214,7 @@ function assertNoSymlinkFilesInDataDir(dataDir: string): void {
         if (!st.isFile()) {
           throw new Error(`Refused non-regular file "${entry.name}".`);
         }
-      } else if (!st.isDirectory() && !st.isFile() && !st.isSymbolicLink()) {
+      } else if (!st.isDirectory() && !st.isFile() && !st.isSymbolicLink() && !st.isSocket()) {
         throw new Error(`Refused non-regular file "${entry.name}".`);
       }
     }
@@ -1829,6 +1829,9 @@ export class EncryptedStore {
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Refused symlink target "${entry.name}".`);
         }
+        continue;
+      }
+      if (st.isSocket() && !entry.name.endsWith(".enc")) {
         continue;
       }
       if (!st.isFile()) {
