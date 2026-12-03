@@ -1,5 +1,4 @@
 import { execFile, type ExecException } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,13 +13,12 @@ import {
 } from "./microSandbox.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
-  PluginManifestSchema,
-  verifyPluginBundle,
   verifyThirdPartyPlugin,
   type PluginManifest,
   type PluginPermissionScope,
   type PluginTrustMode,
 } from "./pluginSdk.ts";
+import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
 import { isInside, isPrivatePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -173,17 +171,6 @@ function scrubUnknown(value: unknown, depth = 0): unknown {
     return out;
   }
   return value;
-}
-
-function resolveBundledDigest(
-  mapOrObj: ReadonlyMap<string, string> | Readonly<Record<string, string>> | undefined,
-  pluginId: string,
-): string | undefined {
-  if (!mapOrObj) return undefined;
-  if (mapOrObj instanceof Map) {
-    return mapOrObj.get(pluginId);
-  }
-  return (mapOrObj as Record<string, string | undefined>)[pluginId];
 }
 
 function buildNetworkGuardSource(options: {
@@ -1007,21 +994,19 @@ export class PluginSandbox {
   private readonly memoryMb: number;
   private readonly cpuSeconds: number;
   private readonly costAudit?: CostAuditLog;
-  private readonly requireSignature: boolean;
   private readonly preferBwrap: boolean;
   private readonly requireBwrap: boolean;
   private readonly probeBwrap: () => Promise<boolean>;
   private readonly policyContext?: PolicyContext;
-  private readonly trustedBundledSha256?:
-    | ReadonlyMap<string, string>
-    | Readonly<Record<string, string>>;
   private readonly activeWorkers = new Set<Worker>();
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly tempDirs = new Set<string>();
   private disposed = false;
 
   constructor(options: PluginSandboxOptions = {}) {
-    this.trustedPublicKeysPem = [...(options.trustedPublicKeysPem ?? [])];
+    this.trustedPublicKeysPem = [
+      ...(options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM),
+    ];
     this.workspaceDir = options.workspaceDir;
     this.homeDir = options.homeDir;
     this.pluginsDir = options.pluginsDir;
@@ -1035,12 +1020,10 @@ export class PluginSandbox {
       Math.min(30, Math.trunc(options.cpuSeconds ?? DEFAULT_CPU_SECONDS)),
     );
     this.costAudit = options.costAudit;
-    this.requireSignature = options.requireSignature ?? true;
     this.preferBwrap = options.preferBwrap ?? process.platform === "linux";
     this.requireBwrap = options.requireBwrap ?? false;
     this.probeBwrap = options.probeBwrap ?? probeBwrapAvailable;
     this.policyContext = options.policyContext;
-    this.trustedBundledSha256 = options.trustedBundledSha256;
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -1130,40 +1113,17 @@ export class PluginSandbox {
       }
     }
 
-    const trustMode: PluginTrustMode = request.trustMode ?? "third_party";
-    let verifiedManifest: PluginManifest;
-
-    if (trustMode === "bundled" && !this.requireSignature && !request.signature.trim()) {
-      const parsed = PluginManifestSchema.safeParse(request.manifest);
-      if (!parsed.success) {
-        return this.blockedResult(`Invalid bundled plugin manifest: ${parsed.error.message}`);
-      }
-      const expectedSha = resolveBundledDigest(this.trustedBundledSha256, parsed.data.id);
-      if (!expectedSha || expectedSha.toLowerCase() !== parsed.data.sha256.toLowerCase()) {
-        return this.blockedResult("Bundled plugin lacks a trusted manifest SHA-256 entry.");
-      }
-      const actualSha = createHash("sha256").update(request.entryBytes).digest("hex");
-      if (actualSha.toLowerCase() !== parsed.data.sha256.toLowerCase()) {
-        return this.blockedResult("Bundled plugin entry SHA-256 digest mismatch.");
-      }
-      verifiedManifest = parsed.data;
-    } else {
-      const verifier =
-        trustMode === "third_party" || this.requireSignature
-          ? verifyThirdPartyPlugin
-          : verifyPluginBundle;
-      const verified = await verifier({
-        manifest: request.manifest,
-        signature: request.signature,
-        entryBytes: request.entryBytes,
-        trustedPublicKeysPem: this.trustedPublicKeysPem,
-        evalContext: request.evalContext,
-      });
-      if (!verified.ok) {
-        return this.blockedResult(verified.reason);
-      }
-      verifiedManifest = verified.manifest;
+    const verified = await verifyThirdPartyPlugin({
+      manifest: request.manifest,
+      signature: request.signature,
+      entryBytes: request.entryBytes,
+      trustedPublicKeysPem: this.trustedPublicKeysPem,
+      evalContext: request.evalContext,
+    });
+    if (!verified.ok) {
+      return this.blockedResult(verified.reason);
     }
+    const verifiedManifest: PluginManifest = verified.manifest;
 
     const perms = new Set<PluginPermissionScope>(verifiedManifest.permissions);
     const allowReadWs = perms.has("read_workspace") || perms.has("write_workspace");
