@@ -67,6 +67,7 @@ export interface SnapshotTargetEntry {
   kindAfter?: "file" | "directory" | "missing" | "symlink";
   sha256After?: string | null;
   dirAfterHashes?: Record<string, string>;
+  dirAfterDirs?: string[];
   captureErrors?: { path: string; reason: string }[];
 }
 
@@ -602,6 +603,7 @@ export class SnapshotUndoManager {
   ): Promise<{
     files: { relPath: string; absPath: string; sizeBytes: number; mode: number }[];
     allRelPaths: string[];
+    allDirRelPaths: string[];
     truncated: boolean;
     inventoryTruncated: boolean;
     captureErrors: { path: string; reason: string }[];
@@ -612,6 +614,7 @@ export class SnapshotUndoManager {
     const rootCanon = await canonical(dirPath);
     const files: { relPath: string; absPath: string; sizeBytes: number; mode: number }[] = [];
     const allRelPaths: string[] = [];
+    const allDirRelPaths: string[] = [];
     const captureErrors: { path: string; reason: string }[] = [];
     const queue: string[] = [""];
     let totalBytes = 0;
@@ -643,6 +646,12 @@ export class SnapshotUndoManager {
         const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
         if (entry.isDirectory()) {
           if (this.ignoreDirNames.has(entry.name)) continue;
+          if (allDirRelPaths.length >= maxInventory) {
+            inventoryTruncated = true;
+            truncated = true;
+            break;
+          }
+          allDirRelPaths.push(rel);
           queue.push(rel);
         } else if (entry.isFile()) {
           if (allRelPaths.length >= maxInventory) {
@@ -678,7 +687,7 @@ export class SnapshotUndoManager {
       }
       if (inventoryTruncated) break;
     }
-    return { files, allRelPaths, truncated, inventoryTruncated, captureErrors };
+    return { files, allRelPaths, allDirRelPaths, truncated, inventoryTruncated, captureErrors };
   }
 
   private async pruneSnapshots(preserveIds: ReadonlySet<string> = new Set()): Promise<void> {
@@ -944,6 +953,7 @@ export class SnapshotUndoManager {
     existingInventoryTruncated: boolean,
   ): Promise<{
     dirAfterHashes: Record<string, string>;
+    dirAfterDirs: string[];
     dirInventoryTruncated: boolean;
     captureErrors: { path: string; reason: string }[];
     partial: boolean;
@@ -977,7 +987,13 @@ export class SnapshotUndoManager {
         partial = true;
       }
     }
-    return { dirAfterHashes, dirInventoryTruncated, captureErrors: nextErrors, partial };
+    return {
+      dirAfterHashes,
+      dirAfterDirs: inv.allDirRelPaths,
+      dirInventoryTruncated,
+      captureErrors: nextErrors,
+      partial,
+    };
   }
 
   async recordPostChange(snapshotId: string): Promise<SnapshotRecord | null> {
@@ -1036,6 +1052,7 @@ export class SnapshotUndoManager {
               kindAfter: "directory",
               sha256After: null,
               dirAfterHashes: dirAfter.dirAfterHashes,
+              dirAfterDirs: dirAfter.dirAfterDirs,
               ...(dirAfter.dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
               ...(dirAfter.captureErrors.length > 0 ? { captureErrors: dirAfter.captureErrors } : {}),
             });
@@ -1113,40 +1130,21 @@ export class SnapshotUndoManager {
           continue;
         }
 
-        const inv = await this.collectDirectoryInventory(target.path, snapshotRootCanonical, {
-          copyLimit: 0,
-          byteLimit: 0,
-          maxInventory: MAX_INVENTORY_ENTRIES,
-        });
-        if (inv.captureErrors.length > 0) {
-          nextErrors.push(...inv.captureErrors);
-          partial = true;
-        }
-        let dirInventoryTruncated = Boolean(target.dirInventoryTruncated);
-        if (inv.inventoryTruncated) {
-          dirInventoryTruncated = true;
-          partial = true;
-        }
-        const dirAfterHashes: Record<string, string> = {};
-        for (const relPath of inv.allRelPaths) {
-          const absPath = join(target.path, relPath);
-          try {
-            dirAfterHashes[relPath] = await sha256File(absPath);
-          } catch (err) {
-            nextErrors.push({
-              path: absPath,
-              reason: err instanceof Error ? err.message : String(err),
-            });
-            partial = true;
-          }
-        }
+        const dirAfter = await this.captureDirAfterState(
+          target.path,
+          snapshotRootCanonical,
+          nextErrors,
+          Boolean(target.dirInventoryTruncated),
+        );
+        if (dirAfter.partial) partial = true;
         updatedTargets.push({
           ...target,
           postRecorded: true,
           kindAfter: "directory",
-          dirAfterHashes,
-          ...(dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
-          ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
+          dirAfterHashes: dirAfter.dirAfterHashes,
+          dirAfterDirs: dirAfter.dirAfterDirs,
+          ...(dirAfter.dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
+          ...(dirAfter.captureErrors.length > 0 ? { captureErrors: dirAfter.captureErrors } : {}),
         });
       }
 
@@ -1446,13 +1444,19 @@ export class SnapshotUndoManager {
             }
             const curRelSet = new Set(curInv.allRelPaths);
             let dirConflict = false;
+            const recordSubConflictIfNew = (absPath: string, reason: string): void => {
+              const resAbs = resolve(absPath);
+              if (!conflicts.some((c) => resolve(c.path) === resAbs)) {
+                recordConflict(absPath, reason);
+              }
+            };
             for (const relPath of curInv.allRelPaths) {
               const absPath = join(target.path, relPath);
               const afterHash = Object.hasOwn(target.dirAfterHashes, relPath)
                 ? target.dirAfterHashes[relPath]
                 : undefined;
               if (afterHash === undefined) {
-                recordConflict(
+                recordSubConflictIfNew(
                   absPath,
                   "File was created inside replacement directory after the action; preserved without deletion.",
                 );
@@ -1461,7 +1465,7 @@ export class SnapshotUndoManager {
               }
               const liveHash = await sha256File(absPath).catch(() => null);
               if (liveHash !== afterHash) {
-                recordConflict(
+                recordSubConflictIfNew(
                   absPath,
                   "File inside replacement directory was modified externally after the action; preserved without deletion.",
                 );
@@ -1470,11 +1474,33 @@ export class SnapshotUndoManager {
             }
             for (const relPath of Object.keys(target.dirAfterHashes)) {
               if (!curRelSet.has(relPath)) {
-                recordConflict(
+                recordSubConflictIfNew(
                   join(target.path, relPath),
                   "File inside replacement directory was deleted externally after the action; refusing destructive recursive removal.",
                 );
                 dirConflict = true;
+              }
+            }
+            if (target.dirAfterDirs) {
+              const curDirSet = new Set(curInv.allDirRelPaths);
+              const afterDirSet = new Set(target.dirAfterDirs);
+              for (const relDir of curInv.allDirRelPaths) {
+                if (!afterDirSet.has(relDir)) {
+                  recordSubConflictIfNew(
+                    join(target.path, relDir),
+                    "Subdirectory was created inside replacement directory after the action; preserved without deletion.",
+                  );
+                  dirConflict = true;
+                }
+              }
+              for (const relDir of target.dirAfterDirs) {
+                if (!curDirSet.has(relDir)) {
+                  recordSubConflictIfNew(
+                    join(target.path, relDir),
+                    "Subdirectory inside replacement directory was deleted externally after the action; refusing destructive recursive removal.",
+                  );
+                  dirConflict = true;
+                }
               }
             }
             if (dirConflict) {
@@ -1642,6 +1668,20 @@ export class SnapshotUndoManager {
             addBlockedPath(dstPath);
             continue;
           }
+          if (cur?.isDirectory()) {
+            const resDstPath = resolve(dstPath);
+            const owningFileTarget = record.targets.find(
+              (t) =>
+                t.kind === "file" &&
+                resolve(t.path) === resDstPath &&
+                Boolean(t.backupRelPath) &&
+                !(t.captureErrors && t.captureErrors.length > 0) &&
+                (!t.postRecorded || t.kindAfter === "directory"),
+            );
+            if (owningFileTarget) {
+              continue;
+            }
+          }
           if (target.postRecorded) {
             const afterHash =
               target.dirAfterHashes && Object.hasOwn(target.dirAfterHashes, item.relPath)
@@ -1649,11 +1689,122 @@ export class SnapshotUndoManager {
                 : undefined;
             if (afterHash === undefined) {
               if (cur) {
-                recordConflict(
+                if (!cur.isDirectory()) {
+                  recordConflict(
+                    dstPath,
+                    "File was recreated externally after the action; refusing overwrite.",
+                  );
+                  continue;
+                }
+                if (
+                  target.dirInventoryTruncated ||
+                  !target.dirAfterHashes ||
+                  (target.captureErrors && target.captureErrors.length > 0)
+                ) {
+                  recordConflict(
+                    dstPath,
+                    "Post-action replacement directory state was incomplete; refusing destructive recursive removal.",
+                  );
+                  continue;
+                }
+                const prefix = `${item.relPath}/`;
+                const hadPostActionSubdir = target.dirAfterDirs
+                  ? target.dirAfterDirs.includes(item.relPath)
+                  : Object.keys(target.dirAfterHashes).some((k) => k.startsWith(prefix));
+                if (!hadPostActionSubdir) {
+                  recordConflict(
+                    dstPath,
+                    "Directory was created externally after the action; refusing overwrite.",
+                  );
+                  continue;
+                }
+                const curInv = await this.collectDirectoryInventory(
                   dstPath,
-                  "File was recreated externally after the action; refusing overwrite.",
+                  snapshotRootCanonical,
+                  { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
                 );
-                continue;
+                if (
+                  curInv.inventoryTruncated ||
+                  curInv.captureErrors.length > 0 ||
+                  (await hasAnySymlinkInDir(dstPath))
+                ) {
+                  recordConflict(
+                    dstPath,
+                    "Replacement directory contains unverified entries or symlinks; refusing destructive recursive removal.",
+                  );
+                  continue;
+                }
+                const curRelSet = new Set(curInv.allRelPaths);
+                let dirConflict = false;
+                const recordSubConflictIfNew = (absPath: string, reason: string): void => {
+                  const resAbs = resolve(absPath);
+                  if (!conflicts.some((c) => resolve(c.path) === resAbs)) {
+                    recordConflict(absPath, reason);
+                  }
+                };
+                for (const subRel of curInv.allRelPaths) {
+                  const parentRel = posix.join(item.relPath, subRel);
+                  const absPath = join(dstPath, subRel);
+                  const subAfterHash = Object.hasOwn(target.dirAfterHashes, parentRel)
+                    ? target.dirAfterHashes[parentRel]
+                    : undefined;
+                  if (subAfterHash === undefined) {
+                    recordSubConflictIfNew(
+                      absPath,
+                      "File was created inside replacement directory after the action; preserved without deletion.",
+                    );
+                    dirConflict = true;
+                    continue;
+                  }
+                  const liveHash = await sha256File(absPath).catch(() => null);
+                  if (liveHash !== subAfterHash) {
+                    recordSubConflictIfNew(
+                      absPath,
+                      "File inside replacement directory was modified externally after the action; preserved without deletion.",
+                    );
+                    dirConflict = true;
+                  }
+                }
+                for (const parentRel of Object.keys(target.dirAfterHashes)) {
+                  if (!parentRel.startsWith(prefix)) continue;
+                  const subRel = parentRel.slice(prefix.length);
+                  if (!curRelSet.has(subRel)) {
+                    recordSubConflictIfNew(
+                      join(dstPath, subRel),
+                      "File inside replacement directory was deleted externally after the action; refusing destructive recursive removal.",
+                    );
+                    dirConflict = true;
+                  }
+                }
+                if (target.dirAfterDirs) {
+                  const curDirSet = new Set(curInv.allDirRelPaths);
+                  const afterDirSet = new Set(target.dirAfterDirs);
+                  for (const subDirRel of curInv.allDirRelPaths) {
+                    const parentDirRel = posix.join(item.relPath, subDirRel);
+                    if (!afterDirSet.has(parentDirRel)) {
+                      recordSubConflictIfNew(
+                        join(dstPath, subDirRel),
+                        "Subdirectory was created inside replacement directory after the action; preserved without deletion.",
+                      );
+                      dirConflict = true;
+                    }
+                  }
+                  for (const parentDirRel of target.dirAfterDirs) {
+                    if (!parentDirRel.startsWith(prefix)) continue;
+                    const subDirRel = parentDirRel.slice(prefix.length);
+                    if (!curDirSet.has(subDirRel)) {
+                      recordSubConflictIfNew(
+                        join(dstPath, subDirRel),
+                        "Subdirectory inside replacement directory was deleted externally after the action; refusing destructive recursive removal.",
+                      );
+                      dirConflict = true;
+                    }
+                  }
+                }
+                if (dirConflict) {
+                  addBlockedPath(dstPath);
+                  continue;
+                }
               }
             } else {
               if (!cur || !cur.isFile()) {
@@ -1936,10 +2087,10 @@ export class SnapshotUndoManager {
 
     const survivingDirToFileAncestors = finalPlannedOps
       .filter(
-        (op): op is Extract<PlannedOp, { kind: "restore-file" }> =>
-          op.kind === "restore-file" && op.curIsDir,
+        (op): op is Extract<PlannedOp, { kind: "restore-file" | "restore-dir-item" }> =>
+          (op.kind === "restore-file" || op.kind === "restore-dir-item") && op.curIsDir,
       )
-      .map((op) => resolve(op.target.path));
+      .map((op) => resolve(op.kind === "restore-file" ? op.target.path : op.dstPath));
     for (const entry of deferredMissingDirSkips) {
       const resEntry = resolve(entry.path);
       const coveredByRestoreFile = survivingDirToFileAncestors.some(
@@ -1952,12 +2103,25 @@ export class SnapshotUndoManager {
 
     const replacedAncestors = finalPlannedOps
       .filter(
-        (op): op is Extract<PlannedOp, { kind: "restore-file" | "prepare-dir" | "remove-file" }> =>
-          (op.kind === "restore-file" && op.curIsDir) ||
+        (
+          op,
+        ): op is Extract<
+          PlannedOp,
+          { kind: "restore-file" | "restore-dir-item" | "prepare-dir" | "remove-file" }
+        > =>
+          ((op.kind === "restore-file" || op.kind === "restore-dir-item") && op.curIsDir) ||
           (op.kind === "prepare-dir" && op.removeNonDir) ||
           op.kind === "remove-file",
       )
-      .map((op) => resolve(op.kind === "restore-file" ? op.target.path : op.path));
+      .map((op) =>
+        resolve(
+          op.kind === "restore-file"
+            ? op.target.path
+            : op.kind === "restore-dir-item"
+              ? op.dstPath
+              : op.path,
+        ),
+      );
     const effectivePreUndoPaths = preUndoPaths.filter((p) => {
       const resP = resolve(p);
       if (blockedChildPaths.has(resP)) return false;
@@ -2019,13 +2183,18 @@ export class SnapshotUndoManager {
     for (const op of finalPlannedOps) {
       if (op.kind === "remove-file") {
         if (
-          finalPlannedOps.some(
-            (other) =>
-              other.kind === "restore-file" &&
-              other.curIsDir &&
-              resolve(op.path) !== resolve(other.target.path) &&
-              isInside(op.path, other.target.path),
-          )
+          finalPlannedOps.some((other) => {
+            if (
+              !(
+                (other.kind === "restore-file" || other.kind === "restore-dir-item") &&
+                other.curIsDir
+              )
+            ) {
+              return false;
+            }
+            const ancPath = other.kind === "restore-file" ? other.target.path : other.dstPath;
+            return resolve(op.path) !== resolve(ancPath) && isInside(op.path, ancPath);
+          })
         ) {
           continue;
         }

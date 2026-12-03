@@ -1604,4 +1604,231 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(await readFile(abc, "utf8")).toBe("");
     }
   });
+
+  it("restores file->dir replacements inside snapshotted parent directories without false conflicts while failing closed on post-action external directory creation (F02)", async () => {
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+
+    // Repro 1: end-to-end with analyzeCommandSnapshotTargets (rm -rf a && mkdir -p a/b && echo NEW > a/b/d.txt)
+    {
+      const ws = join(workspace, "f2d_repro1");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abd = join(ab, "d.txt");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const cmd = "rm -rf a && mkdir -p a/b && echo NEW > a/b/d.txt";
+      const analysis = analyzeCommandSnapshotTargets(cmd);
+      expect(analysis.determinable).toBe(true);
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: analysis.candidates.map((c) => join(ws, c.path)),
+        workspace: ws,
+        reason: "f2d-repro1",
+      });
+      await rm(a, { recursive: true, force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abd, "NEW\n", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(u1.restoredPaths).toEqual([ab]);
+      expect((await stat(ab)).isFile()).toBe(true);
+      expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
+      expect(u1.preUndoSnapshotId).toBeTruthy();
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect(u2.skippedPaths).toEqual([]);
+      expect((await stat(ab)).isDirectory()).toBe(true);
+      expect(await readFile(abd, "utf8")).toBe("NEW\n");
+    }
+
+    // Repro 2: in-place replacement with parent target ["a", "a/b", "a/b/d.txt"]
+    {
+      const ws = join(workspace, "f2d_repro2");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abd = join(ab, "d.txt");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: [a, ab, abd],
+        workspace: ws,
+        reason: "f2d-repro2",
+      });
+      await rm(ab, { force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abd, "NEW\n", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(u1.restoredPaths).toEqual([ab]);
+      expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect(u2.skippedPaths).toEqual([]);
+      expect(await readFile(abd, "utf8")).toBe("NEW\n");
+    }
+
+    // Repro 3: parent-only target ["a"]
+    {
+      const ws = join(workspace, "f2d_repro3");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abd = join(ab, "d.txt");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: [a],
+        workspace: ws,
+        reason: "f2d-repro3-parent-only",
+      });
+      await rm(ab, { force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abd, "NEW\n", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect(u1.restoredPaths).toEqual([ab]);
+      expect(u1.removedPaths).toEqual([]);
+      expect((await stat(ab)).isFile()).toBe(true);
+      expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect(u2.skippedPaths).toEqual([]);
+      expect((await stat(ab)).isDirectory()).toBe(true);
+      expect(await readFile(abd, "utf8")).toBe("NEW\n");
+    }
+
+    // Repro 4: empty directory replacement (both ["a", "a/b"] and ["a"] only) + chained undo
+    for (const variant of ["with-child-target", "parent-only"] as const) {
+      const ws = join(workspace, `f2d_repro4_${variant}`);
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: variant === "with-child-target" ? [a, ab] : [a],
+        workspace: ws,
+        reason: `f2d-repro4-${variant}`,
+      });
+      await rm(ab, { force: true });
+      await mkdir(ab, { recursive: true });
+      await mgr.recordPostChange(rec.snapshotId);
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(true);
+      expect(u1.skippedPaths).toEqual([]);
+      expect((await stat(ab)).isFile()).toBe(true);
+      expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
+
+      const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+      expect(u2.ok).toBe(true);
+      expect(u2.skippedPaths).toEqual([]);
+      expect((await stat(ab)).isDirectory()).toBe(true);
+    }
+
+    // Control B: deleted file recreated externally as a directory AFTER recordPostChange MUST fail closed
+    for (const variant of ["with-child-target", "parent-only"] as const) {
+      const ws = join(workspace, `f2d_control_b_${variant}`);
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const userTxt = join(ab, "user.txt");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: variant === "with-child-target" ? [a, ab] : [a],
+        workspace: ws,
+        reason: `f2d-control-b-${variant}`,
+      });
+      await rm(ab, { force: true });
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await mkdir(ab, { recursive: true });
+      await writeFile(userTxt, "USER_DATA\n", "utf8");
+
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(false);
+      expect(u1.conflicts?.length).toBeGreaterThan(0);
+      expect(u1.restoredPaths).toEqual([]);
+      expect((await stat(ab)).isDirectory()).toBe(true);
+      expect(await readFile(userTxt, "utf8")).toBe("USER_DATA\n");
+    }
+
+    // Post-action external modification/addition inside replacement dir (parent-only and empty-dir subdir) MUST fail closed
+    {
+      const ws = join(workspace, "f2d_parent_only_external_edit");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const abd = join(ab, "d.txt");
+      const userTxt = join(ab, "user.txt");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: [a],
+        workspace: ws,
+        reason: "f2d-parent-only-external-edit",
+      });
+      await rm(ab, { force: true });
+      await mkdir(ab, { recursive: true });
+      await writeFile(abd, "NEW\n", "utf8");
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await writeFile(userTxt, "KEEP_USER\n", "utf8");
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(false);
+      expect(u1.conflicts?.some((c) => c.path.endsWith("user.txt"))).toBe(true);
+      expect(u1.restoredPaths).toEqual([]);
+      expect(await readFile(userTxt, "utf8")).toBe("KEEP_USER\n");
+      expect(await readFile(abd, "utf8")).toBe("NEW\n");
+    }
+
+    {
+      const ws = join(workspace, "f2d_empty_dir_external_subdir");
+      const a = join(ws, "a");
+      const ab = join(a, "b");
+      const userSubdir = join(ab, "user_dir");
+      await mkdir(a, { recursive: true });
+      await writeFile(ab, "ORIG_FILE_B\n", "utf8");
+
+      const rec = await mgr.capturePreChange({
+        tool: TOOLS.runCommand,
+        paths: [a, ab],
+        workspace: ws,
+        reason: "f2d-empty-dir-external-subdir",
+      });
+      await rm(ab, { force: true });
+      await mkdir(ab, { recursive: true });
+      await mgr.recordPostChange(rec.snapshotId);
+
+      await mkdir(userSubdir, { recursive: true });
+      const u1 = await mgr.undo(rec.snapshotId);
+      expect(u1.ok).toBe(false);
+      expect(u1.conflicts?.some((c) => c.path.endsWith("user_dir"))).toBe(true);
+      expect((await stat(userSubdir)).isDirectory()).toBe(true);
+    }
+  });
 });
