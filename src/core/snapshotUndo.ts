@@ -1649,7 +1649,9 @@ export class SnapshotUndoManager {
               }
             }
           }
-          addPreUndoPath(dstPath);
+          if (!removeNonDir) {
+            addPreUndoPath(dstPath);
+          }
           plannedOps.push({
             kind: "restore-dir-item",
             targetDir: target.path,
@@ -1661,14 +1663,31 @@ export class SnapshotUndoManager {
       }
     }
 
+    const replacedAncestors = plannedOps
+      .filter(
+        (op): op is Extract<PlannedOp, { kind: "restore-file" | "prepare-dir" }> =>
+          (op.kind === "restore-file" && op.curIsDir) ||
+          (op.kind === "prepare-dir" && op.removeNonDir),
+      )
+      .map((op) => (op.kind === "restore-file" ? op.target.path : op.path));
+    const effectivePreUndoPaths =
+      replacedAncestors.length > 0
+        ? preUndoPaths.filter(
+            (p) =>
+              !replacedAncestors.some(
+                (anc) => resolve(p) !== resolve(anc) && isInside(p, anc),
+              ),
+          )
+        : preUndoPaths;
+
     // Capture a pre-undo snapshot of all safe mutable targets before touching live disk.
     let preUndoSnapshotId: string | undefined;
-    if (preUndoPaths.length > 0) {
+    if (effectivePreUndoPaths.length > 0) {
       try {
         const preUndoRec = await this.capturePreChangeInternal(
           {
             tool: "snapshot_undo",
-            paths: preUndoPaths,
+            paths: effectivePreUndoPaths,
             reason: `pre-undo:${snapshotId}`,
             workspace: record.workspace,
             allowPrivate: record.allowPrivate ?? true,
@@ -1709,6 +1728,17 @@ export class SnapshotUndoManager {
     // Phase 2: Perform atomic restoration & cleanup.
     for (const op of plannedOps) {
       if (op.kind === "remove-file") {
+        if (
+          plannedOps.some(
+            (other) =>
+              other.kind === "restore-file" &&
+              other.curIsDir &&
+              resolve(op.path) !== resolve(other.target.path) &&
+              isInside(op.path, other.target.path),
+          )
+        ) {
+          continue;
+        }
         await rm(op.path, { force: true });
         removedPaths.push(op.path);
         continue;

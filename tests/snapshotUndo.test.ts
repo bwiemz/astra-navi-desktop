@@ -11,6 +11,7 @@ import { analyzeCommandSnapshotTargets } from "../src/core/dryRun.ts";
 import { buildActionPreview, TOOLS } from "../src/core/permissions.ts";
 import { buildVssShadowCreateContract } from "../src/core/platform/winSandbox.ts";
 import { canonical } from "../src/core/riskRules.ts";
+import { isReadOnlyCommand } from "../src/core/shell.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { HerStore } from "../src/core/store.ts";
 
@@ -1088,5 +1089,115 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(undoPreUndo.ok).toBe(false);
     expect(undoPreUndo.conflicts?.length).toBeGreaterThan(0);
     expect(await readFile(emptyFile, "utf8")).toBe("user wrote after undo!");
+  });
+
+  it("blocks sort bundled -o, sed -i write/exec/-f scripts, newline target paths, and handles 3-step chained preUndoSnapshotId file->dir->file->dir->file (F02)", async () => {
+    // 1. sort bundled -o / --output / --compress-program fail closed in target analysis, ActionPreview, and isReadOnlyCommand
+    for (const sortWriteCmd of [
+      "sort -uo out.txt in.txt && touch marker.txt",
+      "sort -ro out.txt in.txt",
+      "sort -uoout.txt in.txt",
+      "sort --output out.txt in.txt",
+      "sort --output=out.txt in.txt",
+      "sort --compress-program=sh in.txt",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(sortWriteCmd).determinable, sortWriteCmd).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: sortWriteCmd });
+      expect(preview.previewPayload["snapshotBacked"], sortWriteCmd).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], sortWriteCmd).toBe(true);
+      expect(isReadOnlyCommand(sortWriteCmd), sortWriteCmd).toBe(false);
+    }
+    expect(analyzeCommandSnapshotTargets("sort -u in.txt && touch marker.txt").determinable).toBe(true);
+    expect(analyzeCommandSnapshotTargets("sort -- -o && touch marker.txt").determinable).toBe(true);
+
+    // 2. sed -i script write (w/W), exec (e), read (r/R), and external script (-f/--file) fail closed
+    for (const unsafeSedCmd of [
+      "sed -i 's/ORIGINAL/X/; w evil.txt' essay.md",
+      "sed -i 's/ORIGINAL/X/; W evil.txt' essay.md",
+      "sed -i -e 's/ORIGINAL/X/' -e 'w evil.txt' essay.md",
+      "sed -i -f script.sed essay.md",
+      "sed -i --file script.sed essay.md",
+      "sed -i --file=script.sed essay.md",
+      "sed -i -nf script.sed essay.md",
+      "sed -i 's/ORIGINAL/touch evil.txt/e' essay.md",
+      "sed -i 's/ORIGINAL/X/w evil.txt' essay.md",
+      "sed -i '1e id' essay.md",
+      "sed -i 'r /etc/passwd' essay.md",
+      "sed -i 's/a/b/\nw evil.txt' essay.md",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(unsafeSedCmd).determinable, unsafeSedCmd).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: unsafeSedCmd });
+      expect(preview.previewPayload["snapshotBacked"], unsafeSedCmd).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], unsafeSedCmd).toBe(true);
+    }
+    // Safe sed -i expressions (including w/e inside regex/replacement text) still determine targets accurately
+    for (const safeSedCmd of [
+      "sed -ni 's/a/b/' essay.md",
+      "sed -i --expression='s/a/b/' essay.md other.md",
+      "sed -i.bak 's/a/b/' essay.md",
+      "sed -i 's/foo/bar/g' file.txt",
+      "sed -i 's/w/e/g' file.txt",
+      "sed -i 's|foo|bar|gI' file.txt",
+      "sed -i '/foo/d' file.txt",
+      "sed -i '1,5s/[a/b]/c/gp' file.txt",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(safeSedCmd).determinable, safeSedCmd).toBe(true);
+    }
+
+    // 3. Target paths containing \r or \n fail closed instead of being silently dropped
+    for (const newlineTargetCmd of [
+      "rm 'a\nb' ok.txt",
+      "touch 'a\rb' ok.txt",
+      "echo hi > 'a\nb' && touch ok.txt",
+      "cp src.txt 'a\nb'",
+      "sed -i 's/a/b/' 'a\nb' ok.txt",
+    ]) {
+      expect(analyzeCommandSnapshotTargets(newlineTargetCmd).determinable, newlineTargetCmd).toBe(false);
+      const preview = buildActionPreview(TOOLS.runCommand, { command: newlineTargetCmd });
+      expect(preview.previewPayload["snapshotBacked"], newlineTargetCmd).toBe(false);
+      expect(preview.previewPayload["undoUnavailable"], newlineTargetCmd).toBe(true);
+    }
+
+    // 4. 3-step chained preUndoSnapshotId undo across file -> dir -> file -> dir -> file succeeds without ENOTDIR
+    const mgr = new SnapshotUndoManager({
+      snapshotRoot,
+      home: root,
+      enableNativeSnapshots: false,
+    });
+    const chainPath = join(workspace, "essay.md");
+    await writeFile(chainPath, "ORIGINAL FILE\n", "utf8");
+    const rec = await mgr.capturePreChange({
+      tool: TOOLS.runCommand,
+      paths: [chainPath],
+      workspace,
+      reason: "chain-file-to-dir",
+    });
+    await rm(chainPath, { force: true });
+    await mkdir(chainPath, { recursive: true });
+    await writeFile(join(chainPath, "a.txt"), "DIR V1\n", "utf8");
+    await mgr.recordPostChange(rec.snapshotId);
+
+    const u1 = await mgr.undo(rec.snapshotId);
+    expect(u1.ok).toBe(true);
+    expect((await stat(chainPath)).isFile()).toBe(true);
+    expect(await readFile(chainPath, "utf8")).toBe("ORIGINAL FILE\n");
+    expect(u1.preUndoSnapshotId).toBeTruthy();
+
+    const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
+    expect(u2.ok).toBe(true);
+    expect((await stat(chainPath)).isDirectory()).toBe(true);
+    expect(await readFile(join(chainPath, "a.txt"), "utf8")).toBe("DIR V1\n");
+    expect(u2.preUndoSnapshotId).toBeTruthy();
+
+    const u3 = await mgr.undo(u2.preUndoSnapshotId ?? "");
+    expect(u3.ok).toBe(true);
+    expect((await stat(chainPath)).isFile()).toBe(true);
+    expect(await readFile(chainPath, "utf8")).toBe("ORIGINAL FILE\n");
+    expect(u3.preUndoSnapshotId).toBeTruthy();
+
+    const u4 = await mgr.undo(u3.preUndoSnapshotId ?? "");
+    expect(u4.ok).toBe(true);
+    expect((await stat(chainPath)).isDirectory()).toBe(true);
+    expect(await readFile(join(chainPath, "a.txt"), "utf8")).toBe("DIR V1\n");
   });
 });
