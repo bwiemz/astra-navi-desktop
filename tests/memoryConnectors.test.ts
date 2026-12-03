@@ -13,9 +13,11 @@ import {
   ChatConnector,
   EmailConnector,
   FilesConnector,
+  hasRawTraversalSegment,
   MemoryConnectorManager,
   ScreenTimelineConnector,
   TranscriptConnector,
+  validateLocalSourcePath,
 } from "../src/core/memoryConnectors/index.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -367,5 +369,61 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
     ]) {
       expect(rawBytes.includes(Buffer.from(leaked, "utf8"))).toBe(false);
     }
+  });
+
+  it("rejects %2e%2e traversal, file:// URIs, and symlinks escaping workspaceDir when approvedRoots is omitted", async () => {
+    const root = await makeTempDir("astra-conn-traversal-");
+    const workspaceDir = join(root, "workspace");
+    const outsideDir = join(root, "outside");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    const outsideSecret = join(outsideDir, "secret-note.txt");
+    const insideTarget = join(workspaceDir, "inside-note.txt");
+    await writeFile(outsideSecret, "OUTSIDE_REGULAR_AND_SYMLINK_CONTENT", "utf8");
+    await writeFile(insideTarget, "INSIDE_CONTENT", "utf8");
+
+    const escapingLink = join(workspaceDir, "escape-link.txt");
+    const internalLink = join(workspaceDir, "internal-link.txt");
+    await symlink(outsideSecret, escapingLink);
+    await symlink(insideTarget, internalLink);
+
+    // 1. %2e%2e / %2E%2E traversal segments (even when the target file exists!)
+    expect(hasRawTraversalSegment("%2e%2e/outside/secret-note.txt")).toBe(true);
+    expect(hasRawTraversalSegment("sub/%2E%2E/%2e%2e/outside/secret-note.txt")).toBe(true);
+    expect(hasRawTraversalSegment("sub/%252e%252e/secret-note.txt")).toBe(true);
+
+    const pctTraversal = validateLocalSourcePath("../outside/secret-note.txt", { workspaceDir });
+    expect(pctTraversal.ok).toBe(false);
+    const encodedTraversal = validateLocalSourcePath("%2e%2e/outside/secret-note.txt", { workspaceDir });
+    expect(encodedTraversal.ok).toBe(false);
+    if (!encodedTraversal.ok) {
+      expect(encodedTraversal.reason).toMatch(/traversal/i);
+    }
+
+    // 2. file:// and file%3a URIs rejected before path resolution
+    for (const uri of [
+      `file://${outsideSecret}`,
+      `FILE://${insideTarget}`,
+      `file%3a//${outsideSecret}`,
+    ]) {
+      const uriRes = validateLocalSourcePath(uri, { workspaceDir });
+      expect(uriRes.ok).toBe(false);
+      if (!uriRes.ok) {
+        expect(uriRes.reason).toMatch(/file URI/i);
+      }
+    }
+
+    // 3. Symlink inside workspaceDir escaping outside workspaceDir fails when approvedRoots is omitted
+    const symlinkEscapeRes = validateLocalSourcePath(escapingLink, { workspaceDir });
+    expect(symlinkEscapeRes.ok).toBe(false);
+    if (!symlinkEscapeRes.ok) {
+      expect(symlinkEscapeRes.reason).toMatch(/escapes workspaceDir/i);
+    }
+
+    // 4. Symlink staying inside workspaceDir is allowed, and non-symlink regular file outside workspaceDir
+    // remains allowed when approvedRoots is omitted (e.g., user-selected external export file).
+    expect(validateLocalSourcePath(internalLink, { workspaceDir }).ok).toBe(true);
+    expect(validateLocalSourcePath(outsideSecret, { workspaceDir }).ok).toBe(true);
   });
 });

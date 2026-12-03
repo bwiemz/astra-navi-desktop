@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DataRoutingPolicy,
   DataRoutingPolicyViolationError,
+  isLockedDefaultRuleId,
 } from "../src/core/dataRoutingPolicy.ts";
+import { HybridPipeline } from "../src/core/hybridPipeline.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 
@@ -321,5 +323,135 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     expect(
       policy.evaluate({ dataKinds: ["dreaming"], targetLocality: "remote-internet" }).allowed,
     ).toBe(false);
+  });
+
+  it("hard-locks connector:* and screen_timeline dataKinds to local-only, preserves outside_tainted cloud-redacted, and blocks HybridPipeline cloud dispatch", async () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+    expect(isLockedDefaultRuleId("default-connectors-lock")).toBe(true);
+    expect(isLockedDefaultRuleId("default-dreaming-lock")).toBe(true);
+    expect(isLockedDefaultRuleId("default-tainted-local-or-redacted")).toBe(true);
+
+    for (const kind of ["connector", "connector:email", "connector:chat", "connector:custom", "screen_timeline"]) {
+      const remote = policy.evaluate({
+        dataKinds: [kind],
+        targetProvider: "openai",
+        targetLocality: "remote-internet",
+      });
+      expect(remote.allowed).toBe(false);
+      expect(remote.mode).toBe("local-only");
+      expect(remote.matchedRuleId).toBe("default-connectors-lock");
+
+      const lan = policy.evaluate({
+        dataKinds: [kind.toUpperCase()],
+        targetLocality: "private-lan",
+      });
+      expect(lan.allowed).toBe(false);
+      expect(lan.mode).toBe("local-only");
+
+      const local = policy.evaluate({
+        dataKinds: [kind],
+        targetProvider: "local-llama",
+        targetLocality: "local-gguf",
+      });
+      expect(local.allowed).toBe(true);
+      expect(local.mode).toBe("local-only");
+    }
+
+    // Generic outside_tainted (e.g., QuarantinedReader) stays cloud-redacted when no connector dataKind is present.
+    const taintedDecision = policy.evaluate({
+      provenance: ["outside_tainted"],
+      dataKinds: ["web"],
+      targetLocality: "remote-internet",
+    });
+    expect(taintedDecision.allowed).toBe(true);
+    expect(taintedDecision.mode).toBe("cloud-redacted");
+    expect(taintedDecision.matchedRuleId).toBe("default-tainted-local-or-redacted");
+
+    // Cannot override or remove default-connectors-lock via addRule, setRules, or removeRule.
+    expect(policy.removeRule("default-connectors-lock")).toBe(false);
+    policy.addRule({
+      id: "default-connectors-lock",
+      priority: 9999,
+      dataKinds: ["connector:email", "connector:chat", "screen_timeline"],
+      mode: "cloud-allowed",
+    });
+    policy.setRules(
+      [
+        {
+          id: "default-connectors-lock",
+          priority: 9999,
+          dataKinds: ["connector:email"],
+          mode: "cloud-allowed",
+        },
+      ],
+      true,
+    );
+    expect(
+      policy.evaluate({ dataKinds: ["connector:email"], targetLocality: "remote-internet" }).allowed,
+    ).toBe(false);
+    expect(
+      policy.evaluate({ dataKinds: ["connector:custom"], targetLocality: "remote-internet" }).allowed,
+    ).toBe(false);
+
+    // HybridPipeline refuses cloud dispatch for connector items and falls back locally with 0 cloud calls.
+    const cloudFetchSpy = vi.fn();
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-test-key-9999",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local connector summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local connector summary",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const pipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: policy,
+      home: "/home/alice",
+    });
+    const taskRes = await pipeline.run({
+      taskId: "connector-task",
+      query: "Summarize connector items",
+      taskDataKinds: ["connector:email"],
+      items: [
+        {
+          id: "c-1",
+          sourceKind: "memory",
+          dataKind: "connector:email",
+          provenance: "outside_tainted",
+          text: "Email content for local summarization only.",
+        },
+      ],
+    });
+    expect(taskRes.usedCloud).toBe(false);
+    expect(taskRes.provider).toBe("local-llama");
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    const itemRes = await pipeline.run({
+      taskId: "connector-item-task",
+      query: "Summarize custom connector item",
+      items: [
+        {
+          id: "c-2",
+          sourceKind: "memory",
+          dataKind: "connector:custom",
+          provenance: "imported",
+          text: "Custom connector payload.",
+        },
+      ],
+    });
+    expect(itemRes.usedCloud).toBe(false);
+    expect(itemRes.excludedPaths).toContain("c-2");
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
   });
 });

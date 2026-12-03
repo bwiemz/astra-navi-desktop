@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { basename, isAbsolute, resolve } from "node:path";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, type ProvenanceClass } from "../memory.ts";
-import { isInside, isPrivatePath, isSensitivePath } from "../riskRules.ts";
+import { isInside, isPrivatePath, isSensitivePath, safePercentDecode } from "../riskRules.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { withoutUnseen } from "../unseen.ts";
 
@@ -262,8 +262,15 @@ export function makeConnectorRecordId(
 }
 
 export function hasRawTraversalSegment(rawPath: string): boolean {
-  const clean = rawPath.replace(/\\/g, "/");
-  return clean.split("/").some((seg) => seg === "..");
+  const hasDotDot = (value: string): boolean => {
+    const clean = value.replace(/\\/g, "/");
+    return clean.split("/").some((seg) => seg === "..");
+  };
+  if (hasDotDot(rawPath)) {
+    return true;
+  }
+  const decoded = safePercentDecode(rawPath);
+  return decoded !== rawPath && hasDotDot(decoded);
 }
 
 export function validateLocalSourcePath(
@@ -273,6 +280,10 @@ export function validateLocalSourcePath(
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0")) {
     return { ok: false, reason: "Empty or null-byte source path." };
+  }
+  const decodedPrefix = safePercentDecode(trimmed);
+  if (/^file:/i.test(trimmed) || /^file%3a/i.test(trimmed) || /^file:/i.test(decodedPrefix)) {
+    return { ok: false, reason: `Refused file URI source path "${rawPath}".` };
   }
   if (hasRawTraversalSegment(trimmed)) {
     return { ok: false, reason: `Refused path traversal segment in "${rawPath}".` };
@@ -307,6 +318,20 @@ export function validateLocalSourcePath(
       ) {
         return { ok: false, reason: `Symlink target "${realPath}" is sensitive.` };
       }
+      if (context.workspaceDir && !(context.approvedRoots && context.approvedRoots.length > 0)) {
+        let realWorkspace: string;
+        try {
+          realWorkspace = realpathSync(resolve(context.workspaceDir));
+        } catch {
+          realWorkspace = resolve(context.workspaceDir);
+        }
+        if (!isInside(realPath, realWorkspace)) {
+          return {
+            ok: false,
+            reason: `Symlink target "${realPath}" escapes workspaceDir.`,
+          };
+        }
+      }
     }
   } catch {
     return { ok: false, reason: `Could not resolve "${rawPath}".` };
@@ -315,6 +340,9 @@ export function validateLocalSourcePath(
   const realNorm = realPath.replace(/\\/g, "/");
   if (FORBIDDEN_PATH_RE.test(realNorm) || FORBIDDEN_EXT_RE.test(realNorm) || isSensitivePath(realPath)) {
     return { ok: false, reason: `Resolved path "${realPath}" is sensitive.` };
+  }
+  if (isPrivatePath(realPath, { workspace: context.workspaceDir ?? process.cwd() })) {
+    return { ok: false, reason: `Resolved path "${realPath}" is private.` };
   }
   if (context.exclusionPolicy?.isExcluded({ path: realPath })) {
     return { ok: false, reason: `Resolved path "${realPath}" matches ExclusionPolicy.` };

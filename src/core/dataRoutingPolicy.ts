@@ -133,6 +133,23 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
     reason: "Idle dreaming consolidation is strictly local-only and never runs on cloud inference.",
   },
   {
+    id: "default-connectors-lock",
+    priority: 1000,
+    dataKinds: [
+      "connector",
+      "connector:files",
+      "connector:email",
+      "connector:chat",
+      "connector:browser",
+      "connector:calendar",
+      "connector:transcript",
+      "connector:screen_timeline",
+      "screen_timeline",
+    ],
+    mode: "local-only",
+    reason: "Memory connector content and screen timeline metadata are hard-locked to local-only execution.",
+  },
+  {
     id: "default-tainted-local-or-redacted",
     priority: 500,
     provenanceClasses: ["outside_tainted"],
@@ -493,7 +510,13 @@ export class DataRoutingPolicy {
 
         if (!matches && rule.dataKinds && rule.dataKinds.length > 0 && dataKindsLower.length > 0) {
           const ruleKinds = rule.dataKinds.map((k) => k.trim().toLowerCase());
-          if (dataKindsLower.some((dk) => ruleKinds.includes(dk))) {
+          if (
+            dataKindsLower.some(
+              (dk) =>
+                ruleKinds.includes(dk) ||
+                (rule.id === "default-connectors-lock" && dk.startsWith("connector:")),
+            )
+          ) {
             matches = true;
           }
         }
