@@ -1,6 +1,6 @@
 # Astra Navi Beta Triage & Support Playbook
 
-Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS, and upgrade issues on `main` (v1.0.0-rc.1 + M1–M4 complete; M5 connectors/dreaming/migration/sync planned per [`docs/CLAIMS.md`](CLAIMS.md)).
+Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS, and upgrade issues on `main` (v1.0.0-rc.1 + M1–M5 complete; opt-in listeners, plugins, connectors, dreaming, and sync **Off by default** per [`docs/CLAIMS.md`](CLAIMS.md)).
 
 ---
 
@@ -8,7 +8,7 @@ Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS
 
 | Branch | Status | Rule |
 |---|---|---|
-| `main` | Active integrated release line (M1–M4 complete; M5 subsystems disabled/planned per `docs/CLAIMS.md`) | Every PR/fix must pass `npm run check`, `npm run test:e2e`, `npm run eval -- --fuzz`, and `npm run eval -- --audit` before merging. |
+| `main` | Active integrated release line (M1–M5 complete; all opt-in listeners, plugins, connectors, dreaming, and sync Off by default per `docs/CLAIMS.md`) | Every PR/fix must pass `npm run check`, `npm run test:e2e`, `npm run eval -- --fuzz`, and `npm run eval -- --audit` before merging. |
 | `experimental` | Historical Waves 1–3 staging branch (merged into `main` in `b114d37`) | Retained for archival reference; new work targets `main` directly or short-lived feature branches. |
 
 ---
