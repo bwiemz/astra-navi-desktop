@@ -723,14 +723,16 @@ interface SqlEdgeRow {
   weight: number;
 }
 
-function rowToEdge(row: SqlEdgeRow): BiTemporalEdge {
+function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTemporalEdge {
+  const unseal = (val: string, ctx: string): string =>
+    enc && enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
   return {
     id: row.id,
-    sourceEntity: row.source_entity,
-    relation: row.relation,
-    targetEntity: row.target_entity,
+    sourceEntity: unseal(row.source_entity, `edge:${row.id}:source`),
+    relation: unseal(row.relation, `edge:${row.id}:relation`),
+    targetEntity: unseal(row.target_entity, `edge:${row.id}:target`),
     factId: row.fact_id,
-    namespace: row.namespace,
+    namespace: row.namespace ? unseal(row.namespace, `edge:${row.id}:namespace`) : "",
     provenanceClass: (PROVENANCE_CLASSES.includes(row.provenance_class as ProvenanceClass)
       ? row.provenance_class
       : "owner_direct") as ProvenanceClass,
@@ -968,13 +970,15 @@ export class MemoryStore {
         this.upsertEdgeRow(db, edge);
       }
       if (hasOwnerRules) {
+        const enc = this.encryptedStore;
         db.run("DELETE FROM owner_rules");
         for (const rule of this.rules) {
+          const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
             `INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by)
              VALUES (?, ?, ?, ?, ?)`,
             rule.id,
-            rule.text,
+            storedText,
             rule.createdAt,
             rule.updatedAt,
             rule.authoredBy,
@@ -996,6 +1000,10 @@ export class MemoryStore {
     const storedField = enc && memory.field ? enc.sealField(memory.field, `fact:${memory.id}:field`) : (memory.field ?? "");
     const storedValue = enc && memory.value ? enc.sealField(memory.value, `fact:${memory.id}:value`) : (memory.value ?? "");
     const storedText = enc ? enc.sealField(memory.text, `fact:${memory.id}:text`) : memory.text;
+    const storedQuarantineReason =
+      enc && memory.quarantineReason
+        ? enc.sealField(memory.quarantineReason, `fact:${memory.id}:quarantine_reason`)
+        : (memory.quarantineReason ?? null);
     db.run(
       `INSERT OR REPLACE INTO memory_facts (
         id, kind, subject, field, value, text, namespace, provenance_class,
@@ -1017,7 +1025,7 @@ export class MemoryStore {
       memory.ingestedAt ?? memory.createdAt,
       memory.invalidatedByEpisodeId ?? null,
       memory.quarantined ? 1 : 0,
-      memory.quarantineReason ?? null,
+      storedQuarantineReason,
       1.0,
       memory.hits,
     );
@@ -1046,6 +1054,20 @@ export class MemoryStore {
   }
 
   private upsertEdgeRow(db: HerStore, edge: BiTemporalEdge): void {
+    const enc = this.encryptedStore;
+    const storedSource = enc
+      ? enc.sealField(edge.sourceEntity, `edge:${edge.id}:source`)
+      : edge.sourceEntity;
+    const storedRelation = enc
+      ? enc.sealField(edge.relation, `edge:${edge.id}:relation`)
+      : edge.relation;
+    const storedTarget = enc
+      ? enc.sealField(edge.targetEntity, `edge:${edge.id}:target`)
+      : edge.targetEntity;
+    const storedNamespace =
+      enc && edge.namespace
+        ? enc.sealField(edge.namespace, `edge:${edge.id}:namespace`)
+        : edge.namespace;
     db.run(
       `INSERT OR REPLACE INTO memory_edges (
         id, source_entity, relation, target_entity, fact_id, namespace,
@@ -1053,11 +1075,11 @@ export class MemoryStore {
         invalidated_by_episode_id, quarantined, weight
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       edge.id,
-      edge.sourceEntity,
-      edge.relation,
-      edge.targetEntity,
+      storedSource,
+      storedRelation,
+      storedTarget,
       edge.factId,
-      edge.namespace,
+      storedNamespace,
       edge.provenanceClass,
       edge.sourceTurnId,
       edge.validFrom,
@@ -1087,7 +1109,7 @@ export class MemoryStore {
         if (hasVectors) db.run("DELETE FROM memory_vectors WHERE id = ?", id);
       }
     });
-    db.settle();
+    db.vacuum();
   }
 
   private scoped(namespace?: string, options: AllMemoriesOptions = {}): Memory[] {
@@ -1163,10 +1185,12 @@ export class MemoryStore {
     this.rules.push(rule);
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
+      const enc = this.encryptedStore;
+      const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
       db.run(
         "INSERT OR REPLACE INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
         rule.id,
-        rule.text,
+        storedText,
         rule.createdAt,
         rule.updatedAt,
         rule.authoredBy,
@@ -1200,19 +1224,22 @@ export class MemoryStore {
     this.rules = next;
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
+      const enc = this.encryptedStore;
       db.together(() => {
         db.run("DELETE FROM owner_rules");
         for (const rule of next) {
+          const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
             "INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
             rule.id,
-            rule.text,
+            storedText,
             rule.createdAt,
             rule.updatedAt,
             rule.authoredBy,
           );
         }
       });
+      db.vacuum();
     }
     await this.persist();
     return this.ownerRules();
@@ -1228,7 +1255,7 @@ export class MemoryStore {
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
       db.run("DELETE FROM owner_rules WHERE id = ?", id);
-      db.settle();
+      db.vacuum();
     }
     await this.persist();
     return true;
@@ -1559,26 +1586,37 @@ export class MemoryStore {
     } else if (episodeId === null) {
       const db = this.graphDb();
       if (db && db.hasTable("episodes")) {
-        episodeId = db.run(
-          `INSERT INTO episodes (
-             at, kind, context_bucket, active_app, mode, summary, action_key,
-             source_turn_id, provenance_class, valid_from, ingested_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          at,
-          "memory_mutation",
-          mutation.source_event.contextBucket ?? "memory:mutation:general",
-          mutation.source_event.activeApp ?? "memory_graph",
-          mutation.source_event.mode ?? "active",
-          (mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`).slice(
-            0,
-            300,
-          ),
-          `${subject}.${field}`,
-          mutation.source_event.turnId ?? null,
-          provenanceClass,
-          at,
-          ingestedAt,
-        );
+        const enc = this.encryptedStore ?? db.getEncryptedStore();
+        const plainSummary = (
+          mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`
+        ).slice(0, 300);
+        episodeId = db.together(() => {
+          const id = db.run(
+            `INSERT INTO episodes (
+               at, kind, context_bucket, active_app, mode, summary, action_key,
+               source_turn_id, provenance_class, valid_from, ingested_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            at,
+            "memory_mutation",
+            mutation.source_event.contextBucket ?? "memory:mutation:general",
+            mutation.source_event.activeApp ?? "memory_graph",
+            mutation.source_event.mode ?? "active",
+            enc ? "" : plainSummary,
+            `${subject}.${field}`,
+            mutation.source_event.turnId ?? null,
+            provenanceClass,
+            at,
+            ingestedAt,
+          );
+          if (enc) {
+            db.run(
+              "UPDATE episodes SET summary = ? WHERE id = ?",
+              enc.sealField(plainSummary, `ep:${id}:summary`),
+              id,
+            );
+          }
+          return id;
+        });
       }
     }
 
@@ -2033,7 +2071,7 @@ export class MemoryStore {
                     invalidated_by_episode_id, quarantined, weight
              FROM memory_edges`,
           )
-          .map(rowToEdge)
+          .map((row) => rowToEdge(row, this.encryptedStore))
       : this.edges.map((e) => ({ ...e }));
 
     return raw.filter((edge) => {

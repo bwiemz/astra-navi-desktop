@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { saveReplayBundle, type ReplaySnapshot } from "./replay.ts";
 import type { HerStore } from "./store.ts";
 
@@ -61,6 +62,7 @@ export interface ActionChainProof {
 }
 
 interface ActionRow {
+  id?: number;
   at: string;
   tool: string;
   detail: string;
@@ -93,11 +95,15 @@ function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, "\\$&");
 }
 
-function rowToEntry(row: ActionRow): ActionEntry {
+function rowToEntry(row: ActionRow, enc: EncryptedStore | null = null): ActionEntry {
+  const detail =
+    enc && typeof row.id === "number" && enc.isSealedField(row.detail)
+      ? enc.unsealField(row.detail, `action:${row.id}:detail`)
+      : row.detail;
   return {
     at: row.at,
     tool: row.tool,
-    detail: row.detail,
+    detail,
     outcome: validOutcome(row.outcome),
     asked: row.asked === 1,
     by: validBy(row.by),
@@ -327,13 +333,15 @@ export class ActionLog {
           }
         }
         const imported = raw ? this.parseLegacy(raw).slice(-this.limit) : [];
+        const enc = store.getEncryptedStore();
         store.together(() => {
           for (const entry of imported) {
-            store.run(
+            const cleanDetail = entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS);
+            const id = store.run(
               "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
               entry.at,
               entry.tool,
-              entry.detail.replace(/\s+/g, " ").trim().slice(0, MAX_DETAIL_CHARS),
+              enc ? "" : cleanDetail,
               entry.outcome,
               entry.asked ? 1 : 0,
               entry.by,
@@ -342,6 +350,13 @@ export class ActionLog {
               entry.entryHash ?? null,
               entry.approvalSig ?? null,
             );
+            if (enc) {
+              store.run(
+                "UPDATE actions SET detail = ? WHERE id = ?",
+                enc.sealField(cleanDetail, `action:${id}:detail`),
+                id,
+              );
+            }
           }
           store.noteBroughtOver("actions.jsonl", new Date());
         });
@@ -406,12 +421,14 @@ export class ActionLog {
       const store = this.store;
       if (!store.isOpen) return;
       this.ensureSnapshotTable();
+      const enc = store.getEncryptedStore();
+      let trimmed = false;
       store.together(() => {
-        store.run(
+        const id = store.run(
           "INSERT INTO actions (at, tool, detail, outcome, asked, by, seq, prev_hash, entry_hash, approval_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           kept.at,
           kept.tool,
-          kept.detail,
+          enc ? "" : kept.detail,
           kept.outcome,
           kept.asked ? 1 : 0,
           kept.by,
@@ -420,6 +437,13 @@ export class ActionLog {
           entryHash,
           kept.approvalSig ?? null,
         );
+        if (enc) {
+          store.run(
+            "UPDATE actions SET detail = ? WHERE id = ?",
+            enc.sealField(kept.detail, `action:${id}:detail`),
+            id,
+          );
+        }
         if (kept.snapshotId !== undefined || kept.dryRun !== undefined) {
           store.run(
             "INSERT OR REPLACE INTO action_snapshots (seq, snapshot_id, dry_run) VALUES (?, ?, ?)",
@@ -428,14 +452,21 @@ export class ActionLog {
             kept.dryRun ? 1 : 0,
           );
         }
-        store.run(
-          "DELETE FROM actions WHERE id NOT IN (SELECT id FROM actions ORDER BY id DESC LIMIT ?)",
-          this.limit,
-        );
-        store.run(
-          "DELETE FROM action_snapshots WHERE seq NOT IN (SELECT seq FROM actions WHERE seq IS NOT NULL)",
-        );
+        const total = Number(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM actions")?.n ?? 0);
+        if (total > this.limit) {
+          store.run(
+            "DELETE FROM actions WHERE id NOT IN (SELECT id FROM actions ORDER BY id DESC LIMIT ?)",
+            this.limit,
+          );
+          store.run(
+            "DELETE FROM action_snapshots WHERE seq NOT IN (SELECT seq FROM actions WHERE seq IS NOT NULL)",
+          );
+          trimmed = true;
+        }
       });
+      if (trimmed) {
+        store.settle();
+      }
       return;
     }
 
@@ -464,10 +495,11 @@ export class ActionLog {
     if (this.store) {
       if (!this.store.isOpen) return [];
       this.ensureSnapshotTable();
+      const enc = this.store.getEncryptedStore();
       const rows = this.store.all<ActionRow>(
-        "SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
+        "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
       );
-      return rows.map(rowToEntry);
+      return rows.map((row) => rowToEntry(row, enc));
     }
     return [...this.entries];
   }
@@ -498,11 +530,12 @@ export class ActionLog {
     if (this.store) {
       if (!this.store.isOpen) return [];
       this.ensureSnapshotTable();
+      const enc = this.store.getEncryptedStore();
       const rows = this.store.all<ActionRow>(
-        "SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id DESC LIMIT ?",
+        "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id DESC LIMIT ?",
         safeCount,
       );
-      return rows.map(rowToEntry);
+      return rows.map((row) => rowToEntry(row, enc));
     }
     return this.entries.slice(-safeCount).reverse();
   }
@@ -517,6 +550,9 @@ export class ActionLog {
     if (this.store) {
       if (!this.store.isOpen) return [];
       this.ensureSnapshotTable();
+      const enc = this.store.getEncryptedStore();
+      const hostFilter = filter.host !== undefined && filter.host !== "" ? filter.host : null;
+      const filterHostInJs = Boolean(enc) && hostFilter !== null;
       const clauses: string[] = [];
       const values: SQLInputValue[] = [];
       if (filter.tool !== undefined) {
@@ -535,9 +571,9 @@ export class ActionLog {
         clauses.push("actions.by = ?");
         values.push(filter.by);
       }
-      if (filter.host !== undefined && filter.host !== "") {
+      if (hostFilter !== null && !filterHostInJs) {
         clauses.push("LOWER(actions.detail) LIKE ? ESCAPE '\\'");
-        values.push(`%${escapeLike(filter.host.toLowerCase())}%`);
+        values.push(`%${escapeLike(hostFilter.toLowerCase())}%`);
       }
       if (filter.since !== undefined) {
         clauses.push("actions.at >= ?");
@@ -548,13 +584,16 @@ export class ActionLog {
         values.push(filter.until);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      values.push(limit);
-      return this.store
-        .all<ActionRow>(
-          `SELECT actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ${where} ORDER BY actions.id DESC LIMIT ?`,
-          ...values,
-        )
-        .map(rowToEntry);
+      if (!filterHostInJs) {
+        values.push(limit);
+      }
+      const sql = `SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ${where} ORDER BY actions.id DESC${filterHostInJs ? "" : " LIMIT ?"}`;
+      const entries = this.store.all<ActionRow>(sql, ...values).map((row) => rowToEntry(row, enc));
+      if (filterHostInJs && hostFilter !== null) {
+        const hostLower = hostFilter.toLowerCase();
+        return entries.filter((entry) => entry.detail.toLowerCase().includes(hostLower)).slice(0, limit);
+      }
+      return entries;
     }
 
     const hostLower = filter.host?.toLowerCase();

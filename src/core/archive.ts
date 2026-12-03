@@ -355,6 +355,7 @@ export class ConversationArchive {
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return;
+      let trimmed = false;
       store.together(() => {
         this.insertTurnInStore(store, kept);
         const overflow = store.all<{ id: number }>(
@@ -364,8 +365,12 @@ export class ConversationArchive {
         for (const row of overflow) {
           store.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
           store.run("DELETE FROM turns WHERE id = ?", row.id);
+          trimmed = true;
         }
       });
+      if (trimmed) {
+        store.settle();
+      }
       return;
     }
 
@@ -492,7 +497,7 @@ export class ConversationArchive {
         store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
         store.run("DELETE FROM turns WHERE id = ?", latest.id);
       });
-      store.settle();
+      store.vacuum();
       return {
         at: latest.at,
         said: this.decodeStoredText(latest.said, "turn:said"),
@@ -522,7 +527,7 @@ export class ConversationArchive {
           store.run("DELETE FROM turn_words");
           store.run("DELETE FROM turns");
         });
-        store.settle();
+        store.vacuum();
       }
       await rm(this.file, { force: true });
       if (this.encryptedStore) {

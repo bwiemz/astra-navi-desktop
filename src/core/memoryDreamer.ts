@@ -235,22 +235,35 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       provenanceClass: "agent_inferred",
     });
   } else if (deps.db && deps.db.isOpen && deps.db.hasTable("episodes")) {
-    episodeId = deps.db.run(
-      `INSERT INTO episodes (
-         at, kind, context_bucket, active_app, mode, summary, action_key,
-         provenance_class, valid_from, ingested_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      nowIso,
-      "dream_consolidation",
-      "idle:dreaming:memory_graph",
-      "memory_dreamer",
-      "away",
-      "Idle dreaming memory consolidation pass",
-      "memory_dreamer",
-      "agent_inferred",
-      nowIso,
-      nowIso,
-    );
+    const db = deps.db;
+    const enc = db.getEncryptedStore();
+    const plainSummary = "Idle dreaming memory consolidation pass";
+    episodeId = db.together(() => {
+      const id = db.run(
+        `INSERT INTO episodes (
+           at, kind, context_bucket, active_app, mode, summary, action_key,
+           provenance_class, valid_from, ingested_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        nowIso,
+        "dream_consolidation",
+        "idle:dreaming:memory_graph",
+        "memory_dreamer",
+        "away",
+        enc ? "" : plainSummary,
+        "memory_dreamer",
+        "agent_inferred",
+        nowIso,
+        nowIso,
+      );
+      if (enc) {
+        db.run(
+          "UPDATE episodes SET summary = ? WHERE id = ?",
+          enc.sealField(plainSummary, `ep:${id}:summary`),
+          id,
+        );
+      }
+      return id;
+    });
   }
 
   const skippedOutsideTaintedIds: string[] = [];

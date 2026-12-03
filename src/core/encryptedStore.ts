@@ -126,7 +126,15 @@ const SEALED_SQLITE_CHECKS: readonly { table: string; sql: string }[] = [
   },
   {
     table: "memory_facts",
-    sql: "SELECT 1 AS hit FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
+    sql: "SELECT 1 AS hit FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' OR quarantine_reason LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "memory_edges",
+    sql: "SELECT 1 AS hit FROM memory_edges WHERE source_entity LIKE 'enc:v1:%' OR relation LIKE 'enc:v1:%' OR target_entity LIKE 'enc:v1:%' OR namespace LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "owner_rules",
+    sql: "SELECT 1 AS hit FROM owner_rules WHERE text LIKE 'enc:v1:%' LIMIT 1",
   },
   {
     table: "episodes",
@@ -143,6 +151,10 @@ const SEALED_SQLITE_CHECKS: readonly { table: string; sql: string }[] = [
   {
     table: "screen_timeline",
     sql: "SELECT 1 AS hit FROM screen_timeline WHERE app LIKE 'enc:v1:%' OR title LIKE 'enc:v1:%' OR url LIKE 'enc:v1:%' OR path LIKE 'enc:v1:%' LIMIT 1",
+  },
+  {
+    table: "actions",
+    sql: "SELECT 1 AS hit FROM actions WHERE detail LIKE 'enc:v1:%' LIMIT 1",
   },
 ];
 
@@ -816,10 +828,17 @@ export class EncryptedStore {
       if (tables.has("memory_facts")) {
         const row = db
           .prepare(
-            "SELECT id, subject, field, value, text FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' LIMIT 1",
+            "SELECT id, subject, field, value, text, quarantine_reason FROM memory_facts WHERE text LIKE 'enc:v1:%' OR subject LIKE 'enc:v1:%' OR field LIKE 'enc:v1:%' OR value LIKE 'enc:v1:%' OR quarantine_reason LIKE 'enc:v1:%' LIMIT 1",
           )
           .get() as
-          | { id: string; subject: string; field: string; value: string; text: string }
+          | {
+              id: string;
+              subject: string;
+              field: string;
+              value: string;
+              text: string;
+              quarantine_reason: string | null;
+            }
           | undefined;
         if (row) {
           decrypting = true;
@@ -835,8 +854,56 @@ export class EncryptedStore {
           if (typeof row.value === "string" && this.isSealedField(row.value)) {
             this.unsealField(row.value, `fact:${row.id}:value`);
           }
+          if (typeof row.quarantine_reason === "string" && this.isSealedField(row.quarantine_reason)) {
+            this.unsealField(row.quarantine_reason, `fact:${row.id}:quarantine_reason`);
+          }
           decrypting = false;
           verifiedPrefixes.add("fact");
+        }
+      }
+
+      if (tables.has("memory_edges")) {
+        const row = db
+          .prepare(
+            "SELECT id, source_entity, relation, target_entity, namespace FROM memory_edges WHERE source_entity LIKE 'enc:v1:%' OR relation LIKE 'enc:v1:%' OR target_entity LIKE 'enc:v1:%' OR namespace LIKE 'enc:v1:%' LIMIT 1",
+          )
+          .get() as
+          | {
+              id: string;
+              source_entity: string;
+              relation: string;
+              target_entity: string;
+              namespace: string;
+            }
+          | undefined;
+        if (row) {
+          decrypting = true;
+          if (typeof row.source_entity === "string" && this.isSealedField(row.source_entity)) {
+            this.unsealField(row.source_entity, `edge:${row.id}:source`);
+          }
+          if (typeof row.relation === "string" && this.isSealedField(row.relation)) {
+            this.unsealField(row.relation, `edge:${row.id}:relation`);
+          }
+          if (typeof row.target_entity === "string" && this.isSealedField(row.target_entity)) {
+            this.unsealField(row.target_entity, `edge:${row.id}:target`);
+          }
+          if (typeof row.namespace === "string" && this.isSealedField(row.namespace)) {
+            this.unsealField(row.namespace, `edge:${row.id}:namespace`);
+          }
+          decrypting = false;
+          verifiedPrefixes.add("edge");
+        }
+      }
+
+      if (tables.has("owner_rules")) {
+        const row = db
+          .prepare("SELECT id, text FROM owner_rules WHERE text LIKE 'enc:v1:%' LIMIT 1")
+          .get() as { id: string; text: string } | undefined;
+        if (row && typeof row.text === "string" && this.isSealedField(row.text)) {
+          decrypting = true;
+          this.unsealField(row.text, `owner_rule:${row.id}:text`);
+          decrypting = false;
+          verifiedPrefixes.add("owner_rule");
         }
       }
 
@@ -947,6 +1014,18 @@ export class EncryptedStore {
           verifiedPrefixes.add("st");
         }
       }
+
+      if (tables.has("actions")) {
+        const row = db
+          .prepare("SELECT id, detail FROM actions WHERE detail LIKE 'enc:v1:%' LIMIT 1")
+          .get() as { id: number; detail: string } | undefined;
+        if (row && typeof row.detail === "string" && this.isSealedField(row.detail)) {
+          decrypting = true;
+          this.unsealField(row.detail, `action:${row.id}:detail`);
+          decrypting = false;
+          verifiedPrefixes.add("action");
+        }
+      }
     });
 
     if (!probe.ok && probe.symlinkRefused) {
@@ -971,6 +1050,9 @@ export class EncryptedStore {
         if (
           (prefix === "turn" && verifiedPrefixes.has("turn")) ||
           (prefix === "fact" && verifiedPrefixes.has("fact")) ||
+          (prefix === "edge" && verifiedPrefixes.has("edge")) ||
+          (prefix === "owner_rule" && verifiedPrefixes.has("owner_rule")) ||
+          (prefix === "action" && verifiedPrefixes.has("action")) ||
           (prefix === "conn" && verifiedPrefixes.has("conn")) ||
           (prefix === "st" && verifiedPrefixes.has("st")) ||
           (prefix === "ep" && verifiedPrefixes.has("ep_summary") && verifiedPrefixes.has("ep_ctx"))
@@ -1409,8 +1491,17 @@ export class EncryptedStore {
         field: string;
         value: string;
         text: string;
+        quarantineReason: string | null;
         active: boolean;
       }[];
+      edges: {
+        id: string;
+        sourceEntity: string;
+        relation: string;
+        targetEntity: string;
+        namespace: string;
+      }[];
+      ownerRules: { id: string; text: string }[];
       episodes: { id: number; at: string; activeApp: string; summary: string }[];
       episodeContexts: {
         episodeId: number;
@@ -1436,6 +1527,7 @@ export class EncryptedStore {
         url: string;
         path: string;
       }[];
+      actions: { id: number; detail: string }[];
     }
 
     const storeSnapshots: StoreRotationSnapshot[] = [];
@@ -1462,11 +1554,12 @@ export class EncryptedStore {
                 field: string;
                 value: string;
                 text: string;
+                quarantine_reason: string | null;
                 valid_until: string | null;
                 quarantined: number;
                 provenance_class: string;
               }>(
-                "SELECT id, subject, field, value, text, valid_until, quarantined, provenance_class FROM memory_facts",
+                "SELECT id, subject, field, value, text, quarantine_reason, valid_until, quarantined, provenance_class FROM memory_facts",
               )
               .map((row) => ({
                 id: row.id,
@@ -1474,10 +1567,45 @@ export class EncryptedStore {
                 field: row.field ? this.unsealIfSealed(row.field, `fact:${row.id}:field`) : "",
                 value: row.value ? this.unsealIfSealed(row.value, `fact:${row.id}:value`) : "",
                 text: this.unsealIfSealed(row.text, `fact:${row.id}:text`),
+                quarantineReason:
+                  row.quarantine_reason !== null
+                    ? row.quarantine_reason
+                      ? this.unsealIfSealed(row.quarantine_reason, `fact:${row.id}:quarantine_reason`)
+                      : ""
+                    : null,
                 active:
                   row.valid_until === null &&
                   row.quarantined === 0 &&
                   row.provenance_class !== "outside_tainted",
+              }))
+          : [];
+
+        const edges = store.hasTable("memory_edges")
+          ? store
+              .all<{
+                id: string;
+                source_entity: string;
+                relation: string;
+                target_entity: string;
+                namespace: string;
+              }>("SELECT id, source_entity, relation, target_entity, namespace FROM memory_edges")
+              .map((row) => ({
+                id: row.id,
+                sourceEntity: this.unsealIfSealed(row.source_entity, `edge:${row.id}:source`),
+                relation: this.unsealIfSealed(row.relation, `edge:${row.id}:relation`),
+                targetEntity: this.unsealIfSealed(row.target_entity, `edge:${row.id}:target`),
+                namespace: row.namespace
+                  ? this.unsealIfSealed(row.namespace, `edge:${row.id}:namespace`)
+                  : "",
+              }))
+          : [];
+
+        const ownerRules = store.hasTable("owner_rules")
+          ? store
+              .all<{ id: string; text: string }>("SELECT id, text FROM owner_rules")
+              .map((row) => ({
+                id: row.id,
+                text: this.unsealIfSealed(row.text, `owner_rule:${row.id}:text`),
               }))
           : [];
 
@@ -1564,14 +1692,26 @@ export class EncryptedStore {
               }))
           : [];
 
+        const actions = store.hasTable("actions")
+          ? store
+              .all<{ id: number; detail: string }>("SELECT id, detail FROM actions")
+              .map((row) => ({
+                id: row.id,
+                detail: this.unsealIfSealed(row.detail, `action:${row.id}:detail`),
+              }))
+          : [];
+
         storeSnapshots.push({
           store,
           turns,
           facts,
+          edges,
+          ownerRules,
           episodes,
           episodeContexts,
           connectorItems,
           screenTimeline,
+          actions,
         });
       }
 
@@ -1630,11 +1770,14 @@ export class EncryptedStore {
 
           for (const fact of snap.facts) {
             store.run(
-              "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ? WHERE id = ?",
+              "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
               fact.subject ? this.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
               fact.field ? this.sealField(fact.field, `fact:${fact.id}:field`) : "",
               fact.value ? this.sealField(fact.value, `fact:${fact.id}:value`) : "",
               this.sealField(fact.text, `fact:${fact.id}:text`),
+              fact.quarantineReason
+                ? this.sealField(fact.quarantineReason, `fact:${fact.id}:quarantine_reason`)
+                : fact.quarantineReason,
               fact.id,
             );
             if (hasMemoryWords) {
@@ -1656,6 +1799,25 @@ export class EncryptedStore {
             if (hasMemoryTrigrams) {
               store.run("DELETE FROM memory_trigrams WHERE id = ?", fact.id);
             }
+          }
+
+          for (const edge of snap.edges) {
+            store.run(
+              "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
+              this.sealField(edge.sourceEntity, `edge:${edge.id}:source`),
+              this.sealField(edge.relation, `edge:${edge.id}:relation`),
+              this.sealField(edge.targetEntity, `edge:${edge.id}:target`),
+              edge.namespace ? this.sealField(edge.namespace, `edge:${edge.id}:namespace`) : "",
+              edge.id,
+            );
+          }
+
+          for (const rule of snap.ownerRules) {
+            store.run(
+              "UPDATE owner_rules SET text = ? WHERE id = ?",
+              this.sealField(rule.text, `owner_rule:${rule.id}:text`),
+              rule.id,
+            );
           }
 
           for (const ctx of snap.episodeContexts) {
@@ -1748,8 +1910,16 @@ export class EncryptedStore {
               st.id,
             );
           }
+
+          for (const act of snap.actions) {
+            store.run(
+              "UPDATE actions SET detail = ? WHERE id = ?",
+              this.sealField(act.detail, `action:${act.id}:detail`),
+              act.id,
+            );
+          }
         });
-        store.settle();
+        store.vacuum();
       }
 
       for (const item of pending) {

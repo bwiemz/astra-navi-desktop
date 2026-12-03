@@ -785,6 +785,7 @@ export class EpisodicGraph {
       }
       this.store.run(`DELETE FROM episodes WHERE id = ?`, id);
     });
+    this.store.vacuum();
     return true;
   }
 }
