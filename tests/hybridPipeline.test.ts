@@ -1819,4 +1819,254 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
     expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I8");
   });
+
+  it("blocks localhost/IPv6, %20 userinfo, empty userinfo //@, and %2F/%3F/%23 userinfo boundary bypasses across HybridPipeline while allowing benign controls", async () => {
+    const dir = await makeTempDir();
+    const vaultRoot = join(dir, "vault");
+    await mkdir(vaultRoot, { recursive: true });
+
+    const bankVectors = [
+      ["v-space-u", "//user%20name:p%40ss@chase.com%2faccounts", "TOK_SPACE_U"],
+      ["v-empty-u", "//@chase.com%2faccounts", "TOK_EMPTY_U"],
+      ["v-slash-u", "//user%2Fname:p%40ss@chase.com%2faccounts", "TOK_SLASH_U"],
+      ["v-slash-pctat", "//user%2Fname:p%40ss%40chase.com%2faccounts", "TOK_SLASH_PCTAT"],
+      ["v-qmark-u", "//user%3Fname@chase.com%2faccounts", "TOK_QMARK_U"],
+      ["v-hash-u", "//user%23name@chase.com%2faccounts", "TOK_HASH_U"],
+      ["v-https-slash-u", "https://user%2Fname:p%40ss@chase.com%2faccounts", "TOK_HTTPS_SLASH_U"],
+    ] as const;
+
+    for (const [name, url, tok] of bankVectors) {
+      await writeFile(join(vaultRoot, `${name}.md`), `Visit ${url}\n${tok}\n`, "utf8");
+    }
+    await writeFile(
+      join(vaultRoot, "README.md"),
+      "# Public\n// TODO: fix\nSee //localhost/guide.md, //usr/bin/env, //user:p@ss@example.com:99999/docs, docs.astranavi.local\nTOK_BENIGN_I9\n",
+      "utf8",
+    );
+
+    const vaultRag = new VaultRagIndex({
+      approvedRoots: [vaultRoot],
+      exclusionPolicy: new ExclusionPolicy({ home: dir, workspace: vaultRoot }),
+    });
+    expect((await vaultRag.reindex()).filesIndexed).toBe(bankVectors.length + 1);
+
+    const offlineEmbedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only i9 fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-i9-hardening-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud safe answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const pipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: vaultRoot }),
+      vaultRag,
+      vaultRoots: [vaultRoot],
+      home: dir,
+    });
+
+    // 1. useVault, useScreen, useRecall, and req.items block all banking vectors with 0 cloud calls
+    for (const [name, , tok] of bankVectors) {
+      expect((await pipe.run({ taskId: name, query: tok, useVault: true })).usedCloud, name).toBe(false);
+    }
+    for (const [name, url] of bankVectors) {
+      const sUrlPipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ url, text: "account summary" }),
+        home: dir,
+      });
+      expect((await sUrlPipe.run({ taskId: `su-${name}`, query: "summarize", useScreen: true })).usedCloud, `su-${name}`).toBe(
+        false,
+      );
+
+      const sTxtPipe = new HybridPipeline({
+        localAdapter,
+        cloudAdapter,
+        dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+        readLocalScreen: async () => ({ text: `Visit ${url}` }),
+        home: dir,
+      });
+      expect((await sTxtPipe.run({ taskId: `st-${name}`, query: "summarize", useScreen: true })).usedCloud, `st-${name}`).toBe(
+        false,
+      );
+
+      expect(
+        (
+          await pipe.run({
+            taskId: `iu-${name}`,
+            query: "summarize",
+            items: [{ id: `u-${name}`, sourceKind: "document", urls: [url], text: "bank notes" }],
+          })
+        ).usedCloud,
+        `iu-${name}`,
+      ).toBe(false);
+
+      expect(
+        (
+          await pipe.run({
+            taskId: `it-${name}`,
+            query: "summarize",
+            items: [{ id: `t-${name}`, sourceKind: "document", text: `Visit ${url}` }],
+          })
+        ).usedCloud,
+        `it-${name}`,
+      ).toBe(false);
+    }
+
+    const db = new HerStore(join(dir, "recall-i9.db"));
+    const mem = new MemoryStore(join(dir, "recall-i9.json"), db);
+    await mem.load();
+    for (const [, url, tok] of bankVectors) {
+      await mem.save({
+        kind: "fact",
+        text: `${tok}_TAG note`,
+        tags: [`uri:${url}`],
+        provenanceClass: "owner_direct",
+      });
+    }
+    const recallPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(mem, offlineEmbedder, db),
+      home: dir,
+    });
+    for (const [name, , tok] of bankVectors) {
+      expect((await recallPipe.run({ taskId: `rt-${name}`, query: `${tok}_TAG`, useRecall: true })).usedCloud, `rt-${name}`).toBe(
+        false,
+      );
+    }
+    db.close();
+    expect(cloudCalls).toBe(0);
+
+    // 2. Custom ExclusionPolicy (localhost, [::1], https://custom-portal.internal/accounts/*)
+    const customExcl = new ExclusionPolicy({
+      home: dir,
+      workspace: dir,
+      urls: ["localhost", "[::1]", "https://custom-portal.internal/accounts/*"],
+    });
+    const customDb = new HerStore(join(dir, "custom-i9.db"));
+    const customMem = new MemoryStore(join(dir, "custom-i9.json"), customDb, { exclusionPolicy: customExcl });
+    await customMem.load();
+    await expect(
+      customMem.save({
+        kind: "fact",
+        text: "TOK_LH_LEAK admin secret",
+        tags: ["uri://user:p%40ss@localhost%2flogin"],
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      customMem.save({
+        kind: "fact",
+        text: "TOK_IPV6_LEAK v6 secret",
+        tags: ["uri://user:p%40ss@[::1]%2flogin"],
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      customMem.save({
+        kind: "fact",
+        text: "TOK_SPACE_PATH_LEAK portal secret",
+        tags: ["uri://user%20name:p%40ss@custom-portal.internal%2faccounts"],
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    // Retroactive suppression after saving before custom rules are added
+    const retroExcl = new ExclusionPolicy({ home: dir, workspace: dir });
+    const retroMem = new MemoryStore(join(dir, "retro-i9.json"), customDb, { exclusionPolicy: retroExcl });
+    await retroMem.load();
+    await retroMem.save({
+      kind: "fact",
+      text: "TOK_RETRO_LH admin secret",
+      tags: ["uri://user:p%40ss@localhost%2flogin"],
+      provenanceClass: "owner_direct",
+    });
+    await retroMem.save({
+      kind: "fact",
+      text: "TOK_RETRO_V6 v6 secret",
+      tags: ["uri://user:p%40ss@[::1]%2flogin"],
+      provenanceClass: "owner_direct",
+    });
+    await retroMem.save({
+      kind: "fact",
+      text: "TOK_RETRO_PORTAL portal secret",
+      tags: ["uri://user%20name:p%40ss@custom-portal.internal%2faccounts"],
+      provenanceClass: "owner_direct",
+    });
+    retroExcl.addRule({ urls: ["localhost", "[::1]", "https://custom-portal.internal/accounts/*"] });
+    const retroPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      recall: new Recall(retroMem, offlineEmbedder, customDb, { exclusionPolicy: retroExcl }),
+      home: dir,
+    });
+    for (const [q, secret] of [
+      ["TOK_RETRO_LH", "admin secret"],
+      ["TOK_RETRO_V6", "v6 secret"],
+      ["TOK_RETRO_PORTAL", "portal secret"],
+    ] as const) {
+      const res = await retroPipe.run({ taskId: q, query: q, useRecall: true });
+      expect(res.scrubbedBrief).not.toContain(secret);
+    }
+    customDb.close();
+
+    // 3. Benign controls including //localhost/README.md, //usr/bin/env, and // TODO: fix route cleanly to cloud
+    const callsBeforeBenign = cloudCalls;
+    const rBenign = await pipe.run({ taskId: "v-benign-i9", query: "TOK_BENIGN_I9", useVault: true });
+    expect(rBenign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(callsBeforeBenign + 1);
+    expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
+    expect(rBenign.scrubbedBrief).toContain("//localhost/guide.md");
+    expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I9");
+
+    const sBenignPipe = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      readLocalScreen: async () => ({ text: "Open //localhost/README.md and //usr/bin/env" }),
+      home: dir,
+    });
+    const rScreenBenign = await sBenignPipe.run({
+      taskId: "s-benign-i9",
+      query: "summarize",
+      useScreen: true,
+    });
+    expect(rScreenBenign.usedCloud).toBe(true);
+    expect(rScreenBenign.scrubbedBrief).toContain("//localhost/README.md");
+    expect(cloudCalls).toBe(callsBeforeBenign + 2);
+  });
 });

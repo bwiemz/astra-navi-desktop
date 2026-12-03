@@ -482,8 +482,32 @@ function cloneRule(rule: ExclusionRule): ExclusionRule {
   };
 }
 
+function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      let dec: string;
+      try {
+        dec = decodeURIComponent(seq);
+      } catch {
+        dec = seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+      return dec.replace(/\s/g, (ws) => encodeURIComponent(ws));
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 const PROTOCOL_RELATIVE_URL_RE =
-  /^\/\/(?:[^\s/?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#]|$)/i;
+  /^\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23)|$)/i;
 
 const WINDOWS_ENV_PATH_PREFIX_RE =
   /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]/i;
@@ -492,10 +516,14 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
   const decoded = safePercentDecode(t).trim();
+  const decodedNonWs = safePercentDecodeNonWs(t).trim();
   if (
     /^https?:\/\//i.test(t) ||
     PROTOCOL_RELATIVE_URL_RE.test(t) ||
-    (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded)))
+    (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded))) ||
+    (decodedNonWs !== t &&
+      decodedNonWs !== decoded &&
+      (/^https?:\/\//i.test(decodedNonWs) || PROTOCOL_RELATIVE_URL_RE.test(decodedNonWs)))
   ) {
     return "url";
   }
@@ -747,11 +775,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
       const TEXT_REF_PATTERNS: ReadonlyArray<{ re: RegExp; isUrl: boolean }> = [
         {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=https?:\/\/)|url:|uri:)(https?:\/\/[^\s"'`()<>[\]{},;]+)/gi,
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=https?:\/\/)|url:|uri:)(https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+))/gi,
           isUrl: true,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]+@)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\?#][^\s"'`()<>[\]{},;]*)?)/gi,
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
           isUrl: true,
         },
         {
@@ -892,7 +920,19 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
     const trimmed = rawTag.trim();
     if (!trimmed) continue;
     const decoded = safePercentDecode(trimmed);
-    const tagVariants = decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+    const decodedNonWs = safePercentDecodeNonWs(trimmed);
+    const tagVariants = [trimmed];
+    if (decodedNonWs !== trimmed) tagVariants.push(decodedNonWs);
+    if (decoded !== trimmed && decoded !== decodedNonWs) tagVariants.push(decoded);
+    const rawLower = trimmed.toLowerCase();
+    const rawUriPayload = rawLower.startsWith("uri:") ? trimmed.slice(4).trim() : "";
+    const rawWasUrl =
+      (rawLower.startsWith("uri:") && isFileOrUrlToken(rawUriPayload) === "url") ||
+      (!rawLower.startsWith("app:") &&
+        !rawLower.startsWith("path:") &&
+        !rawLower.startsWith("url:") &&
+        !rawLower.startsWith("uri:") &&
+        isFileOrUrlToken(trimmed) === "url");
     for (const tag of tagVariants) {
       const lower = tag.toLowerCase();
       if (lower.startsWith("app:")) continue;
@@ -904,12 +944,14 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       }
       if (lower.startsWith("uri:")) {
         const payload = tag.slice(4).trim();
-        if (/^https?:\/\//i.test(payload) || PROTOCOL_RELATIVE_URL_RE.test(payload)) {
+        const isUrlPayload = isFileOrUrlToken(payload) === "url";
+        if (isUrlPayload) {
           add(payload, true);
-        } else {
+          extractRefsFromText(payload);
+        } else if (!rawWasUrl) {
           addPathVariant(payload);
+          extractRefsFromText(payload);
         }
-        extractRefsFromText(payload);
         continue;
       }
       if (lower.startsWith("url:")) {
@@ -918,40 +960,51 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         extractRefsFromText(payload);
         continue;
       }
-      if (/^https?:\/\//i.test(tag) || PROTOCOL_RELATIVE_URL_RE.test(tag)) {
+      if (isFileOrUrlToken(tag) === "url") {
         add(tag, true);
-      } else if (FILE_URI_PREFIX_RE.test(tag)) {
-        addPathVariant(tag);
-      } else if (
-        WINDOWS_ENV_PATH_PREFIX_RE.test(tag) ||
-        tag.startsWith("/") ||
-        tag === "~" ||
-        tag.startsWith("~/") ||
-        tag.startsWith("~\\") ||
-        /^[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))/.test(tag)
-      ) {
-        addPathVariant(tag);
+        extractRefsFromText(tag);
+      } else if (!rawWasUrl) {
+        if (FILE_URI_PREFIX_RE.test(tag)) {
+          addPathVariant(tag);
+        } else if (
+          WINDOWS_ENV_PATH_PREFIX_RE.test(tag) ||
+          tag.startsWith("/") ||
+          tag === "~" ||
+          tag.startsWith("~/") ||
+          tag.startsWith("~\\") ||
+          /^[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))/.test(tag)
+        ) {
+          addPathVariant(tag);
+        }
+        extractRefsFromText(tag);
       }
-      extractRefsFromText(tag);
     }
   }
 
   const rawExcerpt = memory.sourceExcerpt?.trim();
   if (rawExcerpt) {
     const decodedExcerpt = safePercentDecode(rawExcerpt);
-    const excerptVariants =
-      decodedExcerpt !== rawExcerpt ? [rawExcerpt, decodedExcerpt] : [rawExcerpt];
+    const decodedExcerptNonWs = safePercentDecodeNonWs(rawExcerpt);
+    const excerptVariants = [rawExcerpt];
+    if (decodedExcerptNonWs !== rawExcerpt) excerptVariants.push(decodedExcerptNonWs);
+    if (decodedExcerpt !== rawExcerpt && decodedExcerpt !== decodedExcerptNonWs) {
+      excerptVariants.push(decodedExcerpt);
+    }
+    const rawExcerptWasUrl = isFileOrUrlToken(rawExcerpt) === "url";
     for (const excerpt of excerptVariants) {
-      if (/^https?:\/\//i.test(excerpt) || PROTOCOL_RELATIVE_URL_RE.test(excerpt)) {
+      if (isFileOrUrlToken(excerpt) === "url") {
         add(excerpt, true);
-      } else if (
-        FILE_URI_PREFIX_RE.test(excerpt) ||
-        WINDOWS_ENV_PATH_PREFIX_RE.test(excerpt) ||
-        /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
-      ) {
-        addPathVariant(excerpt);
+        extractRefsFromText(excerpt);
+      } else if (!rawExcerptWasUrl) {
+        if (
+          FILE_URI_PREFIX_RE.test(excerpt) ||
+          WINDOWS_ENV_PATH_PREFIX_RE.test(excerpt) ||
+          /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
+        ) {
+          addPathVariant(excerpt);
+        }
+        extractRefsFromText(excerpt);
       }
-      extractRefsFromText(excerpt);
     }
   }
 
@@ -1233,9 +1286,13 @@ export class ExclusionPolicy {
         const scheme = hasScheme ? parsed.protocol.toLowerCase() : "";
         const rawAuthority = parsed.host.toLowerCase();
         const afterSchemeInInput = (
-          hasScheme ? input.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") : input
-        ).split("/", 1)[0] ?? "";
-        const explicitPortMatch = /:(\d+)$/.exec(afterSchemeInInput.split("@").pop() ?? "");
+          hasScheme ? input.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") : input.replace(/^\/\/+/, "")
+        ).split(/[/?#]/, 1)[0] ?? "";
+        const authHostPortRaw = afterSchemeInInput.split("@").pop() ?? "";
+        const rawBracketHostMatch = /^(\[[^\]]+\])/.exec(authHostPortRaw.toLowerCase());
+        const rawBracketHost = rawBracketHostMatch?.[1] ?? "";
+        if (rawBracketHost) hostCandidates.add(rawBracketHost);
+        const explicitPortMatch = /:(\d+)$/.exec(authHostPortRaw);
         const explicitPort = parsed.port || explicitPortMatch?.[1] || "";
         const portSuffix = parsed.port ? `:${parsed.port}` : "";
         const explicitPortSuffix = explicitPort ? `:${explicitPort}` : "";
@@ -1243,12 +1300,14 @@ export class ExclusionPolicy {
           [
             hostLower ? `${hostLower}${portSuffix}` : "",
             decodedHost ? `${decodedHost}${portSuffix}` : "",
+            rawBracketHost ? `${rawBracketHost}${portSuffix}` : "",
             hostLower && explicitPortSuffix ? `${hostLower}${explicitPortSuffix}` : "",
             decodedHost && explicitPortSuffix ? `${decodedHost}${explicitPortSuffix}` : "",
+            rawBracketHost && explicitPortSuffix ? `${rawBracketHost}${explicitPortSuffix}` : "",
             rawAuthority,
           ].filter(Boolean),
         );
-        const hosts = new Set([hostLower, decodedHost].filter(Boolean));
+        const hosts = new Set([hostLower, decodedHost, rawBracketHost].filter(Boolean));
         const rawPath = parsed.pathname;
         const decodedPath = safePercentDecode(rawPath);
         const collapsedRaw = posix.normalize(
@@ -1303,57 +1362,85 @@ export class ExclusionPolicy {
           }
         }
       } catch {
-        const originAndPathLower =
-          fullLower.split(/[?#]/, 1)[0]?.replace(/\/+$/, "") ?? fullLower;
-        withPortCandidates.add(originAndPathLower);
-        const schemePrefix = hasScheme ? `${fullLower.split("://", 1)[0]}://` : "";
+        const hasSchemeNow = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
+        const schemePrefix = hasSchemeNow
+          ? `${(input.split("://", 1)[0] ?? "").toLowerCase()}://`
+          : "";
         const afterScheme = (
-          hasScheme
-            ? originAndPathLower.slice(schemePrefix.length)
-            : originAndPathLower.replace(/^\/\/+/, "")
+          hasSchemeNow
+            ? input.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+            : input.replace(/^\/\/+/, "")
         ).replace(/\\/g, "/");
-        const slashIdx = afterScheme.indexOf("/");
-        const rawAuth = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
-        const restPath = slashIdx >= 0 ? afterScheme.slice(slashIdx) : "";
-        if (!/\s/.test(rawAuth)) {
-          const atIdx = rawAuth.lastIndexOf("@");
-          const hostPort = atIdx >= 0 ? rawAuth.slice(atIdx + 1) : rawAuth;
-          const hostPortMatch = hostPort.startsWith("[")
-            ? /^(\[[^\]]+\])(?::(\d+)\.*)?$/.exec(hostPort)
-            : /^([^:]+?)(?::(\d+)\.*)?$/.exec(hostPort);
-          const cleanHost = (hostPortMatch?.[1] ?? hostPort).replace(/\.+$/, "");
-          const decodedCleanHost = safePercentDecode(cleanHost).toLowerCase().replace(/\.+$/, "");
-          const cleanPort = hostPortMatch?.[2] ?? "";
-          const cleanHosts = new Set([cleanHost, decodedCleanHost].filter(Boolean));
-          for (const h of cleanHosts) {
-            hostCandidates.add(h);
-          }
-          if (cleanHosts.size > 0) {
-            const decodedPath = safePercentDecode(restPath);
-            const collapsedRaw = posix.normalize(
-              (decodedPath || "/").replace(/\\/g, "/").replace(/\/{2,}/g, "/"),
-            );
-            const collapsedPath = collapsedRaw.startsWith("/") ? collapsedRaw : `/${collapsedRaw}`;
-            for (const pVar of [restPath, decodedPath, collapsedPath]) {
-              const pLower = pVar.toLowerCase();
-              const pClean = pLower.replace(/\/+$/, "") || "";
-              for (const h of cleanHosts) {
-                const normAuth = cleanPort ? `${h}:${cleanPort}` : h;
-                if (hasScheme) {
+        const delimIdx = afterScheme.search(/[/?#]/);
+        const rawAuthPart = delimIdx >= 0 ? afterScheme.slice(0, delimIdx) : afterScheme;
+        const rawTail = delimIdx >= 0 ? afterScheme.slice(delimIdx) : "";
+        if (!/\s/.test(rawAuthPart)) {
+          // Strip userinfo up to the last `@` (including `%40` / `%2540`) before percent-decoding
+          // host/path, preserving `%2F`/`%3F`/`%23`/`%5C` boundaries inside userinfo.
+          const authWithAt = rawAuthPart.replace(/%(?:25)*40/gi, "@");
+          const atIdx = authWithAt.lastIndexOf("@");
+          const hostSideRaw = atIdx >= 0 ? authWithAt.slice(atIdx + 1) : authWithAt;
+          const decodedHostSide = safePercentDecode(hostSideRaw).replace(/\\/g, "/");
+          const decodedTail = safePercentDecode(rawTail).replace(/\\/g, "/");
+          const hostDelimIdx = decodedHostSide.search(/[/?#]/);
+          const hostPortRaw = (
+            hostDelimIdx >= 0 ? decodedHostSide.slice(0, hostDelimIdx) : decodedHostSide
+          ).trim();
+          const extraTail = hostDelimIdx >= 0 ? decodedHostSide.slice(hostDelimIdx) : "";
+          const fullRawTail = `${extraTail}${rawTail}`;
+          const fullDecodedTail = `${extraTail}${decodedTail}`;
+          if (hostPortRaw && !/\s/.test(hostPortRaw)) {
+            const hostPortLower = hostPortRaw.toLowerCase();
+            const hostPortMatch = hostPortLower.startsWith("[")
+              ? /^(\[[^\]]+\])(?::(\d+)\.*)?$/.exec(hostPortLower)
+              : /^([^:]+?)(?::(\d+)\.*)?$/.exec(hostPortLower);
+            const cleanHost = (hostPortMatch?.[1] ?? hostPortLower).replace(/\.+$/, "");
+            const cleanPort = hostPortMatch?.[2] ?? "";
+            if (cleanHost && !/[\s/\\?#]/.test(cleanHost)) {
+              hostCandidates.add(cleanHost);
+              const splitTail = (t: string): [string, string] => {
+                const qIdx = t.search(/[?#]/);
+                return qIdx >= 0 ? [t.slice(0, qIdx), t.slice(qIdx)] : [t, ""];
+              };
+              const [rawPathOnly, rawQueryOnly] = splitTail(fullRawTail);
+              const [decPathOnly, decQueryOnly] = splitTail(fullDecodedTail);
+              const collapsedRaw = posix.normalize(
+                (decPathOnly || "/").replace(/\\/g, "/").replace(/\/{2,}/g, "/"),
+              );
+              const collapsedPath = collapsedRaw.startsWith("/")
+                ? collapsedRaw
+                : `/${collapsedRaw}`;
+
+              for (const [pVar, qVar] of [
+                [rawPathOnly, rawQueryOnly],
+                [decPathOnly, decQueryOnly],
+                [collapsedPath, decQueryOnly],
+              ] as const) {
+                const pLower = pVar.toLowerCase();
+                const pClean = pLower.replace(/\/+$/, "") || "";
+                const qLower = qVar.toLowerCase();
+                const normAuth = cleanPort ? `${cleanHost}:${cleanPort}` : cleanHost;
+                if (hasSchemeNow) {
                   withPortCandidates.add(`${schemePrefix}${normAuth}${pClean}`);
-                  withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}`);
+                  withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}${qLower}`);
                   if (cleanPort) {
-                    portlessCandidates.add(`${schemePrefix}${h}${pClean}`);
-                    portlessCandidates.add(`${schemePrefix}${h}${pLower}`);
+                    portlessCandidates.add(`${schemePrefix}${cleanHost}${pClean}`);
+                    portlessCandidates.add(`${schemePrefix}${cleanHost}${pLower}${qLower}`);
                   }
                 } else {
                   withPortCandidates.add(`${normAuth}${pClean}`);
+                  withPortCandidates.add(`${normAuth}${pLower}${qLower}`);
                   withPortCandidates.add(`https://${normAuth}${pClean}`);
                   withPortCandidates.add(`http://${normAuth}${pClean}`);
+                  withPortCandidates.add(`https://${normAuth}${pLower}${qLower}`);
+                  withPortCandidates.add(`http://${normAuth}${pLower}${qLower}`);
                   if (cleanPort) {
-                    portlessCandidates.add(`${h}${pClean}`);
-                    portlessCandidates.add(`https://${h}${pClean}`);
-                    portlessCandidates.add(`http://${h}${pClean}`);
+                    portlessCandidates.add(`${cleanHost}${pClean}`);
+                    portlessCandidates.add(`${cleanHost}${pLower}${qLower}`);
+                    portlessCandidates.add(`https://${cleanHost}${pClean}`);
+                    portlessCandidates.add(`http://${cleanHost}${pClean}`);
+                    portlessCandidates.add(`https://${cleanHost}${pLower}${qLower}`);
+                    portlessCandidates.add(`http://${cleanHost}${pLower}${qLower}`);
                   }
                 }
               }
@@ -1363,11 +1450,10 @@ export class ExclusionPolicy {
       }
     };
 
-    collectUrlForms(trimmed);
-    if (decodedTrimmed !== trimmed) {
-      withPortCandidates.add(decodedTrimmed.toLowerCase());
-      collectUrlForms(decodedTrimmed);
-    }
+    const normalizedInput = trimmed
+      .replace(/^([a-z][a-z0-9+.-]*)%(?:25)*3a(?:%(?:25)*(?:2f|5c)){2}/i, "$1://")
+      .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
+    collectUrlForms(normalizedInput);
 
     for (const hostLower of hostCandidates) {
       if (isBankingHostname(hostLower)) return true;
@@ -1377,12 +1463,24 @@ export class ExclusionPolicy {
       for (const pat of rule.urls) {
         const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
         if (!cleanPat.includes("://") && !cleanPat.includes("/")) {
-          // Domain-level rule e.g. `bank.example.com` or `*.bank.example.com`
+          // Domain-level rule e.g. `bank.example.com`, `*.bank.example.com`, or `[::1]`
+          let canonicalPat = cleanPat;
+          if (cleanPat.startsWith("[") && cleanPat.endsWith("]")) {
+            try {
+              canonicalPat = new URL(`https://${cleanPat}`).hostname.toLowerCase();
+            } catch {
+              // Keep literal bracketed pattern if WHATWG URL rejects it.
+            }
+          }
           for (const hostLower of hostCandidates) {
             if (cleanPat.startsWith("*.")) {
               const suffix = cleanPat.slice(1);
               if (hostLower === cleanPat.slice(2) || hostLower.endsWith(suffix)) return true;
-            } else if (hostLower === cleanPat || hostLower.endsWith(`.${cleanPat}`)) {
+            } else if (
+              hostLower === cleanPat ||
+              hostLower === canonicalPat ||
+              hostLower.endsWith(`.${cleanPat}`)
+            ) {
               return true;
             }
           }

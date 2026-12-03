@@ -137,8 +137,14 @@ export function isBankingHostname(rawHost: string): boolean {
   );
 }
 
+function normalizeLeadingEncodedUrlPrefix(raw: string): string {
+  return raw
+    .replace(/^([a-z][a-z0-9+.-]*)%(?:25)*3a(?:%(?:25)*(?:2f|5c)){2}/i, "$1://")
+    .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
+}
+
 function parseHostnameCandidate(candidate: string): string | null {
-  const trimmed = candidate.trim();
+  const trimmed = normalizeLeadingEncodedUrlPrefix(candidate.trim());
   if (!trimmed) return null;
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
   try {
@@ -146,34 +152,38 @@ function parseHostnameCandidate(candidate: string): string | null {
     const host = safePercentDecodeLocal(parsed.hostname).toLowerCase().replace(/\.+$/, "");
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
-    const withoutScheme = (hasScheme
-      ? trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-      : trimmed.replace(/^\/\/+/, "")
+    const afterScheme = (
+      hasScheme
+        ? trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+        : trimmed.replace(/^\/\/+/, "")
     ).replace(/\\/g, "/");
-    const authorityWithQuery = (withoutScheme.split("/", 1)[0] ?? "").split(/[?#]/, 1)[0] ?? "";
-    const authority = authorityWithQuery.split("@").pop() ?? "";
-    const host = authority.replace(/:\d+$/, "").toLowerCase().replace(/\.+$/, "");
-    const decodedHost = safePercentDecodeLocal(host).toLowerCase().replace(/\.+$/, "");
-    const finalHost = decodedHost || host;
-    return finalHost && !/[\s/\\?#]/.test(finalHost) ? finalHost : null;
+    const delimIdx = afterScheme.search(/[/?#]/);
+    const rawAuthPart = delimIdx >= 0 ? afterScheme.slice(0, delimIdx) : afterScheme;
+    if (/\s/.test(rawAuthPart)) return null;
+    // Strip userinfo up to the last `@` (including `%40` / `%2540`) before percent-decoding host/path,
+    // so `%2F`/`%3F`/`%23`/`%5C` inside userinfo cannot split authority prematurely.
+    const authWithAt = rawAuthPart.replace(/%(?:25)*40/gi, "@");
+    const atIdx = authWithAt.lastIndexOf("@");
+    const hostSideRaw = atIdx >= 0 ? authWithAt.slice(atIdx + 1) : authWithAt;
+    const decodedHostSide = safePercentDecodeLocal(hostSideRaw).replace(/\\/g, "/");
+    const hostDelimIdx = decodedHostSide.search(/[/?#]/);
+    const hostPort = (
+      hostDelimIdx >= 0 ? decodedHostSide.slice(0, hostDelimIdx) : decodedHostSide
+    ).trim();
+    if (!hostPort || /\s/.test(hostPort)) return null;
+    const hostPortMatch = hostPort.startsWith("[")
+      ? /^(\[[^\]]+\])(?::\d+\.*)?$/.exec(hostPort)
+      : /^([^:]+?)(?::\d+\.*)?$/.exec(hostPort);
+    const host = (hostPortMatch?.[1] ?? hostPort).toLowerCase().replace(/\.+$/, "");
+    return host && !/[\s/\\?#]/.test(host) ? host : null;
   }
 }
 
 export function extractHostnameFromUrlLike(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  const decoded = safePercentDecodeLocal(trimmed).trim();
-  if (decoded && decoded !== trimmed) {
-    const decodedHost = parseHostnameCandidate(decoded);
-    if (decodedHost) return decodedHost;
-  }
-  return parseHostnameCandidate(trimmed);
+  return parseHostnameCandidate(rawUrl);
 }
 
 export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
-  if (host !== null && isBankingHostname(host)) return true;
-  const trimmed = rawUrl.trim();
-  const rawHost = trimmed ? parseHostnameCandidate(trimmed) : null;
-  return rawHost !== null && isBankingHostname(rawHost);
+  return host !== null && isBankingHostname(host);
 }

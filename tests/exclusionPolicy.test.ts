@@ -10,7 +10,7 @@ import {
   extractMemoryPathRefs,
 } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
-import { isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
+import { extractHostnameFromUrlLike, isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
 import { Recall } from "../src/core/recall.ts";
 import { isSensitivePath } from "../src/core/riskRules.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
@@ -590,5 +590,181 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       extractMemoryPathRefs({ sourceExcerpt: `See ${bad}` });
     }
     expect(performance.now() - t0).toBeLessThan(1000);
+  });
+
+  it("handles localhost/IPv6 hosts, %20 userinfo with %2f paths, empty userinfo //@host, and raw %2F/%3F/%23/%5C userinfo boundaries without ReDoS", async () => {
+    const root = await makeTempDir("astra-excl-i9-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const defaultPolicy = new ExclusionPolicy({ home, workspace: home });
+    const customPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["localhost", "[::1]", "[::ffff:127.0.0.1]", "https://custom-portal.internal/accounts/*"],
+    });
+
+    // 1. Single-label localhost & bracketed IPv6 hosts
+    expect(extractHostnameFromUrlLike("//user:p%40ss@localhost%2flogin")).toBe("localhost");
+    expect(extractHostnameFromUrlLike("//user:p%40ss@[::1]%2flogin")).toBe("[::1]");
+    expect(extractHostnameFromUrlLike("https://[::1]:8443/login")).toBe("[::1]");
+    expect(["[::ffff:127.0.0.1]", "[::ffff:7f00:1]"]).toContain(
+      extractHostnameFromUrlLike("//[::ffff:127.0.0.1]/login"),
+    );
+
+    for (const url of [
+      "//user:p%40ss@localhost%2flogin",
+      "//localhost/login",
+      "//user:p%40ss@[::1]%2flogin",
+      "//[::1]",
+      "//[::ffff:127.0.0.1]/login",
+      "https://[::1]:8443/login",
+    ]) {
+      expect(customPolicy.isExcluded({ url }), url).toBe(true);
+      expect(customPolicy.isMemoryExcluded({ sourceUri: url }), `src:${url}`).toBe(true);
+      expect(customPolicy.isMemoryExcluded({ tags: [`uri:${url}`] }), `tag:${url}`).toBe(true);
+      expect(customPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${url}` }), `exc:${url}`).toBe(true);
+      const refs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${url}`, tags: [`uri:${url}`] });
+      expect(refs.some((r) => r.isUrlField), `refs:${url}`).toBe(true);
+    }
+
+    // Benign //localhost/README.md remains unblocked when localhost is not excluded
+    expect(defaultPolicy.isExcluded({ url: "//localhost/README.md" })).toBe(false);
+    expect(defaultPolicy.isMemoryExcluded({ sourceUri: "//localhost/README.md" })).toBe(false);
+    expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: "Visit //localhost/README.md" })).toBe(false);
+
+    // 2. Percent-encoded whitespace (%20) in userinfo + %2f path preservation
+    expect(isBankingUrl("//user%20name:p%40ss@chase.com%2faccounts")).toBe(true);
+    expect(isBankingUrl("//user%20name:p%40ss@ch%61se.com%2faccounts")).toBe(true);
+    expect(defaultPolicy.isExcluded({ url: "//user%20name:p%40ss@chase.com%2faccounts" })).toBe(true);
+    expect(defaultPolicy.isMemoryExcluded({ sourceUri: "//user%20name:p%40ss@chase.com%2faccounts" })).toBe(true);
+    expect(
+      defaultPolicy.isMemoryExcluded({ tags: ["uri://user%20name:p%40ss@ch%61se.com%2faccounts"] }),
+    ).toBe(true);
+
+    const spaceCustom = "//user%20name:p%40ss@custom-portal.internal%2faccounts";
+    expect(customPolicy.isExcluded({ url: spaceCustom })).toBe(true);
+    expect(customPolicy.isMemoryExcluded({ sourceUri: spaceCustom })).toBe(true);
+    expect(customPolicy.isMemoryExcluded({ tags: [`uri:${spaceCustom}`] })).toBe(true);
+    expect(customPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${spaceCustom}` })).toBe(true);
+    const spaceRefs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${spaceCustom}` });
+    expect(spaceRefs.some((r) => r.isUrlField && r.ref === spaceCustom)).toBe(true);
+    // Non-matching path under same custom host stays unblocked by /accounts/*
+    expect(
+      customPolicy.isMemoryExcluded({ sourceUri: "//user%20name:p%40ss@custom-portal.internal%2fpublic" }),
+    ).toBe(false);
+
+    // 3. Empty userinfo //@host
+    for (const emptyUserUrl of ["//@chase.com%2faccounts", "//@chase.com/accounts"]) {
+      expect(isBankingUrl(emptyUserUrl), emptyUserUrl).toBe(true);
+      expect(defaultPolicy.isExcluded({ url: emptyUserUrl }), emptyUserUrl).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: emptyUserUrl }), `src:${emptyUserUrl}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ tags: [`uri:${emptyUserUrl}`] }), `tag:${emptyUserUrl}`).toBe(
+        true,
+      );
+      const emptyRefs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${emptyUserUrl}` });
+      expect(emptyRefs.some((r) => r.isUrlField && r.ref === emptyUserUrl), `refs:${emptyUserUrl}`).toBe(
+        true,
+      );
+    }
+
+    // 4. Raw %2F / %3F / %23 / %5C inside userinfo preserved before authority/host extraction
+    for (const slashUserUrl of [
+      "//user%2Fname:p%40ss@chase.com%2faccounts",
+      "//user%2Fname:p%40ss%40chase.com%2faccounts",
+      "//user%3Fname@chase.com%2faccounts",
+      "//user%23name@chase.com%2faccounts",
+      "//user%5Cname@chase.com%2faccounts",
+      "https://user%2Fname:p%40ss@chase.com%2faccounts",
+    ]) {
+      expect(extractHostnameFromUrlLike(slashUserUrl), `host:${slashUserUrl}`).toBe("chase.com");
+      expect(isBankingUrl(slashUserUrl), `bank:${slashUserUrl}`).toBe(true);
+      expect(defaultPolicy.isExcluded({ url: slashUserUrl }), `excl:${slashUserUrl}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: slashUserUrl }), `src:${slashUserUrl}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ tags: [`uri:${slashUserUrl}`] }), `tag:${slashUserUrl}`).toBe(
+        true,
+      );
+    }
+    // Userinfo containing a banking domain before @ must not produce a false-positive on benign host
+    expect(extractHostnameFromUrlLike("//chase.com%2fname@example.com/public")).toBe("example.com");
+    expect(isBankingUrl("//chase.com%2fname@example.com/public")).toBe(false);
+    expect(defaultPolicy.isExcluded({ url: "//chase.com%2fname@example.com/public" })).toBe(false);
+
+    // 5. Benign POSIX/comment/malformed negative controls
+    for (const benign of [
+      "// TODO: fix",
+      "/var/www/README.md",
+      "//usr/bin/env",
+      "//localhost-dev/login",
+      "//user:p@ss@example.com:99999/docs",
+      "//example.com:99999/docs",
+      "docs.astranavi.local",
+      "",
+      "%ZZ",
+      "//%ZZ/foo",
+      "%E0%A4%A",
+    ]) {
+      expect(isBankingUrl(benign), `benignBank:${benign}`).toBe(false);
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: benign }), `benignSrc:${benign}`).toBe(false);
+      if (benign) {
+        expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `See ${benign}` }), `benignExc:${benign}`).toBe(
+          false,
+        );
+      }
+    }
+    expect(
+      extractMemoryPathRefs({ sourceExcerpt: "Run //usr/bin/env and // TODO: fix and /var/www/README.md" }).filter(
+        (r) => r.isUrlField,
+      ),
+    ).toEqual([]);
+
+    // 6. MemoryStore.save rejection + retroactive Recall suppression
+    const mem = new MemoryStore(join(root, "i9-mem.json"), undefined, { exclusionPolicy: customPolicy });
+    await mem.load();
+    await expect(
+      mem.save({
+        kind: "fact",
+        text: "Localhost secret",
+        tags: ["uri://user:p%40ss@localhost%2flogin"],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      mem.save({
+        kind: "fact",
+        text: "Portal secret",
+        tags: [`uri:${spaceCustom}`],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    // Retroactive suppression after saving before rule existed
+    const retroPolicy = new ExclusionPolicy({ home, workspace: home });
+    const retroMem = new MemoryStore(join(root, "i9-retro.json"), undefined, { exclusionPolicy: retroPolicy });
+    await retroMem.load();
+    await retroMem.save({
+      kind: "fact",
+      text: "RETRO_IPV6 secret",
+      tags: ["uri://user:p%40ss@[::1]%2flogin"],
+    });
+    await retroMem.save({
+      kind: "fact",
+      text: "RETRO_SPACE_PORTAL secret",
+      tags: [`uri:${spaceCustom}`],
+    });
+    retroPolicy.addRule({ urls: ["[::1]", "https://custom-portal.internal/accounts/*"] });
+    const retroRecall = new Recall(retroMem, dummyEmbedder, undefined, { exclusionPolicy: retroPolicy });
+    expect((await retroRecall.unifiedSearch("RETRO_IPV6")).memories).toEqual([]);
+    expect((await retroRecall.unifiedSearch("RETRO_SPACE_PORTAL")).memories).toEqual([]);
+
+    // 7. ReDoS linear timing check with *@ up to n=20000
+    const redosStart = performance.now();
+    for (const bad of [
+      `//${"a".repeat(20000)}`,
+      `//${"a@".repeat(20000)}!`,
+      `//${"a.b@".repeat(20000)}b`,
+      `//${"@".repeat(20000)}!`,
+    ]) {
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: bad })).toBe(false);
+      expect(extractMemoryPathRefs({ sourceExcerpt: `Visit ${bad}` }).filter((r) => r.isUrlField)).toEqual([]);
+    }
+    expect(performance.now() - redosStart).toBeLessThan(1500);
   });
 });

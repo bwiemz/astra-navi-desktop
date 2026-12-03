@@ -9,6 +9,7 @@ import {
 } from "../src/core/dataRoutingPolicy.ts";
 import { HybridPipeline } from "../src/core/hybridPipeline.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import { extractHostnameFromUrlLike, isBankingUrl } from "../src/core/privacyDefaults.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 
 const tempDirs: string[] = [];
@@ -503,5 +504,50 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
         targetLocality: "remote-internet",
       }).allowed,
     ).toBe(true);
+  });
+
+  it("extracts hostnames accurately across userinfo %2F/%3F/%23/%5C, %20, empty userinfo //@, and IPv6 [::1] without false positives", () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+
+    for (const bankUrl of [
+      "//user%20name:p%40ss@chase.com%2faccounts",
+      "//user%20name:p%40ss@ch%61se.com%2faccounts",
+      "//@chase.com%2faccounts",
+      "//@chase.com/accounts",
+      "//user%2Fname:p%40ss@chase.com%2faccounts",
+      "//user%2Fname:p%40ss%40chase.com%2faccounts",
+      "//user%3Fname@chase.com%2faccounts",
+      "//user%23name@chase.com%2faccounts",
+      "//user%5Cname@chase.com%2faccounts",
+      "https://user%2Fname:p%40ss@chase.com%2faccounts",
+    ]) {
+      expect(extractHostnameFromUrlLike(bankUrl), bankUrl).toBe("chase.com");
+      expect(isBankingUrl(bankUrl), bankUrl).toBe(true);
+      const decision = policy.evaluate({ urls: [bankUrl], targetLocality: "remote-internet" });
+      expect(decision.allowed, bankUrl).toBe(false);
+      expect(decision.matchedRuleId, bankUrl).toBe("default-banking-sites");
+    }
+
+    expect(extractHostnameFromUrlLike("//user:p%40ss@[::1]%2flogin")).toBe("[::1]");
+    expect(extractHostnameFromUrlLike("https://[::1]:8443/login")).toBe("[::1]");
+    expect(extractHostnameFromUrlLike("//user:p%40ss@localhost%2flogin")).toBe("localhost");
+    expect(extractHostnameFromUrlLike("//chase.com%2fname@example.com/public")).toBe("example.com");
+
+    for (const benignUrl of [
+      "//localhost/README.md",
+      "//usr/bin/env",
+      "// TODO: fix",
+      "//user:p@ss@example.com:99999/docs",
+      "//chase.com%2fname@example.com/public",
+      "https://[::1]:8443/login",
+      "%ZZ",
+      "//%ZZ/foo",
+    ]) {
+      expect(isBankingUrl(benignUrl), `benign:${benignUrl}`).toBe(false);
+      expect(
+        policy.evaluate({ urls: [benignUrl], targetLocality: "remote-internet" }).allowed,
+        `allowed:${benignUrl}`,
+      ).toBe(true);
+    }
   });
 });
