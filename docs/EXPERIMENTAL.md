@@ -1,6 +1,6 @@
 # Astra Navi Desktop — Historical Experimental Promotion Ledger (Waves 1–3)
 
-> **Status (2026-12-02 — Promoted to `main`):** The Waves 1–3 and Phases 0–4 experimental work documented below has been merged into `main` (`b114d37`), followed by the complete R1–R8 universal runtime upgrade (`9f2e35d`). This file is retained as an archival engineering ledger of the experimental promotion waves and shootouts. For the current architecture, capabilities, and release notes, see [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [docs/ARCHITECTURE_UPGRADE_PLAN.md](ARCHITECTURE_UPGRADE_PLAN.md).
+> **Status (2026-12-03 — Archival Ledger; M1 Complete, M2–M5 Planned):** The Waves 1–3 and Phases 0–4 experimental work documented below was merged into `main` (`b114d37`) alongside R1–R8 modules (`9f2e35d`). Wave 2 extensions (`VaultRagIndex` chat integration, `PeerStateSyncEngine`, and `plugins/*`) remain disabled / `Preview only · not wired to chat` in `workbench.html` during M1 pending M2–M5 hardening and wiring; see [docs/CLAIMS.md](CLAIMS.md), [README.md](../README.md), [CHANGELOG.md](../CHANGELOG.md), and [docs/ARCHITECTURE_UPGRADE_PLAN.md](ARCHITECTURE_UPGRADE_PLAN.md).
 
 ---
 

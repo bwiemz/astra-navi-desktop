@@ -3,9 +3,11 @@ info:
   title: Astra Navi Local Developer API
   version: "1.0.0"
   description: >
-    Authenticated loopback-only REST and Server-Sent Events (SSE) API exposed by
-    AstraDaemon / LocalApiServer for third-party builders, workflow triggers,
-    owned memory queries, and ecosystem telemetry.
+    Authenticated loopback-only REST and Server-Sent Events (SSE) API specification for
+    AstraDaemon / LocalApiServer for third-party builders, owned memory queries, and
+    ecosystem telemetry. Planned (M3): LocalApiServer is disabled/unwired in M1 and will
+    be strictly read-only in M3 (mutating POST /v1/tasks and POST /v1/workflows/{id}/run
+    are deprecated and scheduled for removal in M3 per SECURITY.md).
 servers:
   - url: http://127.0.0.1:47900
     description: Local loopback Astra API server
@@ -144,7 +146,11 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
-      summary: Enqueue a new background agent task
+      deprecated: true
+      summary: "[Deprecated — Scheduled for Removal in M3] Enqueue a new background agent task"
+      description: >
+        Deprecated in M1 and scheduled for removal in M3 so LocalApiServer remains strictly
+        read-only per SECURITY.md.
       operationId: createTask
       requestBody:
         required: true
@@ -198,7 +204,11 @@ paths:
           $ref: "#/components/responses/Unauthorized"
   /v1/workflows/{id}/run:
     post:
-      summary: Execute a deterministic workflow by ID
+      deprecated: true
+      summary: "[Deprecated — Scheduled for Removal in M3] Execute a deterministic workflow by ID"
+      description: >
+        Deprecated in M1 and scheduled for removal in M3 so LocalApiServer remains strictly
+        read-only per SECURITY.md.
       operationId: runWorkflow
       parameters:
         - name: id

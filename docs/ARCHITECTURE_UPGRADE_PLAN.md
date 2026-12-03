@@ -1,6 +1,6 @@
 # Astra Navi (`astra-navi-desktop`) — Architectural Upgrade Plan (Pillars R1–R8)
 
-**Status:** Implemented & Verified (Milestones M1–M7 Complete; Live Linux, Windows 11, macOS Tahoe 26.3 & Android Validation Passed)  
+**Status:** Target R1–R8 Blueprint — Milestone M1 (Live Security, Privacy, Routing Fixes, Electron Baseline, Test Isolation & Docs Truth Pass) Complete; Milestones M2–M5 Hardening & Wiring Planned (see [`docs/CLAIMS.md`](CLAIMS.md))  
 **Base Platform:** `astra-navi-desktop` v1.0.0-rc.1 (`main`, R1–R8 universal runtime + Phases 0–4 baseline)  
 **Primary Runtime Target:** Node 24+ TypeScript (`erasableSyntaxOnly`), Electron 45+ thin desktop shell, Linux (X11 & Wayland), Windows 11, macOS, Android (`phone-app/`), iOS (`ios-app/`)
 
@@ -82,51 +82,51 @@ Astra Navi has evolved from an Electron-coupled single-node assistant into a **l
 | Local-vs-cloud data routing & hybrid GPU pipeline | `src/core/dataRoutingPolicy.ts` (`~/finance/**` canonical symlink-safe `local-only` lock enforced pre-prompt and pre-dispatch), `src/core/hybridPipeline.ts` (local GPU screen/Vault/Recall sort + PII/secret scrub -> cloud brief) | `tests/dataRoutingPolicy.test.ts`, `tests/hybridPipeline.test.ts` |
 | Offline reduced mode | `src/core/offlineCoordinator.ts` (local fallback, `allowLexicalFallback` RAG, web/remote-MCP short-circuit, `0o600` deferred outbox + reconnect replay) | `tests/offlineCoordinator.test.ts` |
 
-### R2. Memory You Own (`M2`)
-- **At-Rest Encryption (`src/core/encryptedStore.ts`):** AES-256-GCM envelope encrypting `HerStore` payloads, `MemoryStore`, `ConversationArchive`, and profile backups using OS keyring (`safeStorage` / `resolveLocalSecretBackend`) or user-derived Argon2id/scrypt passphrase keys.
-- **Multi-Source Connectors (`src/core/memoryConnectors/`):** Incremental indexers for local files (`VaultRagIndex`), email (`IMAP`/Maildir), chat logs, browser history, calendars (`Agenda`), meeting transcripts, and an opt-in screen timeline (`screenTimeline.ts` disabled by default).
-- **Unified Exclusions (`src/core/exclusionPolicy.ts`):** Declarative per-app, per-URL/domain, and per-folder glob exclusions evaluated **before** ingestion AND **during** retrieval across `NoticeWatch`, `Watch`, connectors, `VaultRagIndex`, and `Recall`.
+### R2. Memory You Own (`M2` / `M5`)
+- **[Planned — M2] At-Rest Encryption (`src/core/encryptedStore.ts`):** AES-256-GCM envelope encrypting `HerStore` payloads, `MemoryStore`, `ConversationArchive`, and `.anprof` profile backups using OS keyring (`safeStorage`) or user-derived Argon2id/scrypt passphrase keys (M1 stores local state with `0o600` POSIX permissions).
+- **[Planned — M5] Multi-Source Connectors (`src/core/memoryConnectors/`):** Incremental indexers for local files (`VaultRagIndex`), email (`IMAP`/Maildir), chat logs, browser history, calendars (`Agenda`), meeting transcripts, and a strictly RAM-only screen timeline (`screenTimeline.ts` disabled and unwired in M1).
+- **Unified Exclusions (`src/core/exclusionPolicy.ts`):** Declarative per-app, per-URL/domain, and per-folder glob exclusions evaluated **before** ingestion AND **during** retrieval across `NoticeWatch`, `Watch`, `MemoryStore`, `Recall`, and `DataRoutingPolicy` in M1 (`VaultRagIndex` chat wiring, connectors, `McpServer`, and `LocalApiServer` scheduled in M3/M5).
 - **Inspect/Edit Provenance & Contextual Episodes (`src/core/episodic.ts`, `src/core/memory.ts`):** Rich `EpisodicGraph` linking active files/windows, calendar events, participants, and transcripts (`"the PDF I had open Tuesday during the call with Dave"`), with user inspect/edit/delete operations preserving immutable `provenanceClass` and lineage.
-- **E2E Encrypted Sync (`src/core/sync/memorySyncBridge.ts`, `src/core/peerSync.ts`):** User-held X25519 + HKDF keys encrypting CRDT deltas across user devices (`HerStore`/`MemoryStore` <-> `PeerStateSyncEngine`).
+- **[Planned — M5] E2E Encrypted Sync (`src/core/sync/memorySyncBridge.ts`, `src/core/peerSync.ts`):** User-held X25519 + HKDF keys encrypting CRDT deltas across user devices (`HerStore`/`MemoryStore` <-> `PeerStateSyncEngine`).
 - **Open-Format Export/Import (`src/core/memoryExport.ts`):** Lossless round-trip export/import using `astra.memory.v1` JSON-LD + Markdown/YAML bundles.
 
-### R3. Seeing and Acting (`M4`)
+### R3. Seeing and Acting (`M1` Semantic Bridge + `M4` Workspace & Queue)
 - **Strict 4-Tier UI Routing (`src/core/semanticBridge.ts`):** `SemanticResolver.resolveTarget()` enforces priority order:
   1. `os_api` (MPRIS, PipeWire/wpctl, loginctl, KWin/X11/Hyprland/Sway/Win32/JXA window APIs)
   2. `connector_mcp` (MCP servers, Browser DOM bridge, LSP/IDE connectors)
   3. `accessibility` (Linux AT-SPI2 via `hands.py`, Windows UIA, macOS AXUIElement)
   4. `screenshot` (last resort via `Sight` + `LlamaVisionSidecar` / `HybridVisualGrounder`)
-- **Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`):** Launches agent GUI actions inside an isolated virtual display/sandbox (`kwin_wayland --virtual` / `Xwayland` / `Xvfb` / `bwrap` on Linux; secondary desktop on Windows via `winSandbox.ts`; offscreen `NSWindow` / Spaces / headless virtual user session + `sandbox-exec` Seatbelt profile fallback on macOS `darwin`), supporting live watch stream, user takeover, and handback without competing for the user's cursor.
-- **Concurrent Background Agents (`src/core/agentQueue.ts`, `src/core/missions.ts`, `src/renderer/src/mission-control/`):** Priority task queue, concurrency limits, pause/resume/cancel lifecycle, and Workbench dashboard monitoring.
+- **[Planned — M4] Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`):** Launches agent GUI actions inside an isolated virtual display/sandbox (`kwin_wayland --virtual` / `Xwayland` / `Xvfb` / `bwrap` on Linux; secondary desktop on Windows via `winSandbox.ts`; offscreen `NSWindow` / Spaces / headless virtual user session + `sandbox-exec` Seatbelt profile fallback on macOS `darwin`), supporting live watch stream, user takeover, and handback (daemon/chat wiring planned in M4).
+- **[Planned — M4] Concurrent Background Agents (`src/core/agentQueue.ts`, `src/core/missions.ts`, `src/renderer/src/mission-control/`):** Priority task queue, concurrency limits, pause/resume/cancel lifecycle, and Workbench dashboard monitoring (`AgentQueueManager` real execution planned in M4).
 
-### R4. Learn Once, Then Run as a Script (`M4`)
+### R4. Learn Once, Then Run as a Script (`M1` Primitives + `M4` Hardening)
 - **Workflow Recording (`src/core/workflowRecorder.ts`):** Captures successful agent runs or user demonstrations into structured `WorkflowSpec` (`CompiledSkill` v2) records with exact control/DOM/API selectors, parameterized inputs, and pre-step expected-state `preChecks`.
-- **Zero-AI Deterministic Replay & Bounded Repair (`src/core/workflowRunner.ts`):** Executes steps at script speed with **`llmCalls === 0`** whenever all `preChecks` and post-step assertions hold; invokes a bounded repair model call **only** on assertion failure to patch the broken selector/step.
+- **Zero-AI Deterministic Replay & Bounded Repair (`src/core/workflowRunner.ts`):** Executes steps at script speed with **`llmCalls === 0`** whenever all `preChecks` and post-step assertions hold; invokes a bounded repair model call **only** on assertion failure. **[Planned — M4]:** Per-step approval before `preCheck` probes (`~/.ssh`), ReDoS-safe `expectedOutputPattern`, forced `proposed` import status, and `dryRunShellPipeline` `isolatedOnly: true` default.
 - **Versioning, Diffing & Sharing (`src/core/textDiff.ts`, `src/core/skillCompiler.ts`):** Immutable `revisions[]`, structural + line diffing (`diffWorkflows()`), and Ed25519-signed `.astraworkflow.json` export/import.
 
-### R5. Your Devices Act as One Computer (`M5`)
+### R5. Your Devices Act as One Computer (`M1` Station/CrossDevice + `M5` Continuity)
 - **Cross-Device Command Dispatch (`src/core/crossDevice.ts`, `src/core/station.ts`):** Typed `/api/command` RPC over pinned LAN/Tailscale Station allowing phone/tablet to trigger desktop actions (e.g., export and send a render) gated by `PolicyContext`.
 - **Phone Camera Borrow (`src/core/phoneTools.ts`, `phone-app/`, `ios-app/`):** `/api/camera/*` + `borrow_phone_camera` tool requesting a scoped, user-confirmed document scan or 2FA QR frame from the companion device.
-- **Sleep / Walk-Away Handoff (`src/core/continuity.ts`, `src/core/federation.ts`):** Hooks OS `powerMonitor` suspend/lock/idle signals to checkpoint active session/queue state and transfer execution to an always-on home server node.
+- **[Planned — M5] Sleep / Walk-Away Handoff (`src/core/continuity.ts`, `src/core/federation.ts`):** Core ticket contracts tested in M1; daemon OS `powerMonitor` suspend/lock/idle hooks to checkpoint active session/queue state to a home server node are planned in M5.
 - **Cross-Device Action Approval (`src/core/missionApproval.ts`):** Cryptographic `CrossDeviceApprovalToken` bound to `actionDigest`, `deviceId`, TTL, and attestation type (`biometric` / `watch_tap` / `pin`).
 
-### R6. Trust and Safety (`M3`)
-- **Task-Scoped, Time-Limited Permissions (`src/core/capabilityGrants.ts`, `src/core/permissions.ts`):** `CapabilityGrant` enforces TTL expiry, path globs, tool/MCP allowlists, and max invocation counts.
+### R6. Trust and Safety (`M1`)
+- **Task-Scoped, Time-Limited Permissions (`src/core/capabilityGrants.ts`, `src/core/permissions.ts`):** `CapabilityGrant` enforces TTL expiry (`MAX_GRANT_TTL_MS`), path globs, tool allowlists (rejecting `"*"`), authenticated client `principal` binding, startup write blocks, and max invocation counts (`MAX_GRANT_INVOCATIONS`).
 - **Dual-LLM Prompt-Injection Defense (`src/core/quarantinedReader.ts`):** `QuarantinedReader.extract()` runs untrusted web, email, OCR, and external MCP text in an isolated model call with `tools: []` and strict JSON schema validation, returning untrusted-provenance data that cannot directly invoke sensitive tools.
-- **Pre-Change Snapshots & One-Click Undo (`src/core/snapshotUndo.ts`):** Takes Btrfs/Snapper (Linux), APFS (macOS), VSS (Windows), or atomic file-backup-journal snapshots prior to mutating operations and exposes one-click `undo(snapshotId)`.
+- **Pre-Change Snapshots & One-Click Undo (`src/core/snapshotUndo.ts`):** Takes targeted-path-only Btrfs/Snapper (Linux), APFS (`cp -c`), Windows VSS (Windows), or atomic file-backup-journal snapshots prior to mutating operations (warning undo unavailable when targets cannot be determined ahead of time), hash-checks live targets before restoring, captures pre-undo snapshots, and exposes one-click `undo(snapshotId)`.
 - **Irreversible Action Previews (`src/core/permissions.ts`, `src/core/riskRules.ts`):** `ActionPreview` displays recipients, target paths, blast radius, and reversibility before sending, paying, deleting, or posting.
-- **Full Audit Log & Dry-Run Mode (`src/core/costAudit.ts`, `src/core/actionLog.ts`, `src/core/dryRun.ts`):** Records seen content hashes, target provider/model, disclosed data classes, and USD cost; global `dryRunMode` intercepts side effects via `CausalDryRunner`.
+- **Full Audit Log & Dry-Run Mode (`src/core/costAudit.ts`, `src/core/actionLog.ts`, `src/core/dryRun.ts`):** Records seen content hashes, target provider/model, disclosed data kinds (`disclosedDataKinds`), and USD cost; global `dryRunMode` intercepts side effects via `CausalDryRunner`.
 
-### R7. How You Interact With It (`M1` CLI + `M5` Voice/UX)
+### R7. How You Interact With It (`M1`)
 - **Point-and-Talk Spatial Binding (`src/core/spatialBinding.ts`):** Captures cursor coordinates + active window + AT-SPI/UIA element-at-point while speaking (`"this, but as a table"`).
 - **Interruptible Voice & First-Class CLI (`src/cli/index.ts`, `src/core/voice/`, `src/main/voiceControl.ts`):** Barge-in mid-sentence (`BargeInController` + `NlmsEchoCanceller` tracking `heardText`) alongside full `astra` terminal/CLI mode (`M1`).
 - **Focus-Aware Proactivity (`src/core/attention.ts`, `src/core/initiative.ts`):** Detects fullscreen editors, games, and active meetings, batching low-urgency suggestions into a quiet digest under interruption budgets.
 - **"Show Me How" & Accessibility (`src/core/guidedCoach.ts`, `src/renderer/`):** Non-destructive step-highlight overlays teaching the user step-by-step, paired with screen-reader-first ARIA live regions and complete voice control.
 
-### R8. Ecosystem (`M6`)
-- **Two-Way MCP (`src/core/mcpClient.ts`, `src/core/mcpServer.ts`):** Hardened inbound `McpHub` consuming external MCP servers + outbound authenticated `McpServer` (`stdio` & HTTP+SSE) exposing authorized memory and machine tools gated by bearer tokens, `CapabilityGrant`s, and `PolicyContext`.
-- **Rule-Governed Inter-Person A2A (`src/core/a2aPolicyEngine.ts`, `src/core/a2aTransport.ts`, `src/core/a2aAgentCard.ts`):** Declarative disclosure rules, trust tiers, and mutually authenticated A2A task exchange (e.g., calendar slot negotiation without leaking private events).
-- **Signed Sandboxed Plugins & Open Local API (`src/core/pluginSandbox.ts`, `src/core/localApiServer.ts`, `docs/api/openapi.yaml`, `docs/OPEN_SPEC.md`):** Mandatory Ed25519 signature verification for third-party plugins, process/worker/bwrap sandboxing with upfront capability manifests, and documented OpenAPI v1 REST + SSE local developer endpoints.
+### R8. Ecosystem (`M1` Inbound MCP + `M3`/`M4` Planned Server/A2A/Plugins)
+- **Inbound MCP (`src/core/mcpClient.ts`) & [Planned — M3] Outbound `McpServer` (`src/core/mcpServer.ts`):** Hardened inbound `McpHub` consuming external MCP servers is live in M1; outbound authenticated `McpServer` (`stdio` & HTTP+SSE) is **planned for M3** (unwired/disabled in M1).
+- **[Planned — M3] Rule-Governed Inter-Person A2A (`src/core/a2aPolicyEngine.ts`, `src/core/a2aTransport.ts`, `src/core/a2aAgentCard.ts`):** Declarative disclosure rules, trust tiers, and mandatory mTLS A2A task exchange (disabled/unwired in M1).
+- **[Planned — M4] Linux-Only `bwrap` Signed Plugins & [Planned — M3] Strictly Read-Only Local API (`src/core/pluginSandbox.ts`, `src/core/localApiServer.ts`, `docs/api/openapi.yaml`, `docs/OPEN_SPEC.md`):** Mandatory Ed25519 signature verification, decoupled plugin builds (`no ../../src` imports), Linux-only `bwrap` sandboxing (failing closed on macOS/Windows and without `bwrap`), and strictly read-only `/v1/` REST + SSE local API endpoints (planned M3/M4; disabled/unwired in M1).
 
 ---
 
@@ -167,23 +167,21 @@ Astra Navi has evolved from an Electron-coupled single-node assistant into a **l
 
 ---
 
-## 7. Phased Implementation Roadmap (M1–M7)
+## 7. Phased Implementation Roadmap (M1–M5)
 
 | Milestone | Focus | Status |
 |---|---|---|
-| **M1** | Architecture Plan, Baseline Stability (`vpiBenchTaintLatch`), `AstraDaemon` + IPC + Service Units + `astra` CLI, Linux X11/Wayland/Hands Parity & `MobileRuntimeAdapter`, Multi-Provider `ModelRouter` + `DataRoutingPolicy` + `HybridPipeline` + `OfflineCoordinator` | **Completed & Verified** |
-| **M2** | Encrypted At-Rest Memory (`EncryptedStore`), Multi-Source Connectors, Unified `ExclusionPolicy`, Rich `EpisodicGraph`, E2E Encrypted Sync (`MemorySyncBridge`), Open Memory Export/Import | **Completed & Verified** |
-| **M3** | Trust & Safety: `CapabilityGrant`s, Dual-LLM `QuarantinedReader`, Pre-Change `SnapshotUndoManager`, Unified `ActionPreview`, `costAudit` & Global `dryRunMode` | **Completed & Verified** |
-| **M4** | Seeing & Acting (`SemanticResolver` 4-tier routing), `IsolatedWorkspaceManager` (virtual display watch/takeover/handback), Concurrent `AgentQueueManager`, Deterministic `WorkflowRecorder`/`WorkflowRunner` (0-AI replay + bounded repair + diffing) | **Completed & Verified** |
-| **M5** | Cross-Device Unified Computer (command dispatch, phone camera borrow, sleep/away handoff, `CrossDeviceApprovalToken`), Point-and-Talk `SpatialContextBinder`, Barge-In Voice, `AttentionArbiter` Digests, `GuidedCoach` & ARIA Accessibility | **Completed & Verified** |
-| **M6** | Ecosystem: Outbound Authenticated `McpServer`, Rule-Governed A2A, Signed Sandboxed Plugins, OpenAPI v1 `LocalApiServer` & `docs/OPEN_SPEC.md` | **Completed & Verified** |
-| **E2E & M7** | Independent Opaque-Box 5-Tier E2E Suite (`49/49` files, `487/487` tests), Full Unit Suite (`187/187` files, `2,880/2,880` tests), Tier 5 Adversarial Security Verification & Live Cross-Platform VM Sign-Off (Linux, Windows 11 Pro, macOS Tahoe 26.3, Android API 30 + API 35) | **Completed & Verified** |
+| **M1** | Live Fixes (`F01`–`F09`): cross-OS sensitive paths & startup write blocks, workspace undo safety, opt-in cloud routing + per-step policy + badge/persona/disclosures, capability grants & IPC socket/SID security, Anti-Cheat Game Mode & support bundle scrubbing, risk rule fixes, Electron security baseline, `AstraDaemon` `dataDirOverride` & Vitest temp isolation, `PRIVACY.md` + `docs/CLAIMS.md` truth pass | **Completed & Verified** |
+| **M2** | Encryption at Rest & Data Migrations (`F10`–`F12`): `EncryptedStore` wired with Electron `safeStorage` / OS keyring, pre-migration backups + `her.db` `VACUUM`, passphrase-encrypted `.anprof` exports, and key-loss recovery | **Planned** |
+| **M3** | Listeners & Threat Models (`F13`–`F15`): Opt-in defaults, strictly read-only `LocalApiServer`, Host/Origin/scoped-token/rate limits on `LocalApiServer` & `McpServer`, `WyomingBridgeServer` auth/caps, mandatory mTLS `A2aTransport`, and per-listener threat models | **Planned** |
+| **M4** | Plugins, Workflows & Agent Queue (`F16`–`F17`): Linux-only `bwrap` plugin sandbox (failing closed on macOS/Windows), decoupled signed plugins (`no ../../src`), wired `WorkflowRunner` + `AgentQueueManager`, per-step approval before `preCheck`, ReDoS-safe regexes, and `isolatedOnly: true` dry-run | **Planned** |
+| **M5** | Connectors, Dreaming, Imports & Sync (`F18`–`F19`): Opt-in `MemoryConnectorManager` (untrusted/tainted/local-only), strictly RAM-only `ScreenTimelineConnector`, local-only `MemoryDreamer`, user-initiated migration & `SKILL.md` parity, `MemorySyncBridge`, and `offline.autoDetect` | **Planned** |
 
 ---
 
 ## 8. Honest Remaining Hardware, OS & Credential Gaps
 
-Live runtime verification has been completed on a **Linux KDE Plasma Wayland workstation**, a **Windows 11 Pro (`10.0.26300`) VM** (including live Microsoft VSS snapshots, Named Pipe IPC, pure-Node RFC 5280 Station HTTPS without `openssl.exe`, and Windows `cmd.exe`/UIA verification), a **macOS Tahoe 26.3 (`Darwin 25.3.0`) VM** (including live APFS `cp -c` snapshots, `/private/etc` + SIP root symlink hardening, `PluginSandbox` `worker_threads`, `UNIX_PATH_MAX` IPC normalization, `500/500` fuzz, and `125/128` E2E subset), and **Android** (API 30 VM + Android 15 API 35 emulator with live LAN TLS-pinned pairing and alert/approval flows). The following targets still require dedicated physical hardware or live credentials:
+Live runtime verification has been completed on a **Linux KDE Plasma Wayland workstation**, a **Windows 11 Pro (`10.0.26300`) VM** (including live Microsoft VSS snapshots, Named Pipe IPC, pure-Node RFC 5280 Station HTTPS without `openssl.exe`, and Windows `cmd.exe`/UIA verification), a **macOS Tahoe 26.3 (`Darwin 25.3.0`) VM** (including live APFS `cp -c` snapshots, `/private/etc` + SIP root symlink hardening, `UNIX_PATH_MAX` IPC normalization, `500/500` fuzz, and `125/128` E2E subset; note M4 declares plugins Linux-only `bwrap` and fails closed on macOS/Windows), and **Android** (API 30 VM + Android 15 API 35 emulator with live LAN TLS-pinned pairing and alert/approval flows). The following targets still require dedicated physical hardware or live credentials:
 
 1. **Physical Apple Silicon & iOS/watchOS Hardware:** `MacOsPlatformAdapter` and `MlxAdapter` are live-verified on x86_64 macOS Tahoe and unit-tested for MLX contracts, while native Apple Silicon MLX GPU inference speed and Xcode 15+ builds of `ios-app/` (physical Face ID `ApprovalTokenSigner`, `AVCaptureSession` `CameraBorrowBridge`, and Apple Watch tap approvals) require physical Apple Silicon + iOS devices.
 2. **Physical Android Handset Camera & Biometric Hardware:** APK compilation, TLS-pinned LAN pairing, `CAMERA` permission declaration, `AlertPollerService`, and `X-Session` approval flows are verified live on Android API 30 and API 35 emulators/VMs; physical `Camera2` optics and hardware `BiometricPrompt` sensors require a physical handset.
