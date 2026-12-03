@@ -308,6 +308,109 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
     }
   });
 
+  it("rejects unanchored unbounded-repeat multipliers and large-fixed-repeat branching in < 50ms", () => {
+    const unanchoredAndLargeFixedVectors = [
+      ".*a?a?a?=",
+      "a?a?a?a*=",
+      "(?:a|aa)(?:a|aa)(?:a|aa)a*=",
+      "(?:a|b)*(?:a|aa)(?:a|aa)(?:a|aa)=",
+      "a*(?:a)?(?:a)?(?:a)?=",
+      "a*(?:a|aa)(?:a|aa)(?:a|aa)=",
+      ".*(?:a|aa)(?:a|aa)(?:a|aa)=",
+      ".*?(?:a|aa)(?:a|aa)(?:a|aa)=",
+      ".*(a|aa|aaa|aaaa|aaaaa|aaaaaa|aaaaaaa|aaaaaaaa)=",
+      "a*(a|aa|aaa|aaaa|aaaaa|aaaaaa|aaaaaaa|aaaaaaaa)=",
+      "(?:.*a?a?a?)=",
+      "x(?:.*a?a?a?)=",
+      "(?ms:^.*a?a?a?=)",
+      "a{256}(?:a|aa){6}=",
+      `a{256}${"(?:a|aa)".repeat(6)}=`,
+    ];
+
+    for (const pattern of unanchoredAndLargeFixedVectors) {
+      const start = performance.now();
+      expect(() => compileSafeRegex(pattern, "unanchoredAndLargeFixed"), pattern).toThrow(
+        /Unsafe regular expression/i,
+      );
+      expect(performance.now() - start, pattern).toBeLessThan(50);
+    }
+  });
+
+  it("keeps anchored, bounded, and disjoint legitimate patterns accepted and fast (< 50ms on 30k-60k chars)", () => {
+    const anchoredAndFiniteSamples: Array<{
+      pattern: string;
+      matchSample: string;
+      mismatchLarge: string;
+    }> = [
+      {
+        pattern: "^.*a?a?a?=",
+        matchSample: `${"a".repeat(20)}=`,
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+      {
+        pattern: "(?:^.*a?a?a?=)",
+        matchSample: `${"a".repeat(20)}=`,
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+      {
+        pattern: "^v?\\d+\\.\\d+\\.\\d+$",
+        matchSample: "v1.23.456",
+        mismatchLarge: `${"1".repeat(60000)}!`,
+      },
+      {
+        pattern: "(http|https)://(www\\.)?example\\.(com|org|net)",
+        matchSample: "https://www.example.org",
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+      {
+        pattern: "^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$",
+        matchSample: `  ${"a".repeat(100)}  `,
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+      {
+        pattern: "(foo+|bar+)-(baz+|qux+)$",
+        matchSample: "fooo-quxx",
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+      {
+        pattern: "(?:a|b){1,64}a?a?a?=",
+        matchSample: `${"ab".repeat(10)}=`,
+        mismatchLarge: `${"a".repeat(30000)}!`,
+      },
+      {
+        pattern: "a{0,64}a?a?a?=",
+        matchSample: `${"a".repeat(10)}=`,
+        mismatchLarge: `${"a".repeat(30000)}!`,
+      },
+      {
+        pattern: "(?:a|b){256}=",
+        matchSample: `${"ab".repeat(128)}=`,
+        mismatchLarge: `${"a".repeat(30000)}!`,
+      },
+      {
+        pattern: "^[0-9a-f]{64}$",
+        matchSample: "a".repeat(64),
+        mismatchLarge: `${"a".repeat(60000)}!`,
+      },
+    ];
+
+    for (const { pattern, matchSample, mismatchLarge } of anchoredAndFiniteSamples) {
+      const re = compileSafeRegex(pattern, "anchoredOrBounded");
+      const tMatch = performance.now();
+      expect(re.test(matchSample), `${pattern} match`).toBe(true);
+      expect(performance.now() - tMatch, `${pattern} match time`).toBeLessThan(50);
+
+      const tMismatch = performance.now();
+      expect(re.test(mismatchLarge), `${pattern} mismatchLarge`).toBe(false);
+      expect(performance.now() - tMismatch, `${pattern} mismatchLarge time`).toBeLessThan(50);
+    }
+
+    const kvRe = compileSafeRegex("[^=]*=.*", "kvDisjoint");
+    const tKv = performance.now();
+    expect(kvRe.test(`${"k".repeat(30000)}=${"v".repeat(30000)}`)).toBe(true);
+    expect(performance.now() - tKv).toBeLessThan(50);
+  });
+
   it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {
     const dir = await makeTempDir();
     const dataDir = join(dir, "data");
@@ -327,6 +430,8 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       `${"(a|aa|aaa|aaaa)?".repeat(12)}=`,
       `.*${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
       `a{0,64}${"a?".repeat(11)}${"(a|aa)".repeat(6)}=`,
+      ".*a?a?a?=",
+      "a?a?a?a*=",
     ];
     const rec = new WorkflowRecorder({ dataDir });
     await rec.startRecording({ name: "Base Flow", requiredCapabilities: ["fs.read"] });

@@ -7,6 +7,8 @@ export const MAX_SAFE_REGEX_VARIABLE_REPEAT = 64;
 export const MAX_SAFE_REGEX_AMBIGUOUS_ALTERNATIONS = 6;
 export const MAX_SAFE_REGEX_BRANCH_FACTOR = 64;
 export const MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR = 8;
+export const MAX_SAFE_REGEX_UNANCHORED_UNBOUNDED_BRANCH_FACTOR = 1;
+export const MAX_SAFE_REGEX_LARGE_FIXED_REPEAT = 16;
 
 type CharInterval = readonly [number, number];
 
@@ -18,6 +20,7 @@ interface RegexQuantifier {
 interface ParserFlags {
   caseInsensitive: boolean;
   dotAll: boolean;
+  multiline: boolean;
 }
 
 type RegexAtom =
@@ -29,6 +32,7 @@ type RegexAtom =
     }
   | {
       kind: "anchor";
+      char: "^" | "^m" | "$" | "\\b" | "\\B";
       min: number;
       max: number;
     }
@@ -280,7 +284,9 @@ function readEscape(
   pos: number,
   flags: ParserFlags,
   label: string,
-): { kind: "charset"; intervals: CharInterval[]; next: number } | { kind: "anchor"; next: number } {
+):
+  | { kind: "charset"; intervals: CharInterval[]; next: number }
+  | { kind: "anchor"; char: "\\b" | "\\B"; next: number } {
   const ch = pattern[pos];
   if (ch === undefined) {
     throw new Error(`Invalid regular expression in ${label}: trailing backslash.`);
@@ -289,7 +295,7 @@ function readEscape(
     throw new Error(`Unsafe regular expression in ${label}: backreferences are not allowed.`);
   }
   if (ch === "b" || ch === "B") {
-    return { kind: "anchor", next: pos + 1 };
+    return { kind: "anchor", char: ch === "b" ? "\\b" : "\\B", next: pos + 1 };
   }
   if (ch === "d" || ch === "D" || ch === "w" || ch === "W" || ch === "s" || ch === "S") {
     return { kind: "charset", intervals: shorthandIntervals(ch), next: pos + 1 };
@@ -566,6 +572,7 @@ function parseGroupBranches(
           childFlags = {
             caseInsensitive: (flags.caseInsensitive || add.includes("i")) && !remove.includes("i"),
             dotAll: (flags.dotAll || add.includes("s")) && !remove.includes("s"),
+            multiline: (flags.multiline || add.includes("m")) && !remove.includes("m"),
           };
           bodyStart += 1 + modMatch[0].length;
         }
@@ -583,7 +590,7 @@ function parseGroupBranches(
       if (esc.kind === "charset") {
         atom = { kind: "charset", intervals: esc.intervals, min: 1, max: 1 };
       } else {
-        atom = { kind: "anchor", min: 1, max: 1 };
+        atom = { kind: "anchor", char: esc.char, min: 1, max: 1 };
       }
     } else if (ch === ".") {
       pos += 1;
@@ -595,7 +602,12 @@ function parseGroupBranches(
       };
     } else if (ch === "^" || ch === "$") {
       pos += 1;
-      atom = { kind: "anchor", min: 1, max: 1 };
+      atom = {
+        kind: "anchor",
+        char: ch === "^" ? (flags.multiline ? "^m" : "^") : "$",
+        min: 1,
+        max: 1,
+      };
     } else {
       pos += 1;
       atom = {
@@ -738,18 +750,42 @@ function countEffectiveGroupAlternatives(branches: readonly RegexAtom[][]): numb
   return product;
 }
 
+function branchStartsWithCaret(atoms: readonly RegexAtom[]): boolean {
+  const first = atoms[0];
+  if (!first) return false;
+  if (first.kind === "anchor") {
+    return first.char === "^";
+  }
+  if (first.kind === "group" && first.min >= 1) {
+    return first.branches.length > 0 && first.branches.every(branchStartsWithCaret);
+  }
+  return false;
+}
+
 function computeBranchingFactor(
   atoms: readonly RegexAtom[],
   state: { ambiguousAlternationCount: number },
   label: string,
-): { factor: number; hasVariableRepeat: boolean } {
+  isTopLevel = false,
+): {
+  factor: number;
+  hasVariableRepeat: boolean;
+  hasUnboundedRepeat: boolean;
+  hasLargeFixedRepeat: boolean;
+} {
   let seqFactor = 1;
   let hasVariableRepeat = false;
+  let hasUnboundedRepeat = false;
+  let hasLargeFixedRepeat = false;
+  const startAnchored = isTopLevel ? branchStartsWithCaret(atoms) : false;
 
   const checkLimit = () => {
-    const effectiveLimit = hasVariableRepeat
-      ? MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR
-      : MAX_SAFE_REGEX_BRANCH_FACTOR;
+    const effectiveLimit =
+      isTopLevel && !startAnchored && hasUnboundedRepeat
+        ? MAX_SAFE_REGEX_UNANCHORED_UNBOUNDED_BRANCH_FACTOR
+        : hasVariableRepeat || hasLargeFixedRepeat
+          ? MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR
+          : MAX_SAFE_REGEX_BRANCH_FACTOR;
     if (seqFactor > effectiveLimit) {
       throw new Error(
         `Unsafe regular expression in ${label}: alternation branching factor exceeds maximum of ${effectiveLimit}.`,
@@ -763,11 +799,18 @@ function computeBranchingFactor(
     }
 
     if (atom.kind === "charset") {
-      if (atom.min === 0 && atom.max === 1) {
+      if (atom.max === Infinity) {
+        hasUnboundedRepeat = true;
+        hasVariableRepeat = true;
+        checkLimit();
+      } else if (atom.min === 0 && atom.max === 1) {
         seqFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, seqFactor * 2);
         checkLimit();
       } else if (atom.max > 1 && atom.min !== atom.max) {
         hasVariableRepeat = true;
+        checkLimit();
+      } else if (atom.min === atom.max && atom.max > MAX_SAFE_REGEX_LARGE_FIXED_REPEAT) {
+        hasLargeFixedRepeat = true;
         checkLimit();
       }
       continue;
@@ -776,19 +819,30 @@ function computeBranchingFactor(
     if (atom.max > 1) {
       // Repeating groups already disallow inner ambiguous alternations (via validateAlternations)
       // and inner quantifiers (via groupHasInnerQuantifier).
+      if (atom.max === Infinity) {
+        hasUnboundedRepeat = true;
+      }
       if (atom.min !== atom.max) {
         hasVariableRepeat = true;
-        checkLimit();
+      } else if (atom.max > MAX_SAFE_REGEX_LARGE_FIXED_REPEAT) {
+        hasLargeFixedRepeat = true;
       }
+      checkLimit();
       continue;
     }
 
     const branchResults = atom.branches.map((branch) =>
-      computeBranchingFactor(branch, state, label),
+      computeBranchingFactor(branch, state, label, false),
     );
     const branchFactors = branchResults.map((r) => r.factor);
     if (branchResults.some((r) => r.hasVariableRepeat)) {
       hasVariableRepeat = true;
+    }
+    if (branchResults.some((r) => r.hasUnboundedRepeat)) {
+      hasUnboundedRepeat = true;
+    }
+    if (branchResults.some((r) => r.hasLargeFixedRepeat)) {
+      hasLargeFixedRepeat = true;
     }
 
     const isMultiBranch = atom.branches.length > 1;
@@ -843,7 +897,7 @@ function computeBranchingFactor(
     seqFactor = Math.min(MAX_SAFE_REGEX_BRANCH_FACTOR + 1, seqFactor * atomFactor);
     checkLimit();
   }
-  return { factor: seqFactor, hasVariableRepeat };
+  return { factor: seqFactor, hasVariableRepeat, hasUnboundedRepeat, hasLargeFixedRepeat };
 }
 
 function validateAlternations(
@@ -1025,13 +1079,13 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
     0,
     0,
     { quantifierCount: 0 },
-    { caseInsensitive: false, dotAll: false },
+    { caseInsensitive: false, dotAll: false, multiline: false },
     label,
   );
   validateAlternations(parsed.branches, label, false);
   const branchState = { ambiguousAlternationCount: 0 };
   for (const branch of parsed.branches) {
-    computeBranchingFactor(branch, branchState, label);
+    computeBranchingFactor(branch, branchState, label, true);
     analyzeSequence(branch, [], label);
   }
   return compiled;
