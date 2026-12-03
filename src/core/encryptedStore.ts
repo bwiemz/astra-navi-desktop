@@ -439,7 +439,12 @@ export class EncryptedStore {
    * keys when ciphertext already exists. Throws `KeyUnavailableError` on failure.
    */
   verifyKeyAccess(): KeyAvailabilityStatus {
-    this.ensureKeyMaterial();
+    const material = this.ensureKeyMaterial();
+    if (material.mode === "scrypt") {
+      this.fieldSalt ??= randomBytes(SALT_LENGTH);
+      this.deriveEnvelopeKey("scrypt", this.fieldSalt, "field");
+      this.getBlindKey();
+    }
     return this.getKeyStatus();
   }
 
