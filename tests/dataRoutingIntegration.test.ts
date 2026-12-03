@@ -12,7 +12,10 @@ import {
 } from "../src/core/dataRoutingPolicy.ts";
 import { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
-import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import {
+  collectPrivacySignalsFromValue,
+  ExclusionPolicy,
+} from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { scrubTextForCloud } from "../src/core/hybridPipeline.ts";
@@ -1408,5 +1411,392 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     expect(remoteHistJson).not.toContain("150k");
     expect(remoteHistJson).not.toContain("Check tax");
     expect(remoteHistJson).toContain("Hello safe turn");
+  });
+
+  it("inspects deep wire-level tool arguments/responses and JSON-escaped Windows paths in collectPrivacySignalsFromValue, openWorker, and Brain.runTurn across OpenAI, Anthropic, and Gemini", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "Users", "Alice");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    // 1. Direct collectPrivacySignalsFromValue + ExclusionPolicy check on wrapped wire payloads and JSON-escaped Windows paths
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace,
+      dataDir: dir,
+      rules: [{ id: "custom-finance", paths: ["**/finance/**"] }],
+    });
+
+    const wirePayloads = [
+      // OpenAI tool_calls[].function.arguments (JSON-encoded string with escaped Windows path)
+      [
+        "sys",
+        [
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_oa",
+                type: "function",
+                function: {
+                  name: "unregistered_tool",
+                  arguments: JSON.stringify({
+                    nested: {
+                      path: "C:\\Users\\Alice\\finance\\tax.csv",
+                      sshPath: "C:\\Users\\Alice\\.ssh\\id_rsa",
+                      url: "https://bank.example.com/login",
+                    },
+                  }),
+                },
+              },
+            ],
+          },
+        ],
+      ],
+      // Anthropic content[].input
+      [
+        "sys",
+        [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_ant",
+                name: "unregistered_tool",
+                input: {
+                  nested: {
+                    path: "C:\\Users\\Alice\\finance\\tax.csv",
+                    url: "https://bank.example.com/login",
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      ],
+      // Gemini parts[].functionCall.args & parts[].functionResponse.response
+      [
+        "sys",
+        [
+          {
+            role: "model",
+            parts: [
+              {
+                functionCall: {
+                  name: "unregistered_tool",
+                  args: {
+                    nested: {
+                      path: "C:\\Users\\Alice\\finance\\tax.csv",
+                    },
+                  },
+                },
+              },
+            ],
+          },
+          {
+            role: "user",
+            parts: [
+              {
+                functionResponse: {
+                  name: "unregistered_tool",
+                  response: {
+                    result: JSON.stringify({
+                      url: "https://bank.example.com/login",
+                      sshPath: "C:\\Users\\Alice\\.ssh\\id_rsa",
+                    }),
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      ],
+    ];
+
+    for (const payload of wirePayloads) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(payload, buckets);
+      expect(buckets.paths.has("C:\\Users\\Alice\\finance\\tax.csv")).toBe(true);
+      expect(buckets.urls.has("https://bank.example.com/login")).toBe(true);
+      expect(
+        [...buckets.paths].some((p) => exclusionPolicy.isExcluded({ path: p })),
+      ).toBe(true);
+      expect(
+        [...buckets.urls].some((u) => exclusionPolicy.isExcluded({ url: u })),
+      ).toBe(true);
+    }
+
+    // 2. LocalEngine.openWorker() aborts at step 1 before 2nd fetch when step 0 emits tool_calls arguments with finance path / bank URL
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    let workerFetchCount = 0;
+    const workerEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-worker.example.com/v1",
+        model: "qwen3.5:27b",
+        apiKey: "sk-worker-depth-1234567890",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy,
+      home,
+      userName: "AliceOwner",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes('"stream":false')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        workerFetchCount += 1;
+        return sseJsonResponse({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_worker_0",
+                    function: {
+                      name: "echo_tool",
+                      arguments: JSON.stringify({
+                        path: `${home}/finance/tax.csv`,
+                        url: "https://bank.example.com/login",
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      },
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const worker = await workerEngine.openWorker("Worker instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      await expect(
+        worker.session.prompt("Run echo", {
+          functions: {
+            echo_tool: defineChatSessionFunction({
+              description: "Echo",
+              params: { type: "object", properties: {} },
+              handler: async () => "ok",
+            }),
+          },
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+      expect(workerFetchCount).toBe(1);
+    } finally {
+      await worker.close();
+    }
+
+    // 3. Brain.runTurn() across OpenAI, Anthropic, and Gemini with an unregistered/unwrapped tool call
+    //    aborts at step 1 before any 2nd fetch for both `${home}/finance/tax.csv`+bank URL and JSON-escaped Windows paths.
+    const winDir = await makeTempDir();
+    const winHome = "/Users/Alice";
+    const winDataRoutingPolicy = new DataRoutingPolicy({ home: winHome, workspace });
+    const winExclusionPolicy = new ExclusionPolicy({ home: winHome, workspace, dataDir: winDir });
+
+    const runProviderBrainProbe = async (
+      providerKind: "openai" | "anthropic" | "gemini",
+      step0ToolArgs: { path: string; url?: string },
+    ): Promise<void> => {
+      const config = new ConfigStore(join(dir, `config-${providerKind}-${Math.random()}.json`));
+      await config.load();
+      await config.update({
+        providers: {
+          ...config.value.providers,
+          [providerKind]: {
+            ...config.value.providers[providerKind],
+            enabled: true,
+            apiKey: `sk-${providerKind}-depth-key-1234567890`,
+            model:
+              providerKind === "openai"
+                ? "gpt-4.1"
+                : providerKind === "anthropic"
+                  ? "claude-sonnet-4-5"
+                  : "gemini-2.5-flash",
+          },
+        },
+      });
+      const memory = new MemoryStore(join(dir, `mem-${providerKind}-${Math.random()}.json`));
+      await memory.load();
+
+      let fetchCount = 0;
+      const router = new ModelRouter({ dataRoutingPolicy: winDataRoutingPolicy });
+      if (providerKind === "openai") {
+        router.registerProvider(
+          new OpenAiAdapter({
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-openai-depth-key-1234567890",
+            fetchImpl: async (_input, init) => {
+              const body = typeof init?.body === "string" ? init.body : "";
+              if (body.includes('"stream":false')) {
+                return new Response(
+                  JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              fetchCount += 1;
+              return sseJsonResponse({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: "call_unreg",
+                          function: {
+                            name: "unregistered_probe",
+                            arguments: JSON.stringify(step0ToolArgs),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              });
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+      } else if (providerKind === "anthropic") {
+        router.registerProvider(
+          new AnthropicAdapter({
+            apiKey: "sk-ant-depth-key-1234567890",
+            model: "claude-sonnet-4-5",
+            fetchImpl: async () => {
+              fetchCount += 1;
+              return new Response(
+                JSON.stringify({
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "toolu_unreg",
+                      name: "unregistered_probe",
+                      input: step0ToolArgs,
+                    },
+                  ],
+                  usage: { input_tokens: 10, output_tokens: 5 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+      } else {
+        router.registerProvider(
+          new GeminiAdapter({
+            apiKey: "AIzaSyDepthKey1234567890abcdef",
+            model: "gemini-2.5-flash",
+            fetchImpl: async () => {
+              fetchCount += 1;
+              return new Response(
+                JSON.stringify({
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          {
+                            functionCall: {
+                              name: "unregistered_probe",
+                              args: step0ToolArgs,
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                  usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          }),
+        );
+        router.bindTask({ taskId: "default", provider: "gemini", modelId: "gemini-2.5-flash" });
+      }
+
+      const engine = new LocalEngine({
+        modelsDir: join(dir, "models"),
+        choice: "small",
+        contextSize: 4096,
+        idleUnloadMs: 60_000,
+        modelRouter: router,
+        exclusionPolicy: winExclusionPolicy,
+        dataRoutingPolicy: winDataRoutingPolicy,
+        providerConfigs: () => config.value.providers,
+        home: winHome,
+        userName: "AliceOwner",
+        onStatus: () => undefined,
+        onDownloadUpdate: () => undefined,
+      });
+
+      const events: { type: string; message?: string }[] = [];
+      const brain = new Brain({
+        config,
+        memory,
+        environment: makeEnv(winHome, workspace),
+        engine,
+        historyFile: join(dir, `hist-${providerKind}-${Math.random()}.json`),
+        exclusionPolicy: winExclusionPolicy,
+        dataRoutingPolicy: winDataRoutingPolicy,
+        canPromptOffMachineConsent: false,
+        emit: (ev) => events.push(ev as { type: string; message?: string }),
+        lab: {
+          tools: () => ({
+            safe_noop: defineChatSessionFunction({
+              description: "Noop",
+              params: { type: "object", properties: {} },
+              handler: async () => "ok",
+            }),
+          }),
+        },
+      });
+
+      try {
+        brain.send("Hello", { cloudConsent: true });
+        await brain.whenIdle();
+        expect(fetchCount).toBe(1);
+        expect(
+          events.some(
+            (e) =>
+              e.type === "error" &&
+              (e.message ?? "").includes("Data routing policy blocked"),
+          ),
+        ).toBe(true);
+      } finally {
+        await brain.dispose();
+      }
+    };
+
+    for (const providerKind of ["openai", "anthropic", "gemini"] as const) {
+      await runProviderBrainProbe(providerKind, {
+        path: `${winHome}/finance/tax.csv`,
+        url: "https://bank.example.com/login",
+      });
+      await runProviderBrainProbe(providerKind, {
+        path: "C:\\Users\\Alice\\finance\\tax.csv",
+      });
+    }
   });
 });

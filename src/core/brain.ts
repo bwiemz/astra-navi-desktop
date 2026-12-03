@@ -1185,7 +1185,7 @@ export class Brain {
 
       const assertOffMachineStepAllowed = async (
         target: { provider?: ProviderKind; locality?: ProviderLocality },
-        extraValue?: unknown,
+        extraValues: readonly unknown[] = [],
       ): Promise<void> => {
         const targetLocality = target.locality ?? activeLocality?.scope ?? "local-gguf";
         if (targetLocality === "local-gguf" || targetLocality === "local-loopback") return;
@@ -1209,14 +1209,16 @@ export class Brain {
         }
         const extraPaths = new Set(turnPaths);
         const extraUrls = new Set(turnUrls);
-        if (extraValue !== undefined) {
-          collectPrivacySignalsFromValue(extraValue, {
-            paths: extraPaths,
-            urls: extraUrls,
-            apps: turnApps,
-            titles: turnTitles,
-            dataKinds: turnDataKinds,
-          });
+        for (const extraValue of extraValues) {
+          if (extraValue !== undefined) {
+            collectPrivacySignalsFromValue(extraValue, {
+              paths: extraPaths,
+              urls: extraUrls,
+              apps: turnApps,
+              titles: turnTitles,
+              dataKinds: turnDataKinds,
+            });
+          }
         }
         if (this.exclusionPolicy) {
           for (const p of extraPaths) {

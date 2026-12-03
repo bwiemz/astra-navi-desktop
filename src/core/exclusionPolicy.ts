@@ -1598,10 +1598,15 @@ export interface PrivacySignalBuckets {
 export function collectPrivacySignalsFromValue(
   value: unknown,
   buckets: PrivacySignalBuckets,
-  options: { treatStringsAsTitles?: boolean; scanAppsInStrings?: boolean; depth?: number } = {},
+  options: {
+    treatStringsAsTitles?: boolean;
+    scanAppsInStrings?: boolean;
+    depth?: number;
+    seen?: WeakSet<object>;
+  } = {},
 ): void {
   const depth = options.depth ?? 0;
-  if (depth > 4 || value === null || value === undefined) return;
+  if (depth > 16 || value === null || value === undefined) return;
   if (typeof value === "string") {
     const text = value.trim();
     if (!text) return;
@@ -1621,15 +1626,43 @@ export function collectPrivacySignalsFromValue(
         if (lower.includes(appName)) buckets.apps.add(appName);
       }
     }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value.slice(0, 30)) {
-      collectPrivacySignalsFromValue(item, buckets, { ...options, depth: depth + 1 });
+    if (
+      depth < 16 &&
+      text.length <= 128_000 &&
+      ((text.startsWith("{") && text.endsWith("}")) ||
+        (text.startsWith("[") && text.endsWith("]")))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (parsed !== null && typeof parsed === "object") {
+          collectPrivacySignalsFromValue(parsed, buckets, {
+            ...options,
+            depth: depth + 1,
+          });
+        }
+      } catch {
+        // Ignore invalid JSON; raw string scanning above still applies.
+      }
     }
     return;
   }
   if (typeof value === "object") {
+    const seen = options.seen ?? new WeakSet<object>();
+    if (seen.has(value)) return;
+    seen.add(value);
+    const nextOptions = options.seen ? options : { ...options, seen };
+    if (Array.isArray(value)) {
+      const items =
+        depth <= 1
+          ? value.length <= 200
+            ? value
+            : [...value.slice(0, 50), ...value.slice(-150)]
+          : value.slice(0, 30);
+      for (const item of items) {
+        collectPrivacySignalsFromValue(item, buckets, { ...nextOptions, depth: depth + 1 });
+      }
+      return;
+    }
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       const lowerKey = key.toLowerCase();
       if (typeof entry === "string") {
@@ -1655,7 +1688,7 @@ export function collectPrivacySignalsFromValue(
         }
       }
       collectPrivacySignalsFromValue(entry, buckets, {
-        ...options,
+        ...nextOptions,
         depth: depth + 1,
         scanAppsInStrings:
           options.scanAppsInStrings === true ||
