@@ -30,7 +30,6 @@ import {
   mkdir,
   open,
   readdir,
-  readFile,
   rename,
   rm,
 } from "node:fs/promises";
@@ -784,6 +783,54 @@ function writeAtomicPrivateFileSync(dir: string, targetPath: string, bytes: Buff
     }
     throw error;
   }
+}
+
+interface StoreRotationSnapshot {
+  store: HerStore;
+  turns: { id: number; said: string; reply: string }[];
+  facts: {
+    id: string;
+    subject: string;
+    field: string;
+    value: string;
+    text: string;
+    quarantineReason: string | null;
+    active: boolean;
+  }[];
+  edges: {
+    id: string;
+    sourceEntity: string;
+    relation: string;
+    targetEntity: string;
+    namespace: string;
+  }[];
+  ownerRules: { id: string; text: string }[];
+  episodes: { id: number; at: string; activeApp: string; summary: string }[];
+  episodeContexts: {
+    episodeId: number;
+    windowTitle: string;
+    fileUri: string;
+    calendarEvent: string;
+    participantsJson: string;
+    transcriptExcerpt: string;
+    url: string;
+  }[];
+  connectorItems: {
+    id: string;
+    sourceUri: string;
+    title: string;
+    text: string;
+    tagsJson: string;
+    metadataJson: string;
+  }[];
+  screenTimeline: {
+    id: number;
+    app: string;
+    title: string;
+    url: string;
+    path: string;
+  }[];
+  actions: { id: number; detail: string }[];
 }
 
 /**
@@ -1556,10 +1603,197 @@ export class EncryptedStore {
     return this.unseal(raw, safeName);
   }
 
+  private applyStoreRotationSnapshot(
+    snap: StoreRotationSnapshot,
+    memoriesById: Map<string, Memory>,
+  ): void {
+    const { store } = snap;
+    const hasTurnWords = store.hasTable("turn_words");
+    const hasMemoryWords = store.hasTable("memory_words");
+    const hasMemoryTrigrams = store.hasTable("memory_trigrams");
+    const hasEpisodeWords = store.hasTable("episode_words");
+    const hasConnectorWords = store.hasTable("connector_words");
+
+    const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
+
+    store.together(() => {
+      for (const turn of snap.turns) {
+        store.run(
+          "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
+          this.sealField(turn.said, "turn:said"),
+          this.sealField(turn.reply, "turn:reply"),
+          turn.id,
+        );
+        if (hasTurnWords) {
+          store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
+          const fts = tokenize(`${turn.said} ${turn.reply}`)
+            .map((t) => this.blindToken(t))
+            .filter(Boolean)
+            .join(" ");
+          if (fts) {
+            store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", turn.id, fts);
+          }
+        }
+      }
+
+      for (const fact of snap.facts) {
+        store.run(
+          "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
+          fact.subject ? this.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
+          fact.field ? this.sealField(fact.field, `fact:${fact.id}:field`) : "",
+          fact.value ? this.sealField(fact.value, `fact:${fact.id}:value`) : "",
+          this.sealField(fact.text, `fact:${fact.id}:text`),
+          fact.quarantineReason
+            ? this.sealField(fact.quarantineReason, `fact:${fact.id}:quarantine_reason`)
+            : fact.quarantineReason,
+          fact.id,
+        );
+        if (hasMemoryWords) {
+          store.run("DELETE FROM memory_words WHERE id = ?", fact.id);
+          if (fact.active) {
+            const memObj = memoriesById.get(fact.id);
+            const rawText = memObj
+              ? searchableText(memObj)
+              : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
+            const fts = tokenize(rawText)
+              .map((t) => this.blindToken(t))
+              .filter(Boolean)
+              .join(" ");
+            if (fts) {
+              store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
+            }
+          }
+        }
+        if (hasMemoryTrigrams) {
+          store.run("DELETE FROM memory_trigrams WHERE id = ?", fact.id);
+        }
+      }
+
+      for (const edge of snap.edges) {
+        store.run(
+          "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
+          this.sealField(edge.sourceEntity, `edge:${edge.id}:source`),
+          this.sealField(edge.relation, `edge:${edge.id}:relation`),
+          this.sealField(edge.targetEntity, `edge:${edge.id}:target`),
+          edge.namespace ? this.sealField(edge.namespace, `edge:${edge.id}:namespace`) : "",
+          edge.id,
+        );
+      }
+
+      for (const rule of snap.ownerRules) {
+        store.run(
+          "UPDATE owner_rules SET text = ? WHERE id = ?",
+          this.sealField(rule.text, `owner_rule:${rule.id}:text`),
+          rule.id,
+        );
+      }
+
+      for (const ctx of snap.episodeContexts) {
+        store.run(
+          `UPDATE episode_contexts
+           SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
+               transcript_excerpt = ?, url = ?
+           WHERE episode_id = ?`,
+          ctx.windowTitle
+            ? this.sealField(ctx.windowTitle, `ep:${ctx.episodeId}:window_title`)
+            : "",
+          ctx.fileUri ? this.sealField(ctx.fileUri, `ep:${ctx.episodeId}:file_uri`) : "",
+          ctx.calendarEvent
+            ? this.sealField(ctx.calendarEvent, `ep:${ctx.episodeId}:calendar_event`)
+            : "",
+          this.sealField(ctx.participantsJson, `ep:${ctx.episodeId}:participants`),
+          ctx.transcriptExcerpt
+            ? this.sealField(ctx.transcriptExcerpt, `ep:${ctx.episodeId}:transcript`)
+            : "",
+          ctx.url ? this.sealField(ctx.url, `ep:${ctx.episodeId}:url`) : "",
+          ctx.episodeId,
+        );
+      }
+
+      for (const ep of snap.episodes) {
+        store.run(
+          "UPDATE episodes SET summary = ? WHERE id = ?",
+          this.sealField(ep.summary, `ep:${ep.id}:summary`),
+          ep.id,
+        );
+        if (hasEpisodeWords) {
+          store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
+          const ctx = contextByEpId.get(ep.id);
+          const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
+          const rawText = [
+            ep.summary,
+            ep.activeApp,
+            weekdayToken(ep.at),
+            ctx?.windowTitle ?? "",
+            ctx?.fileUri ?? "",
+            ctx?.calendarEvent ?? "",
+            ...participants,
+            ctx?.transcriptExcerpt ?? "",
+            ctx?.url ?? "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          const words = tokenize(rawText)
+            .map((t) => this.blindToken(t))
+            .filter(Boolean)
+            .join(" ");
+          if (words) {
+            store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, words);
+          }
+        }
+      }
+
+      for (const item of snap.connectorItems) {
+        store.run(
+          `UPDATE connector_items
+           SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
+           WHERE id = ?`,
+          this.sealField(item.sourceUri, `conn:${item.id}:source_uri`),
+          item.title ? this.sealField(item.title, `conn:${item.id}:title`) : "",
+          this.sealField(item.text, `conn:${item.id}:text`),
+          this.sealField(item.tagsJson, `conn:${item.id}:tags`),
+          this.sealField(item.metadataJson, `conn:${item.id}:metadata`),
+          item.id,
+        );
+        if (hasConnectorWords) {
+          store.run("DELETE FROM connector_words WHERE id = ?", item.id);
+          const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
+          const words = tokenize(rawForIndex)
+            .map((t) => this.blindToken(t))
+            .filter(Boolean)
+            .join(" ");
+          if (words) {
+            store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, words);
+          }
+        }
+      }
+
+      for (const st of snap.screenTimeline) {
+        store.run(
+          "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
+          this.sealField(st.app, `st:${st.id}:app`),
+          st.title ? this.sealField(st.title, `st:${st.id}:title`) : "",
+          st.url ? this.sealField(st.url, `st:${st.id}:url`) : "",
+          st.path ? this.sealField(st.path, `st:${st.id}:path`) : "",
+          st.id,
+        );
+      }
+
+      for (const act of snap.actions) {
+        store.run(
+          "UPDATE actions SET detail = ? WHERE id = ?",
+          this.sealField(act.detail, `action:${act.id}:detail`),
+          act.id,
+        );
+      }
+    });
+  }
+
   /**
    * Rotates the encryption key/passphrase across all encrypted files in `dataDir` AND
    * all sealed SQLite columns + FTS5 `blindToken` indexes in attached / local `HerStore`
-   * databases. Reads and verifies all files and rows with the current key before mutating.
+   * databases. Reads and verifies all files and rows with the current key before mutating,
+   * stages `.enc` writes, runs strict `vacuum()`, and rolls back cleanly on any failure.
    */
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
@@ -1576,24 +1810,52 @@ export class EncryptedStore {
     this.ensureKeyMaterial();
 
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    assertNoSymlinkFilesInDataDir(this.dataDir);
     const entries = await readdir(this.dataDir, { withFileTypes: true });
-    const pending: { name: string; targetPath: string; plaintext: Buffer }[] = [];
+    const pending: { name: string; targetPath: string; plaintext: Buffer; origBytes: Buffer }[] = [];
     const memoriesById = new Map<string, Memory>();
 
     for (const entry of entries) {
-      if (!entry.isFile()) continue;
       if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(this.dataDir, entry.name);
+      const st = await lstat(targetPath);
+      if (st.isDirectory()) {
+        if (entry.name.endsWith(".enc")) {
+          throw new Error(`Refused non-regular file "${entry.name}".`);
+        }
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        if (entry.name.endsWith(".enc")) {
+          throw new Error(`Refused symlink target "${entry.name}".`);
+        }
+        continue;
+      }
+      if (!st.isFile()) {
+        throw new Error(`Refused non-regular file "${entry.name}".`);
+      }
+
+      let origBytes: Buffer;
       let raw: string;
       try {
-        raw = await readFile(targetPath, "utf8");
-      } catch {
+        origBytes = await readFileNoFollow(targetPath);
+        raw = origBytes.toString("utf8");
+      } catch (error) {
+        if (
+          (error as NodeJS.ErrnoException).code === "ELOOP" ||
+          (error instanceof Error && error.message.startsWith("Refused "))
+        ) {
+          throw error;
+        }
         continue;
       }
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw);
       } catch {
+        if (entry.name.endsWith(".enc")) {
+          throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
+        }
         continue;
       }
       if (
@@ -1602,10 +1864,13 @@ export class EncryptedStore {
         parsed["alg"] !== "aes-256-gcm" ||
         typeof parsed["ciphertext"] !== "string"
       ) {
+        if (entry.name.endsWith(".enc")) {
+          throw new Error(`Invalid encrypted envelope in "${entry.name}".`);
+        }
         continue;
       }
       const plaintext = this.unseal(raw, entry.name);
-      pending.push({ name: entry.name, targetPath, plaintext });
+      pending.push({ name: entry.name, targetPath, plaintext, origBytes });
       if (entry.name === "memory.enc") {
         try {
           const memFile = JSON.parse(plaintext.toString("utf8")) as { memories?: unknown };
@@ -1642,58 +1907,13 @@ export class EncryptedStore {
       storesToRotate.add(tempStore);
     }
 
-    interface StoreRotationSnapshot {
-      store: HerStore;
-      turns: { id: number; said: string; reply: string }[];
-      facts: {
-        id: string;
-        subject: string;
-        field: string;
-        value: string;
-        text: string;
-        quarantineReason: string | null;
-        active: boolean;
-      }[];
-      edges: {
-        id: string;
-        sourceEntity: string;
-        relation: string;
-        targetEntity: string;
-        namespace: string;
-      }[];
-      ownerRules: { id: string; text: string }[];
-      episodes: { id: number; at: string; activeApp: string; summary: string }[];
-      episodeContexts: {
-        episodeId: number;
-        windowTitle: string;
-        fileUri: string;
-        calendarEvent: string;
-        participantsJson: string;
-        transcriptExcerpt: string;
-        url: string;
-      }[];
-      connectorItems: {
-        id: string;
-        sourceUri: string;
-        title: string;
-        text: string;
-        tagsJson: string;
-        metadataJson: string;
-      }[];
-      screenTimeline: {
-        id: number;
-        app: string;
-        title: string;
-        url: string;
-        path: string;
-      }[];
-      actions: { id: number; detail: string }[];
-    }
-
     const storeSnapshots: StoreRotationSnapshot[] = [];
 
     try {
       for (const store of storesToRotate) {
+        // Pre-flight strict vacuum before mutating any keys or files (catches txDepth > 0 / busy readers early).
+        store.vacuum({ strict: true });
+
         const turns = store.hasTable("turns")
           ? store
               .all<{ id: number; said: string; reply: string }>(
@@ -1875,219 +2095,140 @@ export class EncryptedStore {
         });
       }
 
-      // Switch active key material ONLY after all existing files and SQLite rows verified cleanly.
-      if (typeof newKeyOrPassphrase !== "string") {
-        const nextKey = Buffer.from(newKeyOrPassphrase);
-        if (this.keyring && this.secretBackendResolution.backend === "os-keyring") {
+      const prevPassphrase = this.passphrase;
+      const prevRawMasterKey = this.rawMasterKey ? Buffer.from(this.rawMasterKey) : null;
+      const prevFieldSalt = this.fieldSalt ? Buffer.from(this.fieldSalt) : null;
+      const prevBlindKeyCache = this.blindKeyCache ? Buffer.from(this.blindKeyCache) : null;
+      const useOsKeyring =
+        typeof newKeyOrPassphrase !== "string" &&
+        this.keyring !== undefined &&
+        this.secretBackendResolution.backend === "os-keyring";
+      let prevKeyringSecret: Buffer | null = null;
+      if (useOsKeyring && this.keyring) {
+        try {
+          const existingSecret = this.keyring.getSecret(this.keyringId());
+          prevKeyringSecret = existingSecret ? Buffer.from(existingSecret) : prevRawMasterKey;
+        } catch (error) {
+          throw this.wrapKeyringError(error, detectExistingCiphertextSync(this.dataDir));
+        }
+      }
+
+      const restoreInMemoryKeyState = (): void => {
+        this.scryptCache.clear();
+        this.passphrase = prevPassphrase;
+        this.rawMasterKey = prevRawMasterKey ? Buffer.from(prevRawMasterKey) : null;
+        this.fieldSalt = prevFieldSalt ? Buffer.from(prevFieldSalt) : null;
+        this.blindKeyCache = prevBlindKeyCache ? Buffer.from(prevBlindKeyCache) : null;
+      };
+
+      const stagedFiles: {
+        item: (typeof pending)[number];
+        tmpPath: string;
+      }[] = [];
+      const committedRenames: typeof stagedFiles = [];
+      const mutatedStores: StoreRotationSnapshot[] = [];
+      let keyringUpdated = false;
+
+      try {
+        // 1. Switch in-memory key material first (without touching external keyring or disk yet).
+        this.scryptCache.clear();
+        this.blindKeyCache = null;
+        this.fieldSalt = null;
+        if (typeof newKeyOrPassphrase !== "string") {
+          this.passphrase = null;
+          this.rawMasterKey = Buffer.from(newKeyOrPassphrase);
+        } else {
+          this.passphrase = newKeyOrPassphrase;
+          this.rawMasterKey = null;
+        }
+
+        // 2. Stage all new `.enc` temp files in `dataDir` before mutating keyring or SQLite.
+        const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+        for (const item of pending) {
+          await this.assertNotSymlink(item.targetPath);
+          const reWrapped = this.seal(item.plaintext, item.name);
+          const encoded = Buffer.from(JSON.stringify(reWrapped, null, 2), "utf8");
+          if (!this.unseal(encoded.toString("utf8"), item.name).equals(item.plaintext)) {
+            throw new Error(`Key rotation verification failed for staged "${item.name}".`);
+          }
+          const tmpPath = `${item.targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+          let handle: Awaited<ReturnType<typeof open>> | null = null;
           try {
-            this.keyring.setSecret(this.keyringId(), nextKey);
+            handle = await open(
+              tmpPath,
+              fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+              0o600,
+            );
+            await handle.writeFile(encoded);
+            await handle.close();
+            handle = null;
+            await chmod(tmpPath, 0o600).catch(() => undefined);
+          } catch (writeErr) {
+            if (handle) {
+              await handle.close().catch(() => undefined);
+            }
+            await rm(tmpPath, { force: true }).catch(() => undefined);
+            throw writeErr;
+          }
+          stagedFiles.push({ item, tmpPath });
+        }
+
+        // 3. Re-seal SQLite stores and strictly vacuum + truncate WAL.
+        for (const snap of storeSnapshots) {
+          mutatedStores.push(snap);
+          this.applyStoreRotationSnapshot(snap, memoriesById);
+          snap.store.vacuum({ strict: true });
+        }
+
+        // 4. Persist OS keyring secret after staging & SQLite vacuum succeed.
+        if (useOsKeyring && this.keyring && typeof newKeyOrPassphrase !== "string") {
+          try {
+            this.keyring.setSecret(this.keyringId(), Buffer.from(newKeyOrPassphrase));
+            keyringUpdated = true;
           } catch (error) {
             throw this.wrapKeyringError(error, detectExistingCiphertextSync(this.dataDir));
           }
         }
-        this.scryptCache.clear();
-        this.blindKeyCache = null;
-        this.fieldSalt = null;
-        this.passphrase = null;
-        this.rawMasterKey = nextKey;
-      } else {
-        this.scryptCache.clear();
-        this.blindKeyCache = null;
-        this.fieldSalt = null;
-        this.passphrase = newKeyOrPassphrase;
-        this.rawMasterKey = null;
-      }
 
-      for (const snap of storeSnapshots) {
-        const { store } = snap;
-        const hasTurnWords = store.hasTable("turn_words");
-        const hasMemoryWords = store.hasTable("memory_words");
-        const hasMemoryTrigrams = store.hasTable("memory_trigrams");
-        const hasEpisodeWords = store.hasTable("episode_words");
-        const hasConnectorWords = store.hasTable("connector_words");
-
-        const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
-
-        store.together(() => {
-          for (const turn of snap.turns) {
-            store.run(
-              "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
-              this.sealField(turn.said, "turn:said"),
-              this.sealField(turn.reply, "turn:reply"),
-              turn.id,
-            );
-            if (hasTurnWords) {
-              store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
-              const fts = tokenize(`${turn.said} ${turn.reply}`)
-                .map((t) => this.blindToken(t))
-                .filter(Boolean)
-                .join(" ");
-              if (fts) {
-                store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", turn.id, fts);
-              }
+        // 5. Atomically finalize staged `.enc` renames.
+        for (const staged of stagedFiles) {
+          await this.assertNotSymlink(staged.item.targetPath);
+          await rename(staged.tmpPath, staged.item.targetPath);
+          committedRenames.push(staged);
+        }
+      } catch (error) {
+        // Clean up any unrenamed staged temp files.
+        for (const staged of stagedFiles) {
+          await rm(staged.tmpPath, { force: true }).catch(() => undefined);
+        }
+        // Best-effort restore any `.enc` files that were already renamed.
+        for (const committed of committedRenames) {
+          await this.writeAtomicPrivate(committed.item.targetPath, committed.item.origBytes).catch(
+            () => undefined,
+          );
+        }
+        // Restore in-memory key state back to the previous key.
+        restoreInMemoryKeyState();
+        // Best-effort restore keyring secret if it was mutated.
+        if (keyringUpdated && this.keyring && prevKeyringSecret) {
+          try {
+            this.keyring.setSecret(this.keyringId(), Buffer.from(prevKeyringSecret));
+          } catch {
+            // Preserve original failure error.
+          }
+        }
+        // Re-seal any mutated SQLite stores back to the previous key.
+        for (const snap of mutatedStores) {
+          try {
+            this.applyStoreRotationSnapshot(snap, memoriesById);
+            if (!snap.store.vacuum({ strict: false })) {
+              snap.store.settle();
             }
+          } catch {
+            // Preserve original failure error.
           }
-
-          for (const fact of snap.facts) {
-            store.run(
-              "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
-              fact.subject ? this.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
-              fact.field ? this.sealField(fact.field, `fact:${fact.id}:field`) : "",
-              fact.value ? this.sealField(fact.value, `fact:${fact.id}:value`) : "",
-              this.sealField(fact.text, `fact:${fact.id}:text`),
-              fact.quarantineReason
-                ? this.sealField(fact.quarantineReason, `fact:${fact.id}:quarantine_reason`)
-                : fact.quarantineReason,
-              fact.id,
-            );
-            if (hasMemoryWords) {
-              store.run("DELETE FROM memory_words WHERE id = ?", fact.id);
-              if (fact.active) {
-                const memObj = memoriesById.get(fact.id);
-                const rawText = memObj
-                  ? searchableText(memObj)
-                  : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
-                const fts = tokenize(rawText)
-                  .map((t) => this.blindToken(t))
-                  .filter(Boolean)
-                  .join(" ");
-                if (fts) {
-                  store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
-                }
-              }
-            }
-            if (hasMemoryTrigrams) {
-              store.run("DELETE FROM memory_trigrams WHERE id = ?", fact.id);
-            }
-          }
-
-          for (const edge of snap.edges) {
-            store.run(
-              "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
-              this.sealField(edge.sourceEntity, `edge:${edge.id}:source`),
-              this.sealField(edge.relation, `edge:${edge.id}:relation`),
-              this.sealField(edge.targetEntity, `edge:${edge.id}:target`),
-              edge.namespace ? this.sealField(edge.namespace, `edge:${edge.id}:namespace`) : "",
-              edge.id,
-            );
-          }
-
-          for (const rule of snap.ownerRules) {
-            store.run(
-              "UPDATE owner_rules SET text = ? WHERE id = ?",
-              this.sealField(rule.text, `owner_rule:${rule.id}:text`),
-              rule.id,
-            );
-          }
-
-          for (const ctx of snap.episodeContexts) {
-            store.run(
-              `UPDATE episode_contexts
-               SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
-                   transcript_excerpt = ?, url = ?
-               WHERE episode_id = ?`,
-              ctx.windowTitle
-                ? this.sealField(ctx.windowTitle, `ep:${ctx.episodeId}:window_title`)
-                : "",
-              ctx.fileUri ? this.sealField(ctx.fileUri, `ep:${ctx.episodeId}:file_uri`) : "",
-              ctx.calendarEvent
-                ? this.sealField(ctx.calendarEvent, `ep:${ctx.episodeId}:calendar_event`)
-                : "",
-              this.sealField(ctx.participantsJson, `ep:${ctx.episodeId}:participants`),
-              ctx.transcriptExcerpt
-                ? this.sealField(ctx.transcriptExcerpt, `ep:${ctx.episodeId}:transcript`)
-                : "",
-              ctx.url ? this.sealField(ctx.url, `ep:${ctx.episodeId}:url`) : "",
-              ctx.episodeId,
-            );
-          }
-
-          for (const ep of snap.episodes) {
-            store.run(
-              "UPDATE episodes SET summary = ? WHERE id = ?",
-              this.sealField(ep.summary, `ep:${ep.id}:summary`),
-              ep.id,
-            );
-            if (hasEpisodeWords) {
-              store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
-              const ctx = contextByEpId.get(ep.id);
-              const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
-              const rawText = [
-                ep.summary,
-                ep.activeApp,
-                weekdayToken(ep.at),
-                ctx?.windowTitle ?? "",
-                ctx?.fileUri ?? "",
-                ctx?.calendarEvent ?? "",
-                ...participants,
-                ctx?.transcriptExcerpt ?? "",
-                ctx?.url ?? "",
-              ]
-                .filter(Boolean)
-                .join(" ");
-              const words = tokenize(rawText)
-                .map((t) => this.blindToken(t))
-                .filter(Boolean)
-                .join(" ");
-              if (words) {
-                store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, words);
-              }
-            }
-          }
-
-          for (const item of snap.connectorItems) {
-            store.run(
-              `UPDATE connector_items
-               SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
-               WHERE id = ?`,
-              this.sealField(item.sourceUri, `conn:${item.id}:source_uri`),
-              item.title ? this.sealField(item.title, `conn:${item.id}:title`) : "",
-              this.sealField(item.text, `conn:${item.id}:text`),
-              this.sealField(item.tagsJson, `conn:${item.id}:tags`),
-              this.sealField(item.metadataJson, `conn:${item.id}:metadata`),
-              item.id,
-            );
-            if (hasConnectorWords) {
-              store.run("DELETE FROM connector_words WHERE id = ?", item.id);
-              const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
-              const words = tokenize(rawForIndex)
-                .map((t) => this.blindToken(t))
-                .filter(Boolean)
-                .join(" ");
-              if (words) {
-                store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, words);
-              }
-            }
-          }
-
-          for (const st of snap.screenTimeline) {
-            store.run(
-              "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
-              this.sealField(st.app, `st:${st.id}:app`),
-              st.title ? this.sealField(st.title, `st:${st.id}:title`) : "",
-              st.url ? this.sealField(st.url, `st:${st.id}:url`) : "",
-              st.path ? this.sealField(st.path, `st:${st.id}:path`) : "",
-              st.id,
-            );
-          }
-
-          for (const act of snap.actions) {
-            store.run(
-              "UPDATE actions SET detail = ? WHERE id = ?",
-              this.sealField(act.detail, `action:${act.id}:detail`),
-              act.id,
-            );
-          }
-        });
-        store.vacuum();
-      }
-
-      for (const item of pending) {
-        const reWrapped = this.seal(item.plaintext, item.name);
-        await this.writeAtomicPrivate(
-          item.targetPath,
-          Buffer.from(JSON.stringify(reWrapped, null, 2), "utf8"),
-        );
+        }
+        throw error;
       }
 
       return { rotatedFiles: pending.length, rotatedStores: storeSnapshots.length };
