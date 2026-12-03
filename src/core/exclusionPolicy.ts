@@ -506,6 +506,68 @@ function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
   return cur;
 }
 
+function normalizeLeadingEncodedUrlPrefix(raw: string): string {
+  return raw
+    .replace(
+      /^([a-z][a-z0-9+.-]*)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/i,
+      "$1://",
+    )
+    .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
+}
+
+function normalizeEncodedUrlPrefixesInText(raw: string): string {
+  return raw
+    .replace(
+      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%)(https?)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/gi,
+      "$1$2://",
+    )
+    .replace(
+      /(^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(?:%(?:25)*(?:2f|5c)){2}/gi,
+      "$1//",
+    );
+}
+
+function expandBracketedIpv6HostForms(bracketHost: string): string[] {
+  const lower = bracketHost.trim().toLowerCase();
+  const forms = new Set<string>([lower]);
+  if (!lower.startsWith("[") || !lower.endsWith("]")) {
+    return [...forms];
+  }
+  try {
+    const canon = new URL(`https://${lower}`).hostname.toLowerCase();
+    if (canon) {
+      forms.add(canon);
+      const v4Mapped = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(canon);
+      if (v4Mapped) {
+        const hi = Number.parseInt(v4Mapped[1] ?? "0", 16);
+        const lo = Number.parseInt(v4Mapped[2] ?? "0", 16);
+        forms.add(
+          `[::ffff:${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}]`,
+        );
+      }
+    }
+  } catch {
+    // Keep literal bracketed host if WHATWG URL rejects it (e.g., wildcard patterns).
+  }
+  return [...forms];
+}
+
+function expandUrlPatternIpv6Hosts(rawPat: string): string[] {
+  const trimmed = rawPat.trim();
+  const m =
+    /^([a-z*][a-z0-9+.-]*:\/\/)?([^/?#\\@]*@)?(\[[0-9a-f:.]+\])((?::(?:\d+|\*))?(?:[/?#].*)?)$/i.exec(
+      trimmed,
+    );
+  if (!m) return [trimmed];
+  const scheme = m[1] ?? "";
+  const userinfo = m[2] ?? "";
+  const bracketHost = m[3] ?? "";
+  const rest = m[4] ?? "";
+  return expandBracketedIpv6HostForms(bracketHost).map(
+    (h) => `${scheme}${userinfo}${h}${rest}`,
+  );
+}
+
 const PROTOCOL_RELATIVE_URL_RE =
   /^\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23)|$)/i;
 
@@ -515,11 +577,14 @@ const WINDOWS_ENV_PATH_PREFIX_RE =
 function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
+  const prefixNorm = normalizeLeadingEncodedUrlPrefix(t);
   const decoded = safePercentDecode(t).trim();
   const decodedNonWs = safePercentDecodeNonWs(t).trim();
   if (
     /^https?:\/\//i.test(t) ||
     PROTOCOL_RELATIVE_URL_RE.test(t) ||
+    (prefixNorm !== t &&
+      (/^https?:\/\//i.test(prefixNorm) || PROTOCOL_RELATIVE_URL_RE.test(prefixNorm))) ||
     (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded))) ||
     (decodedNonWs !== t &&
       decodedNonWs !== decoded &&
@@ -775,11 +840,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
       const TEXT_REF_PATTERNS: ReadonlyArray<{ re: RegExp; isUrl: boolean }> = [
         {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=https?:\/\/)|url:|uri:)(https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+))/gi,
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%(?=https?:\/\/)|url:|uri:)(https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+))/gi,
           isUrl: true,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
+          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
           isUrl: true,
         },
         {
@@ -919,11 +984,15 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
   for (const rawTag of memory.tags ?? []) {
     const trimmed = rawTag.trim();
     if (!trimmed) continue;
+    const prefixNorm = normalizeEncodedUrlPrefixesInText(trimmed);
     const decoded = safePercentDecode(trimmed);
     const decodedNonWs = safePercentDecodeNonWs(trimmed);
     const tagVariants = [trimmed];
-    if (decodedNonWs !== trimmed) tagVariants.push(decodedNonWs);
-    if (decoded !== trimmed && decoded !== decodedNonWs) tagVariants.push(decoded);
+    if (prefixNorm !== trimmed) tagVariants.push(prefixNorm);
+    if (decodedNonWs !== trimmed && decodedNonWs !== prefixNorm) tagVariants.push(decodedNonWs);
+    if (decoded !== trimmed && decoded !== decodedNonWs && decoded !== prefixNorm) {
+      tagVariants.push(decoded);
+    }
     const rawLower = trimmed.toLowerCase();
     const rawUriPayload = rawLower.startsWith("uri:") ? trimmed.slice(4).trim() : "";
     const rawWasUrl =
@@ -983,11 +1052,19 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
   const rawExcerpt = memory.sourceExcerpt?.trim();
   if (rawExcerpt) {
+    const prefixNormExcerpt = normalizeEncodedUrlPrefixesInText(rawExcerpt);
     const decodedExcerpt = safePercentDecode(rawExcerpt);
     const decodedExcerptNonWs = safePercentDecodeNonWs(rawExcerpt);
     const excerptVariants = [rawExcerpt];
-    if (decodedExcerptNonWs !== rawExcerpt) excerptVariants.push(decodedExcerptNonWs);
-    if (decodedExcerpt !== rawExcerpt && decodedExcerpt !== decodedExcerptNonWs) {
+    if (prefixNormExcerpt !== rawExcerpt) excerptVariants.push(prefixNormExcerpt);
+    if (decodedExcerptNonWs !== rawExcerpt && decodedExcerptNonWs !== prefixNormExcerpt) {
+      excerptVariants.push(decodedExcerptNonWs);
+    }
+    if (
+      decodedExcerpt !== rawExcerpt &&
+      decodedExcerpt !== decodedExcerptNonWs &&
+      decodedExcerpt !== prefixNormExcerpt
+    ) {
       excerptVariants.push(decodedExcerpt);
     }
     const rawExcerptWasUrl = isFileOrUrlToken(rawExcerpt) === "url";
@@ -1012,7 +1089,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 }
 
 function urlPatternHasExplicitPort(pattern: string): boolean {
-  const afterScheme = pattern.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const afterScheme = pattern.trim().replace(/^[a-z*][a-z0-9+.-]*:\/\//i, "");
   const authority = afterScheme.split("/", 1)[0] ?? "";
   return /:\d+$|:\*$/.test(authority);
 }
@@ -1028,7 +1105,7 @@ export class ExclusionPolicy {
   private readonly caseInsensitivePaths: boolean;
   private readonly customRules: ExclusionRule[] = [];
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
-  private readonly compiledUrlRegexes = new Map<string, RegExp>();
+  private readonly compiledUrlRegexes = new Map<string, RegExp[]>();
 
   constructor(options: ExclusionPolicyOptions = {}) {
     this.home = options.home ?? homedir();
@@ -1145,13 +1222,13 @@ export class ExclusionPolicy {
     return regexes;
   }
 
-  private urlRegExpFor(glob: string): RegExp {
-    let re = this.compiledUrlRegexes.get(glob);
-    if (!re) {
-      re = urlGlobToRegExp(glob);
-      this.compiledUrlRegexes.set(glob, re);
+  private urlRegExpsFor(glob: string): RegExp[] {
+    let regexes = this.compiledUrlRegexes.get(glob);
+    if (!regexes) {
+      regexes = expandUrlPatternIpv6Hosts(glob).map((variant) => urlGlobToRegExp(variant));
+      this.compiledUrlRegexes.set(glob, regexes);
     }
-    return re;
+    return regexes;
   }
 
   listRules(): ExclusionRule[] {
@@ -1296,18 +1373,24 @@ export class ExclusionPolicy {
         const explicitPort = parsed.port || explicitPortMatch?.[1] || "";
         const portSuffix = parsed.port ? `:${parsed.port}` : "";
         const explicitPortSuffix = explicitPort ? `:${explicitPort}` : "";
-        const authorities = new Set(
-          [
-            hostLower ? `${hostLower}${portSuffix}` : "",
-            decodedHost ? `${decodedHost}${portSuffix}` : "",
-            rawBracketHost ? `${rawBracketHost}${portSuffix}` : "",
-            hostLower && explicitPortSuffix ? `${hostLower}${explicitPortSuffix}` : "",
-            decodedHost && explicitPortSuffix ? `${decodedHost}${explicitPortSuffix}` : "",
-            rawBracketHost && explicitPortSuffix ? `${rawBracketHost}${explicitPortSuffix}` : "",
-            rawAuthority,
-          ].filter(Boolean),
-        );
-        const hosts = new Set([hostLower, decodedHost, rawBracketHost].filter(Boolean));
+        const baseHosts = [hostLower, decodedHost, rawBracketHost].filter(Boolean);
+        const hosts = new Set<string>();
+        for (const h of baseHosts) {
+          hosts.add(h);
+          if (h.startsWith("[") && h.endsWith("]")) {
+            for (const eh of expandBracketedIpv6HostForms(h)) {
+              hosts.add(eh);
+              hostCandidates.add(eh);
+            }
+          }
+        }
+        const authorities = new Set<string>([rawAuthority].filter(Boolean));
+        for (const h of hosts) {
+          authorities.add(`${h}${portSuffix}`);
+          if (explicitPortSuffix) {
+            authorities.add(`${h}${explicitPortSuffix}`);
+          }
+        }
         const rawPath = parsed.pathname;
         const decodedPath = safePercentDecode(rawPath);
         const collapsedRaw = posix.normalize(
@@ -1397,7 +1480,13 @@ export class ExclusionPolicy {
             const cleanHost = (hostPortMatch?.[1] ?? hostPortLower).replace(/\.+$/, "");
             const cleanPort = hostPortMatch?.[2] ?? "";
             if (cleanHost && !/[\s/\\?#]/.test(cleanHost)) {
-              hostCandidates.add(cleanHost);
+              const expandedHosts =
+                cleanHost.startsWith("[") && cleanHost.endsWith("]")
+                  ? expandBracketedIpv6HostForms(cleanHost)
+                  : [cleanHost];
+              for (const h of expandedHosts) {
+                hostCandidates.add(h);
+              }
               const splitTail = (t: string): [string, string] => {
                 const qIdx = t.search(/[?#]/);
                 return qIdx >= 0 ? [t.slice(0, qIdx), t.slice(qIdx)] : [t, ""];
@@ -1419,28 +1508,30 @@ export class ExclusionPolicy {
                 const pLower = pVar.toLowerCase();
                 const pClean = pLower.replace(/\/+$/, "") || "";
                 const qLower = qVar.toLowerCase();
-                const normAuth = cleanPort ? `${cleanHost}:${cleanPort}` : cleanHost;
-                if (hasSchemeNow) {
-                  withPortCandidates.add(`${schemePrefix}${normAuth}${pClean}`);
-                  withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}${qLower}`);
-                  if (cleanPort) {
-                    portlessCandidates.add(`${schemePrefix}${cleanHost}${pClean}`);
-                    portlessCandidates.add(`${schemePrefix}${cleanHost}${pLower}${qLower}`);
-                  }
-                } else {
-                  withPortCandidates.add(`${normAuth}${pClean}`);
-                  withPortCandidates.add(`${normAuth}${pLower}${qLower}`);
-                  withPortCandidates.add(`https://${normAuth}${pClean}`);
-                  withPortCandidates.add(`http://${normAuth}${pClean}`);
-                  withPortCandidates.add(`https://${normAuth}${pLower}${qLower}`);
-                  withPortCandidates.add(`http://${normAuth}${pLower}${qLower}`);
-                  if (cleanPort) {
-                    portlessCandidates.add(`${cleanHost}${pClean}`);
-                    portlessCandidates.add(`${cleanHost}${pLower}${qLower}`);
-                    portlessCandidates.add(`https://${cleanHost}${pClean}`);
-                    portlessCandidates.add(`http://${cleanHost}${pClean}`);
-                    portlessCandidates.add(`https://${cleanHost}${pLower}${qLower}`);
-                    portlessCandidates.add(`http://${cleanHost}${pLower}${qLower}`);
+                for (const h of expandedHosts) {
+                  const normAuth = cleanPort ? `${h}:${cleanPort}` : h;
+                  if (hasSchemeNow) {
+                    withPortCandidates.add(`${schemePrefix}${normAuth}${pClean}`);
+                    withPortCandidates.add(`${schemePrefix}${normAuth}${pLower}${qLower}`);
+                    if (cleanPort) {
+                      portlessCandidates.add(`${schemePrefix}${h}${pClean}`);
+                      portlessCandidates.add(`${schemePrefix}${h}${pLower}${qLower}`);
+                    }
+                  } else {
+                    withPortCandidates.add(`${normAuth}${pClean}`);
+                    withPortCandidates.add(`${normAuth}${pLower}${qLower}`);
+                    withPortCandidates.add(`https://${normAuth}${pClean}`);
+                    withPortCandidates.add(`http://${normAuth}${pClean}`);
+                    withPortCandidates.add(`https://${normAuth}${pLower}${qLower}`);
+                    withPortCandidates.add(`http://${normAuth}${pLower}${qLower}`);
+                    if (cleanPort) {
+                      portlessCandidates.add(`${h}${pClean}`);
+                      portlessCandidates.add(`${h}${pLower}${qLower}`);
+                      portlessCandidates.add(`https://${h}${pClean}`);
+                      portlessCandidates.add(`http://${h}${pClean}`);
+                      portlessCandidates.add(`https://${h}${pLower}${qLower}`);
+                      portlessCandidates.add(`http://${h}${pLower}${qLower}`);
+                    }
                   }
                 }
               }
@@ -1450,9 +1541,7 @@ export class ExclusionPolicy {
       }
     };
 
-    const normalizedInput = trimmed
-      .replace(/^([a-z][a-z0-9+.-]*)%(?:25)*3a(?:%(?:25)*(?:2f|5c)){2}/i, "$1://")
-      .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
+    const normalizedInput = normalizeLeadingEncodedUrlPrefix(trimmed);
     collectUrlForms(normalizedInput);
 
     for (const hostLower of hostCandidates) {
@@ -1464,21 +1553,16 @@ export class ExclusionPolicy {
         const cleanPat = pat.trim().toLowerCase().replace(/\.+$/, "");
         if (!cleanPat.includes("://") && !cleanPat.includes("/")) {
           // Domain-level rule e.g. `bank.example.com`, `*.bank.example.com`, or `[::1]`
-          let canonicalPat = cleanPat;
-          if (cleanPat.startsWith("[") && cleanPat.endsWith("]")) {
-            try {
-              canonicalPat = new URL(`https://${cleanPat}`).hostname.toLowerCase();
-            } catch {
-              // Keep literal bracketed pattern if WHATWG URL rejects it.
-            }
-          }
+          const patForms =
+            cleanPat.startsWith("[") && cleanPat.endsWith("]")
+              ? expandBracketedIpv6HostForms(cleanPat)
+              : [cleanPat];
           for (const hostLower of hostCandidates) {
             if (cleanPat.startsWith("*.")) {
               const suffix = cleanPat.slice(1);
               if (hostLower === cleanPat.slice(2) || hostLower.endsWith(suffix)) return true;
             } else if (
-              hostLower === cleanPat ||
-              hostLower === canonicalPat ||
+              patForms.some((p) => hostLower === p) ||
               hostLower.endsWith(`.${cleanPat}`)
             ) {
               return true;
@@ -1486,14 +1570,16 @@ export class ExclusionPolicy {
           }
           continue;
         }
-        const re = this.urlRegExpFor(pat);
+        const regexes = this.urlRegExpsFor(pat);
         const allowPortless = !urlPatternHasExplicitPort(pat);
-        for (const c of withPortCandidates) {
-          if (re.test(c)) return true;
-        }
-        if (allowPortless) {
-          for (const c of portlessCandidates) {
+        for (const re of regexes) {
+          for (const c of withPortCandidates) {
             if (re.test(c)) return true;
+          }
+          if (allowPortless) {
+            for (const c of portlessCandidates) {
+              if (re.test(c)) return true;
+            }
           }
         }
       }

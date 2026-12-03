@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
 import {
+  collectPrivacySignalsFromValue,
   ExclusionPolicy,
   extractDomainCandidates,
   extractMemoryPathRefs,
@@ -766,5 +767,168 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       expect(extractMemoryPathRefs({ sourceExcerpt: `Visit ${bad}` }).filter((r) => r.isUrlField)).toEqual([]);
     }
     expect(performance.now() - redosStart).toBeLessThan(1500);
+  });
+
+  it("extracts and blocks encoded URL prefixes with encoded userinfo delimiters and path-scoped IPv4-mapped IPv6 rules symmetrically", async () => {
+    const root = await makeTempDir("astra-excl-i10-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const defaultPolicy = new ExclusionPolicy({ home, workspace: home });
+
+    // 1. Encoded URL prefixes + encoded authority delimiters in userinfo (%2F/%3F/%23/%5C)
+    const encPrefixUrls = [
+      "https%3a%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "http%3a%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "https%3A%2F%2Fuser%3Fname:p%40ss@chase.com%2faccounts",
+      "https%3a%2f%2fuser%23name:p%40ss@chase.com%2faccounts",
+      "https%3a%2f%2fuser%5Cname:p%40ss@chase.com%2faccounts",
+      "https%253a%252f%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "https:%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2F%2Fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%3Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%23name:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%5Cname:p%40ss@chase.com%2faccounts",
+      "%252f%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+    ];
+    for (const url of encPrefixUrls) {
+      expect(isBankingUrl(url), `bank:${url}`).toBe(true);
+      expect(defaultPolicy.isExcluded({ url }), `excl:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceUri: url }), `src:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ tags: [`uri:${url}`] }), `tag:${url}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${url}` }), `exc:${url}`).toBe(true);
+
+      const refs = extractMemoryPathRefs({ sourceExcerpt: `Visit ${url}`, tags: [`uri:${url}`] });
+      expect(
+        refs.some(
+          (r) =>
+            r.isUrlField &&
+            r.ref.includes("chase.com%2faccounts") &&
+            (r.ref.startsWith("https://") || r.ref.startsWith("http://") || r.ref.startsWith("//")),
+        ),
+        `intactRef:${url}`,
+      ).toBe(true);
+
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Visit ${url}`, buckets);
+      expect(
+        [...buckets.urls].some((u) => extractHostnameFromUrlLike(u) === "chase.com"),
+        `collectHost:${url}`,
+      ).toBe(true);
+    }
+
+    // Benign controls remain unblocked & non-URL
+    for (const benign of [
+      "/var/www/README.md",
+      "//usr/bin/env",
+      "// TODO: fix",
+      "%2fvar%2fwww%2fREADME.md",
+    ]) {
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `See ${benign}` }), `benign:${benign}`).toBe(false);
+      expect(
+        extractMemoryPathRefs({ sourceExcerpt: `See ${benign}` }).filter((r) => r.isUrlField),
+        `benignUrlRefs:${benign}`,
+      ).toEqual([]);
+    }
+
+    // 2. Path-scoped IPv4-mapped IPv6 & canonicalized IPv6 rules (symmetric)
+    const mappedToHex = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["https://[::ffff:127.0.0.1]/login*"],
+    });
+    const hexToMapped = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["https://[::ffff:7f00:1]/login*"],
+    });
+    const canonical2001 = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["https://[2001:db8:0:0::1]/login*"],
+    });
+    const portScoped = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["https://[::ffff:127.0.0.1]:8443/login*"],
+    });
+
+    for (const v6Url of [
+      "https://[::ffff:7f00:1]/login",
+      "https://[::ffff:127.0.0.1]/login",
+      "https://[0:0:0:0:0:ffff:7f00:1]/login",
+      "//user:p%40ss@[::ffff:7f00:1]%2flogin",
+      "//user:p%40ss@[::ffff:127.0.0.1]%2flogin",
+      "https%3a%2f%2fuser%2Fname:p%40ss@[::ffff:7f00:1]%2flogin",
+      "%2f%2fuser%2Fname:p%40ss@[::ffff:7f00:1]%2flogin",
+      "https://[::ffff:7f00:1]:8443/login",
+    ]) {
+      expect(mappedToHex.isExcluded({ url: v6Url }), `mappedToHex:${v6Url}`).toBe(true);
+      expect(hexToMapped.isExcluded({ url: v6Url }), `hexToMapped:${v6Url}`).toBe(true);
+      expect(mappedToHex.isMemoryExcluded({ sourceExcerpt: `Visit ${v6Url}` }), `exc:${v6Url}`).toBe(true);
+    }
+
+    for (const benignV6 of [
+      "https://[::ffff:7f00:1]/public",
+      "https://[::ffff:127.0.0.1]/public",
+      "https://[::1]/login",
+      "https://[::ffff:0:7f00:1]/login",
+    ]) {
+      expect(mappedToHex.isExcluded({ url: benignV6 }), `benignMapped:${benignV6}`).toBe(false);
+      expect(hexToMapped.isExcluded({ url: benignV6 }), `benignHex:${benignV6}`).toBe(false);
+    }
+
+    expect(canonical2001.isExcluded({ url: "https://[2001:db8::1]/login" })).toBe(true);
+    expect(canonical2001.isExcluded({ url: "//user:p%40ss@[2001:db8::1]%2flogin" })).toBe(true);
+    expect(canonical2001.isExcluded({ url: "https://[2001:db8::1]/public" })).toBe(false);
+    expect(portScoped.isExcluded({ url: "https://[::ffff:7f00:1]:8443/login" })).toBe(true);
+    expect(portScoped.isExcluded({ url: "https://[::ffff:7f00:1]/login" })).toBe(false);
+
+    // MemoryStore.save rejection + retroactive Recall suppression on path-scoped IPv4-mapped IPv6
+    const mem = new MemoryStore(join(root, "i10-v6.json"), undefined, { exclusionPolicy: mappedToHex });
+    await mem.load();
+    await expect(
+      mem.save({
+        kind: "fact",
+        text: "Mapped IPv6 secret",
+        tags: ["uri:https://[::ffff:7f00:1]/login"],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      mem.save({
+        kind: "fact",
+        text: "Mapped IPv6 proto secret",
+        tags: ["uri://user:p%40ss@[::ffff:7f00:1]%2flogin"],
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    const retroPolicy = new ExclusionPolicy({ home, workspace: home });
+    const retroMem = new MemoryStore(join(root, "i10-retro.json"), undefined, { exclusionPolicy: retroPolicy });
+    await retroMem.load();
+    await retroMem.save({
+      kind: "fact",
+      text: "RETRO_V6_MAPPED secret",
+      tags: ["uri:https://[::ffff:7f00:1]/login"],
+    });
+    retroPolicy.addRule({ urls: ["https://[::ffff:127.0.0.1]/login*"] });
+    const retroRecall = new Recall(retroMem, dummyEmbedder, undefined, { exclusionPolicy: retroPolicy });
+    expect((await retroRecall.unifiedSearch("RETRO_V6_MAPPED")).memories).toEqual([]);
+
+    // ReDoS linear timing check for encoded prefix patterns up to n=20000
+    const encRedosStart = performance.now();
+    for (const bad of [
+      `https${"%25".repeat(20000)}2f`,
+      `%2f%2f${"a@".repeat(20000)}!`,
+      `https%3a%2f%2f${"a@".repeat(20000)}!`,
+    ]) {
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: `Visit ${bad}` })).toBe(false);
+    }
+    expect(performance.now() - encRedosStart).toBeLessThan(1500);
   });
 });

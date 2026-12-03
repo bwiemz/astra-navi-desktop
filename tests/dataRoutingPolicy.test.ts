@@ -2,11 +2,13 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
 import {
   DataRoutingPolicy,
   DataRoutingPolicyViolationError,
   isLockedDefaultRuleId,
 } from "../src/core/dataRoutingPolicy.ts";
+import { collectPrivacySignalsFromValue } from "../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../src/core/hybridPipeline.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { extractHostnameFromUrlLike, isBankingUrl } from "../src/core/privacyDefaults.ts";
@@ -549,5 +551,109 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
         `allowed:${benignUrl}`,
       ).toBe(true);
     }
+  });
+
+  it("blocks encoded URL prefixes with encoded userinfo delimiters across collectPrivacySignalsFromValue, DataRoutingPolicy, and ModelRouter cascade", async () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ content: [{ type: "text", text: "cloud-escalated" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-cascade-i10",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: policy,
+      initialBindings: [
+        { taskId: "default", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    const encodedVectors = [
+      "https%3a%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "http%3a%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "https%3A%2F%2Fuser%3Fname:p%40ss@chase.com%2faccounts",
+      "https%3a%2f%2fuser%23name:p%40ss@chase.com%2faccounts",
+      "https%3a%2f%2fuser%5Cname:p%40ss@chase.com%2faccounts",
+      "https%253a%252f%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2F%2Fuser%2Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%3Fname:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%23name:p%40ss@chase.com%2faccounts",
+      "%2f%2fuser%5Cname:p%40ss@chase.com%2faccounts",
+      "%252f%252fuser%2Fname:p%40ss@chase.com%2faccounts",
+    ];
+
+    for (const [i, url] of encodedVectors.entries()) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Visit ${url}`, buckets);
+      const decision = policy.evaluate({
+        urls: [...buckets.urls],
+        paths: [...buckets.paths],
+        targetLocality: "remote-internet",
+      });
+      expect(decision.allowed, `drp:${url}`).toBe(false);
+      expect(decision.matchedRuleId, `rule:${url}`).toBe("default-banking-sites");
+
+      const { session } = router.createSessionForTask({ taskId: `cascade-enc-${i}`, systemPrompt: "sys" });
+      await session.prompt(`First inspect ${url} and then summarize`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Benign controls remain allowed and escalate cleanly
+    const benignBuckets = {
+      paths: new Set<string>(),
+      urls: new Set<string>(),
+      apps: new Set<string>(),
+      titles: new Set<string>(),
+      dataKinds: new Set<string>(),
+    };
+    collectPrivacySignalsFromValue("See /var/www/README.md, //usr/bin/env, and // TODO: fix", benignBuckets);
+    expect(
+      policy.evaluate({
+        urls: [...benignBuckets.urls],
+        paths: [...benignBuckets.paths],
+        targetLocality: "remote-internet",
+      }).allowed,
+    ).toBe(true);
+    expect(
+      policy.evaluate({
+        urls: ["https%3a%2f%2fchase.com%2fname@example.com%2fpublic"],
+        targetLocality: "remote-internet",
+      }).allowed,
+    ).toBe(true);
+
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "cascade-benign-i10",
+      systemPrompt: "sys",
+    });
+    const benignReply = await benignSession.prompt("First inspect //usr/bin/env and /var/www/README.md and then summarize");
+    expect(benignReply).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
   });
 });

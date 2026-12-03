@@ -139,7 +139,10 @@ export function isBankingHostname(rawHost: string): boolean {
 
 function normalizeLeadingEncodedUrlPrefix(raw: string): string {
   return raw
-    .replace(/^([a-z][a-z0-9+.-]*)%(?:25)*3a(?:%(?:25)*(?:2f|5c)){2}/i, "$1://")
+    .replace(
+      /^([a-z][a-z0-9+.-]*)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/i,
+      "$1://",
+    )
     .replace(/^(?:%(?:25)*(?:2f|5c)){2}/i, "//");
 }
 
