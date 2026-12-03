@@ -589,6 +589,19 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
     const sums = parseSha256Sums(`${digest}  astra-navi-1.0.0.AppImage\n`);
     expect(sums.get("astra-navi-1.0.0.AppImage")).toBe(digest);
     expect(() => parseSha256Sums(`${digest}  ../escape.AppImage\n`)).toThrow(/Unsafe filename/);
+    expect(() => parseSha256Sums(`${digest}  .\n`)).toThrow(/Unsafe filename/);
+
+    // Malformed repeated-v tag (e.g. "vv1.0.0") rejected fail-closed
+    const repeatedVTag = await checkGithubReleaseUpdate({
+      currentVersion: "1.0.0-rc.1",
+      env: {},
+      exists: () => false,
+      fetchImpl: vi.fn(
+        async () => new Response(JSON.stringify({ tag_name: "vv1.0.0" }), { status: 200 }),
+      ) as unknown as typeof fetch,
+    });
+    expect(repeatedVTag.status).toBe("error");
+    expect(repeatedVTag.reason).toMatch(/Could not parse latest release version/i);
 
     expect(verifyUpdateArtifactBytes(payload, digest).ok).toBe(true);
     expect(verifyUpdateArtifactBytes(Buffer.from("tampered"), digest).ok).toBe(false);

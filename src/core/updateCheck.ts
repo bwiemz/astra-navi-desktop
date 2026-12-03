@@ -189,7 +189,14 @@ export function parseSha256Sums(content: string): Map<string, string> {
     }
     const digest = match[1]?.toLowerCase() ?? "";
     const fileName = match[2] ?? "";
-    if (!fileName || fileName.includes("/") || fileName.includes("\\") || fileName.includes("..")) {
+    if (
+      !fileName ||
+      fileName === "." ||
+      fileName === ".." ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName.includes("..")
+    ) {
       throw new Error(`Unsafe filename "${fileName}" in SHA256SUMS line ${idx + 1}.`);
     }
     if (map.has(fileName)) {
@@ -301,7 +308,14 @@ export function verifySignedUpdateManifest(
     const url = sanitizePinnedAssetUrl(a["url"]);
     const sha256 = typeof a["sha256"] === "string" ? a["sha256"].trim().toLowerCase() : "";
     const sizeBytes = typeof a["sizeBytes"] === "number" ? a["sizeBytes"] : undefined;
-    if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) {
+    if (
+      !name ||
+      name === "." ||
+      name === ".." ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name.includes("..")
+    ) {
       return { ok: false, reason: "Update manifest asset has an invalid filename." };
     }
     if (!url) {
@@ -511,7 +525,7 @@ export async function checkGithubReleaseUpdate(options: {
     const tag = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
     const latestVersion = tag.replace(/^v/i, "");
     const releaseUrl = sanitizePinnedReleaseUrl(data.html_url);
-    if (!parseSemverFull(latestVersion)) {
+    if (/^v/i.test(latestVersion) || !parseSemverFull(latestVersion)) {
       return {
         status: "error",
         channel,
