@@ -1,0 +1,291 @@
+import { randomBytes } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { chmod, lstat, mkdir, readdir, realpath, rename } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import {
+  EncryptedStore,
+  formatRecoveryKey,
+  parseRecoveryKey,
+  readFileNoFollow,
+  RECOVERY_ENVELOPE_FILE,
+  RECOVERY_ENVELOPE_MAGIC,
+  unsealRecoveryEnvelopePayload,
+  type KeyringSecretBackend,
+} from "./encryptedStore.ts";
+import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
+
+export {
+  formatRecoveryKey,
+  parseRecoveryKey,
+  RECOVERY_ENVELOPE_FILE,
+  RECOVERY_ENVELOPE_MAGIC,
+};
+
+const KEY_LENGTH = 32;
+
+export interface RecoverEncryptedStoreOptions {
+  dataDir: string;
+  recoveryKey?: string;
+  recoveryPassphrase?: string;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  rebindKeyring?: boolean;
+  keyFileName?: string;
+}
+
+export interface RecoverEncryptedStoreResult {
+  store: EncryptedStore;
+  method: "recovery-key" | "recovery-envelope" | "passphrase";
+  reboundToKeyring: boolean;
+  rotatedToKeyring: boolean;
+}
+
+export interface QuarantineLockedDataDirResult {
+  quarantineDir: string | null;
+  movedFiles: string[];
+}
+
+function isRecoveryEnvelopeTarget(name: string): boolean {
+  return (
+    name.endsWith(".enc") ||
+    name === "her.db" ||
+    name === "her.db-wal" ||
+    name === "her.db-shm" ||
+    name === RECOVERY_ENVELOPE_FILE
+  );
+}
+
+/**
+ * Checks safely (without following symlinks) whether a passphrase-wrapped
+ * `recovery-envelope.json` regular file exists in `dataDir`.
+ */
+export function hasRecoveryEnvelope(dataDir: string): boolean {
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return false;
+  const envelopePath = join(resolve(dataDir), RECOVERY_ENVELOPE_FILE);
+  try {
+    const st = lstatSync(envelopePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Recovers access to an encrypted `dataDir` using an `ANRK1-...` recovery key,
+ * a `recovery-envelope.json` recovery passphrase, or direct `scrypt` passphrase fallback.
+ *
+ * Verifies all existing `.enc` and sealed `her.db` ciphertext BEFORE touching `keyring`
+ * or `dataDir`. When `rebindKeyring !== false` and `keyring` + `os-keyring` backend is
+ * usable, re-binds (or rotates from `scrypt`) into the OS keyring.
+ */
+export async function recoverEncryptedStoreAccess(
+  options: RecoverEncryptedStoreOptions,
+): Promise<RecoverEncryptedStoreResult> {
+  if (!options.dataDir || typeof options.dataDir !== "string" || options.dataDir.trim() === "") {
+    throw new Error("recoverEncryptedStoreAccess requires a non-empty dataDir.");
+  }
+  const resolvedDir = resolve(options.dataDir);
+  const cleanKey =
+    typeof options.recoveryKey === "string" && options.recoveryKey.trim().length > 0
+      ? options.recoveryKey.trim()
+      : null;
+  const cleanPassphrase =
+    typeof options.recoveryPassphrase === "string" && options.recoveryPassphrase.trim().length > 0
+      ? options.recoveryPassphrase
+      : null;
+
+  if (!cleanKey && !cleanPassphrase) {
+    throw new Error("Provide a recovery key or recovery passphrase.");
+  }
+
+  let method: RecoverEncryptedStoreResult["method"];
+  let recoveredMasterKey: Buffer | null = null;
+  let verifiedStore: EncryptedStore;
+
+  if (cleanKey) {
+    const parsedKey = parseRecoveryKey(cleanKey);
+    const candidate = new EncryptedStore({
+      dataDir: resolvedDir,
+      key: parsedKey,
+      keyFileName: options.keyFileName,
+      secretBackend: options.secretBackend,
+    });
+    candidate.verifyKeyAccess();
+    recoveredMasterKey = parsedKey;
+    verifiedStore = candidate;
+    method = "recovery-key";
+  } else {
+    const pass = cleanPassphrase as string;
+    const envelopePath = join(resolvedDir, RECOVERY_ENVELOPE_FILE);
+    let envelopeRaw: string | null = null;
+    try {
+      envelopeRaw = (await readFileNoFollow(envelopePath)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
+
+    if (envelopeRaw !== null) {
+      const unwrappedKey = unsealRecoveryEnvelopePayload(envelopeRaw, pass);
+      const candidate = new EncryptedStore({
+        dataDir: resolvedDir,
+        key: unwrappedKey,
+        keyFileName: options.keyFileName,
+        secretBackend: options.secretBackend,
+      });
+      candidate.verifyKeyAccess();
+      recoveredMasterKey = unwrappedKey;
+      verifiedStore = candidate;
+      method = "recovery-envelope";
+    } else {
+      const candidate = new EncryptedStore({
+        dataDir: resolvedDir,
+        passphrase: pass,
+        keyFileName: options.keyFileName,
+        secretBackend: options.secretBackend,
+      });
+      candidate.verifyKeyAccess();
+      verifiedStore = candidate;
+      method = "passphrase";
+    }
+  }
+
+  const shouldRebind = options.rebindKeyring !== false;
+  const backendRes = options.secretBackend
+    ? resolveLocalSecretBackend(options.secretBackend)
+    : options.keyring
+      ? resolveLocalSecretBackend({
+          platform: process.platform,
+          safeStorageAvailable: true,
+          hasSecretService: true,
+        })
+      : null;
+  const keyringUsable = Boolean(options.keyring && backendRes?.backend === "os-keyring");
+
+  if (shouldRebind && keyringUsable && options.keyring) {
+    if (recoveredMasterKey !== null) {
+      const boundStore = new EncryptedStore({
+        dataDir: resolvedDir,
+        key: recoveredMasterKey,
+        keyring: options.keyring,
+        secretBackend: options.secretBackend,
+        keyFileName: options.keyFileName,
+      });
+      options.keyring.setSecret(boundStore.getKeyringId(), Buffer.from(recoveredMasterKey));
+      return {
+        store: boundStore,
+        method,
+        reboundToKeyring: true,
+        rotatedToKeyring: false,
+      };
+    }
+
+    // Recovered via `scrypt` passphrase mode: rotate onto a fresh OS-keyring master key.
+    const passStore = new EncryptedStore({
+      dataDir: resolvedDir,
+      passphrase: cleanPassphrase as string,
+      keyring: options.keyring,
+      secretBackend: options.secretBackend,
+      keyFileName: options.keyFileName,
+    });
+    const newMasterKey = randomBytes(KEY_LENGTH);
+    await passStore.rotateKey(newMasterKey);
+    return {
+      store: passStore,
+      method,
+      reboundToKeyring: true,
+      rotatedToKeyring: true,
+    };
+  }
+
+  return {
+    store: verifiedStore,
+    method,
+    reboundToKeyring: false,
+    rotatedToKeyring: false,
+  };
+}
+
+/**
+ * Moves locked encrypted data files (`*.enc`, `her.db*`, `recovery-envelope.json`) into
+ * `<dataDir>/quarantined-locked/<timestamp>/` (`0o700`) so a user can explicitly start
+ * fresh without silent data destruction. Refuses symlinks and requires explicit confirmation.
+ */
+export async function quarantineLockedDataDir(
+  dataDir: string,
+  options: { confirmQuarantine: true } | { confirmQuarantine?: boolean },
+): Promise<QuarantineLockedDataDirResult> {
+  if (options?.confirmQuarantine !== true) {
+    throw new Error("Quarantining locked encrypted data requires confirmQuarantine: true.");
+  }
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") {
+    throw new Error("quarantineLockedDataDir requires a non-empty dataDir.");
+  }
+  const resolvedDir = resolve(dataDir);
+  let dirStat: ReturnType<typeof lstatSync>;
+  try {
+    dirStat = await lstat(resolvedDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { quarantineDir: null, movedFiles: [] };
+    }
+    throw error;
+  }
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(`Refused symlink data directory: "${basename(resolvedDir)}".`);
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Data path is not a directory: "${basename(resolvedDir)}".`);
+  }
+
+  const realDir = await realpath(resolvedDir);
+  const entries = await readdir(realDir, { withFileTypes: true });
+  const candidates: string[] = [];
+
+  for (const entry of entries) {
+    if (!isRecoveryEnvelopeTarget(entry.name)) continue;
+    const full = join(realDir, entry.name);
+    const st = await lstat(full);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused symlink target "${entry.name}".`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refused non-regular file "${entry.name}".`);
+    }
+    candidates.push(entry.name);
+  }
+
+  if (candidates.length === 0) {
+    return { quarantineDir: null, movedFiles: [] };
+  }
+
+  candidates.sort();
+  const quarantineRoot = join(realDir, "quarantined-locked");
+  try {
+    const rootSt = await lstat(quarantineRoot);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error('Refused unsafe "quarantined-locked" directory.');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await mkdir(quarantineRoot, { recursive: true, mode: 0o700 });
+  }
+  await chmod(quarantineRoot, 0o700).catch(() => undefined);
+
+  const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`;
+  const quarantineDir = join(quarantineRoot, stamp);
+  await mkdir(quarantineDir, { recursive: true, mode: 0o700 });
+  await chmod(quarantineDir, 0o700).catch(() => undefined);
+
+  const movedFiles: string[] = [];
+  for (const name of candidates) {
+    const src = join(realDir, name);
+    const dst = join(quarantineDir, name);
+    await rename(src, dst);
+    await chmod(dst, 0o600).catch(() => undefined);
+    movedFiles.push(name);
+  }
+
+  return { quarantineDir, movedFiles };
+}

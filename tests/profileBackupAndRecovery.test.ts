@@ -7,7 +7,20 @@ import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
-import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  KeyUnavailableError,
+  RECOVERY_ENVELOPE_FILE,
+  type KeyringSecretBackend,
+} from "../src/core/encryptedStore.ts";
+import {
+  formatRecoveryKey,
+  hasRecoveryEnvelope,
+  parseRecoveryKey,
+  quarantineLockedDataDir,
+  recoverEncryptedStoreAccess,
+} from "../src/core/keyRecovery.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ConversationArchive } from "../src/core/archive.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -19,6 +32,7 @@ import {
 } from "../src/core/profileBackup.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const tempDirs: string[] = [];
 
@@ -379,5 +393,266 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     expect(arcHits).toHaveLength(1);
     expect(arcHits[0]?.turn.reply).toContain("cobalt cabinet");
     dbB.close();
+  });
+});
+
+describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
+  it("formats and parses checksummed ANRK1 recovery keys and rejects invalid/corrupted keys", () => {
+    const raw = randomBytes(32);
+    const formatted = formatRecoveryKey(raw);
+    expect(formatted).toMatch(/^ANRK1(-[0-9A-F]{4}){17}$/);
+    expect(parseRecoveryKey(formatted).equals(raw)).toBe(true);
+    expect(parseRecoveryKey(formatted.toLowerCase().replace(/-/g, " ")).equals(raw)).toBe(true);
+
+    // Mutate one hex digit to break checksum
+    const last = formatted.slice(-1);
+    const corrupted = `${formatted.slice(0, -1)}${last === "0" ? "1" : "0"}`;
+    expect(() => parseRecoveryKey(corrupted)).toThrow(/checksum/i);
+    expect(() => parseRecoveryKey("BAD-1234")).toThrow(/prefix/i);
+    expect(() => parseRecoveryKey("   ")).toThrow(/empty/i);
+  });
+
+  it("recovers OS-keyring AstraDaemon data via recovery-envelope.json passphrase and ANRK1 recovery key without data loss", async () => {
+    const dataDir = await makeTempDir("astra-key-rec-");
+    const keyring = makeMemoryKeyring();
+    const probe = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
+
+    // 1. Start daemon with OS keyring, write data, and export Recovery Key + Recovery Passphrase
+    const d1 = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await d1.start();
+    const enc1 = d1.getEncryptedStore();
+    if (!enc1) throw new Error("Expected encryptedStore");
+    await d1.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Recovery canary obsidian-compass-8821",
+      pinned: true,
+    });
+    const recoveryKey = enc1.getRecoveryKey();
+    await expect(enc1.createRecoveryEnvelope("   ")).rejects.toThrow(/empty|whitespace/i);
+    await enc1.createRecoveryEnvelope("my-recovery-pass-42");
+    expect(hasRecoveryEnvelope(dataDir)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(join(dataDir, RECOVERY_ENVELOPE_FILE)).mode & 0o777).toBe(0o600);
+    }
+    // recovery-envelope.json must NOT be treated as hkdf *.enc ciphertext
+    expect(detectExistingCiphertextSync(dataDir)).not.toContain(RECOVERY_ENVELOPE_FILE);
+    const envRaw = await readFile(join(dataDir, RECOVERY_ENVELOPE_FILE), "utf8");
+    expect(envRaw).not.toContain(parseRecoveryKey(recoveryKey).toString("hex"));
+    await d1.stop();
+
+    // 2. Simulate OS keychain key loss: daemon.start() fails closed with KeyUnavailableError
+    keyring.map.clear();
+    const dLocked = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await expect(dLocked.start()).rejects.toThrow(KeyUnavailableError);
+    expect(keyring.map.size).toBe(0);
+
+    // 3. Wrong recovery passphrase & wrong recovery key fail closed without touching keyring
+    await expect(
+      recoverEncryptedStoreAccess({
+        dataDir,
+        recoveryPassphrase: "wrong-recovery-pass",
+        keyring,
+        secretBackend: probe,
+      }),
+    ).rejects.toThrow();
+    expect(keyring.map.size).toBe(0);
+
+    const wrongKey = formatRecoveryKey(randomBytes(32));
+    await expect(
+      recoverEncryptedStoreAccess({
+        dataDir,
+        recoveryKey: wrongKey,
+        keyring,
+        secretBackend: probe,
+      }),
+    ).rejects.toThrow();
+    expect(keyring.map.size).toBe(0);
+
+    // 4. Valid recovery passphrase unwraps recovery-envelope.json and re-binds keyring
+    const recEnv = await recoverEncryptedStoreAccess({
+      dataDir,
+      recoveryPassphrase: "my-recovery-pass-42",
+      keyring,
+      secretBackend: probe,
+    });
+    expect(recEnv.method).toBe("recovery-envelope");
+    expect(recEnv.reboundToKeyring).toBe(true);
+    expect(keyring.map.size).toBe(1);
+
+    const d2 = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await d2.start();
+    expect(d2.getMemoryStore()?.all().map((m) => m.text)).toContain(
+      "Recovery canary obsidian-compass-8821",
+    );
+    await d2.stop();
+
+    // 5. Lose keyring again -> recover via ANRK1 recovery key -> re-binds keyring
+    keyring.map.clear();
+    const recKey = await recoverEncryptedStoreAccess({
+      dataDir,
+      recoveryKey,
+      keyring,
+      secretBackend: probe,
+    });
+    expect(recKey.method).toBe("recovery-key");
+    expect(recKey.reboundToKeyring).toBe(true);
+
+    const d3 = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await d3.start();
+    expect(d3.getMemoryStore()?.all().map((m) => m.text)).toContain(
+      "Recovery canary obsidian-compass-8821",
+    );
+    await d3.stop();
+  });
+
+  it("handles recovery-envelope.json atomically on rotateKey() commit and rollback, and supports direct scrypt fallback", async () => {
+    const dir = await makeTempDir("astra-rec-rotate-");
+    const keyring = makeMemoryKeyring();
+    const probe = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
+
+    const enc = new EncryptedStore({ dataDir: dir, keyring, secretBackend: probe });
+    const mem = new MemoryStore(join(dir, "memory.json"), undefined, { encryptedStore: enc });
+    await mem.load();
+    await mem.save({ kind: "fact", text: "Rotate envelope test", pinned: false });
+    await enc.createRecoveryEnvelope("old-envelope-pass");
+    expect(hasRecoveryEnvelope(dir)).toBe(true);
+
+    // Failed rotateKey (keyring throws) preserves recovery-envelope.json cleanly
+    const throwingKeyring: KeyringSecretBackend = {
+      getSecret: (id) => keyring.getSecret(id),
+      setSecret: () => {
+        throw new Error("keyring write denied");
+      },
+    };
+    const encFail = new EncryptedStore({
+      dataDir: dir,
+      keyring: throwingKeyring,
+      secretBackend: probe,
+    });
+    await expect(encFail.rotateKey(randomBytes(32))).rejects.toThrow();
+    expect(hasRecoveryEnvelope(dir)).toBe(true);
+
+    // Successful rotateKey to new key invalidates/removes stale recovery-envelope.json
+    const newKey = randomBytes(32);
+    await enc.rotateKey(newKey);
+    expect(hasRecoveryEnvelope(dir)).toBe(false);
+
+    // Direct scrypt passphrase store recovery (without recovery-envelope.json)
+    const scryptDir = await makeTempDir("astra-rec-scrypt-");
+    const scryptEnc = new EncryptedStore({ dataDir: scryptDir, passphrase: "direct-pass-99" });
+    const scryptMem = new MemoryStore(join(scryptDir, "memory.json"), undefined, {
+      encryptedStore: scryptEnc,
+    });
+    await scryptMem.load();
+    await scryptMem.save({ kind: "fact", text: "Direct scrypt fact", pinned: true });
+
+    const keyring2 = makeMemoryKeyring();
+    const recDirect = await recoverEncryptedStoreAccess({
+      dataDir: scryptDir,
+      recoveryPassphrase: "direct-pass-99",
+      keyring: keyring2,
+      secretBackend: probe,
+    });
+    expect(recDirect.method).toBe("passphrase");
+    expect(recDirect.reboundToKeyring).toBe(true);
+    expect(recDirect.rotatedToKeyring).toBe(true);
+
+    const reboundEnc = new EncryptedStore({
+      dataDir: scryptDir,
+      keyring: keyring2,
+      secretBackend: probe,
+    });
+    const reboundMem = new MemoryStore(join(scryptDir, "memory.json"), undefined, {
+      encryptedStore: reboundEnc,
+    });
+    await reboundMem.load();
+    expect(reboundMem.all()[0]?.text).toBe("Direct scrypt fact");
+  });
+
+  it("quarantineLockedDataDir moves ciphertext safely without silent deletion and refuses unconfirmed or symlinked targets", async () => {
+    const dir = await makeTempDir("astra-quarantine-");
+    const keyring = makeMemoryKeyring();
+    const probe = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
+
+    const d1 = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await d1.start();
+    await d1.getMemoryStore()?.save({ kind: "fact", text: "Locked fact", pinned: true });
+    await d1.getEncryptedStore()?.createRecoveryEnvelope("env-pass");
+    await d1.stop();
+
+    await expect(
+      quarantineLockedDataDir(dir, { confirmQuarantine: false }),
+    ).rejects.toThrow(/confirmQuarantine/i);
+    expect(detectExistingCiphertextSync(dir).length).toBeGreaterThan(0);
+
+    const res = await quarantineLockedDataDir(dir, { confirmQuarantine: true });
+    expect(res.quarantineDir).not.toBeNull();
+    expect(res.movedFiles).toEqual(
+      expect.arrayContaining(["memory.enc", "her.db", RECOVERY_ENVELOPE_FILE]),
+    );
+    expect(detectExistingCiphertextSync(dir)).toEqual([]);
+    expect(hasRecoveryEnvelope(dir)).toBe(false);
+    expect(existsSync(join(dir, "config.json"))).toBe(true);
+    for (const f of res.movedFiles) {
+      expect(existsSync(join(res.quarantineDir ?? "", f))).toBe(true);
+    }
+
+    // Fresh daemon boot succeeds cleanly after quarantine
+    keyring.map.clear();
+    const dFresh = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring,
+      secretBackend: probe,
+    });
+    await dFresh.start();
+    expect(dFresh.getMemoryStore()?.all()).toEqual([]);
+    await dFresh.stop();
+
+    // Symlink safety on recovery-envelope.json
+    if (process.platform !== "win32") {
+      const symDir = await makeTempDir("astra-rec-sym-");
+      const target = join(symDir, "outside.json");
+      await writeFile(target, "{}");
+      await symlink(target, join(symDir, RECOVERY_ENVELOPE_FILE));
+      expect(hasRecoveryEnvelope(symDir)).toBe(false);
+      await expect(
+        recoverEncryptedStoreAccess({ dataDir: symDir, recoveryPassphrase: "p" }),
+      ).rejects.toThrow(/Refused symlink/i);
+      await expect(
+        quarantineLockedDataDir(symDir, { confirmQuarantine: true }),
+      ).rejects.toThrow(/Refused symlink/i);
+    }
   });
 });

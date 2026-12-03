@@ -6,6 +6,7 @@ import {
   hkdfSync,
   randomBytes,
   scryptSync,
+  timingSafeEqual,
 } from "node:crypto";
 import {
   chmodSync,
@@ -54,6 +55,140 @@ const KEY_LENGTH = 32;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const SEALED_FIELD_PREFIX = "enc:v1:";
 const DEFAULT_KEY_SLOT = "master-key";
+const RECOVERY_KEY_PREFIX = "ANRK1";
+const RECOVERY_KEY_CHECKSUM_DOMAIN = "astranavi-recovery-key:v1:";
+export const RECOVERY_ENVELOPE_FILE = "recovery-envelope.json";
+export const RECOVERY_ENVELOPE_MAGIC = "ASTRANAVI_RECOVERY_ENVELOPE_V1";
+const RECOVERY_ENVELOPE_AAD = "astranavi-recovery-envelope:v1";
+
+export function formatRecoveryKey(key: Uint8Array): string {
+  if (key.length !== KEY_LENGTH) {
+    throw new Error(`Recovery key must be exactly ${KEY_LENGTH} bytes.`);
+  }
+  const keyBuf = Buffer.from(key);
+  const checksum = createHash("sha256")
+    .update(RECOVERY_KEY_CHECKSUM_DOMAIN, "utf8")
+    .update(keyBuf)
+    .digest()
+    .subarray(0, 2);
+  const hex = Buffer.concat([keyBuf, checksum]).toString("hex").toUpperCase();
+  const groups = hex.match(/.{1,4}/g) ?? [];
+  return `${RECOVERY_KEY_PREFIX}-${groups.join("-")}`;
+}
+
+export function parseRecoveryKey(input: string): Buffer {
+  if (typeof input !== "string" || input.trim().length === 0) {
+    throw new Error("Recovery key cannot be empty.");
+  }
+  const normalized = input.trim().toUpperCase().replace(/\s+/g, "");
+  const withoutPrefix = normalized.startsWith(`${RECOVERY_KEY_PREFIX}-`)
+    ? normalized.slice(RECOVERY_KEY_PREFIX.length + 1)
+    : normalized.startsWith(RECOVERY_KEY_PREFIX)
+      ? normalized.slice(RECOVERY_KEY_PREFIX.length)
+      : null;
+  if (withoutPrefix === null) {
+    throw new Error(`Invalid recovery key format: expected ${RECOVERY_KEY_PREFIX}-... prefix.`);
+  }
+  const hex = withoutPrefix.replace(/-/g, "");
+  if (!/^[0-9A-F]{68}$/.test(hex)) {
+    throw new Error("Invalid recovery key length or characters.");
+  }
+  const key = Buffer.from(hex.slice(0, 64), "hex");
+  const providedChecksum = Buffer.from(hex.slice(64, 68), "hex");
+  const expectedChecksum = createHash("sha256")
+    .update(RECOVERY_KEY_CHECKSUM_DOMAIN, "utf8")
+    .update(key)
+    .digest()
+    .subarray(0, 2);
+  if (!timingSafeEqual(providedChecksum, expectedChecksum)) {
+    throw new Error("Invalid recovery key checksum.");
+  }
+  return key;
+}
+
+export function sealRecoveryEnvelopePayload(
+  masterKey: Uint8Array,
+  recoveryPassphrase: string,
+): Buffer {
+  if (masterKey.length !== KEY_LENGTH) {
+    throw new Error(`Master key must be exactly ${KEY_LENGTH} bytes.`);
+  }
+  if (typeof recoveryPassphrase !== "string" || recoveryPassphrase.trim().length === 0) {
+    throw new Error("Recovery passphrase cannot be empty or whitespace-only.");
+  }
+  const salt = randomBytes(SALT_LENGTH);
+  const iv = randomBytes(IV_LENGTH);
+  const wrappingKey = scryptSync(recoveryPassphrase, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const cipher = createCipheriv("aes-256-gcm", wrappingKey, iv);
+  cipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(masterKey), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.from(
+    JSON.stringify(
+      {
+        magic: RECOVERY_ENVELOPE_MAGIC,
+        version: 1 as const,
+        alg: "aes-256-gcm" as const,
+        kdf: "scrypt" as const,
+        salt: salt.toString("base64"),
+        iv: iv.toString("base64"),
+        tag: tag.toString("base64"),
+        ciphertext: ciphertext.toString("base64"),
+        createdAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+}
+
+export function unsealRecoveryEnvelopePayload(
+  rawJsonText: string,
+  recoveryPassphrase: string,
+): Buffer {
+  if (typeof recoveryPassphrase !== "string" || recoveryPassphrase.trim().length === 0) {
+    throw new Error("Recovery passphrase cannot be empty or whitespace-only.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJsonText);
+  } catch {
+    throw new Error("Invalid recovery envelope: malformed JSON.");
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Invalid recovery envelope: expected JSON object.");
+  }
+  if (
+    parsed["magic"] !== RECOVERY_ENVELOPE_MAGIC ||
+    parsed["version"] !== 1 ||
+    parsed["alg"] !== "aes-256-gcm" ||
+    parsed["kdf"] !== "scrypt"
+  ) {
+    throw new Error("Unsupported or corrupted recovery envelope.");
+  }
+  for (const field of ["salt", "iv", "tag", "ciphertext"] as const) {
+    if (typeof parsed[field] !== "string" || parsed[field].length === 0) {
+      throw new Error(`Invalid recovery envelope: missing "${field}".`);
+    }
+  }
+  const salt = Buffer.from(parsed["salt"] as string, "base64");
+  const iv = Buffer.from(parsed["iv"] as string, "base64");
+  const tag = Buffer.from(parsed["tag"] as string, "base64");
+  const ciphertext = Buffer.from(parsed["ciphertext"] as string, "base64");
+  if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
+    throw new Error("Invalid recovery envelope cryptographic parameters.");
+  }
+  const wrappingKey = scryptSync(recoveryPassphrase, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const decipher = createDecipheriv("aes-256-gcm", wrappingKey, iv);
+  decipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
+  decipher.setAuthTag(tag);
+  const masterKey = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  if (masterKey.length !== KEY_LENGTH) {
+    throw new Error("Recovered master key has an invalid length.");
+  }
+  return masterKey;
+}
 
 export type KeyUnavailableReason =
   | "keyring_unavailable"
@@ -207,7 +342,7 @@ function assertNoSymlinkFilesInDataDir(dataDir: string): void {
       if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(dataDir, entry.name);
       const st = lstatSync(targetPath);
-      if (entry.name.endsWith(".enc")) {
+      if (entry.name.endsWith(".enc") || entry.name === RECOVERY_ENVELOPE_FILE) {
         if (st.isSymbolicLink()) {
           throw new Error(`Refused symlink target "${entry.name}".`);
         }
@@ -893,6 +1028,10 @@ export class EncryptedStore {
     return `astranavi:${this.dataDir}:${this.keyFileName}`;
   }
 
+  getKeyringId(): string {
+    return this.keyringId();
+  }
+
   private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
     if (error instanceof KeyUnavailableError) {
       return new KeyUnavailableError({
@@ -1303,6 +1442,36 @@ export class EncryptedStore {
     return material.mode === "passphrase"
       ? new EncryptedStore({ dataDir: stageDir, passphrase: material.passphrase })
       : new EncryptedStore({ dataDir: stageDir, key: material.key });
+  }
+
+  /**
+   * Exports the checksummed `ANRK1-...` recovery key for the active store when unlocked
+   * in OS keyring or raw-key mode. Refuses `passphrase` mode (which has no separate master key).
+   */
+  getRecoveryKey(): string {
+    this.verifyKeyAccess();
+    if (this.passphrase !== null || this.rawMasterKey === null) {
+      throw new Error(
+        "Recovery key export is only available when using OS keyring or raw-key mode; passphrase mode derives its key directly from your passphrase.",
+      );
+    }
+    return formatRecoveryKey(this.rawMasterKey);
+  }
+
+  /**
+   * Writes a `0o600` passphrase-wrapped `recovery-envelope.json` file in `dataDir` so the
+   * user can recover access if the OS keyring secret is lost. Never stores plaintext key material.
+   */
+  async createRecoveryEnvelope(recoveryPassphrase: string): Promise<void> {
+    this.verifyKeyAccess();
+    if (this.passphrase !== null || this.rawMasterKey === null) {
+      throw new Error(
+        "Recovery passphrase envelope is only supported when using OS keyring or raw-key mode.",
+      );
+    }
+    const envelopeBytes = sealRecoveryEnvelopePayload(this.rawMasterKey, recoveryPassphrase);
+    const targetPath = join(this.dataDir, RECOVERY_ENVELOPE_FILE);
+    await this.writeAtomicPrivate(targetPath, envelopeBytes);
   }
 
   /** Non-throwing inspection of key material availability and existing ciphertext. */
@@ -1833,18 +2002,29 @@ export class EncryptedStore {
       throw new Error(`EncryptedStore new key must be ${KEY_LENGTH} bytes.`);
     }
 
-    this.ensureKeyMaterial();
+    this.verifyKeyAccess();
 
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     assertNoSymlinkFilesInDataDir(this.dataDir);
     const entries = await readdir(this.dataDir, { withFileTypes: true });
     const pending: { name: string; targetPath: string; plaintext: Buffer; origBytes: Buffer }[] = [];
     const memoriesById = new Map<string, Memory>();
+    let origRecoveryEnvelope: Buffer | null = null;
 
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp")) continue;
       const targetPath = join(this.dataDir, entry.name);
       const st = await lstat(targetPath);
+      if (entry.name === RECOVERY_ENVELOPE_FILE) {
+        if (st.isSymbolicLink()) {
+          throw new Error(`Refused symlink target "${entry.name}".`);
+        }
+        if (!st.isFile()) {
+          throw new Error(`Refused non-regular file "${entry.name}".`);
+        }
+        origRecoveryEnvelope = await readFileNoFollow(targetPath);
+        continue;
+      }
       if (st.isDirectory()) {
         if (entry.name.endsWith(".enc")) {
           throw new Error(`Refused non-regular file "${entry.name}".`);
@@ -2157,6 +2337,7 @@ export class EncryptedStore {
       const committedRenames: typeof stagedFiles = [];
       const mutatedStores: StoreRotationSnapshot[] = [];
       let keyringUpdated = false;
+      let recoveryEnvelopeRemoved = false;
 
       try {
         // 1. Switch in-memory key material first (without touching external keyring or disk yet).
@@ -2219,11 +2400,17 @@ export class EncryptedStore {
           }
         }
 
-        // 5. Atomically finalize staged `.enc` renames.
+        // 5. Atomically finalize staged `.enc` renames and invalidate stale recovery envelope.
         for (const staged of stagedFiles) {
           await this.assertNotSymlink(staged.item.targetPath);
           await rename(staged.tmpPath, staged.item.targetPath);
           committedRenames.push(staged);
+        }
+        if (origRecoveryEnvelope !== null) {
+          const envelopePath = join(this.dataDir, RECOVERY_ENVELOPE_FILE);
+          await this.assertNotSymlink(envelopePath);
+          await rm(envelopePath, { force: true });
+          recoveryEnvelopeRemoved = true;
         }
       } catch (error) {
         // Clean up any unrenamed staged temp files.
@@ -2235,6 +2422,12 @@ export class EncryptedStore {
           await this.writeAtomicPrivate(committed.item.targetPath, committed.item.origBytes).catch(
             () => undefined,
           );
+        }
+        if (recoveryEnvelopeRemoved && origRecoveryEnvelope !== null) {
+          await this.writeAtomicPrivate(
+            join(this.dataDir, RECOVERY_ENVELOPE_FILE),
+            origRecoveryEnvelope,
+          ).catch(() => undefined);
         }
         // Restore in-memory key state back to the previous key.
         restoreInMemoryKeyState();
