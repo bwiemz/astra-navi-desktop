@@ -70,6 +70,7 @@ import {
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
+import { withPathCheckMemo } from "./pathCheckMemo.ts";
 import { decodeFileUriInput, isPrivatePath, isSensitivePath, safePercentDecode } from "./riskRules.ts";
 import {
   resolveDefaultEncryptedStoreOptions,
@@ -975,60 +976,64 @@ export class LocalApiServer {
           ? Math.max(1, Math.min(50, Math.trunc(body.data["limit"])))
           : 10;
 
-      const seenIds = new Set<string>();
-      const rejectedIds = new Set<string>();
-      const results: Record<string, unknown>[] = [];
-      if (this.memory) {
-        for (const hit of this.memory.search(query, limit * 2)) {
-          if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
-          if (!this.isMemoryAllowed(hit, ctx, identity)) {
-            rejectedIds.add(hit.id);
-            continue;
+      // One batch of checks: a path shared by many hits is resolved once (pathCheckMemo).
+      const { results, episodes } = withPathCheckMemo(() => {
+        const seenIds = new Set<string>();
+        const rejectedIds = new Set<string>();
+        const results: Record<string, unknown>[] = [];
+        if (this.memory) {
+          for (const hit of this.memory.search(query, limit * 2)) {
+            if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+            if (!this.isMemoryAllowed(hit, ctx, identity)) {
+              rejectedIds.add(hit.id);
+              continue;
+            }
+            seenIds.add(hit.id);
+            results.push(this.sanitizeMemory(hit));
           }
-          seenIds.add(hit.id);
-          results.push(this.sanitizeMemory(hit));
+          const lowerQ = query.trim().toLowerCase();
+          for (const candidate of this.memory.all()) {
+            if (results.length >= limit) break;
+            if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) {
+              continue;
+            }
+            if (
+              !candidate.text.toLowerCase().includes(lowerQ) &&
+              !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+            ) {
+              continue;
+            }
+            if (!this.isMemoryAllowed(candidate, ctx, identity)) {
+              rejectedIds.add(candidate.id);
+              continue;
+            }
+            seenIds.add(candidate.id);
+            results.push(this.sanitizeMemory(candidate));
+          }
         }
-        const lowerQ = query.trim().toLowerCase();
-        for (const candidate of this.memory.all()) {
-          if (results.length >= limit) break;
-          if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) {
-            continue;
-          }
-          if (
-            !candidate.text.toLowerCase().includes(lowerQ) &&
-            !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
-          ) {
-            continue;
-          }
-          if (!this.isMemoryAllowed(candidate, ctx, identity)) {
-            rejectedIds.add(candidate.id);
-            continue;
-          }
-          seenIds.add(candidate.id);
-          results.push(this.sanitizeMemory(candidate));
-        }
-      }
 
-      const episodes =
-        this.episodicGraph && identity.memoryScope.allowEpisodes
-          ? this.episodicGraph
-              .queryEpisodes({
-                query,
-                limit: Math.min(200, limit * 5),
-                includeInvalidated: false,
-                includeOutsideTainted: false,
-                exclusionPolicy: this.getExclusionPolicy(),
-              })
-              .filter((ep) => this.isEpisodeAllowed(ep, ctx))
-              .slice(0, limit)
-              .map((ep) => ({
-                id: ep.id,
-                kind: ep.kind,
-                at: ep.at,
-                activeApp: ep.activeApp,
-                summary: withoutSecrets(ep.summary),
-              }))
-          : [];
+        const episodes =
+          this.episodicGraph && identity.memoryScope.allowEpisodes
+            ? this.episodicGraph
+                .queryEpisodes({
+                  query,
+                  limit: Math.min(200, limit * 5),
+                  includeInvalidated: false,
+                  includeOutsideTainted: false,
+                  exclusionPolicy: this.getExclusionPolicy(),
+                })
+                .filter((ep) => this.isEpisodeAllowed(ep, ctx))
+                .slice(0, limit)
+                .map((ep) => ({
+                  id: ep.id,
+                  kind: ep.kind,
+                  at: ep.at,
+                  activeApp: ep.activeApp,
+                  summary: withoutSecrets(ep.summary),
+                }))
+            : [];
+        return { results, episodes };
+      });
 
       this.sendJson(res, 200, { results: results.slice(0, limit), episodes });
       return;
@@ -1037,9 +1042,11 @@ export class LocalApiServer {
     if (method === "GET" && pathname === "/v1/memory") {
       const ctx = requireActiveReadAccess("read:memory");
       if (!ctx) return;
-      const memories = (this.memory?.all() ?? [])
-        .filter((m) => this.isMemoryAllowed(m, ctx, identity))
-        .map((m) => this.sanitizeMemory(m));
+      const memories = withPathCheckMemo(() =>
+        (this.memory?.all() ?? [])
+          .filter((m) => this.isMemoryAllowed(m, ctx, identity))
+          .map((m) => this.sanitizeMemory(m)),
+      );
       this.sendJson(res, 200, { memories });
       return;
     }

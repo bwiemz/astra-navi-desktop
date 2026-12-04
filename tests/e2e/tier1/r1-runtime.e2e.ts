@@ -1755,6 +1755,8 @@ describe("R1 Runtime — Tier 1 Feature Coverage (F1.1–F1.5)", () => {
       const c2 = new offlineMod.OfflineCoordinator({
         outboxFile,
         initialOnline: false,
+        // Auto-detection is off unless asked for; this coordinator probes.
+        autoDetect: true,
         probeConnectivity: async () => true,
       });
       c2.setReplayHandler(async (job) => {

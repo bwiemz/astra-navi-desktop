@@ -3,6 +3,7 @@ import {
   buildOpenAiToolNameMap,
   classifyInferenceEndpoint,
   parseClaimDecisionScore,
+  PROVIDER_FETCH_REDIRECT,
   scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
@@ -429,6 +430,8 @@ export class GeminiAdapter implements ProviderAdapter {
     // Security invariant: NEVER append `?key=` to URL query strings; always pass `x-goog-api-key` header.
     const res = await this.fetchImpl(url, {
       method: "POST",
+      // The key travels in `x-goog-api-key`, which `fetch` would carry on through a redirect.
+      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": this.apiKey,

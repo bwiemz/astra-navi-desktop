@@ -46,6 +46,31 @@ describe("personal data scrubbed before the cloud", () => {
       "the passphrase is: correct horse battery. ok",
       "the passphrase is: [hidden]. ok",
     ],
+    // A longer number before the card made the run too long to be looked at.
+    ["card after a longer number", "ref 12345 4111 1111 1111 1111", "ref 12345 [card-number]"],
+    // Hyphens next to it hid it.
+    ["card after a hyphen", "ref-4111111111111111", "ref-[card-number]"],
+    ["card before a hyphen", "4111111111111111-exp 12/27", "[card-number]-exp 12/27"],
+    [
+      "two cards in one run",
+      "4111 1111 1111 1111 5500 0000 0000 0004",
+      "[card-number] [card-number]",
+    ],
+    [
+      "password of several words, to the end of the clause",
+      "my password is correct horse battery staple",
+      "my password is [hidden]",
+    ],
+    [
+      "password named with what it is for",
+      "the password for the wifi is Tr0ub4dor&3",
+      "the password for the wifi is [hidden]",
+    ],
+    [
+      "password, stopping at the end of its clause",
+      "my password is hunter2, and my username is bob",
+      "my password is [hidden], and my username is bob",
+    ],
   ])("takes out a %s", (_what, input, expected) => {
     expect(scrubPersonalDataForCloud(input)).toBe(expected);
   });
@@ -67,6 +92,10 @@ describe("personal data scrubbed before the cloud", () => {
     scrubPersonalDataForCloud(`pin${" ".repeat(50_000)}x`);
     scrubPersonalDataForCloud(`my password is${" ".repeat(50_000)}`);
     scrubPersonalDataForCloud("1 ".repeat(20_000));
+    scrubPersonalDataForCloud("1-".repeat(20_000));
+    scrubPersonalDataForCloud("4".repeat(50_000));
+    scrubPersonalDataForCloud(`my password is ${"a ".repeat(50_000)}`);
+    scrubPersonalDataForCloud(`the password for${" the".repeat(20_000)}`);
     scrubPersonalDataForCloud("GB82 ".repeat(20_000));
     expect(performance.now() - started).toBeLessThan(2_000);
   });

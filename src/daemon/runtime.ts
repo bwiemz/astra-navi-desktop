@@ -3468,7 +3468,12 @@ export class AstraDaemon {
           taskId,
           ticket,
           ...(dryRun ? { dryRun: true } : {}),
+          // Consent covers the model checked above (else the route the turn starts on), not
+          // another one the turn escalates to.
           ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
+          ...(params.cloudConsent === true && effectiveLoc.leavesMachine
+            ? { cloudConsentTarget: offMachineConsentKey(effectiveLoc) }
+            : {}),
           ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
           // The brain binds a one-off model for this message's own turn and takes it off
           // before the next one starts, so messages queued behind it keep their model.

@@ -26,6 +26,7 @@ import {
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
+import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -337,10 +338,25 @@ function decodeAndNormalizePathInput(rawPath: string, home: string): string {
   return slashNorm;
 }
 
-function canonicalSync(rawPath: string, home: string, workspace: string): {
-  logical: string;
-  real: string;
-} {
+/** Where `rawPath` really is, symlinks followed; one walk per path in a batch of checks. */
+function canonicalSync(
+  rawPath: string,
+  home: string,
+  workspace: string,
+): { logical: string; real: string } {
+  const found = memoInPathCheckScope(
+    "exclusion-canonical",
+    `${home}\0${workspace}\0${rawPath}`,
+    () => walkCanonicalSync(rawPath, home, workspace),
+  );
+  return { ...found };
+}
+
+function walkCanonicalSync(
+  rawPath: string,
+  home: string,
+  workspace: string,
+): { logical: string; real: string } {
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
   const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
@@ -903,7 +919,16 @@ export interface MemoryRefTarget {
   skipPathGlobs?: boolean;
 }
 
+// Both are functions of their text alone, asked again for the same text on every check of a
+// memory (each search, each listing): what they found is kept for the most recent texts.
+const crossSlashVariantsMemo = new PureStringMemo<readonly string[]>(2048, 4096);
+const memoryPathRefsMemo = new PureStringMemo<readonly MemoryRefTarget[]>(2048, 4096);
+
 export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
+  return [...crossSlashVariantsMemo.get(rawPath, () => computeCrossSlashAtPlusVariants(rawPath))];
+}
+
+function computeCrossSlashAtPlusVariants(rawPath: string): string[] {
   const trimmed = rawPath.trim();
   if (!trimmed || /^https?:\/\//i.test(trimmed) || /^[A-Za-z]:$/.test(trimmed)) return [];
   const out = new Set<string>();
@@ -944,6 +969,22 @@ export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
 export function extractMemoryPathRefs(
   memory: { tags?: readonly string[]; sourceExcerpt?: string },
 ): MemoryRefTarget[] {
+  const { tags, sourceExcerpt } = memory;
+  // Only plain text is remembered; anything else (from untrusted JSON, say) is worked out anew.
+  const plain =
+    (tags === undefined || (Array.isArray(tags) && tags.every((t) => typeof t === "string"))) &&
+    (sourceExcerpt === undefined || typeof sourceExcerpt === "string");
+  if (!plain) return computeMemoryPathRefs(memory);
+  const key = JSON.stringify([tags ?? null, sourceExcerpt ?? null]);
+  return memoryPathRefsMemo
+    .get(key, () => computeMemoryPathRefs({ tags, sourceExcerpt }))
+    .map((entry) => ({ ...entry }));
+}
+
+function computeMemoryPathRefs(memory: {
+  tags?: readonly string[];
+  sourceExcerpt?: string;
+}): MemoryRefTarget[] {
   const refs: MemoryRefTarget[] = [];
   const seen = new Map<string, MemoryRefTarget>();
   const add = (rawRef: string, isUrlField: boolean, skipPathGlobs = false): void => {

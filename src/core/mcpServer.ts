@@ -55,6 +55,7 @@ import {
   MemoryStore,
   type Memory,
 } from "./memory.ts";
+import { withPathCheckMemo } from "./pathCheckMemo.ts";
 import { isPrivatePath, isSensitivePath, type PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, safePercentDecode, type ToolSequenceGuard } from "./riskRules.ts";
 import {
@@ -1600,58 +1601,62 @@ export class McpServer {
             ? Math.max(1, Math.min(25, Math.trunc(args["limit"])))
             : DEFAULT_SEARCH_LIMIT;
 
-        const seenIds = new Set<string>();
-        const rejectedIds = new Set<string>();
-        const matches: Record<string, unknown>[] = [];
-        if (this.memory && query) {
-          for (const hit of this.memory.search(query, limit * 2)) {
-            if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
-            if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity)) {
-              rejectedIds.add(hit.id);
-              continue;
+        // One batch of checks: a path shared by many hits is resolved once (pathCheckMemo).
+        const { matches, episodeMatches } = withPathCheckMemo(() => {
+          const seenIds = new Set<string>();
+          const rejectedIds = new Set<string>();
+          const matches: Record<string, unknown>[] = [];
+          if (this.memory && query) {
+            for (const hit of this.memory.search(query, limit * 2)) {
+              if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+              if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity)) {
+                rejectedIds.add(hit.id);
+                continue;
+              }
+              seenIds.add(hit.id);
+              matches.push(this.sanitizeMemoryRecord(hit));
             }
-            seenIds.add(hit.id);
-            matches.push(this.sanitizeMemoryRecord(hit));
+            const lowerQ = query.toLowerCase();
+            for (const candidate of this.memory.all()) {
+              if (matches.length >= limit) break;
+              if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) continue;
+              if (
+                !candidate.text.toLowerCase().includes(lowerQ) &&
+                !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+              ) {
+                continue;
+              }
+              if (!this.isMemoryAllowed(candidate, ctx, grantCheck.pathGlobs, identity)) {
+                rejectedIds.add(candidate.id);
+                continue;
+              }
+              seenIds.add(candidate.id);
+              matches.push(this.sanitizeMemoryRecord(candidate));
+            }
           }
-          const lowerQ = query.toLowerCase();
-          for (const candidate of this.memory.all()) {
-            if (matches.length >= limit) break;
-            if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) continue;
-            if (
-              !candidate.text.toLowerCase().includes(lowerQ) &&
-              !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
-            ) {
-              continue;
-            }
-            if (!this.isMemoryAllowed(candidate, ctx, grantCheck.pathGlobs, identity)) {
-              rejectedIds.add(candidate.id);
-              continue;
-            }
-            seenIds.add(candidate.id);
-            matches.push(this.sanitizeMemoryRecord(candidate));
-          }
-        }
 
-        const episodeMatches =
-          this.episodicGraph && query && identity.memoryScope.allowEpisodes
-            ? this.episodicGraph
-                .queryEpisodes({
-                  query,
-                  limit: Math.min(200, limit * 5),
-                  includeInvalidated: false,
-                  includeOutsideTainted: false,
-                  exclusionPolicy: this.getExclusionPolicy(),
-                })
-                .filter((ep) => this.isEpisodeAllowedForRequest(ep, ctx, grantCheck.pathGlobs))
-                .slice(0, limit)
-                .map((ep) => ({
-                  id: ep.id,
-                  kind: ep.kind,
-                  summary: withoutSecrets(ep.summary),
-                  at: ep.at,
-                  activeApp: ep.activeApp,
-                }))
-            : [];
+          const episodeMatches =
+            this.episodicGraph && query && identity.memoryScope.allowEpisodes
+              ? this.episodicGraph
+                  .queryEpisodes({
+                    query,
+                    limit: Math.min(200, limit * 5),
+                    includeInvalidated: false,
+                    includeOutsideTainted: false,
+                    exclusionPolicy: this.getExclusionPolicy(),
+                  })
+                  .filter((ep) => this.isEpisodeAllowedForRequest(ep, ctx, grantCheck.pathGlobs))
+                  .slice(0, limit)
+                  .map((ep) => ({
+                    id: ep.id,
+                    kind: ep.kind,
+                    summary: withoutSecrets(ep.summary),
+                    at: ep.at,
+                    activeApp: ep.activeApp,
+                  }))
+              : [];
+          return { matches, episodeMatches };
+        });
 
         const payload = {
           memories: matches.slice(0, limit),

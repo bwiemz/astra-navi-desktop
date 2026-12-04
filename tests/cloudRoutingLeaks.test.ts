@@ -6,12 +6,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
-import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import {
+  offMachineConsentKey,
+  type ChatSessionLike,
+  type ChatSessionPromptOptions,
+} from "../src/core/openaiBackend.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import type { ProviderAdapter } from "../src/core/providers/types.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import {
+  jsonReply,
   openAiChatReply,
   startRecordingCloud,
   type CloudResponder,
@@ -125,6 +130,7 @@ async function startCloudDaemon(
     nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
     sideQuestion: (instructions: string, text: string) => Promise<string | null>;
     isDownloaded: () => Promise<boolean>;
+    hasLocalModelSync: () => boolean;
   };
   engine.nativeLocalSession = (systemPrompt: string) =>
     Promise.resolve(new FakeLocalSession(localPrompts, systemPrompt));
@@ -138,7 +144,9 @@ async function startCloudDaemon(
       }),
     );
   };
+  // The stand-in is the local model, so it is "here": the router may keep a turn on it.
   engine.isDownloaded = () => Promise.resolve(true);
+  engine.hasLocalModelSync = () => true;
 
   const ctx: DaemonRpcContext = { emitEvent: () => undefined, principal: "test" };
   const rpc = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
@@ -394,6 +402,222 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
   );
 });
 
+/** One turn of a scripted local model: the tools it calls, then its reply. */
+interface ScriptedLocalTurn {
+  calls?: { name: string; params: Record<string, unknown> }[];
+  reply: (results: readonly string[]) => string;
+}
+
+/**
+ * A local stand-in model that calls the brain's real tools (through the functions the turn
+ * offers it) and keeps what they returned in its history, as the local model does.
+ */
+class ScriptedLocalSession implements ChatSessionLike {
+  private history: ChatHistoryItem[];
+  private readonly script: (text: string) => ScriptedLocalTurn;
+  readonly toolResults: string[];
+  constructor(
+    systemPrompt: string,
+    script: (text: string) => ScriptedLocalTurn,
+    results: string[],
+  ) {
+    this.history = [{ type: "system", text: systemPrompt }];
+    this.script = script;
+    this.toolResults = results;
+  }
+  getChatHistory(): ChatHistoryItem[] {
+    return [...this.history];
+  }
+  setChatHistory(items: ChatHistoryItem[]): void {
+    this.history = [...items];
+  }
+  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    const turn = this.script(text);
+    const results: string[] = [];
+    const response: Extract<ChatHistoryItem, { type: "model" }>["response"] = [];
+    for (const call of turn.calls ?? []) {
+      const fn = options?.functions?.[call.name];
+      const raw: unknown = fn ? await fn.handler(call.params as never) : `no tool ${call.name}`;
+      const result = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
+      results.push(result);
+      this.toolResults.push(result);
+      response.push({ type: "functionCall", name: call.name, params: call.params, result });
+    }
+    const reply = turn.reply(results);
+    options?.onTextChunk?.(reply);
+    response.push(reply);
+    this.history.push({ type: "user", text }, { type: "model", response });
+    return reply;
+  }
+  decide(): Promise<{ claimed: { value: number } }> {
+    return Promise.resolve({ claimed: { value: 0 } });
+  }
+  dispose(): void {
+    // nothing held
+  }
+}
+
+const OPENAI_TARGET = offMachineConsentKey({
+  provider: "openai",
+  scope: "remote-internet",
+  host: "api.openai.com",
+});
+
+describe("cloud routing leaks: a session that recalled saved memories is not escalated off this machine", () => {
+  /**
+   * A daemon on the local model whose turns escalate to OpenAI, consented for the session.
+   * Its local model recalls (through the real recall tool) when asked to look something up.
+   */
+  async function escalatingDaemon(): Promise<{
+    daemon: AstraDaemon;
+    cloud: RecordingCloud;
+    toolResults: string[];
+  }> {
+    const { daemon, cloud } = await startCloudDaemon({ bindDefaultToOpenAi: false });
+    const memory = daemon.getMemoryStore();
+    if (!memory) throw new Error("no memory store");
+    await memory.save({
+      kind: "fact",
+      text: "The gym locker combination is 31-7-22.",
+      source: "explicit",
+      reason: "test",
+    });
+    const router = daemon.getModelRouter();
+    if (!router) throw new Error("no model router");
+    router.setCascadeConfig({ enabled: true }, { provider: "openai", modelId: "gpt-4.1" });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+
+    const toolResults: string[] = [];
+    const script = (text: string): ScriptedLocalTurn =>
+      /look up/i.test(text)
+        ? {
+            calls: [{ name: TOOLS.recall, params: { query: "gym locker combination" } }],
+            reply: () => "[[neutral]] Your gym locker combination is 31-7-22.",
+          }
+        : {
+            reply: () =>
+              "[[neutral]] Your gym locker combination is 31-7-22, so pack first and then go.",
+          };
+    const engine = daemon.getEngine() as unknown as {
+      nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+    };
+    engine.nativeLocalSession = (systemPrompt: string) =>
+      Promise.resolve(new ScriptedLocalSession(systemPrompt, script, toolResults));
+    return { daemon, cloud, toolResults };
+  }
+
+  it("keeps a later turn local when its reply repeats what an earlier turn recalled", async () => {
+    const { daemon, cloud, toolResults } = await escalatingDaemon();
+
+    await daemon.sendChat({ taskId: "default", text: "Look up my gym locker combination." });
+    expect(toolResults.some((result) => result.includes("31-7-22"))).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+
+    const second = await daemon.sendChat({
+      taskId: "default",
+      text: "Remind me of it and then plan the gym trip step by step.",
+    });
+
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(second.reply).toContain("pack first");
+  });
+
+  it("escalates the same later turn when no earlier turn recalled anything (control)", async () => {
+    const { daemon, cloud } = await escalatingDaemon();
+
+    await daemon.sendChat({ taskId: "default", text: "Hello there." });
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Plan the gym trip and then the shopping, step by step.",
+    });
+
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+  });
+});
+
+describe("cloud routing leaks: consent covers the model it was given for, not an escalation", () => {
+  /** Bound to OpenAI, with Anthropic enabled as the model a cascade escalates to. */
+  async function escalatingToAnthropic(): Promise<CloudDaemon> {
+    const started = await startCloudDaemon({
+      responder: (req) =>
+        /\/messages$/.test(req.path)
+          ? jsonReply({
+              content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+              usage: { input_tokens: 9, output_tokens: 3 },
+            })
+          : null,
+    });
+    const store = started.daemon.getConfigStore();
+    await store.update({
+      providers: {
+        ...store.value.providers,
+        anthropic: {
+          enabled: true,
+          baseUrl: "https://api.anthropic.com",
+          model: "claude-sonnet-4-5",
+          apiKey: "sk-ant-test-0123456789",
+        },
+      },
+    });
+    started.daemon.syncRoutingAndOfflineFromConfig();
+    const router = started.daemon.getModelRouter();
+    if (!router) throw new Error("no model router");
+    router.setCascadeConfig(
+      { enabled: true },
+      { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+    );
+    return started;
+  }
+
+  const anthropicRequests = (cloud: RecordingCloud): readonly unknown[] =>
+    cloud.modelRequests().filter((r) => r.host === "api.anthropic.com");
+
+  it("does not let consent for OpenAI carry the turn on to Anthropic", async () => {
+    const { daemon, cloud } = await escalatingToAnthropic();
+
+    const result = await daemon.sendChat({
+      taskId: "default",
+      text: "Plan the gym trip and then the shopping, step by step.",
+      cloudConsent: true,
+    });
+
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+    expect(cloud.modelRequests().every((r) => r.host === "api.openai.com")).toBe(true);
+    expect(anthropicRequests(cloud)).toEqual([]);
+    // The turn keeps OpenAI's answer instead.
+    expect(result.reply).toContain("Cloud reply");
+
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => entry.provider)).toEqual(["anthropic"]);
+    expect(blocked[0]?.seenSummary).toMatch(/consent/i);
+    const calls = auditEntries(daemon, "model_call");
+    expect(calls.map((entry) => entry.provider)).toEqual(["openai"]);
+    expect(calls[0]?.seenSummary).toContain(`consent ${OPENAI_TARGET} (this message)`);
+  });
+
+  it("escalates to Anthropic once the user allowed it for the session, and records that", async () => {
+    const { daemon, cloud } = await escalatingToAnthropic();
+    const anthropicTarget = offMachineConsentKey({
+      provider: "anthropic",
+      scope: "remote-internet",
+      host: "api.anthropic.com",
+    });
+    daemon.grantOffMachineSessionConsent(anthropicTarget);
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Plan the gym trip and then the shopping, step by step.",
+      cloudConsent: true,
+    });
+
+    expect(anthropicRequests(cloud)).toHaveLength(1);
+    const calls = auditEntries(daemon, "model_call").sort((a, b) => a.seq - b.seq);
+    expect(calls.map((entry) => entry.provider)).toEqual(["openai", "anthropic"]);
+    expect(calls[1]?.seenSummary).toContain(`consent ${anthropicTarget} (this session)`);
+  });
+});
+
 describe("cloud routing leaks: a provider key only goes to the address it was configured for", () => {
   it("sends the configured OpenAI key to api.openai.com and not to a binding's other base URL", async () => {
     const { daemon, cloud, rpc } = await startCloudDaemon();
@@ -455,6 +679,72 @@ describe("cloud routing leaks: a provider key only goes to the address it was co
     expect(sent.map((r) => r.host)).toEqual(["llm.elsewhere.example"]);
     expect(sent[0]?.headers.authorization).toBeUndefined();
   });
+});
+
+describe("cloud routing leaks: router.dispatch scrubs tool calls in the history it sends", () => {
+  async function dispatchingRouter(): Promise<{ router: ModelRouter; cloud: RecordingCloud }> {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const router = new ModelRouter({
+      providers: [
+        new OpenAiAdapter({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: OPENAI_KEY,
+          fetchImpl: cloud.fetchImpl,
+        }),
+      ],
+      home: "/home/tester",
+      userName: "tester",
+    });
+    router.bindTask({ taskId: "summaries", provider: "openai", modelId: "gpt-4.1" });
+    return { router, cloud };
+  }
+
+  const historyWithCall = (name: string, params: unknown, result: unknown): ChatHistoryItem[] => [
+    { type: "user", text: "Check the order for me." },
+    {
+      type: "model",
+      response: [{ type: "functionCall", name, params, result }, "Done."],
+    },
+    { type: "user", text: "Summarise that." },
+  ];
+
+  it("takes card numbers and passwords out of a tool call's arguments and result", async () => {
+    const { router, cloud } = await dispatchingRouter();
+
+    await router.dispatch({
+      taskId: "summaries",
+      messages: historyWithCall(
+        TOOLS.webSearch,
+        { query: "refund to card 4111 1111 1111 1111" },
+        { note: "my password is hunter2-Blue", path: "/home/tester/notes/order.txt" },
+      ),
+      dataClassification: "public",
+    });
+
+    const bodies = cloud.modelRequests().map((r) => r.body);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toContain("4111 1111 1111 1111");
+    expect(bodies[0]).not.toContain("hunter2-Blue");
+    expect(bodies[0]).not.toContain("/home/tester");
+  });
+
+  it.each([...LOCAL_ONLY_RESULT_TOOLS])(
+    "refuses to send a history holding what %s returned",
+    async (tool) => {
+      const { router, cloud } = await dispatchingRouter();
+
+      await expect(
+        router.dispatch({
+          taskId: "summaries",
+          messages: historyWithCall(tool, { query: "locker" }, "Private line: 4417."),
+          dataClassification: "public",
+        }),
+      ).rejects.toThrow(/stays on this computer/i);
+
+      expect(cloud.modelRequests()).toEqual([]);
+    },
+  );
 });
 
 async function waitFor(check: () => boolean, label: string, timeoutMs = 10_000): Promise<void> {
@@ -732,6 +1022,60 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
     expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
       "openai",
     ]);
+  });
+});
+
+describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model", () => {
+  /** A daemon whose recall can find a saved note without the meaning model (not in tests). */
+  async function daemonWithNote(): Promise<CloudDaemon> {
+    const started = await startCloudDaemon();
+    const memory = started.daemon.getMemoryStore();
+    const recall = started.daemon.getRecall();
+    if (!memory || !recall) throw new Error("no memory store or recall");
+    await memory.save({
+      kind: "fact",
+      text: "Captain's sister Mara moved to Lisbon in March.",
+      source: "explicit",
+      reason: "test",
+    });
+    const relevant = recall.relevant.bind(recall);
+    recall.relevant = (query, options) =>
+      relevant(query, { ...options, allowLexicalFallback: true });
+    return started;
+  }
+
+  it("answers from saved memories locally and sends nothing to the bound cloud model", async () => {
+    const { daemon, cloud, rpc, localSideQuestions } = await daemonWithNote();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Where did my sister Mara move?",
+      useRecall: true,
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(bodiesContaining(cloud, "Lisbon")).toEqual([]);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(result.usedCloud).toBe(false);
+    // The note was still used: the local model was given it.
+    expect(localSideQuestions.some((text) => text.includes("Lisbon"))).toBe(true);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => entry.provider)).toEqual(["openai"]);
+    expect(blocked[0]?.seenSummary).toMatch(/saved memories/i);
+  });
+
+  it("still sends a run that recalled nothing to the bound cloud model (control)", async () => {
+    const { cloud, rpc } = await daemonWithNote();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Compare quicksort and mergesort.",
+      useRecall: true,
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(bodiesContaining(cloud, "Lisbon")).toEqual([]);
   });
 });
 

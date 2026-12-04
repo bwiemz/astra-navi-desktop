@@ -43,6 +43,8 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     const offline = new OfflineCoordinator({
       outboxFile,
       initialOnline: false,
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => reachable,
     });
 
@@ -137,6 +139,7 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     const cold = new OfflineCoordinator({
       outboxFile,
       initialOnline: false,
+      autoDetect: true,
       probeConnectivity: async () => true,
       onReplayJob: async (job) => {
         replayed.push(job.idempotencyKey);

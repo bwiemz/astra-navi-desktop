@@ -50,8 +50,12 @@ function isIssuableSsn(area: string, group: string, serial: string): boolean {
   );
 }
 
-/** 13 to 19 digits, optionally in groups split by single spaces or dashes. */
-const CARD_NUMBER_RE = /(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])/g;
+/**
+ * A run of digit groups split by single spaces or dashes, however long: a card number is
+ * looked for anywhere in it, so a number written before or after the card, or a hyphen
+ * next to it ("ref-4111…", "…1111-exp"), does not hide it.
+ */
+const DIGIT_RUN_RE = /\d+(?:[ -]\d+)*/g;
 const SSN_RE = /(?<![\d-])(\d{3})-(\d{2})-(\d{4})(?![\d-])/g;
 const LABELLED_SSN_RE =
   /\b((?:ssn|social security(?:\s+(?:number|no\.?|#))?)\s*(?:is|:|=|#)?\s*)(\d{3})[- ]?(\d{2})[- ]?(\d{4})(?!\d)/gi;
@@ -63,9 +67,14 @@ const IBAN_RE = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/gi;
 const SECRET_SEPARATOR = String.raw`\s*(?:(?:is|was)(?:\s*[:=])?|[:=])\s*`;
 /** The same, or nothing at all ("PIN 4821"). */
 const OPTIONAL_SECRET_SEPARATOR = String.raw`\s*(?:(?:is|was)(?:\s*[:=])?\s*|[:=]\s*)?`;
-/** "my password is X", "passcode: X", "pwd = X": one word, or a quoted run. */
+/** One word of a secret: it may hold "." or "!" but does not end with them. */
+const SECRET_WORD = String.raw`[^\s"',;]*[^\s"',;.!?]`;
+/**
+ * "my password is X", "passcode: X", "pwd = X", "the password for the wifi is X": a quoted
+ * run, or every word to the end of the clause ("correct horse battery staple").
+ */
 const PASSWORD_VALUE_RE = new RegExp(
-  String.raw`\b(pass(?:word|code)s?|pwd)(${SECRET_SEPARATOR})("[^"\n]{1,128}"|'[^'\n]{1,128}'|[^\s"',;]*[^\s"',;.!?])`,
+  String.raw`\b(pass(?:word|code)s?|pwd)((?:\s+(?:for|of|to|on|at)(?:\s+[\w.'@-]+){1,4}?)?${SECRET_SEPARATOR})("[^"\n]{1,128}"|'[^'\n]{1,128}'|${SECRET_WORD}(?:[ \t]+${SECRET_WORD}){0,15})`,
   "gi",
 );
 /** "the passphrase is …", "seed phrase: …": the rest of the sentence. */
@@ -95,34 +104,41 @@ function scrubIbanMatch(match: string): string {
 }
 
 /**
- * The card number in a run of digit groups. A CVV, an expiry or a reference written
- * next to the card joins the run, so when the whole run fails Luhn every stretch of whole
- * groups 13 to 19 digits long is tried, the longest first.
+ * Every card number in a run of digit groups. Any stretch of whole groups 13 to 19 digits
+ * long that passes Luhn is taken out, and stretches that overlap are taken out together:
+ * a CVV, an expiry or another number beside the card cannot then leave part of it showing.
+ * About one stretch in ten passes Luhn by chance, so a long id (an epoch in milliseconds)
+ * is sometimes taken out too; for text bound off this machine that is the better mistake.
+ * Linear: a stretch spans at most 19 groups.
  */
 function scrubCardRun(run: string): string {
   const groups = [...run.matchAll(/\d+/g)];
-  const digits = run.replace(/[ -]/g, "");
-  if (digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)) return "[card-number]";
-  let best: { start: number; end: number; length: number } | null = null;
+  const covered: { start: number; end: number }[] = [];
   for (let first = 0; first < groups.length; first += 1) {
     let joined = "";
     for (let last = first; last < groups.length; last += 1) {
       joined += groups[last]?.[0] ?? "";
       if (joined.length > 19) break;
       if (joined.length < 13 || !passesLuhn(joined)) continue;
-      if (best && best.length >= joined.length) continue;
       const startGroup = groups[first];
       const endGroup = groups[last];
       if (startGroup?.index === undefined || endGroup?.index === undefined) continue;
-      best = {
-        start: startGroup.index,
-        end: endGroup.index + endGroup[0].length,
-        length: joined.length,
-      };
+      const start = startGroup.index;
+      const end = endGroup.index + endGroup[0].length;
+      const previous = covered.at(-1);
+      // Stretches are found in order of where they start, so one can only overlap the last.
+      if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
+      else covered.push({ start, end });
     }
   }
-  if (!best || (best.start === 0 && best.end === run.length)) return run;
-  return `${run.slice(0, best.start)}[card-number]${run.slice(best.end)}`;
+  if (covered.length === 0) return run;
+  let out = "";
+  let at = 0;
+  for (const { start, end } of covered) {
+    out += `${run.slice(at, start)}[card-number]`;
+    at = end;
+  }
+  return `${out}${run.slice(at)}`;
 }
 
 export function scrubPersonalDataForCloud(text: string): string {
@@ -137,5 +153,5 @@ export function scrubPersonalDataForCloud(text: string): string {
       isIssuableSsn(area, group, serial) ? "[ssn]" : all,
     )
     .replace(IBAN_RE, scrubIbanMatch)
-    .replace(CARD_NUMBER_RE, scrubCardRun);
+    .replace(DIGIT_RUN_RE, scrubCardRun);
 }

@@ -2499,6 +2499,8 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const replayed: string[] = [];
     const offline = new OfflineCoordinator({
       outboxFile: join(envA.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => online,
       onReplayJob: async (job) => {
         replayed.push(job.idempotencyKey);
@@ -2611,6 +2613,8 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     // 3. OfflineCoordinator + HybridPipeline enforce 0 cloud requests when offline
     const offline = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => false,
     });
     const state = await offline.checkConnectivity();
@@ -2642,7 +2646,24 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(offlineResult.usedCloud).toBe(false);
     expect(cloudHttpHits).toBe(0);
 
-    // 4. Daemon offline.getState reports non-null lastCheckedAt (auto-detect wired)
+    // 4. Auto-detection sends nothing until the user turns it on: a default boot checks
+    // nothing, so offline.getState has no lastCheckedAt.
+    const defaultBoot = await startIsolatedDaemon(env, {
+      mode: "in-process",
+      skipBackgroundTimers: true,
+    });
+    try {
+      const bootState = await defaultBoot.rpc<{ lastCheckedAt?: string | null }>(
+        "offline.getState",
+      );
+      expect(bootState.lastCheckedAt ?? null).toBeNull();
+    } finally {
+      await defaultBoot.stop();
+    }
+    // Turned on, the daemon checks at boot and reports when (auto-detect wired).
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "in-process", skipBackgroundTimers: true });
     try {
       const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");
@@ -2651,6 +2672,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     } finally {
       await daemon.stop();
     }
+    expect(cloudHttpHits).toBe(0);
   });
 
   // 20. F09 × F15 × F16

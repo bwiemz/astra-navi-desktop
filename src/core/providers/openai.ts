@@ -4,6 +4,7 @@ import {
   convertFunctionsToOpenAiTools,
   OpenAiCompatibleSession,
   probeOpenAiModels,
+  PROVIDER_FETCH_REDIRECT,
   type ChatSessionLike,
   type InferenceBackendConfig,
   type OpenAiServerPreset,
@@ -161,6 +162,7 @@ export class OpenAiAdapter implements ProviderAdapter {
     const post = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.apiBaseUrl}/chat/completions`, {
         method: "POST",
+        redirect: PROVIDER_FETCH_REDIRECT,
         headers,
         body: JSON.stringify(
           withThinkingToggle

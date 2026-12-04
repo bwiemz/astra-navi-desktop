@@ -63,6 +63,7 @@ export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<OutboxRepl
 export interface OfflineCoordinatorOptions {
   outboxFile?: string;
   forcedOffline?: boolean;
+  /** Probe connectivity (`checkConnectivity`). Off unless true. */
   autoDetect?: boolean;
   initialOnline?: boolean;
   probeConnectivity?: () => Promise<boolean>;
@@ -91,7 +92,8 @@ export class OfflineCoordinator {
     this.onReplayJob = options.onReplayJob;
     this.onStateChange = options.onStateChange;
     this.forcedOffline = options.forcedOffline === true;
-    this.autoDetect = options.autoDetect !== false;
+    // Off unless asked for: a caller that does not say gets no probes and no packets.
+    this.autoDetect = options.autoDetect === true;
     this.online = options.initialOnline ?? true;
     this.reason = this.forcedOffline
       ? "Offline reduced mode forced by user."
@@ -178,6 +180,12 @@ export class OfflineCoordinator {
 
   setAutoDetect(enabled: boolean): OfflineState {
     this.autoDetect = enabled;
+    if (!enabled && !this.online) {
+      // What auto-detection last saw no longer decides anything, and with it off nothing
+      // would ever look again: so the app is not left offline. Forced offline stays.
+      this.online = true;
+      this.reason = this.forcedOffline ? "Offline reduced mode forced by user." : null;
+    }
     const state = this.getState();
     this.onStateChange?.(state);
     return state;

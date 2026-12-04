@@ -2811,6 +2811,8 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const replayed: Record<string, unknown>[] = [];
     const coordinator = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "s10-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => {
         try {
           const r = await fetch(probeUrl);
