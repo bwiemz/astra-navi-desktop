@@ -41,7 +41,11 @@ interface MemorySyncBridgeModuleLike extends Record<string, unknown> {
   };
   deriveSharedSecretFromX25519(priv: string, pub: string): Buffer;
   MemorySyncBridge?: new (options: Record<string, unknown>) => {
-    applyRemoteChanges(): Promise<{ applied: number; rejected: number }>;
+    applyRemoteChanges(): Promise<{
+      applied: number;
+      rejected: number;
+      rejections: { key: string; originNodeId: string; reason: string }[];
+    }>;
   };
 }
 
@@ -195,7 +199,11 @@ describe("Tier 5 Adversarial — Bi-Temporal Memory Slot Immutability", () => {
       memoryStore: memory,
       syncEngine: localEngine,
     });
-    await expect(bridge.applyRemoteChanges()).rejects.toThrow(
+    // Refused and reported rather than thrown, so later records in the same sync still apply.
+    const applied = await bridge.applyRemoteChanges();
+    expect(applied.applied).toBe(0);
+    expect(applied.rejected).toBe(1);
+    expect(applied.rejections[0]?.reason).toMatch(
       /Cannot overwrite, unpin, or downgrade protected|PROVENANCE_VIOLATION/i,
     );
 

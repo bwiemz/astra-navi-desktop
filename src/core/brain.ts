@@ -744,6 +744,18 @@ export class Brain {
     this.abort?.abort();
   }
 
+  /**
+   * Stops one task's work and nobody else's: its messages still waiting are dropped, and
+   * its reply is stopped if it is the one being written. A queued job uses this to stop.
+   */
+  cancelTask(taskId: string): void {
+    this.backlog = this.backlog.filter((message) => message.taskId !== taskId);
+    if (this.turnActive && this.activeTaskId === taskId) {
+      this.denyAllPending();
+      this.abort?.abort();
+    }
+  }
+
   answerPermission(id: string, decision: PermissionDecision): void {
     this.pendingPermissions.get(id)?.(decision);
   }
@@ -836,6 +848,15 @@ export class Brain {
   }
 
   /** True while a chat turn is actively running. */
+  /**
+   * True while this conversation holds text from outside (a web page, a file, a command's
+   * output). Listeners that hand her data to other programs read it to apply the taint
+   * latch; it clears only when a new conversation starts.
+   */
+  hasReadOutsideText(): boolean {
+    return this.readOutsideText;
+  }
+
   isTurnActive(): boolean {
     return this.turnActive;
   }
@@ -2204,8 +2225,11 @@ export class Brain {
         renderedCommand?: string;
         renderedAction?: string;
         verdict: { decision: string; reason?: string; sensitive?: boolean };
+        /** The exact call that runs if approved (tool, target, text), from the runner. */
+        exactAction?: string;
       }): Promise<boolean> => {
         const detail =
+          ctx.exactAction ??
           ctx.renderedCommand ??
           ctx.renderedAction ??
           (Object.keys(ctx.renderedArgs).length > 0

@@ -3,7 +3,10 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createSecureServer as createHttp2SecureServer, createServer as createHttp2Server } from "node:http2";
+import {
+  createSecureServer as createHttp2SecureServer,
+  createServer as createHttp2Server,
+} from "node:http2";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -196,7 +199,9 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(existsSync(markerFile)).toBe(false);
   });
 
-  it("executes in rootless bwrap when available, scrubs secrets, and logs CostAuditLog", async ({ skip }) => {
+  it("executes in rootless bwrap when available, scrubs secrets, and logs CostAuditLog", async ({
+    skip,
+  }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
       return;
@@ -291,7 +296,9 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(JSON.stringify(escapeRes)).not.toContain("SECRET-SSH-MATERIAL");
   });
 
-  it("blocks net.Socket.prototype.connect and node:http2.connect in bwrap when disallowed or non-LAN under connect_mcp", async ({ skip }) => {
+  it("blocks net.Socket.prototype.connect and node:http2.connect in bwrap when disallowed or non-LAN under connect_mcp", async ({
+    skip,
+  }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
       return;
@@ -366,7 +373,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(http2Res.blocked).toBe(true);
     expect(http2Res.reason).toMatch(/network access denied/i);
 
-    // connect_mcp mode must still block non-LAN / public hosts on net.Socket and http2.connect
+    // connect_mcp mode must still block undeclared (here: public / metadata) hosts on net.Socket and http2.connect
     const socketPublicBytes = Buffer.from(
       [
         "import { Socket } from 'node:net';",
@@ -394,7 +401,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     });
     expect(socketMcpRes.ok).toBe(false);
     expect(socketMcpRes.blocked).toBe(true);
-    expect(socketMcpRes.reason).toMatch(/non-LAN host/i);
+    expect(socketMcpRes.reason).toMatch(/not a destination this plugin declared/i);
 
     const http2McpManifest = {
       id: "com.astra.http2-mcp-nonlan",
@@ -414,7 +421,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     });
     expect(http2McpRes.ok).toBe(false);
     expect(http2McpRes.blocked).toBe(true);
-    expect(http2McpRes.reason).toMatch(/non-LAN host/i);
+    expect(http2McpRes.reason).toMatch(/not a destination this plugin declared/i);
   });
 
   async function runNetworkMatrixForBackend(
@@ -491,6 +498,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
         readOnly: boolean;
         endpointHost?: string;
       }>,
+      networkDestinations?: string[],
     ) => {
       const id = rawId
         .toLowerCase()
@@ -514,10 +522,22 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
         signature: signPluginManifest(manifest, privateKey),
         entryBytes,
         input,
+        ...(networkDestinations ? { networkDestinations } : {}),
       });
     };
 
-    // 1. Positive connect_mcp LAN / loopback matrix
+    // Plugins reach only destinations they declared or the user configured for them; the
+    // positive matrix configures each test server (previously any LAN/loopback port was open).
+    const configuredDestinations = [
+      `127.0.0.1:${httpPort}`,
+      `127.0.0.1:${httpsPort}`,
+      `127.0.0.1:${h2Port}`,
+      `127.0.0.1:${h2sPort}`,
+      `127.0.0.1:${tcpPort}`,
+      `custom-mcp.local:${httpPort}`,
+    ];
+
+    // 1. Positive connect_mcp matrix to configured destinations
     const positiveMcpCases: Array<
       [
         string,
@@ -665,30 +685,31 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
         code,
         {},
         tools,
+        configuredDestinations,
       );
       expect(res.ok, `${name} [${label}] failed: ${res.reason ?? ""}`).toBe(true);
       expect(res.blocked, `${name} [${label}] blocked`).toBe(false);
     }
 
-    // 2. Positive read_web cases (+ verify /etc/hosts remains blocked in bwrap)
+    // 2. read_web means the public web: this computer's loopback is refused unless configured
+    // (previously read_web opened every address, loopback included). Verify /etc/hosts stays blocked.
     const webFetch127 = await runPlugin(
-      `com.astra.pos-web.${name}.fetch-127`,
+      `com.astra.neg-web.${name}.fetch-127`,
       ["read_web"],
       `export default async () => await (await fetch("http://127.0.0.1:${httpPort}/")).text();`,
     );
-    expect(webFetch127.ok, `${name} read_web fetch 127.0.0.1: ${webFetch127.reason ?? ""}`).toBe(true);
-    expect(webFetch127.result).toBe("HTTP_OK");
+    expect(webFetch127.ok, `${name} read_web fetch 127.0.0.1 unexpectedly succeeded`).toBe(false);
+    expect(webFetch127.blocked).toBe(true);
 
     const webFetchLocalhost = await runPlugin(
-      `com.astra.pos-web.${name}.fetch-localhost`,
+      `com.astra.neg-web.${name}.fetch-localhost`,
       ["read_web"],
-      `export default async () => await (await fetch("http://localhost:${httpPort}/")).text();`,
+      `export default async () => await (await fetch("http://localhost:80/")).text();`,
     );
-    expect(
-      webFetchLocalhost.ok,
-      `${name} read_web fetch localhost: ${webFetchLocalhost.reason ?? ""}`,
-    ).toBe(true);
-    expect(webFetchLocalhost.result).toBe("HTTP_OK");
+    expect(webFetchLocalhost.ok, `${name} read_web fetch localhost unexpectedly succeeded`).toBe(
+      false,
+    );
+    expect(webFetchLocalhost.blocked).toBe(true);
 
     const webHttpLocalhost = await runPlugin(
       `com.astra.pos-web.${name}.http-localhost`,
@@ -699,10 +720,13 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
            let d = ""; r.on("data", (c) => d += c); r.on("end", () => res(d));
          }).on("error", rej);
        });`,
+      {},
+      undefined,
+      [`127.0.0.1:${httpPort}`],
     );
     expect(
       webHttpLocalhost.ok,
-      `${name} read_web http localhost: ${webHttpLocalhost.reason ?? ""}`,
+      `${name} read_web http to a configured destination: ${webHttpLocalhost.reason ?? ""}`,
     ).toBe(true);
     expect(webHttpLocalhost.result).toBe("HTTP_OK");
 
@@ -719,11 +743,26 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     // 3. Negative no-network & connect_mcp SSRF / Unix socket / dgram / lookup matrix
     const noNetCases: Array<[string, string]> = [
       ["no-net fetch", `export default async () => await fetch("http://127.0.0.1:${httpPort}/");`],
-      ["no-net http.get", `import http from "node:http"; export default () => http.get("http://127.0.0.1:${httpPort}/");`],
-      ["no-net net.connect", `import net from "node:net"; export default () => net.connect(${tcpPort}, "127.0.0.1");`],
-      ["no-net Socket.connect", `import net from "node:net"; export default () => new net.Socket().connect(${tcpPort}, "127.0.0.1");`],
-      ["no-net http2.connect", `import http2 from "node:http2"; export default () => http2.connect("http://127.0.0.1:${h2Port}");`],
-      ["no-net tls.connect", `import tls from "node:tls"; export default () => tls.connect(${httpsPort}, "127.0.0.1");`],
+      [
+        "no-net http.get",
+        `import http from "node:http"; export default () => http.get("http://127.0.0.1:${httpPort}/");`,
+      ],
+      [
+        "no-net net.connect",
+        `import net from "node:net"; export default () => net.connect(${tcpPort}, "127.0.0.1");`,
+      ],
+      [
+        "no-net Socket.connect",
+        `import net from "node:net"; export default () => new net.Socket().connect(${tcpPort}, "127.0.0.1");`,
+      ],
+      [
+        "no-net http2.connect",
+        `import http2 from "node:http2"; export default () => http2.connect("http://127.0.0.1:${h2Port}");`,
+      ],
+      [
+        "no-net tls.connect",
+        `import tls from "node:tls"; export default () => tls.connect(${httpsPort}, "127.0.0.1");`,
+      ],
     ];
     for (const [label, code] of noNetCases) {
       const res = await runPlugin(
@@ -739,19 +778,59 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     const negativeMcpCases: Array<[string, string, Record<string, unknown>?]> = [
       ["public example.com", `export default async () => await fetch("http://example.com/");`],
       ["0.0.0.0", `export default async () => await fetch("http://0.0.0.0:${httpPort}/");`],
-      ["0:0:0:0:0:0:0:0", `export default async () => await fetch("http://[0:0:0:0:0:0:0:0]:${httpPort}/");`],
-      ["169.254.169.254", `export default async () => await fetch("http://169.254.169.254/latest/meta-data/");`],
-      ["[::ffff:169.254.169.254]", `export default async () => await fetch("http://[::ffff:169.254.169.254]/");`],
+      [
+        "0:0:0:0:0:0:0:0",
+        `export default async () => await fetch("http://[0:0:0:0:0:0:0:0]:${httpPort}/");`,
+      ],
+      [
+        "169.254.169.254",
+        `export default async () => await fetch("http://169.254.169.254/latest/meta-data/");`,
+      ],
+      [
+        "[::ffff:169.254.169.254]",
+        `export default async () => await fetch("http://[::ffff:169.254.169.254]/");`,
+      ],
       ["[fe80::1]", `export default async () => await fetch("http://[fe80::1]/");`],
-      ["fetch 302 redirect to metadata", `export default async () => await fetch("http://127.0.0.1:${httpPort}/redirect-ssrf");`],
-      ["unix socket net.connect(path)", `import net from "node:net"; export default (input) => net.connect(String(input.sockPath));`, { sockPath }],
-      ["unix socket smuggle net.connect({path,host})", `import net from "node:net"; export default (input) => net.connect({ path: String(input.sockPath), host: "127.0.0.1", port: 80 });`, { sockPath }],
-      ["unix socket smuggle http.get(url,{socketPath})", `import http from "node:http"; export default (input) => http.get("http://127.0.0.1:${httpPort}/", { socketPath: String(input.sockPath) });`, { sockPath }],
-      ["unix socket smuggle tls.connect({path,host})", `import tls from "node:tls"; export default (input) => tls.connect({ path: String(input.sockPath), host: "127.0.0.1" });`, { sockPath }],
-      ["dgram send 8.8.8.8", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.send("hi", 53, "8.8.8.8"); };`],
-      ["dgram sendto 169.254.169.254", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.sendto(Buffer.from("hi"), 0, 2, 80, "169.254.169.254"); };`],
-      ["dgram connect 8.8.8.8", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connect(53, "8.8.8.8"); };`],
-      ["dgram connectSync 169.254.169.254", `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connectSync(80, "169.254.169.254"); };`],
+      [
+        "fetch 302 redirect to metadata",
+        `export default async () => await fetch("http://127.0.0.1:${httpPort}/redirect-ssrf");`,
+      ],
+      [
+        "unix socket net.connect(path)",
+        `import net from "node:net"; export default (input) => net.connect(String(input.sockPath));`,
+        { sockPath },
+      ],
+      [
+        "unix socket smuggle net.connect({path,host})",
+        `import net from "node:net"; export default (input) => net.connect({ path: String(input.sockPath), host: "127.0.0.1", port: 80 });`,
+        { sockPath },
+      ],
+      [
+        "unix socket smuggle http.get(url,{socketPath})",
+        `import http from "node:http"; export default (input) => http.get("http://127.0.0.1:${httpPort}/", { socketPath: String(input.sockPath) });`,
+        { sockPath },
+      ],
+      [
+        "unix socket smuggle tls.connect({path,host})",
+        `import tls from "node:tls"; export default (input) => tls.connect({ path: String(input.sockPath), host: "127.0.0.1" });`,
+        { sockPath },
+      ],
+      [
+        "dgram send 8.8.8.8",
+        `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.send("hi", 53, "8.8.8.8"); };`,
+      ],
+      [
+        "dgram sendto 169.254.169.254",
+        `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.sendto(Buffer.from("hi"), 0, 2, 80, "169.254.169.254"); };`,
+      ],
+      [
+        "dgram connect 8.8.8.8",
+        `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connect(53, "8.8.8.8"); };`,
+      ],
+      [
+        "dgram connectSync 169.254.169.254",
+        `import dgram from "node:dgram"; export default () => { const s = dgram.createSocket("udp4"); s.connectSync(80, "169.254.169.254"); };`,
+      ],
       [
         "custom lookup -> 169.254.169.254",
         `import net from "node:net";
@@ -781,11 +860,14 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     ];
 
     for (const [label, code, input] of negativeMcpCases) {
+      // httpPort is configured so the redirect case exercises the second hop.
       const res = await runPlugin(
         `com.astra.neg-mcp.${name}.${label.replace(/[^a-z0-9]+/gi, "-")}`,
         ["connect_mcp"],
         code,
         input ?? {},
+        undefined,
+        [`127.0.0.1:${httpPort}`],
       );
       expect(res.ok, `${name} [${label}] unexpectedly succeeded`).toBe(false);
       expect(res.blocked, `${name} [${label}] not marked blocked (${res.reason ?? ""})`).toBe(true);
@@ -793,7 +875,9 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(unixHits).toBe(hitsBefore);
   }
 
-  it("enforces positive and negative network matrix in rootless bwrap when available", async ({ skip }) => {
+  it("enforces positive and negative network matrix in rootless bwrap when available", async ({
+    skip,
+  }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
       return;
@@ -805,12 +889,16 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     const bwrapSandbox = new PluginSandbox({
       trustedPublicKeysPem: [publicKey],
       timeoutMs: 8000,
+      // Names are resolved by the host-side broker; the plugin's own `lookup` is never used.
+      resolveHost: async (host) => (host === "custom-mcp.local" ? ["127.0.0.1"] : []),
     });
     sandboxes.push(bwrapSandbox);
     await runNetworkMatrixForBackend("bwrap", bwrapSandbox, true, privateKey);
   }, 60_000);
 
-  it("allows fetch http://[::1] under connect_mcp in bwrap when IPv6 loopback ::1 is available", async ({ skip }) => {
+  it("allows fetch http://[::1] under connect_mcp in bwrap to a configured [::1] destination", async ({
+    skip,
+  }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
       return;
@@ -848,13 +936,16 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       manifest,
       signature: signPluginManifest(manifest, privateKey),
       entryBytes,
+      networkDestinations: [`[::1]:${v6.port}`],
     });
     expect(res.ok, `bwrap [fetch [::1]] failed: ${res.reason ?? ""}`).toBe(true);
     expect(res.blocked).toBe(false);
     expect(res.result).toBe("HTTP_V6_OK");
   });
 
-  it("isolates host environment variables, process signals/groups, runaway timeouts, and bundled plugins inside bwrap", async ({ skip }) => {
+  it("isolates host environment variables, process signals/groups, runaway timeouts, and bundled plugins inside bwrap", async ({
+    skip,
+  }) => {
     if (!(await probeBwrapAvailable())) {
       skip("Rootless bwrap user namespaces unavailable in this environment");
       return;
@@ -1083,7 +1174,9 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
 
     const mockExec = vi.fn<ProbeExecFileFn>((_file, _args, _options, callback) => {
       const badOptionErr: ExecException = Object.assign(
-        new Error("Command failed: node --permission --allow-net -e \nnode: bad option: --allow-net"),
+        new Error(
+          "Command failed: node --permission --allow-net -e \nnode: bad option: --allow-net",
+        ),
         {
           cmd: "node --permission --allow-net -e ",
           code: 9,
@@ -1140,7 +1233,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     });
 
     // 1. dispose() called while probeBwrap() is pending
-    const entryBytes1 = Buffer.from('export default async () => ({ ok: true });\n', "utf8");
+    const entryBytes1 = Buffer.from("export default async () => ({ ok: true });\n", "utf8");
     const manifest1 = {
       id: "com.astra.dispose-probe-bwrap",
       name: "Dispose Probe Bwrap",
@@ -1182,7 +1275,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(res1.reason).toMatch(/disposed/i);
 
     // 2. dispose() called while probeNodeAllowsNet() is pending (connect_mcp plugin)
-    const entryBytes2 = Buffer.from('export default async () => ({ ok: true });\n', "utf8");
+    const entryBytes2 = Buffer.from("export default async () => ({ ok: true });\n", "utf8");
     const manifest2 = {
       id: "com.astra.dispose-probe-net",
       name: "Dispose Probe Net",

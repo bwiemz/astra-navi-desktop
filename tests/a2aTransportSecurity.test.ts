@@ -1,4 +1,5 @@
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -594,8 +595,29 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
       expect(status.baseUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
       if (!status.baseUrl) throw new Error("Missing A2A baseUrl");
 
-      const daemonCertPem = await readFile(join(dir, "a2a", "cert.pem"), "utf8");
-      const daemonKeyPem = await readFile(join(dir, "a2a", "key.pem"), "utf8");
+      // The TLS key lives only in the sealed A2A identity: never as a plaintext file.
+      expect(existsSync(join(dir, "a2a", "key.pem"))).toBe(false);
+      expect(await readFile(join(dir, "config.json"), "utf8")).not.toContain("PRIVATE KEY");
+      const rpc = (method: string) => {
+        const handler = daemon.getRegisteredRpcHandler(method);
+        if (!handler) throw new Error(`Missing RPC ${method}`);
+        return async (params: Record<string, unknown>): Promise<unknown> =>
+          handler(params, { emitEvent: () => undefined });
+      };
+      const card = (await rpc("ecosystem.a2a.card")({})) as { tlsCertPem: string };
+      const daemonCertPem = card.tlsCertPem;
+      // Only an enrolled peer's pinned certificate gets past mTLS.
+      const peerTls = genCert("enrolled-test-peer");
+      const peerSigning = genEd25519();
+      await rpc("ecosystem.a2a.enroll")({
+        card: {
+          nodeId: "enrolled-test-peer",
+          signingPublicKeyPem: peerSigning.publicKey,
+          tlsCertPem: peerTls.certPem,
+          url: "https://127.0.0.1:9",
+        },
+        label: "Test peer",
+      });
       const target = new URL(status.baseUrl);
 
       // Unauthenticated (no client cert) fails mTLS handshake/auth
@@ -629,29 +651,32 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
         }),
       ).rejects.toThrow();
 
-      // With client cert signed by daemon CA, missing bearer returns 401
-      const noBearerStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
-        const req = httpsRequest(
-          {
-            hostname: "127.0.0.1",
-            port: Number(target.port),
-            path: "/a2a",
-            method: "POST",
-            ca: daemonCertPem,
-            cert: daemonCertPem,
-            key: daemonKeyPem,
-            headers: { "Content-Type": "application/json", "Content-Length": "2" },
-          },
-          (res) => {
-            res.resume();
-            resolveStatus(res.statusCode ?? 0);
-          },
-        );
-        req.on("error", rejectStatus);
-        req.write("{}");
-        req.end();
-      });
-      expect(noBearerStatus).toBe(401);
+      const postWithCert = (clientCert: { certPem: string; keyPem: string }) =>
+        new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = httpsRequest(
+            {
+              hostname: "127.0.0.1",
+              port: Number(target.port),
+              path: "/a2a",
+              method: "POST",
+              ca: daemonCertPem,
+              cert: clientCert.certPem,
+              key: clientCert.keyPem,
+              headers: { "Content-Type": "application/json", "Content-Length": "2" },
+            },
+            (res) => {
+              res.resume();
+              resolveStatus(res.statusCode ?? 0);
+            },
+          );
+          req.on("error", rejectStatus);
+          req.write("{}");
+          req.end();
+        });
+      // An enrolled peer's pinned client cert without a bearer token returns 401
+      expect(await postWithCert(peerTls)).toBe(401);
+      // A certificate nobody enrolled is refused before the token is even looked at
+      expect(await postWithCert(genCert("stranger"))).toBe(403);
 
       // Support bundle scrubbing catches A2A bearerToken, privateKeyPem, and keyPem
       const redactions = collectConfigRedactionLists({

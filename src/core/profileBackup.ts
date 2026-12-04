@@ -27,6 +27,7 @@ import type { ProfileBackupSummary, ProfileRestoreResult } from "../shared/setti
 import {
   detectExistingCiphertextSync,
   EncryptedStore,
+  KEY_SLOTS_FILE,
   KeyUnavailableError,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
@@ -79,6 +80,7 @@ export const PROFILE_STATE_FILES = [
   "routines.json",
   "play-log.json",
   "her.db",
+  "key-slots.json",
   // The settings' secrets, kept out of config.json once sealed (configSecrets.ts).
   "config-secrets.enc",
   // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
@@ -352,6 +354,8 @@ export async function exportProfileBackup(
   let totalBytes = 0;
 
   for (const name of PROFILE_STATE_FILES) {
+    // Re-sealed backups are self-contained; the key slots only open the files as stored here.
+    if (name === KEY_SLOTS_FILE && options.encryptedStore) continue;
     const full = join(sourceDataDir, name);
     let raw: Buffer;
     if (name === "her.db") {

@@ -32,7 +32,11 @@ import {
 } from "../core/keyRecovery.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
-import { generateListenerToken, validateListenerBindHost } from "../core/listenerSecurity.ts";
+import {
+  generateListenerToken,
+  MCP_STDIO_IN_DAEMON_ERROR,
+  validateListenerBindHost,
+} from "../core/listenerSecurity.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
@@ -118,6 +122,7 @@ import type {
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
+  AcknowledgeRecoveryKeySchema,
   EnableConnectorIpcSchema,
   ListenerTargetSchema,
   MigrationIpcSchema,
@@ -436,6 +441,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         canRevealRecoveryKey: canExportRecovery,
         canSetRecoveryPassphrase: canExportRecovery,
         message: st.message,
+        recoveryKeyPending: st.available && enc.isRecoveryKeyPending(),
       };
     }
     const dir = dataDir();
@@ -925,6 +931,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
           if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
             throw new Error("Generate a bearer token before enabling Local API.");
+          }
+          if (next.mcpServer.enabled && next.mcpServer.transport !== "http") {
+            throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
           }
           if (
             next.mcpServer.enabled &&
@@ -2186,6 +2195,57 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         }
         try {
           return { ok: true, recoveryKey: enc.getRecoveryKey() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:take-pending-recovery-key",
+      (event): { ok: true; recoveryKey: string } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          const recoveryKey = enc.takePendingRecoveryKey();
+          return recoveryKey === null
+            ? { ok: false, error: "The recovery key was already saved." }
+            : { ok: true, recoveryKey };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:acknowledge-recovery-key",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = AcknowledgeRecoveryKeySchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "Missing recovery key." };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          return enc.acknowledgeRecoveryKey(parsed.data.recoveryKey)
+            ? { ok: true, status: encryptionStatusNow() }
+            : { ok: false, error: "That recovery key does not match this data." };
         } catch (error) {
           return {
             ok: false,

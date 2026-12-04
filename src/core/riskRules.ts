@@ -33,6 +33,9 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /(^|\/)\.var\/app(\/|$)/,
   /(^|\/)\.config\/(google-chrome|chromium|BraveSoftware|vivaldi|microsoft-edge|opera)[^/]*(\/|$)/i,
   /(^|\/)\.(netrc|git-credentials|pgpass|npmrc|pypirc)$/,
+  // Token files written by CLIs at sign-in (Vault, Terraform, Cargo, RubyGems, hub).
+  /(^|\/)\.(vault-token|terraformrc)$/,
+  /(^|\/)\.(terraform\.d\/credentials\.tfrc\.json|cargo\/credentials(\.toml)?|gem\/credentials|config\/hub)$/,
   /(^|\/)\.(bash|zsh|python|node_repl|psql|mysql|sqlite)_history$/,
   /(^|\/)\.env(\.[\w.-]+)?$/,
   /(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,

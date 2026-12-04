@@ -1,15 +1,16 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
+import { A2aDaemonWiring } from "./a2aDaemon.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
-import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
+import type { A2aTransport, A2aTransportOptions } from "./a2aTransport.ts";
+import { A2A_FREE_BUSY_SKILL } from "./a2aTrustStore.ts";
 import type { ActionLog } from "./actionLog.ts";
 import {
   getDefaultWorkspaceWorkflowRuntime,
+  type AgentJob,
   type AgentQueueManager,
 } from "./agentQueue.ts";
 import { canonicalizeGrantPathSync, type CapabilityGrantStore } from "./capabilityGrants.ts";
@@ -24,9 +25,16 @@ import {
   type ExclusionPolicy,
 } from "./exclusionPolicy.ts";
 import {
+  ListenerClientTokens,
+  isClientTokenListener,
+  type ClientTokenListener,
+} from "./listenerClientTokens.ts";
+import {
   ALL_LOCAL_API_SCOPES,
+  ALL_MCP_SERVER_SCOPES,
   DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   ListenerTokenRegistry,
+  MCP_STDIO_IN_DAEMON_ERROR,
   PerClientRateLimiter,
   SseClientRegistry,
   applyHardenedHttpServerTimeouts,
@@ -66,7 +74,6 @@ import {
   withoutSecrets,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
-import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -99,7 +106,7 @@ export interface LocalApiServerOptions {
   workflowRunner?: WorkflowRunner;
   mcpHub?: McpHub;
   mcpServer?: McpServer | (() => McpServer | null | undefined);
-  a2aPolicy?: A2aPolicyEngine;
+  a2aPolicy?: A2aPolicyEngine | (() => A2aPolicyEngine | null | undefined);
   a2aTransport?: A2aTransport | (() => A2aTransport | null | undefined);
   rateLimitPerMinute?: number;
   rateLimitNow?: () => number;
@@ -151,6 +158,101 @@ function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandi
 
 function scrubUnknown(value: unknown): unknown {
   return scrubSecretsRecursive(value, withoutSecrets);
+}
+
+/**
+ * A job carries no memory-scope labels, yet its title, task and output can quote anything
+ * she has read: private notes, facts from an email connector, a web page. So a token sees
+ * that text only when its memory scope already reaches everything (every namespace,
+ * private visibility, every kind, episodes); any narrower token sees the job's metadata.
+ */
+function mayReadTaskContent(identity: VerifiedListenerToken): boolean {
+  const scope = identity.memoryScope;
+  return (
+    scope.allowAllNamespaces &&
+    scope.visibilities.includes("private") &&
+    scope.kinds === null &&
+    scope.allowEpisodes
+  );
+}
+
+const TASK_EVENT_SEGMENTS = new Set(["task", "tasks", "job", "jobs", "queue"]);
+const TASK_METADATA_KEYS = [
+  "id",
+  "jobId",
+  "taskId",
+  "type",
+  "state",
+  "status",
+  "priority",
+  "createdAt",
+  "startedAt",
+  "finishedAt",
+  "workspaceId",
+  "workflowId",
+] as const;
+
+function isTaskEventName(eventName: string): boolean {
+  return eventName
+    .toLowerCase()
+    .split(/[./:_-]/)
+    .some((segment) => TASK_EVENT_SEGMENTS.has(segment.trim()));
+}
+
+function pickTaskMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of TASK_METADATA_KEYS) {
+    const v = value[key];
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+/** The metadata of a task event: ids, states and times, never titles, task text or output. */
+function taskEventMetadata(data: Record<string, unknown>): Record<string, unknown> {
+  const job = data["job"];
+  return {
+    ...pickTaskMetadata(data),
+    ...(typeof job === "object" && job !== null && !Array.isArray(job)
+      ? {
+          job: {
+            ...pickTaskMetadata(job as Record<string, unknown>),
+            hasOutput: (job as Record<string, unknown>)["output"] !== undefined,
+            hasError: Boolean((job as Record<string, unknown>)["error"]),
+          },
+        }
+      : {}),
+    contentWithheld: true,
+  };
+}
+
+function describeJobForClient(job: AgentJob, withContent: boolean): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {
+    id: job.id,
+    status: job.status,
+    state: job.state,
+    priority: job.priority,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    ...(job.workspaceId !== undefined ? { workspaceId: job.workspaceId } : {}),
+    ...(job.workflowId !== undefined ? { workflowId: job.workflowId } : {}),
+    hasOutput: job.output !== undefined,
+    hasError: Boolean(job.error),
+  };
+  if (!withContent) {
+    return { ...metadata, contentWithheld: true };
+  }
+  return {
+    ...metadata,
+    title: job.title,
+    task: job.task,
+    ...(job.output !== undefined ? { output: job.output } : {}),
+    ...(job.error !== undefined ? { error: job.error } : {}),
+    contentWithheld: false,
+  };
 }
 
 export class LocalApiServer {
@@ -558,17 +660,22 @@ export class LocalApiServer {
       return;
     }
     const scrubbedData = scrubUnknown(data) as Record<string, unknown>;
-    const envelope = {
-      event: cleanName,
-      data: scrubbedData,
-      at: new Date().toISOString(),
-    };
-    const serialized = `event: ${cleanName}\ndata: ${JSON.stringify(envelope)}\n\n`;
+    const at = new Date().toISOString();
+    const frameFor = (payload: Record<string, unknown>): string =>
+      `event: ${cleanName}\ndata: ${JSON.stringify({ event: cleanName, data: payload, at })}\n\n`;
+    const serialized = frameFor(scrubbedData);
+    // Task events can carry a job's text; tokens that may not read it get metadata only.
+    const metadataOnly = isTaskEventName(cleanName)
+      ? frameFor(taskEventMetadata(scrubbedData))
+      : serialized;
     for (const client of this.sseClients.entries()) {
       if (!this.isEventVisibleToClient(cleanName, data, client.identity)) {
         continue;
       }
-      this.sseClients.writeFrame(client, serialized);
+      this.sseClients.writeFrame(
+        client,
+        mayReadTaskContent(client.identity) ? serialized : metadataOnly,
+      );
     }
     if (this.options.eventBus?.isEnabled()) {
       this.options.eventBus.emit({
@@ -719,7 +826,10 @@ export class LocalApiServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
+    // must not lock out the others sharing its address (every loopback client does).
+    const preAuthKey = `ip:${clientIp}`;
+    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
     if (!preAuthRate.allowed) {
       this.sendJson(
         res,
@@ -732,6 +842,7 @@ export class LocalApiServer {
 
     const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
     if (!identity) {
+      this.preAuthLimiter.consume(preAuthKey);
       this.sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
@@ -947,9 +1058,12 @@ export class LocalApiServer {
         typeof this.options.agentQueue === "function"
           ? this.options.agentQueue()
           : this.options.agentQueue;
-      const tasks = (queueMgr ? queueMgr.listSync() : []).filter((job) =>
-        this.isRecordPayloadAllowed(job, ctx),
-      );
+      const contentScope = mayReadTaskContent(identity);
+      // A tainted or excluded job is not listed at all, not even its id; the rest are
+      // listed with their text only for a token whose scope already reaches everything.
+      const tasks = (queueMgr ? queueMgr.listSync() : [])
+        .filter((job) => this.isRecordPayloadAllowed(job, ctx))
+        .map((job) => describeJobForClient(job, contentScope));
       this.sendJson(res, 200, { tasks });
       return;
     }
@@ -1009,8 +1123,12 @@ export class LocalApiServer {
     if (method === "GET" && pathname === "/v1/a2a") {
       const ctx = requireActiveReadAccess("read:a2a");
       if (!ctx) return;
-      const peers = this.options.a2aPolicy ? this.options.a2aPolicy.listPeers() : {};
-      const rulesCount = this.options.a2aPolicy ? this.options.a2aPolicy.listRules().length : 0;
+      const a2aPolicy =
+        typeof this.options.a2aPolicy === "function"
+          ? this.options.a2aPolicy()
+          : this.options.a2aPolicy;
+      const peers = a2aPolicy ? a2aPolicy.listPeers() : {};
+      const rulesCount = a2aPolicy ? a2aPolicy.listRules().length : 0;
       const a2aTx =
         typeof this.options.a2aTransport === "function"
           ? this.options.a2aTransport()
@@ -1178,6 +1296,8 @@ export interface EcosystemSubsystemHandle {
   mcpServer: McpServer | null;
   localApiServer: LocalApiServer | null;
   a2aPolicy: A2aPolicyEngine | null;
+  /** Sealed trust store + policy for enrolled A2A peers (null until A2A is first used). */
+  a2aWiring: A2aDaemonWiring | null;
   a2aTransport: A2aTransport | null;
   wyomingBridge: WyomingBridgeLike | null;
   pluginSandbox: PluginSandbox | null;
@@ -1231,8 +1351,61 @@ export function registerEcosystemSubsystem(
       privateDirs: [ctx.dataDir],
       handsOff: daemon.getConfigStore().value.handsOff,
       sight: daemon.getSight() ?? undefined,
+      // The conversation's taint latch (SECURITY.md §5a): while she holds outside text,
+      // listeners refuse to hand her data to other programs.
+      readOutsideText: daemon.getBrain()?.hasReadOutsideText() === true,
     });
   };
+  let a2aWiring: A2aDaemonWiring | null = null;
+  const ensureA2aWiring = (ctx: DaemonSubsystemContext): A2aDaemonWiring => {
+    if (a2aWiring) return a2aWiring;
+    const encryptedStore = ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined;
+    if (!encryptedStore) {
+      throw new Error("A2A needs the daemon's encrypted store to keep its keys sealed.");
+    }
+    a2aWiring = new A2aDaemonWiring({
+      dataDir: ctx.dataDir,
+      encryptedStore,
+      policyContext: livePolicyContext(ctx),
+      agenda: () => ctx.daemon.getAgenda(),
+      ...(deps.a2aPolicy ? { policyEngine: deps.a2aPolicy } : {}),
+      home: daemon.getEnvironment()?.home,
+      workspace: daemon.getWorkspaceDir(),
+    });
+    return a2aWiring;
+  };
+  const requireA2aWiring = (): A2aDaemonWiring => {
+    if (!ctxRef) throw new Error("The ecosystem subsystem has not started.");
+    return ensureA2aWiring(ctxRef);
+  };
+  let clientTokens: ListenerClientTokens | null = null;
+  /** Sealed per-client tokens; null when the daemon has no encrypted store to seal them. */
+  const listenerClients = (ctx: DaemonSubsystemContext): ListenerClientTokens | null => {
+    if (clientTokens) return clientTokens;
+    const encryptedStore = ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined;
+    if (!encryptedStore) return null;
+    clientTokens = new ListenerClientTokens({ encryptedStore });
+    return clientTokens;
+  };
+  const requireListenerClients = (): ListenerClientTokens => {
+    const clients = ctxRef ? listenerClients(ctxRef) : null;
+    if (!clients) throw new Error("Client tokens need the daemon's encrypted store.");
+    return clients;
+  };
+  const clientTokenListener = (raw: unknown): ClientTokenListener => {
+    if (!isClientTokenListener(raw)) {
+      throw new Error('listener must be "localApi", "mcpServer" or "wyoming".');
+    }
+    return raw;
+  };
+  const activeA2aPolicy = (): A2aPolicyEngine | null =>
+    deps.a2aPolicy ?? a2aWiring?.policy ?? null;
+
+  /** Wyoming satellites feed her voice input; with her hands off they are refused. */
+  const wyomingGate = (): string | null =>
+    daemon.getConfigStore().value.handsOff
+      ? "Hands-off mode is on: satellite input is refused until it is turned off."
+      : null;
 
   const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
     if (!ctxRef) return;
@@ -1257,6 +1430,7 @@ export function registerEcosystemSubsystem(
           mc.bearerToken,
           mc.allowedNamespaces,
           mc.allowedVisibilities,
+          listenerClients(ctx)?.signature("mcpServer") ?? "",
         ]);
         if (!mcpServer || sig !== activeMcpSig) {
           if (mcpServer) {
@@ -1264,24 +1438,31 @@ export function registerEcosystemSubsystem(
             mcpServer = null;
           }
           try {
-            let normalizedHost = mc.host;
-            if (mc.transport === "http") {
-              const bindCheck = validateListenerBindHost("mcpServer", mc.host);
-              if (!bindCheck.ok) throw new Error(bindCheck.reason);
-              normalizedHost = bindCheck.host;
-              if (!mc.bearerToken.trim()) {
-                throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
-              }
+            if (mc.transport !== "http") {
+              throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
             }
+            const bindCheck = validateListenerBindHost("mcpServer", mc.host);
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            const normalizedHost = bindCheck.host;
+            if (!mc.bearerToken.trim()) {
+              throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
+            }
+            const mcpMemoryScope = {
+              namespaces: mc.allowedNamespaces,
+              visibilities: mc.allowedVisibilities,
+            };
             const nextMcp = new McpServer({
-              transport: mc.transport,
+              transport: "http",
               host: normalizedHost,
               port: mc.port,
-              ...(mc.transport === "http" ? { bearerToken: mc.bearerToken.trim() } : {}),
-              bearerTokenMemoryScope: {
-                namespaces: mc.allowedNamespaces,
-                visibilities: mc.allowedVisibilities,
-              },
+              bearerToken: mc.bearerToken.trim(),
+              bearerTokenMemoryScope: mcpMemoryScope,
+              // Each issued client has its own token, identity and rate budget.
+              tokens:
+                listenerClients(ctx)?.tokenInputs("mcpServer", {
+                  scopes: ALL_MCP_SERVER_SCOPES,
+                  memoryScope: mcpMemoryScope,
+                }) ?? [],
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
@@ -1304,11 +1485,30 @@ export function registerEcosystemSubsystem(
     }
 
     if (!externalA2a) {
-      const ac = listeners.a2a;
+      let ac = listeners.a2a;
+      if (ac.certPem?.trim() && ac.keyPem?.trim() && !deps.a2aFactory) {
+        // A TLS key in config.json is plain text: seal it into the A2A identity and drop it.
+        try {
+          ensureA2aWiring(ctx).trust.adoptTls(ac.keyPem.trim(), ac.certPem.trim());
+          const current = ctx.config.value.listeners;
+          await ctx.config.update({
+            listeners: {
+              ...current,
+              a2a: { ...current.a2a, certPem: undefined, keyPem: undefined },
+            },
+          });
+          ac = { ...ac, certPem: undefined, keyPem: undefined };
+        } catch (err) {
+          errors.push(
+            new Error(withoutSecrets(err instanceof Error ? err.message : String(err))),
+          );
+        }
+      }
       if (!ac.enabled) {
         if (a2aTransport) {
           await a2aTransport.close().catch(() => undefined);
           a2aTransport = null;
+          a2aWiring?.attach(null);
         }
         activeA2aSig = "";
         listenerErrors.a2a = null;
@@ -1328,6 +1528,7 @@ export function registerEcosystemSubsystem(
           if (a2aTransport) {
             await a2aTransport.close().catch(() => undefined);
             a2aTransport = null;
+            a2aWiring?.attach(null);
           }
           try {
             const bindCheck = validateListenerBindHost("a2a", ac.host, {
@@ -1348,56 +1549,23 @@ export function registerEcosystemSubsystem(
                 allowPublicRelay: ac.allowPublicRelay,
               });
             } else {
-              const kp = generateKeyPairSync("ed25519", {
-                publicKeyEncoding: { type: "spki", format: "pem" },
-                privateKeyEncoding: { type: "pkcs8", format: "pem" },
-              });
-              let tlsCert: { keyPem: string; certPem: string };
-              if (ac.certPem?.trim() && ac.keyPem?.trim()) {
-                tlsCert = { keyPem: ac.keyPem.trim(), certPem: ac.certPem.trim() };
-              } else {
-                const keyFile = join(ctx.dataDir, "a2a", "key.pem");
-                const certFile = join(ctx.dataDir, "a2a", "cert.pem");
-                if (existsSync(keyFile) && existsSync(certFile)) {
-                  tlsCert = {
-                    keyPem: await readFile(keyFile, "utf8"),
-                    certPem: await readFile(certFile, "utf8"),
-                  };
-                } else {
-                  tlsCert = await writeSelfSignedCertFiles(keyFile, certFile, {
-                    commonName: "astra-a2a",
-                    ipAddresses: [bindCheck.host],
-                    days: 30,
-                  });
-                }
-              }
-              const caPem = ac.caPem?.trim() || tlsCert.certPem;
-              nextA2a = new A2aTransport({
-                nodeId: "astra-local",
+              // Sealed identity + enrolled peers (pinned keys, certs, per-peer tokens) +
+              // the policy engine with one allow rule per peer.
+              nextA2a = ensureA2aWiring(ctx).buildTransport({
                 host: bindCheck.host,
                 port: ac.port,
                 lanOptIn: ac.lanOptIn,
                 allowPublicRelay: ac.allowPublicRelay,
-                mode: "https",
                 bearerToken: ac.bearerToken.trim(),
-                nonceStorePath: join(ctx.dataDir, "a2a-nonces.json"),
+                ...(ac.caPem?.trim() ? { caPem: ac.caPem.trim() } : {}),
                 ...(ac.allowedClientCertSha256?.length
                   ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
                   : {}),
-                tls: {
-                  keyPem: tlsCert.keyPem,
-                  certPem: tlsCert.certPem,
-                  caPem,
-                  requestCert: true,
-                },
-                privateKeyPem: kp.privateKey,
-                publicKeyPem: kp.publicKey,
-                policyContext: livePolicyContext(ctx),
-                policyEngine: deps.a2aPolicy,
               });
             }
             await nextA2a.start();
             a2aTransport = nextA2a;
+            if (!deps.a2aFactory) a2aWiring?.attach(nextA2a);
             activeA2aSig = sig;
             listenerErrors.a2a = null;
           } catch (err) {
@@ -1420,7 +1588,13 @@ export function registerEcosystemSubsystem(
         activeWyomingSig = "";
         listenerErrors.wyoming = null;
       } else {
-        const sig = JSON.stringify([wc.lanOptIn, wc.host, wc.port, wc.authToken]);
+        const sig = JSON.stringify([
+          wc.lanOptIn,
+          wc.host,
+          wc.port,
+          wc.authToken,
+          listenerClients(ctx)?.signature("wyoming") ?? "",
+        ]);
         if (!wyomingBridge || sig !== activeWyomingSig) {
           if (wyomingBridge) {
             await wyomingBridge.stop().catch(() => undefined);
@@ -1449,7 +1623,9 @@ export function registerEcosystemSubsystem(
                     port: wc.port,
                     lanOptIn: wc.lanOptIn,
                     authToken: wc.authToken.trim(),
+                    tokens: listenerClients(ctx)?.tokenInputs("wyoming") ?? [],
                     bus: eventBus,
+                    inputGate: wyomingGate,
                   });
                 })();
             await nextWyoming.start();
@@ -1482,6 +1658,7 @@ export function registerEcosystemSubsystem(
           lc.bearerToken,
           lc.allowedNamespaces,
           lc.allowedVisibilities,
+          listenerClients(ctx)?.signature("localApi") ?? "",
         ]);
         if (!localApiServer || sig !== activeLocalApiSig) {
           if (localApiServer) {
@@ -1494,14 +1671,21 @@ export function registerEcosystemSubsystem(
             if (!lc.bearerToken.trim()) {
               throw new Error("Local API listener requires an explicit bearer token before enabling.");
             }
+            const apiMemoryScope = {
+              namespaces: lc.allowedNamespaces,
+              visibilities: lc.allowedVisibilities,
+            };
             const nextLocalApi = new LocalApiServer({
               host: bindCheck.host,
               port: lc.port,
               bearerToken: lc.bearerToken.trim(),
-              bearerTokenMemoryScope: {
-                namespaces: lc.allowedNamespaces,
-                visibilities: lc.allowedVisibilities,
-              },
+              bearerTokenMemoryScope: apiMemoryScope,
+              // Each issued client has its own token, identity and rate budget.
+              tokens:
+                listenerClients(ctx)?.tokenInputs("localApi", {
+                  scopes: ALL_LOCAL_API_SCOPES,
+                  memoryScope: apiMemoryScope,
+                }) ?? [],
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
@@ -1510,7 +1694,7 @@ export function registerEcosystemSubsystem(
               offlineCoordinator: ctx.offlineCoordinator,
               mcpHub: ctx.mcpHub,
               mcpServer: () => mcpServer,
-              a2aPolicy: deps.a2aPolicy,
+              a2aPolicy: activeA2aPolicy,
               a2aTransport: () => a2aTransport,
               agentQueue: () =>
                 ctx.daemon.getAgentQueue() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue,
@@ -1561,20 +1745,24 @@ export function registerEcosystemSubsystem(
           });
           if (!bindCheck.ok) throw new Error(bindCheck.reason);
           const { engine, bridge } = ctx.daemon.ensureSyncSubsystem();
+          const pairing = ctx.daemon.getSyncPairing();
           const srv = createServer((req, res) => {
-            void engine
-              .handleHttpRequest(req, res, {
-                beforeExport: async () => {
-                  await bridge.pushLocalChanges();
-                },
-                onMerged: async () => {
-                  await bridge.applyRemoteChanges();
-                },
-              })
-              .catch(() => {
-                if (!res.headersSent) res.writeHead(500);
-                res.end();
-              });
+            // One-time-code pairing; refuses unless a code was opened on this device.
+            const handled =
+              req.url === "/sync/pair"
+                ? pairing.handleHttp(req, res)
+                : engine.handleHttpRequest(req, res, {
+                    beforeExport: async () => {
+                      await bridge.pushLocalChanges();
+                    },
+                    onMerged: async () => {
+                      await bridge.applyRemoteChanges();
+                    },
+                  });
+            void handled.catch(() => {
+              if (!res.headersSent) res.writeHead(500);
+              res.end();
+            });
           });
           applyHardenedHttpServerTimeouts(srv);
           await new Promise<void>((resolveListen, rejectListen) => {
@@ -1662,7 +1850,14 @@ export function registerEcosystemSubsystem(
   daemon.registerSubsystem("ecosystem", {
     async start(ctx) {
       ctxRef = ctx;
-      if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
+      if (
+        !mcpServer &&
+        (deps.startMcpServer || deps.mcpServerOptions) &&
+        (deps.mcpServerOptions?.transport ?? "http") !== "http"
+      ) {
+        // Never await an MCP stdio loop here: it would hold daemon boot until stdin closes.
+        listenerErrors.mcpServer = MCP_STDIO_IN_DAEMON_ERROR;
+      } else if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
         const mcpTransport = deps.mcpServerOptions?.transport ?? "http";
         const hasMcpAuth =
           deps.mcpServerOptions?.bearerToken !== undefined ||
@@ -1701,7 +1896,7 @@ export function registerEcosystemSubsystem(
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,
           mcpServer: () => mcpServer,
-          a2aPolicy: deps.a2aPolicy,
+          a2aPolicy: activeA2aPolicy,
           a2aTransport: () => a2aTransport,
           agentQueue:
             deps.localApiOptions?.agentQueue ??
@@ -1723,6 +1918,7 @@ export function registerEcosystemSubsystem(
       mcpServer = null;
       await a2aTransport?.close().catch(() => undefined);
       a2aTransport = null;
+      a2aWiring?.attach(null);
       await wyomingBridge?.stop().catch(() => undefined);
       wyomingBridge = null;
       if (syncHttpServer) {
@@ -1767,11 +1963,51 @@ export function registerEcosystemSubsystem(
         localApiServer?.emitEvent(eventName, data);
         return { ok: true };
       },
+      "ecosystem.listeners.clients.list": async (params) => ({
+        clients: requireListenerClients().list(clientTokenListener(params["listener"])),
+      }),
+      "ecosystem.listeners.clients.issue": async (params) => {
+        const issued = requireListenerClients().issue(
+          clientTokenListener(params["listener"]),
+          params["label"],
+        );
+        // Restart the listener so the new token is accepted.
+        if (ctxRef) await syncFromConfig(ctxRef.config.value, false);
+        return issued;
+      },
+      "ecosystem.listeners.clients.revoke": async (params) => {
+        const revoked = requireListenerClients().revoke(
+          clientTokenListener(params["listener"]),
+          String(params["id"] ?? ""),
+        );
+        if (revoked && ctxRef) await syncFromConfig(ctxRef.config.value, false);
+        return { revoked };
+      },
+      "ecosystem.a2a.card": async () => requireA2aWiring().card(),
+      "ecosystem.a2a.peers": async () => ({ peers: requireA2aWiring().trust.summaries() }),
+      "ecosystem.a2a.enroll": async (params) => requireA2aWiring().enroll(params),
+      "ecosystem.a2a.setOutboundToken": async (params) => ({
+        peer: requireA2aWiring().setOutboundToken(String(params["peerId"] ?? ""), params["token"]),
+      }),
+      "ecosystem.a2a.remove": async (params) => ({
+        removed: requireA2aWiring().remove(String(params["peerId"] ?? "")),
+      }),
+      "ecosystem.a2a.ask": async (params) =>
+        requireA2aWiring().ask(
+          String(params["peerId"] ?? ""),
+          String(params["skillId"] ?? A2A_FREE_BUSY_SKILL),
+          typeof params["payload"] === "object" &&
+            params["payload"] !== null &&
+            !Array.isArray(params["payload"])
+            ? (params["payload"] as Record<string, unknown>)
+            : {},
+        ),
       "ecosystem.a2a.evaluate": async (params) => {
-        if (!deps.a2aPolicy) {
+        const policy = activeA2aPolicy();
+        if (!policy) {
           throw new Error("A2aPolicyEngine is not configured on ecosystem subsystem.");
         }
-        return deps.a2aPolicy.evaluate({
+        return policy.evaluate({
           peerId: String(params["peerId"] ?? ""),
           direction: params["direction"] === "inbound" ? "inbound" : "outbound",
           skillId: String(params["skillId"] ?? ""),
@@ -1795,7 +2031,12 @@ export function registerEcosystemSubsystem(
     get localApiServer() {
       return localApiServer;
     },
-    a2aPolicy: deps.a2aPolicy ?? null,
+    get a2aPolicy() {
+      return activeA2aPolicy();
+    },
+    get a2aWiring() {
+      return a2aWiring;
+    },
     get a2aTransport() {
       return a2aTransport;
     },

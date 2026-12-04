@@ -6,7 +6,10 @@ import type { Embedder } from "./embedder.ts";
 import {
   createEncryptedPreMigrationBackup,
   EncryptedStore,
+  purgePreMigrationBackups,
   readFileNoFollow,
+  SealedFieldRejectedError,
+  turnFieldContext,
 } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
@@ -155,12 +158,34 @@ export class ConversationArchive {
     }
   }
 
-  private decodeStoredText(value: string, context: string): string {
+  /**
+   * The words of a stored turn. With encryption on, a value that is not sealed for exactly
+   * this row is refused (null) rather than trusted: it was not written by this store.
+   */
+  private openTurnRow(row: { id: number; said: string; reply: string }): {
+    said: string;
+    reply: string;
+  } | null {
     const enc = this.encryptedStore;
-    if (enc && enc.isSealedField(value)) {
-      return enc.unsealField(value, context);
+    if (!enc) return { said: row.said, reply: row.reply };
+    try {
+      return {
+        said: enc.openTurnField(row.said, row.id, "said"),
+        reply: enc.openTurnField(row.reply, row.id, "reply"),
+      };
+    } catch (error) {
+      if (error instanceof SealedFieldRejectedError) {
+        console.warn(`[archive] skipped turn ${row.id}: ${error.message}`);
+        return null;
+      }
+      throw error;
     }
-    return value;
+  }
+
+  /** Forgetting has to reach the whole copies of older data kept from migrations as well. */
+  private async purgeBackups(): Promise<void> {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    await purgePreMigrationBackups(dir);
   }
 
   get count(): number {
@@ -198,18 +223,34 @@ export class ConversationArchive {
     return turns;
   }
 
+  /** Call inside `store.together`: the row id is chosen first so the ciphertext can be bound to it. */
   private insertTurnInStore(store: HerStore, turn: Stored): void {
     const enc = this.encryptedStore;
-    const storedSaid = enc ? enc.sealField(turn.said, "turn:said") : turn.said;
-    const storedReply = enc ? enc.sealField(turn.reply, "turn:reply") : turn.reply;
-    const id = store.run(
-      "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
-      turn.at,
-      storedSaid,
-      storedReply,
-      turn.outside ? 1 : 0,
-      turn.vector ? packVector(turn.vector, enc) : null,
-    );
+    const vector = turn.vector ? packVector(turn.vector, enc) : null;
+    let id: number;
+    if (enc) {
+      id = Number(
+        store.one<{ next: number }>("SELECT IFNULL(MAX(id), 0) + 1 AS next FROM turns")?.next ?? 1,
+      );
+      store.run(
+        "INSERT INTO turns (id, at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?, ?)",
+        id,
+        turn.at,
+        enc.sealField(turn.said, turnFieldContext(id, "said")),
+        enc.sealField(turn.reply, turnFieldContext(id, "reply")),
+        turn.outside ? 1 : 0,
+        vector,
+      );
+    } else {
+      id = store.run(
+        "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
+        turn.at,
+        turn.said,
+        turn.reply,
+        turn.outside ? 1 : 0,
+        vector,
+      );
+    }
     const ftsWords = enc
       ? tokenize(`${turn.said} ${turn.reply}`)
           .map((t) => enc.blindToken(t))
@@ -258,6 +299,18 @@ export class ConversationArchive {
               store.noteBroughtOver("conversations.jsonl", new Date());
             });
             store.settle();
+          } else if (legacyRaw) {
+            // Brought over before, yet the file is back: an older version wrote it after a
+            // downgrade. Keep the exchanges that are not in the store yet instead of dropping them.
+            const missing = this.parseLegacy(legacyRaw).filter(
+              (turn) => !this.hasTurn(store, turn),
+            );
+            if (missing.length > 0) {
+              store.together(() => {
+                for (const turn of missing.slice(-this.limit)) this.insertTurnInStore(store, turn);
+              });
+              store.settle();
+            }
           }
           if (legacyExists) {
             store.migratePlaintextToSealedIfNeeded();
@@ -321,11 +374,23 @@ export class ConversationArchive {
           if (turns.length > this.limit) await this.rewrite();
           if (encName !== basename(this.file)) {
             try {
-              await createEncryptedPreMigrationBackup(
+              const { sourceBytes } = await createEncryptedPreMigrationBackup(
                 "conversations",
                 this.file,
                 this.encryptedStore,
               );
+              // A plain file next to the encrypted one was written by an older version after a
+              // downgrade (or is a crash leftover): keep what is not in the encrypted file yet.
+              const missing = this.parseLegacy(sourceBytes.toString("utf8")).filter(
+                (turn) =>
+                  !this.turns.some((kept) => kept.at === turn.at && kept.said === turn.said),
+              );
+              if (missing.length > 0) {
+                this.turns = [...this.turns, ...missing]
+                  .sort((a, b) => a.at.localeCompare(b.at))
+                  .slice(-this.limit);
+                await this.rewrite();
+              }
               await rm(this.file, { force: true });
             } catch (cleanupError) {
               if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -391,6 +456,15 @@ export class ConversationArchive {
     this.loaded = true;
     this.loadError = null;
     if (turns.length > this.limit) await this.rewrite();
+  }
+
+  /** True when an exchange said at the same moment with the same words is already stored. */
+  private hasTurn(store: HerStore, turn: Stored): boolean {
+    const rows = store.all<{ id: number; said: string; reply: string }>(
+      "SELECT id, said, reply FROM turns WHERE at = ?",
+      turn.at,
+    );
+    return rows.some((row) => this.openTurnRow(row)?.said === turn.said);
   }
 
   /** Keeps one finished exchange. */
@@ -462,16 +536,16 @@ export class ConversationArchive {
     if (count <= 0) return [];
     if (this.store) {
       if (!this.store.isOpen) return [];
-      const rows = this.store.all<Omit<TurnRow, "id" | "vector">>(
-        "SELECT at, said, reply, outside FROM turns ORDER BY id DESC LIMIT ?",
+      const rows = this.store.all<Omit<TurnRow, "vector">>(
+        "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT ?",
         Math.floor(count),
       );
-      return rows.reverse().map((row) => ({
-        at: row.at,
-        said: this.decodeStoredText(row.said, "turn:said"),
-        reply: this.decodeStoredText(row.reply, "turn:reply"),
-        outside: row.outside === 1,
-      }));
+      const shown: ArchivedTurn[] = [];
+      for (const row of rows.reverse()) {
+        const opened = this.openTurnRow(row);
+        if (opened) shown.push({ at: row.at, ...opened, outside: row.outside === 1 });
+      }
+      return shown;
     }
     return this.turns
       .slice(-Math.floor(count))
@@ -518,12 +592,9 @@ export class ConversationArchive {
       }
       const scored: Remembered[] = [];
       for (const row of rows) {
-        const turn: ArchivedTurn = {
-          at: row.at,
-          said: this.decodeStoredText(row.said, "turn:said"),
-          reply: this.decodeStoredText(row.reply, "turn:reply"),
-          outside: row.outside === 1,
-        };
+        const opened = this.openTurnRow(row);
+        if (!opened) continue;
+        const turn: ArchivedTurn = { at: row.at, ...opened, outside: row.outside === 1 };
         const score = scoreTurn(
           turn,
           unpackVector(row.vector, this.encryptedStore),
@@ -559,22 +630,20 @@ export class ConversationArchive {
         "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT 1",
       );
       if (!latest) return null;
+      const opened = this.openTurnRow(latest);
       store.together(() => {
         store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
         store.run("DELETE FROM turns WHERE id = ?", latest.id);
       });
       store.vacuum();
-      return {
-        at: latest.at,
-        said: this.decodeStoredText(latest.said, "turn:said"),
-        reply: this.decodeStoredText(latest.reply, "turn:reply"),
-        outside: latest.outside === 1,
-      };
+      await this.purgeBackups();
+      return opened ? { at: latest.at, ...opened, outside: latest.outside === 1 } : null;
     }
     await this.writeChain.catch(() => undefined);
     const removed = this.turns.pop();
     if (!removed) return null;
     await this.rewrite();
+    await this.purgeBackups();
     return {
       at: removed.at,
       said: removed.said,
@@ -599,6 +668,7 @@ export class ConversationArchive {
       if (this.encryptedStore) {
         await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
       }
+      await this.purgeBackups();
       return;
     }
     this.turns = [];
@@ -608,6 +678,7 @@ export class ConversationArchive {
         if (this.encryptedStore) {
           await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
         }
+        await this.purgeBackups();
       })
       .catch(() => undefined);
     await this.writeChain;

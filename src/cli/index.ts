@@ -32,6 +32,7 @@ import {
 
 export interface CliOutputStream {
   write(chunk: string): void;
+  isTTY?: boolean;
 }
 
 export interface CliDeps {
@@ -125,6 +126,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
+      "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
@@ -135,6 +137,33 @@ function printHelp(out: CliOutputStream): void {
       "",
     ].join("\n"),
   );
+}
+
+/**
+ * A recovery key made on first run is printed once, and only to a terminal (never into a log
+ * or a service journal), then marked as saved. Without a terminal it stays pending, silently,
+ * for Settings or the next start in a terminal.
+ */
+function announcePendingRecoveryKey(daemon: AstraDaemon, err: CliOutputStream): void {
+  if (err.isTTY !== true) return;
+  const enc = daemon.getEncryptedStore();
+  if (!enc?.isRecoveryKeyPending()) return;
+  const recoveryKey = enc.takePendingRecoveryKey();
+  if (recoveryKey === null) return;
+  err.write(
+    [
+      "",
+      "==================== RECOVERY KEY (shown once) ====================",
+      recoveryKey,
+      "Write this down or keep it in a password manager. If this computer's",
+      "keyring or your passphrase is lost, or you move to a new computer,",
+      "it is the only way to open your memories. It is not stored anywhere.",
+      "===================================================================",
+      "",
+      "",
+    ].join("\n"),
+  );
+  enc.acknowledgeRecoveryKey(recoveryKey);
 }
 
 async function withClientOrStandalone<T>(
@@ -166,6 +195,7 @@ async function withClientOrStandalone<T>(
     ? deps.createDaemon()
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
+  announcePendingRecoveryKey(daemon, deps.stderr ?? process.stderr);
   try {
     const result = await onDaemon(daemon);
     return { via: "standalone", result };
@@ -958,6 +988,66 @@ export async function runCli(
         return 0;
       }
 
+      if (action === "pair-code") {
+        // The code is only good while the daemon that issued it keeps running, so a
+        // throwaway standalone daemon could never answer the other device.
+        const needsDaemon =
+          "Showing a pairing code needs the running daemon (astra daemon start) with its /sync listener on.";
+        if (standalone) throw new Error(needsDaemon);
+        const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+        try {
+          await client.connect();
+        } catch {
+          await client.close().catch(() => undefined);
+          throw new Error(needsDaemon);
+        }
+        let result: unknown;
+        try {
+          result = await client.call("sync.pairBegin", {});
+        } finally {
+          await client.close().catch(() => undefined);
+        }
+        const info = result as {
+          code: string;
+          endpoint: string;
+          fingerprint: string;
+          expiresAt: string;
+        };
+        out.write(
+          asJson
+            ? `${JSON.stringify(info, null, 2)}\n`
+            : `Pairing code ${info.code} (until ${info.expiresAt}). On the other device run:\n  astra sync pair --endpoint ${info.endpoint} --code ${info.code}\nThis device's key fingerprint: ${info.fingerprint}\n`,
+        );
+        return 0;
+      }
+
+      if (action === "pair") {
+        const endpoint = typeof flags["endpoint"] === "string" ? flags["endpoint"] : "";
+        const code = typeof flags["code"] === "string" ? flags["code"] : "";
+        if (!endpoint || !code)
+          throw new Error("Usage: astra sync pair --endpoint <url> --code <code>");
+        const label = typeof flags["label"] === "string" ? flags["label"] : undefined;
+        const result = (await callSyncRpc("sync.pairJoin", {
+          endpoint,
+          code,
+          ...(label ? { label } : {}),
+        })) as { nodeId: string; fingerprint: string };
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Paired with ${result.nodeId} (key fingerprint ${result.fingerprint}). Check it matches the other screen.\n`,
+        );
+        return 0;
+      }
+
+      if (action === "unpair") {
+        const peerId = positional[2] ?? "";
+        if (!peerId) throw new Error("Usage: astra sync unpair <nodeId>");
+        const result = await callSyncRpc("sync.revokePeer", { peerId });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
       if (action === "export-key") {
         const passphrase =
           typeof flags["passphrase"] === "string" && flags["passphrase"].trim()
@@ -1271,6 +1361,7 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
           await daemon.start();
+          announcePendingRecoveryKey(daemon, err);
           out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {

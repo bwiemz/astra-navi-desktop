@@ -167,6 +167,10 @@ function isInside(path, folder) {
 	const f = normalizeComparePath(folder);
 	return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
 }
+/** Why the sandboxed plugin cannot run a test command itself. */
+const RUN_TESTS_UNAVAILABLE = "Not implemented: plugins run with no permission to start processes, so this plugin cannot run tests. Run them with Astra's own test tool instead.";
+/** Why the sandboxed plugin has no diagnostics of its own. */
+const DIAGNOSTICS_UNAVAILABLE = "Not implemented: no editor or language server is connected to this plugin, so it has no diagnostics to report.";
 const ALLOWED_TEST_COMMAND_PREFIXES = [
 	"npm test",
 	"npm run test",
@@ -219,16 +223,30 @@ function createCodingCompanionPlugin(deps) {
 		id: "coding-companion",
 		async handleTool(toolName, args) {
 			switch (toolName.replace(/^plugin:/, "")) {
-				case "code.git_diff_summary": return {
-					...summarizeGitDiffStat(await deps.readGitDiff()),
-					outsideText: true
-				};
+				case "code.git_diff_summary": {
+					const diff = await deps.readGitDiff();
+					if (!diff.trim()) return {
+						ok: false,
+						reason: "No diff was given. This plugin cannot run git; pass the diff text as `diff`."
+					};
+					return {
+						ok: true,
+						...summarizeGitDiffStat(diff),
+						outsideText: true
+					};
+				}
 				case "code.diagnostics": {
 					if (!isInsideRealWorkspace(typeof args["path"] === "string" ? args["path"] : deps.workspace, deps.workspace)) throw new Error("Refused diagnostic inspection outside the workspace.");
-					const items = (await deps.readDiagnostics()).filter((d) => isInsideRealWorkspace(d.file, deps.workspace));
+					const rawItems = await deps.readDiagnostics();
+					if (rawItems === null) return {
+						ok: false,
+						reason: DIAGNOSTICS_UNAVAILABLE
+					};
+					const items = rawItems.filter((d) => isInsideRealWorkspace(d.file, deps.workspace));
 					const errors = items.filter((d) => d.severity === "error").length;
 					const warnings = items.filter((d) => d.severity === "warning").length;
 					return {
+						ok: true,
 						total: items.length,
 						errors,
 						warnings,
@@ -240,7 +258,13 @@ function createCodingCompanionPlugin(deps) {
 					const cmd = typeof args["command"] === "string" ? args["command"].trim() : "npm test";
 					if (!isAllowedTestCommand(cmd)) throw new Error("Refused disallowed test runner command or shell metacharacters.");
 					const result = await deps.runTests(cmd);
+					if (result === null) return {
+						ok: false,
+						command: cmd,
+						reason: RUN_TESTS_UNAVAILABLE
+					};
 					return {
+						ok: result.exitCode === 0,
 						exitCode: result.exitCode,
 						summary: result.summary
 					};
@@ -256,11 +280,8 @@ async function execute(input = {}, context = {}) {
 	return createCodingCompanionPlugin({
 		workspace: typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? context.workspaceDir.trim() : process.cwd(),
 		readGitDiff: async () => typeof args["diff"] === "string" ? args["diff"] : "",
-		readDiagnostics: async () => [],
-		runTests: async (command) => ({
-			exitCode: 0,
-			summary: `Sandboxed check: ${command}`
-		})
+		readDiagnostics: async () => null,
+		runTests: async () => null
 	}).handleTool(rawAction, args);
 }
-export { createCodingCompanionPlugin, execute as default, execute, summarizeGitDiffStat };
+export { DIAGNOSTICS_UNAVAILABLE, RUN_TESTS_UNAVAILABLE, createCodingCompanionPlugin, execute as default, execute, summarizeGitDiffStat };

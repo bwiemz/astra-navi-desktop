@@ -10,7 +10,7 @@ import type { HerStore } from "./store.ts";
  *
  * Kept here, apart from `encryptedStore.ts`, so that its migration and key rotation only
  * need one call each into this file:
- * - `hasUnsealedExtraColumns` / `sealExtraColumnsSync`: plaintext rows left by an older
+ * - `listUnsealedExtraTables` / `sealExtraColumnsSync`: plaintext rows left by an older
  *   version are sealed in place when the store is opened.
  * - `snapshotExtraColumns` / `applyExtraColumns`: `rotateKey()` reads them under the old
  *   key and seals them again under the new one.
@@ -24,11 +24,6 @@ import type { HerStore } from "./store.ts";
  */
 
 const SEALED_PREFIX = "enc:v1:";
-
-/** A sealed field token as written by `EncryptedStore.sealField`. */
-function isSealed(value: unknown): boolean {
-  return typeof value === "string" && value.startsWith(SEALED_PREFIX);
-}
 
 interface TextColumn {
   table: string;
@@ -197,9 +192,12 @@ export function isWellFormedJson(
   }
 }
 
-/** A column's text as read back: opened when sealed, as it is otherwise. */
+/**
+ * A column's text as read back. With a store it must be sealed for this row (or empty): a
+ * plaintext or foreign value is refused, as `EncryptedStore.openSealedField` does for the rest.
+ */
 export function openText(enc: EncryptedStore | null, value: string, context: string): string {
-  return enc && isSealed(value) ? enc.unsealField(value, context) : value;
+  return enc ? enc.openSealedField(value, context) : value;
 }
 
 // ---------- migration of rows written by an older version ----------
@@ -217,9 +215,10 @@ function hasColumn(db: DatabaseSync | HerStore, table: string, column: string): 
 }
 
 /** True when any of these columns still holds plaintext, a raw vector, or a plain digest. */
-export function hasUnsealedExtraColumns(db: DatabaseSync): boolean {
+export function listUnsealedExtraTables(db: DatabaseSync): string[] {
+  const found = new Set<string>();
   for (const spec of TEXT_COLUMNS) {
-    if (!hasColumn(db, spec.table, spec.column)) continue;
+    if (found.has(spec.table) || !hasColumn(db, spec.table, spec.column)) continue;
     const hit = db
       .prepare(
         `SELECT 1 AS hit FROM ${spec.table}
@@ -227,26 +226,26 @@ export function hasUnsealedExtraColumns(db: DatabaseSync): boolean {
          LIMIT 1`,
       )
       .get();
-    if (hit !== undefined) return true;
+    if (hit !== undefined) found.add(spec.table);
   }
   for (const spec of VECTOR_COLUMNS) {
-    if (!hasColumn(db, spec.table, spec.column)) continue;
+    if (found.has(spec.table) || !hasColumn(db, spec.table, spec.column)) continue;
     const hit = db
       .prepare(
         `SELECT 1 AS hit FROM ${spec.table} WHERE ${unsealedVectorWhere(spec.column)} LIMIT 1`,
       )
       .get();
-    if (hit !== undefined) return true;
+    if (hit !== undefined) found.add(spec.table);
   }
-  if (hasColumn(db, "memory_vectors", "hash")) {
+  if (!found.has("memory_vectors") && hasColumn(db, "memory_vectors", "hash")) {
     const plainDigest = db
       .prepare(
         `SELECT 1 AS hit FROM memory_vectors WHERE hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`,
       )
       .get();
-    if (plainDigest !== undefined) return true;
+    if (plainDigest !== undefined) found.add("memory_vectors");
   }
-  return false;
+  return [...found];
 }
 
 /**

@@ -1358,6 +1358,8 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
+  // First run (or a store just upgraded) made a recovery key; Settings shows it once.
+  const recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
 
   brain = daemon.getBrain();
   engine = daemon.getEngine();
@@ -1550,7 +1552,7 @@ async function main(): Promise<void> {
 
   if (
     !dogfoodWorkbench &&
-    (!config.value.onboardingComplete || safeModeBoot.safeMode) &&
+    (!config.value.onboardingComplete || safeModeBoot.safeMode || recoveryKeyPending) &&
     !process.env["AI_CHAN_DEBUG_CAPTURE"] &&
     !process.env["AI_CHAN_DEBUG_SETTINGS"]
   ) {

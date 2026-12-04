@@ -257,10 +257,16 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local")
+    .replace(
+      /^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i,
+      "~/AppData/Local",
+    )
     .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming")
     .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i,
+      "/ProgramData",
+    )
     .replace(
       /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i,
       "/Windows",
@@ -340,16 +346,22 @@ export interface CreativePipelineDeps {
   approvedRenderRoots: readonly string[];
 }
 
-export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
-  const jobs = new Map<string, RenderJobStatus>();
+/** Why queue_render / render_progress cannot do what their names say. */
+export const RENDER_QUEUE_UNAVAILABLE =
+  "Not implemented: this plugin cannot start Blender, ComfyUI or FFmpeg (plugins may not start processes) and keeps no render queue between calls. It can only check that an output folder is allowed (creative.validate_output_path).";
 
-  function validateOutputDir(dirPath: string): { ok: true; resolved: string } | { ok: false; reason: string } {
+export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
+  function validateOutputDir(
+    dirPath: string,
+  ): { ok: true; resolved: string } | { ok: false; reason: string } {
     const clean = dirPath.trim();
     if (!clean || clean.includes("\0")) return { ok: false, reason: "Empty output directory." };
     if (isSensitivePath(clean)) {
       return { ok: false, reason: `Refused sensitive output path "${clean}".` };
     }
-    const baseRoot = deps.approvedRenderRoots[0] ? resolve(deps.approvedRenderRoots[0]) : process.cwd();
+    const baseRoot = deps.approvedRenderRoots[0]
+      ? resolve(deps.approvedRenderRoots[0])
+      : process.cwd();
     const decodedClean = decodeFileUriInput(clean);
     const abs = isAbsolute(decodedClean) ? resolve(decodedClean) : resolve(baseRoot, decodedClean);
     const rawAbs = isAbsolute(decodedClean) ? decodedClean : join(baseRoot, decodedClean);
@@ -377,7 +389,10 @@ export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
 
   return {
     id: "creative-pipeline",
-    async handleTool(toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    async handleTool(
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
       const bare = toolName.replace(/^plugin:/, "");
       switch (bare) {
         case "creative.validate_output_path": {
@@ -385,15 +400,11 @@ export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
           return validateOutputDir(path);
         }
         case "creative.render_progress": {
-          const jobId = typeof args["jobId"] === "string" ? args["jobId"].trim() : "";
-          if (!jobId) {
-            return { jobs: [...jobs.values()], outsideText: true };
-          }
-          const job = jobs.get(jobId) ?? null;
-          return { job, outsideText: true };
+          return { ok: false, reason: RENDER_QUEUE_UNAVAILABLE };
         }
         case "creative.queue_render": {
-          const jobId = typeof args["jobId"] === "string" ? args["jobId"].trim() : `job-${Date.now()}`;
+          const jobId =
+            typeof args["jobId"] === "string" ? args["jobId"].trim() : `job-${Date.now()}`;
           const toolRaw = typeof args["tool"] === "string" ? args["tool"].trim() : "blender";
           const tool: RenderJobStatus["tool"] =
             toolRaw === "comfyui" || toolRaw === "ffmpeg" ? toolRaw : "blender";
@@ -402,20 +413,14 @@ export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
           if (!check.ok) {
             throw new Error(check.reason);
           }
-          const totalFrames = Math.max(
-            1,
-            Math.round(typeof args["totalFrames"] === "number" ? args["totalFrames"] : 240),
-          );
-          const status: RenderJobStatus = {
+          return {
+            ok: false,
             jobId,
             tool,
-            currentFrame: 0,
-            totalFrames,
             outputDir: check.resolved,
-            state: "queued",
+            outputDirAllowed: true,
+            reason: RENDER_QUEUE_UNAVAILABLE,
           };
-          jobs.set(jobId, status);
-          return { ok: true, job: status };
         }
         default:
           throw new Error(`Unknown plugin tool "${toolName}".`);

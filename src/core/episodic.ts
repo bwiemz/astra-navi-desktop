@@ -318,12 +318,10 @@ export class EpisodicGraph {
     this.store.vacuum();
   }
 
+  /** Strict with encryption on: a plaintext or foreign value is refused, not trusted. */
   private decodeField(val: string, context: string): string {
     const enc = this.store.getEncryptedStore();
-    if (enc && enc.isSealedField(val)) {
-      return enc.unsealField(val, context);
-    }
-    return val;
+    return enc ? enc.openSealedField(val, context) : val;
   }
 
   private encodeField(val: string, context: string): string {

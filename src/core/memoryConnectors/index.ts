@@ -628,8 +628,9 @@ export class MemoryConnectorManager {
             row.id,
           );
           if (!item) continue;
+          // Strict with encryption on: a plaintext or foreign value is refused, not trusted.
           const decode = (val: string, ctx: string): string =>
-            enc && val && enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
+            enc ? enc.openSealedField(val, ctx) : val;
           const decodedSourceUri = decode(item.source_uri, `conn:${item.id}:source_uri`);
           const decodedText = decode(item.text, `conn:${item.id}:text`);
           const decodedTitle = decode(item.title, `conn:${item.id}:title`);

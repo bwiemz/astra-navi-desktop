@@ -1754,7 +1754,9 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       mode: "https",
       privateKeyPem: keysA.privateKeyPem,
       publicKeyPem: keysA.publicKeyPem,
-      bearerToken: a2aToken,
+      // A's own inbound token is never sent out; B's token is A's credential for B.
+      bearerToken: `${a2aToken}-peer-a-inbound`,
+      peerBearerTokens: { "peer-b": a2aToken },
       trustedPeers: { "peer-b": keysB.publicKeyPem },
       trustedPeerCerts: { "peer-b": fixtures.serverCertSha256 },
       tls: {

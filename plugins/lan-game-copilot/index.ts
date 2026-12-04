@@ -260,10 +260,16 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local")
+    .replace(
+      /^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i,
+      "~/AppData/Local",
+    )
     .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming")
     .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i,
+      "/ProgramData",
+    )
     .replace(
       /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i,
       "/Windows",
@@ -411,7 +417,10 @@ function isPrivateIpv4(address: string): boolean {
 }
 
 function parseIpv6Groups(rawHost: string): number[] | null {
-  const stripped = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const stripped = rawHost
+    .trim()
+    .replace(/^\[(.*)\]$/, "$1")
+    .toLowerCase();
   let addr = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
   if (!addr || !addr.includes(":")) return null;
   const lastColon = addr.lastIndexOf(":");
@@ -458,7 +467,10 @@ function isNonMetadataPrivateIpv4(addr: string): boolean {
 }
 
 function isPrivateLanHost(host: string): boolean {
-  const stripped = host.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const stripped = host
+    .trim()
+    .replace(/^\[(.*)\]$/, "$1")
+    .toLowerCase();
   const clean = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
   if (!clean) return false;
   if (clean === "localhost" || clean.endsWith(".local")) return true;
@@ -570,6 +582,11 @@ export interface LanGameCopilotDeps {
   httpGetJson?: (url: string, timeoutMs: number) => Promise<unknown>;
   /** Injectable strictly read-only file reader for tests. */
   readLocalTextFile?: (absPath: string, maxBytes: number) => Promise<string>;
+  /**
+   * Set by a host that keeps this plugin object alive between calls, so match timers and
+   * overlay notes persist. The sandbox runs each call in a fresh process, so it never sets it.
+   */
+  persistentTimers?: boolean;
 }
 
 const MAX_TELEMETRY_BYTES = 512 * 1024; // 512 KB cap
@@ -597,7 +614,10 @@ function cleanTelemetryText(raw: unknown, maxLen = 160): string {
 }
 
 function isLoopbackHost(host: string): boolean {
-  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const lower = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
   return lower === "localhost" || lower === "127.0.0.1" || lower === "::1";
 }
 
@@ -645,7 +665,9 @@ async function defaultHttpGetJson(url: string, timeoutMs: number): Promise<unkno
           total += value.byteLength;
           if (total > MAX_TELEMETRY_BYTES) {
             await reader.cancel().catch(() => undefined);
-            throw new RangeError(`Telemetry payload exceeded ${MAX_TELEMETRY_BYTES} byte safety cap.`);
+            throw new RangeError(
+              `Telemetry payload exceeded ${MAX_TELEMETRY_BYTES} byte safety cap.`,
+            );
           }
           chunks.push(value);
         }
@@ -802,7 +824,9 @@ export function parseWarThunderTelemetry(
   const tasKmh = Math.round(finiteNum(state["TAS, km/h"], iasKmh));
   const altM = Math.round(finiteNum(state["H, m"], finiteNum(ind["altitude_10k"], 0)));
   const mach = Number(finiteNum(state["M"], 0).toFixed(2));
-  const throttlePct = Math.round(finiteNum(state["throttle 1, %"], finiteNum(ind["throttle"], 0) * 100));
+  const throttlePct = Math.round(
+    finiteNum(state["throttle 1, %"], finiteNum(ind["throttle"], 0) * 100),
+  );
   const fuelKg = Math.round(finiteNum(state["Mfuel, kg"], 0));
   const fuelMaxKg = Math.round(finiteNum(state["Mfuel0, kg"], 0));
   const oilTempC = Math.round(finiteNum(state["oil temp 1, C"], 0));
@@ -889,8 +913,13 @@ export function parseMinecraftTelemetry(payload: unknown): {
     };
   }
   const rec = asRecord(payload) ?? {};
-  const playersOnline = Math.max(0, Math.round(finiteNum(rec["playersOnline"] ?? rec["players"], 0)));
-  const tps = Number(Math.max(0, Math.min(20, finiteNum(rec["tps"] ?? rec["tickRateHz"], 20))).toFixed(1));
+  const playersOnline = Math.max(
+    0,
+    Math.round(finiteNum(rec["playersOnline"] ?? rec["players"], 0)),
+  );
+  const tps = Number(
+    Math.max(0, Math.min(20, finiteNum(rec["tps"] ?? rec["tickRateHz"], 20))).toFixed(1),
+  );
   const dimension = cleanTelemetryText(rec["dimension"], 48) || "overworld";
   const biome = cleanTelemetryText(rec["biome"], 48) || "plains";
   const day = Math.max(0, Math.round(finiteNum(rec["day"], 0)));
@@ -915,9 +944,17 @@ export function parseFactorioTelemetry(payload: unknown): {
   metrics: Record<string, number | string | boolean>;
 } {
   const rec = asRecord(payload) ?? {};
-  const playersOnline = Math.max(0, Math.round(finiteNum(rec["playersOnline"] ?? rec["players"], 0)));
-  const ups = Number(Math.max(0, Math.min(60, finiteNum(rec["ups"] ?? rec["tickRateHz"], 60))).toFixed(1));
-  const rocketsLaunched = Math.max(0, Math.round(finiteNum(rec["rocketsLaunched"] ?? rec["rockets"], 0)));
+  const playersOnline = Math.max(
+    0,
+    Math.round(finiteNum(rec["playersOnline"] ?? rec["players"], 0)),
+  );
+  const ups = Number(
+    Math.max(0, Math.min(60, finiteNum(rec["ups"] ?? rec["tickRateHz"], 60))).toFixed(1),
+  );
+  const rocketsLaunched = Math.max(
+    0,
+    Math.round(finiteNum(rec["rocketsLaunched"] ?? rec["rockets"], 0)),
+  );
   const powerSatisfactionPct = Math.round(
     Math.max(0, Math.min(100, finiteNum(rec["powerSatisfactionPct"] ?? rec["powerPct"], 100))),
   );
@@ -964,7 +1001,9 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
     return clean;
   }
 
-  async function readOfficialTelemetry(args: Record<string, unknown>): Promise<OfficialTelemetryResult> {
+  async function readOfficialTelemetry(
+    args: Record<string, unknown>,
+  ): Promise<OfficialTelemetryResult> {
     const rawGame = typeof args["game"] === "string" ? args["game"].trim().toLowerCase() : "";
     const gameMap: Record<string, OfficialTelemetryGame> = {
       "war-thunder": "war-thunder",
@@ -1061,7 +1100,11 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
     const port = normalizePort(args["port"], defaultPorts[game]);
     const rawEndpointPath =
       typeof args["endpointPath"] === "string" ? args["endpointPath"].trim() : "/status.json";
-    if (!rawEndpointPath.startsWith("/") || rawEndpointPath.includes("..") || rawEndpointPath.includes("://")) {
+    if (
+      !rawEndpointPath.startsWith("/") ||
+      rawEndpointPath.includes("..") ||
+      rawEndpointPath.includes("://")
+    ) {
       throw new Error(`Invalid read-only telemetry endpointPath "${rawEndpointPath}".`);
     }
     const url = `http://${urlHost}:${port}${rawEndpointPath}`;
@@ -1090,7 +1133,10 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
 
   return {
     id: "lan-game-copilot",
-    async handleTool(toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    async handleTool(
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
       const bare = toolName.replace(/^plugin:/, "");
       switch (bare) {
         case "game.official_telemetry": {
@@ -1103,15 +1149,16 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
             typeof args["game"] === "string" && args["game"].trim()
               ? args["game"].trim()
               : "local-game";
-          const snap = deps.fetchTelemetry
-            ? await deps.fetchTelemetry(host, game)
-            : {
-                game,
-                host,
-                playersOnline: 0,
-                tickRateHz: game.toLowerCase() === "factorio" ? 60 : 20,
-                statusLine: "standby",
-              };
+          if (!deps.fetchTelemetry) {
+            return {
+              ok: false,
+              host,
+              game,
+              reason:
+                "Not configured: no telemetry source is connected for this game. Use game.official_telemetry for games with an official local status endpoint.",
+            };
+          }
+          const snap = await deps.fetchTelemetry(host, game);
           return {
             ...snap,
             readOnly: true,
@@ -1125,6 +1172,13 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
           };
         }
         case "game.match_timer": {
+          if (!deps.persistentTimers) {
+            return {
+              ok: false,
+              reason:
+                "Not implemented: each plugin call runs in a fresh sandbox, so a timer started here would be gone by the next call. Use Astra's own reminders instead.",
+            };
+          }
           const label = typeof args["label"] === "string" ? args["label"].trim() : "objective";
           const action = typeof args["action"] === "string" ? args["action"].trim() : "read";
           if (action === "start") {
@@ -1151,6 +1205,13 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
               ? args["text"].replace(/\s+/g, " ").trim().slice(0, 160)
               : "";
           if (!text) throw new Error("game.overlay_note requires non-empty `text`.");
+          if (!deps.persistentTimers) {
+            return {
+              ok: false,
+              reason:
+                "Not implemented: there is no game overlay connected to this plugin, and notes kept here would be gone by the next call.",
+            };
+          }
           notes.push(text);
           if (notes.length > 10) notes.shift();
           return { ok: true, count: notes.length, latest: text };
