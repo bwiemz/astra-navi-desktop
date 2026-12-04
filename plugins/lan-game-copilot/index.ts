@@ -558,6 +558,13 @@ export interface LanGameTelemetrySnapshot {
   safetyBoundary?: TelemetrySafetyBoundary;
 }
 
+/** game.official_telemetry when the HTTP form cannot work here (no network). */
+export interface OfficialTelemetryUnavailable {
+  ok: false;
+  game: OfficialTelemetryGame;
+  reason: string;
+}
+
 export interface OfficialTelemetryResult {
   game: OfficialTelemetryGame;
   source: string;
@@ -587,7 +594,16 @@ export interface LanGameCopilotDeps {
    * overlay notes persist. The sandbox runs each call in a fresh process, so it never sets it.
    */
   persistentTimers?: boolean;
+  /**
+   * False where this plugin has no network (its manifest declares none, so the sandbox gives it
+   * none): the HTTP form of game.official_telemetry then says so instead of failing to connect.
+   */
+  httpAvailable?: boolean;
 }
+
+/** Why game.official_telemetry cannot use a game's local HTTP status endpoint here. */
+export const OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE =
+  "Needs a configured endpoint: this plugin has no network access, so it cannot read a game's local HTTP status endpoint. Point it at a telemetry file inside an approved telemetry folder instead (filePath).";
 
 const MAX_TELEMETRY_BYTES = 512 * 1024; // 512 KB cap
 const DEFAULT_HTTP_TIMEOUT_MS = 2_000;
@@ -1003,7 +1019,7 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
 
   async function readOfficialTelemetry(
     args: Record<string, unknown>,
-  ): Promise<OfficialTelemetryResult> {
+  ): Promise<OfficialTelemetryResult | OfficialTelemetryUnavailable> {
     const rawGame = typeof args["game"] === "string" ? args["game"].trim().toLowerCase() : "";
     const gameMap: Record<string, OfficialTelemetryGame> = {
       "war-thunder": "war-thunder",
@@ -1062,6 +1078,9 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
       };
     }
 
+    if (deps.httpAvailable === false) {
+      return { ok: false, game, reason: OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE };
+    }
     const host = assertLanHost(
       typeof args["host"] === "string" ? args["host"] : "127.0.0.1",
       game === "war-thunder",
@@ -1247,7 +1266,8 @@ export async function execute(
         (v): v is string => typeof v === "string" && v.trim().length > 0,
       )
     : [];
-  const plugin = createLanGameCopilotPlugin({ approvedTelemetryDirs });
+  // The manifest declares no network, so the sandbox gives this plugin none.
+  const plugin = createLanGameCopilotPlugin({ approvedTelemetryDirs, httpAvailable: false });
   return plugin.handleTool(rawAction, args);
 }
 

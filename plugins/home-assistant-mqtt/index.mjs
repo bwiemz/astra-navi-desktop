@@ -541,6 +541,7 @@ var WyomingBridgeServer = class {
 	onTranscribe;
 	onSynthesize;
 	onSatelliteEvent;
+	inputGate;
 	server = null;
 	sockets = /* @__PURE__ */ new Set();
 	drainingSockets = /* @__PURE__ */ new Set();
@@ -617,6 +618,7 @@ var WyomingBridgeServer = class {
 		this.onTranscribe = options.onTranscribe;
 		this.onSynthesize = options.onSynthesize;
 		this.onSatelliteEvent = options.onSatelliteEvent;
+		this.inputGate = options.inputGate;
 	}
 	isRemoteAddressAllowed(rawAddress) {
 		const remoteIp = normalizeClientIp(rawAddress);
@@ -960,6 +962,21 @@ var WyomingBridgeServer = class {
 					}
 				});
 				return;
+			}
+			if (ev.type !== "describe" && ev.type !== "ping") {
+				const blockedReason = this.inputGate?.() ?? null;
+				if (blockedReason !== null) {
+					audioChunks = [];
+					audioBytes = 0;
+					writeEvent({
+						type: "error",
+						data: {
+							code: "blocked",
+							text: withoutSecrets(blockedReason)
+						}
+					});
+					return;
+				}
 			}
 			this.onSatelliteEvent?.(ev, remoteIp);
 			if (this.bus) this.bus.emit({
