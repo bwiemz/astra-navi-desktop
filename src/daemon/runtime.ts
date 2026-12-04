@@ -3310,6 +3310,11 @@ export class AstraDaemon {
       away?: boolean;
       dryRun?: boolean;
       cloudConsent?: boolean;
+      /**
+       * The off-machine model (`offMachineConsentKey`) the user saw when consenting. Consent
+       * covers that model only: a turn that would go elsewhere is refused, not sent.
+       */
+      cloudConsentTarget?: string;
       allowHistoryTransfer?: boolean;
       pointerContext?: SpatialContext | string;
       /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
@@ -3362,6 +3367,20 @@ export class AstraDaemon {
         effectiveText = `${effectiveText}\n${formattedPointer}`;
       }
     }
+
+    // The model consent was given for: the one the caller names, else where the message
+    // would go now, as it is received. Fixed here, not when the turn runs: a message that
+    // waits behind another turn, or for the user to answer, is not carried on to a model
+    // the task was moved to meanwhile.
+    const consentTarget =
+      params.cloudConsent !== true
+        ? undefined
+        : params.cloudConsentTarget?.trim() ||
+          offMachineConsentKey(
+            parsedOverride
+              ? this.describeModelOverrideLocality(parsedOverride)
+              : this.routeLocality(taskId),
+          );
 
     const executeTurn = async (): Promise<{
       ok: true;
@@ -3509,11 +3528,11 @@ export class AstraDaemon {
           taskId,
           ticket,
           ...(dryRun ? { dryRun: true } : {}),
-          // Consent covers the model checked above (else the route the turn starts on), not
-          // another one the turn escalates to.
-          ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
-          ...(params.cloudConsent === true && effectiveLoc.leavesMachine
-            ? { cloudConsentTarget: offMachineConsentKey(effectiveLoc) }
+          // Consent covers the model it was given for, not one the task was moved to while
+          // the message waited, nor another one the turn escalates to: the brain refuses a
+          // turn whose model does not match, and records it as blocked.
+          ...(consentTarget !== undefined
+            ? { cloudConsent: true, cloudConsentTarget: consentTarget }
             : {}),
           ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
           // The brain binds a one-off model for this message's own turn and takes it off
@@ -3610,6 +3629,9 @@ export class AstraDaemon {
             away: params["away"] === true,
             dryRun: params["dryRun"] === true,
             cloudConsent: params["cloudConsent"] === true,
+            ...(typeof params["cloudConsentTarget"] === "string"
+              ? { cloudConsentTarget: params["cloudConsentTarget"] }
+              : {}),
             allowHistoryTransfer: params["allowHistoryTransfer"] === true,
             ...(pointerContext !== undefined ? { pointerContext } : {}),
           },

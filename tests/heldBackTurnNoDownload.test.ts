@@ -1,11 +1,12 @@
 import { closeSync, ftruncateSync, mkdirSync, openSync } from "node:fs";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicyViolationError } from "../src/core/dataRoutingPolicy.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import { downloadModelResumable } from "../src/core/modelBundle.ts";
 import { resolveBrain, type BrainChoice } from "../src/core/models.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
@@ -33,14 +34,16 @@ vi.mock("node-llama-cpp", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/core/models.ts", async (importOriginal) => {
+// The engine downloads through `downloadModelResumable` from modelBundle.ts (engine.ts imports
+// it from there), so that is the module replaced: any download started is counted here.
+vi.mock("../src/core/modelBundle.ts", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    downloadModelResumable: () => {
+    downloadModelResumable: vi.fn(() => {
       hits.download += 1;
       return Promise.reject(new Error("test: a model download was started"));
-    },
+    }),
   };
 });
 
@@ -116,15 +119,6 @@ async function startCloudBoundDaemon(): Promise<CloudBoundDaemon> {
   return { daemon, cloud, modelsDir, engine, rpc };
 }
 
-async function filesUnder(root: string): Promise<string[]> {
-  try {
-    const entries = await readdir(root, { recursive: true, withFileTypes: true });
-    return entries.filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name));
-  } catch {
-    return [];
-  }
-}
-
 function blockedAttempts(daemon: AstraDaemon): string[] {
   const entries =
     daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind: "model_call_blocked" }) ?? [];
@@ -160,8 +154,14 @@ class RecordingLocalSession implements ChatSessionLike {
 }
 
 describe("a turn kept on this machine never downloads a model", () => {
+  it("replaces the download function the engine calls with a recorder", () => {
+    // The same module the engine imports: were this the real function, a download started
+    // by a held-back turn would go unseen by the counts below.
+    expect(vi.isMockFunction(downloadModelResumable)).toBe(true);
+  });
+
   it("refuses a held-back chat turn quickly when no local model is on disk", async () => {
-    const { daemon, cloud, modelsDir, rpc } = await startCloudBoundDaemon();
+    const { daemon, cloud, rpc } = await startCloudBoundDaemon();
 
     const started = Date.now();
     await expect(
@@ -171,13 +171,13 @@ describe("a turn kept on this machine never downloads a model", () => {
 
     expect(hits.download).toBe(0);
     expect(hits.getLlama).toBe(0);
-    expect((await filesUnder(modelsDir)).filter((f) => f.endsWith(".part"))).toEqual([]);
+    expect(cloud.escapes()).toEqual([]);
     expect(cloud.modelRequests()).toEqual([]);
     expect(blockedAttempts(daemon)).toEqual(["openai:gpt-4.1"]);
   });
 
   it("refuses a held-back hybrid run the same way", async () => {
-    const { daemon, cloud, modelsDir, rpc } = await startCloudBoundDaemon();
+    const { daemon, cloud, rpc } = await startCloudBoundDaemon();
     const memory = daemon.getMemoryStore();
     const recall = daemon.getRecall();
     if (!memory || !recall) throw new Error("no memory store or recall");
@@ -202,7 +202,7 @@ describe("a turn kept on this machine never downloads a model", () => {
 
     expect(hits.download).toBe(0);
     expect(hits.getLlama).toBe(0);
-    expect((await filesUnder(modelsDir)).filter((f) => f.endsWith(".part"))).toEqual([]);
+    expect(cloud.escapes()).toEqual([]);
     expect(cloud.modelRequests()).toEqual([]);
   });
 

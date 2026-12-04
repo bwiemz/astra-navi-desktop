@@ -551,7 +551,14 @@ export function wireSystem(
       .checkConnectivity()
       .then((res) => {
         onView(res.view);
-        stamp(res.state.online ? "Connectivity verified (online)" : "Offline reduced mode active");
+        stamp(
+          !res.state.online
+            ? "Offline reduced mode active"
+            : res.state.reachable === false
+              ? "Could not reach the network; still online (auto-detect is off)"
+              : "Connectivity verified (online)",
+          res.state.reachable === false,
+        );
       })
       .catch(() => stamp("Could not check connectivity.", true))
       .finally(() => {

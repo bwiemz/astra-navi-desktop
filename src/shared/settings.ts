@@ -193,6 +193,8 @@ export interface OfflineSettingsView {
   autoDetect: boolean;
   queuedJobs: number;
   lastCheckedAt: string | null;
+  /** What the last connectivity check found; null before one has run. */
+  reachable: boolean | null;
   reason: string | null;
 }
 

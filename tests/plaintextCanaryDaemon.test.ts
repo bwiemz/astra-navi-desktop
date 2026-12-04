@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
@@ -10,6 +11,7 @@ import { buildContextBucket } from "../src/core/episodic.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import { EmailConnector } from "../src/core/memoryConnectors/index.ts";
 import { planMission } from "../src/core/missionPlan.ts";
+import { HerStore } from "../src/core/store.ts";
 import type { RoutineWatch } from "../src/core/routines.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
@@ -729,5 +731,55 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     expect(second.getLearner()?.waiting).toBe(waiting);
     expect(existsSync(join(dataDir, "journal.json"))).toBe(false);
     await second.stop();
+  });
+});
+
+describe("plaintext canary: an older plaintext her.db, through AstraDaemon start (CLM-11)", () => {
+  it("seals an older plaintext her.db when the daemon starts and vacuums away its deleted rows", async () => {
+    const root = await makeTempDir("astra-canary-daemon-vacuum-");
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true });
+    const dbPath = join(dataDir, "her.db");
+    const kept = "LegacyKeptTurnCanaryPelican7781";
+    const deleted = "LegacyDeletedTurnCanaryHeron7782";
+
+    // An older version's her.db: a plaintext turn, and turns deleted before deleting
+    // overwrote what it removed, so their words are still in the file's free pages.
+    new HerStore(dbPath).close();
+    const old = new DatabaseSync(dbPath);
+    old.exec("PRAGMA secure_delete = OFF");
+    const insert = old.prepare("INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)");
+    for (let i = 0; i < 40; i += 1) insert.run("2026-01-01T00:00:00Z", `${deleted}_${i}`, "ok");
+    old.exec("DELETE FROM turns");
+    const keptId = Number(insert.run("2026-02-01T10:00:00Z", kept, "ok").lastInsertRowid);
+    old.close();
+    const needles = textNeedles([kept, deleted]);
+    // Control: both are readable in the file before the daemon starts.
+    expect(findCanaries(dataDir, needles)).toEqual([`her.db: ${kept}`, `her.db: ${deleted}`]);
+
+    const safeStorage = makeMockSafeStorage();
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: join(root, "workspace"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      keyring: createElectronSafeStorageKeyring(safeStorage, join(root, "keystore"), {
+        platform: "linux",
+      }),
+      secretBackend: probeElectronSafeStorage(safeStorage, "linux"),
+    });
+    closers.push(() => daemon.stop());
+    await daemon.start();
+
+    // The kept turn is still hers, sealed to its row; the deleted ones are gone from the file.
+    const row = daemon
+      .getStore()
+      ?.one<{ said: string }>("SELECT said FROM turns WHERE id = ?", keptId);
+    const encrypted = daemon.getEncryptedStore();
+    if (!row || !encrypted) throw new Error("no her.db row or no encrypted store");
+    expect(encrypted.openTurnField(row.said, keptId, "said")).toBe(kept);
+    expect(findCanaries(dataDir, needles)).toEqual([]);
+    await daemon.stop();
+    expect(findCanaries(dataDir, needles)).toEqual([]);
   });
 });

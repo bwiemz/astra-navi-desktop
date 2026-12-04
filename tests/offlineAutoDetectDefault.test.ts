@@ -2,13 +2,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import {
   OfflineCoordinator,
   type NetworkInterfacesProvider,
 } from "../src/core/offlineCoordinator.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
-import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
+import { DaemonIpcClient, type DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { startRecordingCloud, type RecordingCloud } from "./helpers/recordingCloud.ts";
 
 /**
@@ -118,6 +119,150 @@ describe("offline auto-detection is off by default and sends nothing while off",
     await rpc("offline.setAutoDetect", { autoDetect: false });
     await letAMinutePass();
     expect(cloud.requests()).toHaveLength(1);
+  });
+});
+
+/** A daemon serving the `astra` CLI on a socket in its own temp dir; no standalone fallback. */
+async function startServingDaemon(
+  options: { offlineProbe?: () => Promise<boolean> } = {},
+): Promise<{
+  daemon: AstraDaemon;
+  cli: (args: string[]) => Promise<{ code: number; out: string; err: string }>;
+}> {
+  const dir = await tempDir();
+  const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+  process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+  cleanups.push(() => {
+    if (prevDataDir === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+    else process.env["ASTRA_NAVI_DATA_DIR"] = prevDataDir;
+    return Promise.resolve();
+  });
+  const socketPath = join(dir, "offline-cli.sock");
+  const tokenFile = join(dir, "offline-cli.token");
+  const daemon = new AstraDaemon({
+    dataDirOverride: dir,
+    socketPath,
+    tokenFile,
+    skipBackgroundTimers: true,
+    networkInterfaces: WIRED_NETWORK,
+    ...(options.offlineProbe ? { offlineProbe: options.offlineProbe } : {}),
+  });
+  await daemon.start();
+  cleanups.push(() => daemon.stop());
+  const cli = async (args: string[]): Promise<{ code: number; out: string; err: string }> => {
+    let out = "";
+    let err = "";
+    const code = await runCli(args, {
+      stdout: { write: (s: string) => void (out += s) },
+      stderr: { write: (s: string) => void (err += s) },
+      createClient: () => new DaemonIpcClient({ socketPath, tokenFile }),
+      createDaemon: () => {
+        throw new Error("the CLI must reach the running daemon, not start its own");
+      },
+    });
+    return { code, out, err };
+  };
+  return { daemon, cli };
+}
+
+describe("a manual connectivity check with offline auto-detection off", () => {
+  it("reports an unreachable network without leaving the app offline", async () => {
+    const dir = await tempDir();
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      networkInterfaces: WIRED_NETWORK,
+      // The provider cannot be reached when the user asks for a check.
+      offlineProbe: () => Promise.resolve(false),
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const offline = daemon.getOfflineCoordinator();
+    if (!offline) throw new Error("no offline coordinator");
+    const check = daemon.getRegisteredRpcHandler("offline.check");
+    if (!check) throw new Error("no offline.check handler");
+
+    const state = (await check({}, { emitEvent: () => undefined, principal: "test" })) as {
+      reachable: boolean | null;
+      online: boolean;
+      mode: string;
+      autoDetect: boolean;
+      lastCheckedAt: string | null;
+    };
+
+    // With auto-detection off nothing would look again, so the check does not take the app
+    // offline: it stays online unless the user forces offline mode...
+    expect(offline.isOffline()).toBe(false);
+    expect(state).toMatchObject({ online: true, mode: "normal", autoDetect: false });
+    expect(offline.guardExternalWebCall("web search").allowed).toBe(true);
+    // ...and what the check found is reported.
+    expect(state.reachable).toBe(false);
+    expect(typeof state.lastCheckedAt).toBe("string");
+  });
+
+  it("`astra offline check` against the daemon reports the network unreachable and the app online", async () => {
+    const { daemon, cli } = await startServingDaemon({
+      offlineProbe: () => Promise.resolve(false),
+    });
+
+    const json = await cli(["offline", "check", "--json"]);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.out)).toMatchObject({
+      reachable: false,
+      online: true,
+      mode: "normal",
+      autoDetect: false,
+    });
+
+    const plain = await cli(["offline", "check"]);
+    expect(plain.code).toBe(0);
+    expect(plain.out).toContain("reachable=false");
+    expect(plain.out).toContain("mode=normal");
+    expect(daemon.getOfflineCoordinator()?.isOffline()).toBe(false);
+  });
+
+  it("`astra offline check` with auto-detection on takes the app offline and back", async () => {
+    let reachable = false;
+    const { daemon, cli } = await startServingDaemon({
+      offlineProbe: () => Promise.resolve(reachable),
+    });
+    expect((await cli(["offline", "auto", "on"])).code).toBe(0);
+
+    const down = await cli(["offline", "check", "--json"]);
+    expect(JSON.parse(down.out)).toMatchObject({
+      reachable: false,
+      online: false,
+      mode: "offline_reduced",
+    });
+    expect(daemon.getOfflineCoordinator()?.isOffline()).toBe(true);
+
+    reachable = true;
+    const up = await cli(["offline", "check", "--json"]);
+    expect(JSON.parse(up.out)).toMatchObject({ reachable: true, online: true, mode: "normal" });
+    expect(daemon.getOfflineCoordinator()?.isOffline()).toBe(false);
+  });
+});
+
+describe("`astra offline auto` against a running daemon", () => {
+  it("turns offline auto-detection on and then off again", async () => {
+    const { daemon, cli } = await startServingDaemon();
+    const offline = daemon.getOfflineCoordinator();
+    if (!offline) throw new Error("no offline coordinator");
+    expect(daemon.getConfigStore().value.offline.autoDetect).toBe(false);
+    expect(offline.getState().autoDetect).toBe(false);
+
+    const on = await cli(["offline", "auto", "on", "--json"]);
+    expect(on.code).toBe(0);
+    expect(JSON.parse(on.out)).toMatchObject({ autoDetect: true });
+    expect(daemon.getConfigStore().value.offline.autoDetect).toBe(true);
+    expect(offline.getState().autoDetect).toBe(true);
+
+    const off = await cli(["offline", "auto", "off"]);
+    expect(off.code).toBe(0);
+    expect(off.out).toContain("Offline auto-detection: OFF");
+    expect(daemon.getConfigStore().value.offline.autoDetect).toBe(false);
+    expect(offline.getState().autoDetect).toBe(false);
   });
 });
 

@@ -305,6 +305,8 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     await brain.dispose();
     db.close();
     expect(capturedPrompt).toContain("ZFS scrub schedule for tank pool");
+    // Words only the saved note has: the note itself, found by the lexical fallback, went in.
+    expect(capturedPrompt).toContain("offline fallback note");
 
     // CLI `astra offline check` & `astra offline auto off`
     const cliDir = await makeTempDir();

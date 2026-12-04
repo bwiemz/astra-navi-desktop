@@ -42,7 +42,13 @@ import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
+import {
+  type ActionPreview,
+  LOCAL_ONLY_RESULT_TOOLS,
+  TOOLS,
+  type PolicyContext,
+  type RequestSummary,
+} from "./permissions.ts";
 import {
   offMachineConsentKey,
   type BeforeModelStepContext,
@@ -392,6 +398,19 @@ const NEVER_SAVED: ReadonlySet<string> = new Set([
 const NOT_KEPT = "(what this returned was read at the time and is not kept)";
 const SAID_NOT_KEPT =
   "[[neutral]] (AI-chan told Captain what they said. Neither the notifications nor her words about them are kept: to say more about them she looks again.)";
+
+/** True for a reply of hers that called a tool whose result stays on this computer. */
+function readLocalOnlyData(item: ChatHistoryItem): boolean {
+  return (
+    item.type === "model" &&
+    item.response.some(
+      (part) =>
+        typeof part === "object" &&
+        part.type === "functionCall" &&
+        LOCAL_ONLY_RESULT_TOOLS.has(part.name),
+    )
+  );
+}
 
 export function withoutUnsavedResults(
   items: readonly ChatHistoryItem[],
@@ -1255,6 +1274,9 @@ export class Brain {
         deps.engine.setHistory(saved);
         // What an earlier session read is not known any more, so assume it read something.
         if (saved.length > 0) this.readOutsideText = true;
+        // The same conversation, carried over a restart: if it had read local-only data (a
+        // memory, a notification), it still stays on this machine until a new one starts.
+        if (saved.some(readLocalOnlyData)) deps.engine.markSessionLocalOnly?.();
       }
       await mkdir(deps.environment.workspace, { recursive: true });
       let effectiveMessageText = message.text;
@@ -2769,6 +2791,10 @@ export class Brain {
       },
       signal: () => this.abort?.signal,
       ran: (toolName) => {
+        // What it returns stays on this computer (a memory, a notification, an agenda entry):
+        // from now on every turn of this conversation stays on this machine, whatever model
+        // the task is bound to, a one-turn override or consent, until a new conversation.
+        if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) deps.engine.markSessionLocalOnly?.();
         if (
           ACTION_TOOLS.has(toolName) ||
           (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))

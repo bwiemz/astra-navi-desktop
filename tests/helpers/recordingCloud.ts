@@ -205,7 +205,7 @@ export async function startRecordingCloud(responder?: CloudResponder): Promise<R
           r.method === "POST" &&
           (/\/chat\/completions$/.test(r.path) ||
             /\/messages$/.test(r.path) ||
-            /:(?:stream)?generateContent$/.test(r.path)),
+            /:(?:generateContent|streamGenerateContent)$/.test(r.path)),
       ),
     escapes: () => [...escaped],
     setResponder: (next) => {

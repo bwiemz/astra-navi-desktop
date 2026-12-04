@@ -330,6 +330,108 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
   );
 
   it(
+    "does not send to a model the task was rebound to while the CLI consent question waited",
+    { timeout: 30_000 },
+    async () => {
+      const dir = await makeTempDir();
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const sockPath = join(dir, "cli-rebind.sock");
+      const tokenFile = join(dir, "cli-rebind.token");
+
+      const sentTo: string[] = [];
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        socketPath: sockPath,
+        tokenFile,
+        skipBackgroundTimers: true,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (url.includes("anthropic.com")) {
+            sentTo.push("anthropic");
+            return new Response(
+              JSON.stringify({
+                content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+                usage: { input_tokens: 10, output_tokens: 5 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          sentTo.push("openai");
+          return sseReply("[[neutral]] OpenAI reply.");
+        },
+      });
+      await daemon.start();
+
+      try {
+        const store = daemon.getConfigStore();
+        await store.update({
+          providers: {
+            ...store.value.providers,
+            openai: {
+              enabled: true,
+              baseUrl: "https://api.openai.com/v1",
+              model: "gpt-4.1",
+              apiKey: "sk-rebind-openai-1234567890",
+            },
+            anthropic: {
+              enabled: true,
+              baseUrl: "https://api.anthropic.com",
+              model: "claude-sonnet-4-5",
+              apiKey: "sk-ant-rebind-1234567890",
+            },
+          },
+          routing: {
+            ...store.value.routing,
+            bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+        const bindTask = daemon.getRegisteredRpcHandler("model.bindTask");
+        if (!bindTask) throw new Error("no model.bindTask handler");
+
+        const stdin = Object.assign(new PassThrough(), { isTTY: true });
+        const out = captureStream();
+        const err = captureStream();
+        const cliPromise = runCli(["chat"], {
+          stdout: out.stream,
+          stderr: err.stream,
+          stdin,
+          createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+        });
+
+        await waitUntilShown(out, CHAT_PROMPT, 1);
+        stdin.write("plan my week\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        expect(out.text()).toContain("for openai (api.openai.com)");
+        // While the question about OpenAI waits, the task is bound to Anthropic.
+        await bindTask(
+          { taskId: "default", provider: "anthropic", modelId: "claude-sonnet-4-5" },
+          { emitEvent: () => undefined, principal: "test" },
+        );
+        stdin.write("y\n");
+        stdin.end();
+
+        expect(await cliPromise).toBe(1);
+        expect(sentTo).toEqual([]);
+        expect(err.text()).toMatch(/consent required for anthropic/i);
+        const blocked =
+          daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind: "model_call_blocked" }) ??
+          [];
+        expect(blocked.map((entry) => entry.provider)).toEqual(["anthropic"]);
+      } finally {
+        await daemon.stop();
+      }
+    },
+  );
+
+  it(
     "keeps lines typed ahead in the interactive CLI, and takes a consent answer only once the question is shown",
     { timeout: 30_000 },
     async () => {
