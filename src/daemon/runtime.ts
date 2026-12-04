@@ -1967,6 +1967,8 @@ export class AstraDaemon {
         }),
       );
     encryptedStore.verifyKeyAccess();
+    // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
+    await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
 
     await this.config.load();

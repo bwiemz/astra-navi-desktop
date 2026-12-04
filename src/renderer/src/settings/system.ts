@@ -12,12 +12,15 @@ function renderEncryptionState(view: SettingsView): void {
   const passphraseInput = element<HTMLInputElement>("enc-recovery-passphrase");
   const passphraseBtn = element<HTMLButtonElement>("enc-set-passphrase-btn");
 
+  const pendingBanner = element("recovery-key-pending-banner");
   if (!enc) {
     recoveryBanner.hidden = true;
+    pendingBanner.hidden = true;
     return;
   }
 
   recoveryBanner.hidden = !enc.locked;
+  pendingBanner.hidden = enc.locked || enc.recoveryKeyPending !== true;
   if (enc.locked) {
     lockReason.textContent =
       enc.message ??
@@ -56,7 +59,7 @@ function renderEncryptionState(view: SettingsView): void {
       "Storage is locked. Use the recovery panel at the top of Settings to unlock or restore.";
   } else if (enc.mode === "passphrase") {
     statusNote.textContent =
-      "Storage is encrypted using your passphrase. Passphrase-mode data derives its key directly from that passphrase.";
+      "Storage is encrypted with a random data key that your passphrase unlocks. The recovery key shown on first run opens it too, if the passphrase is ever lost.";
   } else {
     statusNote.textContent =
       "Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM via your OS keyring. Back up your recovery key or set a recovery passphrase in case OS keychain access is ever lost.";
@@ -388,6 +391,50 @@ export function wireSystem(
       })
       .finally(() => {
         quarantineBtn.disabled = false;
+      });
+  });
+
+  const pendingShowBtn = element<HTMLButtonElement>("enc-pending-show");
+  const pendingAckBtn = element<HTMLButtonElement>("enc-pending-ack");
+  const pendingKeyBox = element("enc-pending-key-box");
+  const pendingKeyVal = element("enc-pending-key-value");
+  const pendingStatus = element("enc-pending-status");
+  pendingShowBtn.addEventListener("click", () => {
+    pendingShowBtn.disabled = true;
+    void bridge
+      .takePendingRecoveryKey()
+      .then((res) => {
+        if (res.ok) {
+          pendingKeyVal.textContent = res.recoveryKey;
+          pendingKeyBox.hidden = false;
+          pendingStatus.textContent = "";
+        } else {
+          pendingStatus.textContent = res.error;
+        }
+      })
+      .finally(() => {
+        pendingShowBtn.disabled = false;
+      });
+  });
+  pendingAckBtn.addEventListener("click", () => {
+    const recoveryKey = pendingKeyVal.textContent ?? "";
+    if (recoveryKey.length === 0) return;
+    pendingAckBtn.disabled = true;
+    void bridge
+      .acknowledgeRecoveryKey({ recoveryKey })
+      .then((res) => {
+        if (res.ok) {
+          pendingKeyVal.textContent = "";
+          pendingKeyBox.hidden = true;
+          pendingStatus.textContent = "";
+          void bridge.load().then(onView);
+          stamp("Recovery key saved");
+        } else {
+          pendingStatus.textContent = res.error;
+        }
+      })
+      .finally(() => {
+        pendingAckBtn.disabled = false;
       });
   });
 

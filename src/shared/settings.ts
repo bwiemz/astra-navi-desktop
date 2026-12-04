@@ -46,6 +46,8 @@ export interface EncryptionRecoveryStatusView {
   canRevealRecoveryKey: boolean;
   canSetRecoveryPassphrase: boolean;
   message: string | null;
+  /** A recovery key was made (first run, or after recovery) and the user has not saved it yet. */
+  recoveryKeyPending?: boolean;
 }
 
 export const TIER10_KEYS = [
@@ -692,6 +694,12 @@ export interface SettingsBridge {
     | { ok: false; error: string }
   >;
   revealRecoveryKey(): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
+  takePendingRecoveryKey(): Promise<
+    { ok: true; recoveryKey: string } | { ok: false; error: string }
+  >;
+  acknowledgeRecoveryKey(input: {
+    recoveryKey: string;
+  }): Promise<{ ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }>;
   setRecoveryPassphrase(input: { passphrase: string }): Promise<
     | { ok: true; status: EncryptionRecoveryStatusView }
     | { ok: false; error: string }

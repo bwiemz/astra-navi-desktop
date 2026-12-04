@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   EncryptedStore,
+  KEY_SLOTS_FILE,
   KeyUnavailableError,
   type KeyringSecretBackend,
 } from "../src/core/encryptedStore.ts";
@@ -313,8 +314,10 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
 
     expect(existsSync(join(dir, "memory.enc"))).toBe(false);
     const filesBefore = (await readdir(dir)).sort();
-    expect(filesBefore).toEqual(["her.db"]);
+    // key-slots.json holds the passphrase-wrapped data key the database is sealed with.
+    expect(filesBefore).toEqual(["her.db", KEY_SLOTS_FILE]);
     const hashBefore = await sha256(dbPath);
+    const slotsHashBefore = await sha256(join(dir, KEY_SLOTS_FILE));
 
     // 1. AstraDaemon with wrong passphrase must fail BEFORE creating config.json, startup-state.json, or WAL/SHM
     const dWrong = new AstraDaemon({
@@ -325,8 +328,9 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
       encryptionPassphrase: "wrong-db-only-pass",
     });
     await expect(dWrong.start()).rejects.toThrow();
-    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect((await readdir(dir)).sort()).toEqual(filesBefore);
     expect(await sha256(dbPath)).toBe(hashBefore);
+    expect(await sha256(join(dir, KEY_SLOTS_FILE))).toBe(slotsHashBefore);
 
     // 2. LocalApiServer with wrong passphrase must fail closed
     const apiWrong = new LocalApiServer({
@@ -335,8 +339,9 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
       passphrase: "wrong-db-only-pass",
     });
     await expect(apiWrong.start()).rejects.toThrow();
-    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect((await readdir(dir)).sort()).toEqual(filesBefore);
     expect(await sha256(dbPath)).toBe(hashBefore);
+    expect(await sha256(join(dir, KEY_SLOTS_FILE))).toBe(slotsHashBefore);
 
     // 3. McpServer with wrong passphrase must fail closed
     await expect(
@@ -346,8 +351,9 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
         passphrase: "wrong-db-only-pass",
       }),
     ).rejects.toThrow();
-    expect((await readdir(dir)).sort()).toEqual(["her.db"]);
+    expect((await readdir(dir)).sort()).toEqual(filesBefore);
     expect(await sha256(dbPath)).toBe(hashBefore);
+    expect(await sha256(join(dir, KEY_SLOTS_FILE))).toBe(slotsHashBefore);
 
     // 4. AstraDaemon with whitespace-only passphrase fails closed
     const freshDir = await makeTempDir("astra-ws-daemon-");
@@ -389,15 +395,27 @@ describe("M2.1 Store & Entry-Point EncryptedStore Wiring (F10)", () => {
     const rawDb = await readFile(join(freshEncryptedDir, "her.db"));
     expect(rawDb.includes(Buffer.from("fresh-import-secret-payload-xyz", "utf8"))).toBe(false);
 
-    // Without credentials / unavailable keyring, importMemoryBundle fails closed before touching disk
+    // Without credentials (no usable keyring and no ASTRA_NAVI_PASSPHRASE), importMemoryBundle
+    // fails closed before touching disk. (A set passphrase is a credential: it wins over an
+    // unusable keyring, so it is cleared here.)
     const noCredsDir = await makeTempDir("astra-imp-nocreds-");
-    await expect(
-      importMemoryBundle({
-        dataDir: noCredsDir,
-        bundle,
-        secretBackend: { platform: "linux", safeStorageAvailable: false, hasSecretService: false },
-      }),
-    ).rejects.toThrow(KeyUnavailableError);
+    const prevPass = process.env["ASTRA_NAVI_PASSPHRASE"];
+    delete process.env["ASTRA_NAVI_PASSPHRASE"];
+    try {
+      await expect(
+        importMemoryBundle({
+          dataDir: noCredsDir,
+          bundle,
+          secretBackend: {
+            platform: "linux",
+            safeStorageAvailable: false,
+            hasSecretService: false,
+          },
+        }),
+      ).rejects.toThrow(KeyUnavailableError);
+    } finally {
+      if (prevPass !== undefined) process.env["ASTRA_NAVI_PASSPHRASE"] = prevPass;
+    }
     expect(await readdir(noCredsDir)).toEqual([]);
   });
 

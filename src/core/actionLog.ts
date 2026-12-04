@@ -100,9 +100,10 @@ function escapeLike(text: string): string {
 }
 
 function rowToEntry(row: ActionRow, enc: EncryptedStore | null = null): ActionEntry {
+  // Strict with encryption on: a plaintext or foreign value is refused, not trusted.
   const detail =
-    enc && typeof row.id === "number" && enc.isSealedField(row.detail)
-      ? enc.unsealField(row.detail, `action:${row.id}:detail`)
+    enc && typeof row.id === "number"
+      ? enc.openSealedField(row.detail, `action:${row.id}:detail`)
       : row.detail;
   return {
     at: row.at,

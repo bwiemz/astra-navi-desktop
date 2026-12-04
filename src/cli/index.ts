@@ -32,6 +32,7 @@ import {
 
 export interface CliOutputStream {
   write(chunk: string): void;
+  isTTY?: boolean;
 }
 
 export interface CliDeps {
@@ -138,6 +139,33 @@ function printHelp(out: CliOutputStream): void {
   );
 }
 
+/**
+ * A recovery key made on first run is printed once, and only to a terminal (never into a log
+ * or a service journal), then marked as saved. Without a terminal it stays pending, silently,
+ * for Settings or the next start in a terminal.
+ */
+function announcePendingRecoveryKey(daemon: AstraDaemon, err: CliOutputStream): void {
+  if (err.isTTY !== true) return;
+  const enc = daemon.getEncryptedStore();
+  if (!enc?.isRecoveryKeyPending()) return;
+  const recoveryKey = enc.takePendingRecoveryKey();
+  if (recoveryKey === null) return;
+  err.write(
+    [
+      "",
+      "==================== RECOVERY KEY (shown once) ====================",
+      recoveryKey,
+      "Write this down or keep it in a password manager. If this computer's",
+      "keyring or your passphrase is lost, or you move to a new computer,",
+      "it is the only way to open your memories. It is not stored anywhere.",
+      "===================================================================",
+      "",
+      "",
+    ].join("\n"),
+  );
+  enc.acknowledgeRecoveryKey(recoveryKey);
+}
+
 async function withClientOrStandalone<T>(
   deps: CliDeps,
   standaloneOnly: boolean,
@@ -167,6 +195,7 @@ async function withClientOrStandalone<T>(
     ? deps.createDaemon()
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
+  announcePendingRecoveryKey(daemon, deps.stderr ?? process.stderr);
   try {
     const result = await onDaemon(daemon);
     return { via: "standalone", result };
@@ -1332,6 +1361,7 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
           await daemon.start();
+          announcePendingRecoveryKey(daemon, err);
           out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {

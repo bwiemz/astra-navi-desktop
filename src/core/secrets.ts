@@ -3,7 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { EncryptedStoreOptions, KeyringSecretBackend } from "./encryptedStore.ts";
+import {
+  hasPassphraseKeySlot,
+  type EncryptedStoreOptions,
+  type KeyringSecretBackend,
+} from "./encryptedStore.ts";
 
 export const PRIVATE_KEY_BLOCK_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
@@ -433,6 +437,10 @@ export interface ResolveDefaultEncryptedStoreInput {
  * `McpServer`) from an explicit passphrase, Electron `safeStorage` / injected keyring,
  * `ASTRA_NAVI_PASSPHRASE`, or the headless OS keychain. Never defaults to sibling `.memory.key`
  * and never falls back to a static key.
+ *
+ * A set `ASTRA_NAVI_PASSPHRASE` wins over a keyring that cannot be used (Linux with only
+ * Chromium's `basic_text` store), and over any keyring once the data dir was set up with a
+ * passphrase, so installing a Secret Service later does not lock passphrase data out.
  */
 export function resolveDefaultEncryptedStoreOptions(
   options: ResolveDefaultEncryptedStoreInput,
@@ -446,6 +454,18 @@ export function resolveDefaultEncryptedStoreOptions(
     return {
       dataDir: options.dataDir,
       passphrase: options.passphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
+
+  const suppliedKeyringUsable =
+    options.keyring !== undefined &&
+    (options.secretBackend === undefined ||
+      resolveLocalSecretBackend(options.secretBackend).backend === "os-keyring");
+  if (validEnvPassphrase && (!suppliedKeyringUsable || hasPassphraseKeySlot(options.dataDir))) {
+    return {
+      dataDir: options.dataDir,
+      passphrase: validEnvPassphrase,
       ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
     };
   }

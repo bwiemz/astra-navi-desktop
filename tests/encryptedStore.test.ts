@@ -10,6 +10,7 @@ import type { Embedder } from "../src/core/embedder.ts";
 import {
   detectExistingCiphertextSync,
   EncryptedStore,
+  KEY_SLOTS_FILE,
   KeyUnavailableError,
 } from "../src/core/encryptedStore.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
@@ -974,10 +975,12 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       rightEnc.sealField("{}", "conn:conn-ovf-1:metadata"),
     );
 
-    // Snapshot uncheckpointed her.db + her.db-wal WITHOUT her.db-shm
+    // Snapshot uncheckpointed her.db + her.db-wal WITHOUT her.db-shm (key-slots.json holds the
+    // passphrase-wrapped data key, so it travels with the database)
     expect(statSync(`${srcDbPath}-wal`).size).toBeGreaterThan(0);
     copyFileSync(srcDbPath, join(unchkDir, "her.db"));
     copyFileSync(`${srcDbPath}-wal`, join(unchkDir, "her.db-wal"));
+    copyFileSync(join(srcDir, KEY_SLOTS_FILE), join(unchkDir, KEY_SLOTS_FILE));
     srcDb.close();
 
     expect(existsSync(join(unchkDir, "her.db-shm"))).toBe(false);
@@ -1039,6 +1042,7 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     );
     copyFileSync(utfDbPath, join(utfUnchkDir, "her.db"));
     copyFileSync(`${utfDbPath}-wal`, join(utfUnchkDir, "her.db-wal"));
+    copyFileSync(join(utfSrcDir, KEY_SLOTS_FILE), join(utfUnchkDir, KEY_SLOTS_FILE));
     utfDb.close();
 
     const utfVerifyRight = new EncryptedStore({ dataDir: utfUnchkDir, passphrase: "utf8-wal-pass" });
@@ -1095,7 +1099,10 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
       { encryptedStore: new EncryptedStore({ dataDir: arcDir, passphrase: "wrong-clear-pass" }) },
     );
     await expect(wrongArc.load()).rejects.toThrow();
-    await expect(wrongArc.clear()).rejects.toThrow(/failed load\(\)/i);
+    // The key check in key-slots.json reports a wrong passphrase as a KeyUnavailableError,
+    // which the archive rethrows as is rather than wrapping it in "failed load()".
+    await expect(wrongArc.clear()).rejects.toThrow(KeyUnavailableError);
+    await expect(wrongArc.clear()).rejects.toThrow(/passphrase does not unlock/i);
     expect(existsSync(arcEncPath)).toBe(true);
     expect(await sha256(arcEncPath)).toBe(arcHash);
 
