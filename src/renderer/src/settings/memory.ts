@@ -182,7 +182,41 @@ function renderList(onView: (fresh: SettingsView) => void): void {
           });
       });
 
-      actions.append(pinBtn, whyBtn, editBtn, forgetBtn);
+      // A flagged note is settled by keeping it, keeping both, or correcting it ("Correct").
+      const settleButtons = entry.needsReview
+        ? (["keep", "both"] as const).map((choice) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "quiet";
+            btn.textContent = choice === "keep" ? "Keep this one" : "Keep both";
+            btn.title =
+              choice === "keep"
+                ? "This note stands; the notes it disagrees with are set aside."
+                : "Both stand; you won't be asked about them again unless one is edited.";
+            btn.addEventListener("click", () => {
+              btn.disabled = true;
+              void bridge
+                .resolveMemoryReview({ id: entry.id, choice })
+                .then((res) => {
+                  if (res.ok) {
+                    currentSnapshot = res.snapshot;
+                    onView(res.view);
+                    renderList(onView);
+                    stamp(choice === "keep" ? "Kept this note" : "Kept both notes");
+                  } else {
+                    statusEl.textContent = res.error;
+                    stamp("Could not settle the review", true);
+                  }
+                })
+                .catch((err: unknown) => {
+                  statusEl.textContent = stripIpcError(err, "Could not settle the review.");
+                });
+            });
+            return btn;
+          })
+        : [];
+
+      actions.append(pinBtn, whyBtn, ...settleButtons, editBtn, forgetBtn);
       head.append(actions);
       item.append(head);
 

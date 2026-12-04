@@ -441,6 +441,17 @@ describe("Learner", () => {
     expect(store.all()).toHaveLength(1);
   });
 
+  it("still saves a fact that reverses one it has, so the change is not lost", async () => {
+    await store.save({ kind: "profile", text: "Captain's name is Sam." });
+    // Alike in meaning to the note it has, but saying the reverse of it.
+    const { learner } = makeLearner("PROJECT: Captain is no longer called Sam.");
+    learner.record(LIGHTING);
+    expect((await learner.reflect())?.facts.map((memory) => memory.text)).toEqual([
+      "Captain is no longer called Sam.",
+    ]);
+    expect(store.all()).toHaveLength(2);
+  });
+
   it("does not describe the user from thin air, or make a skill out of a lookup", async () => {
     const answer = [
       "PROFILE: Captain is a technical user interested in game development tools.",

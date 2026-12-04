@@ -1983,6 +1983,8 @@ export class AstraDaemon {
         cpuThrottled: authoritativeProbe.cpuThrottled,
         onAcPower: authoritativeProbe.onAcPower,
         conversationActive: authoritativeProbe.conversationActive,
+        // A probe that says whether the user is away also says from what, or nothing.
+        idleSignal: customProbe.userAway !== undefined ? customProbe.idleSignal : probed.idleSignal,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);

@@ -669,6 +669,17 @@ export interface SettingsBridge {
   forgetMemory(
     id: string,
   ): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /**
+   * Settles a note marked "needs your review": `keep` this one (the notes it disagrees with
+   * are set aside) or keep `both` (not asked again unless one is edited). Correcting the note
+   * with `updateMemory` settles it too.
+   */
+  resolveMemoryReview(input: {
+    id: string;
+    choice: "keep" | "both";
+  }): Promise<
+    { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+  >;
   /** Probes `/models` on an OpenAI-compatible endpoint to verify connectivity and discover models. */
   testInferenceBackend(input: { baseUrl: string; apiKey?: string }): Promise<OpenAiProbeResult>;
   /** Probes local GPU/VRAM/RAM and recommends the optimal brain tier & quantization. */

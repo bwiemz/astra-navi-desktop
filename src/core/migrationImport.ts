@@ -193,7 +193,7 @@ async function makeSourceReader(
 ): Promise<SourceReader> {
   const rootReal = await realpath(sourceDir).catch(() => resolve(sourceDir));
   const refused = new Set<string>();
-  const refuseLink = (path: string): void => {
+  const refuse = (path: string, message: string): void => {
     if (refused.has(path)) return;
     refused.add(path);
     findings.push({
@@ -201,16 +201,32 @@ async function makeSourceReader(
       severity: "high",
       source: path,
       snippet: basename(path),
-      message: `"${basename(path)}" is a link (or lies behind one); links are never followed during import.`,
+      message,
       remediation: "Copy the file into the import folder instead of linking to it.",
     });
   };
+  const refuseLink = (path: string): void =>
+    refuse(
+      path,
+      `"${basename(path)}" is a link (or lies behind one); links are never followed during import.`,
+    );
+  // A hard link is not a link to lstat or realpath: its path is inside the source, but the
+  // same file has another name that may be anywhere on this disk (a key, a token file).
+  const refuseHardLink = (path: string): void =>
+    refuse(
+      path,
+      `"${basename(path)}" is a hard link (the same file has another name, possibly outside the import folder); it is not read.`,
+    );
   /** lstat of a path that is not a link and whose real location is inside the source. */
   const contained = async (path: string): Promise<Stats | null> => {
     const info = await lstat(path).catch(() => null);
     if (!info) return null;
     if (info.isSymbolicLink()) {
       refuseLink(path);
+      return null;
+    }
+    if (info.isFile() && info.nlink > 1) {
+      refuseHardLink(path);
       return null;
     }
     const real = await realpath(path).catch(() => null);
@@ -245,6 +261,11 @@ async function makeSourceReader(
         const opened = await handle.stat();
         // Swapped between the look and the open: not the file that was checked.
         if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev) return null;
+        // Given a second name since it was looked at.
+        if (opened.nlink > 1) {
+          refuseHardLink(filePath);
+          return null;
+        }
         if (opened.size > MAX_IMPORT_FILE_BYTES) return null;
         return await handle.readFile({ encoding: "utf8" });
       } catch {

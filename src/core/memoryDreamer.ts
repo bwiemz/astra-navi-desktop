@@ -13,7 +13,7 @@ import {
   type ProvenanceClass,
   type ReviewCode,
 } from "./memory.ts";
-import { oppositePolarity } from "./polarity.ts";
+import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
 import { SEALED_CONTEXT } from "./sealedColumns.ts";
 import { unpackVector, type HerStore } from "./store.ts";
@@ -56,6 +56,11 @@ export interface DreamingWindowState {
   /** Optional minutes away/idle; checked against `minIdleMinutes` when provided. */
   idleMinutes?: number;
   minIdleMinutes?: number;
+  /**
+   * What `userAway` was judged from: the desktop's idle time, how long the screen has been
+   * locked, the time since the last chat (only when the desktop tells neither), or nothing.
+   */
+  idleSignal?: "desktop" | "screen-lock" | "last-chat" | "none";
   /** Optional power & thermal guards. */
   onAcPower?: boolean;
   gpuTempC?: number | null;
@@ -140,11 +145,31 @@ function normalizeKey(text: string): string {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
 }
 
-/** Two notes about one `(subject, field)` hold the same belief: same value, same polarity. */
+/**
+ * Two notes about one `(subject, field)` hold the same belief: same value, and nothing in the
+ * words says otherwise ("I used to drive a Volvo" is not "I drive a Volvo").
+ */
 function sameBelief(a: Memory, b: Memory): boolean {
   const valueA = normalizeKey(a.value ?? a.text);
   const valueB = normalizeKey(b.value ?? b.text);
-  return valueA === valueB && !oppositePolarity(a.text, b.text);
+  return valueA === valueB && !mayDisagree(a.text, b.text);
+}
+
+/** Why the user counts as present, in words `dreaming.status` can show. */
+function presenceReason(state: DreamingWindowState): string {
+  const present = "Deferred: user is currently present (not away).";
+  if (state.gameActive || state.conversationActive === true) return present;
+  const wait = state.minIdleMinutes ?? 0;
+  switch (state.idleSignal) {
+    case "screen-lock":
+      return `Deferred: this desktop does not report idle time, so dreaming waits until the screen has been locked for ${wait} minutes.`;
+    case "last-chat":
+      return `Deferred: this desktop reports neither idle time nor screen lock, so dreaming waits until ${wait} minutes after your last chat.`;
+    case "none":
+      return "Deferred: can't tell whether you're away: this desktop reports neither idle time nor screen lock, and there has been no chat since start, so you count as present.";
+    default:
+      return present;
+  }
 }
 
 /** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
@@ -159,7 +184,7 @@ export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDe
     };
   }
   if (!state.userAway) {
-    return { allowed: false, reason: "Deferred: user is currently present (not away)." };
+    return { allowed: false, reason: presenceReason(state) };
   }
   if (state.gameActive) {
     return { allowed: false, reason: "Deferred: a game is active." };
@@ -369,6 +394,11 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       return item !== undefined && exclusion?.isMemoryExcluded(item) !== true;
     });
     if (unique.length < 2) return;
+    // Pairs the owner already said may both stand are not asked about again.
+    const open = unique.some((a, i) =>
+      unique.slice(i + 1).some((b) => !memory.reviewDismissedBetween(a, b)),
+    );
+    if (!open) return;
     const key = [...unique].sort().join("|");
     if (reviewQueued.some((item) => [...item.ids].sort().join("|") === key)) return;
     reviewQueued.push({ ids: unique, code, reason: REVIEW_QUESTIONS[code] });
@@ -475,7 +505,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       if (sim >= threshold) {
         // Close in meaning but one says the reverse of the other: a contradiction for the
         // owner, never a duplicate. Neither note is merged or invalidated.
-        if (oppositePolarity(canonical.text, other.text)) {
+        if (mayDisagree(canonical.text, other.text)) {
           queueReview([canonical.id, other.id], "opposite_polarity");
           continue;
         }
@@ -585,13 +615,16 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       const inferredTime = topInferred.validFrom ?? topInferred.updatedAt;
 
       if (inferredTime > ownerTime && !topOwner.pinned) {
-        // Never allow agent_inferred to silently supersede owner_direct: escalate to owner!
-        conflictsForOwner.push({
-          ownerDirectId: topOwner.id,
-          inferredId: topInferred.id,
-          code: "inferred_vs_owner",
-          reason: REVIEW_QUESTIONS.inferred_vs_owner,
-        });
+        // Never allow agent_inferred to silently supersede owner_direct: escalate to owner,
+        // unless the owner already said both may stand.
+        if (!memory.reviewDismissedBetween(topOwner.id, topInferred.id)) {
+          conflictsForOwner.push({
+            ownerDirectId: topOwner.id,
+            inferredId: topInferred.id,
+            code: "inferred_vs_owner",
+            reason: REVIEW_QUESTIONS.inferred_vs_owner,
+          });
+        }
         if (!sameBelief(topOwner, topInferred)) {
           queueReview([topOwner.id, topInferred.id], "inferred_vs_owner");
         }

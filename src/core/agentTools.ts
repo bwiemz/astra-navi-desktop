@@ -81,6 +81,8 @@ export function describeLinks(links: readonly PageLink[] | undefined): string {
 }
 
 const COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
+/** Marks a local-only source as one connector item (`connector-item:<id>`). */
+const CONNECTOR_ITEM_SOURCE = "connector-item:";
 const MAX_FILE_CHARS = 20_000;
 /** A reply that needs more steps than this has lost its way; make it stop and report. */
 const MAX_STEPS_PER_REPLY = 14;
@@ -195,7 +197,8 @@ export interface ToolHost {
   noteOutsideText(): void;
   /**
    * Latches the current turn and session as having read strictly local-only data (F18b).
-   * `sources` names where it came from (`connector:email`, ...) when that is known.
+   * `sources` names where it came from when that is known: `connector:email` for a connector,
+   * `connector-item:<id>` for each connector item read.
    */
   noteLocalOnly?(sources?: readonly string[]): void;
   /**
@@ -1214,6 +1217,9 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 .filter((kind) => kind !== null),
             ),
           ];
+          const connectorItemIds = (localOnly ?? [])
+            .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
+            .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
           const { memory, merged } = await host.memory.save({
             kind: input.kind,
             text: input.text,
@@ -1226,6 +1232,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                   classification: "local-only" as const,
                   tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
                   ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
                   reason:
                     "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
                 }
@@ -1348,7 +1355,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           }
 
           host.noteOutsideText();
-          host.noteLocalOnly?.([...new Set(hits.map((hit) => `connector:${hit.sourceKind}`))]);
+          // Which connectors and which of their items she read, so a note saved afterwards goes
+          // when either that connector's data or one of those items is forgotten.
+          host.noteLocalOnly?.([
+            ...new Set(hits.map((hit) => `connector:${hit.sourceKind}`)),
+            ...hits.map((hit) => `${CONNECTOR_ITEM_SOURCE}${hit.id}`),
+          ]);
           const framed = frameUntrustedConnectorRecords(hits, { maxRecords: limit });
           host.recordAuditEvent?.({
             taskId: host.policy().taskId ?? "default",
