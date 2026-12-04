@@ -165,4 +165,31 @@ describe("queued task jobs through the daemon", () => {
       { timeout: 1_000 },
     );
   });
+
+  it("ask before running a task again once it was stopped partway", async () => {
+    const { daemon, rpc, releaseUser } = await startDaemon();
+    const brain = must(daemon.getBrain(), "brain");
+    brain.send("USER-HOLD one moment", { taskId: "default" });
+    await rpc("queue.enqueue")({ id: "job-t", title: "t", task: "Email the notes" }, RPC_CTX);
+    await new Promise((r) => setTimeout(r, 50));
+    await rpc("queue.pause")({ id: "job-t" }, RPC_CTX);
+
+    const asked = (await rpc("queue.resume")({ id: "job-t" }, RPC_CTX)) as {
+      state: string;
+      note?: string;
+    };
+    expect(asked.state).toBe("waiting_approval");
+    expect(asked.note).toMatch(/may repeat that work/);
+
+    releaseUser();
+    await rpc("queue.resume")({ id: "job-t" }, RPC_CTX);
+    const list = rpc("queue.list");
+    await vi.waitFor(
+      async () => {
+        const job = ((await list({}, RPC_CTX)) as Listed).jobs.find((j) => j.id === "job-t");
+        expect(job?.state).toBe("done");
+      },
+      { timeout: 4_000 },
+    );
+  });
 });

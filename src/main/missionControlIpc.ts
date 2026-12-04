@@ -79,6 +79,7 @@ export interface AgentQueueItemView {
   startedAt: string | null;
   finishedAt: string | null;
   error?: string;
+  note?: string;
 }
 
 export interface WorkspaceView {
@@ -448,6 +449,7 @@ export function buildMissionControlSnapshot(
     startedAt: j.startedAt,
     finishedAt: j.finishedAt,
     ...(j.error ? { error: j.error } : {}),
+    ...(j.note ? { note: j.note } : {}),
   }));
 
   const workspaces: WorkspaceView[] = (wsMgr?.listSync() ?? []).map((ws) => ({
@@ -607,8 +609,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               return { ok: true, message: `Paused queue job ${id}.` };
             }
             if (sub === "resume") {
-              await q.resume(id);
-              return { ok: true, message: `Resumed queue job ${id}.` };
+              const job = await q.resume(id);
+              const message =
+                job.state === "waiting_approval" && job.note
+                  ? job.note
+                  : `Resumed queue job ${id}.`;
+              return { ok: true, message };
             }
             if (sub === "cancel") {
               await q.cancel(id);
@@ -969,6 +975,8 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               ...(workflowId ? { workflowId } : {}),
               ...(req.priority !== undefined ? { priority: req.priority } : {}),
               ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
+              // A chat task cannot carry on from where it was stopped: running it again repeats it.
+              ...(!workflowId && taskStr ? { idempotent: false } : {}),
               ...(run ? { run } : {}),
             });
             return { ok: true, message: `Enqueued ${job.id}.`, job };
@@ -980,7 +988,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           }
           if (req.action === "resume") {
             const job = await q.resume(req.id);
-            return { ok: true, message: `Resumed ${job.id}.`, job };
+            const message =
+              job.state === "waiting_approval" && job.note ? job.note : `Resumed ${job.id}.`;
+            return { ok: true, message, job };
           }
           if (req.action === "cancel") {
             const job = await q.cancel(req.id);

@@ -3498,6 +3498,8 @@ export function registerWorkspaceWorkflowSubsystem(
           ...(workflowId ? { workflowId } : {}),
           ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
           ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+          // A chat task cannot carry on from where it was stopped: running it again repeats it.
+          ...(!workflowId && taskStr ? { idempotent: false } : {}),
           ...(run ? { run } : {}),
         });
       },

@@ -10,7 +10,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentQueueManager, type AgentJobRunContext } from "../src/core/agentQueue.ts";
 import { NoSuchControl } from "../src/core/hands.ts";
+import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import {
@@ -759,5 +761,114 @@ describe("review: the agent queue can stop work", () => {
     });
     expect(maxLive).toBeLessThanOrEqual(queue.maxConcurrency);
     expect(maxPerJob).toBe(1);
+  });
+});
+
+describe("review: work a stopped job already did is not done again", () => {
+  /** A run that counts itself and stops (throwing) only when told to. */
+  const stoppable =
+    (runs: Map<string, number>, id: string) =>
+    async ({ signal }: AgentJobRunContext): Promise<never> => {
+      runs.set(id, (runs.get(id) ?? 0) + 1);
+      return new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true });
+      });
+    };
+
+  it("keeps what a run returned just as it was paused, instead of running it again", async () => {
+    const queue = new AgentQueueManager({ maxConcurrency: 2 });
+    cleanups.push(() => queue.dispose());
+    const runs = new Map<string, number>();
+    const finish = new Map<string, () => void>();
+    // A run whose work ends just after the pause reaches it, as a turn that was already
+    // writing its last words does.
+    const lateFinisher = (id: string) => async (): Promise<string> => {
+      runs.set(id, (runs.get(id) ?? 0) + 1);
+      await new Promise<void>((resolve) => finish.set(id, resolve));
+      return `${id} sent the email`;
+    };
+    await queue.enqueue({
+      id: "paused",
+      title: "paused",
+      idempotent: false,
+      run: lateFinisher("paused"),
+    });
+    await queue.enqueue({ id: "resumed", title: "resumed", run: lateFinisher("resumed") });
+
+    await queue.pause("paused");
+    await queue.pause("resumed");
+    await queue.resume("resumed");
+    finish.get("paused")?.();
+    finish.get("resumed")?.();
+
+    for (const id of ["paused", "resumed"]) {
+      await vi.waitFor(async () => expect((await queue.get(id))?.state).toBe("done"));
+      expect((await queue.get(id))?.output).toBe(`${id} sent the email`);
+    }
+    await expect(queue.resume("paused")).rejects.toThrow(/terminal state "done"/);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(runs.get("paused")).toBe(1);
+    expect(runs.get("resumed")).toBe(1);
+  });
+
+  it("asks before running a stopped task again, after a pause or a takeover", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-rerun-ask-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const queue = new AgentQueueManager({ maxConcurrency: 3, workspaceManager: workspaces });
+    cleanups.push(async () => {
+      await queue.dispose();
+      await workspaces.dispose();
+    });
+    const ws = await workspaces.create({ name: "ws-rerun" });
+    const runs = new Map<string, number>();
+    await queue.enqueue({
+      id: "task",
+      title: "task",
+      idempotent: false,
+      run: stoppable(runs, "task"),
+    });
+    await queue.enqueue({
+      id: "ws-task",
+      title: "ws-task",
+      workspaceId: ws.id,
+      idempotent: false,
+      run: stoppable(runs, "ws-task"),
+    });
+    await queue.enqueue({ id: "safe", title: "safe", run: stoppable(runs, "safe") });
+    // Never started (no free slot): nothing to repeat, so no question.
+    await queue.enqueue({
+      id: "later",
+      title: "later",
+      idempotent: false,
+      run: stoppable(runs, "later"),
+    });
+    expect((await queue.get("later"))?.state).toBe("queued");
+
+    await queue.pause("task");
+    await queue.pause("safe");
+    await queue.pause("later");
+    await workspaces.takeover(ws.id);
+    await workspaces.handback(ws.id);
+
+    const asked = await queue.resume("task");
+    expect(asked.state).toBe("waiting_approval");
+    expect(asked.note).toMatch(/may already have done some of its work/);
+    expect((await queue.get("ws-task"))?.state).toBe("waiting_approval");
+    expect((await queue.resume("safe")).state).not.toBe("waiting_approval");
+    expect((await queue.resume("later")).state).not.toBe("waiting_approval");
+    await vi.waitFor(() => expect(runs.get("safe")).toBe(2));
+    await vi.waitFor(() => expect(runs.get("later")).toBe(1));
+    expect(runs.get("task")).toBe(1);
+    expect(runs.get("ws-task")).toBe(1);
+
+    // The yes runs it again, from the start.
+    await queue.cancel("safe");
+    await queue.cancel("later");
+    const yes = await queue.resume("task");
+    expect(yes.note).toBeUndefined();
+    await vi.waitFor(() => expect(runs.get("task")).toBe(2));
+    await queue.resume("ws-task");
+    await vi.waitFor(() => expect(runs.get("ws-task")).toBe(2));
   });
 });

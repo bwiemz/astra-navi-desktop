@@ -116,16 +116,17 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
       id: "ws-job",
       title: "Browser Automation",
       workspaceId: ws.id,
-      // Stops when told to, as a run must: the queue holds a resumed job back until the
-      // run it stopped has returned, so a job never runs twice at once.
+      // Stops when told to, as a run must, by throwing (returning would mean its work was
+      // done): the queue holds a resumed job back until the run it stopped has returned, so
+      // a job never runs twice at once.
       run: async ({ signal }) => {
         runs += 1;
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           const timer = setTimeout(resolve, 5000);
           signal.addEventListener("abort", () => {
             aborted = true;
             clearTimeout(timer);
-            resolve();
+            reject(new Error("Stopped."));
           });
         });
       },
@@ -237,9 +238,13 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
         j1Runs += 1;
         started.push("j1");
         if (j1Runs === 1) {
-          await new Promise<void>((resolve) => {
+          // Stopped by the takeover before its work is done, so it throws: a run that
+          // returns has finished, and the queue would keep that result.
+          await new Promise<void>((resolve, reject) => {
             releaseJ1 = resolve;
-            signal.addEventListener("abort", () => resolve(), { once: true });
+            signal.addEventListener("abort", () => reject(new Error("Stopped.")), {
+              once: true,
+            });
           });
         }
       },

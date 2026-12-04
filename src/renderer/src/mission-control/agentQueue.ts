@@ -13,6 +13,7 @@ export interface AgentQueueViewItem {
   startedAt: string | null;
   finishedAt: string | null;
   error?: string;
+  note?: string;
 }
 
 export interface AgentQueuePanelHandlers {
@@ -111,6 +112,9 @@ export function renderAgentQueuePanel(
 
     if (job.error) {
       row.appendChild(el("p", "muted", `Error: ${job.error}`));
+    }
+    if (job.note) {
+      row.appendChild(el("p", "muted", job.note));
     }
 
     const actions = el("div", "btn-row");
