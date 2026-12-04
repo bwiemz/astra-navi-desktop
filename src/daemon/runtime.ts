@@ -58,6 +58,7 @@ import {
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
 import { McpHub } from "../core/mcpClient.ts";
+import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
   MemoryConnectorManager,
@@ -2499,7 +2500,14 @@ export class AstraDaemon {
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
-    this.mcpHub = new McpHub();
+    // The tools each MCP server was first seen with are pinned in the data folder, sealed,
+    // so a server that changes them is refused after a restart too, not pinned afresh.
+    this.mcpHub = new McpHub({
+      lockfile: new McpLockfileStore({
+        filePath: mcpLockfilePath(this.dataPath),
+        encryptedStore: this.encryptedStore,
+      }),
+    });
     this.uiBridge.setCanAskPassword?.(
       this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
     );
