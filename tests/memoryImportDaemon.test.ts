@@ -366,4 +366,71 @@ describe("astra memory export / import between two devices", () => {
       "edge-onto-own",
     );
   }, 60_000);
+
+  it("on the device it came to, an imported note answers why it is remembered, can be corrected and pinned, and its episode is found, through the daemon's memory RPCs", async () => {
+    const desk = await startDevice("desk-rpc");
+    const laptop = await startDevice("laptop-rpc");
+    const rpc = async (
+      device: Device,
+      method: string,
+      params: Record<string, unknown> = {},
+    ): Promise<Record<string, unknown>> => {
+      const handler = device.daemon.getRegisteredRpcHandler(method);
+      if (!handler) throw new Error(`RPC ${method} is not registered`);
+      return (await handler(params, { emitEvent: () => undefined })) as Record<string, unknown>;
+    };
+    const deskMemory = desk.daemon.getMemoryStore();
+    if (!deskMemory) throw new Error("expected the desk's memory");
+    const { memory: withReason } = await deskMemory.save({
+      kind: "fact",
+      text: "The router admin page is at 192.168.8.1",
+      reason: "Said while fixing the Wi-Fi",
+    });
+    const { memory: noReason } = await deskMemory.save({
+      kind: "fact",
+      text: "The printer is a Brother HL-L2350DW",
+    });
+    desk.daemon.getEpisodicGraph()?.recordEpisode({
+      at: "2026-12-03T09:30:00.000Z",
+      kind: "contextual_event",
+      contextBucket: "morning:call:firefox",
+      activeApp: "firefox",
+      mode: "call",
+      summary: "Went over the Wi-Fi fix with Priya",
+      context: { participants: ["Priya"] },
+    });
+
+    const bundle = await rpc(desk, "memory.export", { format: "jsonld" });
+    const imported = await rpc(laptop, "memory.import", { bundle });
+    expect(imported).toMatchObject({ ok: true, format: "jsonld", importedMemories: 2 });
+
+    // Why: the reason it was saved with, or that it came from a file.
+    const kept = await rpc(laptop, "memory.inspect", { id: withReason.id });
+    expect(kept).toMatchObject({ provenanceClass: "imported", source: "imported", pinned: false });
+    expect(kept["whyRemembered"]).toContain("Said while fixing the Wi-Fi");
+    const plain = await rpc(laptop, "memory.inspect", { id: noReason.id });
+    expect(plain["whyRemembered"]).toContain(
+      "Imported from a local profile backup or memory file.",
+    );
+
+    // The owner corrects and pins it here: it is then the owner's own note.
+    const edited = await rpc(laptop, "memory.edit", {
+      id: noReason.id,
+      text: "The printer is a Brother HL-L2350DW on the shelf",
+      pinned: true,
+    });
+    expect(edited).toMatchObject({
+      text: "The printer is a Brother HL-L2350DW on the shelf",
+      pinned: true,
+    });
+    expect(edited).toMatchObject({ source: "user-edited", provenanceClass: "owner_direct" });
+
+    // The episode came across and is found by who was there.
+    const { episodes } = (await rpc(laptop, "memory.episodes", { participant: "Priya" })) as {
+      episodes: { summary: string; provenanceClass?: string }[];
+    };
+    expect(episodes.map((e) => [e.summary, e.provenanceClass])).toEqual([
+      ["Went over the Wi-Fi fix with Priya", "imported"],
+    ]);
+  }, 60_000);
 });
