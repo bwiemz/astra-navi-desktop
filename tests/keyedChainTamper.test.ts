@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeActionEntryHash, GENESIS_HASH } from "../src/core/actionLog.ts";
+import { ActionLog, computeActionEntryHash, GENESIS_HASH } from "../src/core/actionLog.ts";
 import {
   computeCostAuditHash,
   CostAuditLog,
   registerSafetySubsystem,
   type CostAuditEntry,
 } from "../src/core/costAudit.ts";
+import { KEYED_DIGEST_PREFIX } from "../src/core/sealedColumns.ts";
+import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -345,5 +347,74 @@ describe("a cost audit handed to the daemon without her store", () => {
       ? (store?.all("SELECT seq FROM cost_audit WHERE task_id = 'used-before'") ?? [])
       : [];
     expect(rows).toEqual([]);
+  }, 60_000);
+});
+
+describe("an older version's plain action chain", () => {
+  /** The chain digests in her.db, read while she is stopped. */
+  function chainHashes(dataDir: string): string[] {
+    const db = openRaw(dataDir);
+    try {
+      return db
+        .prepare("SELECT entry_hash FROM actions ORDER BY id")
+        .all()
+        .map((row) => String(row["entry_hash"]));
+    } finally {
+      db.close();
+    }
+  }
+
+  function keyedMarker(dataDir: string): unknown {
+    const db = openRaw(dataDir);
+    try {
+      return db.prepare("SELECT what FROM brought_over WHERE what = 'actions:keyed'").get();
+    } finally {
+      db.close();
+    }
+  }
+
+  it("keys an older version's plain action chain once, at the first sealed start, and never again", async () => {
+    const { dataDir, boot } = await rig();
+    // An older version: her.db not sealed, her action record chained with plain SHA-256.
+    const older = new HerStore(join(dataDir, "her.db"));
+    const olderLog = new ActionLog(join(dataDir, "actions.jsonl"), 100, older);
+    await olderLog.load();
+    for (let i = 1; i <= 3; i += 1) {
+      olderLog.add({
+        at: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString(),
+        tool: `legacy_tool_${i}`,
+        detail: `legacy detail ${i}`,
+        outcome: "done",
+        asked: false,
+        by: "her",
+      });
+    }
+    expect(olderLog.verifyChain().ok).toBe(true);
+    older.close();
+    const plain = chainHashes(dataDir);
+    expect(plain).toHaveLength(3);
+    expect(plain.every((hash) => /^[0-9a-f]{64}$/.test(hash))).toBe(true);
+    expect(keyedMarker(dataDir)).toBeUndefined();
+
+    // The first start that seals her records keys the chain, and notes that it did.
+    const first = await boot();
+    const log = first.getActionLog();
+    expect(log?.query({ toolPrefix: "legacy_tool_" }).map((e) => e.tool)).toEqual([
+      "legacy_tool_3",
+      "legacy_tool_2",
+      "legacy_tool_1",
+    ]);
+    expect(log?.verifyChain().ok).toBe(true);
+    await first.stop();
+    const keyed = chainHashes(dataDir);
+    expect(keyed).toHaveLength(3);
+    expect(keyed.every((hash) => hash.startsWith(KEYED_DIGEST_PREFIX))).toBe(true);
+    expect(keyedMarker(dataDir)).toBeDefined();
+
+    // Later starts leave the keyed chain as it is.
+    const again = await boot();
+    expect(again.getActionLog()?.verifyChain().ok).toBe(true);
+    await again.stop();
+    expect(chainHashes(dataDir)).toEqual(keyed);
   }, 60_000);
 });
