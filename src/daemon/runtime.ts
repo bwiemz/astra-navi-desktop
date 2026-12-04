@@ -820,7 +820,11 @@ export class AstraDaemon {
     return {
       initialized: Boolean(this.syncEngine && this.syncBridge),
       nodeId: this.syncEngine?.nodeId ?? null,
-      pairedPeers: this.config.value.wave2.lanPeers.length,
+      // Devices this one has really paired with, not every peer listed in the Workbench:
+      // listing a peer is not pairing it, and with no sync identity nothing is paired.
+      pairedPeers: this.config.value.wave2.lanPeers.filter(
+        (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+      ).length,
       recordCount: this.syncEngine?.allRecords(false).length ?? 0,
       listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
       listenerRunning: ls?.running ?? false,
