@@ -224,6 +224,8 @@ export interface StepApprovalContext {
   summary: { title: string; detail: string; note: string | null };
   /** Identifies this step of this workflow with exactly this content. */
   approvalKey: string;
+  /** Aborts when the run is paused, cancelled or timed out: withdraw the question then. */
+  signal?: AbortSignal;
 }
 
 export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
@@ -1368,6 +1370,35 @@ async function evaluateCheck(
 }
 
 /** Why a run stopped, from its abort signal, in words for the step result. */
+/**
+ * The approver's answer, or false the moment `signal` aborts: a question nobody answers must
+ * not keep a paused, cancelled or timed-out run (and its queue slot) waiting.
+ */
+async function answerUnlessStopped(
+  answer: Promise<boolean> | boolean,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  const pending = Promise.resolve(answer);
+  if (!signal) return (await pending) === true;
+  if (signal.aborted) {
+    void pending.catch(() => undefined);
+    return false;
+  }
+  let onAbort: (() => void) | undefined;
+  const stopped = new Promise<false>((resolve) => {
+    onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([pending, stopped]);
+    // An answer that comes (or fails) after the stop is ignored.
+    if (signal.aborted) void pending.catch(() => undefined);
+    return result === true;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function stoppedReason(signal: AbortSignal): string {
   const raw: unknown = signal.reason;
   const why = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "";
@@ -1996,32 +2027,42 @@ export class WorkflowRunner {
       let answer: boolean;
       if (repairApprovalContext) {
         answer = approveRepairFn
-          ? (await approveRepairFn({
-              workflow,
-              originalStep: repairApprovalContext.originalStep,
-              patchedStep: step,
-              verdict,
-              ...(invocation ? { invocation } : {}),
-              exactAction,
-            })) === true
+          ? await answerUnlessStopped(
+              approveRepairFn({
+                workflow,
+                originalStep: repairApprovalContext.originalStep,
+                patchedStep: step,
+                verdict,
+                ...(invocation ? { invocation } : {}),
+                exactAction,
+              }),
+              options.signal,
+            )
           : false;
       } else {
         answer = approveStepFn
-          ? (await approveStepFn({
-              workflow,
-              stepIndex,
-              step,
-              toolName: invocation?.tool ?? step.tool ?? "step",
-              renderedArgs,
-              ...(renderedCommand !== undefined ? { renderedCommand } : {}),
-              ...(renderedAction !== undefined ? { renderedAction } : {}),
-              verdict,
-              invocation,
-              exactAction,
-              summary,
-              approvalKey,
-            })) === true
+          ? await answerUnlessStopped(
+              approveStepFn({
+                workflow,
+                stepIndex,
+                step,
+                toolName: invocation?.tool ?? step.tool ?? "step",
+                renderedArgs,
+                ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+                ...(renderedAction !== undefined ? { renderedAction } : {}),
+                verdict,
+                invocation,
+                exactAction,
+                summary,
+                approvalKey,
+                ...(options.signal ? { signal: options.signal } : {}),
+              }),
+              options.signal,
+            )
           : false;
+      }
+      if (options.signal?.aborted) {
+        return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
       }
       if (!answer) {
         return {
@@ -2075,8 +2116,11 @@ export class WorkflowRunner {
         );
         matched = re.test(execRes.output ?? "");
       } catch (err) {
+        // The step has already run; only its check could not be made (output too long for
+        // this pattern). A repair would run the step again, so this failure is final.
         return {
           ok: false,
+          nonRepairable: true,
           reason: err instanceof Error ? err.message : String(err),
         };
       }
@@ -2760,6 +2804,7 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
       command: ctx.exactAction,
       reason: plain ? `${plain}\n${verdictReason}` : verdictReason,
       sensitive: verdictSensitive,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
   };
 }

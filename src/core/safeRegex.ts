@@ -1112,15 +1112,14 @@ class SafeRegExp extends RegExp {
   readonly maxInputLength: number;
   readonly label: string;
 
-  constructor(
-    pattern: string | RegExp,
-    flags?: string,
-    label = "pattern",
-    maxInputLength = MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH,
-  ) {
+  constructor(pattern: string | RegExp, flags?: string, label?: string, maxInputLength?: number) {
     super(pattern, flags);
-    this.label = label;
-    this.maxInputLength = maxInputLength;
+    // split() and matchAll() build their own copy through the species constructor, passing
+    // only (pattern, flags): the copy keeps the original's label and limit.
+    const source = pattern instanceof SafeRegExp ? pattern : null;
+    this.label = label ?? source?.label ?? "pattern";
+    this.maxInputLength =
+      maxInputLength ?? source?.maxInputLength ?? MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH;
   }
 
   override exec(input: string): RegExpExecArray | null {

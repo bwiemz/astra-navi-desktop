@@ -689,8 +689,13 @@ describe("compileSafeRegex input cap: quadratic patterns on 256K characters", ()
     const t0 = performance.now();
     expect(saved.test(longOutput)).toBe(true);
     expect(anchored.test(`${"a".repeat(60_000)}!`)).toBe(false);
+    // split() copies the pattern through its species constructor: the copy keeps the limit.
+    expect(longOutput.split(saved)).toHaveLength(2);
     expect(performance.now() - t0).toBeLessThan(ciBudget(50));
     expect(() => saved.test("1".repeat(MAX_SAFE_REGEX_INPUT_LENGTH + 1))).toThrow(
+      /Refused to match linear/,
+    );
+    expect(() => "1".repeat(MAX_SAFE_REGEX_INPUT_LENGTH + 1).split(saved)).toThrow(
       /Refused to match linear/,
     );
   });
@@ -717,17 +722,29 @@ describe("compileSafeRegex input cap: quadratic patterns on 256K characters", ()
     });
     const spec = await rec.stopRecording();
     await rec.save(spec);
+    let runs = 0;
+    let repairs = 0;
     const runner = new WorkflowRunner({
       dataDir,
       workspaceDir: wsDir,
       recorder: rec,
-      stepExecutor: async () => ({ ok: true, output: `${" ".repeat(BIG)}x` }),
+      stepExecutor: async () => {
+        runs += 1;
+        return { ok: true, output: `${" ".repeat(BIG)}x` };
+      },
+      repairModel: async () => {
+        repairs += 1;
+        return { expectedOutputPattern: "x" };
+      },
     });
 
     const t0 = performance.now();
     const res = await runner.execute(spec.id, {});
     expect(res.ok).toBe(false);
     expect(res.reason).toMatch(/Refused to match step "s1" expectedOutputPattern/);
+    // The step had already run: it is not repaired and run a second time.
+    expect(runs).toBe(1);
+    expect(repairs).toBe(0);
     await expect(runner.execute(spec.id, { amount: "1".repeat(BIG) })).rejects.toThrow(
       /Refused to match parameter "amount"/,
     );

@@ -632,6 +632,42 @@ describe("review: the agent queue can stop work", () => {
     expect(existsSync(late)).toBe(false);
   });
 
+  it("frees the slots of stopped jobs whose approval question nobody answered", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const cards: StepCard[] = [];
+    // A card nobody answers, from a UI that does not look at the abort signal either.
+    const { daemon, rpc } = await startDaemon(dataDir, workspaceDir, {
+      onAskUserStep: (card) => {
+        cards.push(card);
+        return new Promise<boolean>(() => undefined);
+      },
+    });
+    const recorder = must(daemon.getWorkflowRecorder(), "recorder");
+    const queue = must(daemon.getAgentQueue(), "agentQueue");
+    const wf = await saveWorkflow(recorder, "Needs A Yes", [
+      {
+        id: "write",
+        tier: "os_api",
+        tool: "run_command",
+        args: { command: `printf x > ${JSON.stringify(join(workspaceDir, "x.txt"))}` },
+      },
+    ]);
+    const held = Array.from({ length: queue.maxConcurrency }, (_, i) => `job-held-${i}`);
+    for (const id of held) {
+      await rpc("queue.enqueue")({ id, title: id, workflowId: wf.id }, RPC_CTX);
+    }
+    await vi.waitFor(() => expect(cards).toHaveLength(held.length));
+    await rpc("queue.cancel")({ id: must(held[0], "id") }, RPC_CTX);
+    await rpc("queue.pause")({ id: must(held[1], "id") }, RPC_CTX);
+    for (const id of held.slice(2)) await rpc("queue.cancel")({ id }, RPC_CTX);
+
+    await queue.enqueue({ id: "job-after", title: "after", run: async () => "ran" });
+    await vi.waitFor(async () =>
+      expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
+    );
+    expect(existsSync(join(workspaceDir, "x.txt"))).toBe(false);
+  });
+
   it("never runs more than maxConcurrency at once, nor one job twice, across pause and resume", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
     const { daemon } = await startDaemon(dataDir, workspaceDir);
