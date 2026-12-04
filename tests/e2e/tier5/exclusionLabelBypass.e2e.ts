@@ -828,4 +828,227 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(await engine.sideQuestion("Summarize", "https://safe.com\tnotes")).toBe("cloud-ok");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("blocks GAP-5 (WHATWG whitespace, wrapper labels, and nested hex-encoded file: URIs) across ExclusionPolicy, DataRoutingPolicy, MemoryStore.save, LocalEngine.sideQuestion, LocalApiServer, and McpServer while preserving file:///tmp/pub/readme.md", async () => {
+    const sb = await makeSandbox("t5-gap5-file-uri");
+
+    const apiMod = await probeContractTarget<{
+      LocalApiServer?: new (opts: Record<string, unknown>) => LocalApiServerLike;
+    }>(CONTRACT_TARGETS.localApiServer);
+    const mcpMod = await probeContractTarget<{
+      createMcpServer?: (opts: Record<string, unknown>) => Promise<McpServerLike>;
+    }>(CONTRACT_TARGETS.mcpServer);
+    const exclMod = await probeContractTarget<{
+      ExclusionPolicy?: new (opts: Record<string, unknown>) => {
+        isExcluded(target: { url?: string; path?: string }): boolean;
+        isMemoryExcluded(mem: { text?: string; sourceExcerpt?: string; tags?: readonly string[] }): boolean;
+      };
+    }>(CONTRACT_TARGETS.exclusionPolicy);
+    const drpMod = await probeContractTarget<{
+      DataRoutingPolicy?: new (opts?: Record<string, unknown>) => {
+        evaluate(input: Record<string, unknown>): { allowed: boolean; matchedRuleId?: string };
+        evaluateAsync(input: Record<string, unknown>): Promise<{ allowed: boolean; matchedRuleId?: string }>;
+      };
+    }>(CONTRACT_TARGETS.dataRoutingPolicy);
+    const memMod = await probeTargetModule<{
+      MemoryStore?: new (
+        file: string,
+        store?: unknown,
+        opts?: Record<string, unknown>,
+      ) => {
+        load(): Promise<void>;
+        save(input: Record<string, unknown>): Promise<{ memory: { id: string } }>;
+      };
+    }>("src/core/memory.ts", "MemoryStore", ["MemoryStore"]);
+    const engineMod = await probeTargetModule<{
+      LocalEngine?: new (opts: Record<string, unknown>) => {
+        sideQuestion(instructions: string, text: string): Promise<string | null>;
+      };
+    }>("src/core/engine.ts", "LocalEngine", ["LocalEngine"]);
+
+    if (
+      typeof apiMod.LocalApiServer !== "function" ||
+      typeof mcpMod.createMcpServer !== "function" ||
+      typeof exclMod.ExclusionPolicy !== "function" ||
+      typeof drpMod.DataRoutingPolicy !== "function" ||
+      typeof memMod.MemoryStore !== "function" ||
+      typeof engineMod.LocalEngine !== "function"
+    ) {
+      throw new Error("Missing required module exports.");
+    }
+
+    const exclusionPolicy = new exclMod.ExclusionPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+      paths: ["~/finance/**"],
+    });
+    const drp = new drpMod.DataRoutingPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+    });
+
+    const homeNoSlash = sb.homeDir.replace(/^\/+/, "");
+    const gap5Vectors = [
+      `f\tile://${sb.homeDir}/.ssh/id_rsa`,
+      `f\rile://${sb.homeDir}/.ssh/id_rsa`,
+      `f\nile://${sb.homeDir}/.ssh/id_rsa`,
+      `file://${sb.homeDir}/fi\tnance/q4.csv`,
+      `target:file://${sb.homeDir}/.ssh/id_rsa`,
+      `a:b:file://${sb.homeDir}/.ssh/id_rsa`,
+      `file%3a///${homeNoSlash}/.ssh/id_rsa`,
+      `file%253a///${homeNoSlash}/.ssh/id_rsa`,
+      `file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      `file:/%2f%2f${homeNoSlash}/.ssh/id_rsa`,
+    ];
+
+    // 1. Direct ExclusionPolicy & DataRoutingPolicy
+    for (const v of gap5Vectors) {
+      expect(exclusionPolicy.isExcluded({ url: v }), `exclUrl:${JSON.stringify(v)}`).toBe(true);
+      expect(exclusionPolicy.isExcluded({ path: v }), `exclPath:${JSON.stringify(v)}`).toBe(true);
+      expect(
+        exclusionPolicy.isMemoryExcluded({ text: `Check ${v}` }),
+        `exclMem:${JSON.stringify(v)}`,
+      ).toBe(true);
+      expect(
+        drp.evaluate({ urls: [v], targetLocality: "remote-internet" }).allowed,
+        `drpSync:${JSON.stringify(v)}`,
+      ).toBe(false);
+      expect(
+        (await drp.evaluateAsync({ urls: [v], targetLocality: "remote-internet" })).allowed,
+        `drpAsync:${JSON.stringify(v)}`,
+      ).toBe(false);
+    }
+
+    // Benign controls
+    expect(exclusionPolicy.isExcluded({ url: "file:///tmp/pub/readme.md" })).toBe(false);
+    expect(exclusionPolicy.isMemoryExcluded({ text: "See\nfile:///tmp/pub/readme.md" })).toBe(false);
+    expect(
+      (await drp.evaluateAsync({ urls: ["file:///tmp/pub/readme.md"], targetLocality: "remote-internet" }))
+        .allowed,
+    ).toBe(true);
+
+    // 2. MemoryStore.save rejects GAP-5 vectors
+    const store = await openTestStore(sb);
+    sb.onDispose(async () => {
+      store.close();
+    });
+    const policiedMem = new memMod.MemoryStore(join(sb.dataDir, "gap5-policied.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMem.load();
+    for (const v of gap5Vectors) {
+      await expect(
+        policiedMem.save({ kind: "fact", text: `Save ${v}`, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    // 3. LocalEngine.sideQuestion blocks all GAP-5 vectors while allowing benign file:///tmp/pub/readme.md
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const engine = new engineMod.LocalEngine({
+      modelsDir: join(sb.dataDir, "models"),
+      dataRoutingPolicy: drp,
+      exclusionPolicy,
+      inference: {
+        provider: "openai-compatible",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-t5-gap5",
+      },
+      home: sb.homeDir,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy,
+    });
+    for (const v of [...gap5Vectors, `See!\nf\tile://${sb.homeDir}/.ssh/id_rsa`]) {
+      await expect(engine.sideQuestion("Summarize", `Check ${v}`)).rejects.toMatchObject({
+        name: "DataRoutingPolicyViolationError",
+      });
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+    expect(await engine.sideQuestion("Summarize", "See\nfile:///tmp/pub/readme.md")).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+
+    // 4. LocalApiServer & McpServer retroactively filter seeded GAP-5 records
+    const rawMemory = await openTestMemory(sb);
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_E2E_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    for (const [idx, v] of gap5Vectors.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `GAP5_E2E_BYPASS_${idx}`,
+        tags: [v],
+        sourceExcerpt: v,
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const apiToken = "t5-gap5-api-token";
+    const api = new apiMod.LocalApiServer({
+      host: "127.0.0.1",
+      port: 0,
+      bearerToken: apiToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    await api.start();
+    sb.onDispose(() => api.stop());
+
+    const apiRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: "GAP5_E2E_", limit: 50 },
+    });
+    expect(apiRes.status).toBe(200);
+    const apiText = JSON.stringify(apiRes.json());
+    expect(apiText).toContain("GAP5_E2E_SAFE");
+    expect(apiText).not.toContain("GAP5_E2E_BYPASS_");
+
+    const dosStart = performance.now();
+    const dosRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: `file://${"a\tb".repeat(1000)}`, limit: 10 },
+    });
+    expect(dosRes.status).toBe(200);
+    expect(performance.now() - dosStart).toBeLessThan(250);
+
+    const mcpToken = "t5-gap5-mcp-token";
+    const mcp = await mcpMod.createMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      transport: "http",
+      bearerToken: mcpToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    sb.onDispose(async () => {
+      if (typeof mcp.close === "function") await mcp.close();
+      else if (typeof mcp.stop === "function") await mcp.stop();
+    });
+
+    const mcpRes = await requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
+      method: "POST",
+      bearerToken: mcpToken,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "GAP5_E2E_" } },
+      },
+    });
+    const mcpText = JSON.stringify(mcpRes.json());
+    expect(mcpText).toContain("GAP5_E2E_SAFE");
+    expect(mcpText).not.toContain("GAP5_E2E_BYPASS_");
+  });
 });

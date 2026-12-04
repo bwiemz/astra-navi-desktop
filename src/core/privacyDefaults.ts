@@ -280,6 +280,9 @@ export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
     }
     const lowerLabel = step.label.toLowerCase();
     if (lowerLabel === "file") {
+      if (step.slashCount >= 1 && !step.allLiteralBackslash) {
+        return `file:${"/".repeat(step.slashCount)}${raw.slice(step.end)}`;
+      }
       return pos === 0 && raw.slice(0, 5).toLowerCase() === "file:"
         ? raw
         : `file:${raw.slice(step.colonEnd)}`;
@@ -303,6 +306,28 @@ export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
     return raw;
   }
   return raw;
+}
+
+const FILE_URI_CANDIDATE_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+export function normalizeFileUriCandidate(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const noWhatwgWs = trimmed.replace(/[\t\r\n]+/g, "");
+  if (!noWhatwgWs) return null;
+  const normalized = normalizeLeadingEncodedUrlPrefix(noWhatwgWs);
+  if (FILE_URI_CANDIDATE_PREFIX_RE.test(normalized)) {
+    return normalized;
+  }
+  if (/^file:/i.test(normalized)) {
+    const decodedRest = safePercentDecodeLocal(normalized.slice(5), 16);
+    const recombined = `file:${decodedRest}`;
+    if (FILE_URI_CANDIDATE_PREFIX_RE.test(recombined)) {
+      return recombined;
+    }
+  }
+  return null;
 }
 
 function parseHostnameCandidate(candidate: string): string | null {

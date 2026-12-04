@@ -1064,4 +1064,86 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       ).toBe(true);
     }
   });
+
+  it("Tier-5 GAP-5: blocks WHATWG whitespace, wrapper labels, and nested hex-encoded file: URIs in DataRoutingPolicy while preserving benign file:///tmp/pub/readme.md and O(n) bounds", async () => {
+    const home = "/home/alice";
+    const homeNoLeadingSlash = home.slice(1);
+    const policy = new DataRoutingPolicy({ home, workspace: "/home/alice/work" });
+
+    const gap5Vectors = [
+      `f\tile://${home}/.ssh/id_rsa`,
+      `f\rile://${home}/.ssh/id_rsa`,
+      `f\nile://${home}/.ssh/id_rsa`,
+      `file://${home}/fi\tnance/q4.csv`,
+      `target:file://${home}/.ssh/id_rsa`,
+      `a:b:file://${home}/.ssh/id_rsa`,
+      `file%3a///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file%253a///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:/%2f%2f${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:~/fi\tnance/q4.csv`,
+    ];
+
+    for (const u of gap5Vectors) {
+      expect(
+        policy.evaluate({ urls: [u], targetLocality: "remote-internet" }).allowed,
+        `syncUrl:${JSON.stringify(u)}`,
+      ).toBe(false);
+      expect(
+        (await policy.evaluateAsync({ urls: [u], targetLocality: "remote-internet" })).allowed,
+        `asyncUrl:${JSON.stringify(u)}`,
+      ).toBe(false);
+      expect(
+        policy.evaluate({ paths: [u], targetLocality: "remote-internet" }).allowed,
+        `syncPath:${JSON.stringify(u)}`,
+      ).toBe(false);
+      expect(
+        (await policy.evaluateAsync({ paths: [u], targetLocality: "remote-internet" })).allowed,
+        `asyncPath:${JSON.stringify(u)}`,
+      ).toBe(false);
+
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Check ${u}`, buckets);
+      expect(buckets.paths.size, `sigPaths:${JSON.stringify(u)}`).toBeGreaterThan(0);
+      expect(
+        (
+          await policy.evaluateAsync({
+            urls: [...buckets.urls],
+            paths: [...buckets.paths],
+            targetLocality: "remote-internet",
+          })
+        ).allowed,
+        `sigEval:${JSON.stringify(u)}`,
+      ).toBe(false);
+    }
+
+    for (const benign of [
+      "file:///tmp/pub/readme.md",
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+    ]) {
+      expect(
+        policy.evaluate({ urls: [benign], targetLocality: "remote-internet" }).allowed,
+        `benignUrl:${benign}`,
+      ).toBe(true);
+      expect(
+        (await policy.evaluateAsync({ urls: [benign], targetLocality: "remote-internet" })).allowed,
+        `benignAsyncUrl:${benign}`,
+      ).toBe(true);
+    }
+
+    const t0 = performance.now();
+    for (const payload of [":/a".repeat(1000), `file://${"a\tb".repeat(1000)}`]) {
+      expect(policy.evaluate({ urls: [payload], targetLocality: "remote-internet" }).allowed).toBe(true);
+    }
+    expect(performance.now() - t0).toBeLessThan(100);
+  });
 });

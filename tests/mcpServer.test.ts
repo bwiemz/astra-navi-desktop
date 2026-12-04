@@ -1370,4 +1370,108 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(epOut).not.toContain("T5_MCP_EP_NOTE");
     expect(epOut).not.toContain("T5_MCP_EP_RAW");
   });
+
+  it("Tier-5 GAP-5: filters WHATWG-whitespace, labeled, and nested hex-encoded file: URIs in memory_search and episodic_search", async () => {
+    const dir = await makeTempDir("astra-mcp-gap5-");
+    const home = join(dir, "home");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_TAB_SCHEME",
+      tags: [`f\tile://${home}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_TAB_FINANCE",
+      tags: [`file://${home}/fi\tnance/q4.csv`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_LABEL target:file://${home}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_HEX file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-tab",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_MCP_EP_TAB f\tile://${home}/.ssh/id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-ok",
+      activeApp: "editor",
+      mode: "active",
+      summary: "GAP5_MCP_EP_SAFE See\nfile:///tmp/pub/readme.md",
+    });
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: name,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      return JSON.stringify(await res.json());
+    };
+
+    const memOut = await callTool("memory_search", { query: "GAP5_MCP_" });
+    expect(memOut).toContain("GAP5_MCP_SAFE");
+    expect(memOut).not.toContain("GAP5_MCP_TAB_SCHEME");
+    expect(memOut).not.toContain("GAP5_MCP_TAB_FINANCE");
+    expect(memOut).not.toContain("GAP5_MCP_LABEL");
+    expect(memOut).not.toContain("GAP5_MCP_HEX");
+
+    const epOut = await callTool("episodic_search", { query: "GAP5_MCP_" });
+    expect(epOut).toContain("GAP5_MCP_EP_SAFE");
+    expect(epOut).not.toContain("GAP5_MCP_EP_TAB");
+  });
 });

@@ -20,6 +20,7 @@ import {
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
   isPrivateWindowTitle,
+  normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
@@ -203,13 +204,20 @@ const FILE_URI_PREFIX_RE =
 
 function decodeFileUrlInput(raw: string): string {
   const trimmed = raw.trim();
-  const uriDecoded = decodeFileUriInput(trimmed);
+  const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+  const base = normalizedFileUri ?? trimmed;
+  const uriDecoded = decodeFileUriInput(base);
   let decoded = safePercentDecode(uriDecoded);
   const reDecoded = decodeFileUriInput(decoded);
   if (reDecoded !== decoded) {
     decoded = safePercentDecode(reDecoded);
   }
-  if (uriDecoded !== trimmed || reDecoded !== decoded || FILE_URI_PREFIX_RE.test(decoded)) {
+  if (
+    normalizedFileUri !== null ||
+    uriDecoded !== base ||
+    reDecoded !== decoded ||
+    FILE_URI_PREFIX_RE.test(decoded)
+  ) {
     const slashNorm = decoded.replace(/\\/g, "/");
     if (/^\/+~(?:\/|$)/.test(slashNorm)) {
       decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
@@ -701,6 +709,9 @@ const PROTOCOL_RELATIVE_URL_RE =
 export function extractUrlCandidateFromRef(raw: string): string | null {
   const t = raw.trim();
   if (!t) return null;
+  if (normalizeFileUriCandidate(t) !== null) {
+    return null;
+  }
   const decoded = safePercentDecode(t).trim();
   if (FILE_URI_PREFIX_RE.test(t) || FILE_URI_PREFIX_RE.test(decoded)) {
     return null;
@@ -716,7 +727,11 @@ export function extractUrlCandidateFromRef(raw: string): string | null {
   }
   if (/[\t\r\n]/.test(t) && !/[ \f\v\u00a0]/.test(t)) {
     const collapsed = t.replace(/[\t\r\n]+/g, "");
-    if (collapsed && !FILE_URI_PREFIX_RE.test(collapsed)) {
+    if (
+      collapsed &&
+      !FILE_URI_PREFIX_RE.test(collapsed) &&
+      normalizeFileUriCandidate(collapsed) === null
+    ) {
       candidates.push(
         collapsed,
         normalizeLeadingEncodedUrlPrefix(collapsed),
@@ -725,7 +740,7 @@ export function extractUrlCandidateFromRef(raw: string): string | null {
     }
   }
   for (const cand of candidates) {
-    if (!cand || FILE_URI_PREFIX_RE.test(cand)) continue;
+    if (!cand || FILE_URI_PREFIX_RE.test(cand) || normalizeFileUriCandidate(cand) !== null) continue;
     if (/^https?:\/\//i.test(cand) || PROTOCOL_RELATIVE_URL_RE.test(cand)) {
       return cand;
     }
@@ -743,6 +758,9 @@ const WINDOWS_ENV_PATH_PREFIX_RE =
 function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
+  if (normalizeFileUriCandidate(t) !== null) {
+    return "path";
+  }
   const tStripped = t.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
   const prefixNorm = normalizeLeadingEncodedUrlPrefix(t);
   const prefixNormStripped = prefixNorm.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
@@ -751,6 +769,13 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
   const collapsed =
     /[\t\r\n]/.test(t) && !/[ \f\v\u00a0]/.test(t) ? t.replace(/[\t\r\n]+/g, "") : "";
   const collapsedPrefixNorm = collapsed ? normalizeLeadingEncodedUrlPrefix(collapsed) : "";
+  if (
+    (collapsed && normalizeFileUriCandidate(collapsed) !== null) ||
+    (collapsedPrefixNorm && normalizeFileUriCandidate(collapsedPrefixNorm) !== null) ||
+    normalizeFileUriCandidate(prefixNorm) !== null
+  ) {
+    return "path";
+  }
   if (
     /^https?:\/\//i.test(t) ||
     PROTOCOL_RELATIVE_URL_RE.test(t) ||
@@ -1003,9 +1028,46 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         const parts = chunk.split(/[\t\r\n]+/);
         const pieces: string[] = [];
         let cur = "";
-        for (const part of parts) {
+        const startsNewSchemeAt = (idx: number): boolean => {
+          const p = parts[idx] ?? "";
+          if (!p) return false;
+          // Never split mid-scheme when `cur` ends with a partial `file` / `http(s)` prefix
+          // (e.g. `f\tile://`, `fi\tle://`, `h\tttps://`).
+          if (
+            /(?:^|[^A-Za-z])(?:f|fi|fil)$/i.test(cur) &&
+            /^(?:ile|le|e)(?::|%(?:25)*3a)/i.test(p)
+          ) {
+            return false;
+          }
+          if (
+            /(?:^|[^A-Za-z])(?:h|ht|htt|http)$/i.test(cur) &&
+            /^(?:ttps?|tps?|ps?|s)(?::|%(?:25)*3a)/i.test(p)
+          ) {
+            return false;
+          }
+          if (/^(?:https?:\/\/|file:|\/\/|[A-Za-z0-9+._-]+:\/\/)/i.test(p)) {
+            return true;
+          }
+          // Bounded O(1) lookahead (max 8 parts / 48 chars) for split schemes across ASCII whitespace
+          // (e.g. `See\nf\tile:/...` or `See\nf\tile%25%33%61///...`).
+          let probe = p;
+          for (let j = idx + 1; j < parts.length && j < idx + 8 && probe.length < 48; j += 1) {
+            probe += parts[j] ?? "";
+            if (
+              /^(?:https?(?::|%(?:25)*3a)(?:\/|%2f)|file(?::|%(?:25)*3a)(?:\/|%2f|~|%7e|[A-Za-z]:))/i.test(
+                probe,
+              ) ||
+              normalizeFileUriCandidate(probe) !== null
+            ) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (let i = 0; i < parts.length; i += 1) {
+          const part = parts[i];
           if (!part) continue;
-          if (cur && /^(?:https?:\/\/|file:|\/\/|[A-Za-z0-9+._-]+:\/\/)/i.test(part)) {
+          if (cur && startsNewSchemeAt(i)) {
             pieces.push(cur);
             cur = part;
           } else {
@@ -1018,7 +1080,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           for (const sub of piece.split(/(?=(?:https?|file):\/\/)/i)) {
             if (!sub || seenCollapsed.has(sub)) continue;
             seenCollapsed.add(sub);
-            if (FILE_URI_PREFIX_RE.test(sub)) continue;
+            const normFile = normalizeFileUriCandidate(sub);
+            if (normFile) {
+              addPathVariant(normFile);
+              continue;
+            }
             const urlCand = extractUrlCandidateFromRef(sub);
             if (urlCand) {
               add(urlCand, true);
@@ -1036,11 +1102,20 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
               }
             }
             for (const subVar of subVariants) {
+              const normSubFile = normalizeFileUriCandidate(subVar);
+              if (normSubFile) {
+                addPathVariant(normSubFile);
+                continue;
+              }
               for (const { re, isUrl } of TEXT_REF_PATTERNS) {
-                if (!isUrl) continue;
                 for (const m of subVar.matchAll(re)) {
                   const ref = m[1];
-                  if (ref) add(ref, true);
+                  if (!ref) continue;
+                  if (isUrl) {
+                    add(ref, true);
+                  } else {
+                    addPathVariant(ref);
+                  }
                 }
               }
             }
@@ -1403,6 +1478,12 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       }
       if (lower.startsWith("uri:")) {
         const payload = tag.slice(4).trim();
+        const normUriFile = normalizeFileUriCandidate(payload);
+        if (normUriFile) {
+          addPathVariant(normUriFile);
+          extractRefsFromText(normUriFile);
+          continue;
+        }
         const isUrlPayload = isFileOrUrlToken(payload) === "url";
         if (isUrlPayload) {
           add(payload, true);
@@ -1415,11 +1496,21 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       }
       if (lower.startsWith("url:")) {
         const payload = tag.slice(4).trim();
-        add(payload, true);
-        extractRefsFromText(payload);
+        const normUrlFile = normalizeFileUriCandidate(payload);
+        if (normUrlFile) {
+          addPathVariant(normUrlFile);
+          extractRefsFromText(normUrlFile);
+        } else {
+          add(payload, true);
+          extractRefsFromText(payload);
+        }
         continue;
       }
-      if (isFileOrUrlToken(tag) === "url") {
+      const normBareTagFile = normalizeFileUriCandidate(tag);
+      if (normBareTagFile) {
+        addPathVariant(normBareTagFile);
+        extractRefsFromText(normBareTagFile);
+      } else if (isFileOrUrlToken(tag) === "url") {
         add(tag, true);
         extractRefsFromText(tag);
       } else if (!rawWasUrl) {
@@ -1442,43 +1533,53 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
   const rawExcerpt = memory.sourceExcerpt?.trim();
   if (rawExcerpt) {
-    const prefixNormExcerpt = normalizeEncodedUrlPrefixesInText(rawExcerpt);
-    const decodedExcerpt = safePercentDecode(rawExcerpt);
-    const decodedExcerptNonWs = safePercentDecodeNonWs(rawExcerpt);
-    const decodedExcerptNonWsNorm = normalizeEncodedUrlPrefixesInText(decodedExcerptNonWs);
-    const excerptVariants = [rawExcerpt];
-    if (prefixNormExcerpt !== rawExcerpt) excerptVariants.push(prefixNormExcerpt);
-    if (decodedExcerptNonWs !== rawExcerpt && decodedExcerptNonWs !== prefixNormExcerpt) {
-      excerptVariants.push(decodedExcerptNonWs);
-    }
-    if (
-      decodedExcerptNonWsNorm !== rawExcerpt &&
-      decodedExcerptNonWsNorm !== prefixNormExcerpt &&
-      decodedExcerptNonWsNorm !== decodedExcerptNonWs
-    ) {
-      excerptVariants.push(decodedExcerptNonWsNorm);
-    }
-    if (
-      decodedExcerpt !== rawExcerpt &&
-      decodedExcerpt !== decodedExcerptNonWs &&
-      decodedExcerpt !== prefixNormExcerpt
-    ) {
-      excerptVariants.push(decodedExcerpt);
-    }
-    const rawExcerptWasUrl = isFileOrUrlToken(rawExcerpt) === "url";
-    for (const excerpt of excerptVariants) {
-      if (isFileOrUrlToken(excerpt) === "url") {
-        add(excerpt, true);
-        extractRefsFromText(excerpt);
-      } else if (!rawExcerptWasUrl) {
-        if (
-          FILE_URI_PREFIX_RE.test(excerpt) ||
-          WINDOWS_ENV_PATH_PREFIX_RE.test(excerpt) ||
-          /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
-        ) {
-          addPathVariant(excerpt);
+    const directNormFile = normalizeFileUriCandidate(rawExcerpt);
+    if (directNormFile) {
+      addPathVariant(directNormFile);
+      extractRefsFromText(directNormFile);
+    } else {
+      const prefixNormExcerpt = normalizeEncodedUrlPrefixesInText(rawExcerpt);
+      const decodedExcerpt = safePercentDecode(rawExcerpt);
+      const decodedExcerptNonWs = safePercentDecodeNonWs(rawExcerpt);
+      const decodedExcerptNonWsNorm = normalizeEncodedUrlPrefixesInText(decodedExcerptNonWs);
+      const excerptVariants = [rawExcerpt];
+      if (prefixNormExcerpt !== rawExcerpt) excerptVariants.push(prefixNormExcerpt);
+      if (decodedExcerptNonWs !== rawExcerpt && decodedExcerptNonWs !== prefixNormExcerpt) {
+        excerptVariants.push(decodedExcerptNonWs);
+      }
+      if (
+        decodedExcerptNonWsNorm !== rawExcerpt &&
+        decodedExcerptNonWsNorm !== prefixNormExcerpt &&
+        decodedExcerptNonWsNorm !== decodedExcerptNonWs
+      ) {
+        excerptVariants.push(decodedExcerptNonWsNorm);
+      }
+      if (
+        decodedExcerpt !== rawExcerpt &&
+        decodedExcerpt !== decodedExcerptNonWs &&
+        decodedExcerpt !== prefixNormExcerpt
+      ) {
+        excerptVariants.push(decodedExcerpt);
+      }
+      const rawExcerptWasUrl = isFileOrUrlToken(rawExcerpt) === "url";
+      for (const excerpt of excerptVariants) {
+        const normExcerptFile = normalizeFileUriCandidate(excerpt);
+        if (normExcerptFile) {
+          addPathVariant(normExcerptFile);
+          extractRefsFromText(normExcerptFile);
+        } else if (isFileOrUrlToken(excerpt) === "url") {
+          add(excerpt, true);
+          extractRefsFromText(excerpt);
+        } else if (!rawExcerptWasUrl) {
+          if (
+            FILE_URI_PREFIX_RE.test(excerpt) ||
+            WINDOWS_ENV_PATH_PREFIX_RE.test(excerpt) ||
+            /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(excerpt)
+          ) {
+            addPathVariant(excerpt);
+          }
+          extractRefsFromText(excerpt);
         }
-        extractRefsFromText(excerpt);
       }
     }
   }
@@ -1738,6 +1839,10 @@ export class ExclusionPolicy {
   private matchesUrl(rawUrl: string): boolean {
     const trimmed = rawUrl.trim();
     if (!trimmed) return false;
+    const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+    if (normalizedFileUri !== null) {
+      return this.matchesPath(normalizedFileUri);
+    }
     const decodedTrimmed = safePercentDecode(trimmed);
     if (FILE_URI_PREFIX_RE.test(trimmed) || FILE_URI_PREFIX_RE.test(decodedTrimmed)) {
       return this.matchesPath(trimmed);
@@ -2423,10 +2528,16 @@ export function collectPrivacySignalsFromValue(
           )
         ) {
           buckets.paths.add(val);
+          const normFileUri = normalizeFileUriCandidate(val);
+          if (normFileUri && normFileUri !== val) {
+            buckets.paths.add(normFileUri);
+          }
           const urlCand = extractUrlCandidateFromRef(val);
           if (urlCand) buckets.urls.add(urlCand);
         } else if (/^(url|href|link|origin|site|domain|uri)$/.test(lowerKey)) {
-          if (/^file:/i.test(val)) buckets.paths.add(val);
+          const normFileUri = normalizeFileUriCandidate(val);
+          if (normFileUri !== null) buckets.paths.add(normFileUri);
+          else if (/^file:/i.test(val)) buckets.paths.add(val);
           else buckets.urls.add(val);
         } else if (/^(app|appname|application|program|process|binary|exe|executable)$/.test(lowerKey)) {
           buckets.apps.add(val);

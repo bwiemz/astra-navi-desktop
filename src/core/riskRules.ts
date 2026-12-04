@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
+import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 
@@ -113,7 +114,8 @@ const FILE_URI_PREFIX_RE =
 
 export function decodeFileUriInput(raw: string): string {
   const trimmed = raw.trim();
-  let candidate = trimmed;
+  const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+  let candidate = normalizedFileUri ?? trimmed;
   if (!FILE_URI_PREFIX_RE.test(candidate)) {
     if (!/^file%3a/i.test(candidate)) return raw;
     candidate = safePercentDecode(candidate);

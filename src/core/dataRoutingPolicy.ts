@@ -9,6 +9,7 @@ import {
   CANONICAL_PRIVATE_APPS,
   isBankingUrl,
   isPrivateWindowTitle,
+  normalizeFileUriCandidate,
 } from "./privacyDefaults.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import {
@@ -182,8 +183,10 @@ function decodeAndNormalizePathInput(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const trimmed = rawPath.trim();
-  const uriDecoded = decodeFileUriInput(trimmed);
-  let val = uriDecoded !== trimmed ? uriDecoded : safePercentDecode(trimmed);
+  const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+  const effectiveInput = normalizedFileUri ?? trimmed;
+  const uriDecoded = decodeFileUriInput(effectiveInput);
+  let val = uriDecoded !== effectiveInput ? uriDecoded : safePercentDecode(effectiveInput);
   const reDecoded = decodeFileUriInput(val);
   if (reDecoded !== val) {
     val = reDecoded;
@@ -812,6 +815,10 @@ export class DataRoutingPolicy {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const normFileUri = normalizeFileUriCandidate(trimmed);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      }
       const urlCand = extractUrlCandidateFromRef(trimmed);
       if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
@@ -821,7 +828,10 @@ export class DataRoutingPolicy {
     for (const u of input.urls ?? []) {
       const trimmedUrl = u.trim();
       if (!trimmedUrl) continue;
-      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+      const normFileUri = normalizeFileUriCandidate(trimmedUrl);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      } else if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
         expandedInputs.add(trimmedUrl);
       }
     }
@@ -866,6 +876,10 @@ export class DataRoutingPolicy {
       const trimmed = p.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const normFileUri = normalizeFileUriCandidate(trimmed);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      }
       const urlCand = extractUrlCandidateFromRef(trimmed);
       if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
@@ -875,7 +889,10 @@ export class DataRoutingPolicy {
     for (const u of input.urls ?? []) {
       const trimmedUrl = u.trim();
       if (!trimmedUrl) continue;
-      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+      const normFileUri = normalizeFileUriCandidate(trimmedUrl);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      } else if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
         expandedInputs.add(trimmedUrl);
       }
     }

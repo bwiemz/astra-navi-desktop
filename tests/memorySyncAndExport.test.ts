@@ -1409,4 +1409,136 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     storeA.close();
     storeB.close();
   });
+
+  it("Tier-5 GAP-5: MemorySyncBridge pushLocalChanges & applyRemoteChanges block WHATWG-whitespace, labeled, and nested hex-encoded file: URIs while allowing benign file:///tmp/pub/readme.md", async () => {
+    const dirA = await makeTempDir("astra-sync-gap5-a-");
+    const dirB = await makeTempDir("astra-sync-gap5-b-");
+    const homeNoSlash = dirA.replace(/^\/+/, "");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA, paths: ["~/finance/**"] });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const storeB = new HerStore(join(dirB, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    const memB = new MemoryStore(join(dirB, "memory.json"), storeB, { exclusionPolicy: excl });
+    await memA.load();
+    await memB.load();
+
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    const benignSaved = await rawMemA.save({
+      kind: "fact",
+      text: "See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 tab scheme",
+      tags: [`f\tile://${dirA}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 tab finance",
+      tags: [`file://${dirA}/fi\tnance/q4.csv`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 labeled target:file://${dirA}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 hex file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: `Save f\tile://${dirA}/.ssh/id_rsa`,
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const kpA = generatePeerKeypair("node-gap5-a");
+    const kpB = generatePeerKeypair("node-gap5-b");
+    const shared = new Uint8Array(32).fill(0x56);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-gap5-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-gap5-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-gap5-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-gap5-a": kpA.publicKeyPem },
+    });
+
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: dirB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: excl,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(4);
+
+    const now = Date.now();
+    engineA.put(
+      "remote-gap5-tab",
+      "memory",
+      { id: "remote-gap5-tab", kind: "fact", text: `Read f\tile://${dirB}/.ssh/id_rsa` },
+      now + 1,
+    );
+    engineA.put(
+      "remote-gap5-label",
+      "memory",
+      { id: "remote-gap5-label", kind: "fact", text: `Read target:file://${dirB}/.ssh/id_rsa` },
+      now + 2,
+    );
+    engineA.put(
+      "remote-gap5-hex",
+      "memory",
+      {
+        id: "remote-gap5-hex",
+        kind: "fact",
+        text: `Read file%25%33%61///${dirB.replace(/^\/+/, "")}/.ssh/id_rsa`,
+      },
+      now + 3,
+    );
+    engineA.put(
+      "remote-gap5-safe",
+      "memory",
+      { id: "remote-gap5-safe", kind: "fact", text: "See\nfile:///tmp/pub/readme.md" },
+      now + 4,
+    );
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(2);
+    expect(applied.rejected).toBe(3);
+    expect(memB.get(benignSaved.memory.id)).toBeDefined();
+    expect(memB.get("remote-gap5-safe")).toBeDefined();
+    expect(memB.get("remote-gap5-tab")).toBeUndefined();
+    expect(memB.get("remote-gap5-label")).toBeUndefined();
+    expect(memB.get("remote-gap5-hex")).toBeUndefined();
+
+    storeA.close();
+    storeB.close();
+  });
 });

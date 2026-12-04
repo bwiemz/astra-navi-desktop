@@ -1356,4 +1356,115 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
     expect(performance.now() - redosStart).toBeLessThan(250);
   });
+
+  it("Tier-5 GAP-5: blocks WHATWG whitespace (\\t/\\r/\\n), wrapper labels, and nested hex-encoded file: URIs while preserving file:///tmp/pub/readme.md, benign POSIX paths, and O(n) runtime", async () => {
+    const root = await makeTempDir("astra-excl-gap5-");
+    const home = join(root, "home");
+    await mkdir(join(home, ".ssh"), { recursive: true });
+    await mkdir(join(home, "finance"), { recursive: true });
+
+    const policy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+    const mem = new MemoryStore(join(root, "mem.json"), undefined, { exclusionPolicy: policy });
+    await mem.load();
+
+    const homeNoLeadingSlash = home.replace(/^\/+/, "");
+    const gap5Vectors = [
+      `f\tile://${home}/.ssh/id_rsa`,
+      `f\rile://${home}/.ssh/id_rsa`,
+      `f\nile://${home}/.ssh/id_rsa`,
+      `f\r\nile://${home}/.ssh/id_rsa`,
+      `file://${home}/fi\tnance/q4.csv`,
+      `file://${home}/fi\nnance/q4.csv`,
+      `target:file://${home}/.ssh/id_rsa`,
+      `a:b:file://${home}/.ssh/id_rsa`,
+      `target:file://${home}/fi\tnance/q4.csv`,
+      `file%3a///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file%253a///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `target:file%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:/%2f%2f${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `f\tile%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:~/fi\tnance/q4.csv`,
+    ];
+
+    for (const v of gap5Vectors) {
+      expect(policy.isExcluded({ url: v }), `isExcluded(url):${JSON.stringify(v)}`).toBe(true);
+      expect(policy.isExcluded({ path: v }), `isExcluded(path):${JSON.stringify(v)}`).toBe(true);
+      expect(policy.isMemoryExcluded({ text: `Check ${v}` }), `memText:${JSON.stringify(v)}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceExcerpt: v }), `memExcerpt:${JSON.stringify(v)}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceUri: v }), `memUri:${JSON.stringify(v)}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [v] }), `memTag:${JSON.stringify(v)}`).toBe(true);
+
+      const strBuckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(v, strBuckets);
+      expect(strBuckets.paths.size, `strPaths:${JSON.stringify(v)}`).toBeGreaterThan(0);
+      expect(strBuckets.urls.size, `strUrls:${JSON.stringify(v)}`).toBe(0);
+
+      const objBuckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue({ url: v }, objBuckets);
+      expect(objBuckets.paths.size, `objPaths:${JSON.stringify(v)}`).toBeGreaterThan(0);
+      expect(objBuckets.urls.size, `objUrls:${JSON.stringify(v)}`).toBe(0);
+
+      await expect(
+        mem.save({ kind: "fact", text: `Save ${v}`, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    for (const prose of [
+      `See!\nf\tile://${home}/.ssh/id_rsa`,
+      `See\nf\tile://${home}/.ssh/id_rsa`,
+      `See\nf\tile:/${home}/.ssh/id_rsa`,
+      `See\nf\tile%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+    ]) {
+      expect(policy.isMemoryExcluded({ text: prose }), `prose:${JSON.stringify(prose)}`).toBe(true);
+      await expect(
+        mem.save({ kind: "fact", text: prose, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    // Critical preservation invariants
+    expect(policy.isExcluded({ url: "file:///tmp/pub/readme.md" })).toBe(false);
+    expect(policy.isExcluded({ path: "file:///tmp/pub/readme.md" })).toBe(false);
+    expect(
+      extractMemoryPathRefs({ sourceExcerpt: "file:///tmp/pub/readme.md" }).some(
+        (r) => r.ref === "file://tmp/pub/readme.md",
+      ),
+    ).toBe(false);
+    for (const benign of [
+      "file:///tmp/pub/readme.md",
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+      "Visit https://example.com\nand read docs",
+      "https://safe.com\tnotes",
+      "See\nfile:///tmp/pub/readme.md",
+    ]) {
+      expect(policy.isMemoryExcluded({ text: benign }), `benign:${JSON.stringify(benign)}`).toBe(false);
+    }
+
+    // O(n) performance guard on dense file:// + tab payloads
+    const t0 = performance.now();
+    for (const payload of [":/a".repeat(1000), `file://${"a\tb".repeat(1000)}`]) {
+      expect(policy.isExcluded({ url: payload })).toBe(false);
+      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
+    }
+    expect(performance.now() - t0).toBeLessThan(100);
+  });
 });

@@ -2356,4 +2356,70 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     expect(await engine.sideQuestion("Summarize", "https://safe.com\tnotes")).toBe("cloud-ok");
     expect(cloudFetchCount).toBe(2);
   });
+
+  it("Tier-5 GAP-5: LocalEngine.sideQuestion blocks WHATWG-whitespace, labeled, and nested hex-encoded file: URIs off-machine while allowing benign file:///tmp/pub/readme.md prose", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(dir, "ws");
+    await mkdir(home, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, paths: ["~/finance/**"] });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    let cloudFetchCount = 0;
+    const cloudFetchSpy = async (): Promise<Response> => {
+      cloudFetchCount += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-gap5",
+      },
+      dataRoutingPolicy,
+      exclusionPolicy,
+      home,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const homeNoSlash = home.replace(/^\/+/, "");
+    for (const blockedPrompt of [
+      `Check f\tile://${home}/.ssh/id_rsa`,
+      `Check f\rile://${home}/.ssh/id_rsa`,
+      `Check f\nile://${home}/.ssh/id_rsa`,
+      `See!\nf\tile://${home}/.ssh/id_rsa`,
+      `Check file://${home}/fi\tnance/q4.csv`,
+      `Check target:file://${home}/.ssh/id_rsa`,
+      `Check a:b:file://${home}/.ssh/id_rsa`,
+      `Check file%3a///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file%253a///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:/%2f%2f${homeNoSlash}/.ssh/id_rsa`,
+    ]) {
+      await expect(engine.sideQuestion("Summarize", blockedPrompt)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    expect(cloudFetchCount).toBe(0);
+
+    expect(await engine.sideQuestion("Summarize", "See\nfile:///tmp/pub/readme.md")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
+      "cloud-ok",
+    );
+    expect(cloudFetchCount).toBe(2);
+  });
 });

@@ -267,6 +267,10 @@ export class LocalApiServer {
     }
   }
 
+  private getExclusionPolicy(): ExclusionPolicy | undefined {
+    return this.options.exclusionPolicy ?? this.memory?.getExclusionPolicy?.() ?? undefined;
+  }
+
   private isMemoryAllowed(
     m: Memory,
     ctx: PolicyContext = this.resolvePolicyContext(),
@@ -274,7 +278,7 @@ export class LocalApiServer {
   ): boolean {
     if (!isActiveMemory(m) || isUntrustedOrLocalOnlyMemory(m)) return false;
     if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
-    if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
+    if (this.getExclusionPolicy()?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
       if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) {
         return false;
@@ -352,7 +356,8 @@ export class LocalApiServer {
         return false;
       }
     }
-    if (this.options.exclusionPolicy) {
+    const exclusionPolicy = this.getExclusionPolicy();
+    if (exclusionPolicy) {
       const urlCand = extractUrlCandidateFromRef(rawRef) ?? extractUrlCandidateFromRef(decodedPct);
       if (
         (isUrlField ||
@@ -360,18 +365,18 @@ export class LocalApiServer {
           /^[a-z][a-z0-9+.-]*:\/\//i.test(rawRef) ||
           /^file:(?:\/|~|[A-Za-z]:)/i.test(rawRef) ||
           /^file:/i.test(decodedPct)) &&
-        (this.options.exclusionPolicy.isExcluded({ url: rawRef }) ||
-          this.options.exclusionPolicy.isExcluded({ url: decodedPct }) ||
-          (urlCand !== null && this.options.exclusionPolicy.isExcluded({ url: urlCand })))
+        (exclusionPolicy.isExcluded({ url: rawRef }) ||
+          exclusionPolicy.isExcluded({ url: decodedPct }) ||
+          (urlCand !== null && exclusionPolicy.isExcluded({ url: urlCand })))
       ) {
         return false;
       }
-      if (this.options.exclusionPolicy.isExcluded({ path: rawRef })) {
+      if (exclusionPolicy.isExcluded({ path: rawRef })) {
         return false;
       }
       if (
         decodedPct !== rawRef &&
-        this.options.exclusionPolicy.isExcluded({ path: decodedPct })
+        exclusionPolicy.isExcluded({ path: decodedPct })
       ) {
         return false;
       }
@@ -386,7 +391,7 @@ export class LocalApiServer {
     ) {
       return false;
     }
-    if (this.options.exclusionPolicy?.isEpisodeExcluded(ep)) {
+    if (this.getExclusionPolicy()?.isEpisodeExcluded(ep)) {
       return false;
     }
     const fileUri = ep.context?.fileUri?.trim();
@@ -891,7 +896,7 @@ export class LocalApiServer {
                 limit: Math.min(200, limit * 5),
                 includeInvalidated: false,
                 includeOutsideTainted: false,
-                exclusionPolicy: this.options.exclusionPolicy,
+                exclusionPolicy: this.getExclusionPolicy(),
               })
               .filter((ep) => this.isEpisodeAllowed(ep, ctx))
               .slice(0, limit)
