@@ -13,7 +13,7 @@ import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
-import { Brain } from "../core/brain.ts";
+import { Brain, TurnTicket } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { SealedConfigSecrets } from "../core/configSecrets.ts";
@@ -369,6 +369,39 @@ export interface AstraDaemonOptions {
   briefingDayEnd?: (now: Date) => number;
   formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
   uiBridge?: DaemonUiBridge;
+}
+
+/**
+ * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
+ * (its own checks stop it), and its later failure is not left unhandled.
+ */
+function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  why: string,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      void work.catch(() => undefined);
+      reject(new Error(why));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 async function pendingUpdates(): Promise<number | null> {
@@ -846,15 +879,20 @@ export class AstraDaemon {
     ) {
       throw new Error("No model provider available to execute queued task.");
     }
-    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is.
+    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is, and
+    // this run returns at once: it does not wait behind other chats or the user's own turn.
     const stop = (): void => this.brain?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
     try {
-      const res = await this.sendChat({
-        taskId,
-        text: cleanTask,
-        ...(signal ? { signal } : {}),
-      });
+      const res = await unlessAborted(
+        this.sendChat({
+          taskId,
+          text: cleanTask,
+          ...(signal ? { signal } : {}),
+        }),
+        signal,
+        "Queued task stopped.",
+      );
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
@@ -3305,7 +3343,11 @@ export class AstraDaemon {
         }
         const chunks: string[] = [];
         let turnError: string | null = null;
+        // Followed to the end of this message's own turn, not of whatever else she is doing.
+        const ticket = new TurnTicket();
         const listener = (ev: BrainEvent): void => {
+          // Another turn's words, questions or errors (the user's own chat) are not this reply.
+          if (!brain.isCurrentTurn(ticket)) return;
           onEvent?.("brain:event", ev);
           if (ev.type === "text") {
             chunks.push(ev.delta);
@@ -3318,15 +3360,23 @@ export class AstraDaemon {
         if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
         this.brainEventListeners.add(listener);
         try {
-          brain.send(effectiveText, {
+          const taken = brain.send(effectiveText, {
             spoken: params.spoken === true,
             away: params.away === true,
             taskId,
+            ticket,
             ...(dryRun ? { dryRun: true } : {}),
             ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
             ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
           });
-          await brain.whenIdle();
+          if (taken) {
+            const outcome = await unlessAborted(
+              ticket.settled,
+              params.signal,
+              "Stopped while waiting for the turn.",
+            );
+            if (outcome === "dropped") throw new Error("The message was dropped before its turn.");
+          }
         } finally {
           this.lastTurnEndedAtMs = Date.now();
           this.brainEventListeners.delete(listener);

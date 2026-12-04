@@ -216,7 +216,29 @@ export interface BrainLab {
   onClaimCheck?(sureness: number, reply: string): void;
 }
 
+/** How a message sent with a `TurnTicket` ended: answered, or dropped before its turn. */
+export type TurnOutcome = "finished" | "dropped";
+
+/**
+ * Follows one message given to `Brain.send`: `settled` resolves when that message's own turn
+ * has ended, or when it is dropped unanswered (interrupted, its task cancelled, shut down).
+ * Unlike `whenIdle`, it does not wait for anyone else's turn.
+ */
+export class TurnTicket {
+  private resolveOutcome: (how: TurnOutcome) => void = () => undefined;
+  readonly settled: Promise<TurnOutcome> = new Promise<TurnOutcome>((resolve) => {
+    this.resolveOutcome = resolve;
+  });
+
+  /** Called by the brain. Only the first call counts. */
+  settle(how: TurnOutcome): void {
+    this.resolveOutcome(how);
+  }
+}
+
 export interface SendOptions {
+  /** Followed through its turn; see `TurnTicket` and `Brain.isCurrentTurn`. */
+  ticket?: TurnTicket;
   /** The message was spoken, so the reply should be short and speakable. */
   spoken?: boolean;
   /** The message came from one of the user's other devices, not from this PC. */
@@ -253,6 +275,7 @@ interface QueuedMessage {
   dryRun?: boolean;
   cloudConsent?: boolean;
   allowHistoryTransfer?: boolean;
+  ticket?: TurnTicket;
 }
 
 /**
@@ -476,6 +499,8 @@ export class Brain {
    */
   private readOutsideText = false;
   private idleWaiters: (() => void)[] = [];
+  /** The ticket of the message whose turn is being written, if it came with one. */
+  private currentTicket: TurnTicket | null = null;
   private historyLoaded = false;
   /** Counts replies begun, so work done between replies can tell that one has started since. */
   private turnsBegun = 0;
@@ -705,6 +730,7 @@ export class Brain {
       ...(options.allowHistoryTransfer !== undefined
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
+      ...(options.ticket ? { ticket: options.ticket } : {}),
     });
     return true;
   }
@@ -732,9 +758,21 @@ export class Brain {
 
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
   interrupt(): void {
-    this.backlog = this.backlog.filter((message) => message.event);
+    this.dropWaiting((message) => !message.event);
     this.denyAllPending();
     this.abort?.abort();
+  }
+
+  /** True while the turn being written is the one for the message sent with `ticket`. */
+  isCurrentTurn(ticket: TurnTicket): boolean {
+    return this.turnActive && this.currentTicket === ticket;
+  }
+
+  /** Removes waiting messages, telling any that were being followed that they were dropped. */
+  private dropWaiting(drop: (message: QueuedMessage) => boolean): void {
+    const dropped = this.backlog.filter(drop);
+    this.backlog = this.backlog.filter((message) => !drop(message));
+    for (const message of dropped) message.ticket?.settle("dropped");
   }
 
   /**
@@ -742,7 +780,7 @@ export class Brain {
    * its reply is stopped if it is the one being written. A queued job uses this to stop.
    */
   cancelTask(taskId: string): void {
-    this.backlog = this.backlog.filter((message) => message.taskId !== taskId);
+    this.dropWaiting((message) => message.taskId === taskId);
     if (this.turnActive && this.activeTaskId === taskId) {
       this.denyAllPending();
       this.abort?.abort();
@@ -1111,6 +1149,7 @@ export class Brain {
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
+    this.currentTicket = message.ticket ?? null;
     this.sessionTaskIds.add(turnTaskId);
     const turnDryRun = this.dryRunMode || message.dryRun === true;
     this.turnDryRun = turnDryRun;
@@ -2001,6 +2040,12 @@ export class Brain {
       this.deps.emit({ type: "reply-end" });
     }
     this.turnActive = false;
+    // Settled unless the same message waits to be told again (an event put back in line).
+    const ticket = this.currentTicket;
+    this.currentTicket = null;
+    if (ticket && !this.backlog.some((message) => message.ticket === ticket)) {
+      ticket.settle("finished");
+    }
     if (!skipPersist) {
       void this.saveHistory();
     }
