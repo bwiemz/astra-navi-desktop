@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -91,6 +91,50 @@ describe("migration never follows symlinks out of the source folder", () => {
     expect(
       report.securitySummary.findings.some((f) => f.code === "SYMLINK_OR_PATH_TRAVERSAL"),
     ).toBe(true);
+  });
+
+  it("refuses hard-linked files, whose other name may lie outside the source", async () => {
+    const root = await makeTempDir();
+    const outside = join(root, "outside");
+    const source = join(root, ".openclaw");
+    const target = join(root, "target");
+    await mkdir(outside, { recursive: true });
+    await mkdir(join(source, "skills", "linked-skill"), { recursive: true });
+    await mkdir(join(source, "skills", "plain-skill"), { recursive: true });
+    await writeFile(join(outside, "secret.txt"), `Name: Leaky\n- ${SECRET} is the vault code\n`);
+    await writeFile(
+      join(outside, "SKILL.md"),
+      `---\nname: linked-skill\ndescription: ${SECRET}\n---\nbody\n`,
+    );
+    // Hard links are not links to lstat or realpath: the path is inside, the file is not only.
+    await link(join(outside, "secret.txt"), join(source, "SOUL.md"));
+    await link(join(outside, "secret.txt"), join(source, "MEMORY.md"));
+    await link(join(outside, "SKILL.md"), join(source, "skills", "linked-skill", "SKILL.md"));
+    await writeFile(
+      join(source, "skills", "plain-skill", "SKILL.md"),
+      "---\nname: plain-skill\ndescription: Lists notes.\n---\nList the notes.\n",
+    );
+
+    for (const dryRun of [true, false]) {
+      const report = await runAgentMigration({
+        from: "openclaw",
+        sourceDir: source,
+        targetDir: target,
+        dryRun,
+      });
+      expect(JSON.stringify(report)).not.toContain(SECRET);
+      expect(report.soul).toBeNull();
+      expect(report.importedMemories).toEqual([]);
+      expect(report.importedSkills.map((skill) => skill.name)).toEqual(["plain-skill"]);
+      expect(
+        report.securitySummary.findings.some(
+          (f) => f.code === "SYMLINK_OR_PATH_TRAVERSAL" && f.message.includes("hard link"),
+        ),
+      ).toBe(true);
+    }
+    for (const file of await filesUnder(target)) {
+      expect(await readFile(join(target, file), "utf8"), file).not.toContain(SECRET);
+    }
   });
 
   it("refuses to write an imported skill through a symlinked folder in the target", async () => {
