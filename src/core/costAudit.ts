@@ -14,6 +14,7 @@ import { findCloudModelSpec } from "./providers/catalog.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import { QuarantinedReader } from "./quarantinedReader.ts";
 import {
+  contentKeyIsNew,
   isKeyedDigest,
   KEYED_DIGEST_PREFIX,
   keyedDigest,
@@ -383,6 +384,13 @@ interface CostAuditRow {
   entry_hash: string;
 }
 
+/**
+ * What an entry shows for a sealed column that does not open (a plain or foreign value put in
+ * her.db) instead of what was there: the entry's hash then no longer checks out and
+ * `verifyChain()` says where, rather than the whole log failing to be read.
+ */
+const UNOPENED_COLUMN = "[did not open]";
+
 function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAuditEntry {
   const parseArr = (raw: string): string[] => {
     try {
@@ -390,6 +398,13 @@ function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAud
       return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
     } catch {
       return [];
+    }
+  };
+  const open = (value: string, context: string): string => {
+    try {
+      return openText(enc, value, context);
+    } catch {
+      return UNOPENED_COLUMN;
     }
   };
   return {
@@ -403,12 +418,13 @@ function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAud
     ...(row.source_kind ? { sourceKind: row.source_kind } : {}),
     ...(row.seen_content_hash ? { seenContentHash: row.seen_content_hash } : {}),
     ...(row.seen_summary
-      ? { seenSummary: openText(enc, row.seen_summary, SEALED_CONTEXT.costSeen(row.seq)) }
+      ? { seenSummary: open(row.seen_summary, SEALED_CONTEXT.costSeen(row.seq)) }
       : {}),
     disclosedDataKinds: parseArr(row.disclosed_data_kinds),
-    disclosedTargets: parseArr(
-      openText(enc, row.disclosed_targets, SEALED_CONTEXT.costTargets(row.seq)),
-    ),
+    disclosedTargets: ((): string[] => {
+      const targets = open(row.disclosed_targets, SEALED_CONTEXT.costTargets(row.seq));
+      return targets === UNOPENED_COLUMN ? [UNOPENED_COLUMN] : parseArr(targets);
+    })(),
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
     ...(row.prompt_tokens !== null ? { promptTokens: row.prompt_tokens } : {}),
@@ -490,10 +506,12 @@ export class CostAuditLog {
    * What an older version left (a plain copy of the log, entries chained with plain SHA-256)
    * is brought over and keyed once, and that is noted in her.db. After that a plain-hashed
    * entry was not written by her: it is never keyed (the keyed chain reports it), and a
-   * plain copy of the log that turns up again is deleted unread.
+   * plain copy of the log that turns up again is deleted unread. The same holds without the
+   * marker once her content key is older than this start (see `contentKeyIsNew`): deleting
+   * the marker does not make what was planted an older version's.
    */
   private async keyOnce(store: HerStore, enc: EncryptedStore): Promise<void> {
-    if (store.wasBroughtOver(COST_AUDIT_KEYED)) {
+    if (store.wasBroughtOver(COST_AUDIT_KEYED) || !contentKeyIsNew(enc)) {
       if (this.file) {
         await rm(this.file, { force: true });
         await rm(`${this.file}.tmp`, { force: true });

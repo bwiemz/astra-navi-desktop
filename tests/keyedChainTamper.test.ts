@@ -76,7 +76,13 @@ function openRaw(dataDir: string): DatabaseSync {
   return db;
 }
 
-describe("a keyed chain is keyed once, never again", () => {
+// Whoever can edit her.db can delete the marker that says the chain was keyed, too.
+const MARKER_CASES = [
+  { markerGone: false, label: "" },
+  { markerGone: true, label: ", even with the keyed marker deleted" },
+] as const;
+
+describe.each(MARKER_CASES)("a keyed chain is keyed once, never again$label", ({ markerGone }) => {
   it("does not re-sign cost-audit entries chained again with plain SHA-256, nor import a planted plain copy", async () => {
     const { dataDir, boot } = await rig();
     const first = await boot();
@@ -116,6 +122,11 @@ describe("a keyed chain is keyed once, never again", () => {
       .prepare("SELECT entry_hash FROM cost_audit ORDER BY seq")
       .all()
       .map((row) => row["entry_hash"]);
+    if (markerGone) {
+      expect(db.prepare("DELETE FROM brought_over WHERE what = 'cost-audit:keyed'").run()).toEqual(
+        expect.objectContaining({ changes: 1 }),
+      );
+    }
     db.close();
     // And a plain copy of the log, as an older version would have left it.
     const plainCopy = join(dataDir, "cost-audit.jsonl");
@@ -193,6 +204,11 @@ describe("a keyed chain is keyed once, never again", () => {
       .prepare("SELECT entry_hash FROM actions ORDER BY id")
       .all()
       .map((row) => row["entry_hash"]);
+    if (markerGone) {
+      expect(db.prepare("DELETE FROM brought_over WHERE what = 'actions:keyed'").run()).toEqual(
+        expect.objectContaining({ changes: 1 }),
+      );
+    }
     db.close();
 
     const again = await boot();

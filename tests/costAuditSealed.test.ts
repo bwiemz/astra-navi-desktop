@@ -112,7 +112,15 @@ describe("CostAuditLog with an EncryptedStore", () => {
       "SELECT seen_summary FROM cost_audit WHERE seq = 1",
     );
     store.run("UPDATE cost_audit SET seen_summary = ? WHERE seq = 2", moved?.seen_summary ?? "");
-    expect(() => log.query()).toThrow();
+    // The log is still read; the moved value is not shown, and the chain says where it broke.
+    // Newest first.
+    expect(log.query().map((entry) => entry.seenSummary)).toEqual(["[did not open]", SUMMARY]);
+    expect(log.verifyChain()).toMatchObject({ ok: false, firstBrokenIndex: 1 });
+    expect(log.summarize().verified).toBe(false);
+    // A plain value put in a sealed column is shown no more than a moved one.
+    store.run("UPDATE cost_audit SET seen_summary = 'file:planted.txt' WHERE seq = 2");
+    expect(log.query()[0]?.seenSummary).toBe("[did not open]");
+    expect(log.verifyChain().ok).toBe(false);
     store.run("UPDATE cost_audit SET seen_summary = NULL, cost_usd = 5 WHERE seq = 2");
     expect(log.verifyChain().ok).toBe(false);
   });

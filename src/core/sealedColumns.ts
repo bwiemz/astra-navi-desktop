@@ -144,6 +144,19 @@ export const CONTENT_KEY_FILE = "content-key.enc";
 export const KEYED_DIGEST_PREFIX = "hm1:";
 const CONTENT_KEY_BYTES = 32;
 const contentKeys = new WeakMap<EncryptedStore, Buffer>();
+/** The stores whose content key was made by this process, not found on disk. */
+const madeHere = new WeakSet<EncryptedStore>();
+
+/**
+ * Whether `enc`'s content key was made by this process, rather than found on disk from an
+ * earlier start. Only then can nothing keyed with it be older than this start: a record
+ * chained with plain SHA-256 found now is an older version's, and keying it is a migration.
+ * Found on disk, the install was keying already, and a plain chain was put there by someone.
+ */
+export function contentKeyIsNew(enc: EncryptedStore): boolean {
+  contentKey(enc);
+  return madeHere.has(enc);
+}
 
 function contentKey(enc: EncryptedStore): Buffer {
   const cached = contentKeys.get(enc);
@@ -160,6 +173,7 @@ function contentKey(enc: EncryptedStore): Buffer {
     if (!enc.readEncryptedSync(CONTENT_KEY_FILE).equals(key)) {
       throw new Error(`Could not verify the newly written "${CONTENT_KEY_FILE}".`);
     }
+    madeHere.add(enc);
   }
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error(`"${CONTENT_KEY_FILE}" does not hold a ${CONTENT_KEY_BYTES}-byte key.`);

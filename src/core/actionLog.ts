@@ -8,7 +8,13 @@ import {
   type EncryptedStore,
 } from "./encryptedStore.ts";
 import { saveReplayBundle, type ReplaySnapshot } from "./replay.ts";
-import { KEYED_DIGEST_PREFIX, keyedDigest, openText, SEALED_CONTEXT } from "./sealedColumns.ts";
+import {
+  contentKeyIsNew,
+  KEYED_DIGEST_PREFIX,
+  keyedDigest,
+  openText,
+  SEALED_CONTEXT,
+} from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /** One thing she did, tried to do, or was stopped from doing. */
@@ -654,6 +660,15 @@ export class ActionLog {
       store.settle();
     };
     if (!store.one(UNKEYED_ACTION_SQL)) {
+      noteKeyed();
+      return;
+    }
+    if (!contentKeyIsNew(enc)) {
+      // Keyed digests were made before this start, so this is no older version's record: with
+      // the marker gone as well, someone put these entries there. They are never re-signed.
+      console.warn(
+        "[actions] entries without a keyed hash were found though this install already keyed its records; they were not written by her, and the record's chain does not check out.",
+      );
       noteKeyed();
       return;
     }

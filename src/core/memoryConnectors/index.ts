@@ -200,10 +200,10 @@ const KEYED_ITEM_ID = /^conn-[a-z_]+-k[0-9a-f]{24}$/;
  * of its kind, file path or URL, time and text (`makeConnectorRecordId`), so with her.db in hand
  * a guess ("this page, at the time beside it") could be confirmed against the id without any
  * key. Keyed with her content key it stays the same for the same item, so a second ingest still
- * replaces the first, but tells nothing without the key.
+ * replaces the first, but tells nothing without the key. Whatever `id` looks like, it is keyed:
+ * an id a connector made to look keyed is not taken as it is.
  */
 export function keyedItemId(enc: EncryptedStore, kind: ConnectorKind, id: string): string {
-  if (KEYED_ITEM_ID.test(id)) return id;
   const digest = keyedDigest(enc, "connector-item-id", id);
   return `conn-${kind}-k${digest.slice(KEYED_DIGEST_PREFIX.length, KEYED_DIGEST_PREFIX.length + 24)}`;
 }
