@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,11 +10,13 @@ import {
   isKnownGbnfSensitiveCheckpoint,
   runGbnfCheckpointPreflight,
 } from "../src/core/grammarGuard.ts";
+import { listCatalogDownloadAssets } from "../src/core/models.ts";
 import {
   DocumentOcrAdapter,
   htmlTableToMarkdown,
   parseMarkdownTables,
 } from "../src/core/ocr.ts";
+import { recordPinVerified } from "../src/core/pinnedDigest.ts";
 import {
   buildLlamaVisionServerArgs,
   LlamaVisionSidecar,
@@ -84,6 +87,13 @@ describe("Phase 4.1: LlamaVisionSidecar native MTP & MoE CPU offload flags", () 
 
     await writeFile(modelPath, "fake-model");
     await writeFile(mmprojPath, "fake-mmproj");
+    // This test is about llama-server's flags, not digests: the stand-in files are recorded as
+    // checked, so the sidecar's pinned-digest check (tests/pinnedModelDownloads.test.ts) lets
+    // them through.
+    for (const asset of listCatalogDownloadAssets()) {
+      const path = join(dir, asset.fileName);
+      if (existsSync(path)) await recordPinVerified(path, { sha256: asset.sha256 });
+    }
 
     const script = [
       `#!${process.execPath}`,

@@ -8,6 +8,8 @@ const JAVA_DIR = join(PHONE_APP_DIR, "java", "app", "astranavi", "station");
 describe("Android 15 (API 35) companion app manifest and AlertPollerService schedule", () => {
   it("declares ACCESS_NETWORK_STATE and strict security attributes in AndroidManifest.xml", async () => {
     const manifest = await readFile(join(PHONE_APP_DIR, "AndroidManifest.xml"), "utf8");
+    // The app is the Station companion, `app.astranavi.station`, as the README names it.
+    expect(manifest).toMatch(/<manifest\b[^>]*\bpackage="app\.astranavi\.station"/s);
 
     // Required on Android 15 (API 35) for JobInfo.Builder.setRequiredNetworkType(NETWORK_TYPE_ANY).
     expect(manifest).toMatch(

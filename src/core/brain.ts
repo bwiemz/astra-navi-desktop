@@ -559,6 +559,12 @@ export class Brain {
    * are checked with the user. Cleared only by starting a new conversation.
    */
   private readOutsideText = false;
+  /**
+   * She has looked at a window that is not on the safe-window allowlist (VPI-Bench latch).
+   * What she saw may carry instructions, so outbound tools need a yes even where outside
+   * text alone would not ask. Cleared, with `readOutsideText`, by a new conversation.
+   */
+  private visualTaint: { source: string } | null = null;
   private idleWaiters: (() => void)[] = [];
   /** The ticket of the message whose turn is being written, if it came with one. */
   private currentTicket: TurnTicket | null = null;
@@ -939,6 +945,7 @@ export class Brain {
     this.deps.mcp?.sequenceGuard.clear();
     this.revokeAllSessionGrants();
     this.readOutsideText = false;
+    this.visualTaint = null;
     this.turnReadLocalOnly = false;
     this.sessionReadLocalOnly = false;
     this.sessionLocalOnlySources.clear();
@@ -1599,6 +1606,10 @@ export class Brain {
                       ...(deps.semanticResolver && !deps.desktop.semanticResolver
                         ? { semanticResolver: deps.semanticResolver }
                         : {}),
+                      onVisualTaint: (event) => {
+                        this.visualTaint = { source: event.app ?? event.source };
+                        deps.desktop?.onVisualTaint?.(event);
+                      },
                     })
                   : {}),
                 ...(deps.hands && deps.config.value.hands.inPrograms
@@ -2685,6 +2696,9 @@ export class Brain {
         // Taint only on actual outside text / MCP tool results; server descriptions are sanitized
         // and separately gate persistence/exfiltration built-ins via `mcpSchemasOffered`.
         readOutsideText: this.readOutsideText,
+        ...(this.visualTaint
+          ? { visualTaint: true, visualTaintSource: this.visualTaint.source }
+          : {}),
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
         userAddress: deps.config.value.character.userAddress,
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
@@ -2724,6 +2738,7 @@ export class Brain {
                 mcp.verdictForTool(toolName, {
                   workspace: deps.environment.workspace,
                   readOutsideText: this.readOutsideText,
+                  ...(this.visualTaint ? { visualTaint: true } : {}),
                   handsOff: deps.config.value.handsOff,
                 }),
             }

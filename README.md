@@ -49,9 +49,9 @@ npm start
 
 On first launch, Astra opens the **60-Second Setup Wizard** (`src/renderer/settings.html`):
 
-1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM (NVML, Linux DRM sysfs, Windows DXGI LUID), memory bandwidth, and free disk space, recommending Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers — or connects to an optional OpenAI-compatible/cloud provider. Model downloads stream `MB/s` and `ETA` with `Pause`/`Resume` via `.part` HTTP `Range` requests.
-2. **Character, Stage & Voice:** Choose language (`en`, `ja`, `zh`), customize character name/address or import Character Card V2/V3 `.png`/`.json` persona cards, audition built-in zero-Python **ONNX (`Kokoro-82M`)** or optional Designed voices, dock the spatial stage across monitors, or drag-and-drop `.vrm`, `.pmx`, `.vrma`, `.vmd`, or 2D sprite rigs.
-3. **Posture Presets & Optional Helpers:** Pick a one-click trust posture (**Companion**, **Desktop Helper**, or **Full Ship AI**), search Settings live (`#settings-search`), toggle hands-free wake word (`"Astra"` / `"Astra Navi"`), and configure optional helpers (Fast ONNX OCR, Browser DOM Native Host `app.astranavi.dom_bridge`, Native Vision Sidecar `mmproj`, MCP servers, and optional Python `Qwen3-TTS`).
+1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM (NVML, Linux DRM sysfs, Windows DXGI LUID), memory bandwidth, and free disk space, recommending Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers. Model downloads stream `MB/s` and `ETA` with `Pause`/`Resume` via `.part` HTTP `Range` requests.
+2. **Character & Voice:** Keep the built-in Astra Navi navigator or import your own `.vrm` / `.pmx` / `.pmd` avatar, choose the language, and pick a voice preset and play a sample.
+3. **Wake Word & Local Tools:** Turn on the hands-free wake word (`"Astra"`), processed on this computer, and set up optional local helpers (Fast ONNX OCR, Desktop App Menu Shortcut, Browser DOM Native Host `app.astranavi.dom_bridge`, Full Qwen-TTS Python Env). One-click trust postures (**Companion**, **Desktop Helper**, **Full Ship AI**) and live Settings search (`#settings-search`) sit in the quick-setup bar at the top of Settings.
 4. **Safety & Ready Check:** Runs an instant static policy audit (`auditSecurityRules`) confirming default-safe permissions and locked local-only routing rules.
 
 ### First-Class CLI & Background Service (`astra`)
@@ -100,7 +100,7 @@ Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aich
 
 ### 3. Seeing and Acting Without Fighting for the Mouse (R3)
 - **Strict 4-Tier Priority Routing (`src/core/semanticBridge.ts`):** Always uses the most structured route available: **1. OS APIs** (MPRIS, PipeWire, KWin/X11/Hyprland/Sway/Win32/JXA) → **2. App Connectors / MCP / Browser DOM / LSP** → **3. Accessibility Tree** (Linux AT-SPI2, Windows UIA, macOS AXUIElement) → **4. Screenshots** as a last resort (`LlamaVisionSidecar` + Set-of-Mark OCR).
-- **Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`):** **Live (M4):** Wired via `registerWorkspaceWorkflowSubsystem` into `AstraDaemon` and Mission Control IPC (`mc:workspace-frame`, `mc:workspace-input`, watch/takeover/handback).
+- **Isolated Virtual Workspace (`src/core/isolatedWorkspace.ts`):** **Live (M4):** Wired via `registerWorkspaceWorkflowSubsystem` into `AstraDaemon` and Mission Control IPC (`mc:workspace-frame`, `mc:workspace-input`, watch/takeover/handback). The default backend, `virtual`, is an in-process stand-in: its frame is a blank image and input is recorded, not delivered. Real frames and input come from the Linux `kwin-*` and `xvfb` backends, which must be asked for by name.
 - **Workbench & Concurrent Background Agents (`src/core/agentQueue.ts`, `src/renderer/workbench.html`):** **Live (M4 + M5):** Unified 7-tab Workbench dashboard (`Missions`, `Memory Graph`, `Policy Composer`, `Turn X-Ray`, `Audio & AEC`, `Avatar Studio`, `Extensions & Sync` with Linux `bwrap` plugins, Vault RAG via `Recall`/`HybridPipeline`, and the LAN peer list; sync pairing itself is done with `astra sync pair-code` / `pair`) plus real `AgentQueueManager` background workflow/task execution wired into `AstraDaemon`, Mission Control, read-only `LocalApiServer`, and `astra queue` CLI. Pause, cancel, takeover and a per-job timeout (default 30 minutes) stop the running job; workflows resume from the next unfinished step, a chat task stopped partway asks before it runs again, and a job keeps its slot until its run has stopped.
 
 ### 4. Learn Once, Then Run as a Script (R4)
@@ -129,11 +129,11 @@ Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aich
 
 Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the expanded **212-case, 11-category suite** (`--fitting-tools`, `2026-11-30`):
 
-| Tier | Model | Download | Peak Own VRAM | Orig-163 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
+| Tier | Model | Download | Peak Own VRAM | Core-179 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.8%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`89.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
-| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.5%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
+| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.3%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
+| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`88.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
+| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.0%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
 | `qwen3.5-35b-a3b-moe` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | ~24 GB (`3B` active) | `pending_gpu` | — | — | — | — | — |
 | `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB (`10B` active) | `pending_gpu` | — | — | — | — | — |
 

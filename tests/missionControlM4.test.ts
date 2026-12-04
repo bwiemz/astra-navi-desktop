@@ -885,6 +885,91 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     );
   }, 30_000);
 
+  it("drives the daemon's own isolated workspaces from Mission Control: watch, takeover with input, handback, stop", async () => {
+    const root = await makeTempDir("astra-mc-ws-");
+    const dataDir = join(root, "data");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const { attachMissionControlRuntime, createMissionControlIpc } =
+      await import("../src/main/missionControlIpc.ts");
+    // Nothing is attached by hand: the app never calls attachMissionControlRuntime.
+    attachMissionControlRuntime(null);
+
+    // The daemon registers its own workspace subsystem when it starts.
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspaceDir,
+      encryptionPassphrase: "mc-ws-test",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const manager = daemon.getWorkspaceManager();
+    if (!manager) throw new Error("Expected the daemon's workspace manager");
+
+    // Mission Control with the deps src/main/index.ts gives it: no workspace manager.
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: daemon.getConfigStore(),
+      dataDir: () => dataDir,
+      workspaceDir,
+      board: () => daemon.getMissionBoard(),
+      approvalDesk: () => daemon.getApprovalDesk(),
+      memoryStore: () => daemon.getMemoryStore(),
+      episodic: () => daemon.getEpisodicGraph(),
+      orders: () => daemon.getStandingOrders(),
+      skills: () => daemon.getCompiledSkills(),
+      traces: daemon.traces,
+      recall: () => daemon.getRecall(),
+      brain: () => daemon.getBrain(),
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 7,
+    });
+    ctrl.registerIpc();
+    const handler = (channel: string) => {
+      const fn = ipcHandlers.get(channel);
+      if (!fn) throw new Error(`Expected ${channel} handler`);
+      return fn;
+    };
+    const action = handler("mc:workspace-action");
+    const frame = handler("mc:workspace-frame");
+    const input = handler("mc:workspace-input");
+    const ev = { sender: { id: 7 } };
+    type WsResult = { ok: boolean; workspace?: { id: string; state: string; control: string } };
+
+    const created = (await action(ev, { action: "create", name: "mc-ws" })) as WsResult;
+    expect(created.ok).toBe(true);
+    const id = created.workspace?.id ?? "";
+    // It is the daemon's workspace, not one Mission Control keeps for itself.
+    expect((await manager.list()).map((w) => w.id)).toEqual([id]);
+    // The default backend is the in-process stand-in, not a real display.
+    expect((await manager.list())[0]?.backend).toBe("virtual");
+
+    const watched = (await action(ev, { action: "watch", id })) as WsResult;
+    expect(watched.workspace?.state).toBe("user_watching");
+    const shot = (await frame(ev, id)) as { ok: boolean; frame?: { mimeType: string } };
+    expect(shot).toMatchObject({ ok: true, frame: { mimeType: "image/png" } });
+
+    // The user's input is refused until they take over, then forwarded.
+    const click = { kind: "pointer_click", x: 10, y: 20 };
+    expect(await input(ev, id, click)).toMatchObject({ ok: false });
+    const taken = (await action(ev, { action: "takeover", id })) as WsResult;
+    expect(taken.workspace?.control).toBe("user_control");
+    expect(await input(ev, id, click)).toMatchObject({ ok: true });
+
+    const handed = (await action(ev, { action: "handback", id })) as WsResult;
+    expect(handed.workspace?.control).toBe("agent_control");
+    expect(await input(ev, id, click)).toMatchObject({ ok: false });
+
+    const stopped = (await action(ev, { action: "stop", id })) as WsResult;
+    expect(stopped.workspace?.state).toBe("stopped");
+    expect(await manager.list()).toEqual([]);
+    expect((await manager.list({ includeStopped: true }))[0]?.state).toBe("stopped");
+
+    // Another window gets nothing.
+    expect(await action({ sender: { id: 8 } }, { action: "create" })).toMatchObject({ ok: false });
+  }, 30_000);
+
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
     (globalThis as Record<string, unknown>)["document"] = {
       createElement: (tag: string) => new FakeElement(tag),

@@ -262,7 +262,7 @@ interface Options {
   /** Offline check of a saved report (and optional baseline) against the Character & Form gate. */
   checkCharacterGate: { candidate: string; baseline?: string } | null;
   characterBaseline: string | null;
-  /** Run only the original 7 core categories (163 cases) for direct apples-to-apples comparisons. */
+  /** Run only the original 7 core categories (179 cases), for apples-to-apples comparisons. */
   coreOnly: boolean;
   /** Inference backend for the run (`local` node-llama-cpp by default; `openai` forces HTTP OpenAI-compatible). */
   backend: "local" | "openai";

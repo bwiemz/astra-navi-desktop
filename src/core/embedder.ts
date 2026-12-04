@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { env, pipeline } from "@huggingface/transformers";
 import { z } from "zod";
 import { cosineSimilarity } from "./hygiene.ts";
+import { loadFromVerifiedHub } from "./verifiedHub.ts";
 
 /**
  * `not-downloaded`: the recall model is not on this computer and the user has not allowed
@@ -206,16 +207,19 @@ export class LocalEmbedder implements Embedder {
       if (!mayDownload && !this.isOnDisk()) {
         return Promise.reject(new RecallModelNotDownloadedError());
       }
-      env.cacheDir = this.cacheDir;
       this.loadState = "downloading";
-      const loading = pipeline("feature-extraction", MODEL, {
-        device: "cpu",
-        dtype: "q8",
-        cache_dir: this.cacheDir,
-        // Files already here are read without asking anyone; one that is missing is fetched
-        // only once the user has allowed it.
-        local_files_only: !mayDownload,
-      }) as unknown as Promise<Extractor>;
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      // Files already here are read and checked without asking anyone; one that is missing or
+      // does not match its pin is fetched only once the user has allowed it.
+      const loading = loadFromVerifiedHub(
+        env,
+        { repos: [MODEL], cacheDir: this.cacheDir, mayDownload },
+        () =>
+          pipeline("feature-extraction", MODEL, {
+            device: "cpu",
+            dtype: "q8",
+          }) as unknown as Promise<Extractor>,
+      );
       this.extractor = loading;
       loading.then(
         () => {

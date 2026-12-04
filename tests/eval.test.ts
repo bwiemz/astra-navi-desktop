@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ALL_CASES } from "../evals/cases/index.ts";
+import { ALL_CASES, CORE_CASES } from "../evals/cases/index.ts";
 import {
   afterLastCall,
   callFits,
@@ -1696,6 +1696,9 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
     for (const extra of ["mcp", "vision", "custom-character", "remote"] as const) {
       expect(CATEGORIES).toContain(extra);
     }
+    // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
+    expect(ALL_CASES).toHaveLength(212);
+    expect(CORE_CASES).toHaveLength(179);
   });
 
   it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {

@@ -60,18 +60,49 @@ describe("Full-Duplex AEC, Sub-150ms Barge-In & Room Wake Gating (Tier 10 §7.1)
     });
     controller.beginSpeaking("Checking all six telemetry sensors right now Captain.", 2000, 10_000);
 
+    // Each frame carries the time its 32 ms of audio ends, so the user starts speaking at
+    // 10_872 (the start of the first speech frame).
+    const speechOnsetMs = 10_904 - 32;
+    const speech = (nowMs: number) =>
+      controller.processFrame({ speechProbability: 0.9, residualRms: 0.08, nowMs });
     // Three 32ms frames = 96ms (<120ms): no trigger yet.
-    expect(controller.processFrame({ speechProbability: 0.9, residualRms: 0.08, nowMs: 10_200 })).toBeNull();
-    expect(controller.processFrame({ speechProbability: 0.9, residualRms: 0.08, nowMs: 10_232 })).toBeNull();
-    expect(controller.processFrame({ speechProbability: 0.9, residualRms: 0.08, nowMs: 10_264 })).toBeNull();
+    expect(speech(10_904)).toBeNull();
+    expect(speech(10_936)).toBeNull();
+    expect(speech(10_968)).toBeNull();
     // Fourth 32ms frame = 128ms (>=120ms and <=150ms budget): interrupts!
     const ev = controller.processFrame({ speechProbability: 0.92, residualRms: 0.09, nowMs: 11_000 });
     expect(ev).not.toBeNull();
+    // Decided 128 ms of audio after the speech began (processing time is not counted).
+    expect(11_000 - speechOnsetMs).toBe(128);
+    expect(11_000 - speechOnsetMs).toBeLessThanOrEqual(150);
     expect(ev?.elapsedMs).toBe(1000);
     expect(ev?.spokenWordOffset).toBeGreaterThanOrEqual(3);
     expect(ev?.spokenWordOffset).toBeLessThanOrEqual(5);
     expect(controller.speaking).toBe(false);
     expect(events).toHaveLength(1);
+  });
+
+  it("does not take speech broken by a gap between frames for sustained speech", () => {
+    const controller = new BargeInController({ frameMs: 32, triggerMs: 120 });
+    controller.beginSpeaking("Checking all six telemetry sensors right now Captain.", 2000, 10_000);
+    const speech = (nowMs: number) =>
+      controller.processFrame({ speechProbability: 0.9, residualRms: 0.08, nowMs });
+
+    // 96 ms of speech, then nothing heard for 704 ms, then one more speech frame: that is
+    // 32 ms of speech, not 128 ms of it.
+    expect(speech(10_200)).toBeNull();
+    expect(speech(10_232)).toBeNull();
+    expect(speech(10_264)).toBeNull();
+    expect(speech(11_000)).toBeNull();
+    expect(controller.speaking).toBe(true);
+
+    // Four frames in a row from there on are sustained speech again.
+    expect(speech(11_032)).toBeNull();
+    expect(speech(11_064)).toBeNull();
+    const ev = speech(11_096);
+    expect(ev).not.toBeNull();
+    expect(ev?.elapsedMs).toBe(1096);
+    expect(controller.speaking).toBe(false);
   });
 
   it("emits visemes from Speaker.push and reports interrupt offset via Speaker.interrupt", async () => {
