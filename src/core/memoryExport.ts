@@ -678,8 +678,9 @@ export async function importMemoryBundle(
       validFrom: typeof item["validFrom"] === "string" ? item["validFrom"] : createdAt,
       validUntil: typeof item["validUntil"] === "string" ? item["validUntil"] : null,
       ingestedAt: typeof item["ingestedAt"] === "string" ? item["ingestedAt"] : nowIso,
-      invalidatedByEpisodeId:
-        typeof item["invalidatedByEpisodeId"] === "number" ? item["invalidatedByEpisodeId"] : null,
+      // An episode id is a row number on the device that wrote it: here it would name an
+      // unrelated episode, so it is not carried over.
+      invalidatedByEpisodeId: null,
       sourceTurnId: typeof item["sourceTurnId"] === "string" ? item["sourceTurnId"] : null,
     });
   }

@@ -155,6 +155,12 @@ describe("astra memory export / import between two devices", () => {
       ["bash", t2, "imported"],
       ["fish", null, "imported"],
     ]);
+    // Episode ids are each device's own row numbers: an imported note points at none here.
+    const deskBash = deskMemory.allHistory().find((m) => m.value === "bash");
+    expect(typeof deskBash?.invalidatedByEpisodeId).toBe("number");
+    expect(laptop.notes().map((m) => m.invalidatedByEpisodeId ?? null)).toEqual(
+      laptop.notes().map(() => null),
+    );
     const links = laptop.daemon.getMemoryStore()?.getEdges({ includeInvalidated: true }) ?? [];
     expect(links.map((e) => e.id).sort()).toEqual(deskEdges.map((e) => e.id).sort());
     expect(new Set(links.map((e) => e.provenanceClass))).toEqual(new Set(["imported"]));
