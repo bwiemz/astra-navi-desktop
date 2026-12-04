@@ -30,6 +30,7 @@ import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
 import {
   EncryptedStore,
+  KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
   type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
@@ -2110,6 +2111,26 @@ export class AstraDaemon {
     }
   }
 
+  /**
+   * The desktop app still opens Settings when her data cannot be unlocked (to recover it or
+   * start fresh), with this ConfigStore. Unloaded, it holds the defaults, and the first change
+   * made there would write them over config.json. The sealed tokens cannot be read now, so a
+   * vault that refuses both ways makes the store refuse token changes and leave the vault alone.
+   */
+  private async loadConfigWhileLocked(locked: KeyUnavailableError): Promise<void> {
+    this.config.useSecretVault({
+      read: () => {
+        throw locked;
+      },
+      write: () => {
+        throw locked;
+      },
+    });
+    await this.config.load().catch((error: unknown) => {
+      console.warn("[daemon] could not read settings while her data is locked:", error);
+    });
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
@@ -2124,7 +2145,12 @@ export class AstraDaemon {
           passphrase: this.options.encryptionPassphrase,
         }),
       );
-    encryptedStore.verifyKeyAccess();
+    try {
+      encryptedStore.verifyKeyAccess();
+    } catch (error) {
+      if (error instanceof KeyUnavailableError) await this.loadConfigWhileLocked(error);
+      throw error;
+    }
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
