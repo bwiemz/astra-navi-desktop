@@ -17,6 +17,7 @@ import {
   type PairedDeviceInfo,
   type PairingCodeInfo,
 } from "../src/core/sync/syncPairing.ts";
+import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -291,13 +292,21 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
       provenanceClass: "owner_direct",
     });
     await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
-    expect(a.daemon.getMemoryStore()?.get(fromB?.memory.id ?? "")?.syncOriginNodeId).toBe(nodeB);
+    const fromBId = fromB?.memory.id ?? "";
+    expect(a.daemon.getMemoryStore()?.get(fromBId)?.syncOriginNodeId).toBe(nodeB);
 
     // Forget on A -> gone on B.
     await a.daemon.getMemoryStore()?.forget(savedId);
     const round3 = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
     expect(round3.errors).toEqual([]);
     expect(b.daemon.getMemoryStore()?.get(savedId)).toBeUndefined();
+
+    // Forget on B -> gone on A (A had not pinned or changed its copy).
+    expect(a.daemon.getMemoryStore()?.get(fromBId)?.pinned).not.toBe(true);
+    await b.daemon.getMemoryStore()?.forget(fromBId);
+    const round4 = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
+    expect(round4.errors).toEqual([]);
+    expect(a.daemon.getMemoryStore()?.get(fromBId)).toBeUndefined();
 
     // Unpairing on A stops B cold.
     await rpc(a.daemon, "sync.revokePeer", { peerId: nodeB });
@@ -596,6 +605,79 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(joined.fingerprint).toBe(begun.fingerprint);
     expect(a.cfg.value.wave2.lanPeers).toHaveLength(1);
     expect(existsSync(join(dirC, "sync-identity.enc"))).toBe(true);
+  }, 60_000);
+
+  it("shows a pairing code from the running daemon over its socket, and another device pairs with it", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "astra-pair-sock-ws-"));
+    tempDirs.push(workspace);
+    const dir = await mkdtemp(join(tmpdir(), "astra-pair-sock-"));
+    tempDirs.push(dir);
+    const socketPath = join(dir, "astra.sock");
+    const tokenFile = join(dir, "astra.token");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: workspace,
+      config: cfg,
+      encryptionPassphrase: "pair-test-socket",
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    running.push(daemon);
+    const a: Device = { daemon, cfg, dir, workspace, name: "a" };
+    const b = await makeDevice("b", workspace);
+    const listenerUrl = await listen(a);
+
+    let stdout = "";
+    let stderr = "";
+    const io = {
+      stdout: { write: (s: string) => ((stdout += s), true) },
+      stderr: { write: (s: string) => ((stderr += s), true) },
+      createClient: () => new DaemonIpcClient({ socketPath, tokenFile }),
+    };
+    // Shown for a person: the code and the command to type on the other device.
+    expect(await runCli(["sync", "pair-code"], io)).toBe(0);
+    expect(stderr).toBe("");
+    const shown = /^Pairing code ([0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}) \(until /.exec(stdout);
+    expect(shown).not.toBeNull();
+    expect(stdout).toContain(
+      `astra sync pair --endpoint ${listenerUrl} --code ${shown?.[1] ?? ""}`,
+    );
+    const shownFingerprint = /This device's key fingerprint: (\S+)/.exec(stdout)?.[1];
+    expect(shownFingerprint).toBeTruthy();
+
+    // Asked again (as JSON), the running daemon opens a fresh code; the other device types it.
+    stdout = "";
+    expect(await runCli(["sync", "pair-code", "--json"], io)).toBe(0);
+    const info = JSON.parse(stdout) as PairingCodeInfo;
+    expect(info.endpoint).toBe(listenerUrl);
+    const joined = await rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoin", {
+      endpoint: info.endpoint,
+      code: info.code,
+      label: "Laptop",
+    });
+    expect(joined.nodeId).toBe(a.daemon.getSyncStatus().nodeId);
+    expect(joined.fingerprint).toBe(info.fingerprint);
+    expect(info.fingerprint).toBe(shownFingerprint);
+    expect(a.cfg.value.wave2.lanPeers).toMatchObject([
+      { id: b.daemon.getSyncStatus().nodeId, label: "Laptop" },
+    ]);
+
+    // With no daemon answering on the socket, it says what is needed instead.
+    stdout = "";
+    stderr = "";
+    const missing = join(dir, "nobody.sock");
+    expect(
+      await runCli(["sync", "pair-code"], {
+        ...io,
+        createClient: () => new DaemonIpcClient({ socketPath: missing, tokenFile }),
+      }),
+    ).toBe(1);
+    expect(stderr).toMatch(/needs the running daemon/);
+    expect(stdout).toBe("");
   }, 60_000);
 
   it("locks out only the address that keeps guessing; the user's device still pairs with the code", async () => {
