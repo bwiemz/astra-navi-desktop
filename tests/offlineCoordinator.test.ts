@@ -43,6 +43,8 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     const offline = new OfflineCoordinator({
       outboxFile,
       initialOnline: false,
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => reachable,
     });
 
@@ -137,6 +139,7 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     const cold = new OfflineCoordinator({
       outboxFile,
       initialOnline: false,
+      autoDetect: true,
       probeConnectivity: async () => true,
       onReplayJob: async (job) => {
         replayed.push(job.idempotencyKey);
@@ -167,6 +170,10 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     let fetchCalls = 0;
     let nicUp = false;
     let probeReachable = false;
+    // Auto-detection is off unless the user turns it on.
+    const optIn = new ConfigStore(join(dir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
 
     const daemon = new AstraDaemon({
       dataDirOverride: dir,
@@ -298,6 +305,8 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     await brain.dispose();
     db.close();
     expect(capturedPrompt).toContain("ZFS scrub schedule for tank pool");
+    // Words only the saved note has: the note itself, found by the lexical fallback, went in.
+    expect(capturedPrompt).toContain("offline fallback note");
 
     // CLI `astra offline check` & `astra offline auto off`
     const cliDir = await makeTempDir();

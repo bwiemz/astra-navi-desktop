@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { z } from "zod";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   isUntrustedOrLocalOnlyMemory,
@@ -11,6 +11,7 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import { TOOLS } from "./permissions.ts";
+import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -63,6 +64,11 @@ export interface LearnerDeps {
    */
   ask(instructions: string, text: string, signal: AbortSignal): Promise<string | null>;
   journalFile: string;
+  /**
+   * Seals the journal (as `journal.enc` beside the store's other files) instead of writing it
+   * as plain JSON; a plaintext journal an older version left is sealed and deleted.
+   */
+  encryptedStore?: EncryptedStore | null;
   /** How long after her last reply she waits before writing things up. */
   quietMs: number;
   /** Optional active user form of address so learned notes don't say "Captain" when customized. */
@@ -256,23 +262,23 @@ export class Learner {
   private running: Promise<Learned | null> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private disposed = false;
+  private readonly journal: SealedDocument;
 
   constructor(deps: LearnerDeps) {
     this.deps = deps;
+    this.journal = new SealedDocument(deps.journalFile, deps.encryptedStore);
   }
 
   /** Reads back what an earlier session had not written up yet. */
   async load(): Promise<void> {
     try {
-      const parsed = JournalSchema.safeParse(
-        JSON.parse(await readFile(this.deps.journalFile, "utf8")),
-      );
+      const text = await this.journal.read();
+      if (text === null) return;
+      const parsed = JournalSchema.safeParse(JSON.parse(text));
       if (parsed.success) this.turns = parsed.data.turns.slice(-MAX_TURNS);
       else console.warn("[learner] the journal is not in a usable form; starting a new one.");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[learner] could not read the journal:", error);
-      }
+      console.warn("[learner] could not read the journal:", error);
     }
   }
 
@@ -459,7 +465,9 @@ export class Learner {
         // Compared with every note about the user: the same thing filed as "who they are"
         // and again as "what they are working on" is still the same thing.
         const near = await this.deps.recall.closest(text, ABOUT_THE_USER);
-        if (near && near.score >= SAME_NOTE) continue;
+        // Alike in meaning is not the same when one says the reverse ("no longer called Sam"):
+        // that is kept, for dreaming to put both before the owner, not dropped as known.
+        if (near && near.score >= SAME_NOTE && !mayDisagree(near.memory.text, text)) continue;
         try {
           const { memory, merged } = await this.deps.memory.save({
             kind: fact.kind,
@@ -630,14 +638,9 @@ export class Learner {
 
   private persist(): Promise<void> {
     const payload = JSON.stringify({ version: 1, turns: this.turns });
-    const file = this.deps.journalFile;
+    const journal = this.journal;
     this.saveChain = this.saveChain
-      .then(async () => {
-        await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
-      })
+      .then(() => journal.write(payload))
       .catch((error: unknown) => console.warn("[learner] could not save the journal:", error));
     return this.saveChain;
   }

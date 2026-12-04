@@ -1305,6 +1305,8 @@ describe("R1 Runtime — Tier 2 Boundary & Negative Cases (F1.1–F1.5)", () => 
 
       const coord = new offlineMod.OfflineCoordinator({
         initialOnline: true,
+        // Auto-detection is off unless asked for; this coordinator probes.
+        autoDetect: true,
         probeConnectivity: async () => {
           throw new Error("ECONNREFUSED");
         },

@@ -1,0 +1,243 @@
+import { Socket as UdpSocket } from "node:dgram";
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { env as hfEnv } from "@huggingface/transformers";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+const tempDirs: string[] = [];
+const daemons: AstraDaemon[] = [];
+const realPath = process.env["PATH"];
+const realAllowRemoteModels = hfEnv.allowRemoteModels;
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  process.env["PATH"] = realPath;
+  hfEnv.allowRemoteModels = realAllowRemoteModels;
+  while (daemons.length > 0) await daemons.pop()?.stop();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/**
+ * Commands that refresh package lists or otherwise reach the network, each replaced by a
+ * stand-in that only writes down how it was called. With PATH set to this folder alone, no
+ * other command can run either: nothing on the real machine is touched.
+ */
+const STAND_INS = [
+  "checkupdates",
+  "pacman",
+  "yay",
+  "paru",
+  "apt",
+  "apt-get",
+  "dnf",
+  "zypper",
+  "flatpak",
+  "snap",
+  "fwupdmgr",
+  "curl",
+  "wget",
+  "ssh",
+  "kdeconnect-cli",
+];
+
+/** What the stand-in `pacman -Qu` does: list two upgrades, or exit 1 saying nothing (none). */
+type PacmanQu = "two upgrades" | "none";
+
+async function standInPath(
+  dir: string,
+  log: string,
+  pacmanQu: PacmanQu = "two upgrades",
+  names: readonly string[] = STAND_INS,
+): Promise<void> {
+  for (const name of names) {
+    const file = join(dir, name);
+    // Shell built-ins only: nothing else is on PATH.
+    await writeFile(
+      file,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "\${0##*/} $*" >> '${log}'`,
+        'if [ "${0##*/}" = pacman ] && [ "$*" = "-Qu" ]; then',
+        pacmanQu === "none"
+          ? "  exit 1"
+          : // Two upgrades known to the local package database, as `pacman -Qu` lists them.
+            "  printf 'linux 6.17.1-1 -> 6.17.2-1\\nmesa 1:25.2.4-1 -> 1:25.2.5-1\\n'",
+        "fi",
+        "exit 0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await chmod(file, 0o755);
+  }
+}
+
+function isLoopback(host: string): boolean {
+  return host === "localhost" || host === "::1" || host.startsWith("127.");
+}
+
+describe("default boot", () => {
+  it("with background timers and the morning briefing on, refreshes no package list and contacts no host off this machine", async () => {
+    const dataDir = await tempDir("astra-boot-offline-data-");
+    const binDir = await tempDir("astra-boot-offline-bin-");
+    const log = join(binDir, "calls.log");
+    await writeFile(log, "", "utf8");
+    await standInPath(binDir, log);
+
+    // Every TCP connection and UDP datagram is written down. One to a host off this machine
+    // is never made: it fails at once, so the test itself reaches nothing outside.
+    const contacted: string[] = [];
+    const realConnect = Socket.prototype.connect;
+    vi.spyOn(Socket.prototype, "connect").mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const [first, second] = args;
+      let host: string | null = null;
+      if (typeof first === "object" && first !== null && !("path" in first)) {
+        const given = (first as { host?: unknown }).host;
+        host = typeof given === "string" ? given : "localhost";
+      } else if (typeof first === "number" || (typeof first === "string" && /^\d+$/.test(first))) {
+        host = typeof second === "string" ? second : "localhost";
+      }
+      if (host !== null) contacted.push(host);
+      if (host !== null && !isLoopback(host)) {
+        process.nextTick(() => this.destroy(new Error(`Test refused a connection to ${host}`)));
+        return this;
+      }
+      return (realConnect as (...a: unknown[]) => Socket).apply(this, args);
+    });
+    vi.spyOn(UdpSocket.prototype, "send").mockImplementation(function (
+      this: UdpSocket,
+      ...args: unknown[]
+    ) {
+      const host = args.find((arg, index) => index > 0 && typeof arg === "string");
+      contacted.push(typeof host === "string" ? host : "udp");
+    });
+    // As in a real install, model files may be fetched from Hugging Face (tests/setup.ts
+    // forbids it): a fetch started on boot would show above instead of failing unseen.
+    hfEnv.allowRemoteModels = true;
+
+    process.env["PATH"] = binDir;
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: false,
+      encryptionPassphrase: "default-boot-no-network",
+    });
+    daemons.push(daemon);
+    await daemon.start();
+
+    // The briefing runs only once a brain is on disk; it is said, not run on a model, here.
+    const engine = daemon.getEngine();
+    const initiative = daemon.getInitiative();
+    if (!engine || !initiative) throw new Error("Expected the daemon's engine and initiative");
+    vi.spyOn(engine, "isDownloaded").mockResolvedValue(true);
+    const briefings: string[] = [];
+    vi.spyOn(initiative, "raise").mockImplementation((event) => {
+      if (event.kind === "briefing") briefings.push(event.text);
+      return true;
+    });
+
+    expect(daemon.getConfigStore().value.morningBriefing).toBe(true);
+    await vi.waitFor(() => expect(briefings).toHaveLength(1), { timeout: 20_000, interval: 250 });
+
+    const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean);
+    // The count comes from the package database already on this PC, which is not refreshed.
+    expect(calls).toEqual(["pacman -Qu"]);
+    expect(briefings[0]).toContain("Software updates waiting");
+    expect(briefings[0]).toMatch(/: 2\b/);
+    expect(contacted.filter((host) => !isLoopback(host))).toEqual([]);
+
+    // The recorder sees connections: one made now, to a closed loopback port, is in it.
+    await new Promise<void>((resolve) => {
+      const probe = new Socket();
+      probe.once("error", () => resolve());
+      probe.once("connect", () => {
+        probe.destroy();
+        resolve();
+      });
+      probe.connect(1, "127.0.0.1");
+    });
+    expect(contacted).toContain("127.0.0.1");
+  }, 60_000);
+
+  it("ships no telemetry, analytics or crash-upload package, and never starts a crash reporter or auto-updater", async () => {
+    // A scan of the dependency tree and the source, not something observed at run time.
+    const lock = JSON.parse(await readFile("package-lock.json", "utf8")) as {
+      packages?: Record<string, unknown>;
+    };
+    const installed = Object.keys(lock.packages ?? {})
+      .map((key) => key.replace(/^.*node_modules\//, ""))
+      .filter(Boolean);
+    expect(installed.length).toBeGreaterThan(100);
+    expect(installed).toContain("node-llama-cpp");
+    const telemetry =
+      /^(@sentry\/|sentry-|posthog|mixpanel|@amplitude\/|amplitude-js|@segment\/|analytics-node|bugsnag|@bugsnag\/|rollbar$|newrelic|@newrelic\/|dd-trace|@datadog\/|applicationinsights|@microsoft\/applicationinsights|@opentelemetry\/|electron-updater|update-electron-app|@honeybadger-io\/|raygun|logrocket)/;
+    expect(installed.filter((name) => telemetry.test(name))).toEqual([]);
+
+    const offenders: string[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) await walk(path);
+        else if (/\.(ts|js|mjs|cjs)$/.test(entry.name)) {
+          const text = await readFile(path, "utf8");
+          if (/\bcrashReporter\b|\bautoUpdater\b/.test(text)) offenders.push(path);
+        }
+      }
+    };
+    await walk("src");
+    expect(offenders).toEqual([]);
+  });
+
+  it("briefs that no updates are waiting when pacman -Qu lists none, and leaves the line out without pacman", async () => {
+    // Nothing to upgrade: `pacman -Qu` exits 1 and says nothing, which is 0, not unknown.
+    expect(await briefWith("none", ["pacman"])).toContain(
+      "Software updates waiting, by the package list as last refreshed: 0",
+    );
+    // No pacman at all: the count is unknown, and the briefing leaves the line out.
+    expect(await briefWith("none", [])).not.toContain("Software updates waiting");
+  }, 60_000);
+});
+
+/** Boots a daemon (no background timers) with only `names` on PATH, and returns its briefing. */
+async function briefWith(pacmanQu: PacmanQu, names: readonly string[]): Promise<string> {
+  const binDir = await tempDir("astra-briefing-bin-");
+  const log = join(binDir, "calls.log");
+  await writeFile(log, "", "utf8");
+  await standInPath(binDir, log, pacmanQu, names);
+  process.env["PATH"] = binDir;
+  const daemon = new AstraDaemon({
+    dataDirOverride: await tempDir("astra-briefing-data-"),
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    encryptionPassphrase: "briefing-local-package-list",
+  });
+  daemons.push(daemon);
+  await daemon.start();
+  const engine = daemon.getEngine();
+  const initiative = daemon.getInitiative();
+  if (!engine || !initiative) throw new Error("Expected the daemon's engine and initiative");
+  vi.spyOn(engine, "isDownloaded").mockResolvedValue(true);
+  const briefings: string[] = [];
+  vi.spyOn(initiative, "raise").mockImplementation((event) => {
+    if (event.kind === "briefing") briefings.push(event.text);
+    return true;
+  });
+  await daemon.morningBriefing();
+  expect(briefings).toHaveLength(1);
+  return briefings[0] ?? "";
+}

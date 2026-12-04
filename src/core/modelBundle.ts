@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scryptSync } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import {
   recommendHardwareTier,
   type HardwareProfile,
@@ -10,11 +10,16 @@ import { readVrmSummary } from "../shared/vrm.ts";
 import {
   MOE_WORKSTATION_MODELS,
   resolveBrain,
-  verifyModelSha256,
   type BrainChoice,
   type BrainModel,
   type ResolvedModel,
 } from "./models.ts";
+import {
+  fileMatchesPin,
+  isWellFormedPin,
+  PinnedDigestMismatchError,
+  recordPinVerified,
+} from "./pinnedDigest.ts";
 
 /**
  * The character model is never read by the app in its raw form (.pmx and textures).
@@ -467,7 +472,11 @@ export interface ResumableDownloadOptions {
   url: string;
   destPath: string;
   expectedSizeBytes?: number;
-  expectedSha256?: string;
+  /**
+   * The SHA-256 the publisher lists for the file. Required: a file is moved into place only
+   * when its bytes match, including a download resumed from a `.part` left by an earlier run.
+   */
+  expectedSha256: string;
   signal?: AbortSignal;
   /** Whether aborting deletes `.part` (default: false so intermittent dropouts can resume). */
   cleanupPartialOnAbort?: boolean;
@@ -577,14 +586,34 @@ function parseContentRangeTotal(header: string | null): number {
 /**
  * Downloads large GGUF model files into `<destPath>.part` with HTTP `Range` resume,
  * free-space pre-checks, `AbortSignal` support, SHA-256 verification, and corrupt-file cleanup.
+ *
+ * The finished file, whether downloaded in one go or resumed, is moved to `destPath` only
+ * when its SHA-256 matches `expectedSha256`; otherwise the download is deleted and this throws.
  */
 export async function downloadModelResumable(
   options: ResumableDownloadOptions,
 ): Promise<{ path: string; bytes: number; resumed: boolean }> {
+  const expected = String(options.expectedSha256 ?? "");
+  const pin = { sha256: expected.trim().toLowerCase() };
+  const label = basename(options.destPath);
+  if (!isWellFormedPin(pin)) {
+    throw new Error(
+      `Refusing to download ${label}: it has no pinned SHA-256 to check the download against.`,
+    );
+  }
   const destDir = dirname(options.destPath);
   await mkdir(destDir, { recursive: true });
   const partPath = `${options.destPath}.part`;
   const fetchFn = options.fetchImpl ?? fetch;
+  const verifyAndPlace = async (): Promise<void> => {
+    const check = await fileMatchesPin(partPath, pin);
+    if (!check.ok) {
+      await rm(partPath, { force: true }).catch(() => undefined);
+      throw new PinnedDigestMismatchError(`The download of ${label}`, pin, check.actual, true);
+    }
+    await rename(partPath, options.destPath);
+    await recordPinVerified(options.destPath, pin);
+  };
 
   let existingBytes = 0;
   try {
@@ -611,17 +640,12 @@ export async function downloadModelResumable(
   let response = await issueRequest(existingBytes);
   if (response.status === 416 && existingBytes > 0) {
     if (options.expectedSizeBytes && existingBytes >= options.expectedSizeBytes * 0.98) {
-      if (options.expectedSha256) {
-        const check = await verifyModelSha256(partPath, options.expectedSha256);
-        if (check.ok) {
-          await rename(partPath, options.destPath);
-          return { path: options.destPath, bytes: existingBytes, resumed: true };
-        }
-      } else {
-        await rename(partPath, options.destPath);
-        return { path: options.destPath, bytes: existingBytes, resumed: true };
-      }
+      // The server has nothing past what an earlier run left: that file is checked in full.
+      await response.body?.cancel().catch(() => undefined);
+      await verifyAndPlace();
+      return { path: options.destPath, bytes: existingBytes, resumed: true };
     }
+    await response.body?.cancel().catch(() => undefined);
     await rm(partPath, { force: true });
     existingBytes = 0;
     response = await issueRequest(0);
@@ -683,16 +707,6 @@ export async function downloadModelResumable(
     );
   }
 
-  if (options.expectedSha256) {
-    const check = await verifyModelSha256(partPath, options.expectedSha256);
-    if (!check.ok) {
-      await rm(partPath, { force: true }).catch(() => undefined);
-      throw new Error(
-        `Model SHA-256 verification failed (expected ${options.expectedSha256}, got ${check.actual}); partial file removed.`,
-      );
-    }
-  }
-
-  await rename(partPath, options.destPath);
+  await verifyAndPlace();
   return { path: options.destPath, bytes: received, resumed: append };
 }

@@ -112,15 +112,17 @@ describe("Pillar 2, 3 & 4b: Native MCP bridge, Steam Workshop / Creator Packs, a
       if (mutatingVerdict.decision === "ask") expect(mutatingVerdict.sensitive).toBe(true);
 
       const bridge = new McpSemanticBridge(hub);
-      const resolver = new SemanticResolver(true);
-      const res = await resolver.resolve({
-        semanticBridge: () => bridge.execute({ tool: "mcp:obsidian.read_note", args: { tag: "inbox" } }),
+      const resolver = new SemanticResolver();
+      const res = await resolver.resolveTarget({
+        action: "inspect",
+        target: "obsidian",
+        connectorMcp: () =>
+          bridge.execute({ tool: "mcp:obsidian.read_note", args: { tag: "inbox" } }),
       });
       expect(res.ok).toBe(true);
-      if (res.ok && res.result) {
-        expect(res.result.outsideText).toBe(true);
-        expect(res.result.textSummary).toContain("note-content");
-      }
+      expect(res.tier).toBe("connector_mcp");
+      expect(res.target?.outsideText).toBe(true);
+      expect(res.target?.textSummary).toContain("note-content");
     } finally {
       await hub.closeAll();
     }

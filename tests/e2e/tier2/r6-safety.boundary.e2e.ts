@@ -16,6 +16,7 @@ import {
   openTestMemory,
   openTestStore,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   runTestMicroSandbox,
@@ -913,9 +914,10 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
     });
 
     it("enforces rootless bwrap --unshare-net network isolation", async ({ skip }) => {
+      await requireBwrap({ skip });
       const caps = await probeCapabilities();
-      if (!caps.hasBwrap || !caps.hasPython3) {
-        skip("Rootless bwrap or python3 unavailable in this environment");
+      if (!caps.hasPython3) {
+        skip("python3 is not installed on this host");
         return;
       }
       const sb = await makeSandbox("f6-2-b-microsandbox-net");

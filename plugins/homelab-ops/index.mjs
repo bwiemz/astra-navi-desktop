@@ -156,6 +156,10 @@ function isPrivateLanHost(host) {
 	if ((g0 & 65472) === 65152 || (g0 & 65280) === 65280) return false;
 	return (g0 & 65024) === 64512;
 }
+/** Command output the caller actually gave: empty or whitespace-only counts as not given. */
+function givenText(value) {
+	return typeof value === "string" && value.trim() ? value : null;
+}
 const SAFE_UNIT_RE = /^[a-zA-Z0-9_.@-]{1,64}$/;
 function createHomelabOpsPlugin(deps = {}) {
 	function assertLanTarget(rawHost) {
@@ -169,48 +173,59 @@ function createHomelabOpsPlugin(deps = {}) {
 			switch (toolName.replace(/^plugin:/, "")) {
 				case "homelab.health_summary": {
 					const host = assertLanTarget(args["host"]);
-					const snap = deps.snapshotProvider ? await deps.snapshotProvider(host) : {
-						takenAt: Date.now(),
-						gpu: {
-							tempC: null,
-							vramUsedMb: null,
-							vramTotalMb: null,
-							throttled: false
-						},
-						cpu: { throttled: false },
-						storage: {
-							smartHealthy: typeof args["smartOutput"] === "string" ? parseSmartHealth(args["smartOutput"]).healthy : true,
-							wearPercent: typeof args["smartOutput"] === "string" ? parseSmartHealth(args["smartOutput"]).wearPercent : null,
-							poolHealth: typeof args["zpoolOutput"] === "string" ? parsePoolHealth(args["zpoolOutput"]) : "online"
-						},
-						power: typeof args["upscOutput"] === "string" ? parseUpscOutput(args["upscOutput"]) : {
-							onUpsBattery: false,
-							upsLoadPercent: 18,
-							batteryRuntimeSec: 2400
-						},
-						network: {
-							gatewayRttMs: 2,
-							packetLossPct: 0,
-							lanPresenceOnline: true
-						}
-					};
-					const policy = evaluateHeavyJobPolicy(snap);
-					return {
+					if (deps.snapshotProvider) {
+						const snap = await deps.snapshotProvider(host);
+						const policy = evaluateHeavyJobPolicy(snap);
+						return {
+							ok: true,
+							host,
+							snapshot: snap,
+							heavyJobAllowed: policy.allowed,
+							deferReasons: policy.deferReasons,
+							outsideText: true
+						};
+					}
+					const smartText = givenText(args["smartOutput"]);
+					const zpoolText = givenText(args["zpoolOutput"]);
+					const upscText = givenText(args["upscOutput"]);
+					const hostArg = typeof args["host"] === "string" && args["host"].trim() ? host : null;
+					const probes = deps.probe ? await deps.probe(hostArg) : [];
+					if (probes.length === 0 && smartText === null && zpoolText === null && upscText === null) return {
+						ok: false,
 						host,
-						snapshot: snap,
-						heavyJobAllowed: policy.allowed,
-						deferReasons: policy.deferReasons,
+						reason: deps.probe ? `No health endpoint is configured for ${hostArg ?? "any host"} (homelabHealthUrls).` : "Homelab health is not configured (set homelabHealthUrls in this plugin's settings), and no smartctl/zpool/upsc output was given."
+					};
+					const smart = smartText !== null ? parseSmartHealth(smartText) : null;
+					const ups = upscText !== null ? parseUpscOutput(upscText) : null;
+					const unmeasured = [
+						"gpu",
+						"cpu",
+						...ups ? [] : ["power"],
+						...smart ? [] : ["smart"],
+						...zpoolText !== null ? [] : ["pool"]
+					];
+					return {
+						ok: true,
+						host,
+						probes,
+						endpointsAnswering: probes.filter((pr) => pr.reachable).length,
+						endpointsHealthy: probes.filter((pr) => pr.healthy).length,
+						smart,
+						poolHealth: zpoolText !== null ? parsePoolHealth(zpoolText) : "unknown",
+						ups,
+						unmeasured,
+						heavyJobAllowed: null,
 						outsideText: true
 					};
 				}
 				case "homelab.smart_parse": {
-					const smartOut = typeof args["smartOutput"] === "string" ? args["smartOutput"] : "";
-					const zpoolOut = typeof args["zpoolOutput"] === "string" ? args["zpoolOutput"] : "";
-					const upscOut = typeof args["upscOutput"] === "string" ? args["upscOutput"] : "";
+					const smartOut = givenText(args["smartOutput"]);
+					const zpoolOut = givenText(args["zpoolOutput"]);
+					const upscOut = givenText(args["upscOutput"]);
 					return {
-						smart: parseSmartHealth(smartOut),
-						poolHealth: parsePoolHealth(zpoolOut),
-						ups: parseUpscOutput(upscOut),
+						smart: smartOut !== null ? parseSmartHealth(smartOut) : null,
+						poolHealth: zpoolOut !== null ? parsePoolHealth(zpoolOut) : "unknown",
+						ups: upscOut !== null ? parseUpscOutput(upscOut) : null,
 						outsideText: true
 					};
 				}
@@ -237,9 +252,52 @@ function createHomelabOpsPlugin(deps = {}) {
 		}
 	};
 }
+const PROBE_TIMEOUT_MS = 4e3;
+/** homelabHealthUrls: a list (or comma/space separated text) of http(s) health URLs. */
+function homelabHealthUrlsFrom(settings) {
+	const raw = settings?.["homelabHealthUrls"];
+	return (Array.isArray(raw) ? raw.filter((v) => typeof v === "string") : typeof raw === "string" ? raw.split(/[\s,]+/) : []).map((v) => v.trim()).filter((v) => /^https?:\/\//i.test(v)).slice(0, 16);
+}
+/** Really probes each configured endpoint with one GET and reports what answered. */
+async function probeHealthUrls(urls, host) {
+	const selected = urls.filter((u) => {
+		if (!host) return true;
+		try {
+			return new URL(u).hostname.replace(/^\[|\]$/g, "") === host;
+		} catch {
+			return false;
+		}
+	});
+	return Promise.all(selected.map(async (url) => {
+		const started = Date.now();
+		try {
+			const res = await fetch(url, {
+				redirect: "manual",
+				signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+			});
+			await res.body?.cancel().catch(() => void 0);
+			return {
+				url,
+				reachable: true,
+				healthy: res.status >= 200 && res.status < 300,
+				httpStatus: res.status,
+				latencyMs: Date.now() - started
+			};
+		} catch (err) {
+			const e = err;
+			return {
+				url,
+				reachable: false,
+				healthy: false,
+				error: e.cause?.message ?? e.message ?? String(err)
+			};
+		}
+	}));
+}
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:homelab.health_summary";
-	return createHomelabOpsPlugin().handleTool(rawAction, args);
+	const urls = homelabHealthUrlsFrom(context.settings);
+	return createHomelabOpsPlugin(urls.length > 0 ? { probe: (host) => probeHealthUrls(urls, host) } : {}).handleTool(rawAction, args);
 }
-export { createHomelabOpsPlugin, execute as default, execute };
+export { createHomelabOpsPlugin, execute as default, execute, homelabHealthUrlsFrom, probeHealthUrls };

@@ -173,24 +173,17 @@ describe("Tier 5 Adversarial — HybridPipeline.run({ useRecall: true }) Local-O
       home: sb.homeDir,
     });
 
-    // 1. Mixed query: ONLY the public recalled memory may reach cloudAdapter
+    // 1. Mixed query: policy keeps the finance memories local, and no saved memory reaches
+    // cloudAdapter at all, not even the public one (it used to): the local model answers.
     const mixedRes = await pipeline.run({
       taskId: "t5-hp-mixed",
       query: "tax refund payroll audit secret architecture",
       useRecall: true,
       maxItemsForBrief: 10,
     });
-    expect(mixedRes.usedCloud).toBe(true);
-    expect(mixedRes.excludedPaths.length).toBeGreaterThanOrEqual(4);
-    expect(cloudPayloads).toHaveLength(1);
-    const sentMixed = cloudPayloads[0] ?? "";
-    expect(sentMixed).toContain("RECALL_PUBLIC_OK");
-    expect(sentMixed).not.toContain("RECALL_FIN_EXCERPT");
-    expect(sentMixed).not.toContain("RECALL_FIN_URI_TAG");
-    expect(sentMixed).not.toContain("RECALL_FIN_DRIVE_TILDE");
-    expect(sentMixed).not.toContain("RECALL_FIN_CHAINED_AT");
-    expect(sentMixed).not.toContain("RECALL_FIN_IN_TEXT");
-    expect(sentMixed).not.toContain("$42000");
+    expect(mixedRes.usedCloud).toBe(false);
+    expect(mixedRes.excludedPaths.length).toBeGreaterThanOrEqual(5);
+    expect(cloudPayloads).toHaveLength(0);
 
     // 2. Finance-only query: ALL recalled hits are local-only -> falls back to localAdapter with 0 cloud calls
     cloudPayloads.length = 0;

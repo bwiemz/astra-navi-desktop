@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 /**
  * Noticing habits. Each time she does a kind of task she already has a note for, the
@@ -55,16 +57,21 @@ function apart(a: number, b: number): number {
 
 export class RoutineWatch {
   private readonly file: string;
+  /** With an `EncryptedStore` what was noticed is kept sealed, as `routines.enc`. */
+  private readonly sealed: SealedDocument | null;
   private data: RoutineFile = { version: 1, seen: {}, offered: [] };
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(file: string) {
+  constructor(file: string, options: { encryptedStore?: EncryptedStore } = {}) {
     this.file = file;
+    this.sealed = options.encryptedStore ? new SealedDocument(file, options.encryptedStore) : null;
   }
 
   async load(): Promise<void> {
     try {
-      const parsed = FileSchema.safeParse(JSON.parse(await readFile(this.file, "utf8")));
+      const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
+      if (text === null) return;
+      const parsed = FileSchema.safeParse(JSON.parse(text));
       if (parsed.success) this.data = parsed.data;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -129,6 +136,10 @@ export class RoutineWatch {
     const payload = JSON.stringify(this.data);
     this.writeChain = this.writeChain
       .then(async () => {
+        if (this.sealed) {
+          await this.sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });

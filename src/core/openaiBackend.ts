@@ -4,6 +4,7 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Generalized OpenAI-Compatible Inference Backend (Ollama, LM Studio, llama-server,
@@ -296,8 +297,23 @@ const DEFAULT_PROVIDER_URLS: Readonly<Record<"openai" | "anthropic" | "gemini" |
   mlx: "http://127.0.0.1:8080",
 };
 
+/**
+ * Whether a task binding's own `baseUrl` is where that provider sends. Only an
+ * OpenAI-compatible server and a local MLX server can be bound to an address of their own
+ * (the OpenAI key goes only to the address it was configured for). Anthropic and Gemini
+ * always send to `providers.<p>.baseUrl`, and the built-in model has no address, so the
+ * router refuses such a binding address and nothing may describe one as the destination.
+ */
+export function providerSendsToBindingBaseUrl(provider: string): boolean {
+  return provider === "openai" || provider === "mlx";
+}
+
 export interface EffectiveInferenceLocalityInput {
   inference: InferenceBackendConfig;
+  /**
+   * The route the router resolved: its adapter's provider, and `baseUrl`, the address that
+   * adapter sends to (not the binding's), so the description is of the real destination.
+   */
   activeRoute?: {
     provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
     modelId: string;
@@ -351,9 +367,15 @@ export function describeEffectiveInferenceLocality(
     return describeInferenceLocality(input.inference);
   }
   const provider = route.provider;
+  // A binding's own address is described only for a provider that sends there; any other
+  // goes to its configured address, as the router sends it.
+  const routeBaseUrl =
+    route === input.activeRoute || providerSendsToBindingBaseUrl(provider)
+      ? route.baseUrl?.trim()
+      : undefined;
   const modelLabel = route.modelId?.trim() || provider;
   if (provider === "mlx") {
-    const rawUrl = route.baseUrl?.trim() || DEFAULT_PROVIDER_URLS.mlx;
+    const rawUrl = routeBaseUrl || DEFAULT_PROVIDER_URLS.mlx;
     const checked = classifyInferenceEndpoint(rawUrl);
     const host = checked.ok ? checked.host : "127.0.0.1:8080";
     return {
@@ -374,7 +396,7 @@ export function describeEffectiveInferenceLocality(
       : provider === "anthropic"
         ? input.providers?.anthropic?.baseUrl
         : input.providers?.gemini?.baseUrl;
-  const effectiveUrl = route.baseUrl?.trim() || configuredUrl?.trim() || defaultUrl;
+  const effectiveUrl = routeBaseUrl || configuredUrl?.trim() || defaultUrl;
   const checked = classifyInferenceEndpoint(effectiveUrl);
   if (!checked.ok) {
     const fallbackLocality: InferenceScope =
@@ -570,7 +592,8 @@ export async function probeOpenAiModels(
       error: checked.reason,
     };
   }
-  const fetchFn = options.fetchImpl ?? fetch;
+  // Every call to a model server follows a redirect only within its own origin.
+  const fetchFn = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   try {
     const res = await fetchFn(`${checked.apiBaseUrl}/models`, {
       method: "GET",
@@ -637,7 +660,7 @@ export async function openAiSideQuestion(
   const model = config.model.trim();
   if (!checked.ok || !model) return null;
   try {
-    const res = await fetchImpl(`${checked.apiBaseUrl}/chat/completions`, {
+    const res = await sameOriginRedirectsOnly(fetchImpl)(`${checked.apiBaseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -795,7 +818,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     this.config = config;
     this.locality = checked;
     this.systemPrompt = systemPrompt;
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = sameOriginRedirectsOnly(fetchImpl);
     if (typeof remoteContextTokens === "number" && Number.isFinite(remoteContextTokens) && remoteContextTokens >= 1_024) {
       this.remoteContextTokens = Math.floor(remoteContextTokens);
       this.probedRemoteContext = true;

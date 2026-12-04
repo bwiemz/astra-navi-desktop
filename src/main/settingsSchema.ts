@@ -135,6 +135,8 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    /** Throws away a SOUL.md persona held from an import. */
+    discardImportedPersona: z.literal(true),
     inference: z
       .object({
         provider: z.enum(["local", "openai-compatible"]),
@@ -151,7 +153,6 @@ export const SettingsPatchSchema = z
         modelCascade: z.boolean(),
         loraSubAgents: z.boolean(),
         predictivePrewarm: z.boolean(),
-        semanticBridges: z.boolean(),
         pushEvents: z.boolean(),
         hardwareTelemetry: z.boolean(),
         sessionContinuity: z.boolean(),
@@ -295,6 +296,12 @@ export const RecoverEncryptionSchema = z
       (typeof value.recoveryPassphrase === "string" && value.recoveryPassphrase.trim().length > 0),
     "Provide a recovery key or recovery passphrase.",
   );
+
+export const AcknowledgeRecoveryKeySchema = z
+  .object({
+    recoveryKey: z.string().min(1).max(256),
+  })
+  .strict();
 
 export const QuarantineLockedDataSchema = z
   .object({

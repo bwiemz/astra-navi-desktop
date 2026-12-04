@@ -49,18 +49,28 @@ export interface Wave2PluginView {
   isWave2: boolean;
   permissions: PluginPermissionScope[];
   tools: Wave2PluginToolView[];
+  /**
+   * Where the plugin will be able to connect, shown at approval: its manifest's declared
+   * destination and the ones the user configured, each with a refusal reason if refused.
+   */
+  networkDestinations?: Array<{ destination: string; origin: "plugin" | "user"; refused?: string }>;
+  /** Set when the plugin declares read_web: it may reach public internet addresses on 80/443. */
+  publicWeb?: boolean;
+  /** Set when the plugin's network declaration cannot be used (it will not run). */
+  networkError?: string;
 }
 
 export interface Wave2Snapshot {
   generatedAt: string;
   vaultRoots: VaultRootStatus[];
+  /** This device's sync identity, or null while none exists (made only by pairing or a sync). */
   localNode: {
     nodeId: string;
     publicKeyFingerprint: string;
     publicKeyPem: string;
     recordCount: number;
     protections: string[];
-  };
+  } | null;
   lanPeers: LanPeerView[];
   plugins: Wave2PluginView[];
 }

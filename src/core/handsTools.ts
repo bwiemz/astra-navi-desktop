@@ -1,5 +1,5 @@
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
-import { guarded, type ToolHost } from "./agentTools.ts";
+import { guarded, noteScreenSeen, type ToolHost } from "./agentTools.ts";
 import {
   assertAntiCheatBoundary,
   findProtectedGameTarget,
@@ -252,16 +252,20 @@ export function createHandsTools(
     };
     // The screen is read afresh every time, even when she is picking from a list she was
     // just shown: where the words were a moment ago is not where a click may go now.
-    const spots = (
-      await sight.findOnScreen(phrase, host.signal(), {
+    let found: TextSpot[];
+    try {
+      found = await sight.findOnScreen(phrase, host.signal(), {
         left: target.x / layout.width,
         top: target.y / layout.height,
         width: target.width / layout.width,
         height: target.height / layout.height,
-      })
-    )
-      .filter(inWindow)
-      .slice(0, 8);
+      });
+    } finally {
+      // What is written there now decides where she clicks and what she is told, as a look
+      // at the screen does: it latches the same way, even when the reading failed.
+      noteScreenSeen(host, { source: "find_on_screen", app: target.app, title: target.title });
+    }
+    const spots = found.filter(inWindow).slice(0, 8);
     if (spots.length === 0) {
       if (
         (services.visualGrounder || sight.hasVisualGrounder?.()) &&
@@ -271,14 +275,23 @@ export function createHandsTools(
           .controls({ pid: target.pid, title: target.title }, "")
           .then((res) => res.controls)
           .catch(() => []);
-        const grounded = await sight.groundTargetInWindow({
-          window: target,
-          desktop: { width: layout.width, height: layout.height },
-          controls: a11yControls,
-          targetDescription: phrase,
-          ...(services.visualGrounder ? { visualGrounder: services.visualGrounder } : {}),
-          signal: host.signal(),
-        });
+        let grounded: Awaited<ReturnType<typeof sight.groundTargetInWindow>> | undefined;
+        try {
+          grounded = await sight.groundTargetInWindow({
+            window: target,
+            desktop: { width: layout.width, height: layout.height },
+            controls: a11yControls,
+            targetDescription: phrase,
+            ...(services.visualGrounder ? { visualGrounder: services.visualGrounder } : {}),
+            signal: host.signal(),
+          });
+        } finally {
+          // The grounder pictures the window and a model picks the spot from what it shows.
+          // Only a call that took no picture at all leaves the latch alone.
+          if (grounded?.skippedScreenshot !== true) {
+            noteScreenSeen(host, { source: "window_som", app: target.app, title: target.title });
+          }
+        }
         if (grounded.outsideTextTainted) {
           host.noteOutsideText();
         }
@@ -460,7 +473,7 @@ export function createHandsTools(
               services.visualGrounder,
           );
           const resolver = hasStructuredRouting
-            ? (services.semanticResolver ?? new SemanticResolver(true))
+            ? (services.semanticResolver ?? new SemanticResolver())
             : null;
 
           switch (step.action) {

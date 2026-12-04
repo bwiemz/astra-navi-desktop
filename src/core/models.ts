@@ -1,5 +1,5 @@
 import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
-import { createReadStream, existsSync, readdirSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
@@ -112,8 +112,11 @@ export interface HybridKvCacheBreakdown {
 export interface BrainMmprojAsset {
   /** Model-scoped local filename so switching brain tiers never collides on `mmproj-F16.gguf`. */
   fileName: string;
+  /** Pinned to a commit of the publisher's repository, so the bytes behind it cannot change. */
   url: string;
   sizeBytes: number;
+  /** SHA-256 the publisher lists for this file at that commit (Hugging Face LFS object id). */
+  sha256: string;
 }
 
 export interface BrainModel {
@@ -136,8 +139,11 @@ export interface BrainModel {
   reasoningHistoryPolicy?: ReasoningHistoryPolicyId;
   totalParamsB?: number;
   activeParamsB?: number;
-  /** Optional expected lowercase SHA-256 hex digest for first-launch bundle verification. */
-  sha256?: string;
+  /**
+   * SHA-256 the publisher lists for the file at the commit pinned in `url` (its Hugging Face
+   * LFS object id). A download, or a file found at the model's path, is used only if it matches.
+   */
+  sha256: string;
   /** Matching multimodal projector (`mmproj`) GGUF for native vision via `llama-server`. */
   mmproj?: BrainMmprojAsset;
 }
@@ -147,8 +153,9 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     id: "small",
     label: "Small (Qwen3.5 4B)",
     fileName: "Qwen3.5-4B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
     sizeBytes: 2_740_937_888,
+    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
     vramGb: 4,
     architecture: "dense",
     quantization: "Q4_K_M",
@@ -167,16 +174,18 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     activeParamsB: 4,
     mmproj: {
       fileName: "Qwen3.5-4B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/mmproj-F16.gguf",
       sizeBytes: 672_423_616,
+      sha256: "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
     },
   },
   standard: {
     id: "standard",
     label: "Standard (Qwen3.5 9B)",
     fileName: "Qwen3.5-9B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf",
     sizeBytes: 5_680_522_464,
+    sha256: "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
     vramGb: 7,
     architecture: "dense",
     quantization: "Q4_K_M",
@@ -195,16 +204,18 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     activeParamsB: 9,
     mmproj: {
       fileName: "Qwen3.5-9B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/mmproj-F16.gguf",
       sizeBytes: 918_166_080,
+      sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
     },
   },
   large: {
     id: "large",
     label: "Large (Qwen3.8 27B)",
     fileName: "Qwen3.8-27B-UD-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q4_K_M.gguf",
     sizeBytes: 16_564_259_744,
+    sha256: "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529",
     vramGb: 19,
     architecture: "dense",
     quantization: "Q4_K_M",
@@ -224,16 +235,18 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     activeParamsB: 27,
     mmproj: {
       fileName: "Qwen3.8-27B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/mmproj-F16.gguf",
       sizeBytes: 927_607_488,
+      sha256: "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e",
     },
   },
   xl: {
     id: "xl",
     label: "Extra Large (Qwen3.5 122B-A10B MoE)",
     fileName: "Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
     sizeBytes: 46_556_959_936,
+    sha256: "5e810f890244ce3e3699f1e9a3611fa6567a8f50123523a9fcf9bf4175d89947",
     vramGb: 48,
     architecture: "moe",
     quantization: "IQ3_S",
@@ -252,8 +265,9 @@ export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
     activeParamsB: 10,
     mmproj: {
       fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
       sizeBytes: 908_724_960,
+      sha256: "691af71bd41d437ce4a1d989f589c4b492237d702b33819ed8f897f9fae6e725",
     },
   },
 };
@@ -264,8 +278,9 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     id: "large",
     label: "Large MoE (Qwen3.5 35B-A3B)",
     fileName: "Qwen3.5-35B-A3B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q4_K_M.gguf",
     sizeBytes: 22_016_023_168,
+    sha256: "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375",
     vramGb: 24,
     architecture: "moe",
     quantization: "Q4_K_M",
@@ -284,16 +299,18 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     activeParamsB: 3,
     mmproj: {
       fileName: "Qwen3.5-35B-A3B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/mmproj-F16.gguf",
       sizeBytes: 899_283_648,
+      sha256: "a516ab92e8240da4734d68352bdfba84c16e830ee40010b8fac80d69c77272ff",
     },
   },
   xlMoe: {
     id: "xl",
     label: "Extra Large MoE (Qwen3.5 122B-A10B)",
     fileName: "Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
     sizeBytes: 46_556_959_936,
+    sha256: "5e810f890244ce3e3699f1e9a3611fa6567a8f50123523a9fcf9bf4175d89947",
     vramGb: 48,
     architecture: "moe",
     quantization: "IQ3_S",
@@ -312,8 +329,9 @@ export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = 
     activeParamsB: 10,
     mmproj: {
       fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
       sizeBytes: 908_724_960,
+      sha256: "691af71bd41d437ce4a1d989f589c4b492237d702b33819ed8f897f9fae6e725",
     },
   },
 };
@@ -780,9 +798,21 @@ export async function isDownloaded(model: ResolvedModel): Promise<boolean> {
   }
 }
 
+/** `isDownloaded`, answered at once: for a check that must not wait, such as routing a turn. */
+export function isDownloadedSync(model: ResolvedModel): boolean {
+  try {
+    const info = statSync(model.path);
+    return info.isFile() && (!model.download || info.size >= model.download.sizeBytes * 0.98);
+  } catch {
+    return false;
+  }
+}
+
 export interface ResolvedVisionMmproj {
   modelLabel: string;
   modelPath: string;
+  /** The pinned SHA-256 of the brain file at `modelPath` when it is a catalog model, else null. */
+  modelSha256: string | null;
   mmprojPath: string | null;
   download: BrainMmprojAsset | null;
   downloaded: boolean;
@@ -794,6 +824,8 @@ export interface DedicatedVisionModel {
   modelFileName: string;
   modelUrl: string;
   modelSizeBytes: number;
+  /** SHA-256 the publisher lists for the model file at the commit pinned in `modelUrl`. */
+  modelSha256: string;
   mmproj: BrainMmprojAsset;
   /** Approximate combined VRAM in GB (weights + projector + context) so it runs alongside the brain. */
   vramGb: number;
@@ -810,12 +842,14 @@ export const VISION_SIDECAR_MODELS: Record<"compact" | "standard", DedicatedVisi
     label: "Qwen3.5 0.8B Vision",
     modelFileName: "Qwen3.5-0.8B-Q4_K_M.gguf",
     modelUrl:
-      "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+      "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
     modelSizeBytes: 532_517_120,
+    modelSha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
     mmproj: {
       fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/mmproj-F16.gguf",
       sizeBytes: 204_987_232,
+      sha256: "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453",
     },
     vramGb: 1.5,
   },
@@ -824,12 +858,14 @@ export const VISION_SIDECAR_MODELS: Record<"compact" | "standard", DedicatedVisi
     label: "Qwen3.5 2B Vision",
     modelFileName: "Qwen3.5-2B-Q4_K_M.gguf",
     modelUrl:
-      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
     modelSizeBytes: 1_280_835_840,
+    modelSha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
     mmproj: {
       fileName: "Qwen3.5-2B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/mmproj-F16.gguf",
       sizeBytes: 668_227_264,
+      sha256: "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
     },
     vramGb: 2.3,
   },
@@ -841,10 +877,18 @@ export function pickDedicatedVisionModel(totalVramBytes: number | null): Dedicat
   return vramGb >= 10 ? VISION_SIDECAR_MODELS.standard : VISION_SIDECAR_MODELS.compact;
 }
 
+/** A model file the app may download: where from, how big, and the publisher's SHA-256. */
+export interface PinnedModelDownload {
+  fileName: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface DedicatedVisionUpgrade {
   label: string;
   modelPath: string;
-  modelDownload: { fileName: string; url: string; sizeBytes: number };
+  modelDownload: PinnedModelDownload;
   modelReady: boolean;
   mmprojPath: string;
   mmprojDownload: BrainMmprojAsset;
@@ -856,7 +900,9 @@ export interface ResolvedVisionSidecarPair {
   source: "dedicated" | "brain";
   modelLabel: string;
   modelPath: string;
-  modelDownload: { fileName: string; url: string; sizeBytes: number } | null;
+  modelDownload: PinnedModelDownload | null;
+  /** The pinned SHA-256 of the file at `modelPath` when it is a catalog file, else null. */
+  modelSha256: string | null;
   modelReady: boolean;
   mmprojPath: string | null;
   mmprojDownload: BrainMmprojAsset | null;
@@ -905,6 +951,7 @@ export function resolveVisionMmproj(
       return {
         modelLabel: resolved.label,
         modelPath: resolved.path,
+        modelSha256: resolved.download?.sha256 ?? null,
         mmprojPath: scopedPath,
         download: mmprojAsset,
         downloaded: true,
@@ -913,6 +960,7 @@ export function resolveVisionMmproj(
     return {
       modelLabel: resolved.label,
       modelPath: resolved.path,
+      modelSha256: resolved.download?.sha256 ?? null,
       mmprojPath: scopedPath,
       download: mmprojAsset,
       downloaded: false,
@@ -945,6 +993,7 @@ export function resolveVisionMmproj(
         return {
           modelLabel: resolved.label,
           modelPath: resolved.path,
+          modelSha256: null,
           mmprojPath: join(folder, sibling),
           download: null,
           downloaded: true,
@@ -957,6 +1006,7 @@ export function resolveVisionMmproj(
   return {
     modelLabel: resolved.label,
     modelPath: resolved.path,
+    modelSha256: null,
     mmprojPath: null,
     download: null,
     downloaded: false,
@@ -997,7 +1047,9 @@ export function resolveVisionSidecarPair(
           fileName: cand.modelFileName,
           url: cand.modelUrl,
           sizeBytes: cand.modelSizeBytes,
+          sha256: cand.modelSha256,
         },
+        modelSha256: cand.modelSha256,
         modelReady: true,
         mmprojPath,
         mmprojDownload: cand.mmproj,
@@ -1024,6 +1076,7 @@ export function resolveVisionSidecarPair(
       modelLabel: brainMm.modelLabel,
       modelPath: brainMm.modelPath,
       modelDownload: null,
+      modelSha256: brainMm.modelSha256,
       modelReady: true,
       mmprojPath: brainMm.mmprojPath,
       mmprojDownload: brainMm.download,
@@ -1036,6 +1089,7 @@ export function resolveVisionSidecarPair(
           fileName: rec.modelFileName,
           url: rec.modelUrl,
           sizeBytes: rec.modelSizeBytes,
+          sha256: rec.modelSha256,
         },
         modelReady: recModelReady,
         mmprojPath: recMmprojPath,
@@ -1055,7 +1109,9 @@ export function resolveVisionSidecarPair(
       fileName: rec.modelFileName,
       url: rec.modelUrl,
       sizeBytes: rec.modelSizeBytes,
+      sha256: rec.modelSha256,
     },
+    modelSha256: rec.modelSha256,
     modelReady: recModelReady,
     mmprojPath: recMmprojPath,
     mmprojDownload: rec.mmproj,
@@ -1070,14 +1126,22 @@ export interface CatalogDownloadAsset {
   fileName: string;
   url: string;
   sizeBytes: number;
+  /** SHA-256 the publisher lists for the file at the commit pinned in `url`. */
+  sha256: string;
 }
 
 /** Enumerates every unique downloadable GGUF & mmproj asset declared in the model catalog. */
 export function listCatalogDownloadAssets(): CatalogDownloadAsset[] {
   const byUrl = new Map<string, CatalogDownloadAsset>();
-  const add = (label: string, fileName: string, url: string, sizeBytes: number): void => {
+  const add = (
+    label: string,
+    fileName: string,
+    url: string,
+    sizeBytes: number,
+    sha256: string,
+  ): void => {
     if (!byUrl.has(url)) {
-      byUrl.set(url, { label, fileName, url, sizeBytes });
+      byUrl.set(url, { label, fileName, url, sizeBytes, sha256 });
     }
   };
   for (const model of [
@@ -1085,14 +1149,16 @@ export function listCatalogDownloadAssets(): CatalogDownloadAsset[] {
     ...Object.values(MOE_WORKSTATION_MODELS),
     ...ROLLING_MODEL_CATALOG.map((entry) => entry.model),
   ]) {
-    add(model.label, model.fileName, model.url, model.sizeBytes);
+    add(model.label, model.fileName, model.url, model.sizeBytes, model.sha256);
     if (model.mmproj) {
-      add(`${model.label} mmproj`, model.mmproj.fileName, model.mmproj.url, model.mmproj.sizeBytes);
+      const { fileName, url, sizeBytes, sha256 } = model.mmproj;
+      add(`${model.label} mmproj`, fileName, url, sizeBytes, sha256);
     }
   }
   for (const vis of Object.values(VISION_SIDECAR_MODELS)) {
-    add(vis.label, vis.modelFileName, vis.modelUrl, vis.modelSizeBytes);
-    add(`${vis.label} mmproj`, vis.mmproj.fileName, vis.mmproj.url, vis.mmproj.sizeBytes);
+    add(vis.label, vis.modelFileName, vis.modelUrl, vis.modelSizeBytes, vis.modelSha256);
+    const { fileName, url, sizeBytes, sha256 } = vis.mmproj;
+    add(`${vis.label} mmproj`, fileName, url, sizeBytes, sha256);
   }
   return [...byUrl.values()];
 }
@@ -1238,8 +1304,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "large",
       label: "Large MoE (Qwen3 30B-A3B)",
       fileName: "Qwen3-30B-A3B-Q4_K_M.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/d5b1d57bd0b504ac62ae6c725904e96ef228dc74/Qwen3-30B-A3B-Q4_K_M.gguf",
       sizeBytes: 18_556_686_912,
+      sha256: "9f1a24700a339b09c06009b729b5c809e0b64c213b8af5b711b3dbdfd0c5ba48",
       vramGb: 20,
       architecture: "moe",
       quantization: "Q4_K_M",
@@ -1292,8 +1359,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "standard",
       label: "Mid Tier (Gemma 4 12B)",
       fileName: "gemma-4-12b-it-Q4_K_M.gguf",
-      url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/gemma-4-12b-it-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/fc034cfff751157913579611efad8462ac1be606/gemma-4-12b-it-Q4_K_M.gguf",
       sizeBytes: 7_121_861_440,
+      sha256: "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
       vramGb: 10,
       architecture: "dense",
       quantization: "Q4_K_M",
@@ -1312,8 +1380,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       activeParamsB: 12,
       mmproj: {
         fileName: "gemma-4-12b-it-mmproj-F16.gguf",
-        url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/fc034cfff751157913579611efad8462ac1be606/mmproj-F16.gguf",
         sizeBytes: 175_115_840,
+        sha256: "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e",
       },
     },
     notes: "Apache-2.0 12–16 GB VRAM tier multimodal dense preset (8/48 full-attention + 40 sliding-window layers); strips prior thoughts before next user turn except during active tool loops.",
@@ -1329,8 +1398,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "large",
       label: "Mid/High MoE (Gemma 4 26B-A4B)",
       fileName: "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
-      url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/c099eb48e663fd284577b04978a94ffccb261841/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
       sizeBytes: 13_597_177_568,
+      sha256: "babd1e389d386352f71600765d37390f7dc993fbfad6725caccf996ffe34aecf",
       vramGb: 15,
       architecture: "moe",
       quantization: "IQ4_XS",
@@ -1349,8 +1419,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       activeParamsB: 4,
       mmproj: {
         fileName: "gemma-4-26B-A4B-it-mmproj-F16.gguf",
-        url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/c099eb48e663fd284577b04978a94ffccb261841/mmproj-F16.gguf",
         sizeBytes: 1_193_058_784,
+        sha256: "418a6d8723067cd712235facbbc5cba6c8fbbd413fc1292d2aace5a027d5a42f",
       },
     },
     notes: "Apache-2.0 4B-active 26B MoE preset for 16 GB VRAM (or 8–12 GB VRAM with --n-cpu-moe / -ot expert CPU offload); strips prior thoughts before next user turn.",
@@ -1366,8 +1437,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "large",
       label: "Large Dense (Gemma 4 31B)",
       fileName: "gemma-4-31B-it-Q4_K_M.gguf",
-      url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/gemma-4-31B-it-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-Q4_K_M.gguf",
       sizeBytes: 18_323_733_440,
+      sha256: "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84",
       vramGb: 22,
       architecture: "dense",
       quantization: "Q4_K_M",
@@ -1386,8 +1458,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       activeParamsB: 31,
       mmproj: {
         fileName: "gemma-4-31B-it-mmproj-F16.gguf",
-        url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/c1ac76e99d5513b141e8adde7288b85c3f9c32ec/mmproj-F16.gguf",
         sizeBytes: 1_198_957_024,
+        sha256: "6edcca228213c28d3567a35d22f849eea52d8360875093851959adf5d2f270eb",
       },
     },
     notes: "Apache-2.0 24–32 GB VRAM tier dense 31B multimodal preset (10/60 full-attention + 50 sliding-window layers); strips prior thoughts before next user turn.",
@@ -1403,8 +1476,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "large",
       label: "Large MoE MTP (Qwen3.6 35B-A3B)",
       fileName: "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
       sizeBytes: 22_663_387_424,
+      sha256: "0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b",
       vramGb: 24,
       architecture: "moe",
       quantization: "Q4_K_M",
@@ -1424,8 +1498,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       activeParamsB: 3,
       mmproj: {
         fileName: "Qwen3.6-35B-A3B-MTP-mmproj-F16.gguf",
-        url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/main/mmproj-F16.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/mmproj-F16.gguf",
         sizeBytes: 899_283_584,
+        sha256: "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160",
       },
     },
     notes: "Apache-2.0 24–32 GB VRAM MoE preset with native Multi-Token Prediction (--spec-type draft-mtp) weights and 10/40 hybrid linear/full attention; supports MoE CPU offload on 8–12 GB GPUs.",
@@ -1441,8 +1516,9 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
       id: "large",
       label: "Large MoE MLA (GLM-4.7-Flash 30B-A3B)",
       fileName: "GLM-4.7-Flash-Q4_K_M.gguf",
-      url: "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/main/GLM-4.7-Flash-Q4_K_M.gguf",
+      url: "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q4_K_M.gguf",
       sizeBytes: 18_312_339_808,
+      sha256: "29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174",
       vramGb: 20,
       architecture: "moe",
       quantization: "Q4_K_M",

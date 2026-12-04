@@ -8,6 +8,7 @@ import {
   type InferenceBackendConfig,
   type OpenAiServerPreset,
 } from "../openaiBackend.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -49,22 +50,31 @@ export class OpenAiAdapter implements ProviderAdapter {
     this.defaultModel = options.model?.trim() || "gpt-4.1";
     this.apiKey = options.apiKey?.trim() ?? "";
     this.preset = options.preset ?? "custom";
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   getEndpointConfig(): { baseUrl: string; apiBaseUrl: string; preset: OpenAiServerPreset } {
     return { baseUrl: this.baseUrl, apiBaseUrl: this.apiBaseUrl, preset: this.preset };
   }
 
+  /**
+   * The same provider with another model, preset or address. The configured key is only
+   * ever sent to the address it was configured with: an override that points somewhere
+   * else gets no key unless it is given one of its own.
+   */
   withOverrides(overrides: {
     baseUrl?: string;
     preset?: OpenAiServerPreset;
     model?: string;
+    apiKey?: string;
   }): OpenAiAdapter {
+    const baseUrl = overrides.baseUrl ?? this.baseUrl;
+    const checked = classifyInferenceEndpoint(baseUrl);
+    const sameAddress = checked.ok && checked.apiBaseUrl === this.apiBaseUrl;
     return new OpenAiAdapter({
-      baseUrl: overrides.baseUrl ?? this.baseUrl,
+      baseUrl,
       model: overrides.model ?? this.defaultModel,
-      apiKey: this.apiKey,
+      apiKey: overrides.apiKey ?? (sameAddress ? this.apiKey : ""),
       preset: overrides.preset ?? this.preset,
       fetchImpl: this.fetchImpl,
     });

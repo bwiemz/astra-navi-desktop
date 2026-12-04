@@ -8,6 +8,7 @@ import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { HybridPipeline, type HybridContextItem } from "../src/core/hybridPipeline.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
+import { offMachineConsentKey } from "../src/core/openaiBackend.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -476,17 +477,13 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       query: "module boundary",
       useRecall: true,
     });
-    expect(realRecallRes.usedCloud).toBe(true);
-    expect(realRecallRes.scrubbedItemsCount).toBe(1);
-    expect(realRecallRes.scrubbedBrief).toContain("SAFE_PUBLIC_FACT");
+    // Saved memories never go to an off-machine model, not even the one policy allows
+    // (SAFE_PUBLIC_FACT used to be sent): the run is answered by the local model.
+    expect(realRecallRes.usedCloud).toBe(false);
+    expect(realRecallRes.answer).toBe("local recall fallback");
     expect(realRecallRes.excludedPaths).toContain(`memory:${dreamingTagMem.memory.id}`);
-    expect(cloudPayloads).toHaveLength(1);
-    expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_FACT");
-    expect(cloudPayloads[0]).not.toContain("CONNECTOR_TAG_ONLY_SECRET");
-    expect(cloudPayloads[0]).not.toContain("TIMELINE_TAG_ONLY_SECRET");
-    expect(cloudPayloads[0]).not.toContain("LOCAL_ONLY_TAG_SECRET");
-    expect(cloudPayloads[0]).not.toContain("FULL_CONNECTOR_EMAIL_SECRET");
-    expect(cloudPayloads[0]).not.toContain("DREAMING_TAG_SECRET");
+    expect(realRecallRes.excludedPaths).toContain(`memory:${safeMem.memory.id}`);
+    expect(cloudPayloads).toHaveLength(0);
 
     // 2. Defense-in-depth: even if a Recall stub returns connector/local-only memories directly,
     // HybridPipeline propagates classification/connectorKind/tainted/trust/tags/connectorUri into policy evaluation
@@ -560,7 +557,8 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(stubBlocked.excludedPaths).toContain("memory:stub-conn-tag");
     expect(stubBlocked.excludedPaths).toContain("memory:stub-local-only");
 
-    // Non-connector outside_tainted memory remains cloud-redacted (allowed to cloud after scrubbing)
+    // A non-connector outside_tainted memory used to go to the cloud after scrubbing; now no
+    // saved memory does, and policy still names what it kept local.
     const mixedStubRecall = {
       relevant: async () => [
         {
@@ -595,12 +593,10 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       query: "web tainted summary",
       useRecall: true,
     });
-    expect(mixedRes.usedCloud).toBe(true);
+    expect(mixedRes.usedCloud).toBe(false);
     expect(mixedRes.excludedPaths).toContain("~/finance/statement.pdf");
-    expect(cloudPayloads).toHaveLength(1);
-    expect(cloudPayloads[0]).toContain("STUB_WEB_TAINTED_OK");
-    expect(cloudPayloads[0]).not.toContain("sk-secret-token-1234567890abcd");
-    expect(cloudPayloads[0]).not.toContain("STUB_CONN_URI_PAYLOAD");
+    expect(mixedRes.excludedPaths).toContain("memory:stub-outside-web");
+    expect(cloudPayloads).toHaveLength(0);
 
     store.close();
   });
@@ -760,17 +756,25 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       }),
       home: dir,
     });
+    // A benign screen goes to the cloud; a benign saved memory does not (it used to), so a
+    // run that recalled one is answered locally.
+    const r4Screen = await p4.run({
+      taskId: "benign-screen",
+      query: "module layering",
+      useScreen: true,
+    });
+    expect(r4Screen.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(r4Screen.scrubbedBrief).toContain("Clean adapter boundary");
     const r4 = await p4.run({
       taskId: "benign-screen-and-memory",
       query: "module layering",
       useScreen: true,
       useRecall: true,
     });
-    expect(r4.usedCloud).toBe(true);
+    expect(r4.usedCloud).toBe(false);
     expect(cloudCalls).toBe(1);
-    expect(r4.scrubbedBrief).toContain("BENIGN_ARCHITECTURE_NOTE");
-    expect(r4.scrubbedBrief).toContain("Clean adapter boundary");
-    expect(cloudPayloads[0]).toContain("BENIGN_ARCHITECTURE_NOTE");
+    expect(cloudPayloads.some((p) => p.includes("BENIGN_ARCHITECTURE_NOTE"))).toBe(false);
     db4.close();
   });
 
@@ -973,12 +977,12 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       text: "SAFE_PUBLIC_FACT README.md notes.md index.ts package.json docs.astranavi.local",
       provenanceClass: "owner_direct",
     });
-    expect(rBenign.usedCloud).toBe(true);
-    expect(cloudCalls).toBe(1);
-    expect(rBenign.scrubbedBrief).toContain("SAFE_PUBLIC_FACT");
-    expect(rBenign.scrubbedBrief).toContain("README.md");
-    expect(rBenign.scrubbedBrief).toContain("docs.astranavi.local");
-    expect(cloudPayloads[0]).toContain("SAFE_PUBLIC_FACT");
+    // No rule kept it local (only its id is listed, not a path or URL), but a saved memory
+    // never goes to an off-machine model (it used to): the local model answered.
+    expect(rBenign.usedCloud).toBe(false);
+    expect(rBenign.excludedPaths.every((p) => p.startsWith("memory:"))).toBe(true);
+    expect(cloudCalls).toBe(0);
+    expect(cloudPayloads).toEqual([]);
   });
 
   it("blocks Vault chunks with bare banking domains, private-window strings, or sensitive paths while preserving benign TODO comments and filenames", async () => {
@@ -2266,8 +2270,11 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       home: dir,
     });
     const rPublicV6 = await publicV6Pipe.run({ taskId: "public-v6", query: "TOK_V6_PUBLIC", useRecall: true });
-    expect(rPublicV6.usedCloud).toBe(true);
-    expect(rPublicV6.scrubbedBrief).toContain("public note");
+    // The rule did not match it (only the memory's id is listed, not its URL); it stays local
+    // only because saved memories never go off this machine (it used to be sent).
+    expect(rPublicV6.usedCloud).toBe(false);
+    expect(rPublicV6.excludedPaths.length).toBeGreaterThan(0);
+    expect(rPublicV6.excludedPaths.every((p) => p.startsWith("memory:"))).toBe(true);
     db.close();
 
     // 3. Benign vault README routes cleanly to cloud
@@ -2480,8 +2487,11 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       home: dir,
     });
     const rPublicV6 = await publicV6Pipe.run({ taskId: "public-v6-i11", query: "TOK_V6_NOSCHEME_PUBLIC", useRecall: true });
-    expect(rPublicV6.usedCloud).toBe(true);
-    expect(rPublicV6.scrubbedBrief).toContain("public note");
+    // The rule did not match it (only the memory's id is listed, not its URL); it stays local
+    // only because saved memories never go off this machine (it used to be sent).
+    expect(rPublicV6.usedCloud).toBe(false);
+    expect(rPublicV6.excludedPaths.length).toBeGreaterThan(0);
+    expect(rPublicV6.excludedPaths.every((p) => p.startsWith("memory:"))).toBe(true);
     db.close();
 
     // Benign vault README with /%2fusr/bin/env & %2fvar%2fwww%2fREADME.md routes cleanly to cloud
@@ -2612,6 +2622,11 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
           model: "gpt-4.1",
         },
       },
+      // hybrid.run uses a cloud model only when the task is bound to it.
+      routing: {
+        ...cfg.value.routing,
+        bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+      },
     });
 
     let cloudCalls = 0;
@@ -2641,6 +2656,7 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       const engine = daemon.getEngine();
       if (!engine) throw new Error("Expected daemon engine.");
       vi.spyOn(engine, "isDownloaded").mockResolvedValue(true);
+      vi.spyOn(engine, "hasLocalModelSync").mockReturnValue(true);
       vi.spyOn(engine, "sideQuestion").mockResolvedValue("local-rpc-fallback");
 
       daemon.getMemoryStore()?.getExclusionPolicy()?.addRule({
@@ -2675,6 +2691,12 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
         const benignRes = (await client.call("hybrid.run", {
           taskId: "gap6-rpc-benign",
           query: "Summarize clean TypeScript modules",
+          cloudConsent: true,
+          cloudConsentTarget: offMachineConsentKey({
+            provider: "openai",
+            scope: "remote-internet",
+            host: "api.openai.com",
+          }),
         })) as { usedCloud: boolean; provider: string; answer: string };
         expect(benignRes.usedCloud).toBe(true);
         expect(benignRes.provider).toBe("openai");

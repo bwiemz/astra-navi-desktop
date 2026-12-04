@@ -198,6 +198,7 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
           { emitEvent: () => undefined },
         )) as { ran: boolean }).ran,
       ).toBe(false);
+      // @ts-expect-error runDreamingNow takes no window: a caller cannot supply the gates.
       expect((await daemon.runDreamingNow({ gameActive: false, onAcPower: true })).ran).toBe(false);
 
       probeWindow = { ...probeWindow, gameActive: false, vramYielded: true };
@@ -211,6 +212,7 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
           { emitEvent: () => undefined },
         )) as { ran: boolean }).ran,
       ).toBe(false);
+      // @ts-expect-error runDreamingNow takes no window: a caller cannot supply the gates.
       expect((await daemon.runDreamingNow({ onAcPower: true })).ran).toBe(false);
 
       probeWindow = { ...probeWindow, onAcPower: true, gpuTempC: 76 };

@@ -666,6 +666,12 @@ export interface WyomingBridgeOptions {
   ) => Promise<{ audioPcm: Buffer; format: WyomingAudioFormat }>;
   /** Optional wake/satellite event hook. */
   onSatelliteEvent?: (event: WyomingEvent, remoteAddress: string) => void;
+  /**
+   * Checked on every authenticated frame other than `describe` and `ping`. A non-null
+   * reason (for example hands-off mode) refuses the frame with a `blocked` error, and the
+   * frame reaches neither the event bus nor `onSatelliteEvent`.
+   */
+  inputGate?: () => string | null;
 }
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -861,6 +867,7 @@ export class WyomingBridgeServer {
   private readonly onTranscribe?: WyomingBridgeOptions["onTranscribe"];
   private readonly onSynthesize?: WyomingBridgeOptions["onSynthesize"];
   private readonly onSatelliteEvent?: WyomingBridgeOptions["onSatelliteEvent"];
+  private readonly inputGate?: WyomingBridgeOptions["inputGate"];
   private server: Server | null = null;
   private readonly sockets = new Set<Socket>();
   private readonly drainingSockets = new Set<Socket>();
@@ -974,6 +981,7 @@ export class WyomingBridgeServer {
     this.onTranscribe = options.onTranscribe;
     this.onSynthesize = options.onSynthesize;
     this.onSatelliteEvent = options.onSatelliteEvent;
+    this.inputGate = options.inputGate;
   }
 
   isRemoteAddressAllowed(rawAddress: string | undefined): boolean {
@@ -1332,6 +1340,19 @@ export class WyomingBridgeServer {
           data: { code: "rate_limited", text: "Wyoming rate limit exceeded." },
         });
         return;
+      }
+
+      if (ev.type !== "describe" && ev.type !== "ping") {
+        const blockedReason = this.inputGate?.() ?? null;
+        if (blockedReason !== null) {
+          audioChunks = [];
+          audioBytes = 0;
+          writeEvent({
+            type: "error",
+            data: { code: "blocked", text: withoutSecrets(blockedReason) },
+          });
+          return;
+        }
       }
 
       this.onSatelliteEvent?.(ev, remoteIp);

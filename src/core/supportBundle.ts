@@ -107,6 +107,8 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "authToken",
   "keyPem",
   "privateKeyPem",
+  // Per-plugin connection settings can hold service URLs and tokens (e.g. Home Assistant).
+  "pluginConnections",
   "listeners",
   "localApi",
   "mcpServer",
@@ -263,6 +265,15 @@ export interface ConfigRedactionSource {
   };
   wave2?: {
     lanPeers?: readonly { id?: string | null; label?: string | null; endpoint?: string | null }[];
+    pluginConnections?: Readonly<
+      Record<
+        string,
+        {
+          destinations?: readonly string[];
+          settings?: Readonly<Record<string, string | number | boolean | readonly string[]>>;
+        }
+      >
+    >;
   };
   mcp?: {
     servers?: readonly {
@@ -295,7 +306,29 @@ export function collectConfigRedactionLists(
       .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
       .map((entry) => entry.trim());
 
+  // What a user connected a plugin to: its settings may hold tokens and passwords (secrets)
+  // and service URLs (identifiers); any of them is scrubbed wherever it appears as text.
+  const pluginConnections = Object.values(config.wave2?.pluginConnections ?? {});
+  const pluginSettingStrings = (key: (name: string) => boolean): string[] =>
+    pluginConnections.flatMap((c) =>
+      Object.entries(c?.settings ?? {}).flatMap(([name, value]) =>
+        !key(name)
+          ? []
+          : typeof value === "string"
+            ? [value]
+            : Array.isArray(value)
+              ? value.filter((v): v is string => typeof v === "string")
+              : [],
+      ),
+    );
+  // Only secret-named settings are strict credentials (scrubbed at any length); other text
+  // settings (URLs, hosts, modes, paths) go through the identifier rules, which skip very
+  // short values and common words.
+  const looksLikeSecretSetting = (name: string): boolean =>
+    /(token|secret|password|passwd|pass|pin|api[-_]?key|key|auth|credential|bearer)/i.test(name);
+
   const credentials = nonEmpty([
+    ...pluginSettingStrings(looksLikeSecretSetting),
     config.search?.braveApiKey,
     config.inference?.apiKey,
     config.providers?.openai?.apiKey,
@@ -323,6 +356,8 @@ export function collectConfigRedactionLists(
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
+    ...pluginConnections.flatMap((c) => c?.destinations ?? []),
+    ...pluginSettingStrings((name) => !looksLikeSecretSetting(name)),
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
     ...mcpRedaction.identifiers,

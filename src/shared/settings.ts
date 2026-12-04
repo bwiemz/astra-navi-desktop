@@ -27,6 +27,8 @@ export interface ProfileBackupSummary {
   storeKeyMode?: "raw" | "backup-passphrase";
   files: { name: string; bytes: number; sha256: string }[];
   totalBytes: number;
+  /** Files left out because they no longer open, and what to do about each. */
+  skipped?: { name: string; why: string }[];
 }
 
 export interface ProfileRestoreResult {
@@ -43,9 +45,12 @@ export interface EncryptionRecoveryStatusView {
   ciphertextDetected: boolean;
   existingCiphertextFiles: string[];
   recoveryEnvelopeConfigured: boolean;
+  /** A new recovery key can be made ("Make a New Recovery Key"): the data key is unlocked. */
   canRevealRecoveryKey: boolean;
   canSetRecoveryPassphrase: boolean;
   message: string | null;
+  /** A recovery key was made (first run, or after recovery) and the user has not saved it yet. */
+  recoveryKeyPending?: boolean;
 }
 
 export const TIER10_KEYS = [
@@ -53,7 +58,6 @@ export const TIER10_KEYS = [
   "modelCascade",
   "loraSubAgents",
   "predictivePrewarm",
-  "semanticBridges",
   "pushEvents",
   "hardwareTelemetry",
   "sessionContinuity",
@@ -143,7 +147,11 @@ export interface SettingsView {
   /** Configured external MCP servers (header/env values are redacted; only key names are sent). */
   mcpServers: McpServerView[];
   /** Readiness of the local semantic embedder used for natural-language MCP routing. */
-  semanticRoutingStatus?: "ready" | "downloading" | "unavailable";
+  semanticRoutingStatus?: "ready" | "downloading" | "unavailable" | "not-downloaded";
+  /** Whether the user allowed fetching the recall model (multilingual-e5-small). */
+  recallModelDownloadAllowed?: boolean;
+  /** Why the recall model last failed to load or download, when it did. */
+  recallModelFailure?: string | null;
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
@@ -190,6 +198,8 @@ export interface OfflineSettingsView {
   autoDetect: boolean;
   queuedJobs: number;
   lastCheckedAt: string | null;
+  /** What the last connectivity check found; null before one has run. */
+  reachable: boolean | null;
   reason: string | null;
 }
 
@@ -351,6 +361,8 @@ export interface McpServerView {
   toolCount: number;
   tools: McpToolSummaryView[];
   error: string | null;
+  /** Refused because its tools changed since they were pinned: what changed, to approve or not. */
+  pendingChange?: { fingerprint: string; summary: string };
 }
 
 /** Form payload submitted from Settings to add a new external MCP server. */
@@ -380,6 +392,20 @@ export interface CharacterSettingsView {
   sourceName: string;
   untrusted?: boolean;
   characterBundle: string | null;
+  /**
+   * A persona read from another agent's SOUL.md, shown for the owner to read. None of it is
+   * in use; the owner adopts any of it by typing it into the fields above.
+   */
+  importedPersona: {
+    from: "openclaw" | "hermes";
+    importedAt: string;
+    displayName: string;
+    userAddress?: string;
+    greetingStyle: string;
+    traits: string[];
+    speakInThirdPerson: boolean;
+    bio: string;
+  } | null;
 }
 
 /** Local `llama-server` + `mmproj` native vision status shown in Settings. */
@@ -515,6 +541,8 @@ export interface SettingsPatch {
     speakInThirdPerson: boolean;
     bio: string;
   }>;
+  /** Throws away a SOUL.md persona held from an import. */
+  discardImportedPersona?: true;
   inference?: Partial<{
     provider: InferenceProvider;
     preset: OpenAiServerPreset;
@@ -602,16 +630,24 @@ export interface SettingsBridge {
   ): Promise<{ ok: true; view: SettingsView; warning?: string } | { ok: false; why: string }>;
   /** Removes an external MCP server and disconnects it. */
   removeMcpServer(id: string): Promise<SettingsView>;
-  /** Enables or disables an external MCP server without deleting its config. */
+  /**
+   * Enables or disables an external MCP server without deleting its config. `note` says when
+   * it was enabled but waits to connect (a remote server while offline).
+   */
   toggleMcpServer(
     id: string,
     enabled: boolean,
-  ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  ): Promise<{ ok: boolean; view: SettingsView; error?: string; note?: string }>;
   /** Toggles whether read-only tools on an MCP server may run without confirmation before outside text is read. */
   setMcpReadOnlyAuto(id: string, on: boolean): Promise<SettingsView>;
   setMcpAlwaysOffer(id: string, on: boolean): Promise<SettingsView>;
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  /** Pins the changed tools a refused MCP server offers, if they are the ones shown, and connects it. */
+  approveMcpDrift(
+    id: string,
+    fingerprint: string,
+  ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Opens a file picker to import a Character Card (.json or .png) and applies its persona. */
   importPersonaCard(): Promise<
     { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
@@ -650,6 +686,17 @@ export interface SettingsBridge {
   forgetMemory(
     id: string,
   ): Promise<{ ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }>;
+  /**
+   * Settles a note marked "needs your review": `keep` this one (the notes it disagrees with
+   * are set aside) or keep `both` (not asked again unless one is edited). Correcting the note
+   * with `updateMemory` settles it too.
+   */
+  resolveMemoryReview(input: {
+    id: string;
+    choice: "keep" | "both";
+  }): Promise<
+    { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
+  >;
   /** Probes `/models` on an OpenAI-compatible endpoint to verify connectivity and discover models. */
   testInferenceBackend(input: { baseUrl: string; apiKey?: string }): Promise<OpenAiProbeResult>;
   /** Probes local GPU/VRAM/RAM and recommends the optimal brain tier & quantization. */
@@ -658,6 +705,8 @@ export interface SettingsBridge {
   previewVoice(name: string): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
+  /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
+  allowRecallModel(): Promise<SettingsView>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",
@@ -691,7 +740,14 @@ export interface SettingsBridge {
     | { ok: true; quarantineDir: string | null; movedFiles: string[] }
     | { ok: false; error: string }
   >;
+  /** Makes a new recovery key (the previous one stops working), pending until acknowledged. */
   revealRecoveryKey(): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
+  takePendingRecoveryKey(): Promise<
+    { ok: true; recoveryKey: string } | { ok: false; error: string }
+  >;
+  acknowledgeRecoveryKey(input: {
+    recoveryKey: string;
+  }): Promise<{ ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }>;
   setRecoveryPassphrase(input: { passphrase: string }): Promise<
     | { ok: true; status: EncryptionRecoveryStatusView }
     | { ok: false; error: string }
@@ -748,7 +804,8 @@ export interface SettingsBridge {
     | {
         ok: true;
         report: MigrationImportReport & {
-          appliedSoul: boolean;
+          appliedSoul: false;
+          soulHeldForReview: boolean;
           appliedMemories: number;
           appliedMcpServers: number;
         };
@@ -787,7 +844,6 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
         wyoming: { enabled: false },
       },
       tier10: {
-        semanticBridges: false,
         signedPlugins: false,
         workerMesh: false,
         stationFederation: false,

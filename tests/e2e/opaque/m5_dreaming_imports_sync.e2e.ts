@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
@@ -442,6 +443,8 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     const coordinator = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => reachable,
       onReplayJob: async (job) => {
         replayedPayloads.push(job.payload);
@@ -470,6 +473,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     // Daemon must wire autoDetect connectivity probing (updating `lastCheckedAt` as a non-empty timestamp string)
     // Use running daemon RPCs + 1 CLI status call against the live daemon to stay well under timeout.
+    // Auto-detection is off unless the user turns it on.
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     env.onDispose(() => daemon.stop());
     const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");
@@ -730,9 +737,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     });
     expect(cleanReport.soul).not.toBeNull();
 
-    const charJsonPath = join(envClean.dataDir, "import-staging", "character.json");
-    expect(existsSync(charJsonPath)).toBe(true);
-    const charObj = JSON.parse(await readFile(charJsonPath, "utf8")) as Record<string, unknown>;
+    // The imported persona travels in the report only: no plaintext staging copy on disk.
+    expect(existsSync(join(envClean.dataDir, "import-staging"))).toBe(false);
+    const charObj = cleanReport.soul as unknown as Record<string, unknown>;
     const soulMarkedUntrusted =
       charObj["untrusted"] === true ||
       charObj["trusted"] === false ||

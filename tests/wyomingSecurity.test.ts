@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalEventBus } from "../src/core/eventBus.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   WyomingBridgeServer,
@@ -272,7 +273,7 @@ describe("WyomingBridgeServer & WyomingTcpClient Security Hardening (F14c)", () 
     });
     await daemon.start();
     try {
-      const token = "astra_tok_daemon_wyoming_auth_123456";
+      const token = generateListenerToken();
       await daemon.getConfigStore().update({
         listeners: {
           ...daemon.getConfigStore().value.listeners,

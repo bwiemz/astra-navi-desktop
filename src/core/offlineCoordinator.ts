@@ -2,9 +2,16 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ProviderLocality } from "./providers/types.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 export type NetworkInterfacesProvider = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+
+/** Said when a remote MCP server saved, enabled or approved offline is left to connect later. */
+export const REMOTE_MCP_WAITS_OFFLINE =
+  "Offline mode is on, so this remote MCP server connects when you are back online " +
+  "(astra offline replay, or Replay Outbox in Settings).";
 
 /**
  * Zero-packet, zero-DNS synchronous check inspecting OS network interfaces.
@@ -45,6 +52,11 @@ export interface OfflineState {
   forcedOffline: boolean;
   autoDetect: boolean;
   lastCheckedAt: string | null;
+  /**
+   * Whether the last connectivity check reached the network (null before one has run). With
+   * auto-detection off it is only reported: the app stays online unless forced offline.
+   */
+  reachable: boolean | null;
   queuedJobs: number;
 }
 
@@ -62,7 +74,10 @@ export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<OutboxRepl
 
 export interface OfflineCoordinatorOptions {
   outboxFile?: string;
+  /** With a store the outbox (what waits to be sent) is kept sealed, as `offline-outbox.enc`. */
+  encryptedStore?: EncryptedStore;
   forcedOffline?: boolean;
+  /** Probe connectivity (`checkConnectivity`). Off unless true. */
   autoDetect?: boolean;
   initialOnline?: boolean;
   probeConnectivity?: () => Promise<boolean>;
@@ -72,6 +87,7 @@ export interface OfflineCoordinatorOptions {
 
 export class OfflineCoordinator {
   private readonly outboxFile?: string;
+  private readonly sealedOutbox: SealedDocument | null;
   private readonly probeConnectivity?: () => Promise<boolean>;
   private readonly onStateChange?: (state: OfflineState) => void;
   private onReplayJob?: OutboxReplayHandler;
@@ -80,6 +96,7 @@ export class OfflineCoordinator {
   private autoDetect: boolean;
   private reason: string | null;
   private lastCheckedAt: string | null = null;
+  private reachable: boolean | null = null;
   private outbox: DeferredOutboxJob[] = [];
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
@@ -87,11 +104,16 @@ export class OfflineCoordinator {
 
   constructor(options: OfflineCoordinatorOptions = {}) {
     this.outboxFile = options.outboxFile;
+    this.sealedOutbox =
+      options.outboxFile && options.encryptedStore
+        ? new SealedDocument(options.outboxFile, options.encryptedStore)
+        : null;
     this.probeConnectivity = options.probeConnectivity;
     this.onReplayJob = options.onReplayJob;
     this.onStateChange = options.onStateChange;
     this.forcedOffline = options.forcedOffline === true;
-    this.autoDetect = options.autoDetect !== false;
+    // Off unless asked for: a caller that does not say gets no probes and no packets.
+    this.autoDetect = options.autoDetect === true;
     this.online = options.initialOnline ?? true;
     this.reason = this.forcedOffline
       ? "Offline reduced mode forced by user."
@@ -112,9 +134,15 @@ export class OfflineCoordinator {
     const file = this.outboxFile;
     this.loadPromise ??= (async () => {
       try {
-        const raw = await readFile(file, "utf8");
-        await chmod(file, 0o600).catch(() => undefined);
-        const parsed = JSON.parse(raw) as unknown;
+        const sealed = this.sealedOutbox;
+        let raw: string | null;
+        if (sealed) {
+          raw = await sealed.read();
+        } else {
+          raw = await readFile(file, "utf8");
+          await chmod(file, 0o600).catch(() => undefined);
+        }
+        const parsed = raw === null ? null : (JSON.parse(raw) as unknown);
         if (Array.isArray(parsed)) {
           const fromDisk = parsed.filter(
             (item): item is DeferredOutboxJob =>
@@ -150,9 +178,14 @@ export class OfflineCoordinator {
     if (!this.outboxFile) return;
     const file = this.outboxFile;
     const payload = JSON.stringify(this.outbox, null, 2);
+    const sealed = this.sealedOutbox;
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
@@ -172,12 +205,19 @@ export class OfflineCoordinator {
       forcedOffline: this.forcedOffline,
       autoDetect: this.autoDetect,
       lastCheckedAt: this.lastCheckedAt,
+      reachable: this.reachable,
       queuedJobs: this.outbox.length,
     };
   }
 
   setAutoDetect(enabled: boolean): OfflineState {
     this.autoDetect = enabled;
+    if (!enabled && !this.online) {
+      // What auto-detection last saw no longer decides anything, and with it off nothing
+      // would ever look again: so the app is not left offline. Forced offline stays.
+      this.online = true;
+      this.reason = this.forcedOffline ? "Offline reduced mode forced by user." : null;
+    }
     const state = this.getState();
     this.onStateChange?.(state);
     return state;
@@ -267,8 +307,17 @@ export class OfflineCoordinator {
     } catch {
       reachable = false;
     }
-    this.setOnline(reachable);
-    if (!this.isOffline() && this.onReplayJob && this.outbox.length > 0) {
+    this.reachable = reachable;
+    if (this.autoDetect) {
+      this.setOnline(reachable);
+    } else {
+      // A check the user asked for with auto-detection off reports what it found and changes
+      // nothing else: with it off nothing would ever look again, so an unreachable result
+      // would leave the app offline for good. Offline mode is the user's to force.
+      this.lastCheckedAt = new Date().toISOString();
+      this.onStateChange?.(this.getState());
+    }
+    if (reachable && !this.isOffline() && this.onReplayJob && this.outbox.length > 0) {
       await this.replayOutbox(this.onReplayJob);
     }
     return this.getState();

@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -14,9 +13,11 @@ import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
-import { Brain } from "../core/brain.ts";
+import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
+import { SealedConfigSecrets } from "../core/configSecrets.ts";
+import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
 import {
@@ -27,8 +28,18 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
-import { LocalEmbedder } from "../core/embedder.ts";
-import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
+import {
+  LocalEmbedder,
+  RECALL_MODEL_NAME,
+  RECALL_MODEL_SIZE_MB,
+  type EmbedderStatus,
+} from "../core/embedder.ts";
+import {
+  EncryptedStore,
+  KeyUnavailableError,
+  RECOVERY_KEY_PENDING_NOTICE,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
@@ -36,7 +47,13 @@ import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
-import { HybridPipeline } from "../core/hybridPipeline.ts";
+import {
+  costAuditEntryForHybridOutcome,
+  HybridPipeline,
+  type HybridCloudCall,
+  type HybridPipelineRequest,
+  type HybridPipelineResult,
+} from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
@@ -46,14 +63,17 @@ import {
   type EcosystemSubsystemHandle,
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
-import { McpHub } from "../core/mcpClient.ts";
+import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
+import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
   MemoryConnectorManager,
   ScreenTimelineConnector,
   requireSingleConnectorKind,
   type ConnectorKind,
+  type ActiveWindowInfo,
   type ConnectorOptInState,
+  type ConnectorPurgeResult,
 } from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
 import {
@@ -72,7 +92,7 @@ import {
 } from "../core/missionPlan.ts";
 import { judgeStep, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
-import { ModelRouter } from "../core/modelRouter.ts";
+import { ModelRouter, unusedBindingBaseUrlMessage } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
 import {
@@ -80,11 +100,13 @@ import {
   OfflineCoordinator,
   type DeferredOutboxJob,
   type NetworkInterfacesProvider,
+  type OfflineState,
 } from "../core/offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
   offMachineConsentKey,
+  providerSendsToBindingBaseUrl,
   type EffectiveInferenceLocality,
   type OpenAiServerPreset,
 } from "../core/openaiBackend.ts";
@@ -95,7 +117,11 @@ import {
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
 } from "../core/peerSync.ts";
-import { PluginSandbox, type PluginSandboxResult } from "../core/pluginSandbox.ts";
+import {
+  astraListenerPorts,
+  PluginSandbox,
+  type PluginSandboxResult,
+} from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
   type PluginPermissionScope,
@@ -142,14 +168,18 @@ import {
 } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import {
+  adapterBaseUrl,
   AnthropicAdapter,
   GeminiAdapter,
   LocalLlamaAdapter,
   MlxAdapter,
   OpenAiAdapter,
+  isLocalOnlyLocality,
   validateProviderEndpointUrl,
+  type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
+import { ramBackedDir } from "../core/ramDir.ts";
 import { Reach } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
@@ -164,6 +194,8 @@ import {
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
+  holdImportedPersona,
+  removeLegacyImportStaging,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -180,13 +212,15 @@ import { tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import {
+  ensureKeyBoundSyncNodeId,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
 } from "../core/sync/memorySyncBridge.ts";
+import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
-import { VaultRagIndex } from "../core/vaultRag.ts";
+import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
@@ -274,6 +308,18 @@ interface RegisteredSubsystem {
   lastError?: string;
 }
 
+/** Whether her notes are found by meaning (the recall model) or by their words only. */
+export interface RecallModelStatus {
+  model: string;
+  sizeMb: number;
+  /** The user's yes to fetching it from Hugging Face. */
+  downloadAllowed: boolean;
+  onDisk: boolean;
+  state: EmbedderStatus;
+  matching: "meaning" | "words";
+  detail: string;
+}
+
 export interface DaemonUiBridge {
   onBrainEvent?: (event: BrainEvent) => void;
   onEngineStatus?: (status: EngineStatus) => void;
@@ -336,8 +382,9 @@ export interface AstraDaemonOptions {
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
-  syncNodeId?: string;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
+  /** Replaces the desktop's window list for the screen timeline observer (tests). */
+  activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   engineOverrides?: {
     lean: boolean;
     gameOnCard?: () => Promise<string | null>;
@@ -370,12 +417,55 @@ export interface AstraDaemonOptions {
   uiBridge?: DaemonUiBridge;
 }
 
+/**
+ * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
+ * (its own checks stop it), and its later failure is not left unhandled.
+ */
+function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  why: string,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      void work.catch(() => undefined);
+      reject(new Error(why));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+/**
+ * Upgrades the package database already on this PC knows of, or null when that cannot be
+ * told. Read with `pacman -Qu`, which works from the local copy only: `checkupdates`, used
+ * before, downloads fresh package lists from the mirrors, and nothing leaves the machine
+ * unasked. The count is as fresh as the user's last `pacman -Sy`.
+ */
 async function pendingUpdates(): Promise<number | null> {
   try {
-    const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
+    const { stdout } = await execFileAsync("pacman", ["-Qu"], { timeout: 25_000 });
     return stdout.split("\n").filter((line) => line.trim().length > 0).length;
   } catch (error) {
-    return (error as { code?: number }).code === 2 ? 0 : null;
+    // `pacman -Qu` exits 1, saying nothing, when there is nothing to upgrade.
+    const failed = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    const said = `${String(failed.stdout ?? "")}${String(failed.stderr ?? "")}`;
+    const quiet = said.trim() === "";
+    return failed.code === 1 && quiet ? 0 : null;
   }
 }
 
@@ -415,8 +505,12 @@ export class AstraDaemon {
   private modelRouter: ModelRouter | null = null;
   private hybridPipeline: HybridPipeline | null = null;
   private vaultRagIndex: VaultRagIndex | null = null;
+  /** The approved folders `vaultRagIndex` was built for, and its read of them in progress. */
+  private vaultRagRootsKey = "";
+  private vaultRagIndexing: Promise<VaultReindexStats | null> | null = null;
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
+  private syncPairing: SyncPairing | null = null;
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
@@ -427,6 +521,8 @@ export class AstraDaemon {
   private sight: Sight | null = null;
   private noticeWatch: NoticeWatch | null = null;
   private reach: Reach | null = null;
+  /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
+  private continuity: SessionContinuityManager | null = null;
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -465,13 +561,20 @@ export class AstraDaemon {
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
+  /** The offline mode last seen, so going offline is acted on once per change. */
+  private offlineMode: OfflineState["mode"] = "normal";
+  /** What going offline set off (remote MCP servers put in the outbox), in order. */
+  private offlineDeferral: Promise<void> = Promise.resolve();
   private dreamingRunning = false;
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
   private lastTurnEndedAtMs = 0;
-  private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
+  /** Saved binding addresses already reported as set aside, so each is warned about once. */
+  private readonly warnedUnusedBindingUrls = new Set<string>();
   private lastEffectiveConsentTarget = "";
+  /** Where each hybrid.run brief now out at a model off this machine is going. */
+  private readonly hybridCallsOut: EffectiveInferenceLocality[] = [];
 
   readonly traces = new TraceKeeper(40);
   readonly awayTraces = new TraceKeeper(20);
@@ -539,6 +642,23 @@ export class AstraDaemon {
   }
   getScreenTimeline(): ScreenTimelineConnector | null {
     return this.screenTimeline;
+  }
+
+  /**
+   * Deletes everything one connector brought in (or one item of it, with `item`) from every
+   * store and index, including notes that came from it and Recall's copies of them.
+   */
+  async purgeConnectorData(
+    target: { kind: unknown } | { item: unknown },
+  ): Promise<ConnectorPurgeResult> {
+    if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+    const result =
+      "kind" in target
+        ? await this.connectorManager.purgeConnector(target.kind)
+        : await this.connectorManager.purgeItem(target.item);
+    this.recall?.drop(result.memoryIds);
+    if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
+    return result;
   }
   getMemoryDreamer(): MemoryDreamer | null {
     return this.memoryDreamer;
@@ -661,21 +781,44 @@ export class AstraDaemon {
       throw new Error("Sync subsystem cannot initialize before core stores.");
     }
     if (!this.syncEngine || !this.syncBridge) {
-      const nodeId =
-        this.options.syncNodeId?.trim() ||
-        `desktop-${createHash("sha1").update(this.getWorkspaceDir()).digest("hex").slice(0, 8)}`;
       const enc = this.encryptedStore ?? this.store.getEncryptedStore() ?? undefined;
-      const identity = loadOrCreateUserSyncIdentity(nodeId, this.dataPath, enc);
-      const trustedPeers: Record<string, string> = {};
-      for (const peer of this.config.value.wave2.lanPeers) {
-        trustedPeers[peer.id] = peer.publicKeyPem;
+      // The node id is derived from the device's signing key, so no device can claim another's.
+      const identity = ensureKeyBoundSyncNodeId(
+        loadOrCreateUserSyncIdentity(undefined, this.dataPath, enc),
+        this.dataPath,
+        enc,
+      );
+      const { nodeId } = identity;
+      // Settings entries listed under a peer's former id follow it to its key-bound id.
+      const aliases = identity.nodeIdAliases ?? {};
+      const lanPeers = this.config.value.wave2.lanPeers;
+      if (lanPeers.some((p) => aliases[p.id])) {
+        void this.config
+          .update({
+            wave2: {
+              ...this.config.value.wave2,
+              lanPeers: lanPeers.map((p) => ({ ...p, id: aliases[p.id] ?? p.id })),
+            },
+          })
+          .catch((error: unknown) => {
+            // The resolver below still matches the former ids, so sync keeps working meanwhile.
+            this.uiBridge.onError?.("sync", error);
+          });
       }
+      // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
+      // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({
         nodeId,
-        sharedSecret: Buffer.from(identity.rootKeyHex, "hex"),
         privateKeyPem: identity.ed25519PrivateKeyPem,
         publicKeyPem: identity.ed25519PublicKeyPem,
-        trustedPeers,
+        pairedPeerKeys: (peerId) => {
+          const listed = this.config.value.wave2.lanPeers.find(
+            (p) => (aliases[p.id] ?? p.id) === peerId,
+          );
+          const keys = this.syncBridge?.pairedPeerKeys(peerId) ?? null;
+          if (!listed || !keys) return null;
+          return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
+        },
       });
       this.syncBridge = new MemorySyncBridge({
         dataDir: this.dataPath,
@@ -693,6 +836,15 @@ export class AstraDaemon {
     }
     return { engine: this.syncEngine, bridge: this.syncBridge };
   }
+  /** One-time-code device pairing for E2E sync (served on `POST /sync/pair` of the /sync listener). */
+  getSyncPairing(): SyncPairing {
+    this.syncPairing ??= new SyncPairing({
+      ensureSync: () => this.ensureSyncSubsystem(),
+      config: this.config,
+      listenerUrl: () => this.getListenersStatus().sync?.baseUrl ?? null,
+    });
+    return this.syncPairing;
+  }
   getSyncStatus(): {
     initialized: boolean;
     nodeId: string | null;
@@ -702,17 +854,23 @@ export class AstraDaemon {
     listenerRunning: boolean;
     listenerUrl: string | null;
     identity: ReturnType<MemorySyncBridge["getIdentity"]> | null;
+    recentRejections: ReturnType<MemorySyncBridge["recentRejections"]>;
   } {
     const ls = this.getListenersStatus().sync;
     return {
       initialized: Boolean(this.syncEngine && this.syncBridge),
       nodeId: this.syncEngine?.nodeId ?? null,
-      pairedPeers: this.config.value.wave2.lanPeers.length,
+      // Devices this one has really paired with, not every peer listed in the Workbench:
+      // listing a peer is not pairing it, and with no sync identity nothing is paired.
+      pairedPeers: this.config.value.wave2.lanPeers.filter(
+        (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+      ).length,
       recordCount: this.syncEngine?.allRecords(false).length ?? 0,
       listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
       listenerRunning: ls?.running ?? false,
       listenerUrl: ls?.baseUrl ?? null,
       identity: this.syncBridge?.getIdentity() ?? null,
+      recentRejections: this.syncBridge?.recentRejections() ?? [],
     };
   }
   getTraceFile(): TraceFile {
@@ -800,7 +958,12 @@ export class AstraDaemon {
     await this.missions?.stopAll();
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
-  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+  async runQueuedTask(
+    task: string,
+    signal?: AbortSignal,
+    jobId?: string,
+    onOutsideText?: () => void,
+  ): Promise<string> {
     if (this.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
     }
@@ -828,11 +991,29 @@ export class AstraDaemon {
     ) {
       throw new Error("No model provider available to execute queued task.");
     }
-    const res = await this.sendChat({
-      taskId,
-      text: cleanTask,
-    });
-    return res.reply;
+    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is, and
+    // this run returns at once: it does not wait behind other chats or the user's own turn.
+    const stop = (): void => this.brain?.cancelTask(taskId);
+    signal?.addEventListener("abort", stop, { once: true });
+    // The turn runs in her conversation: if it held outside text before or after, so may
+    // the reply (and an error), and the job is marked so listeners never hand it out.
+    if (this.brain.hasReadOutsideText()) onOutsideText?.();
+    try {
+      const res = await unlessAborted(
+        this.sendChat({
+          taskId,
+          text: cleanTask,
+          ...(signal ? { signal } : {}),
+        }),
+        signal,
+        "Queued task stopped.",
+      );
+      if (signal?.aborted) throw new Error("Queued task stopped.");
+      return res.reply;
+    } finally {
+      if (this.brain?.hasReadOutsideText()) onOutsideText?.();
+      signal?.removeEventListener("abort", stop);
+    }
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginRegistry;
@@ -880,6 +1061,7 @@ export class AstraDaemon {
         pluginsDir,
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
+        reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
         ...(this.options.pluginSandboxOptions?.platform !== undefined
           ? { platform: this.options.pluginSandboxOptions.platform }
           : {}),
@@ -1114,6 +1296,8 @@ export class AstraDaemon {
       };
     }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
+    // What the user connected this plugin to: extra broker destinations and its settings.
+    const connection = this.config.value.wave2.pluginConnections[pluginId];
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1122,6 +1306,10 @@ export class AstraDaemon {
       action: toolName,
       input,
       ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
+      ...(connection && connection.destinations.length > 0
+        ? { networkDestinations: connection.destinations }
+        : {}),
+      ...(connection ? { settings: connection.settings } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
@@ -1309,14 +1497,22 @@ export class AstraDaemon {
   }
 
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality {
-    if (this.activeTurnLocalityOverride) {
-      return this.activeTurnLocalityOverride;
-    }
+    // While a hybrid.run brief is out at a model off this machine, that is where inference is.
+    const hybridOut = taskId === undefined ? this.hybridCallsOut.at(-1) : undefined;
+    return hybridOut ?? this.routeLocality(taskId);
+  }
+
+  /** Where the task's chat turns go: its binding, as the router resolves it for the turn. */
+  private routeLocality(taskId?: string): EffectiveInferenceLocality {
     if (this.engine) {
       return this.engine.effectiveLocality(taskId);
     }
+    return this.boundLocality(taskId ?? "default");
+  }
+
+  /** Where the model a task is bound to runs, from the binding alone. */
+  private boundLocality(activeTask: string): EffectiveInferenceLocality {
     const cfg = this.config.value;
-    const activeTask = taskId ?? "default";
     const binding =
       this.modelRouter?.getExplicitBinding(activeTask) ??
       cfg.routing.bindings[activeTask] ??
@@ -1335,7 +1531,7 @@ export class AstraDaemon {
   }
 
   grantOffMachineSessionConsent(targetKey?: string): string {
-    const loc = this.getEffectiveInferenceLocality();
+    const loc = this.routeLocality();
     const key = targetKey?.trim() || offMachineConsentKey(loc);
     this.offMachineConsentedTargets.add(key);
     this.brain?.grantOffMachineConsent(key);
@@ -1360,19 +1556,12 @@ export class AstraDaemon {
       const providerRaw = colon > 0 ? trimmedOverride.slice(0, colon).trim() : "";
       const modelId = colon > 0 ? trimmedOverride.slice(colon + 1).trim() : "";
       if (isValidProviderKind(providerRaw) && modelId) {
-        activeTarget = describeEffectiveInferenceLocality({
-          inference: this.config.value.inference,
-          binding: {
-            provider: providerRaw,
-            modelId,
-          },
-          providers: this.config.value.providers,
-        });
+        activeTarget = this.describeModelOverrideLocality({ provider: providerRaw, modelId });
       } else {
-        activeTarget = this.getEffectiveInferenceLocality(taskId);
+        activeTarget = this.routeLocality(taskId);
       }
     } else {
-      activeTarget = this.getEffectiveInferenceLocality(taskId);
+      activeTarget = this.routeLocality(taskId);
     }
     const key = offMachineConsentKey(activeTarget);
     const consented =
@@ -1387,6 +1576,52 @@ export class AstraDaemon {
     };
   }
 
+  /** Where a one-off `--model` would send a turn. */
+  private describeModelOverrideLocality(override: TurnModelOverride): EffectiveInferenceLocality {
+    return describeEffectiveInferenceLocality({
+      inference: this.config.value.inference,
+      binding: { provider: override.provider, modelId: override.modelId },
+      providers: this.config.value.providers,
+    });
+  }
+
+  /**
+   * Binds a task as the config has it. A saved `baseUrl` the provider would not send to
+   * (Anthropic, Gemini, the built-in model) is set aside with a warning: such bindings
+   * were accepted before `model.bindTask` refused them, and a config that still has one
+   * must start, routed and described by the provider's own address.
+   */
+  private bindFromConfig(
+    router: ModelRouter,
+    taskId: string,
+    binding: Config["routing"]["bindings"][string],
+  ): void {
+    const savedUrl = binding.baseUrl?.trim();
+    const keepUrl = savedUrl !== undefined && providerSendsToBindingBaseUrl(binding.provider);
+    if (savedUrl && !keepUrl) {
+      const warned = `${taskId}\u0000${binding.provider}\u0000${savedUrl}`;
+      if (!this.warnedUnusedBindingUrls.has(warned)) {
+        this.warnedUnusedBindingUrls.add(warned);
+        let host = "an address";
+        try {
+          host = new URL(savedUrl).host || host;
+        } catch {
+          // Not a URL: named without it.
+        }
+        console.warn(
+          `[daemon] routing.bindings.${taskId}: ignoring its baseUrl (${host}). ${unusedBindingBaseUrlMessage(binding.provider)}`,
+        );
+      }
+    }
+    router.bindTask({
+      taskId,
+      provider: binding.provider,
+      modelId: binding.modelId,
+      ...(keepUrl && binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+      ...(binding.preset ? { preset: binding.preset } : {}),
+    });
+  }
+
   syncRoutingAndOfflineFromConfig(): void {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
@@ -1396,59 +1631,128 @@ export class AstraDaemon {
     }
     if (this.modelRouter) {
       this.registerProvidersFromConfig(cfg);
+      // A binding taken out of the config (Settings, a hand edit) is taken off the router too.
+      for (const { taskId } of this.modelRouter.listBindings()) {
+        if (!Object.hasOwn(cfg.routing.bindings, taskId)) this.modelRouter.unbindTask(taskId);
+      }
       for (const [taskId, binding] of Object.entries(cfg.routing.bindings)) {
-        this.modelRouter.bindTask({
-          taskId,
-          provider: binding.provider,
-          modelId: binding.modelId,
-          ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
-          ...(binding.preset ? { preset: binding.preset } : {}),
-        });
+        this.bindFromConfig(this.modelRouter, taskId, binding);
       }
       this.modelRouter.setCascadeConfig({
         enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
       });
     }
-    const nextLoc = this.getEffectiveInferenceLocality();
+    const nextLoc = this.routeLocality();
     const nextKey = nextLoc.leavesMachine ? offMachineConsentKey(nextLoc) : "";
     if (this.lastEffectiveConsentTarget && this.lastEffectiveConsentTarget !== nextKey) {
       this.clearOffMachineSessionConsent();
     }
     this.lastEffectiveConsentTarget = nextKey;
     this.syncVaultRagFromConfig();
-    this.hybridPipeline?.setCloudAdapter(this.resolvePreferredCloudAdapter());
     this.syncDreamingTimer();
     this.syncOfflineTimer();
     this.uiBridge.onRouteChanged?.();
   }
 
-  private resolvePreferredCloudAdapter() {
-    if (!this.modelRouter) return undefined;
-    const cfg = this.config.value;
-    const bound = cfg.routing.bindings["reasoning"]?.provider ?? cfg.routing.bindings["default"]?.provider;
-    if (
-      (bound === "anthropic" || bound === "openai" || bound === "gemini") &&
-      cfg.providers[bound].enabled
-    ) {
-      const adapter = this.modelRouter.getProvider(bound);
-      if (adapter) return adapter;
-    }
-    for (const kind of ["anthropic", "openai", "gemini"] as const) {
-      if (!cfg.providers[kind].enabled) continue;
-      const adapter = this.modelRouter.getProvider(kind);
-      if (adapter) return adapter;
-    }
-    return undefined;
+  /**
+   * The model off this machine a hybrid.run task is bound to (its own binding, else the
+   * default one), or undefined: then the run is answered locally, whatever cloud providers
+   * are enabled. An enabled provider is not a binding.
+   */
+  private hybridCloudTarget(
+    taskId: string,
+  ): { adapter: ProviderAdapter; modelId: string } | undefined {
+    const bound = this.modelRouter?.boundAdapterForTask(taskId);
+    if (!bound || isLocalOnlyLocality(bound.adapter.locality)) return undefined;
+    return { adapter: bound.adapter, modelId: bound.binding.modelId };
+  }
+
+  /**
+   * Where a hybrid run's cloud call really goes: the adapter the pipeline picked for it, at
+   * the address that adapter sends to. Not the task's binding read again: the run keeps the
+   * adapter it started with, so a task rebound meanwhile says nothing about this call.
+   */
+  private hybridCallLocality(call: HybridCloudCall): EffectiveInferenceLocality {
+    const modelId = call.modelId ?? "";
+    const baseUrl = adapterBaseUrl(call.adapter, modelId);
+    return describeEffectiveInferenceLocality({
+      inference: this.config.value.inference,
+      activeRoute: {
+        provider: call.adapter.id,
+        modelId,
+        locality: call.adapter.locality,
+        ...(baseUrl ? { baseUrl } : {}),
+      },
+      providers: this.config.value.providers,
+    });
+  }
+
+  /**
+   * Runs hybrid.run with the chat's rules for leaving the machine: consent, badge, audit.
+   * Consent sent with the run covers only the model it names (`consent.target`, an
+   * `offMachineConsentKey`), and only if the call really goes there: a bare yes names no
+   * model, so it covers none. Without a match, "Allow for session" for that model is the
+   * only other cover; anything else is refused before the brief leaves, and audited.
+   */
+  private async runHybrid(
+    request: HybridPipelineRequest,
+    consent: { given: boolean; target: string | null },
+  ): Promise<HybridPipelineResult> {
+    if (!this.hybridPipeline) throw new Error("HybridPipeline is not initialized.");
+    const costAudit =
+      this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null;
+    let out: EffectiveInferenceLocality | null = null;
+    return this.hybridPipeline.run({
+      ...request,
+      beforeCloudCall: (call) => {
+        const loc = this.hybridCallLocality(call);
+        const key = offMachineConsentKey(loc);
+        const consented =
+          (consent.given && consent.target === key) ||
+          this.offMachineConsentedTargets.has(key) ||
+          (this.brain?.hasOffMachineConsent(key) ?? false);
+        if (!consented) {
+          const where = `${loc.provider} (${loc.host ?? loc.scope})`;
+          const why = !consent.given
+            ? ""
+            : consent.target
+              ? ` The consent sent names ${consent.target}, not this model.`
+              : " The consent sent names no model.";
+          throw new Error(
+            `Off-machine inference consent required for ${where}.${why} Pass cloudConsent: true with cloudConsentTarget: "${key}" (RPC) once the user has agreed to this model, or allow it for the session first.`,
+          );
+        }
+        out = loc;
+        this.hybridCallsOut.push(loc);
+        this.uiBridge.onRouteChanged?.();
+      },
+      onCloudOutcome: (outcome) => {
+        if (out) {
+          const at = this.hybridCallsOut.indexOf(out);
+          if (at >= 0) this.hybridCallsOut.splice(at, 1);
+          out = null;
+          this.uiBridge.onRouteChanged?.();
+        }
+        costAudit?.record(costAuditEntryForHybridOutcome(outcome));
+      },
+    });
   }
 
   private syncVaultRagFromConfig(): VaultRagIndex | undefined {
     const roots = this.config.value.wave2.vaultRoots;
     if (!roots.length || !this.environment) {
       this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+      this.vaultRagIndexing = null;
       this.hybridPipeline?.setVaultRag(undefined, []);
       this.recall?.setVaultRag(null);
       return undefined;
     }
+    // Every config change comes through here: an index for the same folders is kept, not
+    // rebuilt and read again from disk.
+    const rootsKey = JSON.stringify(roots);
+    if (this.vaultRagIndex && rootsKey === this.vaultRagRootsKey) return this.vaultRagIndex;
+    this.vaultRagRootsKey = rootsKey;
     this.vaultRagIndex = new VaultRagIndex({
       approvedRoots: roots,
       policyContext: {
@@ -1461,13 +1765,35 @@ export class AstraDaemon {
     });
     this.hybridPipeline?.setVaultRag(this.vaultRagIndex, roots);
     this.recall?.setVaultRag(this.vaultRagIndex);
-    return this.vaultRagIndex;
+    // A new index holds nothing until it has read the folders: read them now, in the
+    // background, or searching the approved folders would find nothing.
+    const index = this.vaultRagIndex;
+    this.vaultRagIndexing = index.reindex().catch((error: unknown) => {
+      this.uiBridge.onError?.("vault", error);
+      return null;
+    });
+    return index;
+  }
+
+  /**
+   * Reads the approved Vault folders again (the Workbench's Reindex), so files added or
+   * changed since are searched. Null when no folder is approved.
+   */
+  async reindexVault(): Promise<VaultReindexStats | null> {
+    const index = this.syncVaultRagFromConfig();
+    if (!index) return null;
+    await this.vaultRagIndexing;
+    if (index !== this.vaultRagIndex) return this.reindexVault();
+    const run = index.reindex();
+    this.vaultRagIndexing = run.catch(() => null);
+    return run;
   }
 
   private async syncWithPairedPeers(): Promise<{
     syncedPeers: number;
     appliedFromPeers: number;
     errors: string[];
+    memory?: Awaited<ReturnType<MemorySyncBridge["applyRemoteChanges"]>>;
   }> {
     const peers = this.config.value.wave2.lanPeers;
     if (peers.length === 0) {
@@ -1479,14 +1805,16 @@ export class AstraDaemon {
     let appliedFromPeers = 0;
     const errors: string[] = [];
     for (const peer of peers) {
+      // Devices without a listener (no endpoint) sync by calling this one; nothing to dial.
+      if (!peer.endpoint.trim()) continue;
       try {
         const parsed = new URL(peer.endpoint);
         const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-        engine.trustPeer(peer.id, peer.publicKeyPem);
         const res = await syncWithLanPeer({
           engine,
           host: parsed.hostname,
           port,
+          peerNodeId: peer.id,
           timeoutMs: 4000,
         });
         if (res.ok) {
@@ -1499,8 +1827,8 @@ export class AstraDaemon {
         errors.push(`${peer.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    await bridge.applyRemoteChanges();
-    return { syncedPeers, appliedFromPeers, errors };
+    const memory = await bridge.applyRemoteChanges();
+    return { syncedPeers, appliedFromPeers, errors, memory };
   }
 
   private hasOffMachineFeaturesEnabled(): boolean {
@@ -1554,16 +1882,62 @@ export class AstraDaemon {
     }
   }
 
+  /**
+   * `astra offline on|off`: saved in config. What going offline puts in the outbox (remote MCP
+   * servers) is there before this returns.
+   */
+  async setForcedOffline(forced: boolean): Promise<OfflineState | null> {
+    this.offlineCoordinator?.setForcedOffline(forced);
+    await this.config.update({ offline: { ...this.config.value.offline, forced } });
+    await this.offlineDeferral;
+    return this.offlineCoordinator?.getState() ?? null;
+  }
+
+  /** Acts on going offline (once per change): remote MCP servers go into the outbox. */
+  private noteOfflineState(state: OfflineState): void {
+    const was = this.offlineMode;
+    this.offlineMode = state.mode;
+    if (state.mode !== "offline_reduced" || was === "offline_reduced") return;
+    this.offlineDeferral = this.offlineDeferral
+      .then(() => this.deferRemoteMcpWhileOffline())
+      .catch((error: unknown) => {
+        this.uiBridge.onError?.("offline", error);
+      });
+  }
+
+  /**
+   * Offline, remote (HTTP) MCP servers are disconnected (or, at start, never connected) and
+   * their reconnection waits in the sealed outbox until `offline replay`, or a connectivity
+   * check that finds the network, runs it. Local (stdio) servers are left as they are.
+   */
+  private async deferRemoteMcpWhileOffline(): Promise<void> {
+    const coordinator = this.offlineCoordinator;
+    if (!coordinator?.isOffline()) return;
+    const remote = this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && coordinator.shouldSkipRemoteMcp(s.transport),
+    );
+    if (remote.length === 0) return;
+    for (const server of remote) {
+      if (this.mcpHub?.getClient(server.id)) await this.mcpHub.unregisterServer(server.id);
+    }
+    await coordinator.enqueueDeferredJob({
+      kind: "remote_mcp",
+      payload: { servers: remote.map((s) => s.id) },
+      idempotencyKey: "remote_mcp:reconnect",
+    });
+  }
+
   private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean | "skip"> {
     if (job.kind === "remote_mcp") {
-      const activeMcpServers = this.config.value.mcp.servers.filter(
-        (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
-      );
-      if (this.mcpHub && activeMcpServers.length > 0) {
-        await this.mcpHub.syncServers(activeMcpServers);
-        return true;
-      }
-      return "skip";
+      const enabled = this.config.value.mcp.servers.filter((s) => s.enabled !== false);
+      const remote = enabled.filter((s) => s.transport !== "stdio");
+      // Removed or switched off meanwhile: nothing is left to reconnect.
+      if (remote.length === 0) return true;
+      if (!this.mcpHub) return "skip";
+      // The whole list, as at start: syncServers closes any server it is not given.
+      const { errors } = await this.mcpHub.syncServers(enabled);
+      // Kept (and counted as failed) until every remote server is back.
+      return remote.every((s) => errors[s.id] === undefined);
     }
     if (job.kind === "cloud_sync") {
       if (this.config.value.wave2.lanPeers.length === 0) {
@@ -1637,7 +2011,10 @@ export class AstraDaemon {
     applyMcpServers?: boolean;
   }): Promise<
     MigrationImportReport & {
-      appliedSoul: boolean;
+      /** Always false: an imported SOUL.md never becomes her character. */
+      appliedSoul: false;
+      /** True when the SOUL.md persona was kept in `importedPersona` for the owner to read. */
+      soulHeldForReview: boolean;
       appliedMemories: number;
       appliedMcpServers: number;
     }
@@ -1650,27 +2027,12 @@ export class AstraDaemon {
     });
     await this.skillLoader?.discoverIndex();
 
-    let appliedSoul = false;
+    // An imported SOUL.md is another program's text: it is held for the owner to read and
+    // never becomes her character or reaches her instructions.
+    let soulHeldForReview = false;
     if (opts.applySoul && report.soul) {
-      await this.config.update({
-        character: {
-          ...this.config.value.character,
-          displayName: report.soul.displayName,
-          ...(report.soul.userAddress !== undefined
-            ? { userAddress: report.soul.userAddress }
-            : {}),
-          greetingStyle: report.soul.greetingStyle,
-          traits: [...report.soul.traits],
-          speakInThirdPerson: report.soul.speakInThirdPerson,
-          bio: report.soul.bio,
-          source: "custom",
-          sourceName: report.soul.sourceName,
-          untrusted: true,
-          wakeAliasMigrated: true,
-        },
-      });
-      this.brain?.markInstructionsDirty();
-      appliedSoul = true;
+      await this.config.update({ importedPersona: holdImportedPersona(report.soul, opts.from) });
+      soulHeldForReview = true;
     }
 
     let appliedMemories = 0;
@@ -1715,13 +2077,19 @@ export class AstraDaemon {
 
     return {
       ...report,
-      appliedSoul,
+      appliedSoul: false,
+      soulHeldForReview,
       appliedMemories,
       appliedMcpServers,
     };
   }
 
-  async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
+  /**
+   * Runs one dreaming pass if, and only if, the probed machine state allows it. A manual run
+   * (CLI, settings, RPC) gets no way around the gates: the user being present, a game, the
+   * graphics card, battery and heat are read from the machine, never taken from the caller.
+   */
+  async runDreamingNow(): Promise<DreamingReport> {
     if (!this.memoryDreamer) {
       return {
         ran: false,
@@ -1734,6 +2102,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };
@@ -1750,6 +2119,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };
@@ -1785,7 +2155,6 @@ export class AstraDaemon {
       };
       const windowState: DreamingWindowState = {
         ...authoritativeProbe,
-        ...(overrideWindow ?? {}),
         enabled,
         localOnly: customProbe.localOnly ?? true,
         inferenceLocalityLeavesMachine:
@@ -1801,6 +2170,8 @@ export class AstraDaemon {
         cpuThrottled: authoritativeProbe.cpuThrottled,
         onAcPower: authoritativeProbe.onAcPower,
         conversationActive: authoritativeProbe.conversationActive,
+        // A probe that says whether the user is away also says from what, or nothing.
+        idleSignal: customProbe.userAway !== undefined ? customProbe.idleSignal : probed.idleSignal,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);
@@ -1926,6 +2297,26 @@ export class AstraDaemon {
     }
   }
 
+  /**
+   * The desktop app still opens Settings when her data cannot be unlocked (to recover it or
+   * start fresh), with this ConfigStore. Unloaded, it holds the defaults, and the first change
+   * made there would write them over config.json. The sealed tokens cannot be read now, so a
+   * vault that refuses both ways makes the store refuse token changes and leave the vault alone.
+   */
+  private async loadConfigWhileLocked(locked: KeyUnavailableError): Promise<void> {
+    this.config.useSecretVault({
+      read: () => {
+        throw locked;
+      },
+      write: () => {
+        throw locked;
+      },
+    });
+    await this.config.load().catch((error: unknown) => {
+      console.warn("[daemon] could not read settings while her data is locked:", error);
+    });
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
@@ -1940,10 +2331,25 @@ export class AstraDaemon {
           passphrase: this.options.encryptionPassphrase,
         }),
       );
-    encryptedStore.verifyKeyAccess();
+    try {
+      encryptedStore.verifyKeyAccess();
+    } catch (error) {
+      if (error instanceof KeyUnavailableError) await this.loadConfigWhileLocked(error);
+      throw error;
+    }
+    // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
+    await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    if (encryptedStore.isRecoveryKeyPending()) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
+    }
 
+    // Settings secrets, reply records and training examples are sealed like the rest of her.
+    this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
     await this.config.load();
+    await this.traceFile.useEncryptedStore(encryptedStore);
+    await this.trainingSink.useEncryptedStore(encryptedStore);
 
     this.startupGuard = new StartupGuard(this.dataPath, 2);
     this.safeModeBoot = await this.startupGuard.recordBootStart();
@@ -1982,7 +2388,12 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
     });
 
-    this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    await removeLegacyImportStaging(this.dataPath).catch(() => false);
+
+    this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"), {
+      encryptedStore,
+    });
     await this.compiledSkills.load();
 
     await mkdir(this.workspacePath, { recursive: true });
@@ -2011,6 +2422,7 @@ export class AstraDaemon {
     });
     this.offlineCoordinator = new OfflineCoordinator({
       outboxFile: join(this.dataPath, "offline-outbox.json"),
+      encryptedStore,
       forcedOffline: this.config.value.offline.forced,
       autoDetect: this.config.value.offline.autoDetect,
       initialOnline: this.config.value.offline.autoDetect
@@ -2018,12 +2430,18 @@ export class AstraDaemon {
         : true,
       probeConnectivity: () => this.probeConnectivityNow(),
       onReplayJob: (job) => this.handleOfflineReplayJob(job),
-      onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
+      onStateChange: (state) => {
+        this.ipcServer?.broadcastEvent("offline:state", state);
+        this.noteOfflineState(state);
+      },
     });
     await this.offlineCoordinator.load();
     if (this.config.value.offline.autoDetect) {
       this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
     }
+    // Started offline: remote MCP servers are not connected below, and wait in the outbox.
+    this.noteOfflineState(this.offlineCoordinator.getState());
+    await this.offlineDeferral;
 
     const exclusionPolicy = new ExclusionPolicy({
       home: this.environment.home,
@@ -2083,21 +2501,20 @@ export class AstraDaemon {
 
     this.registerProvidersFromConfig(this.config.value);
     for (const [taskId, binding] of Object.entries(this.config.value.routing.bindings)) {
-      this.modelRouter.bindTask({
-        taskId,
-        provider: binding.provider,
-        modelId: binding.modelId,
-        ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
-        ...(binding.preset ? { preset: binding.preset } : {}),
-      });
+      this.bindFromConfig(this.modelRouter, taskId, binding);
     }
 
     this.startShipServices(this.environment.workspace);
 
     const thinker = this.engine;
-    this.routines = new RoutineWatch(routinesFile(this.dataPath));
+    this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
     await this.routines.load();
-    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
+    // The recall model is fetched only once the user allows it; until then notes are found
+    // by their words, and a copy already on disk is still used.
+    const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
+      mayDownload: () => this.config.value.helperModels.recall,
+    });
+    this.recall = new Recall(memory, embedder, store);
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
@@ -2112,6 +2529,7 @@ export class AstraDaemon {
           ? Promise.resolve(null)
           : thinker.sideQuestion(instructions, text, signal),
       journalFile: journalFile(this.dataPath),
+      encryptedStore,
       quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
       userAddress: () => this.config.value.character.userAddress,
       onLearned: (learned) => void this.noticeRoutines(learned),
@@ -2137,6 +2555,12 @@ export class AstraDaemon {
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
     await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
+    // Pictures of the screen are kept in memory while they are read, where the system has a
+    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to
+    // scratch/ for that moment. Each is deleted once read; what a crash left is cleared here.
+    const sightDir =
+      (await ramBackedDir(this.dataPath, "sight")) ?? join(scratchDir(this.dataPath), "sight");
+    await rm(sightDir, { recursive: true, force: true }).catch(() => undefined);
 
     let cachedTotalVramBytes: number | null = null;
     try {
@@ -2169,7 +2593,7 @@ export class AstraDaemon {
       },
     });
 
-    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), scratchDir(this.dataPath), {
+    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), sightDir, {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
@@ -2190,7 +2614,11 @@ export class AstraDaemon {
 
     await this.uiBridge.rereadStationAccount?.();
 
-    this.semanticResolver = new SemanticResolver(this.config.value.tier10.semanticBridges);
+    this.semanticResolver = new SemanticResolver();
+
+    // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
+    // Station, and one a phone leaves is the one `continuity.claim` finds.
+    this.continuity = new SessionContinuityManager({ enabled: true });
 
     this.reach = new Reach({
       config: this.config,
@@ -2204,8 +2632,14 @@ export class AstraDaemon {
       stationDir: stationDir(this.dataPath),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
       semanticResolver: this.semanticResolver,
-      onNotice: (text) =>
-        this.initiative?.raise({ kind: "alert", requested: false, outsideText: true, text }),
+      onNotice: (text, seen) =>
+        this.initiative?.raise({
+          kind: "alert",
+          requested: false,
+          outsideText: true,
+          ...(seen ? { seenOnScreen: [seen] } : {}),
+          text,
+        }),
       onAwayMessage: (text, device) =>
         takeAwayMessage(this.brain, text, () =>
           this.uiBridge.onVoiceSpeak?.(text, device.name),
@@ -2216,6 +2650,7 @@ export class AstraDaemon {
         this.uiBridge.onVoiceStopSpeaking?.();
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
+      continuity: this.continuity,
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -2264,7 +2699,14 @@ export class AstraDaemon {
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
-    this.mcpHub = new McpHub();
+    // The tools each MCP server was first seen with are pinned in the data folder, sealed,
+    // so a server that changes them is refused after a restart too, not pinned afresh.
+    this.mcpHub = new McpHub({
+      lockfile: new McpLockfileStore({
+        filePath: mcpLockfilePath(this.dataPath),
+        encryptedStore: this.encryptedStore,
+      }),
+    });
     this.uiBridge.setCanAskPassword?.(
       this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
     );
@@ -2373,6 +2815,17 @@ export class AstraDaemon {
       encryptedStore: encryptedStore ?? undefined,
       exclusionPolicy,
       enabled: screenTimelineEnabled,
+      // Only consulted while the user has turned the connector on; never during a game.
+      observer: {
+        readActiveWindow: async () => {
+          if (this.options.activeWindowProbe) return this.options.activeWindowProbe();
+          const layout = await this.platformAdapter?.windowManager.layout();
+          const focused = layout?.windows.find((w) => w.active && !w.minimized);
+          return focused ? { app: focused.app, title: focused.title } : null;
+        },
+        isGameActive: () => (this.gameWatch?.current()?.game ?? null) !== null,
+        autoPoll: this.options.skipBackgroundTimers !== true,
+      },
     });
     if (screenTimelineEnabled) {
       await this.screenTimeline.start();
@@ -2389,6 +2842,11 @@ export class AstraDaemon {
       screenTimeline: this.screenTimeline,
       onStateChanged: (states) => this.persistConnectorStatesToConfig(states),
     });
+    try {
+      this.connectorManager.keyItemIds();
+    } catch (error) {
+      console.warn("[connectors] item ids could not be keyed; trying again next start:", error);
+    }
 
     await this.syncPluginsFromConfig();
 
@@ -2433,6 +2891,7 @@ export class AstraDaemon {
       environment: this.environment,
       engine: this.engine,
       historyFile: historyFile(this.dataPath),
+      encryptedStore,
       compiledSkills: this.compiledSkills ?? undefined,
       workflowRecorder: () => this.workflowRecorder ?? undefined,
       workflowRunner: () => this.workflowRunner ?? undefined,
@@ -2444,6 +2903,7 @@ export class AstraDaemon {
       onOffMachineConsentCleared: () => {
         this.offMachineConsentedTargets.clear();
       },
+      onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
       offlineCoordinator: this.offlineCoordinator ?? undefined,
@@ -2486,9 +2946,10 @@ export class AstraDaemon {
     });
 
     const initialVaultRag = this.syncVaultRagFromConfig();
+    // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
+    // none there is no pin, and nothing to sync with it.
     const shouldAutoInitSync =
       this.config.value.listeners.sync.enabled ||
-      this.config.value.wave2.lanPeers.length > 0 ||
       existsSync(join(this.dataPath, "sync-identity.enc")) ||
       existsSync(join(this.dataPath, "sync-identity.json"));
     if (shouldAutoInitSync) {
@@ -2499,8 +2960,7 @@ export class AstraDaemon {
     if (localAdapter) {
       this.hybridPipeline = new HybridPipeline({
         localAdapter,
-        cloudAdapter: this.resolvePreferredCloudAdapter(),
-        getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
+        resolveCloudTarget: (taskId) => this.hybridCloudTarget(taskId),
         dataRoutingPolicy: this.dataRoutingPolicy,
         exclusionPolicy,
         offlineCoordinator: this.offlineCoordinator,
@@ -2521,24 +2981,6 @@ export class AstraDaemon {
       });
     }
 
-    if (this.options.startIpcServer !== false) {
-      this.ipcServer = new DaemonIpcServer({
-        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
-        principal: localPrincipal,
-        handlers: this.buildCoreRpcHandlers(),
-        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
-      });
-      try {
-        await this.ipcServer.start();
-      } catch (err) {
-        this.ipcServer = null;
-        this.store?.close();
-        this.store = null;
-        throw err;
-      }
-    }
-
     await this.uiBridge.onReady?.();
 
     // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
@@ -2547,7 +2989,8 @@ export class AstraDaemon {
         exclusionPolicy,
         encryptedStore: this.encryptedStore ?? undefined,
         ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
-        ...(initialVaultRag ? { vaultRag: initialVaultRag } : {}),
+        // No fixed Vault index: memory.search then uses Recall's, which follows the approved
+        // folders as they change. A fixed one kept searching folders revoked since boot.
         syncBridge: () => this.ensureSyncSubsystem().bridge,
       });
     }
@@ -2569,6 +3012,7 @@ export class AstraDaemon {
       registerContinuityAndUxSubsystem(this, {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
+        ...(this.continuity ? { continuity: this.continuity } : {}),
       });
     }
     if (!this.subsystems.has("ecosystem")) {
@@ -2593,11 +3037,33 @@ export class AstraDaemon {
       }
     }
 
+    // The socket opens last: a request over it can start a turn that leaves the machine, and
+    // until the safety subsystem has started no cost audit is attached to record it.
+    if (this.options.startIpcServer !== false) {
+      this.ipcServer = new DaemonIpcServer({
+        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
+        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        principal: localPrincipal,
+        handlers: this.buildCoreRpcHandlers(),
+        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
+      });
+      try {
+        await this.ipcServer.start();
+      } catch (err) {
+        this.ipcServer = null;
+        // Subsystems are running by now: stop them with the rest, not only the store.
+        await this.stop().catch(() => undefined);
+        throw err;
+      }
+    }
+
+    // Started before the background services: the idle dreaming and connectivity timers
+    // start only on a started daemon, so with this after them, ones the user turned on in an
+    // earlier session never ran after a restart.
+    this.started = true;
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
-
-    this.started = true;
   }
 
   private scheduleBackgroundServices(): void {
@@ -2651,7 +3117,10 @@ export class AstraDaemon {
       deliver: (text, options) => {
         void (async () => {
           if (this.engine && (await this.engine.isDownloaded())) {
-            this.brain?.announce(text, { outsideText: options.outsideText });
+            this.brain?.announce(text, {
+              outsideText: options.outsideText,
+              ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+            });
           } else if (this.uiBridge.onDeliverAlertFallback) {
             this.uiBridge.onDeliverAlertFallback(options);
           } else {
@@ -2682,7 +3151,9 @@ export class AstraDaemon {
       },
     });
 
-    this.reminders = new ReminderStore(remindersFile(this.dataPath), (reminder, lateByMs) => {
+    // Her lists are sealed like the rest of her (see sealedFile.ts).
+    const sealedWith = this.encryptedStore ? { encryptedStore: this.encryptedStore } : {};
+    const onReminder: ConstructorParameters<typeof ReminderStore>[1] = (reminder, lateByMs) => {
       const late =
         lateByMs > 5 * 60_000
           ? ` (it was due ${Math.round(lateByMs / 60_000)} minutes ago, while the app was closed)`
@@ -2695,7 +3166,8 @@ export class AstraDaemon {
       });
       this.uiBridge.onStageReaction?.("reminder-fired", reminder.text);
       void this.reach?.remindPhone(reminder.text);
-    });
+    };
+    this.reminders = new ReminderStore(remindersFile(this.dataPath), onReminder, sealedWith);
 
     this.gameWatch = new GameWatch({
       file: playLogFile(this.dataPath),
@@ -2723,6 +3195,7 @@ export class AstraDaemon {
 
     this.agenda = new Agenda({
       file: agendaFile(this.dataPath),
+      ...sealedWith,
       sources: () =>
         this.options.agendaConfig
           ? this.options.agendaConfig.sources()
@@ -2815,6 +3288,7 @@ export class AstraDaemon {
     const desk = this.approvalDesk;
     this.board = new MissionBoard({
       file: missionsFile(this.dataPath),
+      ...sealedWith,
       judge: (step) =>
         this.brain
           ? judgeStep(step, this.brain.standingPolicy())
@@ -2960,7 +3434,9 @@ export class AstraDaemon {
             .join(" ")}`
         : "No problems found.",
     ];
-    if (updates !== null) parts.push(`Software updates waiting: ${updates}`);
+    if (updates !== null) {
+      parts.push(`Software updates waiting, by the package list as last refreshed: ${updates}`);
+    }
     parts.push(
       dueToday.length > 0
         ? `Reminders for today:\n${dueToday.map((r) => `- ${new Date(r.dueAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} ${r.text}`).join("\n")}`
@@ -3024,6 +3500,7 @@ export class AstraDaemon {
     reach: Awaited<ReturnType<Reach["status"]>> | null;
     activeTasks: number;
     memoryCount: number;
+    recall: RecallModelStatus | null;
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
@@ -3044,10 +3521,170 @@ export class AstraDaemon {
         (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
         (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
+      recall: this.recall ? this.recallModelStatus() : null,
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
     };
+  }
+
+  /** Whether her notes are found by meaning or by their words only, and why. */
+  recallModelStatus(): RecallModelStatus {
+    const embedder = this.recall?.embedder;
+    const local = embedder instanceof LocalEmbedder ? embedder : null;
+    const state: EmbedderStatus = embedder?.status?.() ?? "unavailable";
+    const downloadAllowed = this.config.value.helperModels.recall;
+    const usual =
+      state === "ready"
+        ? "Notes are found by meaning."
+        : state === "downloading"
+          ? "The recall model is loading (the first time, downloading); notes are found by their words meanwhile."
+          : state === "not-downloaded"
+            ? `The recall model is not on this computer and has not been allowed to download, so notes are found by their words only. Allow it (about ${RECALL_MODEL_SIZE_MB} MB from Hugging Face) with \`astra models recall download\` or in Settings.`
+            : downloadAllowed
+              ? "The recall model is not loaded yet; it loads (or downloads) the next time she looks something up."
+              : "The recall model is on this computer and loads the next time she looks something up.";
+    // A load that failed (a download that broke off, a file that did not match its pin).
+    const failure = state === "unavailable" ? (embedder?.lastFailure?.() ?? null) : null;
+    const detail =
+      failure === null
+        ? usual
+        : `The recall model could not be loaded (${failure}), so notes are found by their words. Try again with \`astra models recall download\` or in Settings.`;
+    return {
+      model: RECALL_MODEL_NAME,
+      sizeMb: RECALL_MODEL_SIZE_MB,
+      downloadAllowed,
+      onDisk: local?.isOnDisk() ?? false,
+      state,
+      matching: state === "ready" ? "meaning" : "words",
+      detail,
+    };
+  }
+
+  /**
+   * Of these MCP servers, the ones to connect now. Offline, a remote (HTTP) one waits: it is
+   * not connected, and its reconnection is put in the outbox, as going offline does. Settings'
+   * MCP buttons go through this, so what they save offline is not connected at once.
+   */
+  async mcpServersToConnect(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]> {
+    const coordinator = this.offlineCoordinator;
+    const now = servers.filter((s) => !coordinator?.shouldSkipRemoteMcp(s.transport));
+    if (now.length < servers.length) await this.deferRemoteMcpWhileOffline();
+    return now;
+  }
+
+  /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
+  private activeMcpServers(): McpServerConfig[] {
+    return this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+  }
+
+  private requireMcpHub(): McpHub {
+    if (!this.mcpHub) throw new Error("MCP is not running in this daemon.");
+    return this.mcpHub;
+  }
+
+  /**
+   * MCP servers refused because their tools changed since they were pinned: what changed,
+   * and the fingerprint to approve. With `refresh`, each saved server is tried again first,
+   * so a change made since the last try shows.
+   */
+  async mcpPendingDrift(options: { refresh?: boolean } = {}): Promise<{
+    pending: McpPendingDriftReview[];
+    errors: Record<string, string>;
+  }> {
+    const hub = this.requireMcpHub();
+    if (options.refresh) await hub.syncServers(this.activeMcpServers());
+    const pending = hub.pendingDriftReviews();
+    const waiting = new Set(pending.map((review) => review.serverId));
+    const errors: Record<string, string> = {};
+    for (const status of hub.statusSnapshot()) {
+      if (status.error && !waiting.has(status.id)) errors[status.id] = status.error;
+    }
+    return { pending, errors };
+  }
+
+  /**
+   * The user's yes to a changed MCP server: pins the definitions it offers, if they are the
+   * ones shown (`fingerprint`), then connects it. Refuses, pinning nothing, otherwise.
+   */
+  async approveMcpDrift(
+    serverId: string,
+    fingerprint: string,
+  ): Promise<{ approved: true; connected: boolean; tools: string[]; error: string | null }> {
+    const hub = this.requireMcpHub();
+    if (!serverId.trim()) throw new Error("Name the MCP server to approve.");
+    if (!fingerprint.trim()) {
+      throw new Error("Give the fingerprint shown with the changes (astra mcp pending).");
+    }
+    // A daemon that has not tried the server since it started has nothing to compare yet.
+    if (!hub.pendingDriftReviews().some((review) => review.serverId === serverId)) {
+      await hub.syncServers(this.activeMcpServers());
+    }
+    const result = await hub.approveReviewedDrift(serverId, fingerprint);
+    if (!result.approved) throw new Error(result.reason);
+    const connected = await hub.connectServer(serverId);
+    return {
+      approved: true,
+      connected: connected.ok,
+      tools: connected.tools.map((tool) => tool.name),
+      error: connected.error ?? null,
+    };
+  }
+
+  /**
+   * Starts the MCP tool pins over, only when the lockfile does not open (the damaged copy is
+   * kept aside); then each saved server is connected and pinned afresh.
+   */
+  async resetMcpPins(): Promise<{ reset: boolean; connected: string[]; detail: string }> {
+    const hub = this.requireMcpHub();
+    const { reset } = await hub.resetUnreadableLockfile();
+    if (!reset) {
+      return {
+        reset: false,
+        connected: [],
+        detail:
+          "The MCP tool pins open; nothing was reset. Approve a changed server on its own (astra mcp pending).",
+      };
+    }
+    const synced = await hub.syncServers(this.activeMcpServers());
+    return {
+      reset: true,
+      connected: synced.connected,
+      detail: "The MCP tool pins were started over; the damaged file is kept beside them.",
+    };
+  }
+
+  /**
+   * The user's yes to fetching the recall model: saved, then the model is fetched (or, when
+   * already here, loaded). With `wait` this returns once that finished or failed.
+   */
+  async allowRecallModelDownload(options: { wait?: boolean } = {}): Promise<RecallModelStatus> {
+    await this.config.update({
+      helperModels: { ...this.config.value.helperModels, recall: true },
+    });
+    const recall = this.recall;
+    const embedder = recall?.embedder;
+    const fetching = (async (): Promise<void> => {
+      if (embedder instanceof LocalEmbedder) await embedder.prepare();
+      await recall?.warm();
+    })();
+    if (options.wait) {
+      try {
+        await fetching;
+      } catch (error) {
+        return {
+          ...this.recallModelStatus(),
+          detail: `Downloading the recall model failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    } else {
+      fetching.catch((error: unknown) => {
+        console.warn("[recall] could not fetch the recall model:", error);
+      });
+    }
+    return this.recallModelStatus();
   }
 
   async sendChat(
@@ -3059,8 +3696,15 @@ export class AstraDaemon {
       away?: boolean;
       dryRun?: boolean;
       cloudConsent?: boolean;
+      /**
+       * The off-machine model (`offMachineConsentKey`) the user saw when consenting. Consent
+       * covers that model only: a turn that would go elsewhere is refused, not sent.
+       */
+      cloudConsentTarget?: string;
       allowHistoryTransfer?: boolean;
       pointerContext?: SpatialContext | string;
+      /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
+      signal?: AbortSignal;
     },
     onEvent?: (event: string, params: unknown) => void,
   ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
@@ -3070,7 +3714,7 @@ export class AstraDaemon {
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
-    let parsedOverride: { provider: ProviderKind; modelId: string } | undefined;
+    let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
       const colon = params.modelOverride.indexOf(":");
       if (colon <= 0) {
@@ -3110,6 +3754,20 @@ export class AstraDaemon {
       }
     }
 
+    // The model consent was given for: the one the caller names, else where the message
+    // would go now, as it is received. Fixed here, not when the turn runs: a message that
+    // waits behind another turn, or for the user to answer, is not carried on to a model
+    // the task was moved to meanwhile.
+    const consentTarget =
+      params.cloudConsent !== true
+        ? undefined
+        : params.cloudConsentTarget?.trim() ||
+          offMachineConsentKey(
+            parsedOverride
+              ? this.describeModelOverrideLocality(parsedOverride)
+              : this.routeLocality(taskId),
+          );
+
     const executeTurn = async (): Promise<{
       ok: true;
       taskId: string;
@@ -3119,193 +3777,175 @@ export class AstraDaemon {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
-      const prevDirectBinding = parsedOverride
-        ? (this.engine?.getDirectTaskBinding(taskId) ?? this.modelRouter?.getDirectBinding(taskId))
-        : undefined;
-      if (parsedOverride) {
-        if (this.engine) {
-          this.engine.bindTaskModel({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
-        } else {
-          this.modelRouter?.bindTask({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
+      if (
+        !parsedOverride &&
+        (this.config.value.inference.provider !== "openai-compatible" ||
+          Boolean(this.modelRouter?.getExplicitBinding(taskId)))
+      ) {
+        const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
+        if (
+          activeBinding &&
+          (activeBinding.provider === "openai" ||
+            activeBinding.provider === "anthropic" ||
+            activeBinding.provider === "gemini") &&
+          this.config.value.providers[activeBinding.provider].enabled !== true
+        ) {
+          const loopbackCheck = activeBinding.baseUrl
+            ? classifyInferenceEndpoint(activeBinding.baseUrl)
+            : null;
+          const isExplicitLoopback = Boolean(
+            activeBinding.provider === "openai" &&
+              loopbackCheck?.ok &&
+              loopbackCheck.scope === "local-loopback",
+          );
+          if (!isExplicitLoopback) {
+            throw new Error(
+              `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
+            );
+          }
         }
-        this.activeTurnLocalityOverride = this.engine
-          ? this.engine.effectiveLocality(taskId)
-          : describeEffectiveInferenceLocality({
-              inference: {
-                ...this.config.value.inference,
-                provider: "local",
-              },
-              binding: {
-                provider: parsedOverride.provider,
-                modelId: parsedOverride.modelId,
-              },
-              providers: this.config.value.providers,
+      }
+
+      if (dryRun) {
+        const routeBinding = parsedOverride ?? this.modelRouter?.getExplicitBinding(taskId);
+        const hasBoundNonLocal = Boolean(
+          routeBinding && routeBinding.provider !== "local-llama",
+        );
+        const hasRemoteInference =
+          !routeBinding &&
+          this.config.value.inference.provider === "openai-compatible" &&
+          this.config.value.inference.baseUrl.trim().length > 0;
+        // A one-off model is not bound yet here, so a local override is checked directly.
+        const hasLocalModel = this.engine
+          ? await (parsedOverride ? this.engine.hasLocalModel() : this.engine.isDownloaded())
+          : false;
+        const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+
+        if (!hasConfiguredModel) {
+          const safetyServices = brain.getSafetyServices();
+          const dryRunner =
+            this.safetyHandle?.dryRunner ??
+            safetyServices.dryRunner ??
+            new CausalDryRunner({
+              home: this.environment?.home,
+              privateDirs: [this.dataPath],
             });
+          const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
+          const ws = this.getWorkspaceDir();
+          const preview = buildActionPreview(
+            "run_command",
+            { command: effectiveText },
+            { sensitive: false, reason: "Dry-run preview" },
+            { workspace: ws, home: this.environment?.home },
+          );
+          let simSummary: string;
+          try {
+            const sim = await dryRunner.dryRunSingleCommand(
+              text,
+              ws,
+              "Dry-run chat preview",
+              { isolatedOnly: true },
+            );
+            simSummary = sim.summary;
+          } catch {
+            simSummary = `Dry-run (non-executing): ${preview.summary}`;
+          }
+          const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
+          costAudit?.record({
+            taskId,
+            kind: "dry_run",
+            seenSummary: preview.summary,
+            disclosedDataKinds: ["prompt"],
+            disclosedTargets: ["causal-dry-runner"],
+            dryRun: true,
+          });
+          onEvent?.("brain:event", { type: "text", delta: reply });
+          onEvent?.("brain:event", { type: "done" });
+          return { ok: true, taskId, reply, dryRun: true };
+        }
+      }
+
+      const effectiveLoc = parsedOverride
+        ? this.describeModelOverrideLocality(parsedOverride)
+        : this.routeLocality(taskId);
+      if (effectiveLoc.leavesMachine && !dryRun) {
+        const consentKey = offMachineConsentKey(effectiveLoc);
+        // `cloudConsent` covers this message's turn only and is handed to the brain with it.
+        if (
+          params.cloudConsent !== true &&
+          !this.offMachineConsentedTargets.has(consentKey) &&
+          !brain.hasOffMachineConsent(consentKey)
+        ) {
+          if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
+            throw new Error(
+              `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
+            );
+          }
+        }
+      }
+
+      const prevTaskId = this.engine?.getActiveTask();
+      this.engine?.setActiveTask(taskId);
+      if (this.engine && prevTaskId !== taskId && !parsedOverride) {
         this.uiBridge.onRouteChanged?.();
       }
-
+      const chunks: string[] = [];
+      let turnError: string | null = null;
+      // Followed to the end of this message's own turn, not of whatever else she is doing.
+      const ticket = new TurnTicket();
+      const listener = (ev: BrainEvent): void => {
+        // Another turn's words, questions or errors (the user's own chat) are not this reply.
+        if (!brain.isCurrentTurn(ticket)) return;
+        onEvent?.("brain:event", ev);
+        if (ev.type === "text") {
+          chunks.push(ev.delta);
+        } else if (ev.type === "error") {
+          turnError = ev.message;
+        }
+      };
+      // Checked right before the send, with nothing awaited in between: an abort after
+      // this point finds the turn begun (or waiting in line) and stops it there.
+      if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
+      this.brainEventListeners.add(listener);
       try {
-        if (
-          !parsedOverride &&
-          (this.config.value.inference.provider !== "openai-compatible" ||
-            Boolean(this.modelRouter?.getExplicitBinding(taskId)))
-        ) {
-          const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          if (
-            activeBinding &&
-            (activeBinding.provider === "openai" ||
-              activeBinding.provider === "anthropic" ||
-              activeBinding.provider === "gemini") &&
-            this.config.value.providers[activeBinding.provider].enabled !== true
-          ) {
-            const loopbackCheck = activeBinding.baseUrl
-              ? classifyInferenceEndpoint(activeBinding.baseUrl)
-              : null;
-            const isExplicitLoopback = Boolean(
-              activeBinding.provider === "openai" &&
-                loopbackCheck?.ok &&
-                loopbackCheck.scope === "local-loopback",
-            );
-            if (!isExplicitLoopback) {
-              throw new Error(
-                `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
-              );
-            }
-          }
-        }
-
-        if (dryRun) {
-          const routeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          const hasBoundNonLocal = Boolean(
-            routeBinding && routeBinding.provider !== "local-llama",
-          );
-          const hasRemoteInference =
-            !routeBinding &&
-            this.config.value.inference.provider === "openai-compatible" &&
-            this.config.value.inference.baseUrl.trim().length > 0;
-          const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
-          const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
-
-          if (!hasConfiguredModel) {
-            const safetyServices = brain.getSafetyServices();
-            const dryRunner =
-              this.safetyHandle?.dryRunner ??
-              safetyServices.dryRunner ??
-              new CausalDryRunner({
-                home: this.environment?.home,
-                privateDirs: [this.dataPath],
-              });
-            const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
-            const ws = this.getWorkspaceDir();
-            const preview = buildActionPreview(
-              "run_command",
-              { command: effectiveText },
-              { sensitive: false, reason: "Dry-run preview" },
-              { workspace: ws, home: this.environment?.home },
-            );
-            let simSummary: string;
-            try {
-              const sim = await dryRunner.dryRunSingleCommand(
-                text,
-                ws,
-                "Dry-run chat preview",
-                { isolatedOnly: true },
-              );
-              simSummary = sim.summary;
-            } catch {
-              simSummary = `Dry-run (non-executing): ${preview.summary}`;
-            }
-            const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
-            costAudit?.record({
-              taskId,
-              kind: "dry_run",
-              seenSummary: preview.summary,
-              disclosedDataKinds: ["prompt"],
-              disclosedTargets: ["causal-dry-runner"],
-              dryRun: true,
-            });
-            onEvent?.("brain:event", { type: "text", delta: reply });
-            onEvent?.("brain:event", { type: "done" });
-            return { ok: true, taskId, reply, dryRun: true };
-          }
-        }
-
-        const effectiveLoc = this.getEffectiveInferenceLocality(taskId);
-        if (effectiveLoc.leavesMachine && !dryRun) {
-          const consentKey = offMachineConsentKey(effectiveLoc);
-          if (params.cloudConsent === true) {
-            this.offMachineConsentedTargets.add(consentKey);
-            brain.grantOffMachineConsent(consentKey);
-          } else if (
-            !this.offMachineConsentedTargets.has(consentKey) &&
-            !brain.hasOffMachineConsent(consentKey)
-          ) {
-            if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
-              throw new Error(
-                `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
-              );
-            }
-          }
-        }
-
-        const prevTaskId = this.engine?.getActiveTask();
-        this.engine?.setActiveTask(taskId);
-        if (this.engine && prevTaskId !== taskId && !parsedOverride) {
-          this.uiBridge.onRouteChanged?.();
-        }
-        const chunks: string[] = [];
-        let turnError: string | null = null;
-        const listener = (ev: BrainEvent): void => {
-          onEvent?.("brain:event", ev);
-          if (ev.type === "text") {
-            chunks.push(ev.delta);
-          } else if (ev.type === "error") {
-            turnError = ev.message;
-          }
-        };
-        this.brainEventListeners.add(listener);
-        try {
-          brain.send(effectiveText, {
-            spoken: params.spoken === true,
-            away: params.away === true,
-            taskId,
-            ...(dryRun ? { dryRun: true } : {}),
-            ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
-            ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
-          });
-          await brain.whenIdle();
-        } finally {
-          this.lastTurnEndedAtMs = Date.now();
-          this.brainEventListeners.delete(listener);
-        }
-        if (turnError !== null) {
-          throw new Error(turnError);
-        }
-        return {
-          ok: true,
+        const taken = brain.send(effectiveText, {
+          spoken: params.spoken === true,
+          away: params.away === true,
           taskId,
-          reply: chunks.join(""),
+          ticket,
           ...(dryRun ? { dryRun: true } : {}),
-        };
-      } finally {
-        if (parsedOverride) {
-          if (this.engine) {
-            this.engine.restoreDirectTaskBinding(taskId, prevDirectBinding);
-          } else {
-            this.modelRouter?.restoreDirectBinding(taskId, prevDirectBinding);
-          }
-          this.activeTurnLocalityOverride = null;
-          this.uiBridge.onRouteChanged?.();
+          // Consent covers the model it was given for, not one the task was moved to while
+          // the message waited, nor another one the turn escalates to: the brain refuses a
+          // turn whose model does not match, and records it as blocked.
+          ...(consentTarget !== undefined
+            ? { cloudConsent: true, cloudConsentTarget: consentTarget }
+            : {}),
+          ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
+          // The brain binds a one-off model for this message's own turn and takes it off
+          // before the next one starts, so messages queued behind it keep their model.
+          ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
+        });
+        if (taken) {
+          const outcome = await unlessAborted(
+            ticket.settled,
+            params.signal,
+            "Stopped while waiting for the turn.",
+          );
+          if (outcome === "dropped") throw new Error("The message was dropped before its turn.");
         }
+      } finally {
+        this.lastTurnEndedAtMs = Date.now();
+        this.brainEventListeners.delete(listener);
       }
+      if (turnError !== null) {
+        throw new Error(turnError);
+      }
+      return {
+        ok: true,
+        taskId,
+        reply: chunks.join(""),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
     };
 
     const run = this.chatSendQueue.then(executeTurn);
@@ -3375,6 +4015,9 @@ export class AstraDaemon {
             away: params["away"] === true,
             dryRun: params["dryRun"] === true,
             cloudConsent: params["cloudConsent"] === true,
+            ...(typeof params["cloudConsentTarget"] === "string"
+              ? { cloudConsentTarget: params["cloudConsentTarget"] }
+              : {}),
             allowHistoryTransfer: params["allowHistoryTransfer"] === true,
             ...(pointerContext !== undefined ? { pointerContext } : {}),
           },
@@ -3462,6 +4105,10 @@ export class AstraDaemon {
         this.uiBridge.onRouteChanged?.();
         return { removed };
       },
+      "model.recall.status": () => this.recallModelStatus(),
+      // Returns at once: the download (about 130 MB) goes on in the background, and
+      // `model.recall.status` tells when it is done.
+      "model.recall.allow": () => this.allowRecallModelDownload(),
       "routing.getPolicy": () => ({
         rules: this.dataRoutingPolicy?.getRules() ?? [],
       }),
@@ -3497,14 +4144,7 @@ export class AstraDaemon {
         return { rules: this.dataRoutingPolicy.getRules() };
       },
       "offline.getState": () => this.offlineCoordinator?.getState() ?? null,
-      "offline.setForced": async (params) => {
-        const forced = params["forced"] === true;
-        const state = this.offlineCoordinator?.setForcedOffline(forced) ?? null;
-        await this.config.update({
-          offline: { ...this.config.value.offline, forced },
-        });
-        return state;
-      },
+      "offline.setForced": (params) => this.setForcedOffline(params["forced"] === true),
       "offline.check": async () => {
         if (!this.offlineCoordinator) return null;
         return this.offlineCoordinator.checkConnectivity({ forceProbe: true });
@@ -3522,6 +4162,13 @@ export class AstraDaemon {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
       },
+      "mcp.drift.list": (params) => this.mcpPendingDrift({ refresh: params["refresh"] === true }),
+      "mcp.drift.approve": (params) =>
+        this.approveMcpDrift(
+          typeof params["serverId"] === "string" ? params["serverId"] : "",
+          typeof params["fingerprint"] === "string" ? params["fingerprint"] : "",
+        ),
+      "mcp.pins.reset": () => this.resetMcpPins(),
       "plugins.list": () => this.listPlugins(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
@@ -3630,6 +4277,8 @@ export class AstraDaemon {
           results: this.connectorManager.search(query, limit),
         };
       },
+      "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
+      "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(
@@ -3681,36 +4330,8 @@ export class AstraDaemon {
         }
         return this.setDreamingEnabled(params["enabled"]);
       },
-      "dreaming.run": async (params) => {
-        const rawWindow = params["window"];
-        let windowOverride: Partial<DreamingWindowState> | undefined;
-        if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
-          const blockedKeys = new Set([
-            "enabled",
-            "localOnly",
-            "inferenceLocalityLeavesMachine",
-            "gameActive",
-            "vramYielded",
-            "vramFreeBytes",
-            "vramTotalBytes",
-            "minFreeVramRatio",
-            "freeVramRatio",
-            "gpuBusyPercent",
-            "gpuBusyPct",
-            "maxGpuBusyPercent",
-            "gpuTempC",
-            "cpuThrottled",
-            "onAcPower",
-            "conversationActive",
-          ]);
-          windowOverride = Object.fromEntries(
-            Object.entries(rawWindow as Record<string, unknown>).filter(
-              ([key]) => !blockedKeys.has(key),
-            ),
-          ) as Partial<DreamingWindowState>;
-        }
-        return this.runDreamingNow(windowOverride);
-      },
+      // Any "window" the caller sends is ignored: the gates are probed, never supplied.
+      "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
       "migration.preview": (params) => {
         const from = params["from"];
@@ -3749,12 +4370,14 @@ export class AstraDaemon {
         const { bridge } = this.ensureSyncSubsystem();
         return bridge.applyRemoteChanges();
       },
-      "sync.exportEnvelope": async () => {
+      "sync.exportEnvelope": async (params) => {
         const { engine, bridge } = this.ensureSyncSubsystem();
+        const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
+        if (!peerId) throw new Error('sync.exportEnvelope requires the paired "peerId" it is for.');
         await bridge.pushLocalChanges();
         return {
           nodeId: engine.nodeId,
-          envelope: engine.exportEncryptedEnvelope(),
+          envelope: engine.exportEncryptedEnvelope(undefined, { recipientNodeId: peerId }),
         };
       },
       "sync.importEnvelope": async (params) => {
@@ -3764,31 +4387,52 @@ export class AstraDaemon {
         }
         const { engine, bridge } = this.ensureSyncSubsystem();
         const imported = engine.importEncryptedEnvelope(envelope as EncryptedSyncEnvelope);
-        const applied = imported.ok ? await bridge.applyRemoteChanges() : { applied: 0, rejected: 0 };
+        const applied = imported.ok
+          ? await bridge.applyRemoteChanges()
+          : { applied: 0, rejected: 0, rejections: [] };
         return {
           ok: imported.ok,
           reason: imported.reason,
           recordsImported: imported.applied,
+          recordsRefused: imported.rejectedRecords,
           applied: applied.applied,
           rejected: applied.rejected,
+          rejections: applied.rejections,
         };
       },
       "sync.syncPeers": async () => this.syncWithPairedPeers(),
-      "sync.exportRecoveryKey": (params) => {
-        const { bridge } = this.ensureSyncSubsystem();
-        const passphrase =
-          typeof params["passphrase"] === "string" && params["passphrase"].trim()
-            ? params["passphrase"]
-            : undefined;
-        return {
-          recoveryBundle: bridge.exportRecoveryKey(passphrase),
-          passphraseProtected: Boolean(passphrase),
-        };
+      "sync.pairBegin": async () => this.getSyncPairing().begin(),
+      "sync.pairJoin": async (params) => {
+        const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
+        const code = typeof params["code"] === "string" ? params["code"] : "";
+        if (!endpoint || !code) throw new Error('sync.pairJoin requires "endpoint" and "code".');
+        const label = typeof params["label"] === "string" ? params["label"] : undefined;
+        return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
+      },
+      "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
+      // Recovery key for the local owner's CLI (this socket needs the owner's token). The
+      // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
+      "recoveryKey.status": () => ({
+        pending: this.encryptedStore?.isRecoveryKeyPending() === true,
+      }),
+      "recoveryKey.new": () => {
+        if (!this.encryptedStore) throw new Error("Encrypted storage is not available.");
+        return { recoveryKey: this.encryptedStore.createNewRecoveryKey() };
+      },
+      "recoveryKey.ack": (params) => {
+        const recoveryKey = typeof params["recoveryKey"] === "string" ? params["recoveryKey"] : "";
+        if (!this.encryptedStore || !recoveryKey) {
+          throw new Error('recoveryKey.ack requires "recoveryKey".');
+        }
+        return { acknowledged: this.encryptedStore.acknowledgeRecoveryKey(recoveryKey) };
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
         if (!peerId) throw new Error('sync.revokePeer requires "peerId".');
-        const revokedInEngine = this.syncEngine ? this.syncEngine.revokePeer(peerId) : false;
+        // Revokes in the engine and drops the pin sealed in sync-identity.enc.
+        const revokedInEngine = this.syncBridge
+          ? this.syncBridge.revokeDevice(peerId)
+          : (this.syncEngine?.revokePeer(peerId) ?? false);
         const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== peerId);
         const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
         if (removedFromConfig) {
@@ -3808,7 +4452,7 @@ export class AstraDaemon {
           typeof params["taskId"] === "string" && params["taskId"].trim()
             ? params["taskId"].trim()
             : "default";
-        return this.hybridPipeline.run({
+        const request: HybridPipelineRequest = {
           query,
           taskId,
           ...(Array.isArray(params["taskPaths"])
@@ -3832,6 +4476,16 @@ export class AstraDaemon {
           ...(typeof params["maxItemsForBrief"] === "number"
             ? { maxItemsForBrief: params["maxItemsForBrief"] }
             : {}),
+        };
+        // Consent covers the model it names, as in chat.send. Unlike there, a bare yes is not
+        // pinned to the binding as received: the caller must name the model it showed.
+        const consentTarget =
+          typeof params["cloudConsentTarget"] === "string"
+            ? params["cloudConsentTarget"].trim()
+            : "";
+        return this.runHybrid(request, {
+          given: params["cloudConsent"] === true,
+          target: consentTarget || null,
         });
       },
     };
@@ -3870,7 +4524,10 @@ export class AstraDaemon {
     this.skillLoader = null;
     this.syncBridge = null;
     this.syncEngine = null;
+    this.syncPairing = null;
     this.vaultRagIndex = null;
+    this.vaultRagRootsKey = "";
+    this.vaultRagIndexing = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();

@@ -5,10 +5,12 @@ import {
   createSqlitePreMigrationBackupSync,
   detectExistingCiphertextSync,
   EncryptedStore,
+  hasSealedRowsMarker,
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
 } from "./encryptedStore.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
+import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -246,6 +248,7 @@ export class HerStore {
   private readonly encryptedStoreRef: EncryptedStore | null;
   private txDepth = 0;
   private closed = false;
+  private sealedBeforeOpen = false;
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
@@ -306,6 +309,7 @@ export class HerStore {
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
+      this.sealedBeforeOpen = this.encryptedStoreRef !== null && hasSealedRowsMarker(this.db);
       this.migratePlaintextToSealedIfNeeded();
       if (onDisk && this.encryptedStoreRef) {
         let walSize = 0;
@@ -425,6 +429,15 @@ export class HerStore {
     }
   }
 
+  /**
+   * True when every row was already sealed before this open (as opposed to sealed by this
+   * open's migration of an older, plain database). Plain files found next to such a database
+   * are unauthenticated leftovers, not data still waiting to be brought over.
+   */
+  wasSealedBeforeOpen(): boolean {
+    return this.sealedBeforeOpen;
+  }
+
   /** True once the named older file has been brought over into the database. */
   wasBroughtOver(what: string): boolean {
     return this.one("SELECT 1 AS found FROM brought_over WHERE what = ?", what) !== undefined;
@@ -496,7 +509,8 @@ export class HerStore {
   /**
    * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
    * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
-   * `sync_tombstones`, `sync_meta`) exist without altering `LAYOUT_VERSION` (5).
+   * `sync_tombstones`, `sync_meta`, `sync_applied`, `sync_peer_copies`) exist without altering
+   * `LAYOUT_VERSION` (5).
    */
   ensureM2Tables(): void {
     if (this.closed) return;
@@ -557,6 +571,19 @@ export class HerStore {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL,
           updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_applied (
+          namespace TEXT NOT NULL,
+          origin_node_id TEXT NOT NULL,
+          record_key TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (namespace, origin_node_id, record_key)
+        );
+        CREATE TABLE IF NOT EXISTS sync_peer_copies (
+          origin_node_id TEXT NOT NULL,
+          record_key TEXT NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY (origin_node_id, record_key)
         );
       `);
       if (!hadConnectorWords) {
@@ -624,15 +651,33 @@ export function ftsTrigramQuery(tokens: readonly string[]): string | null {
   return unique.length > 0 ? unique.join(" OR ") : null;
 }
 
-/** Views a vector's raw bytes for storing in a BLOB column. */
-export function packVector(vector: Float32Array): Uint8Array {
-  return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+/**
+ * A vector's bytes for storing in a BLOB column: sealed when there is an `EncryptedStore`,
+ * since an embedding can be turned back into a fair guess at the words it was made from.
+ */
+export function packVector(vector: Float32Array, enc?: EncryptedStore | null): Uint8Array {
+  const raw = new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+  return enc ? sealVectorBytes(enc, raw) : raw;
 }
 
-/** Copies a stored BLOB back into an aligned Float32Array, or null when missing or malformed. */
-export function unpackVector(blob: Uint8Array | null | undefined): Float32Array | null {
-  if (!(blob instanceof Uint8Array) || blob.byteLength === 0 || blob.byteLength % 4 !== 0) {
-    return null;
+/**
+ * Copies a stored BLOB back into an aligned Float32Array, or null when missing, malformed,
+ * or sealed and not openable with `enc` (the caller then works the vector out again).
+ */
+export function unpackVector(
+  blob: Uint8Array | null | undefined,
+  enc?: EncryptedStore | null,
+): Float32Array | null {
+  if (!(blob instanceof Uint8Array)) return null;
+  let bytes: Uint8Array = blob;
+  if (isSealedVector(blob)) {
+    const opened = enc ? openVectorBytes(enc, blob) : null;
+    if (!opened) return null;
+    bytes = opened;
   }
-  return new Float32Array(blob.slice().buffer);
+  if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return null;
+  // A copy into a fresh buffer: a Buffer's `slice()` is a view into a shared pool.
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Float32Array(copy.buffer);
 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   isLockedDefaultRuleId,
@@ -11,19 +13,20 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
-import { KeyUnavailableError } from "../core/encryptedStore.ts";
+import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
 import {
   requireSingleConnectorKind,
   type ConnectorScopePrompt,
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
+import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
-import { AstraDaemon } from "../daemon/runtime.ts";
+import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
   installServiceUnit,
@@ -32,6 +35,7 @@ import {
 
 export interface CliOutputStream {
   write(chunk: string): void;
+  isTTY?: boolean;
 }
 
 export interface CliDeps {
@@ -116,18 +120,24 @@ function printHelp(out: CliOutputStream): void {
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
+      "  astra models recall [status | download] [--json]   (download: about 130 MB from Hugging Face)",
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
+      "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
-      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
-      "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
+      "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
+      "  astra memory export [--format jsonld|yaml|markdown] [--out <file>] | import <file> [--json]",
+      "  astra sync status | run [--json]",
+      "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
+      "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
       "  astra daemon unit install [--platform linux|darwin|win32]",
@@ -137,12 +147,63 @@ function printHelp(out: CliOutputStream): void {
   );
 }
 
+/**
+ * While a recovery key has not been confirmed as saved, every command run in a terminal says
+ * so in one line. The line never holds the key, and nothing is written to a pipe, a log or a
+ * service journal; `astra recovery-key new` shows a key, in a terminal only.
+ */
+function remindOfPendingRecoveryKey(pending: boolean, err: CliOutputStream): void {
+  if (pending && err.isTTY === true) err.write(`${RECOVERY_KEY_PENDING_NOTICE}\n`);
+}
+
+async function remindOfPendingRecoveryKeyVia(
+  client: DaemonIpcClient,
+  err: CliOutputStream,
+): Promise<void> {
+  if (err.isTTY !== true) return;
+  try {
+    const status = (await client.call("recoveryKey.status")) as { pending?: unknown } | null;
+    remindOfPendingRecoveryKey(status?.pending === true, err);
+  } catch {
+    // A daemon from before this call: no reminder.
+  }
+}
+
+/** Waits for the user to press Enter; false when the input ends first. */
+async function waitForEnter(input: NodeJS.ReadableStream): Promise<boolean> {
+  const rl = createInterface({ input });
+  try {
+    return await new Promise<boolean>((resolveAnswer) => {
+      rl.once("line", () => resolveAnswer(true));
+      rl.once("close", () => resolveAnswer(false));
+    });
+  } finally {
+    rl.close();
+  }
+}
+
+function recoveryKeyBlock(recoveryKey: string): string {
+  return [
+    "",
+    "========================= NEW RECOVERY KEY =========================",
+    recoveryKey,
+    "Write this down or keep it in a password manager. If this computer's",
+    "keyring or your passphrase is lost, or you move to a new computer,",
+    "it is the only way to open your memories. It is not stored anywhere,",
+    "and the previous recovery key no longer works.",
+    "====================================================================",
+    "",
+  ].join("\n");
+}
+
 async function withClientOrStandalone<T>(
   deps: CliDeps,
   standaloneOnly: boolean,
   onClient: (client: DaemonIpcClient) => Promise<T>,
   onDaemon: (daemon: AstraDaemon) => Promise<T>,
+  remind = true,
 ): Promise<{ via: "daemon" | "standalone"; result: T }> {
+  const err = deps.stderr ?? process.stderr;
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
     let connected = false;
@@ -154,6 +215,7 @@ async function withClientOrStandalone<T>(
     }
     if (connected) {
       try {
+        if (remind) await remindOfPendingRecoveryKeyVia(client, err);
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
@@ -166,6 +228,9 @@ async function withClientOrStandalone<T>(
     ? deps.createDaemon()
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
+  if (remind) {
+    remindOfPendingRecoveryKey(daemon.getEncryptedStore()?.isRecoveryKeyPending() === true, err);
+  }
   try {
     const result = await onDaemon(daemon);
     return { via: "standalone", result };
@@ -188,6 +253,85 @@ function parseProviderModelSpec(spec: string): { provider: ProviderKind; modelId
   return { provider, modelId };
 }
 
+/**
+ * Where readline shows its prompts: the CLI's own output, so that they go wherever everything
+ * else it prints goes (a terminal, or the stream a caller passed in).
+ */
+function promptOutputFor(out: CliOutputStream): NodeJS.WritableStream {
+  if (out === process.stdout) return process.stdout;
+  return new Writable({
+    write(chunk: Buffer | string, _encoding, done) {
+      out.write(chunk.toString());
+      done();
+    },
+  });
+}
+
+/**
+ * The lines typed into the interactive chat, none of them lost.
+ *
+ * readline hands a line to `question()` only while one is waiting. A line that arrives at any
+ * other moment, such as the next message typed while a reply is still coming in, is emitted as
+ * "line" and, with nobody listening, dropped. So every line is kept here as it arrives.
+ */
+class ChatLines {
+  private readonly rl: ReadlineInterface;
+  private readonly queued: string[] = [];
+  private waiter: ((line: string | null) => void) | null = null;
+  private ended = false;
+
+  constructor(rl: ReadlineInterface) {
+    this.rl = rl;
+    rl.on("line", (line: string) => {
+      const waiter = this.waiter;
+      if (waiter) {
+        this.waiter = null;
+        waiter(line);
+      } else {
+        this.queued.push(line);
+      }
+    });
+    rl.on("close", () => {
+      this.ended = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.(null);
+    });
+  }
+
+  /** Shows `prompt` and gives the oldest line not yet read; null once input has ended. */
+  next(prompt: string): Promise<string | null> {
+    const line = this.queued.shift();
+    if (line !== undefined) {
+      this.show(prompt);
+      return Promise.resolve(line);
+    }
+    return this.wait(prompt);
+  }
+
+  /**
+   * Shows `question` and gives the first line typed after it; null once input has ended.
+   * Lines typed before the question was shown stay queued for `next()`: an answer counts only
+   * when it was given to a question that had been seen.
+   */
+  answer(question: string): Promise<string | null> {
+    return this.wait(question);
+  }
+
+  private wait(prompt: string): Promise<string | null> {
+    if (this.ended) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      this.waiter = resolve;
+      this.show(prompt);
+    });
+  }
+
+  private show(prompt: string): void {
+    this.rl.setPrompt(prompt);
+    this.rl.prompt();
+  }
+}
+
 export async function runCli(
   argv: readonly string[],
   deps: CliDeps = {},
@@ -207,6 +351,75 @@ export async function runCli(
   const sub = positional[1];
 
   try {
+    if (cmd === "recovery-key") {
+      if (sub !== "new") throw new Error("Usage: astra recovery-key new [--ack]");
+      // The key is a secret: written to a terminal only, never to a pipe, log or journal.
+      if (err.isTTY !== true) {
+        err.write(
+          "astra recovery-key new shows a secret, so it only writes to a terminal, and stderr is not one here. Nothing was changed.\n",
+        );
+        return 1;
+      }
+      const stdinStream = deps.stdin ?? process.stdin;
+      const showAndConfirm = async (
+        make: () => Promise<string>,
+        acknowledge: (recoveryKey: string) => Promise<boolean>,
+      ): Promise<number> => {
+        const recoveryKey = await make();
+        err.write(recoveryKeyBlock(recoveryKey));
+        let confirmed = flags["ack"] === true;
+        if (!confirmed && (stdinStream as { isTTY?: boolean }).isTTY === true) {
+          err.write("Press Enter once it is saved (Ctrl+C leaves it unconfirmed): ");
+          confirmed = await waitForEnter(stdinStream);
+          err.write("\n");
+        }
+        if (!confirmed) {
+          err.write(
+            "Not confirmed as saved, so Astra Navi will keep reminding you. Run `astra recovery-key new` again once you can save it.\n",
+          );
+          return 1;
+        }
+        if (!(await acknowledge(recoveryKey))) {
+          err.write(
+            "That recovery key was replaced in the meantime, so it was not recorded as saved. Run `astra recovery-key new` again.\n",
+          );
+          return 1;
+        }
+        err.write("Recovery key recorded as saved.\n");
+        return 0;
+      };
+      const { result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        (c) =>
+          showAndConfirm(
+            async () => {
+              const made = (await c.call("recoveryKey.new")) as { recoveryKey?: unknown } | null;
+              if (typeof made?.recoveryKey !== "string") {
+                throw new Error("The running daemon did not return a recovery key.");
+              }
+              return made.recoveryKey;
+            },
+            async (recoveryKey) => {
+              const res = (await c.call("recoveryKey.ack", { recoveryKey })) as {
+                acknowledged?: unknown;
+              } | null;
+              return res?.acknowledged === true;
+            },
+          ),
+        (d) => {
+          const enc = d.getEncryptedStore();
+          if (!enc) throw new Error("Encrypted storage is not available.");
+          return showAndConfirm(
+            () => Promise.resolve(enc.createNewRecoveryKey()),
+            (recoveryKey) => Promise.resolve(enc.acknowledgeRecoveryKey(recoveryKey)),
+          );
+        },
+        false,
+      );
+      return result;
+    }
+
     if (cmd === "health") {
       const { via, result } = await withClientOrStandalone(
         deps,
@@ -239,11 +452,15 @@ export async function runCli(
           brain?: { label?: string } | null;
           activeTasks?: number;
           memoryCount?: number;
+          recall?: RecallModelStatus | null;
           workspaceDir?: string;
         };
         out.write(
           `via=${via} brain="${s.brain?.label ?? "unknown"}" activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
         );
+        if (s.recall) {
+          out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
+        }
       }
       return 0;
     }
@@ -332,6 +549,35 @@ export async function runCli(
             ? `${JSON.stringify(result, null, 2)}\n`
             : `Unbound "${taskId}": ${(result as { removed: boolean }).removed}\n`,
         );
+        return 0;
+      }
+
+      if (sub === "recall") {
+        const action = positional[2] ?? "status";
+        if (action !== "status" && action !== "download") {
+          throw new Error("Usage: astra models recall [status | download] [--json]");
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(action === "download" ? "model.recall.allow" : "model.recall.status"),
+          // Run here, the download is waited for: this process ends when the command does.
+          (d) =>
+            Promise.resolve(
+              action === "download"
+                ? d.allowRecallModelDownload({ wait: true })
+                : d.recallModelStatus(),
+            ),
+        );
+        const status = result as RecallModelStatus;
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, ...status }, null, 2)}\n`);
+        } else {
+          out.write(
+            `Recall model ${status.model}: ${status.state}, notes found by ${status.matching}` +
+              ` (download ${status.downloadAllowed ? "allowed" : "not allowed"})\n${status.detail}\n`,
+          );
+        }
         return 0;
       }
 
@@ -452,12 +698,7 @@ export async function runCli(
           deps,
           standalone,
           (c) => c.call("offline.setForced", { forced }),
-          async (d) => {
-            const state = d.getOfflineCoordinator()?.setForcedOffline(forced) ?? null;
-            const cfg = d.getConfigStore();
-            await cfg.update({ offline: { ...cfg.value.offline, forced } });
-            return state;
-          },
+          (d) => d.setForcedOffline(forced),
         );
         out.write(
           asJson
@@ -492,11 +733,16 @@ export async function runCli(
           async (d) =>
             (await d.getOfflineCoordinator()?.checkConnectivity({ forceProbe: true })) ?? null,
         );
-        const st = result as { online?: boolean; mode?: string; autoDetect?: boolean } | null;
+        const st = result as {
+          online?: boolean;
+          mode?: string;
+          autoDetect?: boolean;
+          reachable?: boolean | null;
+        } | null;
         out.write(
           asJson
             ? `${JSON.stringify(result, null, 2)}\n`
-            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? true}\n`,
+            : `reachable=${st?.reachable ?? "unknown"} online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? false}\n`,
         );
         return 0;
       }
@@ -527,6 +773,80 @@ export async function runCli(
       }
 
       throw new Error(`Unknown offline subcommand: ${sub}`);
+    }
+
+    if (cmd === "mcp") {
+      if (sub === "pending" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.drift.list", { refresh: true }),
+          (d) => d.mcpPendingDrift({ refresh: true }),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["mcpPendingDrift"]>>;
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+          return 0;
+        }
+        if (res.pending.length === 0) {
+          out.write("No MCP server is waiting for its changed tools to be approved.\n");
+        }
+        for (const review of res.pending) {
+          out.write(`${review.summary}\n\n`);
+          out.write(
+            `Approve with: astra mcp approve ${review.serverId} --fingerprint ${review.fingerprint}\n\n`,
+          );
+        }
+        for (const [id, message] of Object.entries(res.errors)) {
+          out.write(`${id}: ${message}\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "approve") {
+        const serverId = positional[2] ?? "";
+        const fingerprint = typeof flags["fingerprint"] === "string" ? flags["fingerprint"] : "";
+        if (!serverId || !fingerprint) {
+          throw new Error(
+            "Usage: astra mcp approve <serverId> --fingerprint <fingerprint>   (shown by astra mcp pending)",
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.drift.approve", { serverId, fingerprint }),
+          (d) => d.approveMcpDrift(serverId, fingerprint),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["approveMcpDrift"]>>;
+        out.write(
+          asJson
+            ? `${JSON.stringify(res, null, 2)}\n`
+            : `Pinned the tools "${serverId}" offers now.` +
+                (res.connected
+                  ? ` Connected: ${res.tools.join(", ") || "no tools"}.\n`
+                  : ` Not connected: ${res.error ?? "unknown error"}.\n`),
+        );
+        return 0;
+      }
+
+      if (sub === "reset-pins") {
+        if (flags["yes"] !== true) {
+          throw new Error(
+            "Usage: astra mcp reset-pins --yes   (only when the MCP tool pins do not open; each server is then pinned afresh)",
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.pins.reset"),
+          (d) => d.resetMcpPins(),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["resetMcpPins"]>>;
+        out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.detail}\n`);
+        return res.reset ? 0 : 1;
+      }
+
+      throw new Error(`Unknown mcp subcommand: ${sub}`);
     }
 
     if (cmd === "plugin" || cmd === "plugins") {
@@ -802,6 +1122,42 @@ export async function runCli(
         return 0;
       }
 
+      // Deletes data from every store and index; one connector, or one item, at a time.
+      if (sub === "purge" || sub === "forget") {
+        const target =
+          sub === "purge"
+            ? { kind: requireSingleConnectorKind(positional[2]) }
+            : { item: (positional[2] ?? "").trim() };
+        if ("item" in target && !target.item) {
+          throw new Error("Usage: astra connectors forget <item-id>");
+        }
+        if ("kind" in target && flags["yes"] !== true) {
+          throw new Error(
+            `This deletes everything the "${target.kind}" connector brought in, and notes saved from it. Run again with --yes to go ahead.`,
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            "kind" in target
+              ? c.call("connectors.purge", { kind: target.kind })
+              : c.call("connectors.purgeItem", { id: target.item }),
+          (d) => d.purgeConnectorData(target),
+        );
+        const r = result as ConnectorPurgeResult;
+        if (asJson) {
+          out.write(`${JSON.stringify(r, null, 2)}\n`);
+        } else if ("item" in target && r.itemIds.length === 0) {
+          out.write(`No connector item has the id ${target.item}.\n`);
+        } else {
+          out.write(
+            `Deleted ${r.itemIds.length} connector item(s), ${r.memoryIds.length} note(s) and ${r.ramEntries} screen timeline entr${r.ramEntries === 1 ? "y" : "ies"}.\n`,
+          );
+        }
+        return 0;
+      }
+
       throw new Error(`Unknown connectors subcommand: ${sub}`);
     }
 
@@ -921,6 +1277,149 @@ export async function runCli(
       return 0;
     }
 
+    if (cmd === "memory") {
+      const callMemoryRpc = async (
+        method: string,
+        rpcParams: Record<string, unknown> = {},
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Memory handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (sub === "export") {
+        const formatFlag = flags["format"] === undefined ? "jsonld" : flags["format"];
+        if (formatFlag !== "jsonld" && formatFlag !== "yaml" && formatFlag !== "markdown") {
+          throw new Error(
+            "Usage: astra memory export [--format jsonld|yaml|markdown] [--out <file>]",
+          );
+        }
+        const bundle = (await callMemoryRpc("memory.export", { format: formatFlag })) as Record<
+          string,
+          unknown
+        >;
+        const body =
+          formatFlag === "yaml"
+            ? String(bundle["yaml"] ?? "")
+            : formatFlag === "markdown"
+              ? String(bundle["markdown"] ?? "")
+              : `${JSON.stringify(bundle, null, 2)}\n`;
+        const outFlag = flags["out"];
+        if (typeof outFlag === "string" && outFlag.trim()) {
+          // Your notes in the clear: readable by you only, and never written over another file.
+          const target = resolve(outFlag);
+          await writeFile(target, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+          const count = Array.isArray(bundle["memories"])
+            ? bundle["memories"].length
+            : Number(bundle["memoryCount"] ?? 0);
+          out.write(
+            asJson
+              ? `${JSON.stringify({ ok: true, path: target, format: formatFlag, memories: count }, null, 2)}\n`
+              : `Exported ${count} notes to ${target}\n`,
+          );
+        } else {
+          out.write(body);
+        }
+        return 0;
+      }
+
+      if (sub === "import") {
+        const fileArg = positional[2]?.trim() ?? "";
+        if (!fileArg) throw new Error("Usage: astra memory import <file>");
+        const result = (await callMemoryRpc("memory.import", { path: resolve(fileArg) })) as {
+          format: string;
+          importedMemories: number;
+          importedEdges: number;
+          importedEpisodes: number;
+          skippedMemories: number;
+          skippedEdges: number;
+          skippedEpisodes: number;
+          ownerRulesNotImported: number;
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const lines = [
+            `Imported ${result.importedMemories} notes, ${result.importedEdges} links and ${result.importedEpisodes} episodes (${result.format}), marked as imported and unpinned.`,
+          ];
+          if (result.skippedMemories + result.skippedEdges + result.skippedEpisodes > 0) {
+            lines.push(
+              `Left as they are here: ${result.skippedMemories} notes, ${result.skippedEdges} links and ${result.skippedEpisodes} episodes (already here, excluded, or on the same subject as a note you pinned or wrote).`,
+            );
+          }
+          if (result.ownerRulesNotImported > 0) {
+            lines.push(
+              `${result.ownerRulesNotImported} owner rules in the file were not imported; add the ones you want again yourself.`,
+            );
+          }
+          out.write(`${lines.join("\n")}\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "review") {
+        const action = positional[2];
+        const settleUsage =
+          "Settle it with: astra memory review keep <id> (this note stands, the others are set aside) | both <id> (all stand, not asked again) | edit <id> <corrected text>";
+        if (action === "resolve") {
+          // Clearing the mark alone only had the next dreaming pass ask again.
+          out.write(`${settleUsage}\n`);
+          return 0;
+        }
+        if (action === "keep" || action === "both" || action === "edit") {
+          const id = positional[3]?.trim() ?? "";
+          const text = positional.slice(4).join(" ").trim();
+          if (!id || (action === "edit" && !text)) throw new Error(settleUsage);
+          const result = (await callMemoryRpc("memory.review.resolve", {
+            id,
+            choice: action,
+            ...(action === "edit" ? { text } : {}),
+          })) as { resolved: boolean; setAside: string[] };
+          let said: string;
+          if (!result.resolved) said = `${id} was not waiting for review.`;
+          else if (action === "keep") {
+            said = `Kept ${id}; set aside ${result.setAside.join(", ") || "nothing"}.`;
+          } else if (action === "both") {
+            said = `Kept ${id} and the notes it disagreed with; you won't be asked about them again unless one is edited.`;
+          } else said = `Corrected ${id}; it will be checked again on the next pass.`;
+          out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
+          return 0;
+        }
+        if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
+        const result = (await callMemoryRpc("memory.review.list")) as {
+          items: {
+            id: string;
+            text: string;
+            question: string;
+            conflictsWith: { id: string; text: string }[];
+          }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else if (result.items.length === 0) {
+          out.write("Nothing is waiting for your review.\n");
+        } else {
+          for (const item of result.items) {
+            out.write(`- [${item.id}] ${item.text}\n    ${item.question}\n`);
+            for (const other of item.conflictsWith) {
+              out.write(`    disagrees with [${other.id}] ${other.text}\n`);
+            }
+          }
+        }
+        return 0;
+      }
+
+      throw new Error(`Unknown memory subcommand: ${sub ?? ""}`);
+    }
+
     if (cmd === "sync") {
       const action = sub ?? "status";
       const callSyncRpc = async (method: string, rpcParams: Record<string, unknown> = {}) => {
@@ -958,16 +1457,71 @@ export async function runCli(
         return 0;
       }
 
-      if (action === "export-key") {
-        const passphrase =
-          typeof flags["passphrase"] === "string" && flags["passphrase"].trim()
-            ? flags["passphrase"]
-            : undefined;
-        const result = await callSyncRpc("sync.exportRecoveryKey", {
-          ...(passphrase ? { passphrase } : {}),
-        });
+      if (action === "pair-code") {
+        // The code is only good while the daemon that issued it keeps running, so a
+        // throwaway standalone daemon could never answer the other device.
+        const needsDaemon =
+          "Showing a pairing code needs the running daemon (astra daemon start) with its /sync listener on.";
+        if (standalone) throw new Error(needsDaemon);
+        const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+        try {
+          await client.connect();
+        } catch {
+          await client.close().catch(() => undefined);
+          throw new Error(needsDaemon);
+        }
+        let result: unknown;
+        try {
+          result = await client.call("sync.pairBegin", {});
+        } finally {
+          await client.close().catch(() => undefined);
+        }
+        const info = result as {
+          code: string;
+          endpoint: string;
+          fingerprint: string;
+          expiresAt: string;
+        };
+        out.write(
+          asJson
+            ? `${JSON.stringify(info, null, 2)}\n`
+            : `Pairing code ${info.code} (until ${info.expiresAt}). On the other device run:\n  astra sync pair --endpoint ${info.endpoint} --code ${info.code}\nThis device's key fingerprint: ${info.fingerprint}\n`,
+        );
+        return 0;
+      }
+
+      if (action === "pair") {
+        const endpoint = typeof flags["endpoint"] === "string" ? flags["endpoint"] : "";
+        const code = typeof flags["code"] === "string" ? flags["code"] : "";
+        if (!endpoint || !code)
+          throw new Error("Usage: astra sync pair --endpoint <url> --code <code>");
+        const label = typeof flags["label"] === "string" ? flags["label"] : undefined;
+        const result = (await callSyncRpc("sync.pairJoin", {
+          endpoint,
+          code,
+          ...(label ? { label } : {}),
+        })) as { nodeId: string; fingerprint: string };
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Paired with ${result.nodeId} (key fingerprint ${result.fingerprint}). Check it matches the other screen.\n`,
+        );
+        return 0;
+      }
+
+      if (action === "unpair") {
+        const peerId = positional[2] ?? "";
+        if (!peerId) throw new Error("Usage: astra sync unpair <nodeId>");
+        const result = await callSyncRpc("sync.revokePeer", { peerId });
         out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;
+      }
+
+      if (action === "export-key") {
+        // Sync keys are now made per paired device; the old root key recovered nothing.
+        throw new Error(
+          "astra sync export-key was removed: sync keys are made per paired device, so there is no sync key to back up. Pair a restored device again with astra sync pair-code / pair.",
+        );
       }
 
       throw new Error(`Unknown sync subcommand: ${action}`);
@@ -1240,6 +1794,7 @@ export async function runCli(
         try {
           await client.connect();
           const health = await client.call("health");
+          await remindOfPendingRecoveryKeyVia(client, err);
           await client.close();
           out.write(
             asJson
@@ -1271,6 +1826,10 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
           await daemon.start();
+          remindOfPendingRecoveryKey(
+            daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            err,
+          );
           out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {
@@ -1323,16 +1882,13 @@ export async function runCli(
         throw new Error("Usage: astra run <prompt>");
       }
 
-      const promptConfirm = async (
-        question: string,
-        activeRl?: ReturnType<typeof createInterface>,
-      ): Promise<string> => {
-        if (activeRl) {
-          return (await activeRl.question(question)).trim();
+      const promptConfirm = async (question: string, chatLines?: ChatLines): Promise<string> => {
+        if (chatLines) {
+          return ((await chatLines.answer(question)) ?? "").trim();
         }
         const promptRl = createInterface({
           input: stdinStream,
-          output: process.stdout,
+          output: promptOutputFor(out),
         });
         try {
           return (await promptRl.question(question)).trim();
@@ -1343,11 +1899,16 @@ export async function runCli(
 
       const sendWithConsent = async (
         textToSend: string,
-        activeRl?: ReturnType<typeof createInterface>,
+        chatLines?: ChatLines,
       ): Promise<unknown> => {
         let lastTargetKey = "";
+        /**
+         * The consent this message carries, if any, and the model it is for. Consent goes
+         * with the model it was given for (`cloudConsentTarget`): if the task is bound to
+         * another model by the time the turn runs, the daemon refuses it instead of sending.
+         */
         const resolveConsent = (
-          state?: {
+          state: {
             activeTarget?: {
               provider?: string;
               scope?: string;
@@ -1355,8 +1916,8 @@ export async function runCli(
               leavesMachine?: boolean;
             };
           } | null,
-          forceConsent = false,
-        ): boolean => {
+          consentFor: string | undefined,
+        ): { cloudConsent?: true; cloudConsentTarget?: string } => {
           const t = state?.activeTarget;
           if (t?.leavesMachine && t.provider && t.scope) {
             lastTargetKey = offMachineConsentKey({
@@ -1367,14 +1928,21 @@ export async function runCli(
           } else if (t && t.leavesMachine === false) {
             lastTargetKey = "";
           }
-          return Boolean(
-            forceConsent ||
-              explicitRemoteFlag ||
-              (lastTargetKey && consentedTargets.has(lastTargetKey)),
-          );
+          const target =
+            consentFor !== undefined
+              ? consentFor
+              : explicitRemoteFlag || (lastTargetKey && consentedTargets.has(lastTargetKey))
+                ? lastTargetKey
+                : undefined;
+          if (target === undefined) return {};
+          // Without a known target (a client that cannot say where the turn goes) the daemon
+          // fixes it to where the message goes as it is received.
+          return target
+            ? { cloudConsent: true, cloudConsentTarget: target }
+            : { cloudConsent: true };
         };
 
-        const runOnce = async (forceConsent: boolean): Promise<unknown> => {
+        const runOnce = async (consentFor?: string): Promise<unknown> => {
           const { result } = await withClientOrStandalone(
             deps,
             standalone,
@@ -1395,7 +1963,7 @@ export async function runCli(
               } catch {
                 // Minimal mock clients may only implement chat.send.
               }
-              const consent = resolveConsent(state, forceConsent);
+              const consent = resolveConsent(state, consentFor);
               return await c.call(
                 "chat.send",
                 {
@@ -1403,7 +1971,7 @@ export async function runCli(
                   text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
                   ...(dryRun ? { dryRun: true } : {}),
-                  ...(consent ? { cloudConsent: true } : {}),
+                  ...consent,
                 },
                 (ev) => {
                   if (!asJson && ev.event === "brain:event") {
@@ -1417,14 +1985,14 @@ export async function runCli(
             },
             async (d) => {
               const state = d.getOffMachineConsentState(taskId, modelOverride);
-              const consent = resolveConsent(state, forceConsent);
+              const consent = resolveConsent(state, consentFor);
               return await d.sendChat(
                 {
                   taskId,
                   text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
                   ...(dryRun ? { dryRun: true } : {}),
-                  ...(consent ? { cloudConsent: true } : {}),
+                  ...consent,
                 },
                 (ev, evParams) => {
                   if (!asJson && ev === "brain:event") {
@@ -1441,30 +2009,26 @@ export async function runCli(
         };
 
         try {
-          return await runOnce(false);
+          return await runOnce();
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
             throw error;
           }
+          // The model the question is about, as it stood when the message was sent. The
+          // answer is consent for that model only, even if the task is moved meanwhile.
+          const asked = lastTargetKey;
           const answer = await promptConfirm(
             `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
-            activeRl,
+            chatLines,
           );
           if (!/^(?:y|yes)$/i.test(answer)) {
             throw new Error("Off-machine inference aborted: consent not granted.", {
               cause: error,
             });
           }
-          if (lastTargetKey) {
-            consentedTargets.add(lastTargetKey);
-          } else {
-            const match = /for\s+([^\s(]+)\s+\(([^)]+)\)/i.exec(msg);
-            if (match?.[1] && match?.[2]) {
-              consentedTargets.add(`${match[1]}:remote:${match[2]}`);
-            }
-          }
-          return await runOnce(true);
+          if (asked) consentedTargets.add(asked);
+          return await runOnce(asked);
         }
       };
 
@@ -1481,17 +2045,15 @@ export async function runCli(
       // Interactive REPL mode for `astra chat` without positional prompt.
       const rl = createInterface({
         input: stdinStream,
-        output: process.stdout,
+        output: promptOutputFor(out),
       });
+      const chatLines = new ChatLines(rl);
       try {
         out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
         for (;;) {
-          let line: string;
-          try {
-            line = (await rl.question("you> ")).trim();
-          } catch {
-            break;
-          }
+          const typed = await chatLines.next("you> ");
+          if (typed === null) break;
+          const line = typed.trim();
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
@@ -1509,7 +2071,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await sendWithConsent(line, rl);
+          await sendWithConsent(line, chatLines);
           out.write("\n");
         }
       } finally {

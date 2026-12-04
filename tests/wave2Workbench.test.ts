@@ -1,22 +1,26 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
-import { EncryptedStore } from "../src/core/encryptedStore.ts";
-import { MemoryStore } from "../src/core/memory.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
-import { HerStore } from "../src/core/store.ts";
-import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+
+interface FakeWindow {
+  webContents: { id: number };
+}
+let lastWindow: FakeWindow | null = null;
+function noteWindow(win: FakeWindow): void {
+  lastWindow = win;
+}
 
 vi.mock("electron", () => ({
   app: { isPackaged: false, getAppPath: () => process.cwd() },
@@ -24,6 +28,30 @@ vi.mock("electron", () => ({
     handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
       ipcHandlers.set(channel, fn);
     },
+  },
+  // The Workbench window, so its IPC answers only that window's page.
+  BrowserWindow: class {
+    webContents = {
+      id: 7,
+      send: () => undefined,
+      once: () => undefined,
+      on: () => undefined,
+      setWindowOpenHandler: () => undefined,
+    };
+    constructor() {
+      noteWindow(this);
+    }
+    removeMenu(): void {}
+    once(): void {}
+    on(): void {}
+    show(): void {}
+    focus(): void {}
+    isDestroyed(): boolean {
+      return false;
+    }
+    loadURL(): Promise<void> {
+      return Promise.resolve();
+    }
   },
 }));
 
@@ -135,11 +163,15 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     const authEvent = { sender: authSender };
     const badEvent = { sender: { id: 999 } };
 
+    // This flow is about managing the toggles, not the sandbox (whose refusals the next test
+    // covers): say this is a Linux host with a working sandbox, so it runs the same everywhere.
     const ctrl = createWave2Ipc({
       config: cfg,
       workspaceDir: dir,
       pluginsDir: join(process.cwd(), "plugins"),
       localNodeId: "test-workstation",
+      platform: "linux",
+      probeBwrap: async () => true,
       isAuthorizedSender: (ev) => ev.sender === authSender,
     });
     ctrl.registerIpc();
@@ -243,7 +275,14 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(cfg.value.wave2.enabledPlugins).toHaveLength(5);
 
     const snapshot = await buildWave2Snapshot(
-      { config: cfg, workspaceDir: dir, pluginsDir: join(process.cwd(), "plugins"), localNodeId: "test-workstation" },
+      {
+        config: cfg,
+        workspaceDir: dir,
+        pluginsDir: join(process.cwd(), "plugins"),
+        localNodeId: "test-workstation",
+        platform: "linux",
+        probeBwrap: async () => true,
+      },
       ctrl.engine(),
     );
     expect(snapshot.vaultRoots).toHaveLength(1);
@@ -784,103 +823,293 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(wbHtml).toContain("Linux bwrap plugins, Vault RAG &amp; LAN sync");
   });
 
-  it("routes wave2Ipc identity/sync through dataDir + EncryptedStore + MemorySyncBridge (never workspace .astra-sync)", async () => {
+  it("Workbench built as the app builds it: a refresh makes no sync identity, a listed peer does not sync, a peer paired with a one-time code does", async () => {
     const workspace = await makeTempDir();
-    const dataDir = await makeTempDir();
-    const cfg = new ConfigStore(join(dataDir, "config.json"));
-    await cfg.load();
-    const enc = new EncryptedStore({ dataDir, passphrase: "w2-sync-bridge-pass" });
-    const store = new HerStore(join(dataDir, "her.db"), { encryptedStore: enc });
-    const mem = new MemoryStore(join(dataDir, "memory.json"), store, { encryptedStore: enc });
-    await mem.load();
-    await mem.save({
-      kind: "fact",
-      text: "Workbench bridge sync test fact",
-      provenanceClass: "owner_direct",
-    });
-
-    const kpLocal = generatePeerKeypair("desktop-local");
-    const kpRemote = generatePeerKeypair("remote-nas");
-    const shared = new Uint8Array(32).fill(0x55);
-    const localEngine = new PeerStateSyncEngine({
-      nodeId: "desktop-local",
-      sharedSecret: shared,
-      privateKeyPem: kpLocal.privateKeyPem,
-      publicKeyPem: kpLocal.publicKeyPem,
-      trustedPeers: { "remote-nas": kpRemote.publicKeyPem },
-    });
-    const remoteEngine = new PeerStateSyncEngine({
-      nodeId: "remote-nas",
-      sharedSecret: shared,
-      privateKeyPem: kpRemote.privateKeyPem,
-      publicKeyPem: kpRemote.publicKeyPem,
-      trustedPeers: { "desktop-local": kpLocal.publicKeyPem },
-    });
-    remoteEngine.put("remote-pref-1", "memory", {
-      id: "remote-pref-1",
-      kind: "preference",
-      text: "Remote synced dark theme",
-      points: [],
-      tags: [],
-      provenanceClass: "owner_direct",
-      confidence: 0.9,
-      pinned: false,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-
-    const bridge = new MemorySyncBridge({
-      dataDir,
-      store,
-      memoryStore: mem,
-      syncEngine: localEngine,
-      encryptedStore: enc,
-    });
-
-    const srv = createServer((req, res) => {
-      void remoteEngine.handleHttpRequest(req, res);
-    });
-    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-    const addr = srv.address();
-    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
-
-    try {
-      const { createWave2Ipc } = await import("../src/main/wave2Ipc.ts");
-      const authSender = { id: 88 };
-      const authEvent = { sender: authSender };
-      const ctrl = createWave2Ipc({
+    const startDevice = async (
+      name: string,
+    ): Promise<{ daemon: AstraDaemon; cfg: ConfigStore; dir: string }> => {
+      const dir = await makeTempDir();
+      const cfg = new ConfigStore(join(dir, "config.json"));
+      await cfg.load();
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        workspaceDirOverride: workspace,
         config: cfg,
-        workspaceDir: workspace,
-        dataDir,
-        encryptedStore: enc,
-        syncEngine: localEngine,
-        syncBridge: bridge,
-        isAuthorizedSender: (ev) => ev.sender === authSender,
+        encryptionPassphrase: `w2-prod-${name}`,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
       });
-      ctrl.registerIpc();
+      await daemon.start();
+      return { daemon, cfg, dir };
+    };
+    const rpc = async <T>(d: AstraDaemon, method: string, params = {}): Promise<T> => {
+      const handler = d.getRegisteredRpcHandler(method);
+      if (!handler) throw new Error(`RPC ${method} is not registered`);
+      return (await handler(params, { emitEvent: () => undefined })) as T;
+    };
+    const desk = await startDevice("desk");
+    const nas = await startDevice("nas");
+    try {
+      // The Workbench on `desk`, with the deps src/main/index.ts gives it.
+      const { createWorkbenchController } = await import("../src/main/workbenchIpc.ts");
+      const d = desk.daemon;
+      const workbench = createWorkbenchController({
+        appOrigin: "app://astra-navi",
+        config: desk.cfg,
+        dataDir: () => desk.dir,
+        workspaceDir: workspace,
+        pluginsDir: join(process.cwd(), "plugins"),
+        onPluginsChanged: async () => {
+          await d.syncPluginsFromConfig();
+        },
+        onVaultChanged: () => {
+          d.syncRoutingAndOfflineFromConfig();
+        },
+        encryptedStore: () => d.getEncryptedStore() ?? null,
+        exclusionPolicy: () => d.getMemoryStore()?.getExclusionPolicy() ?? null,
+        syncEngine: () => d.getSyncEngine() ?? null,
+        syncBridge: () => d.getSyncBridge() ?? null,
+        ensureSync: () => d.ensureSyncSubsystem(),
+        board: () => d.getMissionBoard() ?? null,
+        approvalDesk: () => d.getApprovalDesk() ?? null,
+        memoryStore: () => d.getMemoryStore() ?? null,
+        episodic: () => d.getEpisodicGraph() ?? null,
+        orders: () => d.getStandingOrders() ?? null,
+        skills: () => d.getCompiledSkills() ?? null,
+        traces: { list: () => d.traces.list(), clear: () => d.traces.clear() } as never,
+        recall: () => d.getRecall() ?? null,
+        brain: () => d.getBrain() ?? null,
+      });
+      workbench.registerIpc();
+      workbench.open("extensions");
+      const win = lastWindow;
+      if (!win) throw new Error("The Workbench window was not opened.");
+      const ev = { sender: win.webContents };
+      const call = async <T>(channel: string, ...args: unknown[]): Promise<T> => {
+        const handler = ipcHandlers.get(channel);
+        if (!handler) throw new Error(`Missing ${channel}`);
+        return (await handler(ev, ...args)) as T;
+      };
+      const identityFile = join(desk.dir, "sync-identity.enc");
 
+      // Off by default: no /sync listener, nothing paired, no identity; refreshing the panel
+      // (the snapshot it asks for each time) changes none of that.
+      expect(desk.cfg.value.listeners.sync.enabled).toBe(false);
+      expect(d.getListenersStatus().sync?.running).toBe(false);
+      for (let i = 0; i < 2; i += 1) {
+        const snap = await call<{ localNode: unknown; lanPeers: unknown[] }>("wave2:snapshot");
+        expect(snap.localNode).toBeNull();
+        expect(snap.lanPeers).toEqual([]);
+      }
+      expect(existsSync(identityFile)).toBe(false);
+      expect(d.getSyncStatus().initialized).toBe(false);
+
+      // The other device turns on its /sync listener and has a note of its own.
+      await nas.cfg.update({
+        listeners: {
+          ...nas.cfg.value.listeners,
+          sync: { enabled: true, lanOptIn: false, host: "127.0.0.1", port: 0 },
+        },
+      });
+      await nas.daemon.syncListenersFromConfig();
+      const nasUrl = nas.daemon.getListenersStatus().sync?.baseUrl ?? "";
+      const nasNode = nas.daemon.getSyncStatus().nodeId ?? "";
+      const nasKey = nas.daemon.getSyncEngine()?.publicKeyPem ?? "";
+      expect(nasUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(nasNode).not.toBe("");
+      const nasNote = await nas.daemon.getMemoryStore()?.save({
+        kind: "fact",
+        text: "The NAS scrub runs on Sundays",
+        provenanceClass: "owner_direct",
+      });
+      const nasNoteId = nasNote?.memory.id ?? "";
+      await d.getMemoryStore()?.save({
+        kind: "fact",
+        text: "The desk has two monitors",
+        provenanceClass: "owner_direct",
+      });
+
+      // "Add to Peer List" with the right id, address and key: listed, but no identity, and a
+      // sync probe that follows is refused: listing is not pairing.
+      const listed = await call<{ ok: boolean }>("wave2:peer-pair", {
+        id: nasNode,
+        label: "NAS",
+        endpoint: nasUrl,
+        publicKeyPem: nasKey,
+      });
+      expect(listed.ok).toBe(true);
+      expect(desk.cfg.value.wave2.lanPeers.map((p) => p.id)).toEqual([nasNode]);
+      expect(existsSync(identityFile)).toBe(false);
+      expect((await call<{ localNode: unknown }>("wave2:snapshot")).localNode).toBeNull();
+      const unpairedProbe = await call<{ ok: boolean }>("wave2:peer-probe", nasNode);
+      expect(unpairedProbe.ok).toBe(false);
+      expect(d.getMemoryStore()?.get(nasNoteId)).toBeUndefined();
+      const nasTexts = (): string[] =>
+        (nas.daemon.getMemoryStore()?.all() ?? []).map((m) => m.text);
+      expect(nasTexts()).not.toContain("The desk has two monitors");
+      expect((await call<{ ok: boolean }>("wave2:peer-remove", nasNode)).ok).toBe(true);
+
+      // Pairing with a one-time code (CLI/RPC): the NAS shows a code, the desk types it in.
+      const begun = await rpc<{ code: string; endpoint: string }>(nas.daemon, "sync.pairBegin");
+      await rpc(d, "sync.pairJoin", { endpoint: begun.endpoint, code: begun.code, label: "NAS" });
+      expect(existsSync(identityFile)).toBe(true);
+      const paired = await call<{
+        localNode: { nodeId: string } | null;
+        lanPeers: { id: string }[];
+      }>("wave2:snapshot");
+      expect(paired.localNode?.nodeId).toBe(d.getSyncStatus().nodeId);
+      expect(paired.lanPeers.map((p) => p.id)).toEqual([nasNode]);
+
+      // Now the Workbench's Sync Probe syncs both ways.
+      const probed = await call<{ ok: boolean; message: string }>("wave2:peer-probe", nasNode);
+      expect(probed.ok, probed.message).toBe(true);
+      const copy = d.getMemoryStore()?.get(nasNoteId);
+      expect(copy?.text).toBe("The NAS scrub runs on Sundays");
+      expect(copy?.provenanceClass).toBe("peer_synced");
+      expect(nasTexts()).toContain("The desk has two monitors");
       expect(existsSync(join(workspace, ".astra-sync"))).toBe(false);
-      expect(existsSync(join(dataDir, "sync-identity.enc"))).toBe(true);
-
-      const pairHandler = ipcHandlers.get("wave2:peer-pair");
-      const probeHandler = ipcHandlers.get("wave2:peer-probe");
-      if (!pairHandler || !probeHandler) throw new Error("Missing peer handlers");
-
-      const paired = (await pairHandler(authEvent, {
-        id: "remote-nas",
-        label: "Remote NAS",
-        endpoint: `http://127.0.0.1:${addr.port}`,
-        publicKeyPem: kpRemote.publicKeyPem,
-      })) as { ok: boolean };
-      expect(paired.ok).toBe(true);
-
-      const probed = (await probeHandler(authEvent, "remote-nas")) as { ok: boolean };
-      expect(probed.ok).toBe(true);
-      expect(mem.get("remote-pref-1")?.provenanceClass).toBe("peer_synced");
-      expect(remoteEngine.allRecords(false).some((r) => String((r.value as { text?: string }).text).includes("Workbench bridge sync test fact"))).toBe(true);
     } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
-      store.close();
+      await desk.daemon.stop();
+      await nas.daemon.stop();
+    }
+  }, 60_000);
+
+  it("a folder approved in the Workbench is searched by the daemon, Reindex picks up a new file, and once revoked it is not searched, also after a restart", async () => {
+    const workspace = await makeTempDir();
+    const dir = await makeTempDir();
+    const vault = await realpath(await makeTempDir());
+    await writeFile(join(vault, "rack.md"), "# Rack\n\nThe rack UPS is an APC SMT1500.\n");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const boot = async (): Promise<AstraDaemon> => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        workspaceDirOverride: workspace,
+        config: cfg,
+        encryptionPassphrase: "w2-vault-search",
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      await daemon.start();
+      return daemon;
+    };
+    // The Workbench with the vault deps src/main/index.ts gives it.
+    const { createWorkbenchController } = await import("../src/main/workbenchIpc.ts");
+    const openWorkbench = (
+      d: AstraDaemon,
+    ): (<T>(channel: string, ...args: unknown[]) => Promise<T>) => {
+      const workbench = createWorkbenchController({
+        appOrigin: "app://astra-navi",
+        config: cfg,
+        dataDir: () => dir,
+        workspaceDir: workspace,
+        onVaultChanged: () => {
+          d.syncRoutingAndOfflineFromConfig();
+        },
+        reindexVault: () => d.reindexVault(),
+        encryptedStore: () => d.getEncryptedStore() ?? null,
+        exclusionPolicy: () => d.getMemoryStore()?.getExclusionPolicy() ?? null,
+        board: () => d.getMissionBoard() ?? null,
+        approvalDesk: () => d.getApprovalDesk() ?? null,
+        memoryStore: () => d.getMemoryStore() ?? null,
+        episodic: () => d.getEpisodicGraph() ?? null,
+        orders: () => d.getStandingOrders() ?? null,
+        skills: () => d.getCompiledSkills() ?? null,
+        traces: { list: () => d.traces.list(), clear: () => d.traces.clear() } as never,
+        recall: () => d.getRecall() ?? null,
+        brain: () => d.getBrain() ?? null,
+      });
+      workbench.registerIpc();
+      workbench.open("extensions");
+      const ev = { sender: lastWindow?.webContents };
+      return async <T>(channel: string, ...args: unknown[]): Promise<T> => {
+        const handler = ipcHandlers.get(channel);
+        if (!handler) throw new Error(`Missing ${channel}`);
+        return (await handler(ev, ...args)) as T;
+      };
+    };
+    // What the daemon's own search (`memory.search`) finds in the approved folders.
+    const vaultText = async (d: AstraDaemon, query: string): Promise<string> => {
+      const handler = d.getRegisteredRpcHandler("memory.search");
+      if (!handler) throw new Error("memory.search is not registered");
+      const found = (await handler({ query }, { emitEvent: () => undefined })) as {
+        vaultHits: { snippet: string }[];
+      };
+      return found.vaultHits.map((h) => h.snippet).join("\n");
+    };
+    const until = async (check: () => Promise<boolean>, what: string): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      }
+    };
+
+    let daemon = await boot();
+    try {
+      let call = openWorkbench(daemon);
+      expect(await vaultText(daemon, "APC SMT1500 UPS")).toBe("");
+      const added = await call<{ ok: boolean; message: string }>("wave2:vault-add", vault);
+      expect(added.ok, added.message).toBe(true);
+      await until(
+        async () => (await vaultText(daemon, "APC SMT1500 UPS")).includes("APC SMT1500"),
+        "the approved folder to be searched",
+      );
+
+      // A file written later is found once Reindex is pressed.
+      await writeFile(join(vault, "nas.md"), "# NAS\n\nThe NAS is a Synology DS923.\n");
+      const reindexed = await call<{ ok: boolean; message: string }>("wave2:vault-reindex");
+      expect(reindexed.ok, reindexed.message).toBe(true);
+      expect(await vaultText(daemon, "Synology DS923 NAS")).toContain("Synology DS923");
+
+      // After a restart the folder is searched again; revoking it stops that at once.
+      await daemon.stop();
+      daemon = await boot();
+      call = openWorkbench(daemon);
+      await until(
+        async () => (await vaultText(daemon, "Synology DS923 NAS")).includes("Synology DS923"),
+        "the folder to be searched after the restart",
+      );
+      const removed = await call<{ ok: boolean; message: string }>("wave2:vault-remove", vault);
+      expect(removed.ok, removed.message).toBe(true);
+      expect(await vaultText(daemon, "Synology DS923 NAS")).toBe("");
+      expect(await vaultText(daemon, "APC SMT1500 UPS")).toBe("");
+    } finally {
+      await daemon.stop();
+    }
+  }, 60_000);
+
+  it("a listed peer that was never paired makes no sync identity at the next start", async () => {
+    const dir = await makeTempDir();
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    await cfg.update({
+      wave2: {
+        ...cfg.value.wave2,
+        lanPeers: [
+          {
+            id: "nas-listed",
+            label: "NAS",
+            endpoint: "http://127.0.0.1:48025",
+            publicKeyPem: generatePeerKeypair("nas-listed").publicKeyPem,
+            pairedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      config: cfg,
+      encryptionPassphrase: "w2-listed-restart",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      expect(daemon.getSyncStatus().initialized).toBe(false);
+      expect(existsSync(join(dir, "sync-identity.enc"))).toBe(false);
+    } finally {
+      await daemon.stop();
     }
   });
 });

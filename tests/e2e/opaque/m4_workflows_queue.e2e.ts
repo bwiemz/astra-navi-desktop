@@ -149,9 +149,13 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
         id: "job-low",
         title: "Low priority",
         priority: 1,
-        run: async () => {
+        // A run that stops when told to: pausing it frees its slot once it has stopped.
+        run: async ({ signal }) => {
           startedOrder.push("job-low");
-          return gate1.promise;
+          return new Promise<string>((resolve, reject) => {
+            void gate1.promise.then(resolve);
+            signal.addEventListener("abort", () => reject(new Error("paused")), { once: true });
+          });
         },
       });
       const jHigh = await queue.enqueue({
@@ -180,7 +184,11 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
       const pausedLow = await queue.pause("job-low");
       expect(pausedLow.state).toBe("paused");
 
-      // Pausing job-low frees a concurrency slot so job-mid starts immediately.
+      // Pausing job-low frees its concurrency slot as soon as its run has stopped (never
+      // before, so maxConcurrency holds), and job-mid starts.
+      for (let i = 0; i < 50 && (await queue.get("job-mid"))?.state !== "running"; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       const midAfterPause = await queue.get("job-mid");
       expect(midAfterPause?.state).toBe("running");
 
@@ -438,8 +446,13 @@ describe("F17: Workflows & Agent Queue Hardening", () => {
       const importRes = await runAstraCli(env, ["workflow", "import", exportedPath, "--json"]);
       expect(importRes.exitCode).toBe(0);
       const importJson = importRes.json<{ id?: string; imported?: boolean }>();
-      expect(importJson.id).toBe("wf-cli-demo");
+      // An import never replaces a workflow already here: the copy gets an id of its own,
+      // and the original still runs.
+      expect(importJson.id).toMatch(/^wf-cli-demo-import-[0-9a-f]{8}$/);
       expect(importJson.imported).toBe(true);
+      const rerunRes = await runAstraCli(env, ["workflow", "run", "wf-cli-demo", "--json"]);
+      expect(rerunRes.exitCode).toBe(0);
+      expect(rerunRes.json<WorkflowExecutionResult>().ok).toBe(true);
     } finally {
       await daemon.stop();
     }

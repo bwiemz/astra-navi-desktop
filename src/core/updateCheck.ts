@@ -177,6 +177,11 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+// Not used by the app: `parseSha256Sums`, `verifyUpdateArtifactBytes`, `signUpdateManifest` and
+// `verifySignedUpdateManifest` are kept, with their tests, for a signed update pipeline that
+// does not exist. The app never downloads an update (`checkGithubReleaseUpdate` only reports
+// whether a newer release exists), and releases carry no signed manifest: only an unsigned
+// SHA256SUMS.txt for checking a download by hand.
 export function parseSha256Sums(content: string): Map<string, string> {
   const map = new Map<string, string>();
   const lines = content.split(/\r?\n/);

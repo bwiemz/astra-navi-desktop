@@ -57,6 +57,8 @@ describe("Tier 5 Adversarial — CrossDeviceDispatcher Nested/Array Path Enforce
 
     const dispatcher = new cdMod.CrossDeviceDispatcher({
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+      // Handlers, so what the gates let through runs (a command with none is refused).
+      commandHandlers: { status: () => ({ state: "idle" }) },
     });
 
     const blockedPayloads: Array<Record<string, unknown>> = [

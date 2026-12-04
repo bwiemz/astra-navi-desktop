@@ -19,11 +19,14 @@ import {
   CANONICAL_PRIVATE_APPS,
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
+  isBankingWindowTitle,
+  isPrivateAppName,
   isPrivateWindowTitle,
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
+import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -335,10 +338,25 @@ function decodeAndNormalizePathInput(rawPath: string, home: string): string {
   return slashNorm;
 }
 
-function canonicalSync(rawPath: string, home: string, workspace: string): {
-  logical: string;
-  real: string;
-} {
+/** Where `rawPath` really is, symlinks followed; one walk per path in a batch of checks. */
+function canonicalSync(
+  rawPath: string,
+  home: string,
+  workspace: string,
+): { logical: string; real: string } {
+  const found = memoInPathCheckScope(
+    "exclusion-canonical",
+    `${home}\0${workspace}\0${rawPath}`,
+    () => walkCanonicalSync(rawPath, home, workspace),
+  );
+  return { ...found };
+}
+
+function walkCanonicalSync(
+  rawPath: string,
+  home: string,
+  workspace: string,
+): { logical: string; real: string } {
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
   const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
@@ -901,7 +919,16 @@ export interface MemoryRefTarget {
   skipPathGlobs?: boolean;
 }
 
+// Both are functions of their text alone, asked again for the same text on every check of a
+// memory (each search, each listing): what they found is kept for the most recent texts.
+const crossSlashVariantsMemo = new PureStringMemo<readonly string[]>(2048, 4096);
+const memoryPathRefsMemo = new PureStringMemo<readonly MemoryRefTarget[]>(2048, 4096);
+
 export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
+  return [...crossSlashVariantsMemo.get(rawPath, () => computeCrossSlashAtPlusVariants(rawPath))];
+}
+
+function computeCrossSlashAtPlusVariants(rawPath: string): string[] {
   const trimmed = rawPath.trim();
   if (!trimmed || /^https?:\/\//i.test(trimmed) || /^[A-Za-z]:$/.test(trimmed)) return [];
   const out = new Set<string>();
@@ -942,6 +969,22 @@ export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
 export function extractMemoryPathRefs(
   memory: { tags?: readonly string[]; sourceExcerpt?: string },
 ): MemoryRefTarget[] {
+  const { tags, sourceExcerpt } = memory;
+  // Only plain text is remembered; anything else (from untrusted JSON, say) is worked out anew.
+  const plain =
+    (tags === undefined || (Array.isArray(tags) && tags.every((t) => typeof t === "string"))) &&
+    (sourceExcerpt === undefined || typeof sourceExcerpt === "string");
+  if (!plain) return computeMemoryPathRefs(memory);
+  const key = JSON.stringify([tags ?? null, sourceExcerpt ?? null]);
+  return memoryPathRefsMemo
+    .get(key, () => computeMemoryPathRefs({ tags, sourceExcerpt }))
+    .map((entry) => ({ ...entry }));
+}
+
+function computeMemoryPathRefs(memory: {
+  tags?: readonly string[];
+  sourceExcerpt?: string;
+}): MemoryRefTarget[] {
   const refs: MemoryRefTarget[] = [];
   const seen = new Map<string, MemoryRefTarget>();
   const add = (rawRef: string, isUrlField: boolean, skipPathGlobs = false): void => {
@@ -1065,6 +1108,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
     },
     {
       re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+)/gi,
+      isUrl: false,
+    },
+    // POSIX `$HOME/…` and `${HOME}/…`, written as `~/…` wherever paths are compared.
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+*^\\-]|path:|uri:)(\$(?:HOME|\{HOME\})[\\/][^\s"'`()<>[\]{},;]+)/g,
       isUrl: false,
     },
     {
@@ -1843,6 +1891,7 @@ export class ExclusionPolicy {
     const trimmed = app.trim();
     if (!trimmed) return false;
     const decoded = safePercentDecode(trimmed).trim();
+    if (isPrivateAppName(trimmed) || isPrivateAppName(decoded)) return true;
     const variants =
       decoded && decoded !== trimmed
         ? [trimmed.toLowerCase(), decoded.toLowerCase()]
@@ -2267,7 +2316,7 @@ export class ExclusionPolicy {
   private matchesTitle(title: string): boolean {
     const clean = title.trim();
     if (!clean) return false;
-    if (isPrivateWindowTitle(clean)) return true;
+    if (isPrivateWindowTitle(clean) || isBankingWindowTitle(clean)) return true;
     const decoded = safePercentDecode(clean).trim();
     const variants = decoded && decoded !== clean ? [clean, decoded] : [clean];
     for (const variant of variants) {
@@ -2511,6 +2560,98 @@ export interface PrivacySignalBuckets {
  * Recursively extracts path, URL, app, window-title, and command signals from arbitrary
  * prompts, tool inputs/outputs, or message payloads for `ExclusionPolicy` & `DataRoutingPolicy`.
  */
+/**
+ * Secret files a path glob in a message could reach. Each is excluded by the locked
+ * rules above (`tests/privacyListsAgree.test.ts` checks that), so a glob that matches
+ * one is treated as naming it: `~/.ss?/id_*` names `~/.ssh/id_rsa`.
+ */
+export const SECRET_SAMPLE_PATHS: readonly string[] = [
+  "~/.ssh/id_rsa",
+  "~/.ssh/id_ed25519",
+  "~/.ssh/id_ecdsa",
+  "~/.ssh/config",
+  "~/.gnupg/secring.gpg",
+  "~/.gnupg/private-keys-v1.d/key.key",
+  "~/.aws/credentials",
+  "~/.aws/config",
+  "~/.kube/config",
+  "~/.password-store/site.gpg",
+  "~/.env",
+  "~/.env.local",
+  "~/project/.env",
+  "~/key.pem",
+  "~/server.key",
+  "~/cert.p12",
+  "~/cert.pfx",
+  "~/vault.kdbx",
+  "~/secret.age",
+];
+
+/** Home directories a glob written from `/` could stand for. */
+const SAMPLE_HOME_PREFIXES: readonly string[] = ["/home/user", "/Users/user", "/root"];
+
+/** A shell-style glob (`*`, `**`, `?`, `[…]`, `{a,b}`) as an anchored regular expression. */
+function shellGlobToRegExp(glob: string): RegExp {
+  let source = "";
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob.charAt(i);
+    if (ch === "*") {
+      if (glob.charAt(i + 1) === "*") {
+        source += ".*";
+        i += 1;
+      } else {
+        source += "[^/]*";
+      }
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if (ch === "[") {
+      const close = glob.indexOf("]", i + 2);
+      if (close < 0) {
+        source += "\\[";
+        continue;
+      }
+      const body = glob
+        .slice(i + 1, close)
+        .replace(/^!/, "^")
+        .replace(/\\/g, "\\\\");
+      source += `[${body}]`;
+      i = close;
+    } else if (ch === "{") {
+      const close = glob.indexOf("}", i + 1);
+      if (close < 0) {
+        source += "\\{";
+        continue;
+      }
+      const options = glob
+        .slice(i + 1, close)
+        .split(",")
+        .map((option) => option.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      source += `(?:${options.join("|")})`;
+      i = close;
+    } else {
+      source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+/** The `SECRET_SAMPLE_PATHS` a path glob found in a message would match. */
+export function secretPathsReachedByGlob(rawPath: string): string[] {
+  if (!/[*?[{]/.test(rawPath)) return [];
+  const glob = expandWindowsEnvPathPrefix(rawPath.trim().replace(/\\/g, "/"));
+  let re: RegExp;
+  try {
+    re = shellGlobToRegExp(glob);
+  } catch {
+    return [];
+  }
+  return SECRET_SAMPLE_PATHS.filter((sample) => {
+    if (glob.startsWith("~/")) return re.test(sample);
+    if (!glob.startsWith("/")) return false;
+    return SAMPLE_HOME_PREFIXES.some((home) => re.test(`${home}${sample.slice(1)}`));
+  });
+}
+
 export function collectPrivacySignalsFromValue(
   value: unknown,
   buckets: PrivacySignalBuckets,
@@ -2533,6 +2674,7 @@ export function collectPrivacySignalsFromValue(
         buckets.urls.add(ref.ref);
       } else {
         buckets.paths.add(ref.ref);
+        for (const secret of secretPathsReachedByGlob(ref.ref)) buckets.paths.add(secret);
         const urlCand = extractUrlCandidateFromRef(ref.ref);
         if (urlCand) buckets.urls.add(urlCand);
       }

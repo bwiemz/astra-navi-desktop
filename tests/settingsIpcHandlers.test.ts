@@ -74,6 +74,7 @@ import {
   detectExistingCiphertextSync,
   EncryptedStore,
   type KeyringSecretBackend,
+  parseRecoveryKey,
 } from "../src/core/encryptedStore.ts";
 import { hasRecoveryEnvelope } from "../src/core/keyRecovery.ts";
 import { MemoryStore } from "../src/core/memory.ts";
@@ -464,6 +465,100 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(bundleText).not.toContain("custom-anthropic-gw.example");
     expect(bundleText).not.toContain("custom-gemini-gw.example");
     expect(bundleText).not.toContain("secret-calendar-slug.ics");
+  });
+
+  it("Make a New Recovery Key hands out a recovery-slot key in keyring and passphrase mode, never the raw data key", async () => {
+    const keyringMap = new Map<string, Buffer>();
+    const keyring: KeyringSecretBackend = {
+      getSecret: (id) => {
+        const val = keyringMap.get(id);
+        return val ? Buffer.from(val) : null;
+      },
+      setSecret: (id, secret) => {
+        keyringMap.set(id, Buffer.from(secret));
+      },
+    };
+    const probe = {
+      platform: "linux" as const,
+      safeStorageAvailable: true,
+      hasSecretService: true,
+    };
+
+    for (const mode of ["os-keyring", "passphrase"] as const) {
+      invokeHandlers.clear();
+      const dir = await makeTempDir(`astra-settings-new-recovery-${mode}-`);
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const enc =
+        mode === "os-keyring"
+          ? new EncryptedStore({ dataDir: dir, keyring, secretBackend: probe })
+          : new EncryptedStore({ dataDir: dir, passphrase: "settings-new-recovery-pass" });
+      enc.verifyKeyAccess();
+      // The first-run key was shown and saved; the user now wants a new one.
+      expect(enc.acknowledgeRecoveryKey(enc.takePendingRecoveryKey() ?? "")).toBe(true);
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const controller = createSettingsController({
+        appOrigin: "app://astra-navi",
+        config,
+        engine: () => null,
+        memoryStore: () => null,
+        archive: () => null,
+        traces: new TraceKeeper(10),
+        noticeWatch: () => null,
+        initiative: () => null,
+        reach: () => null,
+        searchBudget: () => null,
+        designedVoices: () => [],
+        fullVoiceReady: () => false,
+        createVoice: async () => undefined,
+        chooseBrain: () => undefined,
+        chooseLean: () => undefined,
+        chooseLanguage: () => undefined,
+        chooseVoice: () => undefined,
+        setHandsOff: async () => undefined,
+        forgetConversations: async () => undefined,
+        showLearned: async () => undefined,
+        showActions: async () => undefined,
+        showSelfCheck: async () => undefined,
+        encryptedStore: () => enc,
+        encryptionLockState: () => null,
+        sendToWindow: () => undefined,
+        rebuildTrayMenu: () => undefined,
+      });
+      controller.openSettings();
+      controller.registerSettingsIpc();
+      const event = { sender: mockWebContents };
+      const load = invokeHandlers.get("settings:load");
+      const makeNew = invokeHandlers.get("settings:reveal-recovery-key");
+      const acknowledge = invokeHandlers.get("settings:acknowledge-recovery-key");
+      if (!load || !makeNew || !acknowledge) throw new Error("Expected recovery key handlers.");
+
+      expect(((await load(event)) as SettingsView).encryption?.canRevealRecoveryKey).toBe(true);
+      const made = (await makeNew(event)) as { ok: boolean; recoveryKey?: string; error?: string };
+      expect(made.error).toBeUndefined();
+      expect(made.recoveryKey).toMatch(/^ANRK1-/);
+      // Not the raw data key, in either mode: used as one, it opens nothing she sealed.
+      const sealedProbe = enc.sealField("recovery probe", "recovery-key-probe");
+      const openedAsDataKey = (key: Buffer): string =>
+        new EncryptedStore({
+          dataDir: join(dir, `raw-key-probe-${key.toString("hex").slice(0, 8)}`),
+          key,
+        }).openSealedField(sealedProbe, "recovery-key-probe");
+      expect(() => openedAsDataKey(parseRecoveryKey(made.recoveryKey ?? ""))).toThrow();
+      // Control: the data key the keyring holds does open it that way.
+      if (mode === "os-keyring") {
+        const [dataKey] = [...keyringMap.values()];
+        if (!dataKey) throw new Error("no data key in the keyring");
+        expect(openedAsDataKey(dataKey)).toBe("recovery probe");
+      }
+      // It is the recovery slot's key: pending until confirmed, and confirming it works.
+      expect(((await load(event)) as SettingsView).encryption?.recoveryKeyPending).toBe(true);
+      const confirmed = (await acknowledge(event, { recoveryKey: made.recoveryKey })) as {
+        ok: boolean;
+      };
+      expect(confirmed.ok).toBe(true);
+      expect(((await load(event)) as SettingsView).encryption?.recoveryKeyPending).toBe(false);
+    }
   });
 
   it("enforces mandatory .anprof passphrases, sender isolation, and full key-recovery & quarantine IPC flows (F12)", async () => {
@@ -1009,6 +1104,17 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
       }),
     ).rejects.toThrow();
 
+    // A weak token typed into config.json by hand cannot be turned on: Settings says why.
+    await config.update({
+      listeners: {
+        ...config.value.listeners,
+        localApi: { ...config.value.listeners.localApi, bearerToken: "my-local-api-token" },
+      },
+    });
+    await expect(
+      saveHandler(validEvent, { listeners: { localApi: { enabled: true } } }),
+    ).rejects.toThrow(/Local API token is too weak \(it is 18 characters long/);
+
     // Generate token returns raw token once, never exposes it in settings:load or support bundle
     const genRes = (await genTokenHandler(validEvent, "localApi")) as {
       ok: boolean;
@@ -1054,6 +1160,11 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(mcpScopedView.listeners.mcpServer.allowedVisibilities).toEqual(["shared"]);
     expect(JSON.stringify(mcpScopedView)).not.toContain(mcpGen.token);
 
+    // The daemon cannot serve MCP over its own stdin, so Settings refuses to enable stdio.
+    await expect(
+      saveHandler(validEvent, { listeners: { mcpServer: { transport: "stdio" } } }),
+    ).rejects.toThrow(/stdio/i);
+
     const wyomingGen = (await genTokenHandler(validEvent, "wyoming")) as {
       ok: boolean;
       token: string;
@@ -1084,6 +1195,98 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(clearedView.listeners.localApi.enabled).toBe(false);
     expect(clearedView.listeners.localApi.hasToken).toBe(false);
     expect(config.value.listeners.localApi.bearerToken).toBe("");
+  });
+
+  it("refuses to turn on MCP or Wyoming with a weak token, or A2A without one, and changes nothing", async () => {
+    const dir = await makeTempDir("astra-settings-weak-listeners-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    let listenerSyncCalls = 0;
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(5),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      recentErrors: () => [],
+      onListenersChanged: async () => {
+        listenerSyncCalls += 1;
+      },
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+    controller.openSettings();
+    controller.registerSettingsIpc();
+    const saveHandler = invokeHandlers.get("settings:save");
+    const genTokenHandler = invokeHandlers.get("settings:generate-listener-token");
+    if (!saveHandler || !genTokenHandler)
+      throw new Error("Expected listener settings IPC handlers");
+    const validEvent = { sender: mockWebContents };
+
+    // Tokens typed into config.json by hand: one too short, one long but patterned.
+    await config.update({
+      listeners: {
+        ...config.value.listeners,
+        mcpServer: { ...config.value.listeners.mcpServer, bearerToken: "mcp-token-1" },
+        wyoming: {
+          ...config.value.listeners.wyoming,
+          authToken: `astra_tok_${"w".repeat(40)}`,
+        },
+      },
+    });
+    await expect(
+      saveHandler(validEvent, { listeners: { mcpServer: { enabled: true } } }),
+    ).rejects.toThrow(
+      "The MCP server token is too weak (it is 11 characters long, and a token needs at least 32). Generate a new one.",
+    );
+    await expect(
+      saveHandler(validEvent, { listeners: { wyoming: { enabled: true } } }),
+    ).rejects.toThrow(
+      /^The Wyoming token is too weak \(it is not random enough: .*Generate a new one\.$/,
+    );
+    // A2A with no token at all.
+    await expect(
+      saveHandler(validEvent, { listeners: { a2a: { enabled: true } } }),
+    ).rejects.toThrow("Generate a bearer token before enabling A2A.");
+    expect(config.value.listeners.mcpServer.enabled).toBe(false);
+    expect(config.value.listeners.wyoming.enabled).toBe(false);
+    expect(config.value.listeners.a2a.enabled).toBe(false);
+    expect(listenerSyncCalls).toBe(0);
+
+    // A generated token turns each one on.
+    for (const target of ["mcpServer", "wyoming", "a2a"] as const) {
+      const gen = (await genTokenHandler(validEvent, target)) as { ok: boolean };
+      expect(gen.ok).toBe(true);
+    }
+    const view = (await saveHandler(validEvent, {
+      listeners: {
+        mcpServer: { enabled: true },
+        wyoming: { enabled: true },
+        a2a: { enabled: true },
+      },
+    })) as SettingsView;
+    expect(view.listeners.mcpServer.enabled).toBe(true);
+    expect(view.listeners.wyoming.enabled).toBe(true);
+    expect(view.listeners.a2a.enabled).toBe(true);
+    expect(listenerSyncCalls).toBeGreaterThan(0);
   });
 
   it("wires offline reduced mode controls, connectivity check, outbox replay, sync summary, and multi-connector guard (F19c-3)", async () => {
@@ -1199,8 +1402,13 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     // Clear forced offline and check connectivity probe + replay outbox
     await saveHandler(validEvent, { offline: { forced: false } });
     probeShouldSucceed = false;
-    const offlineProbe = (await checkHandler(validEvent)) as { state: { online: boolean } };
-    expect(offlineProbe.state.online).toBe(false);
+    const offlineProbe = (await checkHandler(validEvent)) as {
+      state: { online: boolean; reachable: boolean | null };
+    };
+    // Auto-detect is off now: the check reports the network unreachable and leaves the app
+    // online, since nothing would look again to bring it back.
+    expect(offlineProbe.state.reachable).toBe(false);
+    expect(offlineProbe.state.online).toBe(true);
 
     probeShouldSucceed = true;
     const onlineProbe = (await checkHandler(validEvent)) as {

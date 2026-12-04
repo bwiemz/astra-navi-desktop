@@ -52,9 +52,15 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { isLocalOnlyLocality, type ProviderKind, type ProviderLocality } from "./providers/types.ts";
+import {
+  adapterBaseUrl,
+  isLocalOnlyLocality,
+  type ProviderKind,
+  type ProviderLocality,
+} from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
@@ -62,6 +68,7 @@ import {
   buildLlamaCpp10Args,
   findCatalogEntry,
   isDownloaded,
+  isDownloadedSync,
   resolveBrain,
   resolveMtpLaunchConfig,
   resolveReasoningHistoryRule,
@@ -70,6 +77,10 @@ import {
   type ReasoningHistoryRule,
   type ResolvedModel,
 } from "./models.ts";
+
+/** Why a turn kept on this machine could not run there. */
+const LOCAL_MODEL_NOT_HERE =
+  "No local model is on this machine, and a turn kept here instead of where it is bound does not download one.";
 
 export type EngineStatus =
   | {
@@ -675,6 +686,8 @@ export class LocalEngine {
   private offlineCoordinator?: OfflineCoordinator;
   private activeTaskId: string;
   private activeTaskContext: TaskRoutingContext = {};
+  /** The context `setActiveTask` was given, before the session lock is added. */
+  private activeTaskBaseContext: TaskRoutingContext = {};
   /** The conversation so far, kept here while the model is not in memory. */
   private history: ChatHistoryItem[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
@@ -754,26 +767,36 @@ export class LocalEngine {
 
   markSessionLocalOnly(): void {
     this.sessionLocalOnly = true;
-    const existingKinds = this.activeTaskContext.dataKinds ?? [];
-    if (!existingKinds.includes("local-only")) {
-      this.activeTaskContext = {
-        ...this.activeTaskContext,
-        dataKinds: [...existingKinds, "local-only"],
-      };
-    }
+    this.refreshActiveTaskContext();
   }
 
   clearSessionLocalOnly(): void {
     this.sessionLocalOnly = false;
+    this.refreshActiveTaskContext();
+  }
+
+  /** Whether this conversation has read local-only data and so stays on this machine. */
+  isSessionLocalOnly(): boolean {
+    return this.sessionLocalOnly;
+  }
+
+  /**
+   * The active task's routing context: what `setActiveTask` was given, plus the "local-only"
+   * kind while the session is locked. Recomputed when the lock changes, so a new
+   * conversation also takes the lock off the route reported before its first turn.
+   */
+  private refreshActiveTaskContext(): void {
+    const base = this.activeTaskBaseContext;
+    const kinds = this.sessionLocalOnly
+      ? [...new Set([...(base.dataKinds ?? []), "local-only"])]
+      : base.dataKinds;
+    this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
-    const mergedKinds = this.sessionLocalOnly
-      ? [...new Set([...(context.dataKinds ?? []), "local-only"])]
-      : context.dataKinds;
-    this.activeTaskContext =
-      mergedKinds !== undefined ? { ...context, dataKinds: mergedKinds } : context;
+    this.activeTaskBaseContext = context;
+    this.refreshActiveTaskContext();
     if (nextTask !== this.activeTaskId) {
       this.syncHistoryFromActiveSession();
       this.routedStale = true;
@@ -795,11 +818,13 @@ export class LocalEngine {
 
   unbindTaskModel(taskId: string): boolean {
     if (!this.modelRouter) return false;
-    if (taskId === this.activeTaskId) {
+    // Tasks without a binding of their own follow "default", so it can move the active one.
+    const movesActive = taskId === this.activeTaskId || taskId === "default";
+    if (movesActive) {
       this.syncHistoryFromActiveSession();
     }
     const removed = this.modelRouter.unbindTask(taskId);
-    if (removed && taskId === this.activeTaskId) {
+    if (removed && movesActive) {
       this.routedStale = true;
     }
     return removed;
@@ -841,14 +866,23 @@ export class LocalEngine {
 
   createLocalLlamaBridge(): LocalLlamaBridge {
     return {
-      createNativeSession: (systemPrompt: string) =>
-        this.nativeLocalSession(systemPrompt) as unknown as Promise<ChatSessionLike>,
+      createNativeSession: (systemPrompt: string, sessionOptions?: { taskId?: string }) =>
+        this.nativeLocalSession(systemPrompt, {
+          download: this.boundToLocalModel(sessionOptions?.taskId),
+        }) as unknown as Promise<ChatSessionLike>,
+      // This adapter is "on this machine": what it is given (local-only work included) goes to
+      // her own model, or to an inference server on this computer, never to one elsewhere.
       sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
-        this.sideQuestion(instructions, text, signal),
-      isAvailable: async () => ({
-        ok: await this.isDownloaded(),
-        ...(await this.isDownloaded() ? {} : { reason: "Local GGUF model not yet downloaded." }),
-      }),
+        this.activeRemoteConfig() && !this.inferenceServerIsHere()
+          ? this.localModelSideQuestion(instructions, text, signal)
+          : this.sideQuestion(instructions, text, signal),
+      isAvailable: () => {
+        const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
+        return Promise.resolve(
+          ok ? { ok } : { ok, reason: "Local GGUF model not yet downloaded." },
+        );
+      },
+      hasModelReady: () => this.hasLocalModelSync() || this.inferenceServerIsHere(),
       getModelLabel: () => this.loaded?.label ?? String(this.options.choice),
       getContextWindow: () => this.options.contextSize,
     };
@@ -1264,25 +1298,61 @@ export class LocalEngine {
     }
     const binding = explicitBinding ?? (this.modelRouter ? this.modelRouter.getBinding(taskId) : null);
     let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
+    let downgradedToLocal = false;
     if (this.modelRouter && binding) {
       try {
         const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+        // Described from the adapter the turn is sent to, at the address it sends to: the
+        // badge and the consent key name that host, whatever the binding says.
+        const baseUrl = adapterBaseUrl(resolved.adapter, resolved.binding.modelId);
         activeRoute = {
           provider: resolved.adapter.id,
           modelId: resolved.binding.modelId,
           locality: resolved.adapter.locality,
-          baseUrl: resolved.binding.baseUrl,
+          ...(baseUrl ? { baseUrl } : {}),
         };
+        downgradedToLocal =
+          resolved.downgradedFrom !== undefined && isLocalOnlyLocality(resolved.adapter.locality);
       } catch {
         activeRoute = null;
       }
     }
+    // A cloud binding the router has set aside for this turn (local-only data, offline) is
+    // not where the turn goes: `session()` opens the local model, so that is what is reported.
     return describeEffectiveInferenceLocality({
       inference: inf,
       activeRoute,
-      binding,
+      binding: downgradedToLocal ? null : binding,
       providers: this.options.providerConfigs?.(),
     });
+  }
+
+  /**
+   * The model off this machine a task is bound to, when the router has set it aside for the
+   * current turn's data (local-only data, offline) so the turn runs locally: an attempt that
+   * sent nothing. Null when the turn goes where it is bound, or the binding was local.
+   */
+  heldBackOffMachineRoute(taskId = this.activeTaskId): {
+    provider: ProviderKind;
+    modelId: string;
+    locality: ProviderLocality;
+    reason: string;
+  } | null {
+    if (!this.modelRouter) return null;
+    try {
+      const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+      const from = resolved.downgradedFrom;
+      if (!from?.locality || isLocalOnlyLocality(from.locality)) return null;
+      if (!isLocalOnlyLocality(resolved.adapter.locality)) return null;
+      return {
+        provider: from.provider,
+        modelId: from.modelId,
+        locality: from.locality,
+        reason: from.reason,
+      };
+    } catch {
+      return null;
+    }
   }
 
   /** Aborts and awaits all active background workers / side questions (e.g. research jobs). */
@@ -1343,6 +1413,55 @@ export class LocalEngine {
     if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       return this.activeRemoteConfig() !== null;
     }
+    return this.hasLocalModel();
+  }
+
+  /**
+   * `hasLocalModel`, answered at once, for routing: a turn the router keeps on this machine
+   * instead of where it is bound may only go to a model that is already here.
+   */
+  hasLocalModelSync(): boolean {
+    if (this.loaded) return true;
+    try {
+      return this.onDiskBrainCandidates().some((model) => isDownloadedSync(model));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether `taskId` is bound to her own local model, so using it may fetch the model. Work
+   * bound elsewhere and moved here by the router is only run if the model is already here.
+   */
+  private boundToLocalModel(taskId?: string): boolean {
+    if (!this.modelRouter) return true;
+    const id = taskId?.trim() || this.activeTaskId;
+    // With an inference server chosen, the local model is where a task goes only if it is
+    // bound there by name; the default binding then means that server, not this model.
+    if (this.options.inference?.provider === "openai-compatible") {
+      return this.modelRouter.getExplicitBinding(id)?.provider === "local-llama";
+    }
+    return this.modelRouter.getBinding(id).provider === "local-llama";
+  }
+
+  /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
+  private inferenceServerIsHere(): boolean {
+    const remote = this.activeRemoteConfig();
+    if (!remote) return false;
+    const checked = classifyInferenceEndpoint(remote.baseUrl);
+    return checked.ok && !checked.leavesMachine;
+  }
+
+  /** The files `choice` may name, with and without a graphics card ("auto" differs). */
+  private onDiskBrainCandidates(): ResolvedModel[] {
+    return [
+      resolveBrain(this.options.choice, this.options.modelsDir, Number.MAX_SAFE_INTEGER),
+      resolveBrain(this.options.choice, this.options.modelsDir, null),
+    ];
+  }
+
+  /** Whether her own local model is in memory or on disk, whatever the task is routed to. */
+  async hasLocalModel(): Promise<boolean> {
     if (this.loaded) return true;
     try {
       // Without asking the graphics card: "auto" then checks for the small model, which
@@ -1455,9 +1574,9 @@ export class LocalEngine {
   setHistory(items: ChatHistoryItem[]): void {
     const prevLocalCount = this.history.length;
     const cleanNext = items.filter((item) => item.type !== "system");
-    if (cleanNext.length === 0) {
-      this.sessionLocalOnly = false;
-    }
+    // An emptied conversation keeps the session lock ("take back" of its only exchange, a
+    // dry run's first turn put back): only a new conversation lifts it, through
+    // clearSessionLocalOnly.
     if (this.routedSession && !this.routedStale) {
       const system = this.routedSession.session
         .getChatHistory()
@@ -1740,11 +1859,15 @@ export class LocalEngine {
     if (this.disposed) throw new Error("The engine has been shut down.");
     const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
     const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    // A turn the router set aside from where it is bound (local-only data, offline) runs on
+    // the local model only if it is already here: it never starts a download.
+    let heldBackHere = false;
     if (
       this.modelRouter &&
       (this.options.inference?.provider !== "openai-compatible" || Boolean(explicitBinding))
     ) {
       const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
+      heldBackHere = route.downgradedFrom !== undefined;
       if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
         this.cancelIdleUnload();
         this.resting = false;
@@ -1781,6 +1904,7 @@ export class LocalEngine {
             taskId: this.activeTaskId,
             systemPrompt: effectiveSystem,
             context: this.activeTaskContext,
+            isSessionLocalOnly: () => this.sessionLocalOnly,
           });
           const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;
           this.routedSession = { key: routeKey, session: created.session, label };
@@ -1845,7 +1969,7 @@ export class LocalEngine {
           this.loaded.stale = true;
         }
       }
-      return this.nativeLocalSession(systemPrompt);
+      return this.nativeLocalSession(systemPrompt, { download: !heldBackHere });
     }
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
@@ -1947,11 +2071,23 @@ export class LocalEngine {
       }
       return this.remoteSession;
     }
-    return this.nativeLocalSession(systemPrompt);
+    return this.nativeLocalSession(systemPrompt, { download: !heldBackHere });
   }
 
-  private async nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession> {
+  /**
+   * The local model's session, loading the model if need be. With `download: false` (a turn
+   * kept here rather than sent where it is bound) a model not on disk is an error, before
+   * the graphics card is asked for anything, instead of a download of several gigabytes.
+   */
+  private async nativeLocalSession(
+    systemPrompt: string,
+    sessionOptions: { download?: boolean } = {},
+  ): Promise<LlamaChatSession> {
     if (this.disposed) throw new Error("The engine has been shut down.");
+    const mayDownload = sessionOptions.download !== false;
+    if (!mayDownload && !this.loaded && !this.loading && !this.hasLocalModelSync()) {
+      throw new Error(LOCAL_MODEL_NOT_HERE);
+    }
     this.cancelIdleUnload();
     this.resting = false;
     // Being put away right now: wait, then load afresh, instead of taking a session
@@ -1975,7 +2111,7 @@ export class LocalEngine {
       }
       return this.loaded.session;
     }
-    this.loading ??= this.load(systemPrompt).finally(() => {
+    this.loading ??= this.load(systemPrompt, mayDownload).finally(() => {
       this.loading = null;
     });
     return (await this.loading).session;
@@ -2250,7 +2386,11 @@ export class LocalEngine {
     text: string,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    const remote = this.activeRemoteConfig();
+    // The chosen inference server answers only for a task that runs on it, as in `session()`:
+    // a task bound by name (to her own model, or to a provider) is not its work.
+    const remote = this.modelRouter?.getExplicitBinding(this.activeTaskId)
+      ? null
+      : this.activeRemoteConfig();
     if (remote) {
       if (this.disposed || this.answering) return null;
       const checked = classifyInferenceEndpoint(remote.baseUrl);
@@ -2275,6 +2415,15 @@ export class LocalEngine {
         this.answering = false;
       }
     }
+    return this.localModelSideQuestion(instructions, text, signal);
+  }
+
+  /** `sideQuestion` asked of her own model only, never of an inference server; null if none. */
+  private async localModelSideQuestion(
+    instructions: string,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     const { loaded } = this;
     // Not while the model is being put away: work begun now would lose it half-way.
     if (!loaded || this.disposed || this.answering || this.unloading) return null;
@@ -2617,7 +2766,7 @@ export class LocalEngine {
     this.gameWatches += 1;
   }
 
-  private async load(systemPrompt: string): Promise<Loaded> {
+  private async load(systemPrompt: string, mayDownload = true): Promise<Loaded> {
     const { options } = this;
     this.llama ??= options.processorOnly
       ? await getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
@@ -2693,6 +2842,19 @@ export class LocalEngine {
       await this.bgDownloadPromise.catch(() => undefined);
     }
 
+    if (!mayDownload && !(await isDownloaded(chosen))) {
+      // The card picked a model that is not here; one that is will do for a turn kept here.
+      let onDisk: ResolvedModel | null = null;
+      for (const candidate of this.onDiskBrainCandidates()) {
+        if (await isDownloaded(candidate)) {
+          onDisk = candidate;
+          break;
+        }
+      }
+      if (!onDisk) throw new Error(LOCAL_MODEL_NOT_HERE);
+      chosen = onDisk;
+    }
+
     if (!(await isDownloaded(chosen))) {
       if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);
       await mkdir(options.modelsDir, { recursive: true });
@@ -2754,6 +2916,14 @@ export class LocalEngine {
       } finally {
         this.download = null;
       }
+    }
+    if (chosen.download) {
+      // A catalog model is used only when it is the file pinned for it: one downloaded before
+      // digests were pinned, or put at its path by other means, is checked once here (a fresh
+      // download was checked before it was moved into place). A mismatch removes the file, so
+      // the next attempt downloads the pinned one, and this turn fails with the reason.
+      options.onStatus({ stage: "loading", label: chosen.label });
+      await ensureFileMatchesPin(chosen.path, { sha256: chosen.download.sha256 }, chosen.label);
     }
     // Settings may have changed while the download ran; what was asked for then is stale.
     if (this.options.choice !== options.choice || this.disposed) {

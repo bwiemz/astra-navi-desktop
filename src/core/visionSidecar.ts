@@ -6,11 +6,13 @@ import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import sharp from "sharp";
 import { downloadModelResumable } from "./modelBundle.ts";
+import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import {
   resolveVisionSidecarPair,
   type BrainChoice,
   type BrainMmprojAsset,
 } from "./models.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Local `llama-server` + `mmproj` Native Vision Sidecar.
@@ -406,7 +408,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
 
   constructor(options: LlamaVisionSidecarOptions) {
     this.opts = options;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   /** Clears failure backoff (e.g. after downloading weights or updating Settings). */
@@ -577,6 +579,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
           url: up.modelDownload.url,
           destPath: up.modelPath,
           expectedSizeBytes: up.modelDownload.sizeBytes,
+          expectedSha256: up.modelDownload.sha256,
           signal,
           onProgress: onProgress
             ? (p) => onProgress({ received: p.received, total: combinedTotal || p.total })
@@ -589,6 +592,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
           url: up.mmprojDownload.url,
           destPath: up.mmprojPath,
           expectedSizeBytes: up.mmprojDownload.sizeBytes,
+          expectedSha256: up.mmprojDownload.sha256,
           signal,
           onProgress: onProgress
             ? (p) =>
@@ -626,6 +630,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
         url: pair.modelDownload.url,
         destPath: pair.modelPath,
         expectedSizeBytes: pair.modelDownload.sizeBytes,
+        expectedSha256: pair.modelDownload.sha256,
         signal,
         onProgress: onProgress
           ? (p) => onProgress({ received: p.received, total: combinedTotal || p.total })
@@ -638,6 +643,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
         url: pair.mmprojDownload.url,
         destPath: pair.mmprojPath,
         expectedSizeBytes: pair.mmprojDownload.sizeBytes,
+        expectedSha256: pair.mmprojDownload.sha256,
         signal,
         onProgress: onProgress
           ? (p) =>
@@ -650,6 +656,28 @@ export class LlamaVisionSidecar implements VisionDescriber {
     }
     this.resetBackoff();
     return { ok: true, path: pair.mmprojPath };
+  }
+
+  /**
+   * Checks the catalog model and projector about to be loaded against their pinned SHA-256:
+   * files downloaded before digests were pinned, or put at those paths by other means, are
+   * checked once. A mismatch removes the file (so Settings offers the download again) and
+   * throws, which counts as a failed start. Files next to a custom model have no pin.
+   */
+  private async ensurePinnedFiles(modelPath: string, mmprojPath: string): Promise<void> {
+    const pair = resolveVisionSidecarPair(
+      this.opts.brainChoice(),
+      this.opts.modelsDir,
+      this.opts.totalVramBytes?.() ?? null,
+    );
+    if (pair.modelPath === modelPath && pair.modelSha256) {
+      await ensureFileMatchesPin(modelPath, { sha256: pair.modelSha256 }, pair.modelLabel);
+    }
+    const mmprojPin = pair.mmprojPath === mmprojPath ? pair.mmprojDownload?.sha256 : undefined;
+    if (mmprojPin) {
+      const label = `Vision projector ${pair.mmprojDownload?.fileName ?? ""}`.trim();
+      await ensureFileMatchesPin(mmprojPath, { sha256: mmprojPin }, label);
+    }
   }
 
   private clearIdleTimer(): void {
@@ -872,6 +900,9 @@ export class LlamaVisionSidecar implements VisionDescriber {
 
       try {
         if (this.child) await this.stopCurrentChild();
+        if (isDisposed() || signal?.aborted) return null;
+
+        await this.ensurePinnedFiles(st.modelPath, mmprojPath);
         if (isDisposed() || signal?.aborted) return null;
 
         await this.opts.beforeSpawn?.().catch(() => undefined);

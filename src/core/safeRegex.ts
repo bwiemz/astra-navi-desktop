@@ -9,6 +9,18 @@ export const MAX_SAFE_REGEX_BRANCH_FACTOR = 64;
 export const MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR = 8;
 export const MAX_SAFE_REGEX_UNANCHORED_UNBOUNDED_BRANCH_FACTOR = 1;
 export const MAX_SAFE_REGEX_LARGE_FIXED_REPEAT = 16;
+/**
+ * Longest text any accepted pattern is run on. Every accepted pattern matches in time that
+ * grows in proportion to the text, but with a constant of up to a few hundred steps per
+ * character (`(?:a|b){256}=`), which is about 40 ms at this length.
+ */
+export const MAX_SAFE_REGEX_INPUT_LENGTH = 65_536;
+/**
+ * Longest text run through a pattern whose time can grow with the square of the text: one
+ * with an unbounded quantifier that can start a match anywhere (`\s+$`, `\d+x`, `.*x`). On
+ * 8,192 characters these take about 20-30 ms; on 256K they would take tens of seconds.
+ */
+export const MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH = 8_192;
 
 type CharInterval = readonly [number, number];
 
@@ -1055,6 +1067,149 @@ function analyzeSequence(
   return { exitUnbounded: activeUnbounded, unboundedCount };
 }
 
+/** Every character set an unbounded quantifier (`*`, `+`, `{n,}`) in the pattern can consume. */
+function unboundedCharSets(branches: readonly RegexAtom[][]): CharInterval[][] {
+  const out: CharInterval[][] = [];
+  for (const branch of branches) {
+    for (const atom of branch) {
+      if (atom.kind === "charset" && atom.max === Infinity) {
+        out.push(atom.intervals);
+      } else if (atom.kind === "group") {
+        if (atom.max === Infinity) out.push(collectGroupCharIntervals(atom.branches));
+        out.push(...unboundedCharSets(atom.branches));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * True when matching takes time in proportion to the text. The engine tries a match at every
+ * position; that is quadratic only when an unbounded quantifier can run on over characters
+ * that could also begin a match (`\d+x` on "1111…"), so that many attempts each scan far. It
+ * cannot when there is no unbounded quantifier, when every branch is pinned to the start of
+ * the text by `^`, or when no unbounded quantifier can consume a character a match can start
+ * with (`Saved \d+ files`): then each scan ends before the next place a match could begin.
+ */
+function matchTimeIsLinear(branches: readonly RegexAtom[][]): boolean {
+  const unbounded = unboundedCharSets(branches);
+  if (unbounded.length === 0) return true;
+  if (branches.length > 0 && branches.every(branchStartsWithCaret)) return true;
+  let starts: CharInterval[] = [];
+  for (const branch of branches) {
+    if (branchCanMatchEmpty(branch)) return false;
+    starts = unionIntervals(starts, branchFirstCharIntervals(branch));
+  }
+  return !unbounded.some((set) => intervalsOverlap(set, starts));
+}
+
+/** Longest a match may be for text over the limit to be matched in overlapping windows. */
+const MAX_WINDOWED_MATCH_LENGTH = MAX_SAFE_REGEX_INPUT_LENGTH / 4;
+
+/** The most characters any match of the pattern can span (Infinity when it has no limit). */
+function maxMatchLength(branches: readonly RegexAtom[][]): number {
+  let longest = 0;
+  for (const branch of branches) {
+    let total = 0;
+    for (const atom of branch) {
+      if (atom.kind === "anchor" || atom.max === 0) continue;
+      const each = atom.kind === "charset" ? 1 : maxMatchLength(atom.branches);
+      if (each > 0) total += each * atom.max;
+    }
+    longest = Math.max(longest, total);
+  }
+  return longest;
+}
+
+/**
+ * How text longer than a pattern's limit can still be matched exactly, a piece at a time, or
+ * why it cannot be.
+ */
+type LongTextPlan =
+  /** Every match is at most `overlap - 1` long: overlapping windows find all of them. */
+  | { kind: "windows"; overlap: number }
+  /** No match can contain a line break: runs of whole lines find all of them. */
+  | { kind: "lines" }
+  | { kind: "refuse"; why: string };
+
+function planLongText(branches: readonly RegexAtom[][], linear: boolean): LongTextPlan {
+  if (!linear) {
+    return {
+      kind: "refuse",
+      why:
+        `this pattern has a repeat (+, * or {n,}) that can run over characters a match can ` +
+        `start with, so matching it can take time that grows with the square of the text, ` +
+        `and it is only run on up to ${MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH} characters. ` +
+        `Starting it with ^, or giving the repeat an upper bound such as {1,200}, lifts this.`,
+    };
+  }
+  const longest = maxMatchLength(branches);
+  if (longest <= MAX_WINDOWED_MATCH_LENGTH) return { kind: "windows", overlap: longest + 1 };
+  if (!intervalsOverlap(collectGroupCharIntervals(branches), [[0x0a, 0x0a]])) {
+    return { kind: "lines" };
+  }
+  return {
+    kind: "refuse",
+    why:
+      `this pattern has no limit on how long a match is (+, * or {n,}) and can match across ` +
+      `line breaks, so it cannot be checked a piece at a time, and it is only run on up to ` +
+      `${MAX_SAFE_REGEX_INPUT_LENGTH} characters. Giving the repeat an upper bound such as ` +
+      `{0,500}, or keeping it from matching line breaks, lifts this.`,
+  };
+}
+
+const NO_LONG_TEXT: LongTextPlan = {
+  kind: "refuse",
+  why: "this pattern is not matched a piece at a time.",
+};
+
+/**
+ * A RegExp that refuses (throws) when asked to match text longer than its limit, instead of
+ * running for seconds. Every way of matching (`test`, `exec`, `String#match`, `replace`,
+ * `split`, `matchAll`) goes through `exec`, so the limit holds for all of them. Longer text
+ * goes through `testSafeRegex`, which matches it a piece at a time when that is exact.
+ */
+class SafeRegExp extends RegExp {
+  readonly maxInputLength: number;
+  readonly label: string;
+  readonly longText: LongTextPlan;
+
+  constructor(
+    pattern: string | RegExp,
+    flags?: string,
+    label?: string,
+    maxInputLength?: number,
+    longText?: LongTextPlan,
+  ) {
+    super(pattern, flags);
+    // split() and matchAll() build their own copy through the species constructor, passing
+    // only (pattern, flags): the copy keeps the original's label and limit.
+    const source = pattern instanceof SafeRegExp ? pattern : null;
+    this.label = label ?? source?.label ?? "pattern";
+    this.maxInputLength =
+      maxInputLength ?? source?.maxInputLength ?? MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH;
+    this.longText = longText ?? source?.longText ?? NO_LONG_TEXT;
+  }
+
+  override exec(input: string): RegExpExecArray | null {
+    const text = String(input);
+    if (text.length > this.maxInputLength) {
+      throw new Error(
+        `Refused to match ${this.label}: the text is ${text.length} characters, more than the ${this.maxInputLength} this pattern may safely be run on.`,
+      );
+    }
+    return super.exec(text);
+  }
+}
+
+/**
+ * Compiles a pattern that came from a workflow, a skill or a check, after proving it cannot
+ * backtrack catastrophically. The safety analysis runs on its own parse before the engine
+ * sees the pattern, so whether a pattern is judged unsafe does not depend on which regular
+ * expression syntax the running Node supports. The RegExp returned refuses text longer than
+ * `MAX_SAFE_REGEX_INPUT_LENGTH`, or `MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH` for patterns
+ * whose time can grow with the square of the text.
+ */
 export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
   if (typeof pattern !== "string") {
     throw new Error(`Invalid regular expression in ${label}: pattern must be a string.`);
@@ -1062,15 +1217,6 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
   if (pattern.length > MAX_SAFE_REGEX_LENGTH) {
     throw new Error(
       `Unsafe regular expression in ${label}: exceeds maximum length of ${MAX_SAFE_REGEX_LENGTH} characters.`,
-    );
-  }
-  let compiled: RegExp;
-  try {
-    compiled = new RegExp(pattern);
-  } catch (err) {
-    throw new Error(
-      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
     );
   }
 
@@ -1088,5 +1234,123 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
     computeBranchingFactor(branch, branchState, label, true);
     analyzeSequence(branch, [], label);
   }
-  return compiled;
+
+  const linear = matchTimeIsLinear(parsed.branches);
+  const maxInputLength = linear
+    ? MAX_SAFE_REGEX_INPUT_LENGTH
+    : MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH;
+  try {
+    return new SafeRegExp(
+      pattern,
+      undefined,
+      label,
+      maxInputLength,
+      planLongText(parsed.branches, linear),
+    );
+  } catch (err) {
+    throw new Error(
+      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * One piece of a long text: `text.slice(from, to)` is matched from index `start`, and a match
+ * counts if it begins before index `end` (relative to `from`). The piece starts one character
+ * before the part it covers, so `^`, `\b` and `\B` see the real character there, and reaches
+ * past it far enough that no match begun in it can come near the piece's false end.
+ */
+interface TextPiece {
+  from: number;
+  to: number;
+  start: number;
+  end: number;
+}
+
+function* longTextPieces(regex: SafeRegExp, text: string): Generator<TextPiece> {
+  const plan = regex.longText;
+  const limit = regex.maxInputLength;
+  const refuse = (why: string): Error =>
+    new Error(`Refused to match ${regex.label}: the text is ${text.length} characters, and ${why}`);
+  if (plan.kind === "refuse") throw refuse(plan.why);
+  if (plan.kind === "windows") {
+    const stride = limit - plan.overlap - 1;
+    for (let begin = 0; begin < text.length; begin += stride) {
+      const from = Math.max(0, begin - 1);
+      const to = Math.min(text.length, begin + stride + plan.overlap);
+      yield {
+        from,
+        to,
+        start: begin - from,
+        end: to === text.length ? Infinity : begin + stride - from,
+      };
+    }
+    return;
+  }
+  // Runs of whole lines, each ending just after its line break (or at the end of the text).
+  let begin = 0;
+  let line = 1;
+  while (begin < text.length) {
+    const from = Math.max(0, begin - 1);
+    let to = begin;
+    while (to < text.length) {
+      const brk = text.indexOf("\n", to);
+      const next = brk === -1 ? text.length : brk + 1;
+      if (next - from > limit) {
+        if (to > begin) break;
+        throw refuse(
+          `line ${line} is ${next - begin} characters long, and this pattern has no limit on ` +
+            `how long a match is (+, * or {n,}), so it is only run on up to ${limit} ` +
+            `characters of one line. Giving the repeat an upper bound such as {1,200} lifts this.`,
+        );
+      }
+      to = next;
+      line += 1;
+    }
+    yield { from, to, start: begin - from, end: to === text.length ? Infinity : to - from };
+    begin = to;
+  }
+}
+
+function pieceMatches(scanner: RegExp, text: string, piece: TextPiece): boolean {
+  scanner.lastIndex = piece.start;
+  const found = scanner.exec(text.slice(piece.from, piece.to));
+  return found !== null && found.index < piece.end;
+}
+
+function scannerFor(regex: SafeRegExp): RegExp {
+  return new RegExp(regex.source, `${regex.flags.replace("g", "")}g`);
+}
+
+/**
+ * Whether a pattern from `compileSafeRegex` matches anywhere in `text`, however long. Text
+ * within the pattern's limit is matched whole. Longer text is matched a piece at a time, with
+ * the same answer as matching it whole: in overlapping windows when a match has a bounded
+ * length, or in runs of whole lines when no match can contain a line break. A pattern that
+ * allows neither, or whose time can grow with the square of the text, is refused with an
+ * error that says why. Yields to the event loop between pieces.
+ */
+export async function testSafeRegex(regex: RegExp, text: string): Promise<boolean> {
+  if (!(regex instanceof SafeRegExp) || text.length <= regex.maxInputLength) {
+    return regex.test(text);
+  }
+  const scanner = scannerFor(regex);
+  for (const piece of longTextPieces(regex, text)) {
+    if (pieceMatches(scanner, text, piece)) return true;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return false;
+}
+
+/** `testSafeRegex` without yielding, for callers that cannot wait. */
+export function testSafeRegexSync(regex: RegExp, text: string): boolean {
+  if (!(regex instanceof SafeRegExp) || text.length <= regex.maxInputLength) {
+    return regex.test(text);
+  }
+  const scanner = scannerFor(regex);
+  for (const piece of longTextPieces(regex, text)) {
+    if (pieceMatches(scanner, text, piece)) return true;
+  }
+  return false;
 }

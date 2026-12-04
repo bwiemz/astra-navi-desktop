@@ -27,7 +27,7 @@ export function renderWorkbenchWave2Panel(
     el(
       "p",
       "muted",
-      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline, and LAN Peer Sync supports encrypted CRDT deltas (inbound /sync listener is opt-in and off by default).",
+      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline. Encrypted memory sync works between devices paired with a one-time code in a terminal (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   wrap.append(previewBanner);
@@ -112,25 +112,30 @@ export function renderWorkbenchWave2Panel(
   const syncCard = el("div", "card stack");
   const syncHead = el("div", "card-header");
   const syncTitle = el("div");
+  const localNode = snapshot.localNode;
   syncTitle.append(
     el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)"),
     el(
       "p",
       "muted",
-      `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
+      localNode
+        ? `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${localNode.nodeId} · Key fp ${localNode.publicKeyFingerprint} · ${localNode.recordCount} CRDT record(s)`
+        : "Sync is not set up on this device: it has no sync identity yet. One is made only when you pair a device with a one-time code (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   syncHead.append(syncTitle);
   syncCard.append(syncHead);
 
-  const protectionsRow = el("div", "btn-row");
-  for (const p of snapshot.localNode.protections) {
-    protectionsRow.append(el("span", "badge ok", p));
+  if (localNode) {
+    const protectionsRow = el("div", "btn-row");
+    for (const p of localNode.protections) {
+      protectionsRow.append(el("span", "badge ok", p));
+    }
+    syncCard.append(protectionsRow);
   }
-  syncCard.append(protectionsRow);
 
   if (snapshot.lanPeers.length === 0) {
-    syncCard.append(el("div", "muted", "No LAN peers paired yet."));
+    syncCard.append(el("div", "muted", "No LAN peers listed yet."));
   } else {
     for (const peer of snapshot.lanPeers) {
       const row = el("div", "list-row row-between");
@@ -179,7 +184,7 @@ export function renderWorkbenchWave2Panel(
   const peerPemInput = document.createElement("textarea");
   peerPemInput.rows = 3;
   peerPemInput.placeholder = "-----BEGIN PUBLIC KEY----- (Ed25519 SPKI PEM)";
-  const pairBtn = el("button", "btn-primary", "Pair LAN Peer");
+  const pairBtn = el("button", "btn-primary", "Add to Peer List");
   pairBtn.type = "button";
   pairBtn.dataset.action = "wave2-peer-pair";
   pairBtn.addEventListener("click", async () => {
@@ -198,7 +203,16 @@ export function renderWorkbenchWave2Panel(
     }
     await ops.refresh();
   });
-  peerGrid.append(peerRow1, peerPemInput, pairBtn);
+  peerGrid.append(
+    peerRow1,
+    peerPemInput,
+    pairBtn,
+    el(
+      "p",
+      "muted",
+      "Adding a device here only lists it. It syncs once paired with a one-time code: run astra sync pair-code on one device and astra sync pair on the other.",
+    ),
+  );
   syncCard.append(peerGrid);
 
   // 3. Opt-In Signed Plugins & Permission Scopes
@@ -259,6 +273,30 @@ export function renderWorkbenchWave2Panel(
       scopes.append(el("span", "badge pinned", `scope: ${scope}`));
     }
     item.append(top, scopes);
+
+    // Where it can connect, so approving a network scope never hides the actual destination.
+    const destinations = plugin.networkDestinations ?? [];
+    if (destinations.length > 0 || plugin.publicWeb || plugin.networkError) {
+      const net = el("div", "stack");
+      net.append(el("div", "muted", "Network access:"));
+      for (const d of destinations) {
+        const who = d.origin === "plugin" ? "declared by the plugin" : "configured by you";
+        net.append(
+          el(
+            "div",
+            "mono",
+            `• ${d.destination} (${who})${d.refused ? ` — REFUSED: ${d.refused}` : ""}`,
+          ),
+        );
+      }
+      if (plugin.publicWeb) {
+        net.append(el("div", "mono", "• public internet addresses on ports 80/443 (read_web)"));
+      }
+      if (plugin.networkError) net.append(el("div", "mono", `• ${plugin.networkError}`));
+      item.append(net);
+    } else if (plugin.permissions.includes("connect_mcp")) {
+      item.append(el("div", "muted", "Network access: none declared or configured."));
+    }
 
     if (plugin.tools.length > 0) {
       const toolsList = el("div", "stack");

@@ -4,9 +4,15 @@ import { appendFile, chmod, mkdir, rename, rm, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import type { Embedder } from "./embedder.ts";
 import {
+  ACCEPT_UNSEALED_ROWS_ENV,
+  acceptUnsealedRowsFromEnv,
   createEncryptedPreMigrationBackup,
   EncryptedStore,
+  purgePreMigrationBackups,
   readFileNoFollow,
+  SealedFieldRejectedError,
+  turnFieldContext,
+  UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
@@ -90,6 +96,12 @@ function scoreTurn(
  */
 export interface ConversationArchiveOptions {
   encryptedStore?: EncryptedStore;
+  /**
+   * Import turns from a leftover plain `conversations.jsonl` found once the archive is
+   * encrypted (default: `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1`). Without it such a file is
+   * refused and left alone.
+   */
+  acceptUnsealedRows?: boolean;
 }
 
 export class ConversationArchive {
@@ -98,6 +110,7 @@ export class ConversationArchive {
   private readonly limit: number;
   private readonly store: HerStore | null;
   private encryptedStore: EncryptedStore | null;
+  private readonly acceptUnsealedRows: boolean | undefined;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private sinceTidy = 0;
@@ -116,6 +129,33 @@ export class ConversationArchive {
     this.limit = limit;
     this.store = store ?? null;
     this.encryptedStore = options.encryptedStore ?? store?.getEncryptedStore() ?? null;
+    this.acceptUnsealedRows = options.acceptUnsealedRows;
+  }
+
+  /** The plain conversation file's text, or null when there is none. */
+  private async readPlainFileIfAny(): Promise<string | null> {
+    try {
+      return (await readFileNoFollow(this.file)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Turns in a leftover plain file (once the archive is encrypted) are unauthenticated: they
+   * may come from an older version after a downgrade, or be planted. New ones need the
+   * user's say-so; the file is left untouched when refused.
+   */
+  private assertLeftoverAccepted(missing: number): void {
+    if (missing === 0 || (this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) return;
+    throw new UnsealedFileRefusedError(basename(this.file), `${missing} conversation turn(s)`);
+  }
+
+  private logLeftoverImport(count: number): void {
+    console.warn(
+      `[archive] ${ACCEPT_UNSEALED_ROWS_ENV}=1: imported ${count} conversation turn(s) from "${basename(this.file)}" as new turns; existing turns were kept as they were.`,
+    );
   }
 
   private encryptedEntryName(): string {
@@ -155,12 +195,34 @@ export class ConversationArchive {
     }
   }
 
-  private decodeStoredText(value: string, context: string): string {
+  /**
+   * The words of a stored turn. With encryption on, a value that is not sealed for exactly
+   * this row is refused (null) rather than trusted: it was not written by this store.
+   */
+  private openTurnRow(row: { id: number; said: string; reply: string }): {
+    said: string;
+    reply: string;
+  } | null {
     const enc = this.encryptedStore;
-    if (enc && enc.isSealedField(value)) {
-      return enc.unsealField(value, context);
+    if (!enc) return { said: row.said, reply: row.reply };
+    try {
+      return {
+        said: enc.openTurnField(row.said, row.id, "said"),
+        reply: enc.openTurnField(row.reply, row.id, "reply"),
+      };
+    } catch (error) {
+      if (error instanceof SealedFieldRejectedError) {
+        console.warn(`[archive] skipped turn ${row.id}: ${error.message}`);
+        return null;
+      }
+      throw error;
     }
-    return value;
+  }
+
+  /** Forgetting has to reach the whole copies of older data kept from migrations as well. */
+  private async purgeBackups(): Promise<void> {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    await purgePreMigrationBackups(dir);
   }
 
   get count(): number {
@@ -198,18 +260,34 @@ export class ConversationArchive {
     return turns;
   }
 
+  /** Call inside `store.together`: the row id is chosen first so the ciphertext can be bound to it. */
   private insertTurnInStore(store: HerStore, turn: Stored): void {
     const enc = this.encryptedStore;
-    const storedSaid = enc ? enc.sealField(turn.said, "turn:said") : turn.said;
-    const storedReply = enc ? enc.sealField(turn.reply, "turn:reply") : turn.reply;
-    const id = store.run(
-      "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
-      turn.at,
-      storedSaid,
-      storedReply,
-      turn.outside ? 1 : 0,
-      turn.vector ? packVector(turn.vector) : null,
-    );
+    const vector = turn.vector ? packVector(turn.vector, enc) : null;
+    let id: number;
+    if (enc) {
+      id = Number(
+        store.one<{ next: number }>("SELECT IFNULL(MAX(id), 0) + 1 AS next FROM turns")?.next ?? 1,
+      );
+      store.run(
+        "INSERT INTO turns (id, at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?, ?)",
+        id,
+        turn.at,
+        enc.sealField(turn.said, turnFieldContext(id, "said")),
+        enc.sealField(turn.reply, turnFieldContext(id, "reply")),
+        turn.outside ? 1 : 0,
+        vector,
+      );
+    } else {
+      id = store.run(
+        "INSERT INTO turns (at, said, reply, outside, vector) VALUES (?, ?, ?, ?, ?)",
+        turn.at,
+        turn.said,
+        turn.reply,
+        turn.outside ? 1 : 0,
+        vector,
+      );
+    }
     const ftsWords = enc
       ? tokenize(`${turn.said} ${turn.reply}`)
           .map((t) => enc.blindToken(t))
@@ -235,6 +313,19 @@ export class ConversationArchive {
         }
         if (this.encryptedStore) {
           store.migratePlaintextToSealedIfNeeded();
+          const broughtOver = store.wasBroughtOver("conversations.jsonl");
+          let missing: Stored[] = [];
+          // Brought over before, yet a plain file is back: a crash leftover, a file an older
+          // version wrote after a downgrade, or a planted one. Once the database was sealed
+          // before this start, what is new in it needs the user's say-so.
+          const gated = broughtOver && store.wasSealedBeforeOpen();
+          if (broughtOver) {
+            const leftoverRaw = await this.readPlainFileIfAny();
+            if (leftoverRaw !== null) {
+              missing = this.parseLegacy(leftoverRaw).filter((turn) => !this.hasTurn(store, turn));
+              if (gated) this.assertLeftoverAccepted(missing.length);
+            }
+          }
           let legacyRaw: string | null = null;
           let legacyExists = false;
           try {
@@ -251,13 +342,20 @@ export class ConversationArchive {
             }
           }
 
-          if (!store.wasBroughtOver("conversations.jsonl")) {
+          if (!broughtOver) {
             const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
             store.together(() => {
               for (const turn of imported) this.insertTurnInStore(store, turn);
               store.noteBroughtOver("conversations.jsonl", new Date());
             });
             store.settle();
+          } else if (missing.length > 0) {
+            const toAdd = missing.slice(-this.limit);
+            store.together(() => {
+              for (const turn of toAdd) this.insertTurnInStore(store, turn);
+            });
+            store.settle();
+            if (gated) this.logLeftoverImport(toAdd.length);
           }
           if (legacyExists) {
             store.migratePlaintextToSealedIfNeeded();
@@ -312,30 +410,51 @@ export class ConversationArchive {
       try {
         this.encryptedStore.verifyKeyAccess();
         const encName = this.encryptedEntryName();
+        let encryptedFileRead = false;
         try {
           const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
+          encryptedFileRead = true;
           const turns = this.parseLegacy(rawEnc);
           this.turns = turns.slice(-this.limit);
           this.loaded = true;
           this.loadError = null;
           if (turns.length > this.limit) await this.rewrite();
           if (encName !== basename(this.file)) {
-            try {
-              await createEncryptedPreMigrationBackup(
-                "conversations",
-                this.file,
-                this.encryptedStore,
+            // A plain file next to the encrypted one: a crash leftover, a file an older version
+            // wrote after a downgrade, or a planted one.
+            const leftoverRaw = await this.readPlainFileIfAny();
+            if (leftoverRaw !== null) {
+              const missing = this.parseLegacy(leftoverRaw).filter(
+                (turn) =>
+                  !this.turns.some((kept) => kept.at === turn.at && kept.said === turn.said),
               );
-              await rm(this.file, { force: true });
-            } catch (cleanupError) {
-              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw cleanupError;
+              this.assertLeftoverAccepted(missing.length);
+              try {
+                await createEncryptedPreMigrationBackup(
+                  "conversations",
+                  this.file,
+                  this.encryptedStore,
+                );
+                if (missing.length > 0) {
+                  this.turns = [...this.turns, ...missing]
+                    .sort((a, b) => a.at.localeCompare(b.at))
+                    .slice(-this.limit);
+                  await this.rewrite();
+                  this.logLeftoverImport(missing.length);
+                }
+                await rm(this.file, { force: true });
+              } catch (cleanupError) {
+                if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+                  throw cleanupError;
+                }
               }
             }
           }
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Only a missing encrypted file means "not migrated yet"; any other ENOENT must not
+          // reach the ungated migration below.
+          if (encryptedFileRead || (error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
           }
         }
@@ -391,6 +510,15 @@ export class ConversationArchive {
     this.loaded = true;
     this.loadError = null;
     if (turns.length > this.limit) await this.rewrite();
+  }
+
+  /** True when an exchange said at the same moment with the same words is already stored. */
+  private hasTurn(store: HerStore, turn: Stored): boolean {
+    const rows = store.all<{ id: number; said: string; reply: string }>(
+      "SELECT id, said, reply FROM turns WHERE at = ?",
+      turn.at,
+    );
+    return rows.some((row) => this.openTurnRow(row)?.said === turn.said);
   }
 
   /** Keeps one finished exchange. */
@@ -462,16 +590,16 @@ export class ConversationArchive {
     if (count <= 0) return [];
     if (this.store) {
       if (!this.store.isOpen) return [];
-      const rows = this.store.all<Omit<TurnRow, "id" | "vector">>(
-        "SELECT at, said, reply, outside FROM turns ORDER BY id DESC LIMIT ?",
+      const rows = this.store.all<Omit<TurnRow, "vector">>(
+        "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT ?",
         Math.floor(count),
       );
-      return rows.reverse().map((row) => ({
-        at: row.at,
-        said: this.decodeStoredText(row.said, "turn:said"),
-        reply: this.decodeStoredText(row.reply, "turn:reply"),
-        outside: row.outside === 1,
-      }));
+      const shown: ArchivedTurn[] = [];
+      for (const row of rows.reverse()) {
+        const opened = this.openTurnRow(row);
+        if (opened) shown.push({ at: row.at, ...opened, outside: row.outside === 1 });
+      }
+      return shown;
     }
     return this.turns
       .slice(-Math.floor(count))
@@ -518,13 +646,16 @@ export class ConversationArchive {
       }
       const scored: Remembered[] = [];
       for (const row of rows) {
-        const turn: ArchivedTurn = {
-          at: row.at,
-          said: this.decodeStoredText(row.said, "turn:said"),
-          reply: this.decodeStoredText(row.reply, "turn:reply"),
-          outside: row.outside === 1,
-        };
-        const score = scoreTurn(turn, unpackVector(row.vector), vector, words, ftsHits.has(row.id));
+        const opened = this.openTurnRow(row);
+        if (!opened) continue;
+        const turn: ArchivedTurn = { at: row.at, ...opened, outside: row.outside === 1 };
+        const score = scoreTurn(
+          turn,
+          unpackVector(row.vector, this.encryptedStore),
+          vector,
+          words,
+          ftsHits.has(row.id),
+        );
         if (score >= MIN_SCORE) scored.push({ turn, score });
       }
       return scored.sort((a, b) => b.score - a.score).slice(0, limit);
@@ -553,22 +684,20 @@ export class ConversationArchive {
         "SELECT id, at, said, reply, outside FROM turns ORDER BY id DESC LIMIT 1",
       );
       if (!latest) return null;
+      const opened = this.openTurnRow(latest);
       store.together(() => {
         store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
         store.run("DELETE FROM turns WHERE id = ?", latest.id);
       });
       store.vacuum();
-      return {
-        at: latest.at,
-        said: this.decodeStoredText(latest.said, "turn:said"),
-        reply: this.decodeStoredText(latest.reply, "turn:reply"),
-        outside: latest.outside === 1,
-      };
+      await this.purgeBackups();
+      return opened ? { at: latest.at, ...opened, outside: latest.outside === 1 } : null;
     }
     await this.writeChain.catch(() => undefined);
     const removed = this.turns.pop();
     if (!removed) return null;
     await this.rewrite();
+    await this.purgeBackups();
     return {
       at: removed.at,
       said: removed.said,
@@ -593,6 +722,7 @@ export class ConversationArchive {
       if (this.encryptedStore) {
         await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
       }
+      await this.purgeBackups();
       return;
     }
     this.turns = [];
@@ -602,6 +732,7 @@ export class ConversationArchive {
         if (this.encryptedStore) {
           await rm(`${this.encryptedStore.dataDir}/${this.encryptedEntryName()}`, { force: true });
         }
+        await this.purgeBackups();
       })
       .catch(() => undefined);
     await this.writeChain;

@@ -12,12 +12,15 @@ function renderEncryptionState(view: SettingsView): void {
   const passphraseInput = element<HTMLInputElement>("enc-recovery-passphrase");
   const passphraseBtn = element<HTMLButtonElement>("enc-set-passphrase-btn");
 
+  const pendingBanner = element("recovery-key-pending-banner");
   if (!enc) {
     recoveryBanner.hidden = true;
+    pendingBanner.hidden = true;
     return;
   }
 
   recoveryBanner.hidden = !enc.locked;
+  pendingBanner.hidden = enc.locked || enc.recoveryKeyPending !== true;
   if (enc.locked) {
     lockReason.textContent =
       enc.message ??
@@ -56,7 +59,7 @@ function renderEncryptionState(view: SettingsView): void {
       "Storage is locked. Use the recovery panel at the top of Settings to unlock or restore.";
   } else if (enc.mode === "passphrase") {
     statusNote.textContent =
-      "Storage is encrypted using your passphrase. Passphrase-mode data derives its key directly from that passphrase.";
+      "Storage is encrypted with a random data key that your passphrase unlocks. Your recovery key opens it too, if the passphrase is ever lost; make a new one here at any time.";
   } else {
     statusNote.textContent =
       "Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM via your OS keyring. Back up your recovery key or set a recovery passphrase in case OS keychain access is ever lost.";
@@ -292,7 +295,8 @@ export function wireSystem(
       try {
         const res = await bridge.exportProfileBackup({ passphrase });
         if (res.ok) {
-          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, AES-256-GCM + SHA-256 verified): ${res.path}`;
+          const leftOut = (res.summary.skipped ?? []).map((skip) => ` ${skip.why}`).join("");
+          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, AES-256-GCM + SHA-256 verified): ${res.path}${leftOut}`;
           stamp("Exported profile");
         } else if (!res.canceled) {
           profileStatus.textContent = `Export failed: ${res.error ?? "Unknown error"}`;
@@ -391,12 +395,58 @@ export function wireSystem(
       });
   });
 
+  const pendingShowBtn = element<HTMLButtonElement>("enc-pending-show");
+  const pendingAckBtn = element<HTMLButtonElement>("enc-pending-ack");
+  const pendingKeyBox = element("enc-pending-key-box");
+  const pendingKeyVal = element("enc-pending-key-value");
+  const pendingStatus = element("enc-pending-status");
+  pendingShowBtn.addEventListener("click", () => {
+    pendingShowBtn.disabled = true;
+    void bridge
+      .takePendingRecoveryKey()
+      .then((res) => {
+        if (res.ok) {
+          pendingKeyVal.textContent = res.recoveryKey;
+          pendingKeyBox.hidden = false;
+          pendingStatus.textContent = "";
+        } else {
+          pendingStatus.textContent = res.error;
+        }
+      })
+      .finally(() => {
+        pendingShowBtn.disabled = false;
+      });
+  });
+  pendingAckBtn.addEventListener("click", () => {
+    const recoveryKey = pendingKeyVal.textContent ?? "";
+    if (recoveryKey.length === 0) return;
+    pendingAckBtn.disabled = true;
+    void bridge
+      .acknowledgeRecoveryKey({ recoveryKey })
+      .then((res) => {
+        if (res.ok) {
+          pendingKeyVal.textContent = "";
+          pendingKeyBox.hidden = true;
+          pendingStatus.textContent = "";
+          void bridge.load().then(onView);
+          stamp("Recovery key saved");
+        } else {
+          pendingStatus.textContent = res.error;
+        }
+      })
+      .finally(() => {
+        pendingAckBtn.disabled = false;
+      });
+  });
+
   const revealKeyBtn = element<HTMLButtonElement>("enc-reveal-key");
   const hideKeyBtn = element<HTMLButtonElement>("enc-hide-key");
+  const keyAckBtn = element<HTMLButtonElement>("enc-recovery-key-ack");
   const keyBox = element("enc-recovery-key-box");
   const keyVal = element("enc-recovery-key-value");
   revealKeyBtn.addEventListener("click", () => {
     revealKeyBtn.disabled = true;
+    // Makes a new recovery key (the previous one stops working); pending until confirmed.
     void bridge
       .revealRecoveryKey()
       .then((res) => {
@@ -409,6 +459,26 @@ export function wireSystem(
       })
       .finally(() => {
         revealKeyBtn.disabled = false;
+      });
+  });
+  keyAckBtn.addEventListener("click", () => {
+    const recoveryKey = keyVal.textContent ?? "";
+    if (recoveryKey.length === 0) return;
+    keyAckBtn.disabled = true;
+    void bridge
+      .acknowledgeRecoveryKey({ recoveryKey })
+      .then((res) => {
+        if (res.ok) {
+          keyVal.textContent = "";
+          keyBox.hidden = true;
+          void bridge.load().then(onView);
+          stamp("Recovery key saved");
+        } else {
+          stamp(res.error, true);
+        }
+      })
+      .finally(() => {
+        keyAckBtn.disabled = false;
       });
   });
   hideKeyBtn.addEventListener("click", () => {
@@ -482,7 +552,14 @@ export function wireSystem(
       .checkConnectivity()
       .then((res) => {
         onView(res.view);
-        stamp(res.state.online ? "Connectivity verified (online)" : "Offline reduced mode active");
+        stamp(
+          !res.state.online
+            ? "Offline reduced mode active"
+            : res.state.reachable === false
+              ? "Could not reach the network; still online (auto-detect is off)"
+              : "Connectivity verified (online)",
+          res.state.reachable === false,
+        );
       })
       .catch(() => stamp("Could not check connectivity.", true))
       .finally(() => {

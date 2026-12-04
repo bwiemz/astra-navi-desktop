@@ -30,6 +30,31 @@
       <button id="clear-safe-mode" type="button">Clear Safe Mode &amp; Resume Hooks</button>
     </div>
 
+    <div
+      id="recovery-key-pending-banner"
+      class="banner encryption-recovery-banner"
+      role="alert"
+      hidden
+    >
+      <div class="enc-recovery-head">
+        <strong>Save your recovery key</strong>
+        <p class="why">
+          Your memories are encrypted with a key that only this computer's keyring (or your
+          passphrase) can open. If you reinstall, move to another computer, or lose the keyring,
+          this recovery key is the only way back in. It is shown here once and is never stored in
+          readable form, so write it down or keep it in a password manager.
+        </p>
+      </div>
+      <div class="enc-recovery-actions">
+        <button id="enc-pending-show" type="button">Show Recovery Key</button>
+      </div>
+      <div id="enc-pending-key-box" class="enc-key-box" hidden>
+        <code id="enc-pending-key-value" class="firewall-cmd"></code>
+        <button id="enc-pending-ack" type="button">I Have Saved It</button>
+      </div>
+      <p id="enc-pending-status" class="why" role="status" aria-live="polite"></p>
+    </div>
+
     <div id="encryption-recovery-banner" class="banner encryption-recovery-banner" role="alert" hidden>
       <div class="enc-recovery-head">
         <strong>Encrypted storage is locked</strong>
@@ -151,7 +176,7 @@
           <label class="row switch">
             <input id="wiz-always-listening" type="checkbox" />
             <span class="what">Hands-free wake word ("Astra")</span>
-            <span class="why">Processed strictly offline on this computer.</span>
+            <span class="why">Checked on this computer; speech models download on first use.</span>
           </label>
           <div id="wiz-bootstrap-list" class="wiz-services"></div>
           <p id="wiz-bootstrap-note" class="why" role="status"></p>
@@ -318,6 +343,17 @@
             <button id="char-reset" type="button" class="danger">Reset to Default Astra</button>
           </div>
           <span id="char-status" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <div id="char-imported" class="row" hidden>
+          <span class="what">Imported persona (not in use)</span>
+          <div>
+            <span class="why"
+              >Read from another agent's SOUL.md. None of it is in use. To use any of it, type it
+              into the fields above yourself.</span
+            >
+            <pre id="char-imported-text" class="why"></pre>
+            <button id="char-imported-discard" type="button" class="quiet">Discard</button>
+          </div>
         </div>
         <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
         <p class="note">
@@ -934,6 +970,15 @@
           <span id="memory-ownership-path" class="why mcp-target"></span>
         </div>
         <div class="row">
+          <span class="what">Recall model</span>
+          <div class="backup-actions">
+            <span id="recall-model-status" class="why" role="status" aria-live="polite"></span>
+            <button id="recall-model-download" type="button" class="quiet" hidden>
+              Download recall model (about 130 MB from Hugging Face)
+            </button>
+          </div>
+        </div>
+        <div class="row">
           <span class="what">Filter &amp; search</span>
           <div class="backup-actions">
             <input
@@ -945,6 +990,7 @@
             <select id="memory-filter-kind" aria-label="Filter memories by kind">
               <option value="all">All kinds</option>
               <option value="pinned">Pinned only</option>
+              <option value="review">Needs your review</option>
               <option value="profile">Profile</option>
               <option value="preference">Preference</option>
               <option value="project">Project</option>
@@ -1040,6 +1086,10 @@
             >Lazy (not initialized) · 0 paired peer(s) · /sync listener off by default</span
           >
         </div>
+        <p class="note">
+          Pair devices with a one-time code in a terminal: <code>astra sync pair-code</code> on one,
+          <code>astra sync pair</code> on the other.
+        </p>
       </section>
 
       <section id="sec-search" class="panel advanced-only">
@@ -1253,7 +1303,9 @@
           <span class="what">Encryption &amp; key recovery</span>
           <div class="enc-status-wrap">
             <span id="enc-status-badge" class="mcp-badge mcp-badge-ok">AES-256-GCM Active</span>
-            <button id="enc-reveal-key" type="button" class="quiet">View Recovery Key…</button>
+            <button id="enc-reveal-key" type="button" class="quiet">
+              Make a New Recovery Key…
+            </button>
           </div>
           <span id="enc-status-note" class="why">
             Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM
@@ -1261,7 +1313,12 @@
             keychain access is ever lost.
           </span>
           <div id="enc-recovery-key-box" class="enc-key-box" hidden>
+            <p class="why">
+              Your new recovery key. The previous one no longer works. Write this one down or keep
+              it in a password manager; it is not stored anywhere.
+            </p>
             <code id="enc-recovery-key-value" class="firewall-cmd"></code>
+            <button id="enc-recovery-key-ack" type="button">I Have Saved It</button>
             <button id="enc-hide-key" type="button" class="quiet">Hide Key</button>
           </div>
           <form id="enc-set-passphrase-form" class="enc-passphrase-form" autocomplete="off">
@@ -1322,8 +1379,8 @@
           <span class="what">Support diagnostics</span>
           <button id="export-support-bundle" type="button">Export Support Bundle (Redacted)</button>
           <span id="support-bundle-status" class="why" role="status" aria-live="polite"
-            >Exports hardware, self-check, bootstrap status, and redacted recent errors. Never
-            includes chat history, memory, SSH hosts, or keys.</span
+            >Exports hardware, self-check, bootstrap status, and recent error lines with keys, SSH
+            hosts and paths scrubbed; it does not collect chat history or memory notes.</span
           >
         </div>
         <div class="row">

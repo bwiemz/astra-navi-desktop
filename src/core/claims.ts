@@ -45,8 +45,10 @@ const CLAIMS: readonly RegExp[] = [
   ),
   // "Music paused.", "The volume is set to 40", "Screen locked!"
   /\b(?:music|song|track|video|volume|sound|screen|window|clipboard)\b[^.!?]{0,25}?\b(?:is |has been |'s |are )?(?:now )?(?:paused|resumed|muted|unmuted|locked|closed|minimized|copied|skipped|set to|turned (?:up|down|off|on)|at \d+\s?%)/i,
-  // "Timer set!", "Reminder is scheduled", "the job is running"
-  /\b(?:timer|reminder|alarm|note|mission|job|download|install(?:ation)?)\b[^.!?]{0,30}?\b(?:is |has been |'s |are )?(?:set|saved|scheduled|started|running|launched|logged|cancelled|canceled|under way|underway)\b/i,
+  // "Timer set!", "Reminder is scheduled", "the job is running", "got the timer ticking"
+  /\b(?:timer|reminder|alarm|note|mission|job|download|install(?:ation)?)\b[^.!?]{0,30}?\b(?:is |has been |'s |are )?(?:set|saved|scheduled|started|running|launched|logged|cancelled|canceled|under way|underway|ticking|counting down)\b/i,
+  // "Astra has you in for a 10-minute timer."
+  /\bhas you (?:in|down|booked|set) for\b[^.!?]{0,30}?\b(?:timer|reminder|alarm)\b/i,
   // "Setting a reminder for 6pm.", "Starting the render now."
   /^\W*(?:setting|starting|opening|launching|saving|scheduling|logging|installing|cancelling|canceling|creating|writing|adding|downloading|converting|recording|pausing|resuming|muting|locking|closing|copying|skipping|turning (?:it|the|that))\b/i,
   // Promises about later, which only a set reminder can keep.
@@ -103,7 +105,8 @@ const DONE: readonly RegExp[] = [
     "i",
   ),
   /\b(?:music|song|track|video|volume|sound|screen|window|clipboard)\b[^.!?]{0,25}?\b(?:is |has been |'s |are )?(?:now )?(?:paused|resumed|muted|unmuted|locked|closed|minimized|copied|skipped|set to|turned (?:up|down|off|on))\b/i,
-  /\b(?:timer|reminder|alarm|note|mission|job)\b[^.!?]{0,30}?\b(?:is |has been |'s |are )?(?:set|saved|scheduled|started|logged|cancelled|canceled)\b/i,
+  /\b(?:timer|reminder|alarm|note|mission|job)\b[^.!?]{0,30}?\b(?:is |has been |'s |are )?(?:set|saved|scheduled|started|logged|cancelled|canceled|ticking|counting down)\b/i,
+  /\bhas you (?:in|down|booked|set) for\b[^.!?]{0,30}?\b(?:timer|reminder|alarm)\b/i,
   /(?:\bis|'s|\bare|\bhas been|\bhave been)\s+(?:now |all )?(?:closed|minimi[sz]ed|maximi[sz]ed|paused|muted|unmuted|locked)\b/i,
   /\b[A-Z][\w ]{1,30} (?:closed|locked|paused|muted|saved|deleted|minimi[sz]ed)(?: up| down)?[.!]/,
   /\b(?:saved it|locked in|done and done)\b/i,

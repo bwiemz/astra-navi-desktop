@@ -89,6 +89,7 @@ const bridge: SettingsBridge = {
       ok: boolean;
       view: SettingsView;
       error?: string;
+      note?: string;
     }>,
   setMcpReadOnlyAuto: (id: string, on: boolean) =>
     ipcRenderer.invoke("mcp:set-read-only-auto", id, on) as Promise<SettingsView>,
@@ -96,6 +97,12 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("mcp:set-always-offer", id, on) as Promise<SettingsView>,
   reconnectMcpServer: (id: string) =>
     ipcRenderer.invoke("mcp:reconnect-server", id) as Promise<{
+      ok: boolean;
+      view: SettingsView;
+      error?: string;
+    }>,
+  approveMcpDrift: (id: string, fingerprint: string) =>
+    ipcRenderer.invoke("mcp:approve-drift", id, fingerprint) as Promise<{
       ok: boolean;
       view: SettingsView;
       error?: string;
@@ -130,6 +137,11 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:memory-forget", id) as Promise<
       { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
     >,
+  resolveMemoryReview: (input: { id: string; choice: "keep" | "both" }) =>
+    ipcRenderer.invoke("settings:memory-resolve-review", input) as Promise<
+      | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+      | { ok: false; error: string }
+    >,
   testInferenceBackend: (input: { baseUrl: string; apiKey?: string }) =>
     ipcRenderer.invoke("settings:test-inference", input) as Promise<OpenAiProbeResult>,
   hardwareProfile: (force?: boolean) =>
@@ -138,6 +150,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
+  allowRecallModel: () =>
+    ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;
@@ -179,6 +193,14 @@ const bridge: SettingsBridge = {
   revealRecoveryKey: () =>
     ipcRenderer.invoke("settings:reveal-recovery-key") as Promise<
       { ok: true; recoveryKey: string } | { ok: false; error: string }
+    >,
+  takePendingRecoveryKey: () =>
+    ipcRenderer.invoke("settings:take-pending-recovery-key") as Promise<
+      { ok: true; recoveryKey: string } | { ok: false; error: string }
+    >,
+  acknowledgeRecoveryKey: (input) =>
+    ipcRenderer.invoke("settings:acknowledge-recovery-key", input) as Promise<
+      { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }
     >,
   setRecoveryPassphrase: (input) =>
     ipcRenderer.invoke("settings:set-recovery-passphrase", input) as Promise<
@@ -257,7 +279,8 @@ const bridge: SettingsBridge = {
       | {
           ok: true;
           report: MigrationImportReport & {
-            appliedSoul: boolean;
+            appliedSoul: false;
+            soulHeldForReview: boolean;
             appliedMemories: number;
             appliedMcpServers: number;
           };

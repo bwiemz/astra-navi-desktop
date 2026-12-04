@@ -53,6 +53,11 @@ export interface ProviderAdapter {
   readonly locality: ProviderLocality;
   getModelSpec(modelId: string): ModelSpec;
   isAvailable(): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * False when answering would first have to fetch the model (a local model not yet on disk).
+   * Work the router moves here from where it was bound is never given to such an adapter.
+   */
+  readyWithoutDownload?(): boolean;
   complete(req: ProviderCompletionRequest): Promise<ProviderResponse>;
   createSession(options: {
     taskId: string;
@@ -61,6 +66,14 @@ export interface ProviderAdapter {
     dataClassification?: DataClassification;
   }): ChatSessionLike;
   dispose?(): Promise<void> | void;
+}
+
+/**
+ * The address an adapter sends a model's requests to, as the adapter itself reports it.
+ * What is shown for a route (badge, consent) is described from this, never from a binding.
+ */
+export function adapterBaseUrl(adapter: ProviderAdapter, modelId: string): string | undefined {
+  return adapter.getModelSpec(modelId).baseUrl?.trim() || undefined;
 }
 
 export function isLocalOnlyLocality(locality: ProviderLocality): boolean {

@@ -541,6 +541,7 @@ var WyomingBridgeServer = class {
 	onTranscribe;
 	onSynthesize;
 	onSatelliteEvent;
+	inputGate;
 	server = null;
 	sockets = /* @__PURE__ */ new Set();
 	drainingSockets = /* @__PURE__ */ new Set();
@@ -617,6 +618,7 @@ var WyomingBridgeServer = class {
 		this.onTranscribe = options.onTranscribe;
 		this.onSynthesize = options.onSynthesize;
 		this.onSatelliteEvent = options.onSatelliteEvent;
+		this.inputGate = options.inputGate;
 	}
 	isRemoteAddressAllowed(rawAddress) {
 		const remoteIp = normalizeClientIp(rawAddress);
@@ -960,6 +962,21 @@ var WyomingBridgeServer = class {
 					}
 				});
 				return;
+			}
+			if (ev.type !== "describe" && ev.type !== "ping") {
+				const blockedReason = this.inputGate?.() ?? null;
+				if (blockedReason !== null) {
+					audioChunks = [];
+					audioBytes = 0;
+					writeEvent({
+						type: "error",
+						data: {
+							code: "blocked",
+							text: withoutSecrets(blockedReason)
+						}
+					});
+					return;
+				}
 			}
 			this.onSatelliteEvent?.(ev, remoteIp);
 			if (this.bus) this.bus.emit({
@@ -1567,8 +1584,16 @@ function createHomeAssistantMqttPlugin(deps = {}) {
 					const parts = targetService.split(".");
 					const domain = parts[0] ?? "";
 					const service = parts[1] ?? "";
+					if (!deps.onCallService) return {
+						ok: false,
+						host,
+						domain,
+						service,
+						entityId,
+						reason: "No Home Assistant connection is configured to perform the call."
+					};
 					return {
-						ok: (deps.onCallService ? await deps.onCallService(domain, service, entityId) : { ok: true }).ok,
+						ok: (await deps.onCallService(domain, service, entityId)).ok,
 						host,
 						domain,
 						service,
@@ -1580,9 +1605,153 @@ function createHomeAssistantMqttPlugin(deps = {}) {
 		}
 	};
 }
+const HA_TIMEOUT_MS = 8e3;
+/** Reads haUrl / haToken from the plugin's settings; null when either is missing. */
+function homeAssistantRestSettingsFrom(settings) {
+	const baseUrl = typeof settings?.["haUrl"] === "string" ? settings["haUrl"].trim() : "";
+	const token = typeof settings?.["haToken"] === "string" ? settings["haToken"].trim() : "";
+	if (!baseUrl || !token) return null;
+	return {
+		baseUrl: baseUrl.replace(/\/+$/, ""),
+		token
+	};
+}
+async function haRequest(rest, method, path, body) {
+	const res = await fetch(`${rest.baseUrl}${path}`, {
+		method,
+		headers: {
+			authorization: `Bearer ${rest.token}`,
+			"content-type": "application/json"
+		},
+		...body ? { body: JSON.stringify(body) } : {},
+		redirect: "error",
+		signal: AbortSignal.timeout(HA_TIMEOUT_MS)
+	});
+	const text = await res.text();
+	let json;
+	try {
+		json = text ? JSON.parse(text) : null;
+	} catch {
+		json = null;
+	}
+	return {
+		status: res.status,
+		json
+	};
+}
+function haEntityFrom(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	const r = raw;
+	if (typeof r["entity_id"] !== "string") return null;
+	return {
+		entityId: r["entity_id"],
+		state: typeof r["state"] === "string" ? r["state"].slice(0, 120) : String(r["state"] ?? ""),
+		lastChanged: typeof r["last_changed"] === "string" ? r["last_changed"] : ""
+	};
+}
+/**
+* The three Home Assistant tools over its REST API (GET /api/states, GET /api/states/<id>,
+* POST /api/services/<domain>/<service>). The host is the configured one only: the `host`
+* argument the model passes is ignored, so a token is never sent anywhere else.
+*/
+async function handleHomeAssistantRestTool(rest, toolName, args) {
+	const bare = toolName.replace(/^plugin:/, "");
+	let host;
+	try {
+		host = new URL(rest.baseUrl).hostname.replace(/^\[|\]$/g, "");
+	} catch {
+		return {
+			ok: false,
+			reason: `Home Assistant URL "${rest.baseUrl}" is not a valid URL.`
+		};
+	}
+	if (!isPrivateLanHost(host)) return {
+		ok: false,
+		reason: `Refused non-LAN Home Assistant host "${host}".`
+	};
+	const failed = (status) => ({
+		ok: false,
+		host,
+		reason: status === 401 || status === 403 ? "Home Assistant refused the token." : `Home Assistant answered HTTP ${status}.`
+	});
+	switch (bare) {
+		case "ha.list_entities": {
+			const domain = typeof args["domain"] === "string" ? args["domain"].trim() : "";
+			const res = await haRequest(rest, "GET", "/api/states");
+			if (res.status !== 200 || !Array.isArray(res.json)) return failed(res.status);
+			const list = res.json.map(haEntityFrom).filter((e) => e !== null).filter((e) => !domain || e.entityId.startsWith(`${domain}.`));
+			return {
+				ok: true,
+				host,
+				count: list.length,
+				entities: list.slice(0, 200),
+				outsideText: true
+			};
+		}
+		case "ha.sensor_state": {
+			const entityId = typeof args["entityId"] === "string" ? args["entityId"].trim() : "";
+			if (!ENTITY_ID_RE.test(entityId)) throw new Error(`Invalid Home Assistant entityId "${entityId}".`);
+			const res = await haRequest(rest, "GET", `/api/states/${encodeURIComponent(entityId)}`);
+			if (res.status === 404) return {
+				ok: true,
+				host,
+				entityId,
+				found: null,
+				outsideText: true
+			};
+			if (res.status !== 200) return failed(res.status);
+			return {
+				ok: true,
+				host,
+				entityId,
+				found: haEntityFrom(res.json),
+				outsideText: true
+			};
+		}
+		case "ha.call_service": {
+			const targetService = typeof args["service"] === "string" ? args["service"].trim() : "";
+			const entityId = typeof args["entityId"] === "string" ? args["entityId"].trim() : "";
+			if (!DOMAIN_SERVICE_RE.test(targetService)) throw new Error(`Invalid HA service "${targetService}" (expected domain.service).`);
+			if (!ENTITY_ID_RE.test(entityId)) throw new Error(`Invalid Home Assistant entityId "${entityId}".`);
+			const [domain = "", service = ""] = targetService.split(".");
+			const res = await haRequest(rest, "POST", `/api/services/${encodeURIComponent(domain)}/${encodeURIComponent(service)}`, { entity_id: entityId });
+			if (res.status !== 200) return {
+				...failed(res.status),
+				domain,
+				service,
+				entityId
+			};
+			const changed = Array.isArray(res.json) ? res.json.length : 0;
+			return {
+				ok: true,
+				host,
+				domain,
+				service,
+				entityId,
+				changedStates: changed
+			};
+		}
+		default: throw new Error(`Unknown plugin tool "${toolName}".`);
+	}
+}
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:ha.list_entities";
-	return createHomeAssistantMqttPlugin({ brokerHost: typeof args["host"] === "string" && args["host"].trim() ? args["host"].trim() : "192.168.50.10" }).handleTool(rawAction, args);
+	if (typeof args["host"] === "string" && args["host"].trim() && !isPrivateLanHost(args["host"])) throw new Error(`Refused non-LAN Home Assistant host "${args["host"].trim()}".`);
+	const rest = homeAssistantRestSettingsFrom(context.settings);
+	if (!rest) return {
+		ok: false,
+		reason: "Home Assistant is not configured for this plugin (set haUrl and haToken in its settings, and add haUrl to its destinations)."
+	};
+	try {
+		return await handleHomeAssistantRestTool(rest, rawAction, args);
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : String(err);
+		if (/^Invalid |^Unknown plugin tool/.test(reason)) throw err;
+		return {
+			ok: false,
+			reason: `Could not reach Home Assistant: ${reason}`
+		};
+	}
 }
-export { WYOMING_PROTOCOL_VERSION, WyomingBridgeServer, WyomingFrameParser, WyomingTcpClient, createHomeAssistantMqttPlugin, execute as default, execute, encodeWyomingEvent };
+export { WYOMING_PROTOCOL_VERSION, WyomingBridgeServer, WyomingFrameParser, WyomingTcpClient, createHomeAssistantMqttPlugin, execute as default, execute, encodeWyomingEvent, handleHomeAssistantRestTool, homeAssistantRestSettingsFrom };

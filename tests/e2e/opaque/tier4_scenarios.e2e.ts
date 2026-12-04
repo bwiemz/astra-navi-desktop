@@ -145,7 +145,7 @@ import {
   inspectRendererHtmlCsp,
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
-import { hasBwrap } from "./helpers/envCapabilities.ts";
+import { bwrapForOptionalPart } from "../../helpers/bwrap.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 import {
   createMcpHttpDriver,
@@ -1754,7 +1754,9 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       mode: "https",
       privateKeyPem: keysA.privateKeyPem,
       publicKeyPem: keysA.publicKeyPem,
-      bearerToken: a2aToken,
+      // A's own inbound token is never sent out; B's token is A's credential for B.
+      bearerToken: `${a2aToken}-peer-a-inbound`,
+      peerBearerTokens: { "peer-b": a2aToken },
       trustedPeers: { "peer-b": keysB.publicKeyPem },
       trustedPeerCerts: { "peer-b": fixtures.serverCertSha256 },
       tls: {
@@ -2075,9 +2077,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       expect(parsed.isolated).toBe(false);
     }
 
-    // 3. Conditional live bwrap isolation check (only when host supports bwrap; fail-closed checks above always run)
-    const bwrapCheck = await hasBwrap();
-    if (bwrapCheck.available) {
+    // 3. Conditional live bwrap isolation check (only when host supports bwrap; fail-closed checks above always run;
+    //    in CI on Linux a missing bwrap fails here instead)
+    const bwrapCheck = await bwrapForOptionalPart();
+    if (bwrapCheck.usable) {
       const liveSandbox = new PluginSandbox({
         trustedPublicKeysPem: [keys.publicKeyPem],
         workspaceDir: env.workspaceDir,
@@ -2607,12 +2610,11 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     ).toBe(true);
 
     // 3. EncryptedStore + MemoryDreamer (refuses during Game Mode F05, consolidates local-only while skipping outside_tainted F18)
-    const ringA = makeMemoryKeyring();
-    const encA = new EncryptedStore({
-      dataDir: envA.dataDir,
-      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
-      keyring: ringA.keyring,
-    });
+    // Opened as the daemon above opened it: it set this folder up with the test passphrase
+    // and has sealed files in it, so a store on a fresh keyring is rightly refused here.
+    const passphraseA = process.env["ASTRA_NAVI_PASSPHRASE"];
+    if (!passphraseA) throw new Error("tests/setup.ts sets ASTRA_NAVI_PASSPHRASE for every test.");
+    const encA = new EncryptedStore({ dataDir: envA.dataDir, passphrase: passphraseA });
     const storeA = new HerStore(join(envA.dataDir, "her.db"), { encryptedStore: encA });
     envA.onDispose(() => {
       if (storeA.isOpen) storeA.close();
@@ -2808,6 +2810,8 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     const replayed: Record<string, unknown>[] = [];
     const coordinator = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "s10-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => {
         try {
           const r = await fetch(probeUrl);
@@ -2861,6 +2865,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     expect(replayed).toEqual([{ task: "s10-deferred" }]);
 
     // 2. Daemon offline.getState autoDetect lastCheckedAt & CLI offline replay
+    // (auto-detection is off unless the user turns it on).
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     try {
       const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");

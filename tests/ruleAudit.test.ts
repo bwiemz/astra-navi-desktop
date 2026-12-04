@@ -100,8 +100,6 @@ describe("Static Rule-Conflict Auditor (ruleAudit.ts)", () => {
         ],
       },
       notices: { read: true, skip: ["*", "KeePassXC"] },
-      devices: { ...base.devices, station: true },
-      tier10: { ...base.tier10, pushEvents: true, semanticBridges: true },
     };
 
     const orders: StandingOrder[] = [
@@ -182,7 +180,6 @@ describe("Static Rule-Conflict Auditor (ruleAudit.ts)", () => {
     expect(codes.has("WATCH_PRIVILEGE_CHAIN")).toBe(true);
     expect(codes.has("SKIP_LIST_OVERBROAD")).toBe(true);
     expect(codes.has("COMPILED_SKILL_UNVERIFIED_ACTIVE")).toBe(true);
-    expect(codes.has("STATION_EXPOSED_BRIDGES")).toBe(true);
     expect(codes.has("OPERATE_FORBIDDEN_BYPASS")).toBe(true);
     expect(codes.has("FLEET_REMOTE_WRITE_CHAIN")).toBe(true);
 

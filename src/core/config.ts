@@ -4,9 +4,16 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
+import {
+  collectConfigSecrets,
+  CONFIG_SECRETS_FILE,
+  mergeConfigSecrets,
+  withoutConfigSecrets,
+  type ConfigSecretVault,
+} from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
-import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
+import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
 const CalendarSchema = z.object({
@@ -248,6 +255,19 @@ export const ConfigSchema = z.object({
       braveMonthlyLimit: z.number().int().min(0).max(1_000_000).default(1000),
     })
     .prefault({}),
+  /**
+   * Helper models fetched from Hugging Face the first time they are needed. Each stays off
+   * until the user says yes, so none is downloaded unasked; one already on disk is used.
+   */
+  helperModels: z
+    .object({
+      /**
+       * The recall model (multilingual-e5-small), which finds her notes by meaning. Without
+       * it she finds them by their words. Allowed in setup, Settings or the CLI.
+       */
+      recall: z.boolean().default(false),
+    })
+    .prefault({}),
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */
   doNotDisturb: z.boolean().default(false),
   /** A short status briefing the first time she is started each day. */
@@ -289,6 +309,25 @@ export const ConfigSchema = z.object({
       wakeAliasMigrated: z.boolean().optional(),
     })
     .prefault({}),
+  /**
+   * A persona read from another agent's SOUL.md during an import, held for the owner to read.
+   * Nothing here is ever put into her instructions: the owner adopts any of it only by typing
+   * it into the character fields themselves.
+   */
+  importedPersona: z
+    .object({
+      from: z.enum(["openclaw", "hermes"]),
+      importedAt: z.string().max(40),
+      sourceName: z.string().max(80).default(""),
+      displayName: z.string().max(40).default(""),
+      userAddress: z.string().max(40).optional(),
+      greetingStyle: z.string().max(160).default(""),
+      traits: z.array(z.string().max(160)).max(8).default([]),
+      speakInThirdPerson: z.boolean().default(true),
+      bio: z.string().max(800).default(""),
+    })
+    .nullable()
+    .default(null),
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
@@ -335,14 +374,16 @@ export const ConfigSchema = z.object({
         .default([]),
     })
     .prefault({}),
-  /** Tier 10 experimental capabilities: strictly default-off until opted in. */
+  /**
+   * Tier 10 experimental capabilities: strictly default-off until opted in. An older config may
+   * still hold `semanticBridges`, a switch that changed nothing; it is dropped on load.
+   */
   tier10: z
     .object({
       workerMesh: z.boolean().default(false),
       modelCascade: z.boolean().default(false),
       loraSubAgents: z.boolean().default(false),
       predictivePrewarm: z.boolean().default(false),
-      semanticBridges: z.boolean().default(false),
       pushEvents: z.boolean().default(false),
       hardwareTelemetry: z.boolean().default(false),
       sessionContinuity: z.boolean().default(false),
@@ -378,6 +419,31 @@ export const ConfigSchema = z.object({
         .max(24)
         .default([]),
       enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)).max(32).default([]),
+      /**
+       * What the user has connected each plugin to, keyed by plugin id. `destinations` are the
+       * extra host:port pairs (or http/ws URLs) the plugin may reach through the network broker,
+       * on top of its manifest's mcpServer; `settings` are handed to the plugin as
+       * `context.settings` (for example a Home Assistant URL and token). Empty by default.
+       */
+      pluginConnections: z
+        .record(
+          z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
+          z.object({
+            destinations: z.array(z.string().max(300)).max(8).default([]),
+            settings: z
+              .record(
+                z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
+                z.union([
+                  z.string().max(4000),
+                  z.number(),
+                  z.boolean(),
+                  z.array(z.string().max(400)).max(16),
+                ]),
+              )
+              .default({}),
+          }),
+        )
+        .default({}),
     })
     .prefault({}),
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
@@ -444,7 +510,16 @@ export const ConfigSchema = z.object({
   offline: z
     .object({
       forced: z.boolean().default(false),
-      autoDetect: z.boolean().default(true),
+      /**
+       * Off unless the user turns it on: it reads the network interfaces and sends a HEAD
+       * request to a configured provider every minute to learn whether it is online.
+       */
+      autoDetect: z.boolean().default(false),
+      /**
+       * Set once a config has had auto-detection turned off by the change of default: in a
+       * config written before it, `autoDetect: true` was the old default, not a choice.
+       */
+      autoDetectDefaultOff: z.boolean().optional(),
     })
     .prefault({}),
   /** Optional local & LAN listener servers: ALL Off by default until explicitly enabled in Settings. */
@@ -576,15 +651,134 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** The settings of a new install: those of this version, with nothing to migrate. */
+function newConfig(): Config {
+  const defaults = ConfigSchema.parse({});
+  return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
+}
+
+/** Shown in Settings when a token is changed while the sealed settings cannot be read. */
+export const SECRET_CHANGE_WHILE_VAULT_UNREADABLE = `Tokens are kept sealed in ${CONFIG_SECRETS_FILE}, and it could not be read at start, so a token changed now would be lost. Nothing was saved. Restart once her data can be unlocked, then set it again.`;
+
+/** The words of a character the owner can type, at their built-in values. */
+export function characterFreeTextDefaults(): Pick<
+  Config["character"],
+  "userAddress" | "displayName" | "greetingStyle" | "traits" | "bio"
+> {
+  const { userAddress, displayName, greetingStyle, traits, bio } =
+    ConfigSchema.shape.character.parse(undefined);
+  return { userAddress, displayName, greetingStyle, traits, bio };
+}
+
+/**
+ * Moves a persona an older version applied from a SOUL.md (`character.untrusted`) back to
+ * `importedPersona`, where it is shown to the owner and never used, and returns her character
+ * to its defaults. A persona already held is kept as it is.
+ */
+export function holdLegacyAppliedPersona(
+  config: Config,
+  at: Date = new Date(),
+): Pick<Config, "character" | "importedPersona"> {
+  const legacy = config.character;
+  return {
+    character: {
+      ...ConfigSchema.shape.character.parse(undefined),
+      ...(legacy.wakeAliasMigrated !== undefined
+        ? { wakeAliasMigrated: legacy.wakeAliasMigrated }
+        : {}),
+    },
+    importedPersona: config.importedPersona ?? {
+      from: legacy.sourceName.toLowerCase().startsWith("hermes") ? "hermes" : "openclaw",
+      importedAt: at.toISOString(),
+      sourceName: legacy.sourceName,
+      displayName: legacy.displayName,
+      userAddress: legacy.userAddress,
+      greetingStyle: legacy.greetingStyle,
+      traits: [...legacy.traits],
+      speakInThirdPerson: legacy.speakInThirdPerson,
+      bio: legacy.bio,
+    },
+  };
+}
+
+/**
+ * MCP server entries as the hub takes them (`McpServerConfigSchema`, at most
+ * `MAX_MCP_SERVERS`, ids unique), or why they will not do.
+ */
+function checkMcpServers(
+  given: unknown,
+): { ok: true; servers: McpServerConfig[] } | { ok: false; why: string } {
+  if (!Array.isArray(given)) return { ok: false, why: "MCP servers must be a list." };
+  if (given.length > MAX_MCP_SERVERS) {
+    return { ok: false, why: `At most ${MAX_MCP_SERVERS} MCP servers may be configured.` };
+  }
+  const servers: McpServerConfig[] = [];
+  const ids = new Set<string>();
+  for (const [index, entry] of given.entries()) {
+    const parsed = McpServerConfigSchema.safeParse(entry);
+    if (!parsed.success) {
+      const given = (entry as { id?: unknown } | null)?.id;
+      const id = typeof given === "string" ? `"${given}"` : `#${index + 1}`;
+      return {
+        ok: false,
+        why: `MCP server ${id} is not valid: ${parsed.error.issues[0]?.message ?? "unknown problem"}`,
+      };
+    }
+    if (ids.has(parsed.data.id)) {
+      return { ok: false, why: `Two MCP servers share the id "${parsed.data.id}".` };
+    }
+    ids.add(parsed.data.id);
+    servers.push(parsed.data);
+  }
+  return { ok: true, servers };
+}
+
 export class ConfigStore {
   private readonly file: string;
-  private current: Config = ConfigSchema.parse({});
+  private current: Config = newConfig();
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
+  /** Where secret settings (listener tokens) are sealed instead of config.json. */
+  private vault: ConfigSecretVault | null = null;
+  /** True once the vault was read on load: only then may a write replace its contents. */
+  private vaultLoaded = false;
+  /** Secrets config.json held in plain text when loaded; kept there if the vault is unreadable. */
+  private plaintextOnDisk: Record<string, string> = {};
 
   constructor(file: string) {
     this.file = file;
+  }
+
+  /**
+   * Keeps secret settings out of config.json: they are written to the vault and blanked
+   * on disk, and merged back in memory on load. Plain-text ones found on load are sealed.
+   */
+  useSecretVault(vault: ConfigSecretVault | null): void {
+    this.vault = vault;
+    this.vaultLoaded = false;
+    this.plaintextOnDisk = {};
+  }
+
+  /**
+   * Merges sealed secrets into the loaded config. Returns true when config.json held
+   * secrets in plain text that can now be sealed. When the vault cannot be read, nothing
+   * is merged and later writes leave the vault alone, so its tokens are never wiped.
+   */
+  private mergeSealedSecrets(): boolean {
+    if (!this.vault) return false;
+    this.plaintextOnDisk = collectConfigSecrets(this.current);
+    let sealed: Record<string, string> = {};
+    try {
+      sealed = this.vault.read();
+      this.vaultLoaded = true;
+    } catch (error) {
+      this.vaultLoaded = false;
+      console.warn("[config] could not read sealed settings; leaving them untouched:", error);
+    }
+    const merged = mergeConfigSecrets(this.current, sealed);
+    this.current = merged.config;
+    return this.vaultLoaded && merged.plaintextFound;
   }
 
   async load(): Promise<Config> {
@@ -595,6 +789,13 @@ export class ConfigStore {
       const parsed = ConfigSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
         this.current = parsed.data;
+        const plaintextSecrets = this.mergeSealedSecrets();
+        // An older version applied an imported SOUL.md straight into her character. It goes
+        // back to being held for the owner, so none of its words (not even the name she goes
+        // by or what she calls the owner) reach her instructions unless the owner types them.
+        if (this.current.character.untrusted) {
+          await this.update(holdLegacyAppliedPersona(this.current));
+        }
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
@@ -621,12 +822,24 @@ export class ConfigStore {
             character: { ...this.current.character, wakeAliasMigrated: true },
           });
         }
+        // Tokens an earlier version wrote in plain text: seal them and blank config.json.
+        if (plaintextSecrets) await this.update({});
+        // ONE-TIME: offline auto-detection probes the network every minute and was on by
+        // default, so an older config's `true` was not chosen. It is turned off once; a
+        // later choice to turn it on is kept.
+        if (this.current.offline.autoDetectDefaultOff !== true) {
+          await this.update({
+            offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+          });
+        }
       } else {
         console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
         this.current = {
           ...this.current,
           character: { ...this.current.character, wakeAliasMigrated: true },
         };
+        // Keep the sealed tokens, so the next save does not replace them with nothing.
+        this.mergeSealedSecrets();
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -637,6 +850,7 @@ export class ConfigStore {
         ...this.current,
         character: { ...this.current.character, wakeAliasMigrated: true },
       };
+      this.mergeSealedSecrets();
     }
     return this.current;
   }
@@ -646,12 +860,44 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Promise<void> {
-    this.current = { ...this.current, ...patch };
+    if (patch.mcp !== undefined) {
+      // The hub drops an entry it cannot use (on load too): one that would be dropped is
+      // refused here instead, so Settings or the CLI can say so rather than lose it silently.
+      const checked = checkMcpServers(patch.mcp.servers as unknown);
+      if (!checked.ok) return Promise.reject(new Error(checked.why));
+      patch = { ...patch, mcp: { ...patch.mcp, servers: checked.servers } };
+    }
+    const vault = this.vault;
+    const next = { ...this.current, ...patch };
+    // A token changed while the vault is unreadable could be kept nowhere: it is not
+    // written in plain text, and the vault is never overwritten without a read. Refuse,
+    // so Settings says so, instead of letting it vanish at the next start.
+    if (
+      vault !== null &&
+      !this.vaultLoaded &&
+      JSON.stringify(collectConfigSecrets(next)) !==
+        JSON.stringify(collectConfigSecrets(this.current))
+    ) {
+      return Promise.reject(new Error(SECRET_CHANGE_WHILE_VAULT_UNREADABLE));
+    }
+    this.current = next;
     this.onChange?.();
-    const snapshot = JSON.stringify(this.current, null, 2);
+    // Without a successful read the vault is never overwritten (that would wipe its tokens),
+    // and plain-text values already on disk stay as they were; nothing new is written plain.
+    const sealing = vault !== null && this.vaultLoaded;
+    const secrets = sealing ? collectConfigSecrets(this.current) : {};
+    const snapshot = JSON.stringify(
+      vault
+        ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk)
+        : this.current,
+      null,
+      2,
+    );
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        // Sealed first, so a token is never blanked on disk before it is kept elsewhere.
+        if (sealing) vault.write(secrets);
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
         try {

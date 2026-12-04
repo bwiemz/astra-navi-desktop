@@ -12,6 +12,7 @@ import type { HandsServices } from "./handsTools.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
 import { listPhones, pingPhone } from "./phone.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { VisualCaptureTarget } from "./riskRules.ts";
 import type { PriorityTier, SemanticResolver, TierTraceEntry } from "./semanticBridge.ts";
 import { ShipEars } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
@@ -50,8 +51,11 @@ export interface ReachDeps {
   stationDir: string;
   /** Where the built phone app is, if it has been built: phone-app/build/astra-navi.apk. */
   phoneAppFile?: string;
-  /** Something she saw while watching is worth telling. */
-  onNotice(text: string): void;
+  /**
+   * Something she saw while watching is worth telling. `seen` names the window when the
+   * text was read off a picture of it.
+   */
+  onNotice(text: string, seen?: VisualCaptureTarget): void;
   /** A message typed on another device. False when it could not be taken. */
   onAwayMessage(text: string, device: PairedDevice): boolean;
   onAwayStop(): void;
@@ -282,7 +286,12 @@ export class Reach {
       ownApps: deps.ownApps,
       skip: () => deps.config.value.sight.watchSkip,
       onNotice: (notice) =>
-        deps.onNotice(describeNotice(notice, deps.config.value.character.userAddress)),
+        deps.onNotice(
+          describeNotice(notice, deps.config.value.character.userAddress),
+          notice.readOffScreen
+            ? { source: "front_window", app: notice.app, title: notice.title }
+            : undefined,
+        ),
     });
     this.watch = watch;
     try {
@@ -532,7 +541,10 @@ export function builtPhoneApp(file: string | undefined): { file: string; version
 }
 
 /** How something she noticed on screen is put to her, to tell in her own words. */
-export function describeNotice(notice: WatchNotice, userAddress?: string): string {
+export function describeNotice(
+  notice: Pick<WatchNotice, "app" | "title" | "line">,
+  userAddress?: string,
+): string {
   const tell = replaceInternalCaptain("Tell Captain you saw it and offer to help.", userAddress);
   return `While keeping watch on the screen you noticed a small window in ${programName(notice.app)} that looks like trouble. It reads: "${notice.line}". ${tell} You cannot check or fix anything in this reply, so do not say you are doing so, and do not assume what caused it.`;
 }

@@ -439,7 +439,20 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
       text: "Recovery canary obsidian-compass-8821",
       pinned: true,
     });
-    const recoveryKey = enc1.getRecoveryKey();
+    // The recovery key a user is given: made by the daemon `astra recovery-key new` talks to,
+    // then confirmed as saved. A recovery-slot key, never the raw data key the keyring holds.
+    const rpcCtx = { emitEvent: () => undefined };
+    const issued = (await d1.getRegisteredRpcHandler("recoveryKey.new")?.({}, rpcCtx)) as {
+      recoveryKey: string;
+    };
+    const { recoveryKey } = issued;
+    expect(recoveryKey).toMatch(/^ANRK1-/);
+    expect(await d1.getRegisteredRpcHandler("recoveryKey.ack")?.({ recoveryKey }, rpcCtx)).toEqual({
+      acknowledged: true,
+    });
+    const [rawDataKey] = [...keyring.map.values()];
+    if (!rawDataKey) throw new Error("no data key in the keyring");
+    expect(parseRecoveryKey(recoveryKey).equals(rawDataKey)).toBe(false);
     await expect(enc1.createRecoveryEnvelope("   ")).rejects.toThrow(/empty|whitespace/i);
     await enc1.createRecoveryEnvelope("my-recovery-pass-42");
     expect(hasRecoveryEnvelope(dataDir)).toBe(true);
@@ -449,6 +462,7 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
     // recovery-envelope.json must NOT be treated as hkdf *.enc ciphertext
     expect(detectExistingCiphertextSync(dataDir)).not.toContain(RECOVERY_ENVELOPE_FILE);
     const envRaw = await readFile(join(dataDir, RECOVERY_ENVELOPE_FILE), "utf8");
+    expect(envRaw).not.toContain(rawDataKey.toString("hex"));
     expect(envRaw).not.toContain(parseRecoveryKey(recoveryKey).toString("hex"));
     await d1.stop();
 

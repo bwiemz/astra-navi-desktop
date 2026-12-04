@@ -13,6 +13,7 @@ import {
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 /**
  * Experimental Multilingual Streaming GPU Voice & Full-Duplex R&D Backends (Apache-2.0 tier):
@@ -349,7 +350,7 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
     this.speaker = options.speaker ?? "astra";
     this.sampleRate = options.sampleRate ?? 24_000;
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.yieldFallbackBackend = options.yieldFallbackBackend;
   }
 
@@ -692,7 +693,7 @@ export class Qwen3AsrMultilingualClient {
     this.model = options.model ?? "Qwen3-ASR-0.6B";
     this.apiStyle = options.apiStyle ?? "native";
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   async transcribePcm(
@@ -1011,7 +1012,7 @@ export class FullDuplexHangoutSidecarClient implements StreamingS2sTransport {
     this.sampleRate = options.sampleRate ?? 24_000;
     this.authToken = options.authToken;
     this.systemPersona = options.systemPersona;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   private headers(): Record<string, string> {

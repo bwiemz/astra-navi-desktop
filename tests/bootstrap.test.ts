@@ -8,6 +8,7 @@ import {
   launcherTargetPath,
   runBootstrapTask,
 } from "../src/core/bootstrap.ts";
+import { ocrOverridesFor } from "./helpers/ocrOverrides.ts";
 
 describe("cross-platform zero-terminal bootstrapper", () => {
   it("reports missing state then installs OCR, launcher, and browser-bridge manifests on Linux", async () => {
@@ -30,6 +31,7 @@ describe("cross-platform zero-terminal bootstrapper", () => {
         appRoot,
         fetchBytes: vi.fn(async (url: string) => Buffer.from(`bytes:${url}`)),
         runCommand: vi.fn(async () => ({ stdout: "uv 0.6.0", stderr: "" })),
+        env: ocrOverridesFor((url) => Buffer.from(`bytes:${url}`)),
       };
 
       const before = await checkBootstrapStatus(opts);

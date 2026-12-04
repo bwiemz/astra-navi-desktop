@@ -538,6 +538,13 @@ export class A2aPolicyEngine {
     }
   }
 
+  removeRule(ruleId: string): boolean {
+    const idx = this.rules.findIndex((r) => r.id === ruleId);
+    if (idx < 0) return false;
+    this.rules.splice(idx, 1);
+    return true;
+  }
+
   listRules(): readonly A2aPolicyRule[] {
     return this.rules.map((r) => ({ ...r }));
   }

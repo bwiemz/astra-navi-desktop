@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createHash,
   generateKeyPairSync,
+  randomUUID,
   sign,
   timingSafeEqual,
   verify,
@@ -45,11 +46,13 @@ import {
 } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
+import { describeRequest } from "./requestWords.ts";
 import {
   isDarwinRootSystemSymlink,
   isPrivatePath,
   isSensitivePath,
   resolvePath,
+  type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -79,6 +82,7 @@ import {
   type WorkflowSpec,
   type WorkflowStep,
 } from "./workflowRecorder.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 export interface WorkflowStepExecutionResult {
   stepId: string;
@@ -87,6 +91,37 @@ export interface WorkflowStepExecutionResult {
   repaired: boolean;
   output?: string;
   reason?: string;
+}
+
+/** Exactly what one step runs: the tool and the input it is handed, nothing merged in later. */
+export interface WorkflowStepInvocation {
+  tool: string;
+  input: Record<string, unknown>;
+}
+
+/**
+ * The user's yes to one step, as the executor receives it. It covers one call of
+ * `invocation.tool` with exactly `invocation.input`, put to the user as `title`/`detail`.
+ */
+export interface ApprovedStepInvocation {
+  approvalKey: string;
+  invocation: WorkflowStepInvocation;
+  title: string;
+  detail: string;
+}
+
+/** What `WorkflowRunner.previewStep` reports for one step, without running anything. */
+export interface WorkflowStepPreview {
+  index: number;
+  stepId: string;
+  ok: boolean;
+  reason?: string;
+  invocation?: WorkflowStepInvocation;
+  /** The invocation spelled out in full, as the approval question shows it. */
+  exactAction?: string;
+  decision?: "allow" | "ask";
+  /** Pass this in `approvedStepIds` to approve this step, and only while its content is unchanged. */
+  approvalKey?: string;
 }
 
 export interface WorkflowExecutionResult {
@@ -115,6 +150,9 @@ export type RepairApprovalFn = (ctx: {
   originalStep: WorkflowStep;
   patchedStep: WorkflowStep;
   verdict: Verdict;
+  /** Exactly what the patched step runs if this is approved. */
+  invocation?: WorkflowStepInvocation;
+  exactAction?: string;
 }) => Promise<boolean> | boolean;
 
 export type WorkflowStepExecutor = (ctx: {
@@ -125,6 +163,16 @@ export type WorkflowStepExecutor = (ctx: {
   dryRun: boolean;
   policyContext?: PolicyContext;
   onOutsideText?: () => void;
+  /** A tool in this step pictured the screen (a window off the safe-window allowlist). */
+  onVisualTaint?: (seen: VisualCaptureTarget) => void;
+  /** Index of the step in the workflow. */
+  stepIndex?: number;
+  /** The exact call the runner judged. An executor must run this and nothing else. */
+  invocation?: WorkflowStepInvocation;
+  /** Present when the user approved `invocation`; absent when no question was needed. */
+  approved?: ApprovedStepInvocation;
+  /** Aborts when the run is paused, cancelled or timed out. */
+  signal?: AbortSignal;
 }) => Promise<{ ok: boolean; output?: string; error?: string }>;
 
 export interface WorkflowWindowInfo {
@@ -169,6 +217,19 @@ export interface StepApprovalContext {
   renderedCommand?: string;
   renderedAction?: string;
   verdict: Verdict;
+  /**
+   * Exactly what runs if this is approved; null when the step names nothing to run (no tool,
+   * command or supported action), which the daemon's executor then refuses.
+   */
+  invocation: WorkflowStepInvocation | null;
+  /** The invocation spelled out in full (tool, target, text): show this to the user. */
+  exactAction: string;
+  /** The plain question for the invocation, as the tool's own gate would put it. */
+  summary: { title: string; detail: string; note: string | null };
+  /** Identifies this step of this workflow with exactly this content. */
+  approvalKey: string;
+  /** Aborts when the run is paused, cancelled or timed out: withdraw the question then. */
+  signal?: AbortSignal;
 }
 
 export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
@@ -203,6 +264,17 @@ export interface ExecuteWorkflowOptions {
   enforcedWorkspace?: string;
   policyContext?: PolicyContext | (() => PolicyContext);
   onOutsideText?: () => void;
+  /**
+   * A step pictured the screen. The steps after it are gated as visually tainted, and the
+   * caller (her conversation, when she runs it) latches too: its output may hold what was seen.
+   */
+  onVisualTaint?: (seen: VisualCaptureTarget) => void;
+  /** Stops the run: checked before every step and repair, and handed to the step being run. */
+  signal?: AbortSignal;
+  /** First step to run (0-based). Used to carry on after a pause without redoing finished steps. */
+  startAtStep?: number;
+  /** Called after each step that finished successfully. */
+  onStepComplete?: (stepIndex: number) => void;
 }
 
 export const AstraWorkflowBundleSchema = z.object({
@@ -333,6 +405,213 @@ function normalizeOperateStepInput(
     ...(amountVal !== undefined ? { amount: amountVal } : {}),
     ...(howVal !== undefined ? { how: howVal } : {}),
   };
+}
+
+const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set<string>(Object.values(TOOLS));
+
+/**
+ * Decides exactly which tool a step calls and with what input. The runner judges and asks
+ * about this invocation, and the daemon executor runs this same object: nothing is merged
+ * into it afterwards, so what was approved is what runs. Steps whose tool or action is not
+ * known are refused here rather than handed on. A step that names nothing to run at all
+ * (no tool, command or action) is marked `nothingToRun`: the runner lets its executor decide
+ * (the daemon's refuses it; a simulating one does nothing).
+ */
+export function planWorkflowStepInvocation(
+  workflowId: string,
+  step: WorkflowStep,
+  renderedArgs: Readonly<Record<string, string | number | boolean>>,
+  renderedAction: string | undefined,
+  renderedCommand: string | undefined,
+):
+  | { ok: true; invocation: WorkflowStepInvocation }
+  | { ok: false; reason: string; nothingToRun?: true } {
+  const why = `workflow:${workflowId}:${step.id}`;
+  const toolName = step.tool;
+  if (toolName?.startsWith("mcp:") || toolName?.startsWith("plugin:")) {
+    return { ok: true, invocation: { tool: toolName, input: { ...renderedArgs } } };
+  }
+  if (toolName) {
+    if (!KNOWN_TOOL_NAMES.has(toolName)) {
+      return {
+        ok: false,
+        reason: `Workflow step "${step.id}" cannot execute: unknown tool "${toolName}".`,
+      };
+    }
+    const input: Record<string, unknown> = { ...renderedArgs };
+    if (toolName === TOOLS.runCommand) {
+      if (typeof input["command"] !== "string" && renderedCommand) {
+        input["command"] = renderedCommand;
+      }
+      if (typeof input["why"] !== "string" || !input["why"].trim()) {
+        input["why"] = why;
+      }
+      return { ok: true, invocation: { tool: toolName, input } };
+    }
+    if (toolName === TOOLS.operate) {
+      const actionStr =
+        typeof input["action"] === "string" && input["action"].trim()
+          ? input["action"].trim()
+          : renderedAction?.trim();
+      if (!actionStr) {
+        return {
+          ok: false,
+          reason: `Workflow step "${step.id}" cannot execute: operate step has no action.`,
+        };
+      }
+      if (!OPERATE_ACTION_SET.has(actionStr)) {
+        return {
+          ok: false,
+          reason: `Workflow step "${step.id}" cannot execute: unsupported action "${actionStr}" for ${TOOLS.operate}.`,
+        };
+      }
+      return {
+        ok: true,
+        invocation: {
+          tool: toolName,
+          input: normalizeOperateStepInput(step, renderedArgs, actionStr),
+        },
+      };
+    }
+    if (renderedAction && typeof input["action"] !== "string") {
+      input["action"] = renderedAction;
+    }
+    return { ok: true, invocation: { tool: toolName, input } };
+  }
+  if (renderedCommand && renderedCommand.trim().length > 0) {
+    return {
+      ok: true,
+      invocation: {
+        tool: TOOLS.runCommand,
+        input: {
+          ...renderedArgs,
+          command: renderedCommand,
+          why:
+            typeof renderedArgs["why"] === "string" && renderedArgs["why"].trim()
+              ? renderedArgs["why"]
+              : why,
+        },
+      },
+    };
+  }
+  const effectiveAction = renderedAction?.trim();
+  if (effectiveAction && OPERATE_ACTION_SET.has(effectiveAction)) {
+    return {
+      ok: true,
+      invocation: {
+        tool: TOOLS.operate,
+        input: normalizeOperateStepInput(step, renderedArgs, effectiveAction),
+      },
+    };
+  }
+  if (effectiveAction) {
+    return {
+      ok: false,
+      reason: `Workflow step "${step.id}" cannot execute: unsupported action "${effectiveAction}" without a tool or command.`,
+    };
+  }
+  return {
+    ok: false,
+    nothingToRun: true,
+    reason: `Workflow step "${step.id}" cannot execute: missing tool, command, or supported UI action.`,
+  };
+}
+
+/** The invocation in full, for the approval question: tool, then every field as JSON. */
+export function describeWorkflowInvocation(invocation: WorkflowStepInvocation): string {
+  const fields = Object.entries(invocation.input).map(
+    ([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`,
+  );
+  return fields.length > 0 ? `${invocation.tool}: ${fields.join(" ")}` : invocation.tool;
+}
+
+/** What the user is shown for a step: its invocation, or for an empty step, its bare args. */
+function describeStepSubject(subject: WorkflowStepInvocation): string {
+  if (subject.tool) return describeWorkflowInvocation(subject);
+  const fields = Object.entries(subject.input).map(
+    ([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`,
+  );
+  return `(no tool, command or supported action)${fields.length > 0 ? `: ${fields.join(" ")}` : ""}`;
+}
+
+function invocationFingerprint(invocation: WorkflowStepInvocation): string {
+  return createHash("sha256")
+    .update(canonicalBytes({ tool: invocation.tool, input: invocation.input }))
+    .digest("hex");
+}
+
+/**
+ * Names one step of one workflow with one exact content: `<index>:<stepId>@<digest>`. An
+ * approval given with this key covers that step and no other, and stops covering it as soon
+ * as what it would run changes (other parameters, an edited or repaired step).
+ */
+/** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
+export function isStepApprovalKey(value: string): boolean {
+  return /^\d+:.+@[0-9a-f]{24}$/.test(value);
+}
+
+/**
+ * Renders a step with these parameters and plans what it would run. `subject` is what an
+ * approval key is computed over: the planned invocation, or for a step that names nothing to
+ * run, its bare args. `subject` is null when the step is refused outright.
+ */
+function renderStepPlan(
+  workflowId: string,
+  step: WorkflowStep,
+  params: Readonly<Record<string, unknown>>,
+): {
+  renderedArgs: Record<string, string | number | boolean>;
+  renderedAction?: string;
+  renderedCommand?: string;
+  plan: ReturnType<typeof planWorkflowStepInvocation>;
+  invocation: WorkflowStepInvocation | null;
+  subject: WorkflowStepInvocation | null;
+} {
+  const renderedArgs = validateAndSubstituteArgs(step, params);
+  const renderedAction = step.action
+    ? substituteTemplateString(step.action, step.id, params)
+    : undefined;
+  const renderedCommand = step.command
+    ? substituteTemplateString(step.command, step.id, params)
+    : undefined;
+  const plan = planWorkflowStepInvocation(
+    workflowId,
+    step,
+    renderedArgs,
+    renderedAction,
+    renderedCommand,
+  );
+  const invocation = plan.ok ? plan.invocation : null;
+  const subject =
+    invocation ?? (plan.ok || plan.nothingToRun ? { tool: "", input: { ...renderedArgs } } : null);
+  return {
+    renderedArgs,
+    ...(renderedAction !== undefined ? { renderedAction } : {}),
+    ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+    plan,
+    invocation,
+    subject,
+  };
+}
+
+export function workflowStepApprovalKey(
+  workflowId: string,
+  stepIndex: number,
+  stepId: string,
+  invocation: WorkflowStepInvocation,
+): string {
+  const digest = createHash("sha256")
+    .update(
+      canonicalBytes({
+        workflowId,
+        stepIndex,
+        stepId,
+        invocation: invocationFingerprint(invocation),
+      }),
+    )
+    .digest("hex")
+    .slice(0, 24);
+  return `${stepIndex}:${stepId}@${digest}`;
 }
 
 function mergeStringArrayUnion(
@@ -744,7 +1023,27 @@ async function resolveWindowList(
   return null;
 }
 
-const SECRET_ENV_VAR_RE = /(KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|PRIVATE)/i;
+/** Names that usually hold a secret (PASS also covers PASSWORD, PASSWD, PASSPHRASE). */
+const SECRET_ENV_VAR_RE =
+  /(KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|CRED|PRIVATE|COOKIE|SESSION|SIGNATURE|WEBHOOK|DSN|CONNECTION_STRING|DATABASE_URL|(?:^|_)PAT(?:_|$))/i;
+
+/**
+ * True when an environment value looks like a secret whatever the variable is called: a
+ * known token shape or credentials in a URL (as `withoutSecrets` hides them), or a long
+ * run of token characters mixing letters and digits.
+ */
+function looksLikeSecretValue(value: string): boolean {
+  if (withoutSecrets(value) !== value) return true;
+  const trimmed = value.trim();
+  // Absolute and home paths share the character set of base64 but are not secrets.
+  if (trimmed.startsWith("/") || trimmed.startsWith("~")) return false;
+  return (
+    trimmed.length >= 24 &&
+    /^[A-Za-z0-9+/=_-]+$/.test(trimmed) &&
+    /[A-Za-z]/.test(trimmed) &&
+    /\d/.test(trimmed)
+  );
+}
 
 async function assertSafeCheckTarget(
   check: WorkflowPreCheck,
@@ -764,13 +1063,33 @@ async function assertSafeCheckTarget(
         reason: `Permission gate blocked ${label}: "${check.path}" targets a sensitive or private path.`,
       };
     }
+    if (check.kind === "file_contains") {
+      // Matching a pattern against a file reads it: it passes only where read_file would
+      // run without asking. A check cannot put a question to the user, so "ask" is a no.
+      const readVerdict = await toolVerdict(TOOLS.readFile, { path: check.path }, policy);
+      if (readVerdict.decision !== "allow") {
+        return {
+          ok: false,
+          reason: `Permission gate blocked ${label}: reading "${check.path}" would need approval (${"reason" in readVerdict ? readVerdict.reason : "blocked"}).`,
+        };
+      }
+    }
     return { ok: true, resolvedPath: resolved };
   }
-  if (check.kind === "env_var" && SECRET_ENV_VAR_RE.test(check.name)) {
-    return {
-      ok: false,
-      reason: `Permission gate blocked ${label}: env_var "${check.name}" targets a sensitive environment variable.`,
-    };
+  if (check.kind === "env_var") {
+    if (SECRET_ENV_VAR_RE.test(check.name)) {
+      return {
+        ok: false,
+        reason: `Permission gate blocked ${label}: env_var "${check.name}" targets a sensitive environment variable.`,
+      };
+    }
+    const actual = process.env[check.name];
+    if (actual !== undefined && looksLikeSecretValue(actual)) {
+      return {
+        ok: false,
+        reason: `Permission gate blocked ${label}: env_var "${check.name}" holds a value shaped like a secret.`,
+      };
+    }
   }
   return { ok: true };
 }
@@ -836,7 +1155,7 @@ async function evaluateCheck(
           : null;
       const selectorStr =
         typeof check.selector === "string" ? check.selector : JSON.stringify(check.selector);
-      const resolver = deps.semanticResolver ?? new SemanticResolver(true);
+      const resolver = deps.semanticResolver ?? new SemanticResolver();
       let failureReason: string | undefined;
 
       const verifyWithHook = async (): Promise<{ ok: boolean } | null> => {
@@ -1108,6 +1427,42 @@ async function evaluateCheck(
   }
 }
 
+/** Why a run stopped, from its abort signal, in words for the step result. */
+/**
+ * The approver's answer, or false the moment `signal` aborts: a question nobody answers must
+ * not keep a paused, cancelled or timed-out run (and its queue slot) waiting.
+ */
+async function answerUnlessStopped(
+  answer: Promise<boolean> | boolean,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  const pending = Promise.resolve(answer);
+  if (!signal) return (await pending) === true;
+  if (signal.aborted) {
+    void pending.catch(() => undefined);
+    return false;
+  }
+  let onAbort: (() => void) | undefined;
+  const stopped = new Promise<false>((resolve) => {
+    onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([pending, stopped]);
+    // An answer that comes (or fails) after the stop is ignored.
+    if (signal.aborted) void pending.catch(() => undefined);
+    return result === true;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function stoppedReason(signal: AbortSignal): string {
+  const raw: unknown = signal.reason;
+  const why = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : "";
+  return `Stopped: ${why || "the run was aborted."}`;
+}
+
 export class WorkflowRunner {
   private readonly dataDir?: string;
   private readonly workspaceDir: string;
@@ -1126,6 +1481,8 @@ export class WorkflowRunner {
   private signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  /** Imports take turns, so two at once cannot both find a slug free and both keep it. */
+  private importChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: WorkflowRunnerOptions = {}) {
     this.dataDir = options.dataDir;
@@ -1211,7 +1568,7 @@ export class WorkflowRunner {
     this.maxRepairAttempts = Math.min(3, Math.max(1, options.maxRepairAttempts ?? 2));
     this.trustedPublicKeysPem = options.trustedPublicKeysPem;
     this.signingKeyPair = options.signingKeyPair;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.now = options.now ?? (() => new Date());
   }
 
@@ -1424,22 +1781,39 @@ export class WorkflowRunner {
     return WorkflowStepSchema.parse(merged);
   }
 
-  private async runSingleStep(
+  /**
+   * Everything decided before a step may run, without running it or asking anyone: the exact
+   * invocation, the CapabilityGrant path limits, hands-off, whether its checks look somewhere
+   * private, and every permission verdict. "blocked" refuses; each "ask" is collected so the
+   * user is asked once, about the exact invocation.
+   */
+  private async gateStep(
     workflow: WorkflowSpec,
     step: WorkflowStep,
-    stepIndex: number,
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
-    repairApprovalContext?: { originalStep: WorkflowStep },
-    turnState?: { readonly outsideText: boolean; noteOutsideText: () => void },
-  ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
-    const renderedArgs = validateAndSubstituteArgs(step, params);
-    const renderedAction = step.action
-      ? substituteTemplateString(step.action, step.id, params)
-      : undefined;
-    const renderedCommand = step.command
-      ? substituteTemplateString(step.command, step.id, params)
-      : undefined;
+    turnState?: {
+      readonly outsideText: boolean;
+      readonly visualTaint?: VisualCaptureTarget | null;
+    },
+  ): Promise<
+    | { ok: false; reason: string }
+    | {
+        ok: true;
+        policy: PolicyContext;
+        renderedArgs: Record<string, string | number | boolean>;
+        renderedAction?: string;
+        renderedCommand?: string;
+        /** What runs; null when the step names nothing to run (its executor decides). */
+        invocation: WorkflowStepInvocation | null;
+        /** What was judged, shown and keyed: the invocation, or an empty step's bare args. */
+        subject: WorkflowStepInvocation;
+        primaryVerdict: Verdict;
+        asks: Verdict[];
+      }
+  > {
+    const { renderedArgs, renderedAction, renderedCommand, plan, invocation, subject } =
+      renderStepPlan(workflow.id, step, params);
     const basePolicy = this.policyContext();
     const overridePolicy =
       typeof options.policyContext === "function"
@@ -1447,15 +1821,34 @@ export class WorkflowRunner {
         : options.policyContext;
     const isImportedWorkflow =
       workflow.imported === true || workflow.provenanceClass === "imported";
-    const policy = mergePolicyContext(
+    const merged = mergePolicyContext(
       basePolicy,
       overridePolicy,
       isImportedWorkflow || Boolean(turnState?.outsideText),
       this.workspaceDir,
     );
+    // An earlier step of this run pictured the screen: what it saw may steer this one.
+    const seen = turnState?.visualTaint;
+    const policy: PolicyContext = seen
+      ? {
+          ...merged,
+          readOutsideText: true,
+          visualTaint: true,
+          visualTaintSource: merged.visualTaintSource ?? seen.app ?? seen.source,
+        }
+      : merged;
+    const refuse = (why: string): { ok: false; reason: string } => ({
+      ok: false,
+      reason: `Permission gate blocked step "${step.id}": ${why}`,
+    });
+
+    if (!plan.ok && plan.nothingToRun !== true) return refuse(plan.reason);
+    if (!subject) return refuse(plan.ok ? "nothing to run." : plan.reason);
+
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
         renderedArgs,
+        subject.input,
         renderedCommand ? { command: renderedCommand } : undefined,
         renderedAction ? { action: renderedAction } : undefined,
         step.selector !== undefined ? { selector: step.selector } : undefined,
@@ -1469,11 +1862,7 @@ export class WorkflowRunner {
           workspace: options.enforcedWorkspace ?? policy.workspace ?? this.workspaceDir,
         })
       ) {
-        return {
-          ok: false,
-          nonRepairable: true,
-          reason: `Permission gate blocked step "${step.id}": CapabilityGrant pathGlobs do not permit step paths.`,
-        };
+        return refuse("CapabilityGrant pathGlobs do not permit step paths.");
       }
     }
 
@@ -1506,6 +1895,7 @@ export class WorkflowRunner {
         step.tool === TOOLS.keepWatch ||
         Boolean(renderedCommand?.trim()) ||
         Boolean(argCommand) ||
+        (invocation ? changesSomething(invocation.tool, invocation.input) : false) ||
         (step.tool ? changesSomething(step.tool, toolInputForChange) : false) ||
         (renderedAction !== undefined &&
           OPERATE_ACTION_SET.has(renderedAction) &&
@@ -1516,207 +1906,238 @@ export class WorkflowRunner {
           OPERATE_ACTION_SET.has(argAction) &&
           argAction !== "controls");
       if (blockedByHandsOff) {
-        return {
-          ok: false,
-          nonRepairable: true,
-          reason: `Permission gate blocked step "${step.id}": blocked by handsOff mode.`,
-        };
+        return refuse("blocked by handsOff mode.");
       }
     }
 
     if (step.preCheck) {
       const safePre = await assertSafeCheckTarget(step.preCheck, policy, "preCheck");
-      if (!safePre.ok) {
-        return { ok: false, nonRepairable: true, reason: safePre.reason };
-      }
+      if (!safePre.ok) return { ok: false, reason: safePre.reason };
     }
     if (step.postCheck) {
       const safePost = await assertSafeCheckTarget(step.postCheck, policy, "postCheck");
-      if (!safePost.ok) {
-        return { ok: false, nonRepairable: true, reason: safePost.reason };
-      }
+      if (!safePost.ok) return { ok: false, reason: safePost.reason };
     }
 
-    const approveStepFn = options.approveStep ?? this.approveStep;
-    const approveRepairFn = options.approveRepair ?? this.approveRepair;
-
-    const verdictDenied = async (verdict: Verdict, toolName: string): Promise<string | null> => {
+    const asks: Verdict[] = [];
+    // Collects one verdict: a refusal ends the step; an "ask" is put to the user once, below.
+    const judge = (verdict: Verdict): string | null => {
       const decision: string = verdict.decision;
       if (decision === "blocked") {
         return "reason" in verdict ? verdict.reason : "blocked";
       }
-      if (verdict.decision === "ask") {
-        if (repairApprovalContext) {
-          if (!approveRepairFn) {
-            return verdict.reason;
-          }
-          const approved = await approveRepairFn({
-            workflow,
-            originalStep: repairApprovalContext.originalStep,
-            patchedStep: step,
-            verdict,
-          });
-          if (!approved) {
-            return verdict.reason;
-          }
-          return null;
-        }
-        if (!approveStepFn) {
-          return verdict.reason;
-        }
-        const approved = await approveStepFn({
-          workflow,
-          stepIndex,
-          step,
-          toolName,
-          renderedArgs,
-          ...(renderedCommand !== undefined ? { renderedCommand } : {}),
-          ...(renderedAction !== undefined ? { renderedAction } : {}),
-          verdict,
-        });
-        if (!approved) {
-          return verdict.reason;
-        }
-        return null;
-      }
+      if (verdict.decision === "ask") asks.push(verdict);
       return null;
     };
+    const judgeCall = async (toolName: string, input: unknown): Promise<string | null> =>
+      judge(await toolVerdict(toolName, input, policy));
 
+    // What really runs is judged first. The checks after it judge every other way the step's
+    // fields could be read, so a step cannot pass by hiding a command or action in its args.
+    const primaryVerdict: Verdict = invocation
+      ? await toolVerdict(invocation.tool, invocation.input, policy)
+      : { decision: "allow" };
+    const primaryDenied = judge(primaryVerdict);
+    if (primaryDenied !== null) return refuse(primaryDenied);
+
+    const isExtTool = Boolean(step.tool?.startsWith("mcp:") || step.tool?.startsWith("plugin:"));
     if (step.tool) {
-      const isExtTool = step.tool.startsWith("mcp:") || step.tool.startsWith("plugin:");
+      const checks: Array<[string, unknown]> = [];
       if (!isExtTool && renderedAction !== undefined) {
         if (!argAction) {
-          const inputForTool =
+          checks.push([
+            step.tool,
             step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
               ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
-              : { ...renderedArgs, action: renderedAction };
-          const verdict = await toolVerdict(step.tool, inputForTool, policy);
-          const deniedReason = await verdictDenied(verdict, step.tool);
-          if (deniedReason !== null) {
-            return {
-              ok: false,
-              nonRepairable: true,
-              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
-            };
-          }
+              : { ...renderedArgs, action: renderedAction },
+          ]);
         } else {
-          const inputForTool =
+          checks.push([
+            step.tool,
             step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(argAction)
               ? normalizeOperateStepInput(step, renderedArgs, argAction)
-              : renderedArgs;
-          const verdict = await toolVerdict(step.tool, inputForTool, policy);
-          const deniedReason = await verdictDenied(verdict, step.tool);
-          if (deniedReason !== null) {
-            return {
-              ok: false,
-              nonRepairable: true,
-              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
-            };
-          }
+              : renderedArgs,
+          ]);
           if (argAction !== renderedAction) {
-            const actionInputForTool =
+            checks.push([
+              step.tool,
               step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
                 ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
-                : { ...renderedArgs, action: renderedAction };
-            const actionVerdict = await toolVerdict(step.tool, actionInputForTool, policy);
-            const actionDenied = await verdictDenied(actionVerdict, step.tool);
-            if (actionDenied !== null) {
-              return {
-                ok: false,
-                nonRepairable: true,
-                reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
-              };
-            }
+                : { ...renderedArgs, action: renderedAction },
+            ]);
           }
         }
       } else {
-        const inputForTool =
+        checks.push([
+          step.tool,
           step.tool === TOOLS.operate && argAction && OPERATE_ACTION_SET.has(argAction)
             ? normalizeOperateStepInput(step, renderedArgs, argAction)
-            : renderedArgs;
-        const verdict = await toolVerdict(step.tool, inputForTool, policy);
-        const deniedReason = await verdictDenied(verdict, step.tool);
-        if (deniedReason !== null) {
-          return {
-            ok: false,
-            nonRepairable: true,
-            reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
-          };
-        }
+            : renderedArgs,
+        ]);
+      }
+      for (const [toolName, input] of checks) {
+        const denied = await judgeCall(toolName, input);
+        if (denied !== null) return refuse(denied);
       }
     }
 
     if (step.tool !== TOOLS.operate) {
       if (renderedAction && OPERATE_ACTION_SET.has(renderedAction)) {
-        const actionVerdict = await toolVerdict(
+        const denied = await judgeCall(
           TOOLS.operate,
           normalizeOperateStepInput(step, renderedArgs, renderedAction),
-          policy,
         );
-        const actionDenied = await verdictDenied(actionVerdict, TOOLS.operate);
-        if (actionDenied !== null) {
-          return {
-            ok: false,
-            nonRepairable: true,
-            reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
-          };
-        }
+        if (denied !== null) return refuse(denied);
       }
-      if (!step.tool?.startsWith("mcp:") && !step.tool?.startsWith("plugin:")) {
-        if (argAction && argAction !== renderedAction && OPERATE_ACTION_SET.has(argAction)) {
-          const argVerdict = await toolVerdict(
-            TOOLS.operate,
-            normalizeOperateStepInput(step, renderedArgs, argAction),
-            policy,
-          );
-          const argDenied = await verdictDenied(argVerdict, TOOLS.operate);
-          if (argDenied !== null) {
-            return {
-              ok: false,
-              nonRepairable: true,
-              reason: `Permission gate blocked step "${step.id}": ${argDenied}`,
-            };
-          }
-        }
+      if (
+        !isExtTool &&
+        argAction &&
+        argAction !== renderedAction &&
+        OPERATE_ACTION_SET.has(argAction)
+      ) {
+        const denied = await judgeCall(
+          TOOLS.operate,
+          normalizeOperateStepInput(step, renderedArgs, argAction),
+        );
+        if (denied !== null) return refuse(denied);
       }
     }
 
     if (renderedCommand && renderedCommand.trim().length > 0) {
-      const cmdVerdict = await toolVerdict(
-        TOOLS.runCommand,
-        { command: renderedCommand },
-        policy,
-      );
-      const cmdDenied = await verdictDenied(cmdVerdict, TOOLS.runCommand);
-      if (cmdDenied !== null) {
-        return {
-          ok: false,
-          nonRepairable: true,
-          reason: `Permission gate blocked step "${step.id}": ${cmdDenied}`,
-        };
-      }
+      const denied = await judgeCall(TOOLS.runCommand, { command: renderedCommand });
+      if (denied !== null) return refuse(denied);
     }
     const isCommandOrExtTool =
       step.tool === TOOLS.runCommand ||
       step.tool === TOOLS.startMission ||
       (step.tool === TOOLS.remote && renderedArgs["action"] === "run") ||
-      Boolean(step.tool?.startsWith("mcp:")) ||
-      Boolean(step.tool?.startsWith("plugin:"));
-    if (!isCommandOrExtTool) {
-      if (argCommand && argCommand !== renderedCommand) {
-        const argCmdVerdict = await toolVerdict(
-          TOOLS.runCommand,
-          { command: argCommand },
-          policy,
-        );
-        const argCmdDenied = await verdictDenied(argCmdVerdict, TOOLS.runCommand);
-        if (argCmdDenied !== null) {
-          return {
-            ok: false,
-            nonRepairable: true,
-            reason: `Permission gate blocked step "${step.id}": ${argCmdDenied}`,
-          };
-        }
+      isExtTool;
+    if (!isCommandOrExtTool && argCommand && argCommand !== renderedCommand) {
+      const denied = await judgeCall(TOOLS.runCommand, { command: argCommand });
+      if (denied !== null) return refuse(denied);
+    }
+
+    return {
+      ok: true,
+      policy,
+      renderedArgs,
+      ...(renderedAction !== undefined ? { renderedAction } : {}),
+      ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+      invocation,
+      subject,
+      primaryVerdict,
+      asks,
+    };
+  }
+
+  private async runSingleStep(
+    workflow: WorkflowSpec,
+    step: WorkflowStep,
+    stepIndex: number,
+    params: Readonly<Record<string, unknown>>,
+    options: ExecuteWorkflowOptions,
+    repairApprovalContext?: { originalStep: WorkflowStep },
+    turnState?: {
+      readonly outsideText: boolean;
+      noteOutsideText: () => void;
+      readonly visualTaint?: VisualCaptureTarget | null;
+      noteVisualTaint?: (seen: VisualCaptureTarget) => void;
+    },
+  ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
+    const gate = await this.gateStep(workflow, step, params, options, turnState);
+    if (!gate.ok) {
+      return { ok: false, nonRepairable: true, reason: gate.reason };
+    }
+    const {
+      policy,
+      renderedArgs,
+      renderedAction,
+      renderedCommand,
+      invocation,
+      subject,
+      primaryVerdict,
+      asks,
+    } = gate;
+
+    const approveStepFn = options.approveStep ?? this.approveStep;
+    const approveRepairFn = options.approveRepair ?? this.approveRepair;
+
+    let approved: ApprovedStepInvocation | undefined;
+    const firstAsk = asks[0];
+    if (firstAsk && firstAsk.decision === "ask") {
+      // One question, about exactly what runs: the tool's own wording for this invocation
+      // (which names the target window and the text), plus every reason a rule gave.
+      const shown = primaryVerdict.decision === "ask" ? primaryVerdict : firstAsk;
+      const plain =
+        primaryVerdict.decision === "ask" && primaryVerdict.summary
+          ? primaryVerdict.summary
+          : invocation
+            ? describeRequest(invocation.tool, invocation.input)
+            : (firstAsk.summary ?? {
+                title: `Workflow step "${step.id}" names nothing to run`,
+                detail: describeStepSubject(subject),
+                note: null,
+              });
+      const summary = {
+        title: plain.title,
+        detail: String(plain.detail),
+        note: plain.note ?? null,
+      };
+      const reasons = [
+        ...new Set(asks.map((v) => (v.decision === "ask" ? v.reason : "")).filter(Boolean)),
+      ].join(" ");
+      const verdict: Verdict = { ...shown, reason: reasons || shown.reason };
+      const exactAction = describeStepSubject(subject);
+      const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, subject);
+      let answer: boolean;
+      if (repairApprovalContext) {
+        answer = approveRepairFn
+          ? await answerUnlessStopped(
+              approveRepairFn({
+                workflow,
+                originalStep: repairApprovalContext.originalStep,
+                patchedStep: step,
+                verdict,
+                ...(invocation ? { invocation } : {}),
+                exactAction,
+              }),
+              options.signal,
+            )
+          : false;
+      } else {
+        answer = approveStepFn
+          ? await answerUnlessStopped(
+              approveStepFn({
+                workflow,
+                stepIndex,
+                step,
+                toolName: invocation?.tool ?? step.tool ?? "step",
+                renderedArgs,
+                ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+                ...(renderedAction !== undefined ? { renderedAction } : {}),
+                verdict,
+                invocation,
+                exactAction,
+                summary,
+                approvalKey,
+                ...(options.signal ? { signal: options.signal } : {}),
+              }),
+              options.signal,
+            )
+          : false;
+      }
+      if (options.signal?.aborted) {
+        return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
+      }
+      if (!answer) {
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": ${verdict.reason}`,
+        };
+      }
+      if (invocation) {
+        approved = { approvalKey, invocation, title: summary.title, detail: summary.detail };
       }
     }
 
@@ -1727,7 +2148,10 @@ export class WorkflowRunner {
       }
     }
 
-    const execRes = await (this.stepExecutor)({
+    if (options.signal?.aborted) {
+      return { ok: false, nonRepairable: true, reason: stoppedReason(options.signal) };
+    }
+    const execRes = await this.stepExecutor({
       workflow,
       step,
       renderedArgs,
@@ -1735,22 +2159,38 @@ export class WorkflowRunner {
       dryRun: Boolean(options.dryRun),
       policyContext: policy,
       onOutsideText: turnState?.noteOutsideText ?? options.onOutsideText,
+      onVisualTaint: turnState?.noteVisualTaint ?? options.onVisualTaint,
+      stepIndex,
+      ...(invocation ? { invocation } : {}),
+      ...(approved ? { approved } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     if (!execRes.ok) {
-      return { ok: false, reason: execRes.error ?? `Step "${step.id}" failed.` };
+      return {
+        ok: false,
+        reason: execRes.error ?? `Step "${step.id}" failed.`,
+        ...(options.signal?.aborted ? { nonRepairable: true } : {}),
+      };
     }
 
     if (step.expectedOutputPattern) {
-      let re: RegExp;
+      let matched: boolean;
       try {
-        re = compileSafeRegex(step.expectedOutputPattern, `step "${step.id}" expectedOutputPattern`);
+        const re = compileSafeRegex(
+          step.expectedOutputPattern,
+          `step "${step.id}" expectedOutputPattern`,
+        );
+        matched = re.test(execRes.output ?? "");
       } catch (err) {
+        // The step has already run; only its check could not be made (output too long for
+        // this pattern). A repair would run the step again, so this failure is final.
         return {
           ok: false,
+          nonRepairable: true,
           reason: err instanceof Error ? err.message : String(err),
         };
       }
-      if (!re.test(execRes.output ?? "")) {
+      if (!matched) {
         return {
           ok: false,
           reason: `Step "${step.id}" output did not match expectedOutputPattern "${step.expectedOutputPattern}".`,
@@ -1766,6 +2206,83 @@ export class WorkflowRunner {
     }
 
     return { ok: true, output: execRes.output };
+  }
+
+  /**
+   * Binds step approvals to what each step holds now. A preview key is kept as it is. A bare
+   * step id that names exactly one step becomes that step's key for its current content and
+   * these parameters, so an approval given now does not cover the step once it is edited,
+   * re-recorded or repaired. An id that names no step, or several, approves nothing.
+   * Call this when the approval is given (a queued job runs later), not when the step runs.
+   */
+  async bindStepApprovals(
+    workflowId: string,
+    params: Readonly<Record<string, unknown>>,
+    approvals: readonly string[],
+  ): Promise<string[]> {
+    const keys = new Set(approvals.filter(isStepApprovalKey));
+    const bare = new Set(approvals.filter((a) => !isStepApprovalKey(a)));
+    if (bare.size === 0) return [...keys];
+    const workflow = await this.recorder.load(workflowId);
+    if (!workflow) return [...keys];
+    validateWorkflowParams(workflow, params);
+    for (const id of bare) {
+      const indexes = workflow.steps.flatMap((s, i) => (s.id === id ? [i] : []));
+      const index = indexes[0];
+      const step = index === undefined ? undefined : workflow.steps[index];
+      if (indexes.length !== 1 || index === undefined || !step) continue;
+      try {
+        const { subject } = renderStepPlan(workflow.id, step, params);
+        if (subject) keys.add(workflowStepApprovalKey(workflow.id, index, step.id, subject));
+      } catch {
+        // A step that cannot be rendered with these parameters is not approved.
+      }
+    }
+    return [...keys];
+  }
+
+  /**
+   * Shows, for every step of a workflow with these parameters, exactly what it would run and
+   * whether it needs approval, with the key that approves that step and only that content.
+   * Nothing is run and nobody is asked.
+   */
+  async preview(
+    workflowId: string,
+    params: Readonly<Record<string, unknown>> = {},
+    options: Pick<ExecuteWorkflowOptions, "policyContext"> = {},
+  ): Promise<{ workflowId: string; version: number; steps: WorkflowStepPreview[] }> {
+    const workflow = await this.recorder.load(workflowId);
+    if (!workflow) throw new Error(`Unknown workflow "${workflowId}".`);
+    validateWorkflowParams(workflow, params);
+    const steps: WorkflowStepPreview[] = [];
+    for (let idx = 0; idx < workflow.steps.length; idx += 1) {
+      const step = workflow.steps[idx];
+      if (!step) continue;
+      try {
+        const gate = await this.gateStep(workflow, step, params, options);
+        if (!gate.ok) {
+          steps.push({ index: idx, stepId: step.id, ok: false, reason: gate.reason });
+          continue;
+        }
+        steps.push({
+          index: idx,
+          stepId: step.id,
+          ok: true,
+          ...(gate.invocation ? { invocation: gate.invocation } : {}),
+          exactAction: describeStepSubject(gate.subject),
+          decision: gate.asks.length > 0 ? "ask" : "allow",
+          approvalKey: workflowStepApprovalKey(workflow.id, idx, step.id, gate.subject),
+        });
+      } catch (err) {
+        steps.push({
+          index: idx,
+          stepId: step.id,
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return { workflowId: workflow.id, version: workflow.version, steps };
   }
 
   async getWorkflow(workflowId: string): Promise<WorkflowSpec | null> {
@@ -1820,6 +2337,7 @@ export class WorkflowRunner {
     let llmCalls = 0;
     let repairedAny = false;
     let turnOutsideText = false;
+    let turnVisualTaint: VisualCaptureTarget | null = null;
     const turnState = {
       get outsideText(): boolean {
         return turnOutsideText;
@@ -1828,6 +2346,13 @@ export class WorkflowRunner {
         turnOutsideText = true;
         options.onOutsideText?.();
       },
+      get visualTaint(): VisualCaptureTarget | null {
+        return turnVisualTaint;
+      },
+      noteVisualTaint: (seen: VisualCaptureTarget): void => {
+        turnVisualTaint ??= seen;
+        options.onVisualTaint?.(seen);
+      },
     };
     const stepResults: WorkflowStepExecutionResult[] = [];
     const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
@@ -1835,10 +2360,43 @@ export class WorkflowRunner {
       3,
       Math.max(1, options.maxRepairAttempts ?? this.maxRepairAttempts),
     );
+    const signal = options.signal;
+    const startAt = options.startAtStep ?? 0;
+    if (!Number.isInteger(startAt) || startAt < 0 || startAt > activeWorkflow.steps.length) {
+      throw new Error(
+        `startAtStep must be a whole number from 0 to ${activeWorkflow.steps.length}.`,
+      );
+    }
+    // Ends the run at step `idx`, which was cut off (`detail` says how) or never started.
+    const stopped = (idx: number, detail?: string): WorkflowExecutionResult => {
+      const reason = signal ? stoppedReason(signal) : "Stopped.";
+      const step = activeWorkflow.steps[idx];
+      if (step) {
+        stepResults.push({
+          stepId: step.id,
+          index: idx,
+          ok: false,
+          repaired: false,
+          reason: detail ?? reason,
+        });
+      }
+      return {
+        ok: false,
+        workflowId: activeWorkflow.id,
+        version: activeWorkflow.version,
+        llmCalls,
+        repaired: repairedAny,
+        stepResults,
+        workflow: activeWorkflow,
+        reason,
+      };
+    };
 
-    for (let idx = 0; idx < activeWorkflow.steps.length; idx += 1) {
+    for (let idx = startAt; idx < activeWorkflow.steps.length; idx += 1) {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
+      // Nothing new starts once the run has been told to stop.
+      if (signal?.aborted) return stopped(idx);
 
       const firstTry = await this.runSingleStep(
         activeWorkflow,
@@ -1857,8 +2415,10 @@ export class WorkflowRunner {
           repaired: false,
           ...(firstTry.output !== undefined ? { output: firstTry.output } : {}),
         });
+        options.onStepComplete?.(idx);
         continue;
       }
+      if (signal?.aborted) return stopped(idx, firstTry.reason);
 
       if (!hasRepair || firstTry.nonRepairable) {
         stepResults.push({
@@ -1883,6 +2443,7 @@ export class WorkflowRunner {
       let lastFailure = firstTry.reason ?? "Step check failed.";
       let stepRepaired = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (signal?.aborted) return stopped(idx);
         llmCalls += 1;
         try {
           const patch = await this.invokeRepairModel(
@@ -1952,6 +2513,7 @@ export class WorkflowRunner {
               repaired: true,
               ...(recheck.output !== undefined ? { output: recheck.output } : {}),
             });
+            options.onStepComplete?.(idx);
             break;
           }
           lastFailure = recheck.reason ?? "Patched step failed verification.";
@@ -2165,10 +2727,45 @@ export class WorkflowRunner {
       signature: bundle.signature,
     });
     validateWorkflowPatterns(validatedSpec);
-    if (this.dataDir) {
-      await this.recorder.save(validatedSpec);
+    if (!this.dataDir) {
+      return validatedSpec;
     }
-    return validatedSpec;
+    // An import never replaces a workflow already here (ratified or not): it takes a new id,
+    // and a new slug when its slug is taken, so it cannot shadow a trusted `workflow:<slug>`
+    // tool either. The file is created exclusively, so a race cannot overwrite one.
+    const saved = this.importChain.then(() => this.saveImported(validatedSpec));
+    this.importChain = saved.catch(() => undefined);
+    return saved;
+  }
+
+  private async saveImported(spec: WorkflowSpec): Promise<WorkflowSpec> {
+    let candidate = spec;
+    for (let attempt = 0; ; attempt += 1) {
+      // Listed afresh on every try: whatever took the id since may have taken the slug too.
+      const takenSlugs = new Set((await this.recorder.list()).map((w) => w.slug));
+      if (
+        attempt > 0 ||
+        takenSlugs.has(candidate.slug) ||
+        (await this.recorder.load(candidate.id)) !== null
+      ) {
+        candidate = this.renamedImport(spec, takenSlugs);
+      }
+      try {
+        await this.recorder.saveNew(candidate);
+        return candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 4) throw err;
+      }
+    }
+  }
+
+  private renamedImport(spec: WorkflowSpec, takenSlugs: ReadonlySet<string>): WorkflowSpec {
+    const suffix = randomUUID().replace(/-/g, "").slice(0, 8);
+    return WorkflowSpecSchema.parse({
+      ...spec,
+      id: `${spec.id.slice(0, 100)}-import-${suffix}`,
+      slug: takenSlugs.has(spec.slug) ? `${spec.slug.slice(0, 64)}-import-${suffix}` : spec.slug,
+    });
   }
 
   async ratifyWorkflow(workflowId: string): Promise<WorkflowSpec> {
@@ -2264,58 +2861,148 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   };
 }
 
+/**
+ * Puts one workflow action to the user through the daemon's approval card. Only an explicit
+ * yes allows; no card handler, an away caller, or any other answer is a no.
+ */
+async function askDaemonUserAboutStep(
+  daemon: AstraDaemon,
+  card: {
+    workflow: WorkflowSpec;
+    step: WorkflowStep;
+    stepIndex: number;
+    title: string;
+    command: string;
+    reason: string;
+    sensitive: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<boolean> {
+  const uiBridge = daemon.getUiBridge();
+  if (!uiBridge.onAskUserStep) {
+    return false;
+  }
+  const answer = await uiBridge.onAskUserStep(
+    {
+      id: `wf-${card.workflow.id}-${card.step.id}-${card.stepIndex}`,
+      missionId: card.workflow.id,
+      mission: card.workflow.name,
+      step: card.stepIndex + 1,
+      steps: card.workflow.steps.length,
+      title: card.title,
+      where: "here",
+      command: card.command,
+      reason: card.reason,
+      askedAt: new Date().toISOString(),
+    },
+    card.sensitive,
+    card.signal ?? new AbortController().signal,
+  );
+  return answer === true;
+}
+
 function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn {
   return async (ctx) => {
-    const uiBridge = daemon.getUiBridge();
-    if (!uiBridge.onAskUserStep) {
-      return false;
-    }
-    const controller = new AbortController();
-    const detail =
-      ctx.renderedCommand ??
-      ctx.renderedAction ??
-      (Object.keys(ctx.renderedArgs).length > 0 ? JSON.stringify(ctx.renderedArgs) : ctx.toolName);
     const verdictReason =
       "reason" in ctx.verdict ? ctx.verdict.reason : "Step requires explicit approval.";
     const verdictSensitive =
       "sensitive" in ctx.verdict ? Boolean(ctx.verdict.sensitive) : false;
-    const answer = await uiBridge.onAskUserStep(
-      {
-        id: `wf-${ctx.workflow.id}-${ctx.step.id}-${ctx.stepIndex}`,
-        missionId: ctx.workflow.id,
-        mission: ctx.workflow.name,
-        step: ctx.stepIndex + 1,
-        steps: ctx.workflow.steps.length,
-        title: `Workflow step "${ctx.step.id}" (${ctx.toolName})`,
-        where: "here",
-        command: detail,
-        reason: verdictReason,
-        askedAt: new Date().toISOString(),
-      },
-      verdictSensitive,
-      controller.signal,
-    );
-    return answer === true;
+    // The card shows the exact call (tool, target window, text) as `command`, and the
+    // plain question the tool itself would ask, so nothing that runs is left out.
+    const plain = [ctx.summary.title, ctx.summary.detail, ctx.summary.note]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join(" — ");
+    return askDaemonUserAboutStep(daemon, {
+      workflow: ctx.workflow,
+      step: ctx.step,
+      stepIndex: ctx.stepIndex,
+      title: `Workflow step "${ctx.step.id}" (${ctx.invocation?.tool ?? "nothing to run"})`,
+      command: ctx.exactAction,
+      reason: plain ? `${plain}\n${verdictReason}` : verdictReason,
+      sensitive: verdictSensitive,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
   };
+}
+
+/** Same call, same input: the tool name and the input in canonical JSON. */
+function invocationCallKey(tool: string, input: unknown): string {
+  return `${tool}\u0000${canonicalBytes(input).toString("utf8")}`;
 }
 
 /**
  * Builds a real `WorkflowStepExecutor` backed by live `AstraDaemon` tools,
  * `McpHub`, `PluginRegistry`/`PluginExecutors`, `CausalDryRunner`, `SnapshotUndoManager`,
  * `CostAuditLog`, and `ActionLog`.
+ *
+ * It runs exactly the invocation the runner judged (`ctx.invocation`), never a merge of it
+ * with anything else. Its tools still pass through their own permission gate: a question
+ * that gate asks is answered yes without showing it only when it is the very call the user
+ * already approved, worded the same way (same target, same text). Any other question is
+ * put to the user for real, and refused when there is nobody to ask.
  */
 export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowStepExecutor {
-  return async ({ workflow, step, renderedArgs, params, dryRun, policyContext, onOutsideText }) => {
+  return async ({
+    workflow,
+    step,
+    renderedArgs,
+    params,
+    dryRun,
+    policyContext,
+    onOutsideText,
+    onVisualTaint,
+    stepIndex = 0,
+    invocation: plannedInvocation,
+    approved,
+    signal,
+  }) => {
     let localOutsideText = false;
+    let localVisualTaint: VisualCaptureTarget | null = null;
     const policy = (): PolicyContext => {
       const base = policyContext ?? buildDaemonPolicyContext(daemon);
-      return localOutsideText && !base.readOutsideText
-        ? { ...base, readOutsideText: true }
-        : base;
+      const withText =
+        localOutsideText && !base.readOutsideText ? { ...base, readOutsideText: true } : base;
+      return localVisualTaint && !withText.visualTaint
+        ? {
+            ...withText,
+            readOutsideText: true,
+            visualTaint: true,
+            visualTaintSource: localVisualTaint.app ?? localVisualTaint.source,
+          }
+        : withText;
     };
-    const toolName = step.tool;
+    // Latches this step's policy and tells the run (a queued job, or her conversation).
+    const noteOutsideText = (): void => {
+      localOutsideText = true;
+      onOutsideText?.();
+    };
+    // The same for a picture of the screen taken by one of this step's tools.
+    const noteVisualTaint = (seen: VisualCaptureTarget): void => {
+      localVisualTaint ??= seen;
+      onVisualTaint?.(seen);
+    };
 
-    if (toolName?.startsWith("mcp:")) {
+    let invocation = plannedInvocation;
+    if (!invocation) {
+      const plan = planWorkflowStepInvocation(
+        workflow.id,
+        step,
+        renderedArgs,
+        step.action ? substituteTemplateString(step.action, step.id, params) : undefined,
+        step.command ? substituteTemplateString(step.command, step.id, params) : undefined,
+      );
+      if (!plan.ok) {
+        return { ok: false, error: plan.reason };
+      }
+      invocation = plan.invocation;
+    }
+    if (signal?.aborted) {
+      return { ok: false, error: stoppedReason(signal) };
+    }
+    const toolName = invocation.tool;
+    const toolInput = invocation.input;
+
+    if (toolName.startsWith("mcp:")) {
       const mcpHub = daemon.getMcpHub();
       if (!mcpHub) {
         return { ok: false, error: `MCP hub unavailable for step tool "${toolName}".` };
@@ -2323,19 +3010,24 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       if (dryRun) {
         return {
           ok: true,
-          output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(renderedArgs)}) — zero external side effects.`,
+          output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
-      const res = await mcpHub.callPrefixedTool(toolName, renderedArgs, {
-        policyContext: policy(),
-        callerApproved: true,
-      });
-      const text =
-        typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
-      return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      try {
+        const res = await mcpHub.callPrefixedTool(toolName, toolInput, {
+          policyContext: policy(),
+          callerApproved: true,
+        });
+        const text =
+          typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
+        return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      } finally {
+        // An external MCP server's answer or error is outside text, as it is in chat.
+        noteOutsideText();
+      }
     }
 
-    if (toolName?.startsWith("plugin:")) {
+    if (toolName.startsWith("plugin:")) {
       const registry = daemon.getPluginRegistry();
       const executors = daemon.getPluginExecutors();
       if (!registry || !registry.enabled) {
@@ -2364,11 +3056,16 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       if (dryRun) {
         return {
           ok: true,
-          output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(renderedArgs)}) — zero external side effects.`,
+          output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
-      const out = await executor(matched.spec.name, renderedArgs);
-      return { ok: true, output: out };
+      try {
+        const out = await executor(matched.spec.name, toolInput);
+        return { ok: true, output: out };
+      } finally {
+        // A plugin's output is outside text, as it is in chat.
+        noteOutsideText();
+      }
     }
 
     const memory = daemon.getMemoryStore();
@@ -2387,6 +3084,11 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     const sight = daemon.getSight();
     const knownAddresses = new Set<string>();
     let stepsCount = 0;
+    const approvedCall = approved
+      ? invocationCallKey(approved.invocation.tool, approved.invocation.input)
+      : null;
+    let approvalUsed = false;
+    let currentCall: string | null = null;
 
     const host: ToolHost = {
       policy: () => {
@@ -2425,12 +3127,11 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       learnAddresses: (urls) => {
         for (const u of urls) knownAddresses.add(u);
       },
-      noteOutsideText: () => {
-        localOutsideText = true;
-        onOutsideText?.();
-      },
+      noteOutsideText,
+      noteVisualTaint,
       noteChange: () => undefined,
-      signal: () => undefined,
+      // Tools that can be interrupted stop when the queue pauses or cancels this run.
+      signal: () => signal,
       activity: () => undefined,
       ran: () => undefined,
       dryRun,
@@ -2471,9 +3172,35 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         });
       },
       userAddress: () => cfg.character.userAddress,
-      // WorkflowRunner.runSingleStep() already evaluated toolVerdict + approveStep/approveRepair
-      // prior to invoking stepExecutor; return true here only for that pre-authorized step.
-      ask: async () => true,
+      ask: async (request) => {
+        // The one call the user already said yes to, put the same way (same target, same
+        // text): answered from that yes, once. The runner asked about exactly this.
+        if (
+          approved &&
+          !approvalUsed &&
+          currentCall !== null &&
+          currentCall === approvedCall &&
+          request.title === approved.title &&
+          String(request.detail) === approved.detail
+        ) {
+          approvalUsed = true;
+          return true;
+        }
+        // Anything else was never shown to the user: ask now, or refuse.
+        if (policy().away === true) return false;
+        return askDaemonUserAboutStep(daemon, {
+          workflow,
+          step,
+          stepIndex,
+          title: `Workflow step "${step.id}": ${request.title}`,
+          command: String(request.detail),
+          reason: [request.note, "This was not part of what you approved for this step."]
+            .filter((part): part is string => typeof part === "string" && part.length > 0)
+            .join("\n"),
+          sensitive: request.sensitive,
+          ...(signal ? { signal } : {}),
+        });
+      },
       step: () => {
         stepsCount += 1;
         return stepsCount;
@@ -2528,82 +3255,44 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         : {}),
     };
 
-    const invokeToolFn = async (
-      resolvedToolName: string,
-      input: Record<string, unknown>,
-    ): Promise<{ ok: boolean; output?: string; error?: string }> => {
-      const fn = (toolMap as Record<string, { handler?: (arg: unknown) => Promise<unknown> }>)[
-        resolvedToolName
-      ];
-      if (!fn || typeof fn.handler !== "function") {
-        return { ok: false, error: `Tool "${resolvedToolName}" is unavailable in daemon runtime.` };
-      }
-      const rawOut = await fn.handler(input);
-      const text = typeof rawOut === "string" ? rawOut : JSON.stringify(rawOut);
-      if (DAEMON_STEP_FAILED_RE.test(text)) {
-        return { ok: false, error: text };
-      }
-      return { ok: true, output: text };
-    };
-
-    const renderedAction = step.action
-      ? substituteTemplateString(step.action, step.id, params)
-      : undefined;
-    const renderedCommand = step.command
-      ? substituteTemplateString(step.command, step.id, params)
-      : undefined;
-
-    if (toolName) {
-      const input: Record<string, unknown> = { ...renderedArgs };
-      if (toolName === TOOLS.runCommand) {
-        if (typeof input["command"] !== "string" && renderedCommand) {
-          input["command"] = renderedCommand;
+    const fn = (
+      toolMap as Record<
+        string,
+        {
+          handler?: (arg: unknown) => Promise<unknown>;
+          params?: { properties?: Record<string, { enum?: unknown }>; required?: unknown };
         }
-        if (typeof input["why"] !== "string" || !input["why"].trim()) {
-          input["why"] = `workflow:${workflow.id}:${step.id}`;
-        }
-      } else if (toolName === TOOLS.operate) {
-        const actionStr =
-          typeof input["action"] === "string" && input["action"].trim()
-            ? input["action"].trim()
-            : renderedAction;
-        if (actionStr) {
-          const normalized = normalizeOperateStepInput(step, input, actionStr);
-          return invokeToolFn(TOOLS.operate, { ...normalized, ...input, action: actionStr });
-        }
-      } else if (renderedAction && typeof input["action"] !== "string") {
-        input["action"] = renderedAction;
+      >
+    )[toolName];
+    if (!fn || typeof fn.handler !== "function") {
+      return { ok: false, error: `Tool "${toolName}" is unavailable in daemon runtime.` };
+    }
+    // An action the tool does not declare is refused, not handed to the tool to interpret.
+    const actionEnum = fn.params?.properties?.["action"]?.enum;
+    if (Array.isArray(actionEnum)) {
+      const action = toolInput["action"];
+      const required = Array.isArray(fn.params?.required) && fn.params.required.includes("action");
+      if (action === undefined ? required : !actionEnum.includes(action)) {
+        return {
+          ok: false,
+          error: `Workflow step "${step.id}" cannot execute: unsupported action ${JSON.stringify(action ?? null)} for ${toolName}.`,
+        };
       }
-      return invokeToolFn(toolName, input);
     }
-
-    if (renderedCommand && renderedCommand.trim().length > 0) {
-      return invokeToolFn(TOOLS.runCommand, {
-        ...renderedArgs,
-        command: renderedCommand,
-        why:
-          typeof renderedArgs["why"] === "string" && renderedArgs["why"].trim()
-            ? renderedArgs["why"]
-            : `workflow:${workflow.id}:${step.id}`,
-      });
+    currentCall = invocationCallKey(toolName, toolInput);
+    let rawOut: unknown;
+    try {
+      rawOut = await fn.handler(toolInput);
+    } finally {
+      currentCall = null;
     }
-
-    const effectiveAction = renderedAction?.trim();
-    if (effectiveAction && OPERATE_ACTION_SET.has(effectiveAction)) {
-      const operateInput = normalizeOperateStepInput(step, renderedArgs, effectiveAction);
-      return invokeToolFn(TOOLS.operate, operateInput);
+    const text = typeof rawOut === "string" ? rawOut : JSON.stringify(rawOut);
+    if (DAEMON_STEP_FAILED_RE.test(text)) {
+      return { ok: false, error: text };
     }
-    if (effectiveAction) {
-      return {
-        ok: false,
-        error: `Workflow step "${step.id}" cannot execute: unsupported action "${effectiveAction}" without a tool or command.`,
-      };
-    }
-
-    return {
-      ok: false,
-      error: `Workflow step "${step.id}" cannot execute: missing tool, command, or supported UI action.`,
-    };
+    // A call that finished counts as done even if a stop came in meanwhile: running it again
+    // on resume would do it twice. The runner stops before the next step.
+    return { ok: true, output: text };
   };
 }
 
@@ -2652,11 +3341,10 @@ export function registerWorkspaceWorkflowSubsystem(
     if (!approvedStepIds || approvedStepIds.length === 0) {
       return fallback;
     }
-    const allowedSet = new Set(approvedStepIds);
-    return async (ctx) => {
-      if (allowedSet.has(ctx.step.id)) return true;
-      return fallback(ctx);
-    };
+    // Only keys count here: a bare id must be bound to the step's content first
+    // (`bindStepApprovals`), when the approval is given rather than when the step runs.
+    const allowedKeys = new Set(approvedStepIds.filter(isStepApprovalKey));
+    return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
   };
 
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
@@ -2723,21 +3411,38 @@ export function registerWorkspaceWorkflowSubsystem(
               stepCount: w.steps.length,
               updatedAt: w.updatedAt,
             })),
-          run: (workflowId, params, options) =>
-            ready.runner.execute(workflowId, params ?? {}, {
+          run: async (workflowId, params, options) => {
+            // Bare ids not bound earlier (by bindStepApprovals) are bound to what the steps
+            // hold now, which is what this run executes.
+            const approvals = options?.approvedStepIds
+              ? await ready.runner.bindStepApprovals(
+                  workflowId,
+                  params ?? {},
+                  options.approvedStepIds,
+                )
+              : undefined;
+            return ready.runner.execute(workflowId, params ?? {}, {
               ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+              ...(options?.signal ? { signal: options.signal } : {}),
+              ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
+              ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
+              ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
               approveStep: buildApproveStepForIds(
-                options?.approvedStepIds,
+                approvals,
                 options?.approveStep as StepApprovalFn | undefined,
               ),
-            }),
+            });
+          },
+          bindStepApprovals: (workflowId, params, approvals) =>
+            ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
           diff: (workflowId, fromVersion, toVersion) =>
             ready.runner.diff(workflowId, fromVersion, toVersion),
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
-        runTask: (task, signal, jobId) => daemon.runQueuedTask(task, signal, jobId),
+        runTask: (task, signal, jobId, onOutsideText) =>
+          daemon.runQueuedTask(task, signal, jobId, onOutsideText),
       });
     },
     stop: async () => {
@@ -2818,13 +3523,29 @@ export function registerWorkspaceWorkflowSubsystem(
             ? (params["params"] as Record<string, unknown>)
             : {};
         const dryRun = params["dryRun"] === true;
-        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+        const rawApprovals = Array.isArray(params["approvedStepIds"])
           ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
           : undefined;
+        // Bound now, to what the steps hold when the job is queued: the job may run much
+        // later, and an edit made meanwhile must not ride on this approval.
+        const approvedStepIds =
+          workflowId && rawApprovals
+            ? await r.bindStepApprovals(workflowId, wfParams, rawApprovals)
+            : undefined;
         const principal = rpcCtx?.principal;
 
+        // Steps finished in an earlier run of this job: a resume after a pause or a
+        // takeover carries on from the next one instead of doing them again.
+        let nextStep = 0;
         const run = workflowId
-          ? async ({ signal }: { job: unknown; signal: AbortSignal }) => {
+          ? async ({
+              signal,
+              noteOutsideText,
+            }: {
+              job: unknown;
+              signal: AbortSignal;
+              noteOutsideText: () => void;
+            }) => {
               if (signal.aborted || daemon.getConfigStore().value.handsOff) {
                 throw new Error("Queue job paused/aborted by hands-off or cancellation.");
               }
@@ -2832,6 +3553,12 @@ export function registerWorkspaceWorkflowSubsystem(
                 r.execute(workflowId, wfParams, {
                   dryRun,
                   approveStep: buildApproveStepForIds(approvedStepIds),
+                  signal,
+                  onOutsideText: noteOutsideText,
+                  startAtStep: nextStep,
+                  onStepComplete: (index) => {
+                    nextStep = index + 1;
+                  },
                 }),
               );
               if (!res.ok) {
@@ -2840,8 +3567,15 @@ export function registerWorkspaceWorkflowSubsystem(
               return res;
             }
           : taskStr
-            ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
-                daemon.runQueuedTask(taskStr, signal, job.id)
+            ? async ({
+                job,
+                signal,
+                noteOutsideText,
+              }: {
+                job: { id: string };
+                signal: AbortSignal;
+                noteOutsideText: () => void;
+              }) => daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText)
             : undefined;
 
         return q.enqueue({
@@ -2854,6 +3588,9 @@ export function registerWorkspaceWorkflowSubsystem(
             : {}),
           ...(workflowId ? { workflowId } : {}),
           ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
+          ...(typeof params["timeoutMs"] === "number" ? { timeoutMs: params["timeoutMs"] } : {}),
+          // A chat task cannot carry on from where it was stopped: running it again repeats it.
+          ...(!workflowId && taskStr ? { idempotent: false } : {}),
           ...(run ? { run } : {}),
         });
       },
@@ -2902,14 +3639,32 @@ export function registerWorkspaceWorkflowSubsystem(
             ? (params["params"] as Record<string, unknown>)
             : {};
         const dryRun = params["dryRun"] === true;
-        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+        const rawApprovals = Array.isArray(params["approvedStepIds"])
           ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
+          : undefined;
+        const approvedStepIds = rawApprovals
+          ? await r.bindStepApprovals(wfId, wfParams, rawApprovals)
           : undefined;
         return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
           r.execute(wfId, wfParams, {
             dryRun,
             approveStep: buildApproveStepForIds(approvedStepIds),
           }),
+        );
+      },
+      "workflow.preview": async (params, rpcCtx) => {
+        const { runner: r } = ensureReady();
+        const parsed = WorkflowIdParamSchema.parse(params);
+        const wfId = parsed.workflowId ?? parsed.id;
+        if (!wfId) throw new Error("Missing workflowId.");
+        const wfParams =
+          typeof params["params"] === "object" &&
+          params["params"] !== null &&
+          !Array.isArray(params["params"])
+            ? (params["params"] as Record<string, unknown>)
+            : {};
+        return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
+          r.preview(wfId, wfParams),
         );
       },
       "workflow.ratify": async (params) => {

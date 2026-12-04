@@ -311,14 +311,16 @@ interface PeerSyncModuleLike extends Record<string, unknown> {
 
 interface MemorySyncBridgeLike {
   pushLocalChanges(): Promise<{ exported: number; skipped: number; tombstones: number }>;
-  applyRemoteChanges(): Promise<{ applied: number; rejected: number }>;
+  applyRemoteChanges(): Promise<{
+    applied: number;
+    rejected: number;
+    rejections: { key: string; originNodeId: string; reason: string }[];
+  }>;
 }
 
 interface MemorySyncModuleLike extends Record<string, unknown> {
   loadOrCreateUserSyncIdentity: (nodeId: string, dataDir?: string) => SyncIdentityLike;
   deriveSharedSecretFromX25519: (localPrivPem: string, peerPubPem: string) => Buffer;
-  exportSyncRecoveryKey: (rootKey: Uint8Array, passphrase?: string) => string;
-  importSyncRecoveryKey: (bundle: string, passphrase?: string) => Buffer;
   MemorySyncBridge: new (options: Record<string, unknown>) => MemorySyncBridgeLike;
 }
 
@@ -497,6 +499,7 @@ interface AstraDaemonLike {
   getMemoryStore(): MemoryExtendedLike | null;
   getEpisodicGraph(): EpisodicGraphLike | null;
   getActionLog(): ActionLogLike | null;
+  getOfflineCoordinator(): OfflineCoordinatorLike | null;
 }
 
 interface DaemonRuntimeModuleLike extends Record<string, unknown> {
@@ -1457,7 +1460,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     const poisonApply = await bridgeB.applyRemoteChanges();
     expect(poisonApply.rejected).toBeGreaterThanOrEqual(1);
 
-    // Remote tombstone targeting an owner_direct pinned fact on Node B throws PROVENANCE_VIOLATION
+    // Remote tombstone targeting an owner_direct pinned fact on Node B is refused and reported
+    // (skipped, not thrown, so one bad record cannot halt the rest of the sync).
     const pinnedOnB = await memB.save({
       kind: "fact",
       text: "Local owner pinned immutable fact",
@@ -1466,7 +1470,13 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     await memB.pin(pinnedOnB.memory.id, true);
     engineA.delete(pinnedOnB.memory.id, "memory", Date.now() + 2000);
     expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
-    await expect(bridgeB.applyRemoteChanges()).rejects.toThrow(memMod.MemoryContractError);
+    const tombApply = await bridgeB.applyRemoteChanges();
+    expect(tombApply.applied).toBe(0);
+    expect(tombApply.rejected).toBeGreaterThanOrEqual(1);
+    expect(tombApply.rejections.some((r) => r.key === pinnedOnB.memory.id)).toBe(true);
+    const stillThere = memB.all().find((m) => m.id === pinnedOnB.memory.id);
+    expect(stillThere?.text).toBe("Local owner pinned immutable fact");
+    expect(stillThere?.provenanceClass).toBe("owner_direct");
   });
 
   it("C09 [R2xR6]: QuarantinedReader zero-tool extraction taints MemoryStore writes and isolates candidates in selective quarantine", async () => {
@@ -2246,21 +2256,23 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     sb.onDispose(closeC1);
     await c1.connect();
     await c1.call("offline.setForced", { forced: true, reason: "offline test" });
-    const offlineMod =
-      await probeContractTarget<OfflineCoordinatorModuleLike>("offlineCoordinator");
-    const outboxCoord = new offlineMod.OfflineCoordinator({
-      outboxFile: join(sb.dataDir, "offline-outbox.json"),
-    });
-    await outboxCoord.enqueueDeferredJob({
+    // Queued through the daemon's own coordinator: its outbox is sealed with her key, so a
+    // coordinator built here without the key could neither read nor add to it.
+    const outbox1 = d1.getOfflineCoordinator();
+    if (!outbox1) throw new Error("The daemon did not start its offline coordinator.");
+    await outbox1.enqueueDeferredJob({
       kind: "cloud_sync",
       payload: { seq: 1 },
       idempotencyKey: "c18-sync-1",
     });
-    const skippedRes = await c1.call<{ skippedOffline: boolean; replayed: number }>(
-      "offline.replayOutbox",
-    );
+    const skippedRes = await c1.call<{
+      skippedOffline: boolean;
+      replayed: number;
+      remaining: number;
+    }>("offline.replayOutbox");
     expect(skippedRes.skippedOffline).toBe(true);
     expect(skippedRes.replayed).toBe(0);
+    expect(skippedRes.remaining).toBe(1);
     await closeC1();
     await stopD1();
 
@@ -2297,16 +2309,33 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     expect(auditAfter.chain.ok).toBe(true);
     expect(auditAfter.entries).toHaveLength(1);
 
+    // The job queued before the restart is back in the daemon's outbox.
+    const stateAfter = await c2.call<{ queuedJobs: number }>("offline.getState");
+    expect(stateAfter.queuedJobs).toBe(1);
     await c2.call("offline.setForced", { forced: false });
-    const replayedOutbox = new offlineMod.OfflineCoordinator({
-      outboxFile: join(sb.dataDir, "offline-outbox.json"),
+    // The daemon's own replay keeps a cloud sync it has no paired peer for, rather than drop it.
+    const keptRes = await c2.call<{
+      skippedOffline: boolean;
+      replayed: number;
+      remaining: number;
+    }>("offline.replayOutbox");
+    expect(keptRes).toMatchObject({ skippedOffline: false, replayed: 0, remaining: 1 });
+    // Drained through the daemon's coordinator, with a handler standing in for the peer.
+    const outbox2 = d2.getOfflineCoordinator();
+    if (!outbox2) throw new Error("The daemon did not start its offline coordinator.");
+    const drained: unknown[] = [];
+    const drainRes = await outbox2.replayOutbox(async (job) => {
+      drained.push({ kind: job.kind, payload: job.payload });
+      return true;
     });
-    const drainRes = await replayedOutbox.replayOutbox(async () => true);
+    expect(drained).toEqual([{ kind: "cloud_sync", payload: { seq: 1 } }]);
     expect(drainRes.replayed).toBe(1);
     expect(drainRes.remaining).toBe(0);
+    const stateDrained = await c2.call<{ queuedJobs: number }>("offline.getState");
+    expect(stateDrained.queuedJobs).toBe(0);
   });
 
-  it("C19 [R2xR6]: SnapshotUndoManager refuses ~/.ssh and dataDir while MemorySyncBridge recovery key round-trips cleanly without leaking key bytes", async () => {
+  it("C19 [R2xR6]: SnapshotUndoManager refuses ~/.ssh and dataDir and the sync identity key bytes never reach the action log", async () => {
     const sb = await makeSandbox("t3-c19");
     const snapMod = await probeContractTarget<SnapshotUndoModuleLike>("snapshotUndo");
     const syncMod = await probeContractTarget<MemorySyncModuleLike>("memorySyncBridge");
@@ -2346,14 +2375,10 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
       }),
     ).rejects.toThrow(/refused|private|sensitive/i);
 
+    // The sync identity's private key material never reaches the action log. (The old sync
+    // "recovery key" export is gone: sync keys are per paired device, so it recovered nothing.)
     const id = syncMod.loadOrCreateUserSyncIdentity("c19-node", sb.dataDir);
-    const rootBytes = Buffer.from(id.rootKeyHex, "hex");
-    const recoveryBundle = syncMod.exportSyncRecoveryKey(rootBytes, "correct-recovery-pass");
-
-    expect(() => syncMod.importSyncRecoveryKey(recoveryBundle, "wrong-pass")).toThrow();
-    const recovered = syncMod.importSyncRecoveryKey(recoveryBundle, "correct-recovery-pass");
-    expect(recovered.equals(rootBytes)).toBe(true);
-
+    expect(syncMod["exportSyncRecoveryKey"]).toBeUndefined();
     assertNoSecretsInOutput(JSON.stringify(actionLog.recent(10)), [id.rootKeyHex]);
   });
 

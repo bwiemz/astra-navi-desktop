@@ -18,7 +18,7 @@ Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS
 - **Historical Symptom:** On Android 15 (`API 35`), scheduling `AlertPollerService` with `JobInfo.Builder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)` threw `SecurityException: Caller lacks android.permission.ACCESS_NETWORK_STATE`.
 - **Status — Fixed & Verified (`6976634`, `9f2e35d`):**
   1. `phone-app/AndroidManifest.xml` declares `ACCESS_NETWORK_STATE`, `CAMERA`, and `USE_BIOMETRIC`.
-  2. `MainActivity.onCreate()` reschedules `AlertPollerService` on cold start alongside WebView sign-in rescheduling, and `ApprovalActionReceiver` handles `X-Session` / `401` / `CrossDeviceApprovalToken` flows.
+  2. `MainActivity.onCreate()` reschedules `AlertPollerService` on cold start alongside WebView sign-in rescheduling, and `ApprovalActionReceiver` handles `X-Session` / `401` flows (no approval token is sent; the signed-in session authorizes the answer).
   3. Re-verify on an API 35 emulator (`node scripts/test-android15-station.ts`) before uploading APK artifacts.
 
 ---

@@ -27,7 +27,9 @@ import type { ProfileBackupSummary, ProfileRestoreResult } from "../shared/setti
 import {
   detectExistingCiphertextSync,
   EncryptedStore,
+  KEY_SLOTS_FILE,
   KeyUnavailableError,
+  SELF_CHECKED_SEALED_FILES,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
@@ -47,7 +49,43 @@ export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
-const PORTABLE_ENCRYPTED_FILES = new Set(["memory.enc", "conversations.enc", "her.db"]);
+/**
+ * Sealed listener and A2A state: listener tokens (config-secrets.enc), issued client
+ * tokens, and this node's A2A identity and enrolled peers. Without them a restored profile
+ * has listeners that refuse to start, revoked clients, and a new A2A identity no peer knows.
+ */
+const SEALED_LISTENER_FILES = [
+  "config-secrets.enc",
+  "listener-clients.enc",
+  "a2a-identity.enc",
+  "a2a-peers.enc",
+] as const;
+/**
+ * Her lists kept sealed (`SealedDocument`) instead of as the plain .json files an older
+ * version wrote: her agenda, reminders, missions and the habits she noticed.
+ */
+const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "routines.enc"] as const;
+/**
+ * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
+ * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
+ * and the MCP tool pins (without them a changed server would be pinned afresh, not refused).
+ */
+const SEALED_SESSION_FILES = [
+  "conversation.enc",
+  "journal.enc",
+  "compiled-skills.enc",
+  "offline-outbox.enc",
+  "mcp-tools.lock.enc",
+] as const;
+const PORTABLE_ENCRYPTED_FILES = new Set<string>([
+  "memory.enc",
+  "conversations.enc",
+  "her.db",
+  "content-key.enc",
+  ...SEALED_LISTENER_FILES,
+  ...SEALED_STATE_FILES,
+  ...SEALED_SESSION_FILES,
+]);
 
 export interface ProfileBackupCryptoOptions {
   passphrase?: string;
@@ -73,6 +111,14 @@ export const PROFILE_STATE_FILES = [
   "routines.json",
   "play-log.json",
   "her.db",
+  "key-slots.json",
+  // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
+  "content-key.enc",
+  // The settings' secrets (config-secrets.enc, kept out of config.json once sealed), issued
+  // client tokens, and the A2A identity and peers.
+  ...SEALED_LISTENER_FILES,
+  ...SEALED_STATE_FILES,
+  ...SEALED_SESSION_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
@@ -339,9 +385,12 @@ export async function exportProfileBackup(
   }
 
   const packed: z.infer<typeof BackupFileSchema>[] = [];
+  const skipped: { name: string; why: string }[] = [];
   let totalBytes = 0;
 
   for (const name of PROFILE_STATE_FILES) {
+    // Re-sealed backups are self-contained; the key slots only open the files as stored here.
+    if (name === KEY_SLOTS_FILE && options.encryptedStore) continue;
     const full = join(sourceDataDir, name);
     let raw: Buffer;
     if (name === "her.db") {
@@ -355,6 +404,16 @@ export async function exportProfileBackup(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
       }
+    }
+    // Her daemon starts with a damaged one of these and only refuses its feature until it is
+    // reset; re-sealing it for the backup would fail the whole export, so it is left out.
+    if (
+      options.encryptedStore &&
+      SELF_CHECKED_SEALED_FILES.has(name) &&
+      !opensWith(options.encryptedStore, raw, name)
+    ) {
+      skipped.push({ name, why: SELF_CHECKED_SKIP_REASONS[name] ?? "it no longer opens" });
+      continue;
     }
     totalBytes += raw.length;
     if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
@@ -426,7 +485,24 @@ export async function exportProfileBackup(
     storeKeyMode,
     files: packed.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
     totalBytes,
+    ...(skipped.length > 0 ? { skipped } : {}),
   };
+}
+
+/** Why a self-checked sealed file that does not open was left out of a backup. */
+const SELF_CHECKED_SKIP_REASONS: Readonly<Record<string, string>> = {
+  "mcp-tools.lock.enc":
+    "The MCP tool pins no longer open, so they were left out. Start them over with " +
+    "astra mcp reset-pins --yes, then approve each MCP server's tools again.",
+};
+
+function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
+  try {
+    store.unseal(raw.toString("utf8"), name);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseAndVerifyArchive(

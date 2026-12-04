@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { appendFile, chmod, mkdir, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedLog } from "./sealedFile.ts";
 import {
   cleanExamples,
   cleanNoToolExamples,
@@ -439,9 +439,13 @@ export class TrainingSink {
   private previousUserTurn: TurnTrace | null = null;
   private writing: Promise<void> = Promise.resolve();
   private warned = false;
+  private readonly pairs: SealedLog;
+  private readonly sft: SealedLog;
 
   constructor(options: TrainingSinkOptions) {
     this.options = options;
+    this.pairs = new SealedLog(options.pairsFile);
+    this.sft = new SealedLog(options.sftFile);
   }
 
   record(trace: TurnTrace): void {
@@ -477,35 +481,51 @@ export class TrainingSink {
 
     this.previousUserTurn = trace.kind === "user" ? trace : null;
 
-    if (pairsOut.length > 0) this.appendLines(this.options.pairsFile, pairsOut);
-    if (sftOut.length > 0) this.appendLines(this.options.sftFile, sftOut);
+    if (pairsOut.length > 0) this.appendLines(this.pairs, pairsOut);
+    if (sftOut.length > 0) this.appendLines(this.sft, sftOut);
   }
 
-  private appendLines(file: string, rows: readonly unknown[]): void {
+  /**
+   * Seals the examples from now on (they are her conversations, word for word), and any an
+   * older version left in plain text. `readPairs` / `readSft` give them back for training.
+   * With `readOnly`, only reads them: nothing on disk is changed (see `SealedLog`).
+   */
+  async useEncryptedStore(
+    enc: EncryptedStore,
+    options: { readOnly?: boolean } = {},
+  ): Promise<void> {
+    try {
+      await Promise.all([
+        this.pairs.useEncryptedStore(enc, options),
+        this.sft.useEncryptedStore(enc, options),
+      ]);
+    } catch (error) {
+      console.warn("[training] the earlier training examples could not be sealed:", error);
+    }
+  }
+
+  private appendLines(log: SealedLog, rows: readonly unknown[]): void {
     const payload = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
-    this.writing = this.writing.then(async () => {
-      try {
-        await mkdir(dirname(file), { recursive: true });
-        await appendFile(file, payload, { encoding: "utf8", mode: 0o600 });
-        await chmod(file, 0o600);
-      } catch (error) {
-        if (!this.warned) {
-          this.warned = true;
-          console.warn("[training] could not save training trace:", error);
-        }
+    const written = log.append(payload).catch((error: unknown) => {
+      if (!this.warned) {
+        this.warned = true;
+        console.warn("[training] could not save training trace:", error);
       }
     });
+    this.writing = Promise.all([this.writing, written]).then(() => undefined);
+  }
+
+  async readPairs(): Promise<PreferencePair[]> {
+    return (await this.pairs.readAll()) as PreferencePair[];
+  }
+
+  async readSft(): Promise<SftExample[]> {
+    return (await this.sft.readAll()) as SftExample[];
   }
 
   clear(): Promise<void> {
     this.previousUserTurn = null;
-    this.writing = this.writing
-      .then(() =>
-        Promise.all([
-          rm(this.options.pairsFile, { force: true }),
-          rm(this.options.sftFile, { force: true }),
-        ]),
-      )
+    this.writing = Promise.all([this.writing, this.pairs.clear(), this.sft.clear()])
       .then(() => undefined)
       .catch(() => undefined);
     return this.writing;

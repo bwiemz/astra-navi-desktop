@@ -1,6 +1,7 @@
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, tokenize, type MemoryStore } from "../memory.ts";
+import { KEYED_DIGEST_PREFIX, keyedDigest } from "../sealedColumns.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { ftsQuery, type HerStore } from "../store.ts";
 import { withoutUnseen } from "../unseen.ts";
@@ -43,11 +44,27 @@ export {
 export { CalendarConnector, type CalendarConnectorOptions } from "./calendar.ts";
 export { TranscriptConnector, type TranscriptConnectorOptions } from "./transcripts.ts";
 export {
+  SCREEN_TIMELINE_INTERVAL_MS,
   ScreenTimelineConnector,
+  type ActiveWindowInfo,
+  type ObserveOutcome,
   type ScreenTimelineConnectorOptions,
   type ScreenTimelineEntry,
+  type ScreenTimelineObserver,
 } from "./screenTimeline.ts";
 export { registerMemorySubsystem, type MemorySubsystemDeps } from "../memoryExport.ts";
+
+/** What a purge removed. */
+export interface ConnectorPurgeResult {
+  /** The connector purged, or null for a single item. */
+  kind: ConnectorKind | null;
+  /** Connector items removed from the index in memory and from her.db. */
+  itemIds: string[];
+  /** Long-term notes removed because they came from, or were saved after reading, this data. */
+  memoryIds: string[];
+  /** Screen timeline entries cleared from RAM. */
+  ramEntries: number;
+}
 
 export interface EnableConnectorOptions {
   scopePromptConfirmed?: unknown;
@@ -172,6 +189,23 @@ function normalizeStringList(values: readonly string[] | undefined, max: number)
     if (out.length >= max) break;
   }
   return out;
+}
+
+/** In her.db's brought-over list once every item id there is keyed (see `keyedItemId`). */
+const ITEM_IDS_KEYED = "connector-ids:keyed";
+const KEYED_ITEM_ID = /^conn-[a-z_]+-k[0-9a-f]{24}$/;
+
+/**
+ * An item's id as she keeps it with encryption on. A connector names an item by a plain SHA-256
+ * of its kind, file path or URL, time and text (`makeConnectorRecordId`), so with her.db in hand
+ * a guess ("this page, at the time beside it") could be confirmed against the id without any
+ * key. Keyed with her content key it stays the same for the same item, so a second ingest still
+ * replaces the first, but tells nothing without the key. Whatever `id` looks like, it is keyed:
+ * an id a connector made to look keyed is not taken as it is.
+ */
+export function keyedItemId(enc: EncryptedStore, kind: ConnectorKind, id: string): string {
+  const digest = keyedDigest(enc, "connector-item-id", id);
+  return `conn-${kind}-k${digest.slice(KEYED_DIGEST_PREFIX.length, KEYED_DIGEST_PREFIX.length + 24)}`;
 }
 
 export class MemoryConnectorManager {
@@ -522,8 +556,10 @@ export class MemoryConnectorManager {
         const sanitizedMeta = record.metadata
           ? (sanitizeMetadataValue(record.metadata) as Record<string, unknown>)
           : undefined;
+        const idKey = this.encryptedStore ?? this.store?.getEncryptedStore() ?? undefined;
         const cleanRecord: MemoryConnectorRecord = normalizeConnectorRecord({
           ...record,
+          ...(idKey ? { id: keyedItemId(idKey, record.sourceKind, record.id) } : {}),
           ...(record.title
             ? { title: withoutSecrets(withoutUnseen(record.title)).replace(/\s+/g, " ").trim() }
             : {}),
@@ -587,6 +623,237 @@ export class MemoryConnectorManager {
     };
   }
 
+  /**
+   * Deletes everything one connector brought in: its items (in memory and in her.db, with
+   * their word index), the screen timeline's RAM entries, and any long-term note that came
+   * from it or was saved after reading it. Whether the connector stays enabled is unchanged.
+   * The caller drops `memoryIds` from Recall.
+   */
+  async purgeConnector(rawKind: unknown): Promise<ConnectorPurgeResult> {
+    const kind = requireSingleConnectorKind(rawKind);
+    const itemIds = new Set<string>();
+    for (const [id, record] of this.indexedRecords) {
+      if (record.sourceKind === kind) itemIds.add(id);
+    }
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (db?.hasTable("connector_items")) {
+      for (const row of db.all<{ id: string }>(
+        "SELECT id FROM connector_items WHERE source_kind = ?",
+        kind,
+      )) {
+        itemIds.add(row.id);
+      }
+    }
+    this.deleteItems([...itemIds]);
+
+    let ramEntries = 0;
+    if (kind === "screen_timeline") {
+      ramEntries = this.screenTimeline?.clear() ?? 0;
+      // Older builds had a table for it; nothing writes it now, but nothing may be left in it.
+      if (db?.hasTable("screen_timeline")) db.run("DELETE FROM screen_timeline");
+    }
+
+    const tag = `connector:${kind}`;
+    const memoryIds = this.memoryStore
+      .allHistory()
+      .filter((m) => m.connectorKind === kind || m.tags.some((t) => t.trim().toLowerCase() === tag))
+      .map((m) => m.id);
+    await this.memoryStore.forgetIds(memoryIds);
+    db?.settle();
+    return { kind, itemIds: [...itemIds], memoryIds, ramEntries };
+  }
+
+  /**
+   * Deletes one connector item from every place it is kept, along with any long-term note
+   * recorded as coming from that item. A screen timeline entry (`ram-st-<time>`) is dropped
+   * from RAM. The caller drops `memoryIds` from Recall.
+   */
+  async purgeItem(rawId: unknown): Promise<ConnectorPurgeResult> {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) throw new Error("A connector item id is required.");
+    const empty: ConnectorPurgeResult = { kind: null, itemIds: [], memoryIds: [], ramEntries: 0 };
+
+    const ram = /^ram-st-(.+)$/.exec(id);
+    if (ram?.[1] !== undefined) {
+      const ramEntries = this.screenTimeline?.forgetAt(ram[1]) ?? 0;
+      const memoryIds = this.notesSavedFrom(id);
+      await this.memoryStore.forgetIds(memoryIds);
+      if (memoryIds.length > 0 && this.store?.isOpen) this.store.settle();
+      return { ...empty, itemIds: ramEntries > 0 ? [id] : [], memoryIds, ramEntries };
+    }
+
+    const db = this.store && this.store.isOpen ? this.store : null;
+    const known = this.indexedRecords.get(id);
+    const row = db?.hasTable("connector_items")
+      ? db.one<{ id: string; source_uri: string }>(
+          "SELECT id, source_uri FROM connector_items WHERE id = ?",
+          id,
+        )
+      : undefined;
+    if (!known && !row) {
+      // The item may be gone already while a note saved after reading it is still kept.
+      const memoryIds = this.notesSavedFrom(id);
+      await this.memoryStore.forgetIds(memoryIds);
+      if (memoryIds.length > 0) db?.settle();
+      return { ...empty, memoryIds };
+    }
+
+    let sourceUri = known?.sourceUri;
+    if (sourceUri === undefined && row) {
+      const enc = this.encryptedStore ?? db?.getEncryptedStore() ?? undefined;
+      sourceUri =
+        enc && enc.isSealedField(row.source_uri)
+          ? enc.unsealField(row.source_uri, `conn:${id}:source_uri`)
+          : row.source_uri;
+    }
+    this.deleteItems([id]);
+    const fromUri =
+      sourceUri === undefined
+        ? []
+        : this.memoryStore
+            .allHistory()
+            .filter((m) => m.connectorUri !== undefined && m.connectorUri === sourceUri)
+            .map((m) => m.id);
+    const memoryIds = [...new Set([...fromUri, ...this.notesSavedFrom(id)])];
+    await this.memoryStore.forgetIds(memoryIds);
+    db?.settle();
+    return { ...empty, itemIds: [id], memoryIds };
+  }
+
+  /**
+   * Notes saved in a conversation after this connector item was read. A note from before item
+   * ids were keyed names the item by its old id, which keys to this one.
+   */
+  private notesSavedFrom(itemId: string): string[] {
+    const enc = this.encryptedStore ?? this.store?.getEncryptedStore() ?? undefined;
+    const kind = KEYED_ITEM_ID.test(itemId)
+      ? itemId.slice("conn-".length, itemId.lastIndexOf("-k"))
+      : null;
+    const names = (linked: string): boolean =>
+      linked === itemId ||
+      (enc !== undefined &&
+        kind !== null &&
+        !KEYED_ITEM_ID.test(linked) &&
+        keyedItemId(enc, kind as ConnectorKind, linked) === itemId);
+    return this.memoryStore
+      .allHistory()
+      .filter((m) => m.connectorItemIds?.some(names) === true)
+      .map((m) => m.id);
+  }
+
+  /**
+   * Once, with encryption on: items an older version stored under their plain-hash id are moved
+   * to their keyed id (see `keyedItemId`), with their sealed columns and word index. An item
+   * whose sealed columns do not open is dropped: it could not be read anyway, and the next
+   * ingest brings it back from its source. Returns how many items were moved.
+   */
+  keyItemIds(): number {
+    const db = this.store && this.store.isOpen ? this.store : null;
+    const enc = this.encryptedStore;
+    if (!db || !enc || db.wasBroughtOver(ITEM_IDS_KEYED)) return 0;
+    if (!db.hasTable("connector_items")) {
+      db.noteBroughtOver(ITEM_IDS_KEYED, new Date());
+      return 0;
+    }
+    const hasWords = db.hasTable("connector_words");
+    const rows = db
+      .all<{
+        id: string;
+        source_kind: string;
+        source_uri: string;
+        timestamp: string;
+        title: string;
+        text: string;
+        provenance_class: string;
+        tags_json: string;
+        metadata_json: string;
+      }>(
+        "SELECT id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json FROM connector_items",
+      )
+      .filter((row) => !KEYED_ITEM_ID.test(row.id));
+    let moved = 0;
+    let dropped = 0;
+    db.together(() => {
+      for (const row of rows) {
+        const newId = keyedItemId(enc, row.source_kind as ConnectorKind, row.id);
+        const reseal = (value: string, field: string): string => {
+          const plain = enc.isSealedField(value)
+            ? enc.unsealField(value, `conn:${row.id}:${field}`)
+            : value;
+          return field === "title" && plain === ""
+            ? ""
+            : enc.sealField(plain, `conn:${newId}:${field}`);
+        };
+        let sealed: [string, string, string, string, string] | null;
+        try {
+          sealed = [
+            reseal(row.source_uri, "source_uri"),
+            reseal(row.title, "title"),
+            reseal(row.text, "text"),
+            reseal(row.tags_json, "tags"),
+            reseal(row.metadata_json, "metadata"),
+          ];
+        } catch {
+          sealed = null;
+        }
+        const words = hasWords
+          ? db.all<{ words: string }>("SELECT words FROM connector_words WHERE id = ?", row.id)
+          : [];
+        db.run("DELETE FROM connector_items WHERE id = ?", row.id);
+        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", row.id);
+        if (!sealed) {
+          dropped += 1;
+          continue;
+        }
+        const [sourceUri, title, text, tagsJson, metadataJson] = sealed;
+        db.run(
+          `INSERT OR REPLACE INTO connector_items (
+            id, source_kind, source_uri, timestamp, title, text, provenance_class, tags_json, metadata_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          newId,
+          row.source_kind,
+          sourceUri,
+          row.timestamp,
+          title,
+          text,
+          row.provenance_class,
+          tagsJson,
+          metadataJson,
+        );
+        if (words.length > 0) db.run("DELETE FROM connector_words WHERE id = ?", newId);
+        for (const { words: blinded } of words) {
+          db.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", newId, blinded);
+        }
+        moved += 1;
+      }
+      db.noteBroughtOver(ITEM_IDS_KEYED, new Date());
+    });
+    if (dropped > 0) {
+      console.warn(
+        `[connectors] ${dropped} stored item(s) could not be opened while their ids were keyed; dropped.`,
+      );
+    }
+    // The old ids are out of the tables; this takes them out of free pages and the side file.
+    if (moved + dropped > 0) db.vacuum();
+    else db.settle();
+    return moved;
+  }
+
+  /** Removes connector items from the index in memory, from her.db and from its word index. */
+  private deleteItems(ids: readonly string[]): void {
+    for (const id of ids) this.indexedRecords.delete(id);
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (!db || ids.length === 0) return;
+    const hasItems = db.hasTable("connector_items");
+    const hasWords = db.hasTable("connector_words");
+    db.together(() => {
+      for (const id of ids) {
+        if (hasItems) db.run("DELETE FROM connector_items WHERE id = ?", id);
+        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", id);
+      }
+    });
+  }
+
   search(
     query: string,
     limit = 10,
@@ -628,8 +895,9 @@ export class MemoryConnectorManager {
             row.id,
           );
           if (!item) continue;
+          // Strict with encryption on: a plaintext or foreign value is refused, not trusted.
           const decode = (val: string, ctx: string): string =>
-            enc && val && enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
+            enc ? enc.openSealedField(val, ctx) : val;
           const decodedSourceUri = decode(item.source_uri, `conn:${item.id}:source_uri`);
           const decodedText = decode(item.text, `conn:${item.id}:text`);
           const decodedTitle = decode(item.title, `conn:${item.id}:title`);

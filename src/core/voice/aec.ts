@@ -151,6 +151,8 @@ export class BargeInController {
   private readonly onBargeIn?: (event: BargeInEvent) => void;
   private active: { text: string; durationMs: number; startedAtMs: number } | null = null;
   private consecutiveSpeechMs = 0;
+  /** End of the last speech frame counted, when the caller timestamps its frames. */
+  private lastSpeechFrameAtMs: number | null = null;
 
   constructor(
     options: {
@@ -175,13 +177,19 @@ export class BargeInController {
   beginSpeaking(text: string, durationMs: number, startedAtMs = Date.now()): void {
     this.active = { text, durationMs: Math.max(1, durationMs), startedAtMs };
     this.consecutiveSpeechMs = 0;
+    this.lastSpeechFrameAtMs = null;
   }
 
   endSpeaking(): void {
     this.active = null;
     this.consecutiveSpeechMs = 0;
+    this.lastSpeechFrameAtMs = null;
   }
 
+  /**
+   * Counts one frame of microphone audio. `nowMs`, when given, is where the frame ends on
+   * the audio timeline; frames given without it are taken to follow one another.
+   */
   processFrame(frame: {
     speechProbability: number;
     residualRms: number;
@@ -192,9 +200,18 @@ export class BargeInController {
       frame.speechProbability >= this.speechThreshold &&
       frame.residualRms >= this.minResidualRms
     ) {
+      const at = frame.nowMs;
+      if (at !== undefined && this.lastSpeechFrameAtMs !== null) {
+        // Audio between two speech frames that was never heard is not speech: a gap of
+        // more than half a frame (or a frame from before the last one) starts a new run.
+        const gapMs = at - this.lastSpeechFrameAtMs;
+        if (gapMs < 0 || gapMs > this.frameMs * 1.5) this.consecutiveSpeechMs = 0;
+      }
+      this.lastSpeechFrameAtMs = at ?? null;
       this.consecutiveSpeechMs += this.frameMs;
     } else {
       this.consecutiveSpeechMs = 0;
+      this.lastSpeechFrameAtMs = null;
       return null;
     }
 

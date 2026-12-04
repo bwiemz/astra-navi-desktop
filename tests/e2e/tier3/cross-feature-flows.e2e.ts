@@ -22,6 +22,7 @@ import {
   openTestStore,
   pairAndSignInStation,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestLocalApi,
@@ -1204,7 +1205,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     ).toBe(false);
   });
 
-  it("F06 [R6xR8 M6 target Required #10]: A2aPolicyEngine + PluginSandbox + LocalApiServer + CapabilityGrantStore enforce scoped ecosystem boundaries", async () => {
+  it("F06 [R6xR8 M6 target Required #10]: A2aPolicyEngine + PluginSandbox + LocalApiServer + CapabilityGrantStore enforce scoped ecosystem boundaries", async (ctx) => {
     const sb = await makeSandbox("t3-f06");
     const a2aMod = await probeContractTarget<A2aPolicyModuleLike>(CONTRACT_TARGETS.a2aPolicyEngine);
     const pluginMod = await probeContractTarget<PluginSandboxModuleLike>(
@@ -1266,6 +1267,9 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     const unknownRoute = await requestLocalApi(baseUrl, "/v1/unknown-f06", { bearerToken });
     expect(unknownRoute.status).toBe(404);
     const sse = await openSseStream(sb, `${baseUrl}/v1/events`, { bearerToken });
+
+    // From here the plugin runs in a real sandbox, and its output feeds the A2A part.
+    await requireBwrap(ctx);
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
@@ -2031,6 +2035,11 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     const dispatcher = new xdMod.CrossDeviceDispatcher({
       policyContext: () => ({ workspace: sb.workspaceDir, home: sb.homeDir, visualTaint: taint }),
       household,
+      // Handlers, so what the gates let through runs (a command with none is refused).
+      commandHandlers: {
+        status: () => ({ state: "idle" }),
+        export_render: () => ({ rendered: true }),
+      },
     });
 
     await expect(
@@ -2396,7 +2405,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     }
   });
 
-  it("F19 [R6xR8 M6 target]: PluginManifestSchema + bwrap MicroSandbox + PluginSandbox enforces scopes and logs disclosures to CostAuditLog", async () => {
+  it("F19 [R6xR8 M6 target]: PluginManifestSchema + bwrap MicroSandbox + PluginSandbox enforces scopes and logs disclosures to CostAuditLog", async (ctx) => {
     const sb = await makeSandbox("t3-f19");
     const pluginMod = await probeContractTarget<PluginSandboxModuleLike>(
       CONTRACT_TARGETS.pluginSandbox,
@@ -2435,8 +2444,11 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       }).success,
     ).toBe(false);
 
+    // Everything from here runs in a real sandbox: the MicroSandbox script and every plugin call
+    // (without one, each plugin is refused for that reason, which proves nothing).
+    await requireBwrap(ctx);
     const caps = await probeCapabilities();
-    if (caps.hasBwrap && caps.hasPython3) {
+    if (caps.hasPython3) {
       const pyRes = await sb.scopedProcessEnv(() =>
         runTestMicroSandbox({
           enabled: true,

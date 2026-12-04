@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
@@ -16,6 +17,7 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
+import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
 
@@ -129,8 +131,15 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-function hashOf(text: string): string {
-  return createHash("sha1").update(text).digest("hex");
+/**
+ * What a cached vector is checked against to tell whether its note has changed. With an
+ * `EncryptedStore` it is a keyed digest: a plain SHA-1 of the note, kept beside it on disk,
+ * would let anyone holding the file confirm a guess at what the note says.
+ */
+function hashOf(text: string, enc: EncryptedStore | null): string {
+  return enc
+    ? keyedDigest(enc, "memory-vector", text)
+    : createHash("sha1").update(text).digest("hex");
 }
 
 function extractTrigramTerms(query: string): string[] {
@@ -235,6 +244,11 @@ interface Stored {
   vector: Float32Array;
 }
 
+/** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
+function isRecallModelNotDownloaded(error: unknown): boolean {
+  return error instanceof Error && error.name === "RecallModelNotDownloadedError";
+}
+
 /**
  * 4-Channel Local Hybrid Retrieval + Abstention Gate:
  * 1. `multilingual-e5-small` dense semantic embeddings (`memory_vectors`)
@@ -331,6 +345,7 @@ export class Recall {
   ): Promise<void> {
     const db = this.db && this.db.isOpen ? this.db : null;
     const hasTrigrams = db ? db.hasTable("memory_trigrams") : false;
+    const vectorKey = db ? (this.store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
 
     if (db && memories.some((memory) => !cache.has(memory.id))) {
       const rows = db.all<{ id: string; hash: string; vector: Uint8Array }>(
@@ -339,7 +354,7 @@ export class Recall {
       );
       for (const row of rows) {
         if (cache.has(row.id)) continue;
-        const vector = unpackVector(row.vector);
+        const vector = unpackVector(row.vector, vectorKey);
         if (vector) cache.set(row.id, { hash: row.hash, vector });
       }
     }
@@ -347,7 +362,7 @@ export class Recall {
     const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
     for (const memory of memories) {
       const text = textOf(memory);
-      const hash = hashOf(text);
+      const hash = hashOf(text, vectorKey);
       if (cache.get(memory.id)?.hash !== hash) {
         stale.push({ id: memory.id, text, hash, active: isActiveMemory(memory) });
       }
@@ -443,7 +458,7 @@ export class Recall {
             entry.id,
             cacheKind,
             entry.hash,
-            packVector(entry.vector),
+            packVector(entry.vector, vectorKey),
           );
         }
       });
@@ -469,9 +484,20 @@ export class Recall {
       });
       return await Promise.race([work, tooSlow]).finally(() => clearTimeout(timer));
     } catch (error) {
-      console.warn("[recall] matching by meaning is unavailable:", error);
+      // Without the recall model (not allowed to fetch it) this is every question: no warning.
+      if (!isRecallModelNotDownloaded(error)) {
+        console.warn("[recall] matching by meaning is unavailable:", error);
+      }
       return undefined;
     }
+  }
+
+  /**
+   * True while the recall model is not on this computer and fetching it is not allowed.
+   * Notes are then found by their words (lexical, trigram and entity-graph channels).
+   */
+  wordsOnly(): boolean {
+    return this.embedder.status?.() === "not-downloaded";
   }
 
   private collectSeedEntities(
@@ -569,7 +595,10 @@ export class Recall {
     const semanticAvailable = queryVector !== undefined;
     if (semanticAvailable) channelsUsed.push("embeddings");
 
-    if (!semanticAvailable && options.allowLexicalFallback !== true) {
+    // A model that is slow to load is waited out by abstaining (a wrong note is worse than
+    // none); one that is not here at all, and may not be fetched, is not coming: recall then
+    // works by words, as it does offline.
+    if (!semanticAvailable && options.allowLexicalFallback !== true && !this.wordsOnly()) {
       return {
         results: [],
         abstained: true,
@@ -849,7 +878,9 @@ export class Recall {
       }
       return best;
     } catch (error) {
-      console.warn("[recall] could not compare notes by meaning:", error);
+      if (!isRecallModelNotDownloaded(error)) {
+        console.warn("[recall] could not compare notes by meaning:", error);
+      }
       return null;
     }
   }

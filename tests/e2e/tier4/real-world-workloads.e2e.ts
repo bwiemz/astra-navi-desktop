@@ -1288,12 +1288,12 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     assertZeroAiCalls(res3);
   });
 
-  it("T4-W04: Phone POST /api/command -> CrossDeviceApprovalToken biometric verification -> irreversible ActionPreview -> SSE completion", async () => {
+  it("T4-W04: Phone POST /api/command -> signed-in POST /approve -> irreversible ActionPreview -> SSE completion", async () => {
     const sb = await makeSandbox("t4-w04");
     const approvalMod = await probeTargetModule<MissionApprovalModuleLike>(
       "src/core/missionApproval.ts",
       "MissionApproval",
-      ["ApprovalDesk", "hashApprovalCommand", "mintCrossDeviceApprovalToken"],
+      ["ApprovalDesk"],
     );
     const permsMod = await probeContractTarget<PermissionsModuleLike>("permissions");
     const auditMod = await probeTargetModule<CostAuditModuleLike>(
@@ -1302,7 +1302,6 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       ["CostAuditLog"],
     );
 
-    const tokenSecret = "t4-w04-biometric-hmac-secret";
     const stationRef: { current: TestStationHandle | null } = { current: null };
     const approvals = new approvalMod.ApprovalDesk({
       showAtPc: async () => null,
@@ -1322,7 +1321,6 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
         answer: (id: string, allow: boolean, device: { name: string }) =>
           approvals.answerFromDevice(id, allow, device.name),
       },
-      approvalTokenSecret: tokenSecret,
       onCommand: async (req: { command: string; args: Record<string, unknown> }) => {
         if (req.command === "export_render") {
           const outFile = join(sb.workspaceDir, String(req.args["outPath"] ?? "renders/out.png"));
@@ -1373,20 +1371,12 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       }
     });
     const card = (JSON.parse(approvalEv.data) as { card: { id: string; command: string } }).card;
-    const approvalToken = approvalMod.mintCrossDeviceApprovalToken({
-      approvalId: card.id,
-      actionDigest: approvalMod.hashApprovalCommand(card.command),
-      deviceId: auth.deviceId,
-      attestationType: "biometric",
-      secret: tokenSecret,
-    });
-
     const approveRes = await requestStation(stationHandle.port, "/approve", {
       method: "POST",
       bearerToken: auth.token,
       sessionToken: auth.session,
       expectedServerCertSha256: stationHandle.certSha256 ?? undefined,
-      body: { id: card.id, allow: true, approvalToken },
+      body: { id: card.id, allow: true },
     });
     expect(approveRes.status).toBe(200);
 
@@ -1395,7 +1385,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       bearerToken: auth.token,
       sessionToken: auth.session,
       expectedServerCertSha256: stationHandle.certSha256 ?? undefined,
-      body: { id: card.id, allow: true, approvalToken },
+      body: { id: card.id, allow: true },
     });
     expect(replayApprove.status).toBe(409);
 
@@ -1989,13 +1979,17 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       priority: 10,
       workspaceId: ws1.id,
       run: async ({ signal }: { signal: AbortSignal }) => {
+        // Stopped by the takeover before its work is done, so it throws: a run that returns
+        // has finished, and the queue would keep that result.
         await Promise.race([
           job1Gate,
-          new Promise<void>((resolve) => {
-            signal.addEventListener("abort", () => resolve(), { once: true });
+          new Promise<void>((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("Stopped.")), {
+              once: true,
+            });
           }),
         ]);
-        return { done: !signal.aborted };
+        return { done: true };
       },
     });
     const j2 = await agentQueue.enqueue({
@@ -2264,6 +2258,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
 
     // 2. Safety-wired AstraDaemon + safety.setDryRun + CausalDryRunner + ActionPreview + CostAuditLog
     let daemon!: AstraDaemonLike;
+    let safety!: { costAudit: CostAuditLogLike | null };
     await sb.scopedProcessEnv(async () => {
       daemon = new runtimeMod.AstraDaemon({
         dataDirOverride: sb.dataDir,
@@ -2275,7 +2270,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       sb.onDispose(async () => {
         await daemon.stop();
       });
-      auditMod.registerSafetySubsystem(daemon);
+      safety = auditMod.registerSafetySubsystem(daemon) as { costAudit: CostAuditLogLike | null };
       await daemon.start();
     });
 
@@ -2323,11 +2318,9 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(destructivePreview.irreversible).toBe(true);
     expect(destructivePreview.actionType).toBe("shell_destructive");
 
-    const store = daemon.getStore();
-    const costAudit = new auditMod.CostAuditLog({
-      file: join(sb.dataDir, "cost-audit.jsonl"),
-      store: store ?? undefined,
-    });
+    // Recorded through the daemon's own audit, the one `safety.audit` reports on.
+    const costAudit = safety.costAudit;
+    if (!costAudit) throw new Error("The daemon did not start its cost audit.");
     costAudit.record({
       taskId: "t4-w10-dry",
       kind: "dry_run",
@@ -2343,8 +2336,13 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     expect(costAudit.verifyChain().ok).toBe(true);
     await costAudit.flush();
 
-    const auditRpc = await client.call<{ ok: boolean; chain: { ok: boolean } }>("safety.audit", {});
+    const auditRpc = await client.call<{
+      ok: boolean;
+      entries: Record<string, unknown>[];
+      chain: { ok: boolean };
+    }>("safety.audit", { taskId: "t4-w10-dry" });
     expect(auditRpc.ok).toBe(true);
+    expect(auditRpc.entries.map((entry) => entry["kind"])).toEqual(["dry_run"]);
     expect(auditRpc.chain.ok).toBe(true);
 
     const snapMgr = new snapMod.SnapshotUndoManager({

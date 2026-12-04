@@ -9,6 +9,7 @@ import {
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
 } from "../openaiBackend.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -361,7 +362,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     })();
     this.apiKey = options.apiKey?.trim() ?? "";
     this.defaultModel = options.model?.trim() || "claude-sonnet-4-5";
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   getModelSpec(modelId = this.defaultModel): ModelSpec {
@@ -422,6 +423,7 @@ export class AnthropicAdapter implements ProviderAdapter {
 
     const res = await this.fetchImpl(messagesEndpoint(this.baseUrl), {
       method: "POST",
+      // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
       headers: {
         "content-type": "application/json",
         "x-api-key": this.apiKey,

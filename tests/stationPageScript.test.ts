@@ -1756,6 +1756,61 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     expect(page.byId("outbox").hidden).toBe(true);
   });
 
+  it("goes on past a queued message the PC refuses for good, saying which and why, and keeps one it may take later", async () => {
+    // The Android app hands what it queued to this page, which sends it (MainActivity.java).
+    const app = fakeApp(KEY);
+    let nativeQueue = JSON.stringify(["too long", "first ok", "not built", "busy", "after busy"]);
+    app.takeNativeOutbox = () => {
+      const copy = nativeQueue;
+      nativeQueue = "[]";
+      return copy;
+    };
+    const page = openPage({
+      paired: true,
+      app,
+      account: { set: true, signedIn: false, unlock: true, wait: 0 },
+    });
+    await settle();
+    page.window["aiChanUnlocked"]?.(KEY);
+    await settle();
+    const refusals: Record<string, Reply> = {
+      "too long": { status: 400, data: { error: "A message needs 1 to 4000 characters." } },
+      "not built": { status: 501, data: { error: "Phone commands are not available." } },
+      busy: { status: 429, data: { error: "That is a lot of messages. Give her a minute." } },
+    };
+    page.answers["POST /say"] = (asked) =>
+      refusals[String(asked.body["text"])] ?? { status: 202, data: { ok: true } };
+
+    await openListening(page);
+
+    // 400 and 501 are dropped and said; 429 stops the queue with it and what follows kept.
+    expect(sent(page, "/say").map((c) => c.body["text"])).toEqual([
+      "too long",
+      "first ok",
+      "not built",
+      "busy",
+    ]);
+    expect(page.byId("outbox-count").textContent).toContain("2 queued");
+    expect(page.storedEver.get("aichan.station.outbox")?.at(-1)).not.toContain("not built");
+    const cautions = page
+      .byId("thread")
+      .children.filter((item) => item.className === "caution")
+      .map((item) => item.textContent);
+    expect(cautions).toEqual([
+      expect.stringContaining("too long"),
+      expect.stringContaining("not built"),
+    ]);
+    expect(cautions[0]).toContain("A message needs 1 to 4000 characters.");
+    expect(cautions[1]).toContain("Phone commands are not available.");
+
+    // A minute later she takes them: the next hello sends the rest, in order.
+    delete refusals["busy"];
+    await say(page, { type: "hello", device: "Phone", app: true });
+    const later = sent(page, "/say").map((c) => c.body["text"]);
+    expect(later.slice(4)).toEqual(["busy", "after busy"]);
+    expect(page.byId("outbox").hidden).toBe(true);
+  });
+
   it("renders SSE standing-order alerts, toggles background alert polling, and sends hold-to-talk voice notes", async () => {
     const app = fakeApp(KEY);
     let alertsEnabled = false;

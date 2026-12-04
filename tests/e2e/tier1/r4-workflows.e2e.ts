@@ -452,6 +452,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       const openAiStub = await createLoopbackOpenAiServer(sb, () => '{"ok":true}');
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
+        // As the daemon does: steps run in her workspace, not wherever the test was started.
+        workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
       });
 
@@ -492,6 +494,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
+        // As the daemon does: steps run in her workspace, not wherever the test was started.
+        workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
       });
 
@@ -531,6 +535,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
+        // As the daemon does: steps run in her workspace, not wherever the test was started.
+        workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
       });
 
@@ -698,6 +704,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
+        // As the daemon does: steps run in her workspace, not wherever the test was started.
+        workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
       });
 
@@ -798,6 +806,8 @@ describe("R4 Tier 1 — Learn Once, Then Run as a Script", () => {
       );
       const runner = new runMod.WorkflowRunner({
         dataDir: sb.dataDir,
+        // As the daemon does: steps run in her workspace, not wherever the test was started.
+        workspaceDir: sb.workspaceDir,
         endpointUrl: openAiStub.baseUrl,
       });
       const repaired = await runner.execute(v1.id, {});

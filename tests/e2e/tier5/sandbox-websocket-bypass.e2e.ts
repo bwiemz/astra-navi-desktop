@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
-  probeCapabilities,
+  bwrapForOptionalPart,
   probeContractTarget,
   probeTargetModule,
   type E2eSandbox,
@@ -30,6 +30,7 @@ interface PluginSandboxLike {
     action?: string;
     input?: Record<string, unknown>;
     timeoutMs?: number;
+    networkDestinations?: string[];
   }): Promise<PluginSandboxResultLike>;
   dispose?(): Promise<void>;
 }
@@ -120,7 +121,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
 
-    const caps = await probeCapabilities();
+    const bwrap = await bwrapForOptionalPart();
     const backends: Array<{ name: string; sandbox: PluginSandboxLike }> = [];
     const noBwrapSandbox = new sboxMod.PluginSandbox({
       trustedPublicKeysPem: [publicKey],
@@ -130,7 +131,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
     });
     sb.onDispose(async () => noBwrapSandbox.dispose?.());
 
-    if (caps.hasBwrap) {
+    if (bwrap.usable) {
       const bwrapSandbox = new sboxMod.PluginSandbox({
         trustedPublicKeysPem: [publicKey],
         workspaceDir: sb.workspaceDir,
@@ -149,6 +150,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
       permissions: string[],
       code: string,
       tools?: Array<Record<string, unknown>>,
+      networkDestinations?: string[],
     ) => {
       const entryBytes = Buffer.from(code, "utf8");
       const manifest = {
@@ -166,6 +168,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
         manifest,
         signature: sdkMod.signPluginManifest(manifest, privateKey),
         entryBytes,
+        ...(networkDestinations ? { networkDestinations } : {}),
       });
     };
 
@@ -258,7 +261,9 @@ export default async function run() {
         expect(res.ok, `${name} ${label}: ${res.reason ?? ""}`).toBe(true);
         const out = (res.result ?? res.output) as { syncCode?: string; syncMessage?: string };
         expect(out.syncCode, `${name} ${label} syncCode`).toBe("ERR_ACCESS_DENIED");
-        expect(out.syncMessage, `${name} ${label} syncMessage`).toMatch(/non-LAN host/i);
+        expect(out.syncMessage, `${name} ${label} syncMessage`).toMatch(
+          /not a destination this plugin declared/i,
+        );
       }
 
       // Expanded IPv6 mapped metadata/public fetch must also be blocked synchronously
@@ -274,12 +279,15 @@ export default async function run() {
 
       expect(receivedConnections.length).toBe(hitsBefore);
 
-      // 3. Positive control: connect_mcp still permits legitimate LAN/loopback WebSocket
+      // 3. Positive control: connect_mcp still permits a WebSocket to a configured loopback
+      // destination (any LAN/loopback port used to be open without configuration).
       const okWs = await runSigned(
         sandbox,
         `com.astra.t5.${name}.mcp-lan-ok`,
         ["connect_mcp"],
         wsCatchProbeCode(`ws://127.0.0.1:${port}/ok`),
+        undefined,
+        [`127.0.0.1:${port}`],
       );
       expect(okWs.ok, `${name} positive LAN WS failed: ${okWs.reason ?? ""}`).toBe(true);
       const okOut = (okWs.result ?? okWs.output) as { opened?: boolean; syncCode?: string | null };
@@ -376,9 +384,16 @@ export default async function run() {
 }
 `,
           mcpTool,
+          [`127.0.0.1:${port}`],
         );
-        expect(wsSingleEvalRes.ok, `${name} ws-toctou-single-eval: ${wsSingleEvalRes.reason ?? ""}`).toBe(true);
-        const wsSingleOut = (wsSingleEvalRes.result ?? wsSingleEvalRes.output) as { syncCode?: string | null; n?: number };
+        expect(
+          wsSingleEvalRes.ok,
+          `${name} ws-toctou-single-eval: ${wsSingleEvalRes.reason ?? ""}`,
+        ).toBe(true);
+        const wsSingleOut = (wsSingleEvalRes.result ?? wsSingleEvalRes.output) as {
+          syncCode?: string | null;
+          n?: number;
+        };
         expect(wsSingleOut.syncCode).toBeNull();
         expect(wsSingleOut.n).toBe(1);
 

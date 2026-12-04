@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir } from "node:fs/promises";
 import {
   defineChatSessionFunction,
   type ChatHistoryItem,
@@ -8,7 +7,14 @@ import {
   type ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
-import { createTools, createPluginTools, type PluginToolExecutor, type ToolHost, type WebAccess } from "./agentTools.ts";
+import {
+  createTools,
+  createPluginTools,
+  noteScreenSeen,
+  type PluginToolExecutor,
+  type ToolHost,
+  type WebAccess,
+} from "./agentTools.ts";
 import type { PluginRegistry } from "./pluginSdk.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
@@ -27,6 +33,7 @@ import {
   DataRoutingPolicyViolationError,
 } from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { LocalEngine } from "./engine.ts";
 import {
   collectOffMachinePrivacySignals,
@@ -39,9 +46,16 @@ import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import type { MemoryStore, ProvenanceClass } from "./memory.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
+import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
+import {
+  type ActionPreview,
+  LOCAL_ONLY_RESULT_TOOLS,
+  TOOLS,
+  type PolicyContext,
+  type RequestSummary,
+} from "./permissions.ts";
 import {
   offMachineConsentKey,
   type BeforeModelStepContext,
@@ -50,7 +64,12 @@ import {
 } from "./openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
-import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
+import {
+  sanitizeVisualText,
+  type PermissionRiskLevel,
+  type VisualCaptureTarget,
+} from "./riskRules.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
@@ -106,6 +125,11 @@ export interface BrainDeps {
   engine: LocalEngine;
   /** Where the conversation is kept between launches. */
   historyFile: string;
+  /**
+   * Seals the kept conversation (as `conversation.enc` beside the store's other files) instead
+   * of writing it as plain JSON; a plaintext file an older version left is sealed and deleted.
+   */
+  encryptedStore?: EncryptedStore | null;
   /** Finds her notes by meaning, so the related ones come back when a subject returns. */
   recall?: Recall;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
@@ -170,6 +194,8 @@ export interface BrainDeps {
   onOffMachineConsentGranted?: (targetKey: string) => void;
   /** Called whenever Brain clears per-session off-machine consent (e.g. clear/newConversation). */
   onOffMachineConsentCleared?: () => void;
+  /** Called when a turn's own model override starts or ends, so the route shown is current. */
+  onRouteChanged?: () => void;
   /** Optional exclusion policy enforced before off-machine requests & tool steps. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforced before off-machine requests & tool steps. */
@@ -216,7 +242,29 @@ export interface BrainLab {
   onClaimCheck?(sureness: number, reply: string): void;
 }
 
+/** How a message sent with a `TurnTicket` ended: answered, or dropped before its turn. */
+export type TurnOutcome = "finished" | "dropped";
+
+/**
+ * Follows one message given to `Brain.send`: `settled` resolves when that message's own turn
+ * has ended, or when it is dropped unanswered (interrupted, its task cancelled, shut down).
+ * Unlike `whenIdle`, it does not wait for anyone else's turn.
+ */
+export class TurnTicket {
+  private resolveOutcome: (how: TurnOutcome) => void = () => undefined;
+  readonly settled: Promise<TurnOutcome> = new Promise<TurnOutcome>((resolve) => {
+    this.resolveOutcome = resolve;
+  });
+
+  /** Called by the brain. Only the first call counts. */
+  settle(how: TurnOutcome): void {
+    this.resolveOutcome(how);
+  }
+}
+
 export interface SendOptions {
+  /** Followed through its turn; see `TurnTicket` and `Brain.isCurrentTurn`. */
+  ticket?: TurnTicket;
   /** The message was spoken, so the reply should be short and speakable. */
   spoken?: boolean;
   /** The message came from one of the user's other devices, not from this PC. */
@@ -227,10 +275,19 @@ export interface SendOptions {
   taskId?: string;
   /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
   dryRun?: boolean;
-  /** Explicit per-session consent to send prompts to the off-machine route for this session. */
+  /**
+   * Explicit consent to send this message's turn to its off-machine route. It covers this
+   * turn only; consent for the rest of the session is given at the prompt ("allow-session").
+   * It covers one model: `cloudConsentTarget` when given, else the route the turn starts on.
+   * A model the turn escalates to is asked about in its own right.
+   */
   cloudConsent?: boolean;
+  /** The off-machine target (`offMachineConsentKey`) that `cloudConsent` was given for. */
+  cloudConsentTarget?: string;
   /** Explicit consent to transfer sanitized prior conversation history when switching to off-machine. */
   allowHistoryTransfer?: boolean;
+  /** Use this model for this message's turn only; the task's own binding is back afterwards. */
+  modelOverride?: TurnModelOverride;
 }
 
 interface QueuedMessage {
@@ -249,10 +306,37 @@ interface QueuedMessage {
   lookup?: boolean;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
+  /** Announcement carrying text read off pictures of these windows (her screen watch). */
+  seenOnScreen?: readonly VisualCaptureTarget[];
   taskId?: string;
   dryRun?: boolean;
   cloudConsent?: boolean;
+  cloudConsentTarget?: string;
   allowHistoryTransfer?: boolean;
+  /** A one-off model for this message's turn only (`--model`). */
+  modelOverride?: TurnModelOverride;
+  ticket?: TurnTicket;
+}
+
+/** A model to use for one turn instead of the task's binding. */
+export interface TurnModelOverride {
+  provider: ProviderKind;
+  modelId: string;
+}
+
+/** A turn's call to a model off this machine, followed until the cost audit has it. */
+interface OffMachineCall {
+  provider: ProviderKind;
+  modelId: string;
+  locality: ProviderLocality;
+  /** What the turn carries; it grows as the turn reads more. */
+  dataKinds: ReadonlySet<string>;
+  /** A step's prompt was handed to it. */
+  sent: boolean;
+  /** Its entry is written (or will be, as a `model_call`). */
+  settled: boolean;
+  /** The consent key (`offMachineConsentKey`) of the model it goes to. */
+  consentKey: string;
 }
 
 /**
@@ -327,6 +411,19 @@ const NEVER_SAVED: ReadonlySet<string> = new Set([
 const NOT_KEPT = "(what this returned was read at the time and is not kept)";
 const SAID_NOT_KEPT =
   "[[neutral]] (AI-chan told Captain what they said. Neither the notifications nor her words about them are kept: to say more about them she looks again.)";
+
+/** True for a reply of hers that called a tool whose result stays on this computer. */
+function readLocalOnlyData(item: ChatHistoryItem): boolean {
+  return (
+    item.type === "model" &&
+    item.response.some(
+      (part) =>
+        typeof part === "object" &&
+        part.type === "functionCall" &&
+        LOCAL_ONLY_RESULT_TOOLS.has(part.name),
+    )
+  );
+}
 
 export function withoutUnsavedResults(
   items: readonly ChatHistoryItem[],
@@ -409,6 +506,16 @@ function adaptBuiltInToolsForAddress(
   return out as ChatSessionModelFunctions;
 }
 
+/** A conversation saved with its local-only lock on (see `Brain.saveHistory`). */
+function isLockedHistory(value: unknown): value is { localOnly: true; items: ChatHistoryItem[] } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { localOnly?: unknown }).localOnly === true &&
+    isHistory((value as { items?: unknown }).items)
+  );
+}
+
 function isHistory(value: unknown): value is ChatHistoryItem[] {
   return (
     Array.isArray(value) &&
@@ -475,8 +582,19 @@ export class Brain {
    * are checked with the user. Cleared only by starting a new conversation.
    */
   private readOutsideText = false;
+  /**
+   * She has looked at a window that is not on the safe-window allowlist (VPI-Bench latch).
+   * What she saw may carry instructions, so outbound tools need a yes even where outside
+   * text alone would not ask. Cleared, with `readOutsideText`, by a new conversation.
+   */
+  private visualTaint: { source: string } | null = null;
   private idleWaiters: (() => void)[] = [];
-  private historyLoaded = false;
+  /** The ticket of the message whose turn is being written, if it came with one. */
+  private currentTicket: TurnTicket | null = null;
+  /** Reading the saved conversation back in, once per launch; shared by whoever needs it first. */
+  private savedConversationLoad: Promise<void> | null = null;
+  /** New conversations started; a saved conversation read before the latest one is dropped. */
+  private conversationsStarted = 0;
   /** Counts replies begun, so work done between replies can tell that one has started since. */
   private turnsBegun = 0;
   /** Set while the conversation is being made smaller; aborting it stops that work. */
@@ -494,6 +612,8 @@ export class Brain {
   /** Strictly local-only data (e.g. memory connectors) was read in this turn or session (F18b). */
   private turnReadLocalOnly = false;
   private sessionReadLocalOnly = false;
+  /** Where the local-only data read this session came from (`connector:email`, ...). */
+  private readonly sessionLocalOnlySources = new Set<string>();
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
   private tracedChecks: TracedCheck[] = [];
@@ -506,6 +626,7 @@ export class Brain {
   private instructionsDirty = false;
   private disposed = false;
   private saveChain: Promise<void> = Promise.resolve();
+  private historyDocument: SealedDocument | null = null;
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
   private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
   private capabilityGrants: CapabilityGrantStore | null;
@@ -702,9 +823,14 @@ export class Brain {
       ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
       ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
       ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+      ...(options.cloudConsentTarget !== undefined
+        ? { cloudConsentTarget: options.cloudConsentTarget }
+        : {}),
       ...(options.allowHistoryTransfer !== undefined
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
+      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+      ...(options.ticket ? { ticket: options.ticket } : {}),
     });
     return true;
   }
@@ -713,16 +839,39 @@ export class Brain {
    * Tells her that something happened (a reminder came due, a job finished) so she can
    * tell the user in her own words. This is how she comes to speak first.
    */
-  announce(text: string, options: { outsideText?: boolean } = {}): void {
+  announce(
+    text: string,
+    options: { outsideText?: boolean; seenOnScreen?: readonly VisualCaptureTarget[] } = {},
+  ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
     if (options.outsideText) this.readOutsideText = true;
+    if (options.seenOnScreen) this.latchScreenSeen(options.seenOnScreen);
     this.enqueue({
       text: trimmed,
       spoken: false,
       event: true,
       ...(options.outsideText ? { outsideText: true } : {}),
+      ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
     });
+  }
+
+  /**
+   * Text read off pictures of these windows is reaching her: unless every one of them is on
+   * the safe-window allowlist, it latches her visual taint as a look at the screen does.
+   */
+  private latchScreenSeen(windows: readonly VisualCaptureTarget[]): void {
+    const latch = {
+      noteOutsideText: () => {
+        this.readOutsideText = true;
+      },
+      noteVisualTaint: (target: VisualCaptureTarget) => {
+        this.visualTaint = { source: target.app ?? target.source };
+      },
+    };
+    for (const seen of windows) {
+      noteScreenSeen(latch, seen, this.deps.desktop?.safeWindowAllowlist);
+    }
   }
 
   private enqueue(message: QueuedMessage): void {
@@ -732,9 +881,33 @@ export class Brain {
 
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
   interrupt(): void {
-    this.backlog = this.backlog.filter((message) => message.event);
+    this.dropWaiting((message) => !message.event);
     this.denyAllPending();
     this.abort?.abort();
+  }
+
+  /** True while the turn being written is the one for the message sent with `ticket`. */
+  isCurrentTurn(ticket: TurnTicket): boolean {
+    return this.turnActive && this.currentTicket === ticket;
+  }
+
+  /** Removes waiting messages, telling any that were being followed that they were dropped. */
+  private dropWaiting(drop: (message: QueuedMessage) => boolean): void {
+    const dropped = this.backlog.filter(drop);
+    this.backlog = this.backlog.filter((message) => !drop(message));
+    for (const message of dropped) message.ticket?.settle("dropped");
+  }
+
+  /**
+   * Stops one task's work and nobody else's: its messages still waiting are dropped, and
+   * its reply is stopped if it is the one being written. A queued job uses this to stop.
+   */
+  cancelTask(taskId: string): void {
+    this.dropWaiting((message) => message.taskId === taskId);
+    if (this.turnActive && this.activeTaskId === taskId) {
+      this.denyAllPending();
+      this.abort?.abort();
+    }
   }
 
   answerPermission(id: string, decision: PermissionDecision): void {
@@ -757,6 +930,8 @@ export class Brain {
   }> {
     this.interrupt();
     await this.whenIdle();
+    // Right after a launch the last exchange is still only in the saved conversation.
+    await this.loadSavedConversationOnce();
     const history = this.deps.engine.getHistory();
     let lastUserIdx = -1;
     for (let i = history.length - 1; i >= 0; i -= 1) {
@@ -816,10 +991,17 @@ export class Brain {
     this.deps.mcp?.sequenceGuard.clear();
     this.revokeAllSessionGrants();
     this.readOutsideText = false;
+    this.visualTaint = null;
     this.turnReadLocalOnly = false;
     this.sessionReadLocalOnly = false;
+    this.sessionLocalOnlySources.clear();
     this.deps.engine.clearSessionLocalOnly?.();
     this.instructionsDirty = false;
+    // The conversation saved at the last launch is over too: a message sent before the empty
+    // one below is written must not read it back in, with its text and its lock. A read
+    // already under way sees the count change and drops what it read.
+    this.conversationsStarted += 1;
+    this.savedConversationLoad = Promise.resolve();
     this.deps.engine.setHistory([]);
     // Unloading makes the next message start from a fresh system prompt with current memories.
     // Her test suite starts over hundreds of times and keeps the model in memory instead.
@@ -829,6 +1011,15 @@ export class Brain {
   }
 
   /** True while a chat turn is actively running. */
+  /**
+   * True while this conversation holds text from outside (a web page, a file, a command's
+   * output). Listeners that hand her data to other programs read it to apply the taint
+   * latch; it clears only when a new conversation starts.
+   */
+  hasReadOutsideText(): boolean {
+    return this.readOutsideText;
+  }
+
   isTurnActive(): boolean {
     return this.turnActive;
   }
@@ -1090,10 +1281,13 @@ export class Brain {
     const turnTaskId =
       message.taskId ?? this.deps.engine.routeSummary?.()?.activeTaskId ?? "default";
     this.activeTaskId = turnTaskId;
+    this.currentTicket = message.ticket ?? null;
     this.sessionTaskIds.add(turnTaskId);
     const turnDryRun = this.dryRunMode || message.dryRun === true;
     this.turnDryRun = turnDryRun;
-    const historyBeforeDryRun = turnDryRun ? [...deps.engine.getHistory()] : null;
+    // Taken once the saved conversation is read in (below): on the first turn after a launch,
+    // the history before that is empty, and putting it back would lose the conversation.
+    let historyBeforeDryRun: ChatHistoryItem[] | null = null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
     this.toolsDone = 0;
@@ -1128,24 +1322,32 @@ export class Brain {
       ...(message.correction ? { correction: true } : {}),
     });
 
+    let endModelOverride: (() => void) | null = null;
+    // The model off this machine the turn sends to (or was to), so that the cost audit also
+    // keeps the calls that sent nothing or were cut short.
+    const offMachine: { call: OffMachineCall | null } = { call: null };
     try {
-      if (!this.historyLoaded) {
-        this.historyLoaded = true;
-        // What old tool calls returned is not needed word for word after a restart.
-        const saved = trimOldResults(await this.loadHistory(), undefined, [NOTES_MARK, FORM_MARK]);
-        deps.engine.setHistory(saved);
-        // What an earlier session read is not known any more, so assume it read something.
-        if (saved.length > 0) this.readOutsideText = true;
+      // A one-off model is bound for this message's turn alone and taken off again in
+      // `finally`, before the next message in line starts: that one uses the task's own model.
+      if (message.modelOverride) {
+        endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
       }
+      await this.loadSavedConversationOnce();
+      if (turnDryRun) historyBeforeDryRun = [...deps.engine.getHistory()];
       await mkdir(deps.environment.workspace, { recursive: true });
       let effectiveMessageText = message.text;
+      // Latched again here: a new conversation may have begun since it was announced, and
+      // this turn puts the text into whichever conversation is current.
+      if (message.seenOnScreen) this.latchScreenSeen(message.seenOnScreen);
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
+        // Runs before this turn's off-machine consent is asked for, so it must never leave
+        // the machine: what it reads (a notification, a job's output) is local-only.
         const q = await this.quarantinedReader.summarizeUntrusted({
           source: "notice",
           sourceRef: "brain.announce",
           content: message.text,
-          classification: "private",
+          classification: "local-only",
           taskId: turnTaskId,
           signal,
         });
@@ -1169,6 +1371,9 @@ export class Brain {
       );
       const turnDataKinds = new Set<string>(["prompt"]);
       if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
+      // An announcement carrying outside text (a notification, a job's output, a calendar
+      // entry someone else wrote) is told by the local model: that text is local-only.
+      if (message.outsideText) turnDataKinds.add("local-only");
       if (message.allowHistoryTransfer === true) turnDataKinds.add("history");
       const privacyBuckets = {
         paths: turnPaths,
@@ -1333,7 +1538,18 @@ export class Brain {
         });
       };
 
-      const turnConsentedTargets = new Set<string>();
+      // Each off-machine target this turn may send to, and how the user consented to it
+      // (kept in the cost audit with the call).
+      const turnConsentedTargets = new Map<string, string>();
+      // Consent sent with the message covers this turn, and only the model it was given for:
+      // the one named with it, else the route the turn starts on. A model the turn escalates
+      // to is asked about in its own right. Only "allow-session" at the prompt (or the
+      // consent RPC) covers the turns after it.
+      const messageConsentTarget =
+        message.cloudConsent !== true
+          ? null
+          : (message.cloudConsentTarget ??
+            (activeLocality?.leavesMachine ? offMachineConsentKey(activeLocality) : null));
       const ensureOffMachineConsent = async (loc: {
         provider: string;
         scope: InferenceScope;
@@ -1342,39 +1558,69 @@ export class Brain {
       }): Promise<void> => {
         if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
         const consentKey = offMachineConsentKey(loc);
-        if (message.cloudConsent === true) {
+        if (turnConsentedTargets.has(consentKey)) return;
+        if (this.offMachineConsentedTargets.has(consentKey)) {
+          turnConsentedTargets.set(consentKey, "this session");
+          return;
+        }
+        if (messageConsentTarget === consentKey) {
+          turnConsentedTargets.set(consentKey, "this message");
+          return;
+        }
+        if (this.turnAway || deps.canPromptOffMachineConsent === false) {
+          throw new Error(
+            `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}).`,
+          );
+        }
+        const decision = await this.askUserDecision({
+          title: "Send prompt to off-machine model?",
+          detail: loc.label ?? `${loc.provider} (${loc.host ?? loc.scope})`,
+          note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
+          sensitive: false,
+          rememberable: true,
+          risk: "high-impact",
+        });
+        if (decision === "deny") {
+          throw new Error(
+            `Off-machine inference denied for ${loc.provider} (${loc.host ?? loc.scope}).`,
+          );
+        }
+        if (decision === "allow-session") {
           this.grantOffMachineConsent(consentKey);
-          turnConsentedTargets.add(consentKey);
         }
-        if (
-          !this.offMachineConsentedTargets.has(consentKey) &&
-          !turnConsentedTargets.has(consentKey)
-        ) {
-          if (this.turnAway || deps.canPromptOffMachineConsent === false) {
-            throw new Error(
-              `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}).`,
-            );
-          }
-          const decision = await this.askUserDecision({
-            title: "Send prompt to off-machine model?",
-            detail: loc.label ?? `${loc.provider} (${loc.host ?? loc.scope})`,
-            note: "This turn will send your prompt off this computer. Saved memories remain excluded by default.",
-            sensitive: false,
-            rememberable: true,
-            risk: "high-impact",
-          });
-          if (decision === "deny") {
-            throw new Error(
-              `Off-machine inference denied for ${loc.provider} (${loc.host ?? loc.scope}).`,
-            );
-          }
-          if (decision === "allow-session") {
-            this.grantOffMachineConsent(consentKey);
-          }
-          turnConsentedTargets.add(consentKey);
-        }
+        turnConsentedTargets.set(
+          consentKey,
+          decision === "allow-session" ? "asked, allowed for the session" : "asked, allowed once",
+        );
+      };
+      const consentNote = (consentKey: string): string => {
+        const basis = turnConsentedTargets.get(consentKey);
+        return basis ? `; consent ${consentKey} (${basis})` : "";
       };
 
+      if (!turnDryRun) {
+        const heldBack = deps.engine.heldBackOffMachineRoute?.(turnTaskId) ?? null;
+        if (heldBack) {
+          // Bound off this machine, but the router kept this turn here: nothing is sent.
+          const { reason } = heldBack;
+          this.recordOffMachineCall(turnTaskId, heldBack, "model_call_blocked", reason, []);
+        } else if (activeLocality?.leavesMachine) {
+          const provider = toProviderKind(activeLocality.provider) ?? "openai";
+          const routeBinding = deps.engine.routeSummary?.()?.binding ?? null;
+          offMachine.call = {
+            provider,
+            modelId:
+              routeBinding?.provider === provider
+                ? routeBinding.modelId
+                : deps.config.value.inference.model.trim() || "unknown",
+            locality: activeLocality.scope,
+            dataKinds: turnDataKinds,
+            sent: false,
+            settled: false,
+            consentKey: offMachineConsentKey(activeLocality),
+          };
+        }
+      }
       if (activeLocality?.leavesMachine && !turnDryRun) {
         await assertOffMachineStepAllowed({
           provider: toProviderKind(activeLocality.provider),
@@ -1576,28 +1822,71 @@ export class Brain {
                 label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
               })
             : ctx.systemPrompt;
-        await assertOffMachineStepAllowed(
-          { provider: targetProvider, locality: targetLocality },
-          [effectiveSystem, ctx.messages],
+        const sameAsInitialTarget = Boolean(
+          activeLocality?.leavesMachine &&
+            toProviderKind(activeLocality.provider) === targetProvider &&
+            activeLocality.scope === targetLocality &&
+            (ctx.host === undefined || ctx.host === activeLocality.host),
         );
+        const stepTarget = {
+          provider: targetProvider ?? ctx.provider ?? "openai-compatible",
+          scope: targetLocality,
+          host: ctx.host ?? null,
+        };
+        // The call this step replaced, when it starts one to a model off this machine that
+        // the turn did not start on (the cascade escalated); undefined otherwise.
+        let replacedCall: OffMachineCall | null | undefined;
         if (targetLeavesMachine && !turnDryRun) {
-          const sameAsInitialTarget = Boolean(
-            activeLocality?.leavesMachine &&
-              toProviderKind(activeLocality.provider) === targetProvider &&
-              activeLocality.scope === targetLocality &&
-              (ctx.host === undefined || ctx.host === activeLocality.host),
-          );
-          if (!sameAsInitialTarget) {
-            await ensureOffMachineConsent({
-              provider: targetProvider ?? ctx.provider ?? "openai-compatible",
-              scope: targetLocality,
-              host: ctx.host ?? null,
-            });
+          const provider = targetProvider ?? "openai";
+          const current = offMachine.call;
+          if (!current || current.provider !== provider || current.locality !== targetLocality) {
+            const escalation = deps.engine.getModelRouter?.()?.getEscalationTarget();
+            replacedCall = current;
+            offMachine.call = {
+              provider,
+              modelId: escalation?.provider === provider ? escalation.modelId : "unknown",
+              locality: targetLocality,
+              dataKinds: turnDataKinds,
+              sent: false,
+              settled: false,
+              consentKey: offMachineConsentKey(stepTarget),
+            };
           }
+        }
+        try {
+          await assertOffMachineStepAllowed(
+            { provider: targetProvider, locality: targetLocality },
+            [effectiveSystem, ctx.messages],
+          );
+          // Consent is per model: one given for the route the turn started on does not
+          // carry it on to a different model it escalates to.
+          if (targetLeavesMachine && !turnDryRun && !sameAsInitialTarget) {
+            await ensureOffMachineConsent(stepTarget);
+          }
+        } catch (error) {
+          const refused = offMachine.call;
+          if (
+            replacedCall !== undefined &&
+            !sameAsInitialTarget &&
+            ctx.step === 0 &&
+            refused &&
+            !refused.sent
+          ) {
+            // An escalation refused before it sent anything: kept as held back, and the
+            // reply the turn already has stands.
+            const reason = error instanceof Error ? error.message : String(error);
+            refused.settled = true;
+            this.recordOffMachineCall(turnTaskId, refused, "model_call_blocked", reason, []);
+            offMachine.call = replacedCall;
+            throw new EscalationRefusedError(reason);
+          }
+          throw error;
         }
         if (!targetLeavesMachine) {
           return {};
         }
+        // Allowed and consented: this step's prompt now goes.
+        if (offMachine.call && !turnDryRun) offMachine.call.sent = true;
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         return {
@@ -1726,12 +2015,28 @@ export class Brain {
           deps.emit({ type: "caution", message: followUp.notice });
         }
         if (followUp.correction) {
+          // Part of the same message: it runs under the message's task (so stopping the task
+          // drops it), and the message's ticket settles only once the correction is done.
+          // It keeps the message's one-off model, consent and dry-run choice, so the
+          // correction goes to the same model under the same terms as the reply it corrects.
           this.backlog.unshift({
             text: followUp.correction.text,
             spoken: message.spoken,
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
+            ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+            ...(message.ticket ? { ticket: message.ticket } : {}),
+            ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+            ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+            // The consent covers the model it was given for, in the correction as in the reply.
+            ...(message.cloudConsentTarget !== undefined
+              ? { cloudConsentTarget: message.cloudConsentTarget }
+              : {}),
+            ...(message.allowHistoryTransfer !== undefined
+              ? { allowHistoryTransfer: message.allowHistoryTransfer }
+              : {}),
+            ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
           });
         }
       }
@@ -1854,7 +2159,10 @@ export class Brain {
           provider: traceProvider,
           modelId: traceModelId,
           locality: traceLocality,
-          seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}`,
+          // Off this machine, the entry names the model the user consented to, and how.
+          seenSummary: `turn:${message.correction ? "again" : message.event ? "ship" : "user"}${
+            activeLocality?.leavesMachine ? consentNote(offMachineConsentKey(activeLocality)) : ""
+          }`,
           disclosedDataKinds: [...auditDataKinds],
           disclosedTargets: [`${traceProvider}:${traceModelId}`],
           inputTokens: auditInputTokens,
@@ -1864,7 +2172,19 @@ export class Brain {
           explicitCostUsd: turnCostUsd,
           dryRun: turnDryRun,
         });
+        const call = offMachine.call;
+        if (call?.sent && (call.provider !== traceProvider || call.locality !== traceLocality)) {
+          // The turn was escalated to a model off this machine: that call is kept as well.
+          this.recordOffMachineCall(
+            turnTaskId,
+            call,
+            "model_call",
+            `turn:escalated${consentNote(call.consentKey)}`,
+            this.offMachineDataKinds(call),
+          );
+        }
       }
+      if (!signal.aborted && offMachine.call) offMachine.call.settled = true;
       if (!signal.aborted && deps.onTrace) {
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
@@ -1920,6 +2240,13 @@ export class Brain {
         }
       }
     } catch (error) {
+      const call = offMachine.call;
+      if (call && !call.sent && !call.settled) {
+        // Stopped before anything was sent: no consent, policy kept the data here, or a failure.
+        call.settled = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.recordOffMachineCall(turnTaskId, call, "model_call_blocked", reason, []);
+      }
       if (!signal.aborted) {
         console.error("[brain]", error);
         deps.emit({
@@ -1928,6 +2255,18 @@ export class Brain {
         });
       }
     } finally {
+      const call = offMachine.call;
+      if (call?.sent && !call.settled) {
+        // Its prompt went out, but the turn was stopped or failed before the call finished.
+        call.settled = true;
+        this.recordOffMachineCall(
+          turnTaskId,
+          call,
+          "model_call_aborted",
+          signal.aborted ? "stopped" : "failed",
+          this.offMachineDataKinds(call),
+        );
+      }
       // An event cut off before she said a word (the user spoke, or pressed stop) has not
       // been told. It goes back in line once, so a reminder is not silently lost.
       const untold = signal.aborted && message.event && !message.correction && !this.replyHasText;
@@ -1959,8 +2298,68 @@ export class Brain {
           console.warn("[brain] could not put the notifications out of mind:", error);
         }
       }
+      if (endModelOverride) {
+        try {
+          endModelOverride();
+        } catch (error) {
+          console.warn("[brain] could not put the task's own model back:", error);
+        }
+      }
       this.turnDryRun = false;
       this.finishReply(turnDryRun);
+    }
+  }
+
+  /** Binds `override` to `taskId` and returns what puts the previous binding back. */
+  private beginTurnModelOverride(taskId: string, override: TurnModelOverride): () => void {
+    const { engine } = this.deps;
+    const previous = engine.getDirectTaskBinding(taskId);
+    engine.bindTaskModel({ taskId, provider: override.provider, modelId: override.modelId });
+    this.deps.onRouteChanged?.();
+    return () => {
+      engine.restoreDirectTaskBinding(taskId, previous);
+      this.deps.onRouteChanged?.();
+    };
+  }
+
+  /** What a turn carried to a model off this machine: its own data and its tools' results. */
+  private offMachineDataKinds(call: OffMachineCall): string[] {
+    const kinds = new Set<string>(["prompt", ...call.dataKinds]);
+    for (const record of this.turnTools) {
+      for (const kind of disclosedKindsForTool(record.tool)) kinds.add(kind);
+    }
+    return [...kinds];
+  }
+
+  /** Keeps a call to a model off this machine in the cost audit: made, held back or cut short. */
+  private recordOffMachineCall(
+    taskId: string,
+    call: { provider: ProviderKind; modelId: string; locality: ProviderLocality },
+    kind: "model_call" | "model_call_blocked" | "model_call_aborted",
+    reason: string,
+    dataKinds: readonly string[],
+  ): void {
+    if (!this.costAudit) return;
+    const sentNothing = kind === "model_call_blocked";
+    try {
+      this.costAudit.record({
+        taskId,
+        kind,
+        provider: call.provider,
+        modelId: call.modelId,
+        locality: call.locality,
+        seenSummary:
+          kind === "model_call_blocked"
+            ? `turn: blocked, nothing sent (${reason})`
+            : kind === "model_call_aborted"
+              ? `turn: sent, then ${reason}`
+              : reason,
+        disclosedDataKinds: sentNothing ? [] : [...dataKinds],
+        disclosedTargets: sentNothing ? [] : [`${call.provider}:${call.modelId}`],
+        estimatedTokens: true,
+      });
+    } catch (error) {
+      console.warn("[brain] could not record the off-machine call in the cost audit:", error);
     }
   }
 
@@ -1980,6 +2379,12 @@ export class Brain {
       this.deps.emit({ type: "reply-end" });
     }
     this.turnActive = false;
+    // Settled unless the same message waits to be told again (an event put back in line).
+    const ticket = this.currentTicket;
+    this.currentTicket = null;
+    if (ticket && !this.backlog.some((message) => message.ticket === ticket)) {
+      ticket.settle("finished");
+    }
     if (!skipPersist) {
       void this.saveHistory();
     }
@@ -2197,8 +2602,11 @@ export class Brain {
         renderedCommand?: string;
         renderedAction?: string;
         verdict: { decision: string; reason?: string; sensitive?: boolean };
+        /** The exact call that runs if approved (tool, target, text), from the runner. */
+        exactAction?: string;
       }): Promise<boolean> => {
         const detail =
+          ctx.exactAction ??
           ctx.renderedCommand ??
           ctx.renderedAction ??
           (Object.keys(ctx.renderedArgs).length > 0
@@ -2255,6 +2663,7 @@ export class Brain {
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
@@ -2307,6 +2716,8 @@ export class Brain {
                 approveStep: makeApproveStep(wf.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                // A step that pictured the screen latches her too: its output comes back here.
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
@@ -2336,6 +2747,9 @@ export class Brain {
         // Taint only on actual outside text / MCP tool results; server descriptions are sanitized
         // and separately gate persistence/exfiltration built-ins via `mcpSchemasOffered`.
         readOutsideText: this.readOutsideText,
+        ...(this.visualTaint
+          ? { visualTaint: true, visualTaintSource: this.visualTaint.source }
+          : {}),
         mcpSchemasOffered: this.offeredNow.some((name) => name.startsWith("mcp:")),
         userAddress: deps.config.value.character.userAddress,
         protectedFiles: deps.ship ? [deps.ship.deckLogFile] : [],
@@ -2375,6 +2789,7 @@ export class Brain {
                 mcp.verdictForTool(toolName, {
                   workspace: deps.environment.workspace,
                   readOutsideText: this.readOutsideText,
+                  ...(this.visualTaint ? { visualTaint: true } : {}),
                   handsOff: deps.config.value.handsOff,
                 }),
             }
@@ -2422,11 +2837,19 @@ export class Brain {
       noteOutsideText: () => {
         this.readOutsideText = true;
       },
-      noteLocalOnly: () => {
+      // Every tool that pictures the screen (looking, finding words to click, grounding a
+      // click, a workflow step that does either) latches here, through `noteScreenSeen`.
+      noteVisualTaint: (seen) => {
+        this.readOutsideText = true;
+        this.visualTaint = { source: seen.app ?? seen.source };
+      },
+      noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
         this.sessionReadLocalOnly = true;
+        for (const source of sources ?? []) this.sessionLocalOnlySources.add(source);
         deps.engine.markSessionLocalOnly?.();
       },
+      localOnlyRead: () => (this.sessionReadLocalOnly ? [...this.sessionLocalOnlySources] : null),
       isOffMachineRoute: () => {
         const loc =
           deps.engine.effectiveLocality?.(this.activeTaskId) ?? deps.engine.inferenceLocality?.();
@@ -2440,6 +2863,10 @@ export class Brain {
       },
       signal: () => this.abort?.signal,
       ran: (toolName) => {
+        // What it returns stays on this computer (a memory, a notification, an agenda entry):
+        // from now on every turn of this conversation stays on this machine, whatever model
+        // the task is bound to, a one-turn override or consent, until a new conversation.
+        if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) deps.engine.markSessionLocalOnly?.();
         if (
           ACTION_TOOLS.has(toolName) ||
           (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
@@ -2599,17 +3026,47 @@ export class Brain {
     return decision === "allow" || decision === "allow-session";
   }
 
-  private async loadHistory(): Promise<ChatHistoryItem[]> {
+  private get history(): SealedDocument {
+    this.historyDocument ??= new SealedDocument(this.deps.historyFile, this.deps.encryptedStore);
+    return this.historyDocument;
+  }
+
+  /**
+   * Picks the conversation saved at the last launch up again, the first time it is needed:
+   * a turn, or "take back" before any turn. Callers share one read, so neither can start
+   * on an empty conversation while the other is still reading it.
+   */
+  private loadSavedConversationOnce(): Promise<void> {
+    this.savedConversationLoad ??= (async () => {
+      const conversation = this.conversationsStarted;
+      const { items, localOnly } = await this.loadHistory();
+      // What old tool calls returned is not needed word for word after a restart.
+      const saved = trimOldResults(items, undefined, [NOTES_MARK, FORM_MARK]);
+      if (this.conversationsStarted !== conversation) return;
+      this.deps.engine.setHistory(saved);
+      // What an earlier session read is not known any more, so assume it read something.
+      if (saved.length > 0) this.readOutsideText = true;
+      // The same conversation, carried over a restart: if it had read local-only data (a
+      // memory, a notification), it still stays on this machine until a new one starts. The
+      // lock is saved with it, as the exchange that read the data may have fallen out of what
+      // is kept or been folded into a summary; an older save shows it only by that exchange.
+      if (localOnly || saved.some(readLocalOnlyData)) this.deps.engine.markSessionLocalOnly?.();
+    })();
+    return this.savedConversationLoad;
+  }
+
+  private async loadHistory(): Promise<{ items: ChatHistoryItem[]; localOnly: boolean }> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.deps.historyFile, "utf8"));
-      if (isHistory(parsed)) return parsed;
+      const text = await this.history.read();
+      if (text === null) return { items: [], localOnly: false };
+      const parsed: unknown = JSON.parse(text);
+      if (isHistory(parsed)) return { items: parsed, localOnly: false };
+      if (isLockedHistory(parsed)) return { items: parsed.items, localOnly: true };
       console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[brain] could not read the saved conversation:", error);
-      }
+      console.warn("[brain] could not read the saved conversation:", error);
     }
-    return [];
+    return { items: [], localOnly: false };
   }
 
   private saveHistory(): Promise<void> {
@@ -2619,16 +3076,15 @@ export class Brain {
     );
     // A conversation must begin with the user speaking, or the model's template rejects it.
     const firstUser = items.findIndex((item) => item.type === "user");
-    const payload = JSON.stringify(firstUser === -1 ? [] : items.slice(firstUser));
-    const file = this.deps.historyFile;
+    const kept = firstUser === -1 ? [] : items.slice(firstUser);
+    // A conversation that read local-only data is saved with its lock (see
+    // `loadSavedConversationOnce`); any other is saved as a plain list, as before.
+    const locked = this.deps.engine.isSessionLocalOnly?.() === true;
+    const payload = JSON.stringify(locked ? { localOnly: true, items: kept } : kept);
+    const history = this.history;
     this.saveChain = this.saveChain
       .catch(() => undefined)
-      .then(async () => {
-        await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
-      })
+      .then(() => history.write(payload))
       .catch((error: unknown) => console.warn("[brain] could not save the conversation:", error));
     return this.saveChain;
   }

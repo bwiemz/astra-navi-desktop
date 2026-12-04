@@ -5,10 +5,18 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CausalDryRunner } from "../src/core/dryRun.ts";
 import { TOOLS } from "../src/core/permissions.ts";
-import { compileSafeRegex } from "../src/core/safeRegex.ts";
 import {
+  compileSafeRegex,
+  MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH,
+  MAX_SAFE_REGEX_INPUT_LENGTH,
+  testSafeRegex,
+  testSafeRegexSync,
+} from "../src/core/safeRegex.ts";
+import {
+  type CompiledSkill,
   CompiledSkillStore,
   dryRunValidateSkill,
+  renderSkillSteps,
   synthesizeSkillFromTrajectories,
 } from "../src/core/skillCompiler.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
@@ -21,6 +29,22 @@ async function makeTempDir(prefix = "astra-safe-regex-"): Promise<string> {
   tempDirs.push(dir);
   return dir;
 }
+
+/**
+ * RegExp modifiers (`(?i:...)`) are new in V8 12.5 (Node 23+). The project needs Node 24
+ * (package.json engines), but the cases that compile and RUN such a pattern can only pass on
+ * an engine that has them, so they say so and are skipped elsewhere. Cases that expect a
+ * modifier pattern to be REJECTED do not depend on the engine: compileSafeRegex judges
+ * safety on its own parse before the engine sees the pattern.
+ */
+const engineHasRegexModifiers = ((): boolean => {
+  try {
+    new RegExp("(?i:a)");
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -192,14 +216,16 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
         sample: "a1b2c3",
         expected: true,
       },
+      // These two can take time growing with the square of the text, so they are run on
+      // text within MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH (8,192); longer text is refused.
       {
         pattern: "[^=]*=.*",
-        sample: `${"k".repeat(10000)}=${"v".repeat(10000)}`,
+        sample: `${"k".repeat(4000)}=${"v".repeat(4000)}`,
         expected: true,
       },
       {
         pattern: "[^/]+/[^/]+",
-        sample: `${"dir".repeat(3000)}/${"file".repeat(3000)}`,
+        sample: `${"dir".repeat(1300)}/${"file".repeat(1000)}`,
         expected: true,
       },
       {
@@ -210,16 +236,6 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       {
         pattern: "\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}",
         sample: "192.168.1",
-        expected: true,
-      },
-      {
-        pattern: "(?i:a|b)+$",
-        sample: "aBbAa",
-        expected: true,
-      },
-      {
-        pattern: "(?i:[^\\u00e9]|\\u00c9)+$",
-        sample: `${"a".repeat(10000)}\u00e9\u00c9`,
         expected: true,
       },
       {
@@ -251,6 +267,26 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       expect(performance.now() - start, pattern).toBeLessThan(10);
     }
   });
+
+  it.runIf(engineHasRegexModifiers)(
+    "accepts and runs legitimate inline-modifier patterns (needs RegExp modifiers: V8 12.5 / Node 23+)",
+    () => {
+      const modifierPatterns: Array<{ pattern: string; sample: string; expected: boolean }> = [
+        { pattern: "(?i:a|b)+$", sample: "aBbAa", expected: true },
+        {
+          pattern: "(?i:[^\\u00e9]|\\u00c9)+$",
+          sample: `${"a".repeat(8000)}\u00e9\u00c9`,
+          expected: true,
+        },
+      ];
+      for (const { pattern, sample, expected } of modifierPatterns) {
+        const re = compileSafeRegex(pattern, "valid");
+        const start = performance.now();
+        expect(re.test(sample), pattern).toBe(expected);
+        expect(performance.now() - start, pattern).toBeLessThan(10);
+      }
+    },
+  );
 
   it("rejects exponential unquantified and ?-quantified alternation chains in < 50ms", () => {
     const unquantifiedAndOptionalVectors = [
@@ -408,9 +444,14 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       );
     }
 
+    // `[^=]*=.*` is quadratic on text with no "=", so it is run only on text up to
+    // MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH; 60K characters are refused at once.
     const kvRe = compileSafeRegex("[^=]*=.*", "kvDisjoint");
     const tKv = performance.now();
-    expect(kvRe.test(`${"k".repeat(30000)}=${"v".repeat(30000)}`)).toBe(true);
+    expect(kvRe.test(`${"k".repeat(4000)}=${"v".repeat(4000)}`)).toBe(true);
+    expect(() => kvRe.test(`${"k".repeat(30000)}=${"v".repeat(30000)}`)).toThrow(
+      /Refused to match/,
+    );
     expect(performance.now() - tKv).toBeLessThan(ciBudget(50));
   });
 
@@ -595,5 +636,319 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
 
       expect(performance.now() - t0, evil).toBeLessThan(1000);
     }
+  });
+});
+
+describe("compileSafeRegex input cap: quadratic patterns on 256K characters", () => {
+  const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
+  const BIG = 262_144;
+  // Accepted by the structural checks, yet quadratic on text where no match starts early:
+  // before the cap, `\s+$` took ~0.5 s on 32K characters and ~30 s on 256K.
+  const quadratic: Array<[string, (n: number) => string]> = [
+    ["\\s+$", (n) => `${" ".repeat(n)}x`],
+    ["\\d+x", (n) => "1".repeat(n)],
+    [".*x", (n) => "a".repeat(n)],
+    ["[a-z]+\\d+$", (n) => `${"a".repeat(n)}!`],
+    ["\\w+@\\w+", (n) => "a".repeat(n)],
+    ["[^=]*=.*x", (n) => "k".repeat(n)],
+  ];
+
+  it("refuses 256K-character text for patterns quadratic in it, in under 50 ms", () => {
+    for (const [pattern, make] of quadratic) {
+      const re = compileSafeRegex(pattern, "quadratic");
+      const text = make(BIG);
+      const t0 = performance.now();
+      expect(() => re.test(text), pattern).toThrow(/Refused to match quadratic/);
+      expect(performance.now() - t0, pattern).toBeLessThan(ciBudget(50));
+    }
+  });
+
+  it("still runs them on text up to the cap, in bounded time", () => {
+    for (const [pattern, make] of quadratic) {
+      const re = compileSafeRegex(pattern, "quadratic");
+      const text = make(MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH - 1);
+      const t0 = performance.now();
+      expect(re.test(text), pattern).toBe(false);
+      // ~20-30 ms measured on the development machine; generous for a shared CPU.
+      expect(performance.now() - t0, pattern).toBeLessThan(ciBudget(250));
+    }
+  });
+
+  it("caps every way of matching: exec, test, match, matchAll, replace, split, search", () => {
+    const re = compileSafeRegex("\\s+$", "quadratic");
+    const text = `${" ".repeat(BIG)}x`;
+    const t0 = performance.now();
+    expect(() => re.exec(text)).toThrow(/Refused to match/);
+    expect(() => text.match(re)).toThrow(/Refused to match/);
+    expect(() => text.replace(re, "")).toThrow(/Refused to match/);
+    expect(() => text.split(re)).toThrow(/Refused to match/);
+    expect(() => text.search(re)).toThrow(/Refused to match/);
+    expect(performance.now() - t0).toBeLessThan(ciBudget(50));
+  });
+
+  it("lets linear-time patterns read long text, up to a hard cap", () => {
+    const saved = compileSafeRegex("Saved \\d+ files", "linear");
+    const anchored = compileSafeRegex("^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$", "linear");
+    const longOutput = `${"x".repeat(60_000)}\nSaved 3 files`;
+    const t0 = performance.now();
+    expect(saved.test(longOutput)).toBe(true);
+    expect(anchored.test(`${"a".repeat(60_000)}!`)).toBe(false);
+    // split() copies the pattern through its species constructor: the copy keeps the limit.
+    expect(longOutput.split(saved)).toHaveLength(2);
+    expect(performance.now() - t0).toBeLessThan(ciBudget(50));
+    expect(() => saved.test("1".repeat(MAX_SAFE_REGEX_INPUT_LENGTH + 1))).toThrow(
+      /Refused to match linear/,
+    );
+    expect(() => "1".repeat(MAX_SAFE_REGEX_INPUT_LENGTH + 1).split(saved)).toThrow(
+      /Refused to match linear/,
+    );
+  });
+
+  it("fails a workflow step and a parameter check at once instead of hanging the runner", async () => {
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const rec = new WorkflowRecorder({ dataDir });
+    await rec.startRecording({
+      name: "Long Output",
+      paramsSchema: {
+        type: "object",
+        properties: { amount: { type: "string", pattern: "\\d+x" } },
+      },
+    });
+    await rec.recordStep({
+      id: "s1",
+      tier: "os_api",
+      tool: TOOLS.calculate,
+      args: { expression: "1+1" },
+      expectedOutputPattern: "\\s+$",
+    });
+    const spec = await rec.stopRecording();
+    await rec.save(spec);
+    let runs = 0;
+    let repairs = 0;
+    const runner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      recorder: rec,
+      stepExecutor: async () => {
+        runs += 1;
+        return { ok: true, output: `${" ".repeat(BIG)}x` };
+      },
+      repairModel: async () => {
+        repairs += 1;
+        return { expectedOutputPattern: "x" };
+      },
+    });
+
+    const t0 = performance.now();
+    const res = await runner.execute(spec.id, {});
+    expect(res.ok).toBe(false);
+    expect(res.reason).toMatch(/Refused to match step "s1" expectedOutputPattern/);
+    // The step had already run: it is not repaired and run a second time.
+    expect(runs).toBe(1);
+    expect(repairs).toBe(0);
+    await expect(runner.execute(spec.id, { amount: "1".repeat(BIG) })).rejects.toThrow(
+      /Refused to match parameter "amount"/,
+    );
+    expect(performance.now() - t0).toBeLessThan(ciBudget(250));
+  });
+
+  it("checks a step's whole output up to 8,192 characters for a possibly-quadratic pattern and 65,536 otherwise, and refuses one more", async () => {
+    expect(MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH).toBe(8_192);
+    expect(MAX_SAFE_REGEX_INPUT_LENGTH).toBe(65_536);
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const rec = new WorkflowRecorder({ dataDir });
+    let output = "";
+    const runner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      recorder: rec,
+      stepExecutor: async () => ({ ok: true, output }),
+    });
+    const record = async (name: string, expectedOutputPattern: string): Promise<string> => {
+      await rec.startRecording({ name });
+      await rec.recordStep({
+        id: "s1",
+        tier: "os_api",
+        tool: TOOLS.calculate,
+        args: { expression: "1+1" },
+        expectedOutputPattern,
+      });
+      const spec = await rec.stopRecording();
+      await rec.save(spec);
+      return spec.id;
+    };
+    // `\s+$` can take time that grows with the square of the text; `DONE$` cannot.
+    const quadratic = await record("Quadratic Check", "\\s+$");
+    const linear = await record("Linear Check", "DONE$");
+    const run = async (id: string, text: string): Promise<{ ok: boolean; reason?: string }> => {
+      output = text;
+      return runner.execute(id, {});
+    };
+
+    expect(await run(quadratic, `${"a".repeat(8_191)} `)).toMatchObject({ ok: true });
+    expect((await run(quadratic, `${"a".repeat(8_192)} `)).reason).toBe(
+      'Refused to match step "s1" expectedOutputPattern: the text is 8193 characters, more than the 8192 this pattern may safely be run on.',
+    );
+    // The other pattern reads text far past 8,192 characters, up to 65,536.
+    expect(await run(linear, `${"x".repeat(8_189)}DONE`)).toMatchObject({ ok: true });
+    expect(await run(linear, `${"x".repeat(65_532)}DONE`)).toMatchObject({ ok: true });
+    expect((await run(linear, `${"x".repeat(65_533)}DONE`)).reason).toBe(
+      'Refused to match step "s1" expectedOutputPattern: the text is 65537 characters, more than the 65536 this pattern may safely be run on.',
+    );
+  });
+});
+
+describe("long text is matched a piece at a time when that gives the same answer", () => {
+  const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
+  const CAP = MAX_SAFE_REGEX_INPUT_LENGTH;
+  const filler = (n: number): string => "x".repeat(n);
+  /** The answer from matching the whole text at once, with no limit. */
+  const whole = (pattern: string, text: string): boolean => new RegExp(pattern).test(text);
+
+  it("finds a bounded match wherever it falls, including across the joins between windows", () => {
+    const re = compileSafeRegex("DONE-\\d{2}", "bounded");
+    // Windows overlap by the longest match plus one, so every join is near a multiple of the
+    // stride: try every position close to the first few joins.
+    const stride = CAP - "DONE-42".length - 2;
+    for (const join of [stride, 2 * stride]) {
+      for (let at = join - 12; at <= join + 12; at += 1) {
+        const text = `${filler(at)}DONE-42${filler(3 * CAP - at)}`;
+        expect(testSafeRegexSync(re, text), `at ${at}`).toBe(true);
+      }
+    }
+    expect(testSafeRegexSync(re, filler(3 * CAP))).toBe(false);
+  });
+
+  it("does not take a window's edge for the start or end of the text", () => {
+    const stride = CAP - "abc".length - 2;
+    const cases: Array<[string, string]> = [
+      // `^` and `\b` must not fire where a window begins mid-text.
+      ["^abc", `${filler(stride)}abc${filler(CAP)}`],
+      ["\\babc", `${filler(stride)}abc${filler(CAP)}`],
+      ["^abc", `${filler(stride - 1)}abc${filler(CAP)}`],
+      // `$` and `\b` must not fire where a window ends mid-text.
+      ["abc$", `${filler(stride + 1)}abc${filler(CAP)}`],
+      ["abc\\b", `${filler(stride + 1)}abcx${filler(CAP)}`],
+      ["abc$", `${filler(2 * CAP)}abc`],
+      ["^abc", `abc${filler(2 * CAP)}`],
+      ["\\Babc", `${filler(stride)}abc${filler(CAP)}`],
+    ];
+    for (const [pattern, text] of cases) {
+      const re = compileSafeRegex(pattern, "edges");
+      expect(testSafeRegexSync(re, text), pattern).toBe(whole(pattern, text));
+    }
+  });
+
+  it("matches a pattern with no length limit line by line when no match can cross a line", () => {
+    const re = compileSafeRegex("Saved \\d+ files", "lines");
+    const lines = Array.from({ length: 20_000 }, (_, i) => `step ${i}: copying`);
+    const found = [...lines.slice(0, 15_000), "Saved 1234 files", ...lines.slice(15_000)];
+    expect(found.join("\n").length).toBeGreaterThan(4 * CAP);
+    expect(testSafeRegexSync(re, found.join("\n"))).toBe(true);
+    expect(testSafeRegexSync(re, lines.join("\n"))).toBe(false);
+    // `^` still means the start of the text, and `$` its end.
+    const anchoredStart = compileSafeRegex("^Saved \\d+", "lines");
+    expect(testSafeRegexSync(anchoredStart, found.join("\n"))).toBe(false);
+    expect(testSafeRegexSync(anchoredStart, ["Saved 9", ...lines].join("\n"))).toBe(true);
+    const anchoredEnd = compileSafeRegex("copying\\d*$", "lines");
+    expect(testSafeRegexSync(anchoredEnd, `${lines.join("\n")}\nend`)).toBe(false);
+    expect(testSafeRegexSync(anchoredEnd, lines.join("\n"))).toBe(true);
+  });
+
+  it("refuses only what it cannot match exactly or in bounded time, and says why", () => {
+    const longLines = Array.from({ length: 10_000 }, () => "1111111111").join("\n");
+    expect(() => testSafeRegexSync(compileSafeRegex("\\d+x", "quadratic"), longLines)).toThrow(
+      /Refused to match quadratic: the text is \d+ characters, and .*grows with the square of the text/,
+    );
+    expect(() => testSafeRegexSync(compileSafeRegex("<[^<]*>", "crossing"), longLines)).toThrow(
+      /can match across line breaks, so it cannot be checked a piece at a time/,
+    );
+    expect(() =>
+      testSafeRegexSync(compileSafeRegex("Saved \\d+ files", "one line"), filler(2 * CAP)),
+    ).toThrow(/line 1 is 131072 characters long/);
+  });
+
+  it("matches megabytes in bounded time, yielding between pieces", async () => {
+    const re = compileSafeRegex("build=ok-\\d{2}", "big");
+    const text = `${filler(4_000_000)}build=ok-17`;
+    let ticks = 0;
+    const ticker = setInterval(() => (ticks += 1), 0);
+    const t0 = performance.now();
+    try {
+      expect(await testSafeRegex(re, text)).toBe(true);
+    } finally {
+      clearInterval(ticker);
+    }
+    expect(performance.now() - t0).toBeLessThan(ciBudget(2_000));
+    expect(ticks).toBeGreaterThan(0);
+  });
+
+  it("checks file_contains on a file longer than the limit instead of failing it", async () => {
+    const src = await makeTempDir("astra-long-file-");
+    await writeFile(join(src, "build.log"), `${"compiling...\n".repeat(20_000)}build=ok-17\n`);
+    const runner = new CausalDryRunner({ exec: async () => ({ stdout: "", stderr: "" }) });
+    const res = await runner.dryRunShellPipeline({
+      targetDir: src,
+      isolatedOnly: false,
+      steps: [{ title: "Nothing", command: "true" }],
+      postConditions: [
+        { kind: "file_contains", path: "build.log", pattern: "build=ok-\\d{2}" },
+        { kind: "file_contains", path: "build.log", pattern: "^compiling" },
+        { kind: "file_contains", path: "build.log", pattern: "build=failed" },
+        { kind: "file_contains", path: "build.log", pattern: "\\w+=ok" },
+      ],
+    });
+    expect(res.postConditions.map((p) => p.passed)).toEqual([true, true, false, false]);
+    expect(res.postConditions[3]?.detail).toMatch(/grows with the square of the text/);
+  });
+
+  it("checks a skill parameter longer than the limit, and says why when it cannot", () => {
+    const skill: CompiledSkill = {
+      id: "skill-long-param",
+      name: "Long Param",
+      slug: "long-param",
+      description: "Echoes a ticket reference.",
+      params: [
+        {
+          name: "ticket",
+          type: "string",
+          description: "Ticket",
+          required: true,
+          pattern: "[A-Z]{2}-\\d{4}",
+        },
+        {
+          name: "email",
+          type: "string",
+          description: "Email",
+          required: false,
+          pattern: "\\w+@\\w+",
+        },
+      ],
+      steps: [
+        { tool: "calculate", argsTemplate: { expression: "{{ticket}}" }, capability: "compute" },
+      ],
+      requiredCapabilities: ["compute"],
+      status: "active",
+      verifiedRuns: 1,
+      createdAt: "2026-12-04T00:00:00.000Z",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+      ratifiedAt: null,
+      driftReason: null,
+      sayings: [],
+    };
+    const ticket = `${"note ".repeat(30_000)}AB-1234`;
+    expect(renderSkillSteps(skill, { ticket })[0]?.args["expression"]).toBe(ticket);
+    expect(() => renderSkillSteps(skill, { ticket: "note ".repeat(30_000) })).toThrow(
+      /failed format validation/,
+    );
+    expect(() =>
+      renderSkillSteps(skill, { ticket: "AB-1234", email: `${"a".repeat(10_000)}@b` }),
+    ).toThrow(/Refused to match parameter "email".*grows with the square of the text/);
   });
 });

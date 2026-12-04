@@ -1,4 +1,5 @@
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -10,6 +11,7 @@ import { A2aPolicyEngine } from "../src/core/a2aPolicyEngine.ts";
 import { A2aTransport, validateA2aPeerUrl, type A2aSignedEnvelope } from "../src/core/a2aTransport.ts";
 import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
 import { certDerSha256 } from "../src/core/lanOffload.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { canonicalJsonBytes } from "../src/core/pluginSdk.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { collectConfigRedactionLists, buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
@@ -354,12 +356,15 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     const kpB = genEd25519();
     const certA = genCert("a2a-lim-a");
     const certB = genCert("a2a-lim-b");
-    const tokB = "astra_tok_a2a_limits_b_1234";
+    const tokB = generateListenerToken();
+    // A second, weak token Bob also accepts (as if typed by hand).
+    const weakTokB = "astra_tok_a2a_limits_b_1234";
     let nowMs = 5_000_000;
 
     const srvB = new A2aTransport({
       nodeId: "bob",
       bearerToken: tokB,
+      tokens: [{ id: "weak", token: weakTokB, scopes: ["a2a:exchange"] }],
       tls: { keyPem: certB.keyPem, certPem: certB.certPem },
       trustedPeers: { alice: kpA.publicKey },
       trustedPeerCerts: { alice: certA.sha256 },
@@ -474,6 +479,56 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(limited.ok).toBe(false);
     expect(limited.status).toBe(429);
 
+    // 3b. Failed sign-ins run out the per-address budget, but a peer that signs in is
+    // never locked out by them (both come from 127.0.0.1 here).
+    nowMs += 61_000;
+    const guesser = new A2aTransport({
+      nodeId: "alice",
+      bearerToken: "astra_tok_a_unused_1234",
+      peerBearerTokens: { bob: "astra_tok_wrong_guess_for_bob_1234" },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeers: { bob: kpB.publicKey },
+      trustedPeerCerts: { bob: certB.sha256 },
+      privateKeyPem: kpA.privateKey,
+      publicKeyPem: kpA.publicKey,
+      requestTimeoutMs: 1000,
+    });
+    const guessStatuses: (number | undefined)[] = [];
+    for (let i = 0; i < 61; i += 1) {
+      const res = await guesser.send(startedB.url, {
+        targetPeerId: "bob",
+        skillId: "meeting.schedule",
+        payload: { guess: i },
+      });
+      guessStatuses.push(res.status);
+    }
+    expect(guessStatuses[0]).toBe(401);
+    expect(guessStatuses.at(-1)).toBe(429);
+    // Over the budget, guessing the weak token right gets the same 429 as guessing wrong.
+    const weakClient = new A2aTransport({
+      nodeId: "alice",
+      bearerToken: "astra_tok_a_unused_1234",
+      peerBearerTokens: { bob: weakTokB },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeers: { bob: kpB.publicKey },
+      trustedPeerCerts: { bob: certB.sha256 },
+      privateKeyPem: kpA.privateKey,
+      publicKeyPem: kpA.publicKey,
+      requestTimeoutMs: 1000,
+    });
+    const weakOverBudget = await weakClient.send(startedB.url, {
+      targetPeerId: "bob",
+      skillId: "meeting.schedule",
+      payload: { weak: true },
+    });
+    expect(weakOverBudget.status).toBe(429);
+    const signedIn = await clientA.send(startedB.url, {
+      targetPeerId: "bob",
+      skillId: "meeting.schedule",
+      payload: { afterGuesses: true },
+    });
+    expect(signedIn.ok).toBe(true);
+
     // 4. Outbound response-size cap & requestTimeoutMs against misbehaving peer
     const bloatedHttps = createHttpsServer({ key: certB.keyPem, cert: certB.certPem }, (_req, res) => {
       const big = JSON.stringify({ ok: true, response: { blob: "B".repeat(4096) } });
@@ -504,6 +559,73 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     });
     expect(stallRes.ok).toBe(false);
     expect(stallRes.error).toMatch(/timed out/i);
+  });
+
+  it("withholds an answer holding a credential even with no policy engine in front (A2aTransport alone)", async () => {
+    const kpPeer = genEd25519();
+    const kpServer = genEd25519();
+    const certServer = genCert("a2a-answer-guard-srv");
+    const certPeer = genCert("a2a-answer-guard-peer");
+    const tok = "astra_tok_a2a_answer_guard_1234";
+    let answer: Record<string, unknown> = { slot: "14:00Z" };
+    const server = new A2aTransport({
+      nodeId: "srv",
+      bearerToken: tok,
+      tls: { keyPem: certServer.keyPem, certPem: certServer.certPem },
+      trustedPeers: { peer: kpPeer.publicKey },
+      trustedPeerCerts: { peer: certPeer.sha256 },
+      privateKeyPem: kpServer.privateKey,
+      publicKeyPem: kpServer.publicKey,
+      onMessage: async () => answer,
+    });
+    closers.push(() => server.close());
+    const { url } = await server.start();
+    const target = new URL(url);
+    const ask = (): Promise<{ status: number; body: string }> =>
+      new Promise((resolveReq, rejectReq) => {
+        const body = JSON.stringify(
+          buildSignedEnvelope("peer", "srv", kpPeer.privateKey, Date.now()),
+        );
+        const req = httpsRequest(
+          {
+            hostname: "127.0.0.1",
+            port: Number(target.port),
+            path: "/a2a",
+            method: "POST",
+            ca: certServer.certPem,
+            cert: certPeer.certPem,
+            key: certPeer.keyPem,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(body)),
+              Authorization: `Bearer ${tok}`,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
+            );
+          },
+        );
+        req.on("error", rejectReq);
+        req.end(body);
+      });
+
+    expect((await ask()).status).toBe(200);
+    const blocked = {
+      status: 500,
+      body: JSON.stringify({
+        ok: false,
+        error: "Blocked outbound A2A response containing sensitive data.",
+      }),
+    };
+    // A credential by its value, and a private field by its name.
+    answer = { slot: "14:00Z", note: "the router password: Hunter2-Blue-Sky" };
+    expect(await ask()).toEqual(blocked);
+    answer = { slot: "14:00Z", apiKey: "not-even-a-real-one" };
+    expect(await ask()).toEqual(blocked);
   });
 
   it("blocks A2aPolicyEngine and A2aTransport under handsOff and visualTaint latches", async () => {
@@ -562,7 +684,7 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(sendBlocked.status).toBe(403);
   });
 
-  it("wires HTTPS + mTLS + bearer token + nonce persistence through AstraDaemon and scrubs keyPem in support bundles", async () => {
+  it("wires HTTPS + mTLS + bearer token through AstraDaemon and scrubs keyPem in support bundles", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-daemon-a2a-mtls-"));
     tempDirs.push(dir);
 
@@ -594,8 +716,29 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
       expect(status.baseUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
       if (!status.baseUrl) throw new Error("Missing A2A baseUrl");
 
-      const daemonCertPem = await readFile(join(dir, "a2a", "cert.pem"), "utf8");
-      const daemonKeyPem = await readFile(join(dir, "a2a", "key.pem"), "utf8");
+      // The TLS key lives only in the sealed A2A identity: never as a plaintext file.
+      expect(existsSync(join(dir, "a2a", "key.pem"))).toBe(false);
+      expect(await readFile(join(dir, "config.json"), "utf8")).not.toContain("PRIVATE KEY");
+      const rpc = (method: string) => {
+        const handler = daemon.getRegisteredRpcHandler(method);
+        if (!handler) throw new Error(`Missing RPC ${method}`);
+        return async (params: Record<string, unknown>): Promise<unknown> =>
+          handler(params, { emitEvent: () => undefined });
+      };
+      const card = (await rpc("ecosystem.a2a.card")({})) as { tlsCertPem: string };
+      const daemonCertPem = card.tlsCertPem;
+      // Only an enrolled peer's pinned certificate gets past mTLS.
+      const peerTls = genCert("enrolled-test-peer");
+      const peerSigning = genEd25519();
+      await rpc("ecosystem.a2a.enroll")({
+        card: {
+          nodeId: "enrolled-test-peer",
+          signingPublicKeyPem: peerSigning.publicKey,
+          tlsCertPem: peerTls.certPem,
+          url: "https://127.0.0.1:9",
+        },
+        label: "Test peer",
+      });
       const target = new URL(status.baseUrl);
 
       // Unauthenticated (no client cert) fails mTLS handshake/auth
@@ -629,29 +772,32 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
         }),
       ).rejects.toThrow();
 
-      // With client cert signed by daemon CA, missing bearer returns 401
-      const noBearerStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
-        const req = httpsRequest(
-          {
-            hostname: "127.0.0.1",
-            port: Number(target.port),
-            path: "/a2a",
-            method: "POST",
-            ca: daemonCertPem,
-            cert: daemonCertPem,
-            key: daemonKeyPem,
-            headers: { "Content-Type": "application/json", "Content-Length": "2" },
-          },
-          (res) => {
-            res.resume();
-            resolveStatus(res.statusCode ?? 0);
-          },
-        );
-        req.on("error", rejectStatus);
-        req.write("{}");
-        req.end();
-      });
-      expect(noBearerStatus).toBe(401);
+      const postWithCert = (clientCert: { certPem: string; keyPem: string }) =>
+        new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = httpsRequest(
+            {
+              hostname: "127.0.0.1",
+              port: Number(target.port),
+              path: "/a2a",
+              method: "POST",
+              ca: daemonCertPem,
+              cert: clientCert.certPem,
+              key: clientCert.keyPem,
+              headers: { "Content-Type": "application/json", "Content-Length": "2" },
+            },
+            (res) => {
+              res.resume();
+              resolveStatus(res.statusCode ?? 0);
+            },
+          );
+          req.on("error", rejectStatus);
+          req.write("{}");
+          req.end();
+        });
+      // An enrolled peer's pinned client cert without a bearer token returns 401
+      expect(await postWithCert(peerTls)).toBe(401);
+      // A certificate nobody enrolled is refused before the token is even looked at
+      expect(await postWithCert(genCert("stranger"))).toBe(403);
 
       // Support bundle scrubbing catches A2A bearerToken, privateKeyPem, and keyPem
       const redactions = collectConfigRedactionLists({

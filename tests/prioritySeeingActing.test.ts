@@ -87,7 +87,7 @@ afterEach(async () => {
 
 describe("F3.1 Strict Priority Seeing & Acting", () => {
   it("SemanticResolver.resolveTarget short-circuits strictly in order os_api -> connector_mcp -> accessibility -> screenshot", async () => {
-    const resolver = new SemanticResolver(true);
+    const resolver = new SemanticResolver();
 
     const calls: PriorityTier[] = [];
     const osHit = await resolver.resolveTarget({
@@ -357,7 +357,7 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
       sight,
       adapter,
       scriptDir: dir,
-      semanticResolver: new SemanticResolver(true),
+      semanticResolver: new SemanticResolver(),
       pipeWire,
       editorLsp: lsp,
       browserDom,
@@ -506,7 +506,7 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
       sight,
       scriptDir: dir,
       ownApps: ["ai-chan-desktop"],
-      semanticResolver: new SemanticResolver(true),
+      semanticResolver: new SemanticResolver(),
       mcpBridge,
       visualGrounder,
       onTierResolved: (ev) => tiers.push(ev.tier),
@@ -596,7 +596,7 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
         },
       } as unknown as PlatformAdapter,
       scriptDir: dir,
-      semanticResolver: new SemanticResolver(true),
+      semanticResolver: new SemanticResolver(),
     });
     const lookAt = desktopTools["look_at_screen"];
     if (!lookAt) throw new Error("Expected look_at_screen");
@@ -651,7 +651,7 @@ describe("F3.1 Strict Priority Seeing & Acting", () => {
       sight: sightB,
       scriptDir: dir,
       ownApps: ["ai-chan-desktop"],
-      semanticResolver: new SemanticResolver(true),
+      semanticResolver: new SemanticResolver(),
       mcpBridge,
       onTierResolved: (ev) => tiersB.push(ev.tier),
     });

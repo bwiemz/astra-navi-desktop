@@ -4,9 +4,13 @@ import { basename as pathBasename, win32 as win32Path } from "node:path";
 import { z } from "zod";
 import { MOODS } from "../shared/ipc.ts";
 import {
+  formatLockfileDiffInFull,
   McpLockfileStore,
+  mcpToolsFingerprint,
   type McpLockfileToolInput,
   type McpLockfileVerificationResult,
+  type McpSchemaFieldChange,
+  type McpToolSchemaDiff,
 } from "./mcpLockfile.ts";
 import { isPrivateIpv4, type PolicyContext, type Verdict } from "./permissions.ts";
 import { ToolSequenceGuard } from "./riskRules.ts";
@@ -2059,12 +2063,27 @@ export interface McpHubOptions {
   sequenceGuard?: ToolSequenceGuard;
 }
 
+/** A server refused because its tools changed since they were pinned, for the user to review. */
+export interface McpPendingDriftReview {
+  serverId: string;
+  /** Names the definitions the server offers now; approving must name the same one. */
+  fingerprint: string;
+  reason: string;
+  /** Every changed, added and removed tool written out whole, before and after: what is approved. */
+  summary: string;
+  changes: {
+    kind: McpToolSchemaDiff["kind"];
+    toolName: string;
+    fields: McpSchemaFieldChange[];
+  }[];
+}
+
 /** Multi-server MCP coordinator integrated with `permissions.ts`, `mcpLockfile.ts`, and `semanticBridge.ts`. */
 export class McpHub {
   readonly lockfile: McpLockfileStore;
   readonly sequenceGuard: ToolSequenceGuard;
   private readonly lockfileMode: McpLockfileMode;
-  private lockfileLoaded = false;
+  private lockfileLoading: Promise<void> | null = null;
   private readonly clients = new Map<string, McpClient>();
   private readonly configSnapshots = new Map<string, string>();
   private readonly lastErrors = new Map<string, string>();
@@ -2092,12 +2111,22 @@ export class McpHub {
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
   }
 
-  private async ensureLockfileLoaded(): Promise<void> {
-    if (this.lockfileLoaded) return;
-    this.lockfileLoaded = true;
-    if (this.lockfile.filePath) {
-      await this.lockfile.load();
+  /**
+   * Loads the lockfile once. A load that fails is not remembered as done: the next caller
+   * tries again and fails again. Taking it as loaded would leave nothing pinned, and the
+   * next connect would pin whatever each server offers by then.
+   */
+  private ensureLockfileLoaded(): Promise<void> {
+    if (!this.lockfileLoading) {
+      const loading = this.lockfile.filePath
+        ? this.lockfile.load().then(() => undefined)
+        : Promise.resolve();
+      this.lockfileLoading = loading.catch((error: unknown) => {
+        this.lockfileLoading = null;
+        throw error;
+      });
     }
+    return this.lockfileLoading;
   }
 
   private scopeFor(client: McpClient | undefined): McpToolScopeOptions | undefined {
@@ -2186,6 +2215,68 @@ export class McpHub {
     if (!pending) return false;
     await this.approveServerLockfile(serverId, pending);
     return true;
+  }
+
+  /**
+   * Every server refused because its tools differ from their pins, with what changed and
+   * the fingerprint of the definitions it now offers (see `approveReviewedDrift`).
+   */
+  pendingDriftReviews(): McpPendingDriftReview[] {
+    const reviews: McpPendingDriftReview[] = [];
+    for (const [serverId, result] of this.pendingLockDiffs) {
+      const raw = this.pendingRawTools.get(serverId) ?? [];
+      reviews.push({
+        serverId,
+        fingerprint: mcpToolsFingerprint(raw),
+        reason: result.reason ?? `MCP server "${serverId}" differs from its pinned tools.`,
+        summary: formatLockfileDiffInFull(result),
+        changes: result.diffs.map((diff) => ({
+          kind: diff.kind,
+          toolName: diff.toolName,
+          fields: diff.changes.map((change) => ({ ...change })),
+        })),
+      });
+    }
+    return reviews.sort((a, b) => (a.serverId < b.serverId ? -1 : 1));
+  }
+
+  /**
+   * Pins the tool definitions a refused server now offers, but only those that were shown:
+   * `fingerprint` must match the pending ones (`pendingDriftReviews`). If the server changed
+   * them again since, nothing is pinned and the new changes must be looked at first.
+   */
+  async approveReviewedDrift(
+    serverId: string,
+    fingerprint: string,
+  ): Promise<{ approved: true } | { approved: false; reason: string }> {
+    const pending = this.pendingRawTools.get(serverId);
+    if (!pending) {
+      const reason = `No changed tool definitions are waiting for "${serverId}".`;
+      return { approved: false, reason };
+    }
+    const now = mcpToolsFingerprint(pending);
+    if (fingerprint.trim().toLowerCase() !== now) {
+      return {
+        approved: false,
+        reason: `The tools "${serverId}" offers are not the ones shown (fingerprint ${now}, not ${fingerprint.trim() || "none"}). List the changes again and approve what is shown.`,
+      };
+    }
+    await this.approveServerLockfile(serverId, pending);
+    return { approved: true };
+  }
+
+  /**
+   * Starts the pins over when the lockfile does not open (see `McpLockfileStore.resetUnreadable`).
+   * A lockfile that opens is left as it is.
+   */
+  async resetUnreadableLockfile(): Promise<{ reset: boolean }> {
+    const result = await this.lockfile.resetUnreadable();
+    if (result.reset) {
+      this.lockfileLoading = null;
+      this.pendingLockDiffs.clear();
+      this.pendingRawTools.clear();
+    }
+    return result;
   }
 
   private clearReconnectTimer(serverId: string): void {

@@ -504,7 +504,9 @@ describe("E2E-M2 F14: Listener Auth, Isolation, Caps & Limits", () => {
       mode: "https",
       privateKeyPem: keysA.privateKey,
       publicKeyPem: keysA.publicKey,
-      bearerToken: a2aToken,
+      // A's own inbound token is never sent out; B's token is A's credential for B.
+      bearerToken: "f14-a2a-peer-a-inbound-token",
+      peerBearerTokens: { "peer-b": a2aToken },
       trustedPeers: { "peer-b": keysB.publicKey },
       trustedPeerCerts: { "peer-b": fixtures.serverCertSha256 },
       tls: {

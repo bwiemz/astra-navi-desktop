@@ -15,6 +15,7 @@ import {
   importMemoryBundle,
   registerMemorySubsystem,
 } from "../src/core/memoryExport.ts";
+import { offMachineConsentKey } from "../src/core/openaiBackend.ts";
 import {
   generatePeerKeypair,
   PeerStateSyncEngine,
@@ -24,8 +25,6 @@ import {
 import { HerStore } from "../src/core/store.ts";
 import {
   deriveSharedSecretFromX25519,
-  exportSyncRecoveryKey,
-  importSyncRecoveryKey,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
 } from "../src/core/sync/memorySyncBridge.ts";
@@ -56,7 +55,7 @@ afterEach(async () => {
 });
 
 describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
-  it("supports X25519 key agreement, recovery key export/import, and PeerStateSyncEngine.revokePeer", async () => {
+  it("supports X25519 key agreement and PeerStateSyncEngine.revokePeer", async () => {
     const dirA = await makeTempDir("astra-id-a-");
     const dirB = await makeTempDir("astra-id-b-");
     const idA = loadOrCreateUserSyncIdentity("node-a", dirA);
@@ -66,11 +65,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     const secretBA = deriveSharedSecretFromX25519(idB.x25519PrivateKeyPem, idA.x25519PublicKeyPem);
     expect(secretAB.equals(secretBA)).toBe(true);
     expect(secretAB.length).toBe(32);
-
-    const recBundle = exportSyncRecoveryKey(Buffer.from(idA.rootKeyHex, "hex"), "recovery-pass-99");
-    expect(() => importSyncRecoveryKey(recBundle, "wrong")).toThrow();
-    const recovered = importSyncRecoveryKey(recBundle, "recovery-pass-99");
-    expect(recovered.toString("hex")).toBe(idA.rootKeyHex);
 
     expect(scrubSecretsForSync("key=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGew12")).not.toContain(
       "AIzaSy",
@@ -209,9 +203,13 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       Date.now() + 5000,
     );
     expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
-    await expect(bridgeB.applyRemoteChanges()).rejects.toMatchObject({
-      code: "PROVENANCE_VIOLATION",
-    });
+    // Refused and reported per record (not thrown, which used to halt every later record).
+    const blocked = await bridgeB.applyRemoteChanges();
+    expect(blocked.applied).toBe(0);
+    expect(blocked.rejected).toBe(1);
+    expect(blocked.rejections[0]?.reason).toMatch(/does not own/);
+    expect(memB.get(ownerB.memory.id)?.text).toBe("Owner strictly prefers vim");
+    expect(memB.get(ownerB.memory.id)?.pinned).toBe(true);
 
     storeA.close();
     storeB.close();
@@ -581,7 +579,9 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     store.settle();
     store.close();
 
-    // 1. Attempt to overwrite & unpin existing owner_direct/pinned memory claiming provenanceClass: "owner_direct"
+    // 1. Attempt to overwrite & unpin existing owner_direct/pinned memory claiming provenanceClass:
+    // "owner_direct": a note already here is never replaced; it is skipped and counted (the
+    // owner's note is checked unchanged and pinned at the end).
     await expect(
       importMemoryBundle({
         dataDir: dir,
@@ -599,7 +599,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           ],
         },
       }),
-    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    ).resolves.toMatchObject({ importedMemories: 0, skippedMemories: 1 });
 
     // 2. Reject ChatML <|im_start|> payload even with owner_direct claim
     await expect(
@@ -914,7 +914,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       encryptionPassphrase: "daemon-sync-pass-a",
       startIpcServer: false,
       skipBackgroundTimers: true,
-      syncNodeId: "daemon-node-a",
       fetchImpl: async (_url, init) => {
         cloudPayloads.push(String(init?.body ?? ""));
         return new Response(
@@ -945,7 +944,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       encryptionPassphrase: "daemon-sync-pass-b",
       startIpcServer: false,
       skipBackgroundTimers: true,
-      syncNodeId: "daemon-node-b",
       networkInterfaces: () => ({
         eth0: [
           {
@@ -967,42 +965,31 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       expect(daemonA.getSyncStatus().initialized).toBe(false);
       expect(daemonA.getListenersStatus().sync?.running).toBe(false);
 
-      // Lazily initialize daemonA sync subsystem and recover its shared root key via recovery bundle.
-      const subA = daemonA.ensureSyncSubsystem();
+      // Lazily initialize daemonA sync subsystem.
+      daemonA.ensureSyncSubsystem();
       expect(existsSync(join(dirA, "sync-identity.enc"))).toBe(true);
       expect(existsSync(join(dirA, "sync-identity.json"))).toBe(false);
 
-      const recRpc = daemonA.getRegisteredRpcHandler("sync.exportRecoveryKey");
-      expect(recRpc).toBeTypeOf("function");
-      const recRes = (await recRpc?.(
-        { passphrase: "pair-recovery-pass" },
-        { emitEvent: () => undefined },
-      )) as { recoveryBundle: string; passphraseProtected: boolean };
-      expect(recRes.passphraseProtected).toBe(true);
-      const sharedSecret = importSyncRecoveryKey(recRes.recoveryBundle, "pair-recovery-pass");
-
-      // Provision daemonB with the recovered shared rootKeyHex via legacy sync-identity.json so boot auto-migrates it to .enc
-      const kpB = generatePeerKeypair("daemon-node-b");
-      const idA = subA.bridge.getIdentity();
-      await writeFile(
-        join(dirB, "sync-identity.json"),
-        JSON.stringify({
-          nodeId: "daemon-node-b",
-          rootKeyHex: sharedSecret.toString("hex"),
-          ed25519PublicKeyPem: kpB.publicKeyPem,
-          ed25519PrivateKeyPem: kpB.privateKeyPem,
-          x25519PublicKeyPem: idA.x25519PublicKeyPem,
-          x25519PrivateKeyPem: idA.x25519PublicKeyPem,
-          createdAt: new Date().toISOString(),
+      // Sync keys are pairwise, so there is no sync "recovery key" to export: the old export
+      // handed out an unused root key that recovered nothing.
+      expect(daemonA.getRegisteredRpcHandler("sync.exportRecoveryKey")).toBeUndefined();
+      let exportErr = "";
+      expect(
+        await runCli(["sync", "export-key", "--standalone"], {
+          createDaemon: () => {
+            throw new Error("export-key must not start a daemon");
+          },
+          stdout: { write: () => true },
+          stderr: { write: (s) => ((exportErr += s), true) },
         }),
-        "utf8",
-      );
+      ).toBe(1);
+      expect(exportErr).toMatch(/removed/);
 
+      // daemonB has its own independent identity; the devices are joined only by pairing below.
       await daemonB.start();
       try {
-        expect(existsSync(join(dirB, "sync-identity.json"))).toBe(false);
-        expect(existsSync(join(dirB, "sync-identity.enc"))).toBe(true);
         const subB = daemonB.ensureSyncSubsystem();
+        expect(existsSync(join(dirB, "sync-identity.enc"))).toBe(true);
         const idB = subB.bridge.getIdentity();
 
         // Enable opt-in /sync HTTP listener on daemonB (loopback only)
@@ -1018,8 +1005,20 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         expect(syncListenerB?.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
         if (!syncListenerB?.baseUrl) throw new Error("Expected daemonB sync listener URL");
 
-        subA.engine.trustPeer(idB.nodeId, idB.ed25519PublicKeyPem);
-        subB.engine.trustPeer(idA.nodeId, idA.ed25519PublicKeyPem);
+        // Pair through the one-time code: shown on B (the listener side), entered on A.
+        const pairBeginB = daemonB.getRegisteredRpcHandler("sync.pairBegin");
+        const pairJoinA = daemonA.getRegisteredRpcHandler("sync.pairJoin");
+        const offer = (await pairBeginB?.({}, { emitEvent: () => undefined })) as {
+          code: string;
+          endpoint: string;
+        };
+        await pairJoinA?.(
+          { endpoint: offer.endpoint, code: offer.code },
+          { emitEvent: () => undefined },
+        );
+        expect(cfgA.value.wave2.lanPeers).toMatchObject([
+          { id: idB.nodeId, endpoint: syncListenerB.baseUrl },
+        ]);
 
         // Memory pushed on daemonA via sync.exportEnvelope -> sync.importEnvelope on daemonB
         await daemonA.getMemoryStore()?.save({
@@ -1034,7 +1033,10 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         expect(impHandlerB).toBeTypeOf("function");
         expect(memSyncHandlerA).toBeTypeOf("function");
 
-        const exportedA = (await envHandlerA?.({}, { emitEvent: () => undefined })) as {
+        const exportedA = (await envHandlerA?.(
+          { peerId: idB.nodeId },
+          { emitEvent: () => undefined },
+        )) as {
           nodeId: string;
           envelope: unknown;
         };
@@ -1051,20 +1053,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           kind: "fact",
           text: "Replayed after coming back online",
           provenanceClass: "owner_direct",
-        });
-        await cfgA.update({
-          wave2: {
-            ...cfgA.value.wave2,
-            lanPeers: [
-              {
-                id: idB.nodeId,
-                label: "Node B",
-                endpoint: syncListenerB.baseUrl,
-                publicKeyPem: idB.ed25519PublicKeyPem,
-                pairedAt: new Date().toISOString(),
-              },
-            ],
-          },
         });
         const offCoord = daemonA.getOfflineCoordinator();
         expect(offCoord?.isOffline()).toBe(false);
@@ -1086,7 +1074,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           daemonB.getMemoryStore()?.all().some((m) => m.text.includes("Replayed after coming back online")),
         ).toBe(true);
 
-        // HybridPipeline RPC dynamically picks up newly enabled cloudAdapter + VaultRagIndex
+        // HybridPipeline RPC dynamically picks up a newly bound cloud model + VaultRagIndex
         const vaultDir = join(dirA, "vault-notes");
         await mkdir(vaultDir, { recursive: true });
         await writeFile(
@@ -1105,13 +1093,28 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
               model: "gpt-4.1",
             },
           },
+          // An enabled provider is not used until a task is bound to it.
+          routing: {
+            ...cfgA.value.routing,
+            bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+          },
         });
         daemonA.syncRoutingAndOfflineFromConfig();
         await daemonA.getHybridPipeline();
         const hybridHandler = daemonA.getRegisteredRpcHandler("hybrid.run");
         expect(hybridHandler).toBeTypeOf("function");
+        const openAiTarget = offMachineConsentKey({
+          provider: "openai",
+          scope: "remote-internet",
+          host: "api.openai.com",
+        });
         const hybridRes = (await hybridHandler?.(
-          { query: "backup target", useVault: true },
+          {
+            query: "backup target",
+            useVault: true,
+            cloudConsent: true,
+            cloudConsentTarget: openAiTarget,
+          },
           { emitEvent: () => undefined },
         )) as { usedCloud: boolean; answer: string };
         expect(hybridRes.usedCloud).toBe(true);

@@ -895,6 +895,10 @@ const settings = createSettingsController({
   },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
+  allowRecallModel: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    await daemon.allowRecallModelDownload();
+  },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });
@@ -911,6 +915,7 @@ const workbench = createWorkbenchController({
   onVaultChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
+  reindexVault: () => daemon?.reindexVault() ?? Promise.resolve(null),
   encryptedStore: () => daemon?.getEncryptedStore() ?? null,
   exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
   syncEngine: () => daemon?.getSyncEngine() ?? null,
@@ -1358,6 +1363,8 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
+  // First run (or a store just upgraded) made a recovery key; Settings shows it once.
+  const recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
 
   brain = daemon.getBrain();
   engine = daemon.getEngine();
@@ -1502,6 +1509,9 @@ async function main(): Promise<void> {
   registerMcpIpc({
     config,
     mcpHub: () => daemon?.getMcpHub() ?? null,
+    // Offline, a remote server saved here waits, as the daemon's own servers do.
+    mcpServersToConnect: async (servers) =>
+      daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
   });
@@ -1550,7 +1560,7 @@ async function main(): Promise<void> {
 
   if (
     !dogfoodWorkbench &&
-    (!config.value.onboardingComplete || safeModeBoot.safeMode) &&
+    (!config.value.onboardingComplete || safeModeBoot.safeMode || recoveryKeyPending) &&
     !process.env["AI_CHAN_DEBUG_CAPTURE"] &&
     !process.env["AI_CHAN_DEBUG_SETTINGS"]
   ) {

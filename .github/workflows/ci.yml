@@ -19,8 +19,43 @@ jobs:
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
+
+      # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
+      # own config and host key, on 127.0.0.1. In CI they fail rather than skip when it cannot
+      # be found (tests/helpers/sshd.ts); this checks the same kind of config first.
+      - name: Check sshd accepts a config of the runner's own
+        run: |
+          sshd_dir="$(mktemp -d)"
+          ssh-keygen -q -t ed25519 -N "" -f "${sshd_dir}/hostkey"
+          printf '%s\n' "Port 22222" "ListenAddress 127.0.0.1" "HostKey ${sshd_dir}/hostkey" \
+            "PidFile ${sshd_dir}/pid" "UsePAM no" "StrictModes no" > "${sshd_dir}/sshd_config"
+          /usr/sbin/sshd -t -f "${sshd_dir}/sshd_config"
+          rm -rf "${sshd_dir}"
+
+      # Ubuntu 24.04 runners stop unprivileged user namespaces through AppArmor, so bwrap is
+      # installed but cannot build a sandbox ("setting up uid map: Permission denied"). The
+      # sandbox tests need one, and in CI they fail rather than skip when there is none.
+      - name: Allow unprivileged user namespaces for bubblewrap
+        run: |
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # The same sandbox the tests' probe (tests/helpers/bwrap.ts) asks for, so a runner that
+      # cannot build one fails here, with bwrap's own message, before any test runs.
+      - name: Check bubblewrap can build a sandbox
+        run: |
+          bwrap --version
+          ro_binds=()
+          for dir in /usr /lib /lib64 /bin /etc/alternatives; do
+            if [[ -e "${dir}" ]]; then
+              ro_binds+=(--ro-bind "${dir}" "${dir}")
+            fi
+          done
+          bwrap --unshare-all --unshare-net --die-with-parent --new-session \
+            --proc /proc --dev /dev --tmpfs /tmp "${ro_binds[@]}" -- true
 
       - name: Build & smoke-test native Rust Linux Hands binary
         run: |
@@ -34,6 +69,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run build
+      - run: npm run test:e2e
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - run: npm run prompt-size -- --ci

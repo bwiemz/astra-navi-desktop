@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { env } from "@huggingface/transformers";
 import { KokoroTTS } from "kokoro-js";
+import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
 import {
@@ -10,6 +11,7 @@ import {
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 const ONNX_TTS_MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
@@ -204,11 +206,11 @@ export class OnnxVoice implements VoiceBackend {
     this.loadEngine =
       options.loadEngine ??
       (async (dir) => {
-        env.cacheDir = dir;
-        const tts = await KokoroTTS.from_pretrained(ONNX_TTS_MODEL, {
-          dtype: quant,
-          device: "cpu",
-        });
+        // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+        // The voices ship inside the kokoro-js package and are read from disk.
+        const tts = await loadFromVerifiedHub(env, { repos: [ONNX_TTS_MODEL], cacheDir: dir }, () =>
+          KokoroTTS.from_pretrained(ONNX_TTS_MODEL, { dtype: quant, device: "cpu" }),
+        );
         return tts as unknown as KokoroLikeEngine;
       });
   }
@@ -523,7 +525,7 @@ export class PocketTtsStreamingBackend implements VoiceBackend {
     this.sampleRate = options.sampleRate ?? 24_000;
     this.baseUrl = options.endpointUrl ? assertPrivateCpuTtsEndpoint(options.endpointUrl) : null;
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.runner = options.runner;
     this.supportedLanguages = new Set(options.languages ?? ["en"]);
     if (!this.baseUrl && !this.runner) {
@@ -737,7 +739,7 @@ export class PhononStreamingTtsBackend implements VoiceBackend {
     this.sampleRate = options.sampleRate ?? 24_000;
     this.baseUrl = options.endpointUrl ? assertPrivateCpuTtsEndpoint(options.endpointUrl) : null;
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.runner = options.runner;
     this.supportedLanguages = new Set(options.languages ?? ["en", "ja"]);
     if (!this.baseUrl && !this.runner) {

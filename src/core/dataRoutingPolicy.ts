@@ -8,6 +8,8 @@ import type { PolicyContext } from "./permissions.ts";
 import {
   CANONICAL_PRIVATE_APPS,
   isBankingUrl,
+  isBankingWindowTitle,
+  isPrivateAppName,
   isPrivateWindowTitle,
   normalizeFileUriCandidate,
 } from "./privacyDefaults.ts";
@@ -100,6 +102,7 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
       "**/*.p12",
       "**/*.pfx",
       "**/*.kdbx",
+      "**/*.age",
       "**/.ssh/**",
       "**/.gnupg/**",
     ],
@@ -770,6 +773,14 @@ export class DataRoutingPolicy {
           }
         }
 
+        // The locked defaults decide with the canonical predicates, as every other
+        // consumer of the private-app, private-window and banking lists does.
+        if (!matches && rule.id === "default-password-managers") {
+          if ((input.apps ?? []).some((app) => isPrivateAppName(app))) {
+            matches = true;
+          }
+        }
+
         if (!matches && rule.dataKinds && rule.dataKinds.length > 0 && dataKindsLower.length > 0) {
           const ruleKinds = rule.dataKinds.map((k) => k.trim().toLowerCase());
           if (
@@ -792,7 +803,8 @@ export class DataRoutingPolicy {
 
         if (!matches && rule.id === "default-banking-sites") {
           const urls = input.urls ?? [];
-          if (urls.some((u) => isBankingUrl(u))) {
+          const titles = input.titles ?? [];
+          if (urls.some((u) => isBankingUrl(u)) || titles.some((t) => isBankingWindowTitle(t))) {
             matches = true;
           }
         }

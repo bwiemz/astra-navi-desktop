@@ -6,6 +6,7 @@ import {
   type McpHub,
   type McpServerConfig,
 } from "../core/mcpClient.ts";
+import { REMOTE_MCP_WAITS_OFFLINE } from "../core/offlineCoordinator.ts";
 import type { McpServerView, SettingsView } from "../shared/settings.ts";
 
 /**
@@ -17,6 +18,12 @@ import type { McpServerView, SettingsView } from "../shared/settings.ts";
 export interface McpIpcDeps {
   config: ConfigStore;
   mcpHub(): McpHub | null;
+  /**
+   * Of these saved servers, the ones to connect now (`AstraDaemon.mcpServersToConnect`):
+   * offline, a remote one waits and its reconnection is queued in the outbox. Without it,
+   * every server is connected.
+   */
+  mcpServersToConnect?(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]>;
   fromSettingsWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   settingsView(): SettingsView;
 }
@@ -34,8 +41,10 @@ export function buildMcpServerViews(
   servers: readonly McpServerConfig[],
   hub: McpHub | null,
 ): McpServerView[] {
+  const reviews = new Map((hub?.pendingDriftReviews() ?? []).map((r) => [r.serverId, r]));
   return servers.map((server) => {
     const status = hub?.statusFor(server.id);
+    const review = reviews.get(server.id);
     const tools = (status?.tools ?? []).map((tool) => ({
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
@@ -59,6 +68,9 @@ export function buildMcpServerViews(
       toolCount: tools.length,
       tools,
       error: status?.error ?? null,
+      ...(review
+        ? { pendingChange: { fingerprint: review.fingerprint, summary: review.summary } }
+        : {}),
     };
   });
 }
@@ -80,6 +92,20 @@ function parseCleanRecord(raw: unknown, maxEntries = 24): Record<string, string>
 export function registerMcpIpc(deps: McpIpcDeps): void {
   const fromSettings = (event: Electron.IpcMainInvokeEvent): void => {
     if (!deps.fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+  };
+  const toConnectNow = async (servers: readonly McpServerConfig[]): Promise<McpServerConfig[]> =>
+    deps.mcpServersToConnect ? deps.mcpServersToConnect(servers) : [...servers];
+  /** Syncs the hub to the saved servers, holding back those that wait for the network. */
+  const syncSaved = async (
+    hub: McpHub,
+    servers: readonly McpServerConfig[],
+  ): Promise<{ errors: Record<string, string>; waiting: Set<string> }> => {
+    const now = await toConnectNow(servers);
+    const { errors } = await hub.syncServers(now);
+    const waiting = new Set(
+      servers.filter((s) => s.enabled !== false && !now.includes(s)).map((s) => s.id),
+    );
+    return { errors, waiting };
   };
 
   ipcMain.handle(
@@ -156,8 +182,10 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       const hub = deps.mcpHub();
       let warning: string | undefined;
       if (hub) {
-        const sync = await hub.syncServers(nextServers);
-        if (sync.errors[parsed.data.id]) {
+        const sync = await syncSaved(hub, nextServers);
+        if (sync.waiting.has(parsed.data.id)) {
+          warning = `Saved. ${REMOTE_MCP_WAITS_OFFLINE}`;
+        } else if (sync.errors[parsed.data.id]) {
           warning = `Saved, but connecting failed: ${sync.errors[parsed.data.id]}`;
         }
       }
@@ -184,7 +212,7 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       event,
       id: unknown,
       enabled: unknown,
-    ): Promise<{ ok: boolean; view: SettingsView; error?: string }> => {
+    ): Promise<{ ok: boolean; view: SettingsView; error?: string; note?: string }> => {
       fromSettings(event);
       const wanted = typeof id === "string" ? id.trim() : "";
       const nextEnabled = enabled === true;
@@ -194,14 +222,17 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       await deps.config.update({ mcp: { servers: nextServers } });
       const hub = deps.mcpHub();
       let error: string | undefined;
+      let note: string | undefined;
       if (hub) {
-        const sync = await hub.syncServers(nextServers);
-        error = sync.errors[wanted];
+        const sync = await syncSaved(hub, nextServers);
+        if (sync.waiting.has(wanted)) note = REMOTE_MCP_WAITS_OFFLINE;
+        else error = sync.errors[wanted];
       }
       return {
         ok: !error,
         view: deps.settingsView(),
         ...(error ? { error } : {}),
+        ...(note ? { note } : {}),
       };
     },
   );
@@ -218,7 +249,7 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       await deps.config.update({ mcp: { servers: nextServers } });
       const hub = deps.mcpHub();
       if (hub) {
-        await hub.syncServers(nextServers);
+        await syncSaved(hub, nextServers);
       }
       return deps.settingsView();
     },
@@ -236,7 +267,7 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       await deps.config.update({ mcp: { servers: nextServers } });
       const hub = deps.mcpHub();
       if (hub) {
-        await hub.syncServers(nextServers);
+        await syncSaved(hub, nextServers);
       }
       return deps.settingsView();
     },
@@ -258,8 +289,42 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       if (!cfg) {
         return { ok: false, view: deps.settingsView(), error: `Unknown MCP server "${wanted}".` };
       }
+      if ((await toConnectNow([cfg])).length === 0) {
+        return { ok: false, view: deps.settingsView(), error: REMOTE_MCP_WAITS_OFFLINE };
+      }
       if (!hub.getClient(wanted)) {
         hub.registerServer(cfg);
+      }
+      const res = await hub.connectServer(wanted);
+      return {
+        ok: res.ok,
+        view: deps.settingsView(),
+        ...(res.error ? { error: res.error } : {}),
+      };
+    },
+  );
+
+  // The user's yes to a server whose tools changed since they were pinned, after Settings
+  // showed what changed. Only the definitions shown (by fingerprint) are pinned.
+  ipcMain.handle(
+    "mcp:approve-drift",
+    async (
+      event,
+      id: unknown,
+      fingerprint: unknown,
+    ): Promise<{ ok: boolean; view: SettingsView; error?: string }> => {
+      fromSettings(event);
+      const wanted = typeof id === "string" ? id.trim() : "";
+      const hub = deps.mcpHub();
+      if (!hub) {
+        return { ok: false, view: deps.settingsView(), error: "MCP hub is not running." };
+      }
+      const approved = await hub.approveReviewedDrift(
+        wanted,
+        typeof fingerprint === "string" ? fingerprint : "",
+      );
+      if (!approved.approved) {
+        return { ok: false, view: deps.settingsView(), error: approved.reason };
       }
       const res = await hub.connectServer(wanted);
       return {

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { McpToolDescriptor } from "./mcpClient.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 /**
  * OWASP MCP03 Tool Integrity Lockfile (`mcp-tools.lock.json`).
@@ -79,6 +81,38 @@ export interface McpLockfileToolInput {
 
 export function mcpLockfilePath(baseDir: string): string {
   return join(baseDir, MCP_LOCKFILE_NAME);
+}
+
+/** How the user starts the pins over when the lockfile does not open. */
+export const MCP_PINS_RESET_COMMAND = "astra mcp reset-pins --yes";
+
+/**
+ * The lockfile is there but does not open (damaged, or sealed with another key). Every MCP
+ * server is refused until the user resets it: pinning afresh unasked would trust whatever
+ * each server offers now.
+ */
+export class McpLockfileUnreadableError extends Error {
+  constructor(fileName: string, cause?: unknown) {
+    super(
+      `The MCP tool pins ("${fileName}") do not open, so every MCP server is refused. ` +
+        `To start them over, run \`${MCP_PINS_RESET_COMMAND}\`: the damaged file is kept ` +
+        "aside, and each server's tools are pinned afresh at its next connect.",
+      { cause },
+    );
+    this.name = "McpLockfileUnreadableError";
+  }
+}
+
+/**
+ * A short fingerprint of the tool definitions a server now offers (canonical JSON of each
+ * tool's name, description and input schema, by name). Approving a change names it, so
+ * what is pinned is what was shown, not whatever the server offers a moment later.
+ */
+export function mcpToolsFingerprint(tools: readonly McpLockfileToolInput[]): string {
+  const snapshots = tools
+    .map((tool) => normalizeToolSnapshot(tool))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash("sha256").update(canonicalJson(snapshots), "utf8").digest("hex").slice(0, 16);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -282,6 +316,12 @@ function isValidLockfile(raw: unknown): raw is McpToolsLockfile {
 
 export interface McpLockfileStoreOptions {
   filePath?: string;
+  /**
+   * Seals the lockfile with this store: `mcp-tools.lock.json` is kept as `mcp-tools.lock.enc`
+   * in the store's folder, and a plaintext copy found at `filePath` is sealed and deleted.
+   * Without it, `filePath` is a plain owner-only file.
+   */
+  encryptedStore?: EncryptedStore | null;
   now?: () => Date;
 }
 
@@ -291,12 +331,17 @@ export interface McpLockfileStoreOptions {
  */
 export class McpLockfileStore {
   readonly filePath: string | null;
+  private readonly sealed: SealedDocument | null;
   private readonly now: () => Date;
   private data: McpToolsLockfile;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(options: McpLockfileStoreOptions = {}) {
     this.filePath = options.filePath ?? null;
+    this.sealed =
+      this.filePath && options.encryptedStore
+        ? new SealedDocument(this.filePath, options.encryptedStore)
+        : null;
     this.now = options.now ?? (() => new Date());
     this.data = emptyLockfile(this.now().toISOString());
   }
@@ -314,33 +359,82 @@ export class McpLockfileStore {
     return entry ? cloneCanonicalValue(entry) : undefined;
   }
 
+  /**
+   * Throws `McpLockfileUnreadableError`, leaving nothing pinned in memory changed, when the
+   * lockfile is there but does not open or is not a lockfile.
+   */
   async load(): Promise<McpToolsLockfile> {
     if (!this.filePath) return this.snapshot();
+    if (this.sealed) {
+      let text: string | null;
+      try {
+        // Throws when the sealed copy is there but does not open.
+        text = await this.sealed.read();
+        if (text !== null) this.data = this.parseLockfile(text, this.sealed.sealedName);
+      } catch (err) {
+        throw new McpLockfileUnreadableError(this.sealed.sealedName, err);
+      }
+      if (text === null) this.data = emptyLockfile(this.now().toISOString());
+      return this.snapshot();
+    }
     try {
       const rawText = await readFile(this.filePath, "utf8");
       await chmod(this.filePath, 0o600).catch(() => undefined);
-      const parsed = JSON.parse(rawText) as unknown;
-      if (!isValidLockfile(parsed)) {
-        throw new Error(`Invalid or tampered MCP lockfile format at "${this.filePath}".`);
-      }
-      this.data = cloneCanonicalValue(parsed);
+      this.data = this.parseLockfile(rawText, this.filePath);
       return this.snapshot();
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         this.data = emptyLockfile(this.now().toISOString());
         return this.snapshot();
       }
-      throw err;
+      throw new McpLockfileUnreadableError(basename(this.filePath), err);
     }
+  }
+
+  /**
+   * Starts the pins over, only when the lockfile does not open: the damaged copy is kept
+   * beside it under another name, and each server's tools are pinned afresh at its next
+   * connect. A lockfile that opens is left alone (`reset: false`): a changed server is
+   * approved on its own, after its changes are shown.
+   */
+  async resetUnreadable(): Promise<{ reset: boolean }> {
+    try {
+      await this.load();
+      return { reset: false };
+    } catch (err) {
+      if (!(err instanceof McpLockfileUnreadableError)) throw err;
+    }
+    this.data = emptyLockfile(this.now().toISOString());
+    if (!this.sealed && this.filePath) {
+      const aside = `${this.filePath}.unopened-${Date.now()}`;
+      await rename(this.filePath, aside);
+      console.warn(`[mcp] "${basename(this.filePath)}" did not open; it is kept as "${aside}".`);
+    }
+    // A sealed copy that did not open is moved aside by the write itself (`SealedDocument`).
+    await this.save();
+    return { reset: true };
+  }
+
+  private parseLockfile(text: string, where: string): McpToolsLockfile {
+    const parsed = JSON.parse(text) as unknown;
+    if (!isValidLockfile(parsed)) {
+      throw new Error(`Invalid or tampered MCP lockfile format at "${where}".`);
+    }
+    return cloneCanonicalValue(parsed);
   }
 
   async save(): Promise<void> {
     if (!this.filePath) return;
     const target = this.filePath;
+    const sealed = this.sealed;
     const serialized = `${JSON.stringify(this.data, null, 2)}\n`;
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(serialized);
+          return;
+        }
         await mkdir(dirname(target), { recursive: true });
         const tmp = `${target}.tmp`;
         await writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });
@@ -556,6 +650,39 @@ export class McpLockfileStore {
       diffs,
     };
   }
+}
+
+/** A tool definition written out whole, keys in a fixed order. */
+function snapshotInFull(snapshot: McpToolSnapshot | null): string {
+  if (!snapshot) return "(none)";
+  return JSON.stringify(JSON.parse(canonicalJson(snapshot)) as unknown, null, 2);
+}
+
+/**
+ * The changes a refused server offers, written out with nothing cut short: what a user
+ * approves (`McpHub.approveReviewedDrift`) is every definition shown here, so each changed,
+ * added and removed tool appears whole, before and after.
+ */
+export function formatLockfileDiffInFull(result: McpLockfileVerificationResult): string {
+  const parts = [result.reason ?? `The tools "${result.serverId}" offers differ from its pins.`];
+  for (const diff of result.diffs) {
+    const name = `${diff.serverId}.${diff.toolName}`;
+    if (diff.kind === "drifted") {
+      const paths = diff.changes.map((change) => change.path).join(", ");
+      parts.push(
+        [
+          `CHANGED TOOL ${name} (where: ${paths || "?"})`,
+          `BEFORE:\n${snapshotInFull(diff.before)}`,
+          `AFTER:\n${snapshotInFull(diff.after)}`,
+        ].join("\n"),
+      );
+    } else if (diff.kind === "shadow_added") {
+      parts.push(`NEW TOOL ${name}\n${snapshotInFull(diff.after)}`);
+    } else {
+      parts.push(`REMOVED TOOL ${name} (was)\n${snapshotInFull(diff.before)}`);
+    }
+  }
+  return parts.join("\n\n");
 }
 
 /** Formats all lockfile schema diffs into a side-by-side human sign-off summary. */

@@ -84,8 +84,9 @@ function parseClaimsLedger(markdown: string): { rows: ClaimRow[]; malformedRows:
 
 function extractTestTitleSet(testFileText: string): Set<string> {
   const titles = new Set<string>();
+  // Plain `it(` / `describe(`, and `it.each(LIST)(` over a named list (its title keeps `%s`).
   const titleCallRe =
-    /\b(?:describe|it)\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g;
+    /\b(?:describe|it)(?:\.each\(\s*[A-Za-z_$][\w$]*\s*\))?\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g;
   for (const match of testFileText.matchAll(titleCallRe)) {
     const raw = match[1] ?? match[2] ?? match[3] ?? "";
     titles.add(raw.replace(/\\(['"`\\])/g, "$1"));
@@ -149,6 +150,8 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       '  it.skip("skipped test", () => {});',
       '  it.todo("todo test");',
       '  it.only("only test", () => {});',
+      '  it.each(CASES)("each test %s", () => {});',
+      '  it.skip.each(CASES)("skipped each test %s", () => {});',
       '});',
       'describe.skip("skipped suite", () => {});',
       'describe.todo("todo suite");',
@@ -160,6 +163,8 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     expect(sampleTitles.has("skipped test")).toBe(false);
     expect(sampleTitles.has("todo test")).toBe(false);
     expect(sampleTitles.has("only test")).toBe(false);
+    expect(sampleTitles.has("each test %s")).toBe(true);
+    expect(sampleTitles.has("skipped each test %s")).toBe(false);
     expect(sampleTitles.has("skipped suite")).toBe(false);
     expect(sampleTitles.has("todo suite")).toBe(false);
     expect(sampleTitles.has("only suite")).toBe(false);

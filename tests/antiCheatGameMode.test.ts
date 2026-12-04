@@ -1,9 +1,9 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLanGameCopilotPlugin, execute as executeLanGameCopilot } from "../plugins/lan-game-copilot/index.ts";
@@ -30,7 +30,7 @@ import { MacOsPlatformAdapter } from "../src/core/platform/macos.ts";
 import { assertSafeDesktopDispatch } from "../src/core/platform/safety.ts";
 import { WindowsPlatformAdapter } from "../src/core/platform/windows.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
-import { editionFeatures } from "../src/shared/edition.ts";
+import { shouldCheckGithubUpdates } from "../src/shared/edition.ts";
 import type { DisplayWorkArea } from "../src/shared/spatialStage.ts";
 
 class FakeHandsHelper extends EventEmitter {
@@ -970,17 +970,59 @@ describe("Phase 3.4 Read-Only Official Game Telemetry Plugin Safety (`plugins/la
 });
 
 describe("Supporter Edition Open-Core Boundary Alignment Verification", () => {
-  it("guarantees open-core features remain 100% free and documents the Supporter boundary audit", () => {
-    const community = editionFeatures("community");
-    expect(community.coreRuntime).toBe(true);
-    expect(community.securityGating).toBe(true);
-    expect(community.defaultAstraAvatar).toBe(true);
-    expect(community.byoMmdImport).toBe(true);
-    expect(community.offlineEvalSuite).toBe(true);
-    expect(community.localLoraTrainer).toBe(true);
-    expect(community.mobileStation).toBe(true);
-    expect(existsSync(resolve(import.meta.dirname, "..", "docs", "SUPPORTER_BOUNDARY_AUDIT.md"))).toBe(
-      true,
-    );
+  it("lets the edition reach only the update channel and the support bundle label, never a feature", () => {
+    // The claim needs no running feature to look at which edition this is, so a Community
+    // build has everything. Scan the shipped source for every import of the edition module
+    // and every read of ASTRA_NAVI_EDITION.
+    const srcDir = join(import.meta.dirname, "..", "src");
+    const files = readdirSync(srcDir, { recursive: true, encoding: "utf8" })
+      .filter((file) => /\.(ts|tsx|mts|js|mjs)$/.test(file))
+      .map((file) => file.split("\\").join("/"));
+    const importsOfEdition: Record<string, string[]> = {};
+    const readsEditionVar: string[] = [];
+    const editionImport =
+      /import\s+(type\s+)?\{([^}]*)\}\s*from\s*["'][^"']*\/edition(?:\.[jt]s)?["']/g;
+    for (const file of files) {
+      const source = readFileSync(join(srcDir, file), "utf8");
+      if (source.includes("ASTRA_NAVI_EDITION")) readsEditionVar.push(file);
+      if (file === "shared/edition.ts" || !/\/edition(\.[jt]s)?["']/.test(source)) continue;
+      const names: string[] = [];
+      for (const match of source.matchAll(editionImport)) {
+        const typeOnly = match[1] !== undefined;
+        for (const raw of (match[2] ?? "").split(",")) {
+          const name = raw.trim();
+          if (name) names.push(typeOnly ? `type ${name}` : name);
+        }
+      }
+      importsOfEdition[file] = names.sort();
+    }
+
+    expect(readsEditionVar).toEqual(["shared/edition.ts"]);
+    expect(importsOfEdition).toEqual({
+      "core/updateCheck.ts": [
+        "detectDistributionChannel",
+        "shouldCheckGithubUpdates",
+        "type UpdateCheckResult",
+      ],
+      "main/settingsIpc.ts": [
+        "detectDistributionChannel",
+        "resolveEdition",
+        "shouldCheckGithubUpdates",
+      ],
+      "preload/settings.ts": ["type UpdateCheckResult"],
+      "shared/settings.ts": ["type UpdateCheckResult"],
+    });
+    // In settingsIpc the edition itself is read once, as a label in the support bundle.
+    const settingsIpc = readFileSync(join(srcDir, "main", "settingsIpc.ts"), "utf8");
+    const editionReads = settingsIpc
+      .split("\n")
+      .filter((line) => line.includes("resolveEdition("))
+      .map((line) => line.trim());
+    expect(editionReads).toEqual(["edition: resolveEdition(),"]);
+    // What a Supporter build changes at run time: it skips the GitHub update check, because
+    // store builds are updated by the store.
+    const noFlatpak = () => false;
+    expect(shouldCheckGithubUpdates({ ASTRA_NAVI_EDITION: "supporter" }, noFlatpak)).toBe(false);
+    expect(shouldCheckGithubUpdates({ ASTRA_NAVI_EDITION: "community" }, noFlatpak)).toBe(true);
   });
 });

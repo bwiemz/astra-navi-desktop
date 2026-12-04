@@ -10,9 +10,6 @@ import type { McpCallResult, McpHub } from "./mcpClient.ts";
 
 const execFileAsync = promisify(execFile);
 
-/** Deterministic four-tier application inspection and control priority ladder (Spec §4.1). */
-export type ResolutionTier = "semantic-bridge" | "at-spi" | "som-ocr" | "raw-input";
-
 /** Strict M4 priority routing tiers: OS API -> App Connector/MCP/DOM/LSP -> Accessibility -> Screenshot. */
 export type PriorityTier = "os_api" | "connector_mcp" | "accessibility" | "screenshot";
 
@@ -24,7 +21,7 @@ export const PRIORITY_TIERS: readonly PriorityTier[] = [
 ];
 
 export interface TierTraceEntry {
-  tier: PriorityTier | ResolutionTier;
+  tier: PriorityTier;
   status: "hit" | "miss" | "skipped" | "error";
   durationMs: number;
   detail?: string;
@@ -85,17 +82,6 @@ export interface SemanticBridgeProvider<TReq = unknown, TRes = unknown> {
   execute(request: TReq): Promise<TRes | null>;
 }
 
-export interface LadderHandlers<T> {
-  semanticBridge?(): Promise<T | null>;
-  atSpi?(): Promise<T | null>;
-  somOcr?(): Promise<T | null>;
-  rawInput?(): Promise<T | null>;
-}
-
-export type LadderResult<T> =
-  | { ok: true; tierUsed: ResolutionTier; result: T }
-  | { ok: false; tierUsed: null; reason: string };
-
 const PRIORITY_TIER_SET = new Set<string>(PRIORITY_TIERS);
 
 function extractOptionalBounds(value: unknown): TargetBounds | undefined {
@@ -129,57 +115,13 @@ function extractOptionalTaint(value: unknown, tier: PriorityTier): boolean | und
 
 /**
  * Resolves an application read or control request strictly down the 4-tier ladder:
- * - v1 (`resolve`): Semantic Bridge -> AT-SPI -> SoM OCR -> Raw Input
- * - v2 (`resolveTarget`): OS API -> Connector / MCP -> Accessibility Tree -> Screenshot
+ * OS API -> Connector / MCP -> Accessibility Tree -> Screenshot.
  */
 export class SemanticResolver {
-  enabled: boolean;
   private lastTrace: TierTraceEntry[] = [];
-
-  constructor(enabled = false) {
-    this.enabled = enabled;
-  }
 
   getLastTrace(): readonly TierTraceEntry[] {
     return this.lastTrace.map((entry) => ({ ...entry }));
-  }
-
-  async resolve<T>(handlers: LadderHandlers<T>): Promise<LadderResult<T>> {
-    const steps: readonly [ResolutionTier, (() => Promise<T | null>) | undefined][] = [
-      ["semantic-bridge", this.enabled ? handlers.semanticBridge : undefined],
-      ["at-spi", handlers.atSpi],
-      ["som-ocr", handlers.somOcr],
-      ["raw-input", handlers.rawInput],
-    ];
-    const trace: TierTraceEntry[] = [];
-    let lastError = "";
-    for (const [tier, fn] of steps) {
-      if (!fn) {
-        trace.push({ tier, status: "skipped", durationMs: 0 });
-        continue;
-      }
-      const started = Date.now();
-      try {
-        const result = await fn();
-        const durationMs = Math.max(0, Date.now() - started);
-        if (result !== null) {
-          trace.push({ tier, status: "hit", durationMs });
-          this.lastTrace = trace;
-          return { ok: true, tierUsed: tier, result };
-        }
-        trace.push({ tier, status: "miss", durationMs });
-      } catch (error) {
-        const durationMs = Math.max(0, Date.now() - started);
-        lastError = error instanceof Error ? error.message : String(error);
-        trace.push({ tier, status: "error", durationMs, detail: lastError });
-      }
-    }
-    this.lastTrace = trace;
-    return {
-      ok: false,
-      tierUsed: null,
-      reason: lastError || "No resolution tier was able to handle the request.",
-    };
   }
 
   /**

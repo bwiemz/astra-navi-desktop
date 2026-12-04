@@ -41,7 +41,15 @@ function renderList(onView: (fresh: SettingsView) => void): void {
   const q = searchQuery.trim().toLowerCase();
   const visible = currentSnapshot.entries.filter((entry) => {
     if (filterKind === "pinned" && !entry.pinned) return false;
-    if (filterKind !== "all" && filterKind !== "pinned" && entry.kind !== filterKind) return false;
+    if (filterKind === "review" && !entry.needsReview) return false;
+    if (
+      filterKind !== "all" &&
+      filterKind !== "pinned" &&
+      filterKind !== "review" &&
+      entry.kind !== filterKind
+    ) {
+      return false;
+    }
     if (!q) return true;
     return (
       entry.text.toLowerCase().includes(q) ||
@@ -85,6 +93,14 @@ function renderList(onView: (fresh: SettingsView) => void): void {
         pinBadge.className = "mcp-badge mcp-badge-ok";
         pinBadge.textContent = "Pinned";
         badgeGroup.append(pinBadge);
+      }
+
+      if (entry.needsReview) {
+        const reviewBadge = document.createElement("span");
+        reviewBadge.className = "mcp-badge mcp-badge-off";
+        reviewBadge.textContent = "Needs your review";
+        reviewBadge.title = `${entry.needsReview.question} (disagrees with ${entry.needsReview.conflictsWith.join(", ")})`;
+        badgeGroup.append(reviewBadge);
       }
 
       const srcBadge = document.createElement("span");
@@ -166,7 +182,41 @@ function renderList(onView: (fresh: SettingsView) => void): void {
           });
       });
 
-      actions.append(pinBtn, whyBtn, editBtn, forgetBtn);
+      // A flagged note is settled by keeping it, keeping both, or correcting it ("Correct").
+      const settleButtons = entry.needsReview
+        ? (["keep", "both"] as const).map((choice) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "quiet";
+            btn.textContent = choice === "keep" ? "Keep this one" : "Keep both";
+            btn.title =
+              choice === "keep"
+                ? "This note stands; the notes it disagrees with are set aside."
+                : "Both stand; you won't be asked about them again unless one is edited.";
+            btn.addEventListener("click", () => {
+              btn.disabled = true;
+              void bridge
+                .resolveMemoryReview({ id: entry.id, choice })
+                .then((res) => {
+                  if (res.ok) {
+                    currentSnapshot = res.snapshot;
+                    onView(res.view);
+                    renderList(onView);
+                    stamp(choice === "keep" ? "Kept this note" : "Kept both notes");
+                  } else {
+                    statusEl.textContent = res.error;
+                    stamp("Could not settle the review", true);
+                  }
+                })
+                .catch((err: unknown) => {
+                  statusEl.textContent = stripIpcError(err, "Could not settle the review.");
+                });
+            });
+            return btn;
+          })
+        : [];
+
+      actions.append(pinBtn, whyBtn, ...settleButtons, editBtn, forgetBtn);
       head.append(actions);
       item.append(head);
 
@@ -291,6 +341,28 @@ export function showDreamingStatus(view: SettingsView): void {
   }
 }
 
+/** Says whether her notes are found by meaning or by their words, and offers the download. */
+export function showRecallModelStatus(view: SettingsView): void {
+  const statusEl = element("recall-model-status");
+  const button = element<HTMLButtonElement>("recall-model-download");
+  const state = view.semanticRoutingStatus ?? "unavailable";
+  const failure = state === "unavailable" ? (view.recallModelFailure ?? null) : null;
+  statusEl.textContent =
+    state === "ready"
+      ? "Ready · notes are found by meaning (multilingual-e5-small, on this computer)."
+      : state === "downloading"
+        ? "Loading (the first time, downloading) · notes are found by their words meanwhile."
+        : state === "not-downloaded"
+          ? "Not downloaded · notes are found by their words only. Nothing is fetched until you allow it."
+          : view.recallModelDownloadAllowed === true
+            ? "Not loaded yet · it loads (or downloads) the next time she looks something up."
+            : "On this computer · it loads the next time she looks something up.";
+  if (failure !== null) {
+    statusEl.textContent = `Could not load it (${failure}) · notes are found by their words. Try again below.`;
+  }
+  button.hidden = state !== "not-downloaded" && failure === null;
+}
+
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {
   void bridge
     .listMemories()
@@ -304,6 +376,26 @@ export function refreshMemoryManager(onView: (fresh: SettingsView) => void): voi
 }
 
 export function wireMemoryManager(onView: (fresh: SettingsView) => void): void {
+  const recallButton = element<HTMLButtonElement>("recall-model-download");
+  recallButton.addEventListener("click", () => {
+    recallButton.disabled = true;
+    void bridge
+      .allowRecallModel()
+      .then((fresh) => {
+        onView(fresh);
+        stamp("Downloading the recall model");
+      })
+      .catch((err: unknown) => {
+        element("recall-model-status").textContent = stripIpcError(
+          err,
+          "Could not start the recall model download.",
+        );
+      })
+      .finally(() => {
+        recallButton.disabled = false;
+      });
+  });
+
   const dreamToggle = element<HTMLInputElement>("nightlyHygiene");
   dreamToggle.addEventListener("change", () => {
     void bridge

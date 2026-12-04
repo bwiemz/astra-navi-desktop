@@ -135,7 +135,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
           expectedSha256: "0".repeat(64),
           fetchImpl: vi.fn(async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
         }),
-      ).rejects.toThrow(/SHA-256 verification failed/i);
+      ).rejects.toThrow(/does not match the SHA-256 .* its publisher lists/i);
       await expect(stat(`${badDest}.part`)).rejects.toThrow();
 
       // Abort mid-stream with cleanupPartialOnAbort cleans up .part
@@ -145,6 +145,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
         downloadModelResumable({
           url: "https://example.local/abort.gguf",
           destPath: abortDest,
+          expectedSha256: expectedSha,
           cleanupPartialOnAbort: true,
           signal: controller.signal,
           fetchImpl: vi.fn(async () => {
@@ -240,6 +241,41 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
       ) as unknown as typeof fetch,
     });
     expect(current.status).toBe("up-to-date");
+  });
+
+  it("asks only the GitHub releases API once and fetches none of the release's files", async () => {
+    const download = "https://github.com/bwiemz/astra-navi-desktop/releases/download/v0.2.0";
+    const requested: { url: string; redirect: RequestInit["redirect"] }[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      requested.push({ url: String(input), redirect: init?.redirect });
+      return new Response(
+        JSON.stringify({
+          tag_name: "v0.2.0",
+          html_url: "https://github.com/bwiemz/astra-navi-desktop/releases/tag/v0.2.0",
+          assets: [
+            { browser_download_url: `${download}/AstraNavi-0.2.0.AppImage` },
+            { browser_download_url: `${download}/SHA256SUMS.txt` },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const res = await checkGithubReleaseUpdate({
+      currentVersion: "0.1.0",
+      env: {},
+      exists: () => false,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+
+    expect(res.status).toBe("update-available");
+    expect(res.releaseUrl).toBe("https://github.com/bwiemz/astra-navi-desktop/releases/tag/v0.2.0");
+    expect(requested).toEqual([
+      {
+        url: "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest",
+        redirect: "error",
+      },
+    ]);
   });
 
   it("degrades secrets backend cleanly on minimal Linux and excludes win_hands.ps1 in packaging", async () => {

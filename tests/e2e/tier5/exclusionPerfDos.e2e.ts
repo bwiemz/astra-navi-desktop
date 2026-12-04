@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
+  measureCpuTime,
   openTestMemory,
   openTestStore,
   probeContractTarget,
@@ -21,6 +22,18 @@ interface McpServerLike {
   close?(): Promise<void>;
   stop?(): Promise<void>;
 }
+
+// The guard is against CPU exhaustion: before the fix, extractMemoryPathRefs scanned payloads
+// like these in O(n^3), and one request used about 6 s of CPU at n = 1000, blocking the event
+// loop. Fixed, a search here costs about 105-140 ms whatever the payload's length (the exclusion
+// checks' work is capped). The servers run in this process, so the bound is on the CPU time of
+// the thread serving them: a wall-clock bound of the same size also counts time the machine spent
+// on other work, and failed under load (260 ms) with nothing wrong.
+const DOS_CPU_BUDGET_MS = 250;
+// The CPU bound does not see work moved off this thread (a worker, libuv's pool), so a loose
+// wall-clock backstop stays as well: far above load noise (at most about 700 ms seen with every
+// core oversubscribed twice over) and far below the seconds the O(n^3) scan took.
+const DOS_WALL_BACKSTOP_MS = 2_000;
 
 const activeSandboxes: E2eSandbox[] = [];
 
@@ -110,15 +123,24 @@ describe("Tier 5 Adversarial — extractMemoryPathRefs O(n^3) CPU DoS Resistance
     await api.start();
     sb.onDispose(() => api.stop());
 
-    const apiStart = performance.now();
-    const apiRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: { query: "T5_DOS_", limit: 20 },
-    });
-    const apiElapsedMs = performance.now() - apiStart;
+    const searchApi = () =>
+      requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+        method: "POST",
+        bearerToken: apiToken,
+        body: { query: "T5_DOS_", limit: 20 },
+      });
+    // A server's first request also pays one-time costs that have nothing to do with the payload
+    // (compiling the exclusion code, loading modules: about 50 ms here). The O(n^3) scan cost its
+    // seconds on every request, so the second request is the one measured.
+    expect((await searchApi()).status).toBe(200);
+    const apiTimed = await measureCpuTime(searchApi);
+    const apiRes = apiTimed.value;
     expect(apiRes.status).toBe(200);
-    expect(apiElapsedMs).toBeLessThan(250);
+    expect(
+      apiTimed.cpuMs,
+      `API search CPU ms (wall ${apiTimed.wallMs.toFixed(0)} ms)`,
+    ).toBeLessThan(DOS_CPU_BUDGET_MS);
+    expect(apiTimed.wallMs, "wall ms").toBeLessThan(DOS_WALL_BACKSTOP_MS);
     const apiText = JSON.stringify(apiRes.json());
     expect(apiText).toContain("T5_DOS_SAFE");
     expect(apiText).toContain("T5_DOS_EP_SAFE");
@@ -140,20 +162,25 @@ describe("Tier 5 Adversarial — extractMemoryPathRefs O(n^3) CPU DoS Resistance
       else if (typeof mcp.stop === "function") await mcp.stop();
     });
 
-    const mcpStart = performance.now();
-    const mcpRes = await requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
-      method: "POST",
-      bearerToken: mcpToken,
-      body: {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "memory_search", arguments: { query: "T5_DOS_" } },
-      },
-    });
-    const mcpElapsedMs = performance.now() - mcpStart;
+    const mcpTimed = await measureCpuTime(() =>
+      requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
+        method: "POST",
+        bearerToken: mcpToken,
+        body: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "T5_DOS_" } },
+        },
+      }),
+    );
+    const mcpRes = mcpTimed.value;
     expect(mcpRes.status).toBe(200);
-    expect(mcpElapsedMs).toBeLessThan(250);
+    expect(
+      mcpTimed.cpuMs,
+      `MCP search CPU ms (wall ${mcpTimed.wallMs.toFixed(0)} ms)`,
+    ).toBeLessThan(DOS_CPU_BUDGET_MS);
+    expect(mcpTimed.wallMs, "wall ms").toBeLessThan(DOS_WALL_BACKSTOP_MS);
     const mcpText = JSON.stringify(mcpRes.json());
     expect(mcpText).toContain("T5_DOS_SAFE");
     expect(mcpText).not.toContain("T5_DOS_HIDDEN_BANK");

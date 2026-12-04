@@ -2,6 +2,7 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   buildStitchPrompt,
   DEFAULT_CASCADE_CONFIG,
+  EscalationRefusedError,
   shouldEscalate,
   type CascadeConfig,
   type CascadeDecision,
@@ -21,8 +22,11 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
   classifyInferenceEndpoint,
+  providerSendsToBindingBaseUrl,
+  scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
@@ -38,6 +42,7 @@ import {
   type ProviderAdapter,
   type ProviderCompletionRequest,
   type ProviderKind,
+  type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
 
@@ -71,6 +76,11 @@ export interface ResolvedTaskRoute {
     provider: ProviderKind;
     modelId: string;
     reason: string;
+    /**
+     * Where the bound model runs, when its provider is registered. Absent when the bound
+     * provider is not available at all: then nothing was held back, there was nowhere to send.
+     */
+    locality?: ProviderLocality;
   };
 }
 
@@ -102,35 +112,58 @@ export function stripNotesForCloud(promptText: string): string {
   );
 }
 
+interface EscalationInput {
+  text: string;
+  primaryReply: string;
+  toolResults: readonly { tool: string; result: string }[];
+  /**
+   * The session has read something that stays on this computer (a memory, a connector
+   * record...), in this turn or an earlier one: any reply of it may quote that.
+   */
+  sessionReadLocalOnly: boolean;
+}
+
+type EscalationSessionFactory = (input: EscalationInput) => Promise<{
+  session: ChatSessionLike;
+  targetLabel: string;
+  leavesMachine: boolean;
+} | null>;
+
+/** True when a history item records a call to a tool whose result stays on this computer. */
+function callsLocalOnlyTool(item: ChatHistoryItem): boolean {
+  return (
+    item.type === "model" &&
+    item.response.some(
+      (part) =>
+        typeof part === "object" &&
+        part.type === "functionCall" &&
+        LOCAL_ONLY_RESULT_TOOLS.has(part.name),
+    )
+  );
+}
+
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
-  private readonly escalateSessionFactory?: (input: {
-    text: string;
-    primaryReply: string;
-    toolResults: readonly { tool: string; result: string }[];
-  }) => Promise<{
-    session: ChatSessionLike;
-    targetLabel: string;
-    leavesMachine: boolean;
-  } | null>;
+  private readonly escalateSessionFactory?: EscalationSessionFactory;
   private readonly cascadeConfig: CascadeConfig;
   private readonly userAddress?: () => string;
   private readonly home?: string;
   private readonly userName?: string;
+  private readonly isSessionLocalOnly?: () => boolean;
+  /** Set once any turn of this session ran a local-only tool; cleared with its history. */
+  private readLocalOnly = false;
 
   constructor(
     primary: ChatSessionLike,
     cascadeConfig: CascadeConfig,
-    escalateSessionFactory?: (input: {
-      text: string;
-      primaryReply: string;
-      toolResults: readonly { tool: string; result: string }[];
-    }) => Promise<{ session: ChatSessionLike; targetLabel: string; leavesMachine: boolean } | null>,
+    escalateSessionFactory?: EscalationSessionFactory,
     userAddress?: () => string,
     home?: string,
     userName?: string,
+    isSessionLocalOnly?: () => boolean,
   ) {
     this.primary = primary;
+    this.isSessionLocalOnly = isSessionLocalOnly;
     this.cascadeConfig = cascadeConfig;
     this.escalateSessionFactory = escalateSessionFactory;
     this.userAddress = userAddress;
@@ -143,6 +176,8 @@ class CascadeAwareSession implements ChatSessionLike {
   }
 
   setChatHistory(items: ReturnType<ChatSessionLike["getChatHistory"]>): void {
+    // A new conversation starts afresh; carried-over turns are checked when it escalates.
+    if (items.every((item) => item.type === "system")) this.readLocalOnly = false;
     this.primary.setChatHistory(items);
   }
 
@@ -153,6 +188,10 @@ class CascadeAwareSession implements ChatSessionLike {
     }
 
     const history = this.primary.getChatHistory();
+    // What an earlier turn recalled may be repeated in this turn's reply, which a stitched
+    // escalation hands on: so the whole session counts, not only this turn's tool calls.
+    if (history.some(callsLocalOnlyTool)) this.readLocalOnly = true;
+    const sessionReadLocalOnly = this.readLocalOnly || this.isSessionLocalOnly?.() === true;
     const lastModel = [...history].reverse().find((h) => h.type === "model");
     const plannedToolCalls: PlannedToolCall[] = [];
     const toolResults: { tool: string; result: string }[] = [];
@@ -180,7 +219,12 @@ class CascadeAwareSession implements ChatSessionLike {
       return primaryReply;
     }
 
-    const target = await this.escalateSessionFactory({ text, primaryReply, toolResults });
+    const target = await this.escalateSessionFactory({
+      text,
+      primaryReply,
+      toolResults,
+      sessionReadLocalOnly,
+    });
     if (!target) {
       return primaryReply;
     }
@@ -199,7 +243,14 @@ class CascadeAwareSession implements ChatSessionLike {
       const stitchedPrompt = target.leavesMachine
         ? scrubTextForCloud(rawStitchedPrompt, new Map(), this.home, this.userName)
         : rawStitchedPrompt;
-      const escalatedReply = await target.session.prompt(stitchedPrompt, options);
+      let escalatedReply: string;
+      try {
+        escalatedReply = await target.session.prompt(stitchedPrompt, options);
+      } catch (error) {
+        // Refused before anything was sent: the reply already given stands.
+        if (error instanceof EscalationRefusedError) return primaryReply;
+        throw error;
+      }
       if (!target.leavesMachine) {
         this.primary.setChatHistory(target.session.getChatHistory());
       } else {
@@ -227,6 +278,14 @@ class CascadeAwareSession implements ChatSessionLike {
   dispose(): void {
     this.primary.dispose();
   }
+}
+
+/** Why a binding for `provider` cannot carry an address of its own (`baseUrl`). */
+export function unusedBindingBaseUrlMessage(provider: ProviderKind): string {
+  if (provider === "anthropic" || provider === "gemini") {
+    return `A ${provider} binding cannot have a baseUrl of its own: ${provider} requests always go to providers.${provider}.baseUrl, the address its key was configured for. Change that setting instead.`;
+  }
+  return `A ${provider} binding cannot have a baseUrl: ${provider} is the built-in model on this computer. To use a model server, bind openai or mlx with that baseUrl.`;
 }
 
 export class ModelRouter {
@@ -349,7 +408,33 @@ export class ModelRouter {
     return this.exclusionPolicy;
   }
 
-  private scrubRequestForOffMachine<T extends ProviderCompletionRequest>(request: T): T {
+  private scrubRequestForOffMachine<T extends ProviderCompletionRequest>(
+    request: T,
+    target: ProviderAdapter,
+  ): T {
+    // What a local-only tool returned (a memory, a connector record, a notification) is
+    // not sent off this machine at all, scrubbed or not: as on every other path.
+    for (const item of request.messages) {
+      if ("role" in item || item.type !== "model") continue;
+      for (const part of item.response) {
+        if (
+          typeof part === "object" &&
+          part.type === "functionCall" &&
+          LOCAL_ONLY_RESULT_TOOLS.has(part.name)
+        ) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `What ${part.name} returned stays on this computer.`,
+              matchedRuleId: "local-only-tool-result",
+            },
+            target.locality,
+            target.id,
+          );
+        }
+      }
+    }
     const scrub = (raw: string): string =>
       scrubTextForCloud(raw, new Map(), this.home, this.userName);
     const scrubbedSystem =
@@ -377,7 +462,18 @@ export class ModelRouter {
       if (item.type === "model") {
         return {
           ...item,
-          response: item.response.map((part) => (typeof part === "string" ? scrub(part) : part)),
+          // A tool call's arguments and result are scrubbed like the text around them.
+          response: item.response.map((part) =>
+            typeof part === "string"
+              ? scrub(part)
+              : part.type === "functionCall"
+                ? {
+                    ...part,
+                    params: scrubJsonValueStrings(part.params, scrub),
+                    result: scrubJsonValueStrings(part.result, scrub),
+                  }
+                : part,
+          ),
         };
       }
       return item;
@@ -394,6 +490,11 @@ export class ModelRouter {
     if (target) this.escalationTarget = target;
   }
 
+  /** The model a cascade escalates to, when one is set. */
+  getEscalationTarget(): { provider: ProviderKind; modelId: string } | undefined {
+    return this.escalationTarget ? { ...this.escalationTarget } : undefined;
+  }
+
   getCascadeConfig(): CascadeConfig {
     return { ...this.cascadeConfig };
   }
@@ -406,12 +507,18 @@ export class ModelRouter {
     preset?: OpenAiServerPreset;
     apiKeyRef?: string;
   }): ModelBinding {
+    // An address the provider would not send to is refused, not kept: shown on the badge
+    // and in the consent question, it would name a host the request never goes to.
+    const baseUrl = input.baseUrl?.trim();
+    if (baseUrl && !providerSendsToBindingBaseUrl(input.provider)) {
+      throw new Error(unusedBindingBaseUrlMessage(input.provider));
+    }
     const taskId = input.taskId.trim() || "default";
     const binding: ModelBinding = {
       taskId,
       provider: input.provider,
       modelId: input.modelId.trim() || "auto",
-      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       ...(input.preset ? { preset: input.preset } : {}),
       ...(input.apiKeyRef ? { apiKeyRef: input.apiKeyRef } : {}),
       pinnedAt: new Date().toISOString(),
@@ -420,9 +527,12 @@ export class ModelRouter {
     return { ...binding };
   }
 
+  /**
+   * Takes a task's binding away. Unbinding "default" is allowed: tasks without a binding
+   * of their own then use her local model again (see `getBinding`).
+   */
   unbindTask(taskId: string): boolean {
-    if (taskId === "default") return false;
-    return this.bindings.delete(taskId);
+    return this.bindings.delete(taskId.trim() || "default");
   }
 
   getDirectBinding(taskId = "default"): ModelBinding | undefined {
@@ -465,6 +575,22 @@ export class ModelRouter {
     return [...this.bindings.values()].map((b) => ({ ...b }));
   }
 
+  /**
+   * The adapter the task's binding (or the default binding) points at, with the binding's
+   * address and preset applied; undefined when that provider is not registered. No data
+   * routing policy is applied: callers that send content still check it themselves.
+   */
+  boundAdapterForTask(
+    taskId = "default",
+  ): { adapter: ProviderAdapter; binding: ModelBinding } | undefined {
+    const binding = this.getBinding(taskId.trim() || "default");
+    const registered = this.providers.get(binding.provider);
+    const adapter = registered
+      ? this.resolveScopedAdapter(registered, binding)
+      : this.resolveExplicitLoopbackOpenAi(binding);
+    return adapter ? { adapter, binding } : undefined;
+  }
+
   listCatalog(provider?: ProviderKind): {
     cloud: ModelSpec[];
     registeredProviders: ProviderKind[];
@@ -477,13 +603,22 @@ export class ModelRouter {
     };
   }
 
+  /**
+   * The local adapter work is moved to when it may not go where it is bound. Only one that
+   * can answer as it is: a local model not yet on disk is never fetched for work the user
+   * did not route to it, so with none ready the work is refused instead.
+   */
   private pickLocalFallbackAdapter(): ProviderAdapter | undefined {
+    const ready = (adapter: ProviderAdapter | undefined): adapter is ProviderAdapter =>
+      adapter !== undefined && adapter.readyWithoutDownload?.() !== false;
     const localLlama = this.providers.get("local-llama");
-    if (localLlama) return localLlama;
+    // Her own model is where such work goes. Not here yet, the work is refused: it is not
+    // handed instead to whatever may be listening on a default local port (MLX's, say).
+    if (localLlama) return ready(localLlama) ? localLlama : undefined;
     const mlx = this.providers.get("mlx");
-    if (mlx) return mlx;
+    if (ready(mlx)) return mlx;
     for (const adapter of this.providers.values()) {
-      if (isLocalOnlyLocality(adapter.locality)) return adapter;
+      if (isLocalOnlyLocality(adapter.locality) && ready(adapter)) return adapter;
     }
     return undefined;
   }
@@ -599,7 +734,17 @@ export class ModelRouter {
         if (!decision.allowed) {
           throw new DataRoutingPolicyViolationError(decision, preferred.locality, preferred.id);
         }
-        throw new Error("Offline reduced mode active and no local provider adapter is registered.");
+        // Held back by offline mode alone: refused the same way as by the data it carries.
+        throw new DataRoutingPolicyViolationError(
+          {
+            allowed: false,
+            mode: "local-only",
+            reason: "Offline reduced mode is on and no local model is ready on this machine.",
+            matchedRuleId: "offline-mode",
+          },
+          preferred.locality,
+          preferred.id,
+        );
       }
 
       const fallbackDecision = this.dataRoutingPolicy.evaluate({
@@ -635,6 +780,7 @@ export class ModelRouter {
           provider: preferred.id,
           modelId: binding.modelId,
           reason: downgradeReason,
+          locality: preferred.locality,
         },
       };
     }
@@ -733,7 +879,7 @@ export class ModelRouter {
         );
       }
       const outbound = !isLocalOnlyLocality(target.locality)
-        ? this.scrubRequestForOffMachine(request)
+        ? this.scrubRequestForOffMachine(request, target)
         : request;
       return target.complete(outbound);
     }
@@ -777,7 +923,7 @@ export class ModelRouter {
       }
     }
     const outbound = !isLocalOnlyLocality(route.adapter.locality)
-      ? this.scrubRequestForOffMachine(request)
+      ? this.scrubRequestForOffMachine(request, route.adapter)
       : request;
     return route.adapter.complete({
       ...outbound,
@@ -791,6 +937,11 @@ export class ModelRouter {
     taskId: string;
     systemPrompt: string;
     context?: TaskRoutingContext;
+    /**
+     * Asked at each escalation: whether the conversation has read something that stays on
+     * this computer. Live, because the session outlives the turn that read it.
+     */
+    isSessionLocalOnly?: () => boolean;
   }): { session: ChatSessionLike; route: ResolvedTaskRoute } {
     const route = this.resolveForTask(options.taskId, options.context);
     const primary = route.adapter.createSession({
@@ -812,6 +963,16 @@ export class ModelRouter {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
         const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
+        // What a local-only tool returned (a memory, a connector record, a notification)
+        // may be quoted anywhere in a later local reply, so a session that read any is not
+        // escalated off-machine at all: redacting the tool result alone would not keep it here.
+        if (
+          leavesMachine &&
+          (escalationInput.sessionReadLocalOnly ||
+            escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool)))
+        ) {
+          return null;
+        }
         const buckets: PrivacySignalBuckets = {
           paths: new Set<string>(options.context?.paths ?? []),
           urls: new Set<string>(options.context?.urls ?? []),
@@ -868,6 +1029,7 @@ export class ModelRouter {
       this.userAddress,
       this.home,
       this.userName,
+      options.isSessionLocalOnly,
     );
 
     return { session: wrapped, route };

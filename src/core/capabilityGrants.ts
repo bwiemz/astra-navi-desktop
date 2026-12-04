@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { memoInPathCheckScope } from "./pathCheckMemo.ts";
 import {
   decodeFileUriInput,
   globOverlapsStartupPersistence,
@@ -122,7 +123,12 @@ function expandHomePath(raw: string, home: string): string {
   return raw;
 }
 
+/** The real path of `absPath`, symlinks followed; one walk per path in a batch of checks. */
 function canonicalizeAbsPathSync(absPath: string): string {
+  return memoInPathCheckScope("grant-canonical", absPath, () => walkCanonicalAbsPathSync(absPath));
+}
+
+function walkCanonicalAbsPathSync(absPath: string): string {
   const finish = (p: string): string => {
     const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
     return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;

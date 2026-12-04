@@ -12,8 +12,8 @@ Install and run the full check & verification suite:
 
 ```sh
 npm install
-npm run check                  # TypeScript typecheck (node + web), ESLint, and 196 Vitest unit suites (3,141 tests)
-npm run test:e2e               # 49 independent 5-tier E2E & adversarial security suites (491 tests)
+npm run check                  # TypeScript typecheck (node + web), ESLint, and 311 Vitest unit files (4,194 tests)
+npm run test:e2e               # 78 independent 5-tier E2E & adversarial security files (738 tests)
 npm run build                  # Electron main + preload + renderer build
 npm run eval -- --fuzz         # 500-case deterministic security/taint fuzz gate
 npm run eval -- --audit        # Static policy & rule-conflict audit
@@ -67,7 +67,7 @@ Operating-system integration lives behind [`PlatformAdapter`](src/core/platform/
 
 ### High-Value Cross-Platform Contributor Areas
 
-1. **Physical Apple Silicon (`darwin`) & iOS (`ios-app/`) testers:** While macOS Tahoe 26.3 (`x86_64` VM) passes the runtime, APFS snapshot, `PluginSandbox`, IPC, and security gates, physical Apple Silicon verification of `MlxAdapter` (`src/core/providers/mlx.ts`), `ScreenCaptureKit` permissions, and Xcode 15+ builds of `ios-app/` (Face ID `ApprovalTokenSigner` + `CameraBorrowBridge`) is warmly welcomed.
+1. **Physical Apple Silicon (`darwin`) & iOS (`ios-app/`) testers:** While macOS Tahoe 26.3 (`x86_64` VM) passes the runtime, APFS snapshot, `PluginSandbox`, IPC, and security gates, physical Apple Silicon verification of `MlxAdapter` (`src/core/providers/mlx.ts`), `ScreenCaptureKit` permissions, and Xcode 15+ builds of `ios-app/` (Face ID unlock + `CameraBorrowBridge`) is warmly welcomed.
 2. **Non-KDE Wayland & pure X11 Linux desktops:** Live verification reports and fixes on GNOME Mutter, Hyprland, Sway, and pure X11 sessions for `XdgDesktopPortalAdapter` and `LinuxPlatformAdapter`.
 3. **Windows physical GPU & Store MSIX packaging:** Live physical DirectX/Vulkan VRAM-yield runs (`scripts/verify-clean-windows.ps1`) and Authenticode/MSIX packaging refinements.
 

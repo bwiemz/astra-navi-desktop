@@ -15,7 +15,7 @@ import {
   characterFromImportedCard,
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
-import type { ConfigStore } from "../core/config.ts";
+import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -32,13 +32,24 @@ import {
 } from "../core/keyRecovery.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
-import { generateListenerToken, validateListenerBindHost } from "../core/listenerSecurity.ts";
+import {
+  generateListenerToken,
+  listenerTokenWeakness,
+  MCP_STDIO_IN_DAEMON_ERROR,
+  validateListenerBindHost,
+} from "../core/listenerSecurity.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
-import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import {
+  MEMORY_KINDS,
+  parseReviewDecision,
+  type MemoryKind,
+  type MemoryStore,
+} from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
+  holdImportedPersona,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -118,6 +129,7 @@ import type {
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
+  AcknowledgeRecoveryKeySchema,
   EnableConnectorIpcSchema,
   ListenerTargetSchema,
   MigrationIpcSchema,
@@ -148,6 +160,8 @@ export interface SettingsIpcDeps {
   initiative(): Initiative | null;
   reach(): Reach | null;
   recall?(): Recall | null;
+  /** The user's yes to fetching the recall model; starts the download. */
+  allowRecallModel?(): Promise<void>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
@@ -235,7 +249,8 @@ export interface SettingsIpcDeps {
     applyMcpServers?: boolean;
   }): Promise<
     MigrationImportReport & {
-      appliedSoul: boolean;
+      appliedSoul: false;
+      soulHeldForReview: boolean;
       appliedMemories: number;
       appliedMcpServers: number;
     }
@@ -433,9 +448,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         ciphertextDetected: st.ciphertextDetected,
         existingCiphertextFiles: [...st.existingCiphertextFiles],
         recoveryEnvelopeConfigured: hasRecoveryEnvelope(enc.dataDir),
-        canRevealRecoveryKey: canExportRecovery,
+        // A new recovery key can be made in every mode once the data key is unlocked.
+        canRevealRecoveryKey: st.available,
         canSetRecoveryPassphrase: canExportRecovery,
         message: st.message,
+        recoveryKeyPending: st.available && enc.isRecoveryKeyPending(),
       };
     }
     const dir = dataDir();
@@ -590,6 +607,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       machines: config.value.fleet.machines.map((machine) => ({ ...machine })),
       mcpServers: buildMcpServerViews(config.value.mcp.servers, deps.mcpHub?.() ?? null),
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
+      recallModelDownloadAllowed: config.value.helperModels.recall,
+      recallModelFailure: deps.recall?.()?.embedder?.lastFailure?.() ?? null,
       wakeAliasWarnings: wakeAliasWarnings(
         config.value.voice.otherNames,
         config.value.character.displayName,
@@ -605,6 +624,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         sourceName: config.value.character.sourceName,
         untrusted: config.value.character.untrusted === true,
         characterBundle: config.value.characterBundle,
+        importedPersona: config.value.importedPersona
+          ? {
+              from: config.value.importedPersona.from,
+              importedAt: config.value.importedPersona.importedAt,
+              displayName: config.value.importedPersona.displayName,
+              ...(config.value.importedPersona.userAddress !== undefined
+                ? { userAddress: config.value.importedPersona.userAddress }
+                : {}),
+              greetingStyle: config.value.importedPersona.greetingStyle,
+              traits: [...config.value.importedPersona.traits],
+              speakInThirdPerson: config.value.importedPersona.speakInThirdPerson,
+              bio: config.value.importedPersona.bio,
+            }
+          : null,
       },
       vision: (() => {
         const st = deps.visionSidecar?.()?.status();
@@ -728,6 +761,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           autoDetect: st?.autoDetect ?? config.value.offline.autoDetect,
           queuedJobs: st?.queuedJobs ?? 0,
           lastCheckedAt: st?.lastCheckedAt ?? null,
+          reachable: st?.reachable ?? null,
           reason: st?.reason ?? null,
         };
       })(),
@@ -926,6 +960,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
             throw new Error("Generate a bearer token before enabling Local API.");
           }
+          if (next.mcpServer.enabled && next.mcpServer.transport !== "http") {
+            throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
+          }
           if (
             next.mcpServer.enabled &&
             next.mcpServer.transport === "http" &&
@@ -938,6 +975,19 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
           if (next.wyoming.enabled && !next.wyoming.authToken.trim()) {
             throw new Error("Generate an auth token before enabling Wyoming.");
+          }
+          // A token typed into config.json by hand may be weak; the listener would refuse
+          // to start with it, so say so here.
+          const weakTokens: [boolean, string, string][] = [
+            [next.localApi.enabled, "Local API", next.localApi.bearerToken],
+            [next.mcpServer.enabled, "MCP server", next.mcpServer.bearerToken],
+            [next.wyoming.enabled, "Wyoming", next.wyoming.authToken],
+          ];
+          for (const [enabled, name, token] of weakTokens) {
+            const weakness = enabled ? listenerTokenWeakness(token) : null;
+            if (weakness) {
+              throw new Error(`The ${name} token is too weak (${weakness}). Generate a new one.`);
+            }
           }
           return next;
         })()
@@ -966,6 +1016,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     const nextCharacter = patch.character
       ? {
           ...config.value.character,
+          // The page saves one field at a time. Saving any field of an imported persona the
+          // owner has not adopted keeps only what they typed: the imported words they did not
+          // touch are cleared, never made theirs by the save.
+          ...(config.value.character.untrusted ? characterFreeTextDefaults() : {}),
           ...(patch.character.userAddress !== undefined
             ? { userAddress: sanitizePersonaText(patch.character.userAddress, 40) }
             : {}),
@@ -993,6 +1047,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             config.value.character.source === "default"
               ? ("custom" as const)
               : config.value.character.source,
+          // The owner has edited and saved the persona as shown: from here on it is theirs.
+          untrusted: false,
         }
       : undefined;
 
@@ -1023,6 +1079,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
       ...(nextCharacter !== undefined ? { character: nextCharacter } : {}),
+      ...(patch.discardImportedPersona === true ? { importedPersona: null } : {}),
       ...(nextInference !== undefined ? { inference: nextInference } : {}),
       ...(patch.pingPhone !== undefined
         ? { devices: { ...config.value.devices, pingPhone: patch.pingPhone } }
@@ -1543,6 +1600,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return settingsView();
       },
     );
+    ipcMain.handle("settings:allow-recall-model", async (event): Promise<SettingsView> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      if (!deps.allowRecallModel) throw new Error("The recall model cannot be fetched from here.");
+      await deps.allowRecallModel();
+      return settingsView();
+    });
     ipcMain.handle(
       "settings:disk-space",
       async (event, tier: unknown): Promise<DiskSpaceCheckView> => {
@@ -1896,6 +1959,40 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
       },
     );
+    // Settles a note marked "needs your review": keep it (the others are set aside), keep
+    // both (not asked again unless one is edited), or edit it.
+    ipcMain.handle(
+      "settings:memory-resolve-review",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        if (!id) return { ok: false, error: "Memory ID is required." };
+        const decision = parseReviewDecision(rec);
+        if (typeof decision === "string") return { ok: false, error: decision };
+        const existing = store.get(id);
+        if (!existing || store.getExclusionPolicy()?.isMemoryExcluded(existing)) {
+          return { ok: false, error: `"${id}" is not waiting for review.` };
+        }
+        try {
+          const { resolved, setAside } = await store.resolveReview(id, decision);
+          if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
+          if (setAside.length > 0) deps.recall?.()?.drop(setAside);
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
     ipcMain.handle(
       "settings:test-inference",
       async (event, raw: unknown): Promise<OpenAiProbeResult> => {
@@ -2185,7 +2282,61 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return { ok: false, error: "Encrypted store is not initialized." };
         }
         try {
-          return { ok: true, recoveryKey: enc.getRecoveryKey() };
+          // "Make a New Recovery Key": replaces the recovery slot's key (the old one stops
+          // working) and stays pending until confirmed. Never the raw data key, so there is
+          // one kind of recovery key in every mode.
+          return { ok: true, recoveryKey: enc.createNewRecoveryKey() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:take-pending-recovery-key",
+      (event): { ok: true; recoveryKey: string } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.encryptionLockState?.()?.locked) {
+          return { ok: false, error: "Encrypted storage is currently locked." };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          const recoveryKey = enc.takePendingRecoveryKey();
+          return recoveryKey === null
+            ? { ok: false, error: "The recovery key was already saved." }
+            : { ok: true, recoveryKey };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:acknowledge-recovery-key",
+      (
+        event,
+        raw: unknown,
+      ): { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string } => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = AcknowledgeRecoveryKeySchema.safeParse(raw);
+        if (!parsed.success) {
+          return { ok: false, error: "Missing recovery key." };
+        }
+        const enc = deps.encryptedStore?.() ?? null;
+        if (!enc) {
+          return { ok: false, error: "Encrypted store is not initialized." };
+        }
+        try {
+          return enc.acknowledgeRecoveryKey(parsed.data.recoveryKey)
+            ? { ok: true, status: encryptionStatusNow() }
+            : { ok: false, error: "That recovery key does not match this data." };
         } catch (error) {
           return {
             ok: false,
@@ -2481,6 +2632,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             autoDetect: config.value.offline.autoDetect,
             queuedJobs: 0,
             lastCheckedAt: null,
+            reachable: null,
             reason: null,
           },
           view,
@@ -2551,7 +2703,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         | {
             ok: true;
             report: MigrationImportReport & {
-              appliedSoul: boolean;
+              appliedSoul: false;
+              soulHeldForReview: boolean;
               appliedMemories: number;
               appliedMcpServers: number;
             };
@@ -2570,7 +2723,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         try {
           if (deps.applyMigration) {
             const report = await deps.applyMigration(parsed.data);
-            if (report.appliedSoul) deps.onCharacterChanged?.();
             if (report.appliedMemories > 0) deps.onMemoryChanged?.();
             return { ok: true, report, view: settingsView() };
           }
@@ -2580,27 +2732,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             targetDir: dataDir(),
             dryRun: false,
           });
-          let appliedSoul = false;
+          // An imported SOUL.md is held for the owner to read; it never becomes her character.
+          let soulHeldForReview = false;
           if (parsed.data.applySoul && baseReport.soul) {
             await config.update({
-              character: {
-                ...config.value.character,
-                displayName: baseReport.soul.displayName,
-                ...(baseReport.soul.userAddress !== undefined
-                  ? { userAddress: baseReport.soul.userAddress }
-                  : {}),
-                greetingStyle: baseReport.soul.greetingStyle,
-                traits: [...baseReport.soul.traits],
-                speakInThirdPerson: baseReport.soul.speakInThirdPerson,
-                bio: baseReport.soul.bio,
-                source: "custom",
-                sourceName: baseReport.soul.sourceName,
-                untrusted: true,
-                wakeAliasMigrated: true,
-              },
+              importedPersona: holdImportedPersona(baseReport.soul, parsed.data.from),
             });
-            deps.onCharacterChanged?.();
-            appliedSoul = true;
+            soulHeldForReview = true;
           }
           let appliedMemories = 0;
           const memStore = deps.memoryStore();
@@ -2623,7 +2761,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
           return {
             ok: true,
-            report: { ...baseReport, appliedSoul, appliedMemories, appliedMcpServers: 0 },
+            report: {
+              ...baseReport,
+              appliedSoul: false,
+              soulHeldForReview,
+              appliedMemories,
+              appliedMcpServers: 0,
+            },
             view: settingsView(),
           };
         } catch (error) {

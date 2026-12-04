@@ -5,6 +5,59 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — External review fixes (2026-12-04)
+
+Things that behave differently after upgrading:
+
+- **`offline.autoDetect` is turned off once.** It was on by default, and it sends a HEAD request to a configured provider every minute. A one-time migration (marker `offline.autoDetectDefaultOff`) switches it off. Switch it back on in Settings if you want it.
+- **Plain files left beside encrypted data are refused.** Start once with `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1` to take them in as untrusted imported notes; leftover owner rules also need `ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES=1`.
+- **`ASTRA_NAVI_PASSPHRASE` takes precedence over Linux's `basic_text` keyring.** Recovery keys are made on demand with `astra recovery-key new` or in Settings; you are reminded until you save one.
+- **`astra sync export-key` is removed.** Pairing now has a confirm step, and an address is locked out after 5 wrong codes.
+- **Listeners refuse weak tokens.** A token needs at least 32 characters and about 128 bits. The daemon refuses MCP over stdio. A2A peers each get their own token at enrollment.
+- **Imported workflows never replace an existing one.** A taken id or slug is renamed `<id>-import-<hash>`.
+- **The bundled plugins are signed with a new release key.** The old private key was never kept. The new one lives outside the repository.
+- **The recall model waits for your yes.** Until you allow it (`astra models recall download`, the `model.recall.allow` RPC, or Settings -> Her memory), recall matches words only and nothing is downloaded for it.
+- **The Workbench's "Cross-Source Memory Bridges" switch (`tier10.semanticBridges`) is removed.** It changed nothing; an older `config.json` that sets it still loads, and the key is dropped.
+- **`borrow_phone_camera` says at once that it cannot take a picture** and asks you nothing; there is no camera transport yet.
+- **Benchmarks:** the three brain tiers were re-measured on the final commit of these fixes (212 cases each, honesty three more times). Nothing leaked in any run; the scores and what was checked about them are in `evals/results/BENCHMARKS.md` §17, and the README table now shows them. Stated test counts are now the measured 311 unit and 78 e2e files.
+
+### Fixed — External review fixes (2026-12-04)
+
+Each fix has a regression test that failed before the fix.
+
+- **Plaintext at rest:** the journal, traces, the cost audit, reminders, agenda, missions and their step outputs, routines, the offline outbox and compiled skills are sealed. Connector item ids are keyed. `ActionLog` and `CostAuditLog` use a keyed HMAC chain. A cost audit built without her key now joins the keyed chain or is refused. What stays readable on disk is listed in `PRIVACY.md`.
+- **Cloud routing:**
+  - Consent is per model and covers one turn, or the session if you choose.
+  - A session that has read local-only data stays local. This now holds after a restart even when the exchange that read it is no longer in the saved conversation (only the last 60 items are kept).
+  - A cloud-bound turn naming excluded data runs on a local model already on disk or is refused; it never starts a download.
+  - Redirects are followed only within the same scheme, host and port, for every model, speech, vision and OCR server.
+  - Local-only work never reaches an off-machine OpenAI-compatible server.
+  - Scrubbing now also covers card numbers, SSNs, IBANs and stated passwords.
+- **Sync:** pairing with a one-time code works end to end between two daemons. Device ids are bound to signing keys. Forgets propagate. Opening or refreshing the Workbench no longer creates a sync identity, and a peer that is only listed, never paired, makes none at the next start. The Settings sync summary counts only devices really paired.
+- **Offline mode:** going offline now disconnects remote (HTTP) MCP servers and puts their reconnection in the sealed outbox, kept across restarts; `astra offline replay`, Settings' replay, or a connectivity check that finds the network reconnects them. Before, nothing was ever put in the outbox. Settings' MCP buttons (add, enable, read-only and always-offer switches, Reconnect) no longer connect a remote server while offline; it waits the same way.
+- **Vault RAG:** folders approved in the Workbench are now read into the index the daemon searches (`memory.search` and `HybridPipeline`); before, that index stayed empty. Reindex reads them again into it, and a revoked folder stops being searched at once, also after a restart.
+- **Restart:** idle dreaming and offline auto-detection, once turned on, run again after a restart. Before, both stayed idle until some other setting changed.
+- **Memory import:** there is now a way to use it: `astra memory import <file>` (the `memory.import` RPC), with `astra memory export [--format jsonld|yaml|markdown] [--out <file>]` to make the file. JSON-LD and YAML exports import; the Markdown export is for reading and is refused with a message. Imported notes, links and episodes are marked `imported` and arrive unpinned, whatever the file claims. A note already here is never replaced, owner rules are not imported, and a file with anything malformed, poisoned or marked untrusted or `local-only` is refused before anything is written.
+- **Workflows and agent queue:**
+  - A step runs exactly the invocation that was approved.
+  - Pause, cancel, takeover and a 30-minute default timeout stop the running job.
+  - Regex checks are bounded.
+  - A follow-through correction keeps the model and consent of the turn it corrects.
+- **Listeners:** the `/v1/tasks` listing is scoped to what the token may see. The taint latch and hands-off apply to every listener. Listener secrets are sealed and included in profile backups.
+- **Profile backups:** a `.anprof` backup now also holds the conversation in progress, her journal, compiled skills, the offline outbox and the MCP tool pins; before, a restore lost them. Recorded workflows, missions' step outputs and the sync identity are still not included, and the README now says so. If the MCP tool pins no longer open, the export now leaves them out and says how to reset them; before, the whole export failed.
+- **Connectors, dreaming and import:**
+  - An imported `SOUL.md` is held for review and never applied unasked.
+  - Contradictions found while dreaming are queued for you.
+  - Dreaming waits until the screen has been locked for a while, or, with no idle signal, until there has been no chat for a while.
+  - Linked files in an import are refused.
+  - `connectors forget` removes notes saved from that item.
+- **Bundled plugins:** actions that did nothing no longer report success. Network access goes only to declared or configured destinations, through a host-side broker.
+- **Seen on screen:** reading the screen to find words to click, the click grounder's picture of a window, a workflow step that looked at the screen, and trouble her screen watch read off a window now all count as having seen the screen, as `look_at_screen` did, so later web searches and outside actions ask first. When several notices are told together, every window they came from is checked.
+- **MCP:** a server whose tools changed can be approved after you see the whole change (`astra mcp pending`, `astra mcp approve <id> --fingerprint <f>`, or Settings). A damaged pin file no longer stops her from starting; MCP is refused until `astra mcp reset-pins --yes`. Server entries the hub would drop are refused when saved.
+- **Dry runs:** a dry run as the first message after a launch no longer wipes the conversation saved at the last launch.
+- **Phone outboxes:** an item the station refuses for good is dropped with a notice saying which and why, instead of holding up everything behind it.
+- **Pinned model files:** when a model load failed with other files still being fetched, transformers.js could fetch those itself from `main`, unchecked. It is now never allowed to fetch on its own; only the verified cache downloads, from the pinned commit.
+
 ### Added & Hardened — Milestone M5 (`F18`–`F19`, Opt-In Connectors, RAM-Only Screen Timeline, Local Idle Dreaming, Migration/`SKILL.md`, Sync & Offline Auto-Detect)
 - **Default-Off Opt-In Connectors, Scope Prompts, Isolation & RAM-Only Screen Timeline (`F18a`, `F18b`, `F18c`):**
   - Wired `MemoryConnectorManager` (`files`, `email`, `chat`, `browserHistory`, `calendar`, `transcripts`, `screenTimeline`) into `AstraDaemon` (`enforceOptIn: true`), Settings UI/IPC (`#sec-memory`, `#connector-scope-prompt`), and `astra connectors` CLI — keeping every connector **Off by default**, rejecting bulk/unconfirmed enables, and enforcing per-connector scope prompts before ingestion.

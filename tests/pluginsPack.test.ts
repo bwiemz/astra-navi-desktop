@@ -56,11 +56,14 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
     await expect(
       game.handleTool("plugin:game.telemetry_snapshot", { host: "8.8.8.8" }),
     ).rejects.toThrow(/non-LAN/i);
+    // With no telemetry source connected there is nothing to report: no invented player count
+    // or tick rate (this used to return a made-up "standby" snapshot).
     const snap = await game.handleTool("plugin:game.telemetry_snapshot", {
       host: "127.0.0.1",
       game: "factorio",
     });
-    expect(snap["outsideText"]).toBe(true);
+    expect(snap["ok"]).toBe(false);
+    expect(snap).not.toHaveProperty("tickRateHz");
 
     // 2. homelab-ops
     const homelab = createHomelabOpsPlugin();
@@ -84,11 +87,7 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
     const topic = Buffer.from("home/studio/temp", "utf8");
     const payload = Buffer.from("22.4", "utf8");
     const remLen = 2 + topic.length + payload.length;
-    const pkt = Buffer.concat([
-      Buffer.from([0x30, remLen, 0x00, topic.length]),
-      topic,
-      payload,
-    ]);
+    const pkt = Buffer.concat([Buffer.from([0x30, remLen, 0x00, topic.length]), topic, payload]);
     expect(ha.ingestMqttPacket(pkt, "192.168.50.10")).toBe(true);
     expect(received).toHaveLength(1);
     const list = await ha.handleTool("plugin:ha.list_entities", {});
@@ -104,13 +103,17 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
       });
       expect(badPath["ok"]).toBe(false);
 
+      // Nothing starts a render, so the tool checks the folder and says it queued nothing
+      // (this used to answer ok:true with a "queued" job that no process would ever run).
       const queued = await creative.handleTool("plugin:creative.queue_render", {
         jobId: "shot01",
         tool: "blender",
         outputDir: join(tempDir, "shot01"),
         totalFrames: 120,
       });
-      expect(queued["ok"]).toBe(true);
+      expect(queued["ok"]).toBe(false);
+      expect(queued["outputDirAllowed"]).toBe(true);
+      expect(String(queued["reason"])).toMatch(/Not implemented/);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -260,11 +263,14 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
           ),
         ).rejects.toThrow(/outside the workspace/i);
       }
+      // An allowed path passes the check; with no diagnostics source the plugin says so rather
+      // than reporting zero problems (it used to answer total: 0 without looking).
       const okDiag = await executeCodingCompanion(
         { tool: "plugin:code.diagnostics", args: { path: join(wsDir, "src", "new-file.ts") } },
         { action: "plugin:code.diagnostics", workspaceDir: wsDir },
       );
-      expect(okDiag["total"]).toBe(0);
+      expect(okDiag["ok"]).toBe(false);
+      expect(okDiag).not.toHaveProperty("total");
 
       // 3. local-vault-rag
       const rag = createLocalVaultRagPlugin({ approvedRoots: [wsDir] });
@@ -290,7 +296,10 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
       ]) {
         await expect(
           executeLanGameCopilot(
-            { tool: "plugin:game.official_telemetry", args: { game: "factorio", filePath: badTelemetry } },
+            {
+              tool: "plugin:game.official_telemetry",
+              args: { game: "factorio", filePath: badTelemetry },
+            },
             { action: "plugin:game.official_telemetry", approvedTelemetryDirs: [wsDir] },
           ),
         ).rejects.toThrow(/outside approved|sensitive|symlink loop/i);

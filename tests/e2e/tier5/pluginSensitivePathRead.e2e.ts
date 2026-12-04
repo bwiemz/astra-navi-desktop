@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
-  probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   REPO_ROOT,
   type E2eSandbox,
@@ -57,11 +57,7 @@ async function loadBundledPlugin(id: string): Promise<{
 
 describe("Tier 5 Adversarial — Bundled Plugin Sensitive Path & Caller-Controlled Root Hardening", () => {
   it("blocks .env, .ssh/id_rsa, ProgramData/ssh, symlinks, and caller-controlled roots across bundled plugins inside bwrap", async (ctx) => {
-    const caps = await probeCapabilities();
-    if (!caps.hasBwrap) {
-      ctx.skip("bwrap unavailable");
-      return;
-    }
+    await requireBwrap(ctx);
 
     const sb = await makeSandbox("t5-plugin-sensitive");
     const sboxMod = await probeContractTarget<{
@@ -214,11 +210,7 @@ describe("Tier 5 Adversarial — Bundled Plugin Sensitive Path & Caller-Controll
   });
 
   it("blocks workspace symlinks pointing outside bwrap (ws/ssh-link -> home/.ssh, ws/outside-link -> outsideDir, relative & loops) across plugins inside live bwrap", async (ctx) => {
-    const caps = await probeCapabilities();
-    if (!caps.hasBwrap) {
-      ctx.skip("bwrap unavailable");
-      return;
-    }
+    await requireBwrap(ctx);
 
     const sb = await makeSandbox("t5-plugin-bwrap-dangling-symlink");
     const sboxMod = await probeContractTarget<{

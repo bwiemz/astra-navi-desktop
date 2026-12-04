@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -26,6 +26,25 @@ function captureStream(): { stream: { write(s: string): void }; text(): string }
     },
     text: () => chunks.join(""),
   };
+}
+
+/** What the chat shows when it waits for the next message, and for a consent answer. */
+const CHAT_PROMPT = "you> ";
+const CONSENT_PROMPT = "[y/N] ";
+
+function timesShown(text: string, part: string): number {
+  return text.split(part).length - 1;
+}
+
+/**
+ * Waits until the CLI has shown `part` for the `n`th time. It shows a prompt only once it is
+ * waiting for a line, so a line written after this is read as the answer to that prompt.
+ */
+async function waitUntilShown(output: { text(): string }, part: string, n: number): Promise<void> {
+  await vi.waitFor(() => expect(timesShown(output.text(), part)).toBeGreaterThanOrEqual(n), {
+    timeout: 10_000,
+    interval: 5,
+  });
 }
 
 function sseReply(text: string): Response {
@@ -164,141 +183,337 @@ describe("CLI Off-Machine Consent & Single-Turn --model Override (F03.1 & F03.4)
     }
   });
 
-  it("tracks per-target consent in interactive CLI REPL across mid-session route switches and /new", async () => {
-    const dir = await makeTempDir();
-    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
-    const sockPath = join(dir, "cli-repl.sock");
-    const tokenFile = join(dir, "cli-repl.token");
+  it(
+    "tracks per-target consent in interactive CLI REPL across mid-session route switches and /new",
+    { timeout: 30_000 },
+    async () => {
+      const dir = await makeTempDir();
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const sockPath = join(dir, "cli-repl.sock");
+      const tokenFile = join(dir, "cli-repl.token");
 
-    let openAiCalls = 0;
-    let anthropicCalls = 0;
-    const daemon = new AstraDaemon({
-      dataDirOverride: dir,
-      socketPath: sockPath,
-      tokenFile,
-      skipBackgroundTimers: true,
-      fetchImpl: async (input, init) => {
-        const url = typeof input === "string" ? input : input.toString();
-        const rawBody = typeof init?.body === "string" ? init.body : "";
-        if (url.includes("anthropic.com")) {
-          if (rawBody.includes('"max_tokens":256')) {
+      let openAiCalls = 0;
+      let anthropicCalls = 0;
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        socketPath: sockPath,
+        tokenFile,
+        skipBackgroundTimers: true,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (url.includes("anthropic.com")) {
+            if (rawBody.includes('"max_tokens":256')) {
+              return new Response(
+                JSON.stringify({
+                  content: [{ type: "text", text: '{"claimed":0.0}' }],
+                  usage: { input_tokens: 1, output_tokens: 1 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            anthropicCalls += 1;
             return new Response(
               JSON.stringify({
-                content: [{ type: "text", text: '{"claimed":0.0}' }],
-                usage: { input_tokens: 1, output_tokens: 1 },
+                content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+                usage: { input_tokens: 10, output_tokens: 5 },
               }),
               { status: 200, headers: { "content-type": "application/json" } },
             );
           }
-          anthropicCalls += 1;
-          return new Response(
-            JSON.stringify({
-              content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
-              usage: { input_tokens: 10, output_tokens: 5 },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (rawBody.includes('"stream":false')) {
-          return new Response(
-            JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        openAiCalls += 1;
-        return sseReply("[[neutral]] OpenAI reply.");
-      },
-    });
-    await daemon.start();
-
-    try {
-      await daemon.getConfigStore().update({
-        providers: {
-          ...daemon.getConfigStore().value.providers,
-          openai: {
-            enabled: true,
-            baseUrl: "https://api.openai.com/v1",
-            model: "gpt-4.1",
-            apiKey: "sk-repl-openai-1234567890",
-          },
-          anthropic: {
-            enabled: true,
-            baseUrl: "https://api.anthropic.com",
-            model: "claude-sonnet-4-5",
-            apiKey: "sk-ant-repl-1234567890",
-          },
-        },
-        routing: {
-          ...daemon.getConfigStore().value.routing,
-          bindings: {
-            default: { provider: "openai", modelId: "gpt-4.1" },
-          },
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          openAiCalls += 1;
+          return sseReply("[[neutral]] OpenAI reply.");
         },
       });
-      daemon.syncRoutingAndOfflineFromConfig();
+      await daemon.start();
 
-      const stdin = Object.assign(new PassThrough(), { isTTY: true });
-      const out = captureStream();
-      const err = captureStream();
-      const waitTick = () => new Promise((r) => setTimeout(r, 40));
-
-      const cliPromise = runCli(["chat"], {
-        stdout: out.stream,
-        stderr: err.stream,
-        stdin,
-        createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
-      });
-
-      // Turn 1: prompts for OpenAI -> user answers y
-      await waitTick();
-      stdin.write("hello openai 1\n");
-      await waitTick();
-      expect(openAiCalls).toBe(0);
-      stdin.write("y\n");
-      await waitTick();
-      expect(openAiCalls).toBe(1);
-
-      // Turn 2: same OpenAI target -> no extra prompt
-      stdin.write("hello openai 2\n");
-      await waitTick();
-      expect(openAiCalls).toBe(2);
-
-      // Switch daemon route mid-REPL to Anthropic
-      await daemon.getConfigStore().update({
-        routing: {
-          ...daemon.getConfigStore().value.routing,
-          bindings: {
-            default: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+      try {
+        await daemon.getConfigStore().update({
+          providers: {
+            ...daemon.getConfigStore().value.providers,
+            openai: {
+              enabled: true,
+              baseUrl: "https://api.openai.com/v1",
+              model: "gpt-4.1",
+              apiKey: "sk-repl-openai-1234567890",
+            },
+            anthropic: {
+              enabled: true,
+              baseUrl: "https://api.anthropic.com",
+              model: "claude-sonnet-4-5",
+              apiKey: "sk-ant-repl-1234567890",
+            },
           },
+          routing: {
+            ...daemon.getConfigStore().value.routing,
+            bindings: {
+              default: { provider: "openai", modelId: "gpt-4.1" },
+            },
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+
+        const stdin = Object.assign(new PassThrough(), { isTTY: true });
+        const out = captureStream();
+        const err = captureStream();
+        // Each step waits for the prompt that shows the CLI is ready for it, rather than for a
+        // fixed time: a fixed 40 ms was too short on a busy machine, and a line that arrived
+        // before the CLI was reading was lost (see "keeps lines typed ahead" below).
+        const consentPrompts = (): number => timesShown(out.text(), CONSENT_PROMPT);
+
+        const cliPromise = runCli(["chat"], {
+          stdout: out.stream,
+          stderr: err.stream,
+          stdin,
+          createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+        });
+
+        // Turn 1: prompts for OpenAI -> user answers y
+        await waitUntilShown(out, CHAT_PROMPT, 1);
+        stdin.write("hello openai 1\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        expect(openAiCalls).toBe(0);
+        stdin.write("y\n");
+        await waitUntilShown(out, CHAT_PROMPT, 2);
+        expect(openAiCalls).toBe(1);
+
+        // Turn 2: same OpenAI target -> no extra prompt
+        stdin.write("hello openai 2\n");
+        await waitUntilShown(out, CHAT_PROMPT, 3);
+        expect(openAiCalls).toBe(2);
+        expect(consentPrompts()).toBe(1);
+
+        // Switch daemon route mid-REPL to Anthropic
+        await daemon.getConfigStore().update({
+          routing: {
+            ...daemon.getConfigStore().value.routing,
+            bindings: {
+              default: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+            },
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+
+        // Turn 3: new Anthropic target MUST prompt again (not bypassed by prior OpenAI consent)
+        stdin.write("hello anthropic 1\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 2);
+        expect(anthropicCalls).toBe(0);
+        stdin.write("y\n");
+        await waitUntilShown(out, CHAT_PROMPT, 4);
+        expect(anthropicCalls).toBe(1);
+
+        // /new clears consentedTargets -> Turn 4 prompts again -> user answers n -> aborts
+        stdin.write("/new\n");
+        await waitUntilShown(out, CHAT_PROMPT, 5);
+        stdin.write("hello anthropic after new\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 3);
+        expect(anthropicCalls).toBe(1);
+        stdin.write("n\n");
+        stdin.end();
+
+        const code = await cliPromise;
+        expect(code).toBe(1);
+        expect(anthropicCalls).toBe(1);
+        expect(openAiCalls).toBe(2);
+        expect(consentPrompts()).toBe(3);
+        expect(err.text()).toContain("Off-machine inference aborted: consent not granted.");
+      } finally {
+        await daemon.stop();
+      }
+    },
+  );
+
+  it(
+    "does not send to a model the task was rebound to while the CLI consent question waited",
+    { timeout: 30_000 },
+    async () => {
+      const dir = await makeTempDir();
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const sockPath = join(dir, "cli-rebind.sock");
+      const tokenFile = join(dir, "cli-rebind.token");
+
+      const sentTo: string[] = [];
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        socketPath: sockPath,
+        tokenFile,
+        skipBackgroundTimers: true,
+        fetchImpl: async (input, init) => {
+          const url = typeof input === "string" ? input : input.toString();
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (url.includes("anthropic.com")) {
+            sentTo.push("anthropic");
+            return new Response(
+              JSON.stringify({
+                content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+                usage: { input_tokens: 10, output_tokens: 5 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          sentTo.push("openai");
+          return sseReply("[[neutral]] OpenAI reply.");
         },
       });
-      daemon.syncRoutingAndOfflineFromConfig();
+      await daemon.start();
 
-      // Turn 3: new Anthropic target MUST prompt again (not bypassed by prior OpenAI consent)
-      stdin.write("hello anthropic 1\n");
-      await waitTick();
-      expect(anthropicCalls).toBe(0);
-      stdin.write("y\n");
-      await waitTick();
-      expect(anthropicCalls).toBe(1);
+      try {
+        const store = daemon.getConfigStore();
+        await store.update({
+          providers: {
+            ...store.value.providers,
+            openai: {
+              enabled: true,
+              baseUrl: "https://api.openai.com/v1",
+              model: "gpt-4.1",
+              apiKey: "sk-rebind-openai-1234567890",
+            },
+            anthropic: {
+              enabled: true,
+              baseUrl: "https://api.anthropic.com",
+              model: "claude-sonnet-4-5",
+              apiKey: "sk-ant-rebind-1234567890",
+            },
+          },
+          routing: {
+            ...store.value.routing,
+            bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+        const bindTask = daemon.getRegisteredRpcHandler("model.bindTask");
+        if (!bindTask) throw new Error("no model.bindTask handler");
 
-      // /new clears consentedTargets -> Turn 4 prompts again -> user answers n -> aborts
-      stdin.write("/new\n");
-      await waitTick();
-      stdin.write("hello anthropic after new\n");
-      await waitTick();
-      expect(anthropicCalls).toBe(1);
-      stdin.write("n\n");
-      stdin.end();
+        const stdin = Object.assign(new PassThrough(), { isTTY: true });
+        const out = captureStream();
+        const err = captureStream();
+        const cliPromise = runCli(["chat"], {
+          stdout: out.stream,
+          stderr: err.stream,
+          stdin,
+          createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+        });
 
-      const code = await cliPromise;
-      expect(code).toBe(1);
-      expect(anthropicCalls).toBe(1);
-      expect(err.text()).toContain("Off-machine inference aborted: consent not granted.");
-    } finally {
-      await daemon.stop();
-    }
-  });
+        await waitUntilShown(out, CHAT_PROMPT, 1);
+        stdin.write("plan my week\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        expect(out.text()).toContain("for openai (api.openai.com)");
+        // While the question about OpenAI waits, the task is bound to Anthropic.
+        await bindTask(
+          { taskId: "default", provider: "anthropic", modelId: "claude-sonnet-4-5" },
+          { emitEvent: () => undefined, principal: "test" },
+        );
+        stdin.write("y\n");
+        stdin.end();
+
+        expect(await cliPromise).toBe(1);
+        expect(sentTo).toEqual([]);
+        expect(err.text()).toMatch(/consent required for anthropic/i);
+        const blocked =
+          daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind: "model_call_blocked" }) ??
+          [];
+        expect(blocked.map((entry) => entry.provider)).toEqual(["anthropic"]);
+      } finally {
+        await daemon.stop();
+      }
+    },
+  );
+
+  it(
+    "keeps lines typed ahead in the interactive CLI, and takes a consent answer only once the question is shown",
+    { timeout: 30_000 },
+    async () => {
+      const dir = await makeTempDir();
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const sockPath = join(dir, "cli-ahead.sock");
+      const tokenFile = join(dir, "cli-ahead.token");
+
+      const sent: string[] = [];
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        socketPath: sockPath,
+        tokenFile,
+        skipBackgroundTimers: true,
+        fetchImpl: async (_input, init) => {
+          const rawBody = typeof init?.body === "string" ? init.body : "";
+          if (rawBody.includes('"stream":false')) {
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          sent.push(rawBody);
+          return sseReply("[[neutral]] OpenAI reply.");
+        },
+      });
+      await daemon.start();
+
+      try {
+        await daemon.getConfigStore().update({
+          providers: {
+            ...daemon.getConfigStore().value.providers,
+            openai: {
+              enabled: true,
+              baseUrl: "https://api.openai.com/v1",
+              model: "gpt-4.1",
+              apiKey: "sk-ahead-openai-1234567890",
+            },
+          },
+          routing: {
+            ...daemon.getConfigStore().value.routing,
+            bindings: {
+              default: { provider: "openai", modelId: "gpt-4.1" },
+            },
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+
+        const stdin = Object.assign(new PassThrough(), { isTTY: true });
+        const out = captureStream();
+        const err = captureStream();
+        const cliPromise = runCli(["chat"], {
+          stdout: out.stream,
+          stderr: err.stream,
+          stdin,
+          createClient: () => new DaemonIpcClient({ socketPath: sockPath, tokenFile }),
+        });
+
+        await waitUntilShown(out, CHAT_PROMPT, 1);
+        // Two lines in one go, before any question about consent was shown: the "y" arrives while
+        // the first message is still being sent. It is the next message, not an answer.
+        stdin.write("first message\ny\n");
+        await waitUntilShown(out, CONSENT_PROMPT, 1);
+        // The CLI is now waiting for an answer typed after the question; nothing has been sent.
+        expect(sent).toHaveLength(0);
+
+        stdin.write("yes\n");
+        // The first message goes out; then the "y" typed ahead is read as the next message
+        // (before the fix it was dropped), sent under the consent just given, without asking again.
+        await waitUntilShown(out, CHAT_PROMPT, 3);
+        expect(sent).toHaveLength(2);
+        expect(sent[0]).toContain("first message");
+        expect(timesShown(out.text(), CONSENT_PROMPT)).toBe(1);
+
+        stdin.end();
+        expect(await cliPromise).toBe(0);
+        expect(err.text()).toBe("");
+      } finally {
+        await daemon.stop();
+      }
+    },
+  );
 
   it("propagates live daemon RPC errors (e.g. consent required) without silently falling back to a standalone AstraDaemon", async () => {
     const daemonDir = await makeTempDir("astra-cli-daemon-");

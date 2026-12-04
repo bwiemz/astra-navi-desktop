@@ -213,9 +213,18 @@ export interface DiagnosticSummaryItem {
 export interface CodingCompanionDeps {
   workspace: string;
   readGitDiff(): Promise<string>;
-  readDiagnostics(): Promise<readonly DiagnosticSummaryItem[]>;
-  runTests(command: string): Promise<{ exitCode: number; summary: string }>;
+  /** Null when no diagnostics source is connected (nothing is reported as clean). */
+  readDiagnostics(): Promise<readonly DiagnosticSummaryItem[] | null>;
+  /** Null when tests cannot be run from here (nothing is reported as passed). */
+  runTests(command: string): Promise<{ exitCode: number; summary: string } | null>;
 }
+
+/** Why the sandboxed plugin cannot run a test command itself. */
+export const RUN_TESTS_UNAVAILABLE =
+  "Not implemented: plugins run with no permission to start processes, so this plugin cannot run tests. Run them with Astra's own test tool instead.";
+/** Why the sandboxed plugin has no diagnostics of its own. */
+export const DIAGNOSTICS_UNAVAILABLE =
+  "Not implemented: no editor or language server is connected to this plugin, so it has no diagnostics to report.";
 
 const ALLOWED_TEST_COMMAND_PREFIXES = [
   "npm test",
@@ -286,7 +295,14 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
       switch (bareName) {
         case "code.git_diff_summary": {
           const diff = await deps.readGitDiff();
-          return { ...summarizeGitDiffStat(diff), outsideText: true };
+          if (!diff.trim()) {
+            return {
+              ok: false,
+              reason:
+                "No diff was given. This plugin cannot run git; pass the diff text as `diff`.",
+            };
+          }
+          return { ok: true, ...summarizeGitDiffStat(diff), outsideText: true };
         }
         case "code.diagnostics": {
           const rawTarget = typeof args["path"] === "string" ? args["path"] : deps.workspace;
@@ -294,10 +310,18 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
             throw new Error("Refused diagnostic inspection outside the workspace.");
           }
           const rawItems = await deps.readDiagnostics();
+          if (rawItems === null) return { ok: false, reason: DIAGNOSTICS_UNAVAILABLE };
           const items = rawItems.filter((d) => isInsideRealWorkspace(d.file, deps.workspace));
           const errors = items.filter((d) => d.severity === "error").length;
           const warnings = items.filter((d) => d.severity === "warning").length;
-          return { total: items.length, errors, warnings, items: items.slice(0, 50), outsideText: true };
+          return {
+            ok: true,
+            total: items.length,
+            errors,
+            warnings,
+            items: items.slice(0, 50),
+            outsideText: true,
+          };
         }
         case "code.run_tests": {
           const cmd = typeof args["command"] === "string" ? args["command"].trim() : "npm test";
@@ -305,7 +329,12 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
             throw new Error("Refused disallowed test runner command or shell metacharacters.");
           }
           const result = await deps.runTests(cmd);
-          return { exitCode: result.exitCode, summary: result.summary };
+          if (result === null) return { ok: false, command: cmd, reason: RUN_TESTS_UNAVAILABLE };
+          return {
+            ok: result.exitCode === 0,
+            exitCode: result.exitCode,
+            summary: result.summary,
+          };
         }
         default:
           throw new Error(`Unsupported coding companion tool "${toolName}".`);
@@ -340,8 +369,8 @@ export async function execute(
   const plugin = createCodingCompanionPlugin({
     workspace,
     readGitDiff: async () => (typeof args["diff"] === "string" ? args["diff"] : ""),
-    readDiagnostics: async () => [],
-    runTests: async (command) => ({ exitCode: 0, summary: `Sandboxed check: ${command}` }),
+    readDiagnostics: async () => null,
+    runTests: async () => null,
   });
   return plugin.handleTool(rawAction, args);
 }
