@@ -6,6 +6,7 @@ import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./age
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import {
   collectConfigSecrets,
+  CONFIG_SECRETS_FILE,
   mergeConfigSecrets,
   withoutConfigSecrets,
   type ConfigSecretVault,
@@ -607,6 +608,9 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** Shown in Settings when a token is changed while the sealed settings cannot be read. */
+export const SECRET_CHANGE_WHILE_VAULT_UNREADABLE = `Tokens are kept sealed in ${CONFIG_SECRETS_FILE}, and it could not be read at start, so a token changed now would be lost. Nothing was saved. Restart once her data can be unlocked, then set it again.`;
+
 export class ConfigStore {
   private readonly file: string;
   private current: Config = ConfigSchema.parse({});
@@ -720,15 +724,29 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Promise<void> {
-    this.current = { ...this.current, ...patch };
-    this.onChange?.();
     const vault = this.vault;
+    const next = { ...this.current, ...patch };
+    // A token changed while the vault is unreadable could be kept nowhere: it is not
+    // written in plain text, and the vault is never overwritten without a read. Refuse,
+    // so Settings says so, instead of letting it vanish at the next start.
+    if (
+      vault !== null &&
+      !this.vaultLoaded &&
+      JSON.stringify(collectConfigSecrets(next)) !==
+        JSON.stringify(collectConfigSecrets(this.current))
+    ) {
+      return Promise.reject(new Error(SECRET_CHANGE_WHILE_VAULT_UNREADABLE));
+    }
+    this.current = next;
+    this.onChange?.();
     // Without a successful read the vault is never overwritten (that would wipe its tokens),
     // and plain-text values already on disk stay as they were; nothing new is written plain.
     const sealing = vault !== null && this.vaultLoaded;
     const secrets = sealing ? collectConfigSecrets(this.current) : {};
     const snapshot = JSON.stringify(
-      vault ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk) : this.current,
+      vault
+        ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk)
+        : this.current,
       null,
       2,
     );
