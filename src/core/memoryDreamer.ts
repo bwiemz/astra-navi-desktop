@@ -13,7 +13,7 @@ import {
   type ProvenanceClass,
   type ReviewCode,
 } from "./memory.ts";
-import { oppositePolarity } from "./polarity.ts";
+import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
@@ -144,14 +144,16 @@ function normalizeKey(text: string): string {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
 }
 
-/** Two notes about one `(subject, field)` hold the same belief: same value, same polarity. */
+/**
+ * Two notes about one `(subject, field)` hold the same belief: same value, and nothing in the
+ * words says otherwise ("I used to drive a Volvo" is not "I drive a Volvo").
+ */
 function sameBelief(a: Memory, b: Memory): boolean {
   const valueA = normalizeKey(a.value ?? a.text);
   const valueB = normalizeKey(b.value ?? b.text);
-  return valueA === valueB && !oppositePolarity(a.text, b.text);
+  return valueA === valueB && !mayDisagree(a.text, b.text);
 }
 
-/** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
 /** Why the user counts as present, in words `dreaming.status` can show. */
 function presenceReason(state: DreamingWindowState): string {
   const present = "Deferred: user is currently present (not away).";
@@ -169,6 +171,7 @@ function presenceReason(state: DreamingWindowState): string {
   }
 }
 
+/** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
 export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDecision {
   if (state.enabled === false) {
     return { allowed: false, reason: "Deferred: idle memory dreaming is disabled." };
@@ -498,7 +501,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       if (sim >= threshold) {
         // Close in meaning but one says the reverse of the other: a contradiction for the
         // owner, never a duplicate. Neither note is merged or invalidated.
-        if (oppositePolarity(canonical.text, other.text)) {
+        if (mayDisagree(canonical.text, other.text)) {
           queueReview([canonical.id, other.id], "opposite_polarity");
           continue;
         }

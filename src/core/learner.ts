@@ -11,6 +11,7 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import { TOOLS } from "./permissions.ts";
+import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -459,7 +460,9 @@ export class Learner {
         // Compared with every note about the user: the same thing filed as "who they are"
         // and again as "what they are working on" is still the same thing.
         const near = await this.deps.recall.closest(text, ABOUT_THE_USER);
-        if (near && near.score >= SAME_NOTE) continue;
+        // Alike in meaning is not the same when one says the reverse ("no longer called Sam"):
+        // that is kept, for dreaming to put both before the owner, not dropped as known.
+        if (near && near.score >= SAME_NOTE && !mayDisagree(near.memory.text, text)) continue;
         try {
           const { memory, merged } = await this.deps.memory.save({
             kind: fact.kind,
