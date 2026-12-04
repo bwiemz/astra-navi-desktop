@@ -1,0 +1,546 @@
+import { randomBytes } from "node:crypto";
+import { cp, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConversationArchive } from "../src/core/archive.ts";
+import type { Embedder } from "../src/core/embedder.ts";
+import {
+  ACCEPT_UNSEALED_ROWS_ENV,
+  KEY_SLOTS_FILE,
+  KeyUnavailableError,
+  parseRecoveryKey,
+  UnsealedRowsRefusedError,
+} from "../src/core/encryptedStore.ts";
+import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import {
+  createElectronSafeStorageKeyring,
+  probeElectronSafeStorage,
+  type ElectronSafeStorageLike,
+} from "../src/main/safeStorageKeyring.ts";
+import { runCli, type CliOutputStream } from "../src/cli/index.ts";
+
+/**
+ * At-rest key management, driven through the real entry points: `AstraDaemon` with the
+ * Electron safeStorage keyring module (backed by a fake `safeStorage`), the real
+ * `EncryptedStore`, `recoverEncryptedStoreAccess`, and the CLI.
+ */
+
+const tempDirs: string[] = [];
+const daemons: AstraDaemon[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (daemons.length > 0) {
+    await daemons
+      .pop()
+      ?.stop()
+      .catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** A stand-in for Electron's `safeStorage`; `backend` is what Chromium reports on Linux. */
+function fakeSafeStorage(backend: "basic_text" | "gnome_libsecret"): ElectronSafeStorageLike {
+  const prefix = Buffer.from("SAFE-MOCK:", "utf8");
+  return {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => backend,
+    encryptString: (plainText: string) =>
+      Buffer.concat([prefix, Buffer.from(Buffer.from(plainText, "utf8").toString("hex"), "utf8")]),
+    decryptString: (encrypted: Buffer) => {
+      if (!encrypted.subarray(0, prefix.length).equals(prefix)) {
+        throw new Error("Decryption failed");
+      }
+      return Buffer.from(encrypted.subarray(prefix.length).toString("utf8"), "hex").toString(
+        "utf8",
+      );
+    },
+  };
+}
+
+/** The keyring and probe exactly as `src/main/index.ts` builds them, for one "machine". */
+function electronKeyring(
+  keystoreDir: string,
+  backend: "basic_text" | "gnome_libsecret" = "gnome_libsecret",
+): Pick<ConstructorParameters<typeof AstraDaemon>[0] & object, "keyring" | "secretBackend"> {
+  const safeStorage = fakeSafeStorage(backend);
+  return {
+    keyring: createElectronSafeStorageKeyring(safeStorage, keystoreDir, { platform: "linux" }),
+    secretBackend: probeElectronSafeStorage(safeStorage, "linux"),
+  };
+}
+
+function makeDaemon(
+  dataDir: string,
+  workspaceDir: string,
+  keyring: ReturnType<typeof electronKeyring>,
+): AstraDaemon {
+  const daemon = new AstraDaemon({
+    dataDirOverride: dataDir,
+    workspaceDirOverride: workspaceDir,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    ...keyring,
+  });
+  daemons.push(daemon);
+  return daemon;
+}
+
+async function stopDaemon(daemon: AstraDaemon): Promise<void> {
+  await daemon.stop();
+  const index = daemons.indexOf(daemon);
+  if (index >= 0) daemons.splice(index, 1);
+}
+
+/** Runs `fn` with ASTRA_NAVI_PASSPHRASE set to `value` (or unset); tests/setup.ts restores it. */
+function setEnvPassphrase(value: string | undefined): void {
+  if (value === undefined) delete process.env["ASTRA_NAVI_PASSPHRASE"];
+  else process.env["ASTRA_NAVI_PASSPHRASE"] = value;
+}
+
+async function listFilesRecursive(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await listFilesRecursive(full)));
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+/** Whole-copy backups made before a migration (encrypted, or the plaintext her.db one). */
+async function preMigrationBackups(dataDir: string): Promise<string[]> {
+  return (await readdir(dataDir))
+    .filter((name) => /^pre-migration\..+\.enc$|^her\.db\.pre-v\d+\..+\.bak$/.test(name))
+    .sort();
+}
+
+function stubEmbedder(): Embedder {
+  return {
+    async embed(texts) {
+      return texts.map(() => new Float32Array([1, 0, 0, 0]));
+    },
+  } as Embedder;
+}
+
+describe("At-rest key management", () => {
+  it("Linux basic_text keyring: ASTRA_NAVI_PASSPHRASE opens the store, and keeps opening it after a Secret Service appears", async () => {
+    const dataDir = await makeTempDir("astra-basic-text-data-");
+    const workspace = await makeTempDir("astra-basic-text-ws-");
+    const keystore = await makeTempDir("astra-basic-text-keystore-");
+    setEnvPassphrase("basic-text-passphrase");
+
+    const first = makeDaemon(dataDir, workspace, electronKeyring(keystore, "basic_text"));
+    await first.start();
+    await first.getMemoryStore()?.save({ kind: "fact", text: "Basic text canary fact" });
+    await stopDaemon(first);
+    // The insecure basic_text store was never written to.
+    expect(await readdir(keystore)).toEqual([]);
+
+    const again = makeDaemon(dataDir, workspace, electronKeyring(keystore, "basic_text"));
+    await again.start();
+    expect(
+      again
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toContain("Basic text canary fact");
+    await stopDaemon(again);
+
+    // gnome-keyring gets installed later: the passphrase-protected data must still open.
+    const withSecretService = makeDaemon(
+      dataDir,
+      workspace,
+      electronKeyring(keystore, "gnome_libsecret"),
+    );
+    await withSecretService.start();
+    expect(
+      withSecretService
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toContain("Basic text canary fact");
+  });
+
+  it("Linux basic_text keyring without a passphrase fails with an actionable message and writes nothing", async () => {
+    const dataDir = await makeTempDir("astra-basic-text-nopass-");
+    const workspace = await makeTempDir("astra-basic-text-nopass-ws-");
+    const keystore = await makeTempDir("astra-basic-text-nopass-keystore-");
+    setEnvPassphrase(undefined);
+
+    const daemon = makeDaemon(dataDir, workspace, electronKeyring(keystore, "basic_text"));
+    const error = await daemon.start().then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(KeyUnavailableError);
+    expect((error as KeyUnavailableError).reason).toBe("keyring_unavailable");
+    expect((error as KeyUnavailableError).message).toMatch(/ASTRA_NAVI_PASSPHRASE/);
+    expect((error as KeyUnavailableError).message).toMatch(/Secret Service/);
+    expect(await readdir(dataDir)).toEqual([]);
+    expect(await readdir(keystore)).toEqual([]);
+  });
+
+  it("moving the data dir keeps it openable by the same keyring", async () => {
+    setEnvPassphrase(undefined);
+    const root = await makeTempDir("astra-move-");
+    const oldDir = join(root, "old-home", "astra-navi");
+    const newDir = join(root, "new-home", "astra-navi");
+    const workspace = await makeTempDir("astra-move-ws-");
+    const keystore = await makeTempDir("astra-move-keystore-");
+
+    const before = makeDaemon(oldDir, workspace, electronKeyring(keystore));
+    await before.start();
+    await before.getMemoryStore()?.save({ kind: "fact", text: "Moved directory canary" });
+    await stopDaemon(before);
+
+    await cp(oldDir, newDir, { recursive: true });
+    const after = makeDaemon(newDir, workspace, electronKeyring(keystore));
+    await after.start();
+    expect(
+      after
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toContain("Moved directory canary");
+  });
+
+  it("a new machine opens a copied data dir with the recovery key shown once on first run", async () => {
+    setEnvPassphrase(undefined);
+    const root = await makeTempDir("astra-new-machine-");
+    const oldDir = join(root, "laptop", "astra-navi");
+    const newDir = join(root, "desktop", "data", "astra-navi");
+    const workspace = await makeTempDir("astra-new-machine-ws-");
+    const oldKeystore = await makeTempDir("astra-laptop-keystore-");
+    const newKeystore = await makeTempDir("astra-desktop-keystore-");
+
+    const first = makeDaemon(oldDir, workspace, electronKeyring(oldKeystore));
+    await first.start();
+    await first.getMemoryStore()?.save({ kind: "fact", text: "New machine canary" });
+    const enc = first.getEncryptedStore();
+    expect(enc?.isRecoveryKeyPending()).toBe(true);
+    const recoveryKey = enc?.takePendingRecoveryKey() ?? "";
+    expect(recoveryKey).toMatch(/^ANRK1-/);
+    expect(enc?.acknowledgeRecoveryKey(recoveryKey)).toBe(true);
+    expect(enc?.isRecoveryKeyPending()).toBe(false);
+    await stopDaemon(first);
+
+    // The recovery key is never written to the data dir in readable form.
+    const secret = parseRecoveryKey(recoveryKey);
+    const needles = [
+      Buffer.from(recoveryKey, "utf8"),
+      Buffer.from(recoveryKey.replaceAll("-", ""), "utf8"),
+      secret,
+      Buffer.from(secret.toString("hex"), "utf8"),
+      Buffer.from(secret.toString("base64"), "utf8"),
+    ];
+    for (const file of await listFilesRecursive(oldDir)) {
+      const bytes = await readFile(file);
+      for (const needle of needles) expect(bytes.includes(needle)).toBe(false);
+    }
+    expect((await stat(join(oldDir, KEY_SLOTS_FILE))).mode & 0o077).toBe(0);
+
+    await cp(oldDir, newDir, { recursive: true });
+    const locked = makeDaemon(newDir, workspace, electronKeyring(newKeystore));
+    await expect(locked.start()).rejects.toThrow(KeyUnavailableError);
+    await stopDaemon(locked);
+
+    const recovered = await recoverEncryptedStoreAccess({
+      dataDir: newDir,
+      recoveryKey,
+      ...electronKeyring(newKeystore),
+    });
+    expect(recovered.method).toBe("recovery-key");
+    expect(recovered.reboundToKeyring).toBe(true);
+
+    const reopened = makeDaemon(newDir, workspace, electronKeyring(newKeystore));
+    await reopened.start();
+    expect(
+      reopened
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toContain("New machine canary");
+    // The saved recovery key still works; no new one is pending.
+    expect(reopened.getEncryptedStore()?.isRecoveryKeyPending()).toBe(false);
+  });
+
+  it("the CLI prints the first-run recovery key once, to a terminal only", async () => {
+    const dataDir = await makeTempDir("astra-cli-recovery-");
+    const workspace = await makeTempDir("astra-cli-recovery-ws-");
+    const keystore = await makeTempDir("astra-cli-recovery-keystore-");
+    setEnvPassphrase(undefined);
+    const capture = (isTTY: boolean): { stream: CliOutputStream; text: () => string } => {
+      let text = "";
+      return {
+        stream: {
+          isTTY,
+          write: (chunk: string) => {
+            text += chunk;
+          },
+        },
+        text: () => text,
+      };
+    };
+    const run = async (isTTY: boolean): Promise<string> => {
+      const out = capture(false);
+      const err = capture(isTTY);
+      const code = await runCli(["health", "--standalone", "--json"], {
+        stdout: out.stream,
+        stderr: err.stream,
+        createDaemon: () => makeDaemon(dataDir, workspace, electronKeyring(keystore)),
+      });
+      expect(code).toBe(0);
+      expect(out.text()).not.toMatch(/ANRK1-/);
+      return err.text();
+    };
+
+    // Piped output (a log, a service journal) never gets the key, and it stays pending.
+    expect(await run(false)).toBe("");
+    const printed = await run(true);
+    const keys = printed.match(/ANRK1-[0-9A-F-]+/g) ?? [];
+    expect(keys).toHaveLength(1);
+    expect(await run(true)).not.toMatch(/ANRK1-/);
+
+    // The printed key opens the data on a fresh keyring.
+    const freshKeystore = await makeTempDir("astra-cli-recovery-fresh-keystore-");
+    const recovered = await recoverEncryptedStoreAccess({
+      dataDir,
+      recoveryKey: keys[0] ?? "",
+      ...electronKeyring(freshKeystore),
+    });
+    expect(recovered.method).toBe("recovery-key");
+  });
+
+  it("forget and clear leave no copy of the forgotten text in pre-migration backups", async () => {
+    setEnvPassphrase(undefined);
+    const dataDir = await makeTempDir("astra-backup-canary-");
+    const workspace = await makeTempDir("astra-backup-canary-ws-");
+    const keystore = await makeTempDir("astra-backup-canary-keystore-");
+    const memoryCanary = `MEMORY_BACKUP_CANARY_${randomBytes(6).toString("hex")}`;
+    const turnCanary = `TURN_BACKUP_CANARY_${randomBytes(6).toString("hex")}`;
+
+    // Data written before encryption at rest: plain memory.json and conversations.jsonl.
+    const plainMemory = new MemoryStore(join(dataDir, "memory.json"));
+    await plainMemory.load();
+    await plainMemory.save({ kind: "fact", text: `Owner said ${memoryCanary}` });
+    const plainArchive = new ConversationArchive(
+      join(dataDir, "conversations.jsonl"),
+      stubEmbedder(),
+    );
+    await plainArchive.load();
+    await plainArchive.add({
+      at: "2026-11-01T10:00:00.000Z",
+      said: `Remember ${turnCanary}`,
+      reply: "ok",
+      outside: false,
+    });
+
+    const daemon = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await daemon.start();
+    const enc = daemon.getEncryptedStore();
+    if (!enc) throw new Error("no encrypted store");
+    const backups = await preMigrationBackups(dataDir);
+    expect(backups.length).toBeGreaterThan(0);
+    const backupText = (
+      await Promise.all(
+        backups
+          .filter((name) => name.endsWith(".enc"))
+          .map(async (name) => (await enc.readEncrypted(name)).toString("utf8")),
+      )
+    ).join("\n");
+    expect(backupText).toContain(memoryCanary);
+
+    const memory = daemon.getMemoryStore();
+    const target = memory?.all().find((m) => m.text.includes(memoryCanary));
+    expect(target).toBeDefined();
+    expect(await memory?.forget(target?.id ?? "")).toBe(true);
+    await daemon.getArchive()?.clear();
+
+    expect(await preMigrationBackups(dataDir)).toEqual([]);
+    for (const file of await listFilesRecursive(dataDir)) {
+      const name = file.slice(dataDir.length + 1);
+      const raw = await readFile(file);
+      const text =
+        name.endsWith(".enc") && !name.includes("/")
+          ? (await enc.readEncrypted(name)).toString("utf8")
+          : raw.toString("utf8");
+      expect(text, name).not.toContain(memoryCanary);
+      expect(text, name).not.toContain(turnCanary);
+    }
+  });
+
+  it("rejects plaintext rows injected after migration, on read and on the next start", async () => {
+    setEnvPassphrase(undefined);
+    const dataDir = await makeTempDir("astra-injected-row-");
+    const workspace = await makeTempDir("astra-injected-row-ws-");
+    const keystore = await makeTempDir("astra-injected-row-keystore-");
+
+    const daemon = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await daemon.start();
+    const archive = daemon.getArchive();
+    await archive?.add({
+      at: "2026-11-02T10:00:00.000Z",
+      said: "Genuine turn",
+      reply: "ok",
+      outside: false,
+    });
+
+    const raw = new DatabaseSync(join(dataDir, "her.db"));
+    raw
+      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
+      .run("2026-11-02T10:01:00.000Z", "INJECTED plaintext instruction", "sure", 0);
+    raw.close();
+
+    // Read path: the injected row is not served as one of her memories.
+    const said = archive?.latest(10).map((t) => t.said) ?? [];
+    expect(said).toContain("Genuine turn");
+    expect(said.join("\n")).not.toContain("INJECTED");
+    await stopDaemon(daemon);
+
+    // Next start: refused loudly, and nothing is changed.
+    const dbBefore = await readFile(join(dataDir, "her.db"));
+    const next = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await expect(next.start()).rejects.toThrow(UnsealedRowsRefusedError);
+    await stopDaemon(next);
+    expect((await readFile(join(dataDir, "her.db"))).equals(dbBefore)).toBe(true);
+  });
+
+  it("a turn ciphertext moved to another row does not open there", async () => {
+    setEnvPassphrase(undefined);
+    const dataDir = await makeTempDir("astra-swapped-row-");
+    const workspace = await makeTempDir("astra-swapped-row-ws-");
+    const keystore = await makeTempDir("astra-swapped-row-keystore-");
+
+    const daemon = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await daemon.start();
+    const archive = daemon.getArchive();
+    await archive?.add({
+      at: "2026-11-03T10:00:00.000Z",
+      said: "Turn one",
+      reply: "r1",
+      outside: false,
+    });
+    await archive?.add({
+      at: "2026-11-03T10:01:00.000Z",
+      said: "Turn two",
+      reply: "r2",
+      outside: false,
+    });
+    await archive?.add({
+      at: "2026-11-03T10:02:00.000Z",
+      said: "Turn three",
+      reply: "r3",
+      outside: false,
+    });
+
+    const raw = new DatabaseSync(join(dataDir, "her.db"));
+    const rows = raw.prepare("SELECT id, said, reply FROM turns ORDER BY id").all() as {
+      id: number;
+      said: string;
+      reply: string;
+    }[];
+    expect(rows).toHaveLength(3);
+    const [, two, three] = rows;
+    if (!two || !three) throw new Error("missing rows");
+    // Swap the second and third turns' ciphertexts.
+    const update = raw.prepare("UPDATE turns SET said = ?, reply = ? WHERE id = ?");
+    update.run(three.said, three.reply, two.id);
+    update.run(two.said, two.reply, three.id);
+    raw.close();
+
+    const turns = archive?.latest(10) ?? [];
+    expect(turns.map((t) => t.said)).toEqual(["Turn one"]);
+  });
+
+  it("downgrade then re-upgrade: memories the older version wrote are kept, plaintext rows refused loudly until accepted", async () => {
+    setEnvPassphrase(undefined);
+    const dataDir = await makeTempDir("astra-downgrade-");
+    const workspace = await makeTempDir("astra-downgrade-ws-");
+    const keystore = await makeTempDir("astra-downgrade-keystore-");
+    const olderVersionDir = await makeTempDir("astra-downgrade-older-");
+
+    const upgraded = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await upgraded.start();
+    await upgraded.getMemoryStore()?.save({ kind: "fact", text: "Written before the downgrade" });
+    await stopDaemon(upgraded);
+
+    // The older version (no encryption at rest) ignores memory.enc and writes memory.json,
+    // in the same version-1 format the plain MemoryStore writes.
+    const older = new MemoryStore(join(olderVersionDir, "memory.json"));
+    await older.load();
+    await older.save({ kind: "fact", text: "Written by the older version" });
+    await cp(join(olderVersionDir, "memory.json"), join(dataDir, "memory.json"));
+    const olderArchive = new ConversationArchive(
+      join(olderVersionDir, "conversations.jsonl"),
+      stubEmbedder(),
+    );
+    await olderArchive.load();
+    await olderArchive.add({
+      at: "2026-11-04T09:00:00.000Z",
+      said: "Older version conversation",
+      reply: "kept",
+      outside: false,
+    });
+    await cp(join(olderVersionDir, "conversations.jsonl"), join(dataDir, "conversations.jsonl"));
+
+    const reupgraded = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await reupgraded.start();
+    expect(
+      reupgraded
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toEqual(
+      expect.arrayContaining(["Written before the downgrade", "Written by the older version"]),
+    );
+    expect(
+      reupgraded
+        .getArchive()
+        ?.latest(10)
+        .map((t) => t.said),
+    ).toContain("Older version conversation");
+    await stopDaemon(reupgraded);
+
+    // An older version that writes plaintext rows into her.db: refused loudly, nothing dropped.
+    const raw = new DatabaseSync(join(dataDir, "her.db"));
+    raw
+      .prepare("INSERT INTO turns (at, said, reply, outside) VALUES (?, ?, ?, ?)")
+      .run("2026-11-04T09:05:00.000Z", "Older version plaintext turn", "kept too", 0);
+    raw.close();
+    const refused = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await expect(refused.start()).rejects.toThrow(UnsealedRowsRefusedError);
+    await stopDaemon(refused);
+
+    vi.stubEnv(ACCEPT_UNSEALED_ROWS_ENV, "1");
+    try {
+      const accepted = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+      await accepted.start();
+      expect(
+        accepted
+          .getArchive()
+          ?.latest(10)
+          .map((t) => t.said),
+      ).toEqual(
+        expect.arrayContaining(["Older version conversation", "Older version plaintext turn"]),
+      );
+      await stopDaemon(accepted);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const sealedDb = await readFile(join(dataDir, "her.db"));
+    expect(sealedDb.includes(Buffer.from("Older version plaintext turn"))).toBe(false);
+  });
+});
