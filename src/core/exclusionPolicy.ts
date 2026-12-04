@@ -613,6 +613,24 @@ function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
   return cur;
 }
 
+function decodeAtRuns(raw: string): string {
+  return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+    const dec = safePercentDecode(seq);
+    if (!dec.includes("@")) return seq;
+    try {
+      return dec
+        .split("@")
+        .map((part) => (part ? encodeURIComponent(part) : ""))
+        .join("@");
+    } catch {
+      return seq;
+    }
+  });
+}
+
+const NON_SPACE_URL_SPAN_RE =
+  /[^ \f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"'`()<>[\]{},;]+/g;
+
 function normalizeEncodedUrlPrefixesInText(raw: string): string {
   return raw
     .replace(
@@ -690,10 +708,24 @@ export function extractUrlCandidateFromRef(raw: string): string | null {
   const candidates = [t, normalizeLeadingEncodedUrlPrefix(t), normalizeEncodedUrlPrefixesInText(t)];
   const decodedNonWs = safePercentDecodeNonWs(t).trim();
   if (decodedNonWs && decodedNonWs !== t) {
-    candidates.push(decodedNonWs, normalizeLeadingEncodedUrlPrefix(decodedNonWs));
+    candidates.push(
+      decodedNonWs,
+      normalizeLeadingEncodedUrlPrefix(decodedNonWs),
+      normalizeEncodedUrlPrefixesInText(decodedNonWs),
+    );
+  }
+  if (/[\t\r\n]/.test(t) && !/[ \f\v\u00a0]/.test(t)) {
+    const collapsed = t.replace(/[\t\r\n]+/g, "");
+    if (collapsed && !FILE_URI_PREFIX_RE.test(collapsed)) {
+      candidates.push(
+        collapsed,
+        normalizeLeadingEncodedUrlPrefix(collapsed),
+        normalizeEncodedUrlPrefixesInText(collapsed),
+      );
+    }
   }
   for (const cand of candidates) {
-    if (!cand) continue;
+    if (!cand || FILE_URI_PREFIX_RE.test(cand)) continue;
     if (/^https?:\/\//i.test(cand) || PROTOCOL_RELATIVE_URL_RE.test(cand)) {
       return cand;
     }
@@ -716,6 +748,9 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
   const prefixNormStripped = prefixNorm.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
   const decoded = safePercentDecode(t).trim();
   const decodedNonWs = safePercentDecodeNonWs(t).trim();
+  const collapsed =
+    /[\t\r\n]/.test(t) && !/[ \f\v\u00a0]/.test(t) ? t.replace(/[\t\r\n]+/g, "") : "";
+  const collapsedPrefixNorm = collapsed ? normalizeLeadingEncodedUrlPrefix(collapsed) : "";
   if (
     /^https?:\/\//i.test(t) ||
     PROTOCOL_RELATIVE_URL_RE.test(t) ||
@@ -727,7 +762,13 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
     (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded))) ||
     (decodedNonWs !== t &&
       decodedNonWs !== decoded &&
-      (/^https?:\/\//i.test(decodedNonWs) || PROTOCOL_RELATIVE_URL_RE.test(decodedNonWs)))
+      (/^https?:\/\//i.test(decodedNonWs) || PROTOCOL_RELATIVE_URL_RE.test(decodedNonWs))) ||
+    (collapsed &&
+      !FILE_URI_PREFIX_RE.test(collapsed) &&
+      (/^https?:\/\//i.test(collapsed) ||
+        PROTOCOL_RELATIVE_URL_RE.test(collapsed) ||
+        /^https?:\/\//i.test(collapsedPrefixNorm) ||
+        PROTOCOL_RELATIVE_URL_RE.test(collapsedPrefixNorm)))
   ) {
     return "url";
   }
@@ -920,7 +961,94 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
   return !sharesRootSegment;
 }
 
+  const TEXT_REF_PATTERNS: ReadonlyArray<{ re: RegExp; isUrl: boolean }> = [
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%(?=https?:\/\/)|url:|uri:)(https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+))/gi,
+      isUrl: true,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
+      isUrl: true,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
+      isUrl: false,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=~[\\/])|path:|uri:)(~[\\/][^\s"'`()<>[\]{},;]+)/gi,
+      isUrl: false,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=[A-Za-z]:[\\/])|path:|uri:)([A-Za-z]:[\\/][^\s"'`()<>[\]{},;]+)/gi,
+      isUrl: false,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+)/gi,
+      isUrl: false,
+    },
+    {
+      re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
+      isUrl: false,
+    },
+  ];
+
   const extractRefsFromText = (text: string): void => {
+    if (/[\t\r\n]/.test(text)) {
+      const seenCollapsed = new Set<string>();
+      NON_SPACE_URL_SPAN_RE.lastIndex = 0;
+      let spanMatch: RegExpExecArray | null;
+      while ((spanMatch = NON_SPACE_URL_SPAN_RE.exec(text)) !== null) {
+        const chunk = spanMatch[0];
+        if (!/[\t\r\n]/.test(chunk)) continue;
+        const parts = chunk.split(/[\t\r\n]+/);
+        const pieces: string[] = [];
+        let cur = "";
+        for (const part of parts) {
+          if (!part) continue;
+          if (cur && /^(?:https?:\/\/|file:|\/\/|[A-Za-z0-9+._-]+:\/\/)/i.test(part)) {
+            pieces.push(cur);
+            cur = part;
+          } else {
+            cur += part;
+          }
+        }
+        if (cur) pieces.push(cur);
+
+        for (const piece of pieces) {
+          for (const sub of piece.split(/(?=(?:https?|file):\/\/)/i)) {
+            if (!sub || seenCollapsed.has(sub)) continue;
+            seenCollapsed.add(sub);
+            if (FILE_URI_PREFIX_RE.test(sub)) continue;
+            const urlCand = extractUrlCandidateFromRef(sub);
+            if (urlCand) {
+              add(urlCand, true);
+              continue;
+            }
+            const subVariants = [sub];
+            const subNorm = normalizeEncodedUrlPrefixesInText(sub);
+            if (subNorm !== sub) subVariants.push(subNorm);
+            if (sub.includes("%")) {
+              const subDec = safePercentDecodeNonWs(sub);
+              if (subDec !== sub) {
+                subVariants.push(subDec);
+                const subDecNorm = normalizeEncodedUrlPrefixesInText(subDec);
+                if (subDecNorm !== subDec) subVariants.push(subDecNorm);
+              }
+            }
+            for (const subVar of subVariants) {
+              for (const { re, isUrl } of TEXT_REF_PATTERNS) {
+                if (!isUrl) continue;
+                for (const m of subVar.matchAll(re)) {
+                  const ref = m[1];
+                  if (ref) add(ref, true);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     for (const line of text.split(/\r?\n/)) {
       if (!line) continue;
       type LineMatch = {
@@ -983,37 +1111,6 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           pushMatch(ref, start, tokenEnd, isUrl, skipPathGlobs);
         }
       };
-
-      const TEXT_REF_PATTERNS: ReadonlyArray<{ re: RegExp; isUrl: boolean }> = [
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%(?=https?:\/\/)|url:|uri:)(https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+))/gi,
-          isUrl: true,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
-          isUrl: true,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
-          isUrl: false,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=~[\\/])|path:|uri:)(~[\\/][^\s"'`()<>[\]{},;]+)/gi,
-          isUrl: false,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=[A-Za-z]:[\\/])|path:|uri:)([A-Za-z]:[\\/][^\s"'`()<>[\]{},;]+)/gi,
-          isUrl: false,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+)/gi,
-          isUrl: false,
-        },
-        {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
-          isUrl: false,
-        },
-      ];
 
       for (const { re, isUrl } of TEXT_REF_PATTERNS) {
         collectInto(line, 0, re, isUrl);
@@ -1272,9 +1369,17 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
     const prefixNorm = normalizeEncodedUrlPrefixesInText(trimmed);
     const decoded = safePercentDecode(trimmed);
     const decodedNonWs = safePercentDecodeNonWs(trimmed);
+    const decodedNonWsNorm = normalizeEncodedUrlPrefixesInText(decodedNonWs);
     const tagVariants = [trimmed];
     if (prefixNorm !== trimmed) tagVariants.push(prefixNorm);
     if (decodedNonWs !== trimmed && decodedNonWs !== prefixNorm) tagVariants.push(decodedNonWs);
+    if (
+      decodedNonWsNorm !== trimmed &&
+      decodedNonWsNorm !== prefixNorm &&
+      decodedNonWsNorm !== decodedNonWs
+    ) {
+      tagVariants.push(decodedNonWsNorm);
+    }
     if (decoded !== trimmed && decoded !== decodedNonWs && decoded !== prefixNorm) {
       tagVariants.push(decoded);
     }
@@ -1340,10 +1445,18 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
     const prefixNormExcerpt = normalizeEncodedUrlPrefixesInText(rawExcerpt);
     const decodedExcerpt = safePercentDecode(rawExcerpt);
     const decodedExcerptNonWs = safePercentDecodeNonWs(rawExcerpt);
+    const decodedExcerptNonWsNorm = normalizeEncodedUrlPrefixesInText(decodedExcerptNonWs);
     const excerptVariants = [rawExcerpt];
     if (prefixNormExcerpt !== rawExcerpt) excerptVariants.push(prefixNormExcerpt);
     if (decodedExcerptNonWs !== rawExcerpt && decodedExcerptNonWs !== prefixNormExcerpt) {
       excerptVariants.push(decodedExcerptNonWs);
+    }
+    if (
+      decodedExcerptNonWsNorm !== rawExcerpt &&
+      decodedExcerptNonWsNorm !== prefixNormExcerpt &&
+      decodedExcerptNonWsNorm !== decodedExcerptNonWs
+    ) {
+      excerptVariants.push(decodedExcerptNonWsNorm);
     }
     if (
       decodedExcerpt !== rawExcerpt &&
@@ -1629,6 +1742,8 @@ export class ExclusionPolicy {
     if (FILE_URI_PREFIX_RE.test(trimmed) || FILE_URI_PREFIX_RE.test(decodedTrimmed)) {
       return this.matchesPath(trimmed);
     }
+    const whatwgClean = trimmed.replace(/[\t\r\n]+/g, "");
+    if (!whatwgClean) return false;
 
     const hostCandidates = new Set<string>();
     const hostPortCandidates: Array<{ host: string; port: string }> = [];
@@ -1649,7 +1764,12 @@ export class ExclusionPolicy {
       const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
       try {
         const parsed = new URL(hasScheme ? input : `https://${input}`);
-        const rawHostLower = parsed.hostname.toLowerCase();
+        let rawHostLower = parsed.hostname.toLowerCase();
+        const hostWithAt = decodeAtRuns(rawHostLower);
+        const hostAtIdx = hostWithAt.lastIndexOf("@");
+        if (hostAtIdx >= 0) {
+          rawHostLower = hostWithAt.slice(hostAtIdx + 1);
+        }
         const hostLower = rawHostLower.replace(/\.+$/, "");
         if (hostLower) hostCandidates.add(hostLower);
         const decodedHost = safePercentDecode(rawHostLower).toLowerCase().replace(/\.+$/, "");
@@ -1805,9 +1925,9 @@ export class ExclusionPolicy {
         const rawAuthPart = delimIdx >= 0 ? afterScheme.slice(0, delimIdx) : afterScheme;
         const rawTail = delimIdx >= 0 ? afterScheme.slice(delimIdx) : "";
         if (!/\s/.test(rawAuthPart)) {
-          // Strip userinfo up to the last `@` (including `%40` / `%2540`) before percent-decoding
+          // Strip userinfo up to the last `@` (including `%40` / `%2540` / `%25%34%30`) before percent-decoding
           // host/path, preserving `%2F`/`%3F`/`%23`/`%5C` boundaries inside userinfo.
-          const authWithAt = rawAuthPart.replace(/%(?:25)*40/gi, "@");
+          const authWithAt = decodeAtRuns(rawAuthPart);
           const atIdx = authWithAt.lastIndexOf("@");
           const hostSideRaw = atIdx >= 0 ? authWithAt.slice(atIdx + 1) : authWithAt;
           const decodedHostSide = safePercentDecode(hostSideRaw).replace(/\\/g, "/");
@@ -1895,12 +2015,15 @@ export class ExclusionPolicy {
       }
     };
 
-    const normalizedInput = normalizeLeadingEncodedUrlPrefix(trimmed);
+    const normalizedInput = normalizeLeadingEncodedUrlPrefix(whatwgClean);
     collectUrlForms(normalizedInput);
+    if (whatwgClean !== normalizedInput) {
+      collectUrlForms(whatwgClean);
+    }
     const labelSchemeMatch = /^(?!https?:)([A-Za-z0-9+._-]+):\/\//i.exec(normalizedInput);
     if (
       labelSchemeMatch &&
-      (normalizedInput !== trimmed || !/^(?:ftp|ftps|wss?):\/\//i.test(normalizedInput))
+      (normalizedInput !== whatwgClean || !/^(?:ftp|ftps|wss?):\/\//i.test(normalizedInput))
     ) {
       collectUrlForms(`//${normalizedInput.slice(labelSchemeMatch[0].length)}`);
     }

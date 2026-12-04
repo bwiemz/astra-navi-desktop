@@ -535,4 +535,297 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(exportedStr).toContain("GAP2_SAFE_FACT");
     expect(exportedStr).not.toContain("GAP2_BYPASS_");
   });
+
+  it("blocks GAP-3 (%25%32%66, multi-label) and GAP-4 (WHATWG \\t/\\n/\\r inside URLs) across ExclusionPolicy, DataRoutingPolicy, MemoryStore, MemorySyncBridge, LocalApiServer, McpServer, CascadeAwareSession, and LocalEngine.sideQuestion", async () => {
+    const sb = await makeSandbox("t5-gap3-gap4");
+
+    const apiMod = await probeContractTarget<{
+      LocalApiServer?: new (opts: Record<string, unknown>) => LocalApiServerLike;
+    }>(CONTRACT_TARGETS.localApiServer);
+    const mcpMod = await probeContractTarget<{
+      createMcpServer?: (opts: Record<string, unknown>) => Promise<McpServerLike>;
+    }>(CONTRACT_TARGETS.mcpServer);
+    const exclMod = await probeContractTarget<{
+      ExclusionPolicy?: new (opts: Record<string, unknown>) => {
+        isExcluded(target: { url?: string }): boolean;
+        isMemoryExcluded(mem: { text?: string; sourceExcerpt?: string }): boolean;
+      };
+    }>(CONTRACT_TARGETS.exclusionPolicy);
+    const drpMod = await probeContractTarget<{
+      DataRoutingPolicy?: new (opts?: Record<string, unknown>) => {
+        evaluate(input: Record<string, unknown>): { allowed: boolean; matchedRuleId?: string };
+        evaluateAsync(input: Record<string, unknown>): Promise<{ allowed: boolean; matchedRuleId?: string }>;
+      };
+    }>(CONTRACT_TARGETS.dataRoutingPolicy);
+    const memMod = await probeTargetModule<{
+      MemoryStore?: new (
+        file: string,
+        store?: unknown,
+        opts?: Record<string, unknown>,
+      ) => {
+        load(): Promise<void>;
+        save(input: Record<string, unknown>): Promise<{ memory: { id: string } }>;
+        get(id: string): unknown;
+      };
+    }>("src/core/memory.ts", "MemoryStore", ["MemoryStore"]);
+    const syncMod = await probeContractTarget<{
+      MemorySyncBridge?: new (opts: Record<string, unknown>) => {
+        pushLocalChanges(): Promise<{ exported: number; skipped: number; tombstones: number }>;
+        applyRemoteChanges(): Promise<{ applied: number; rejected: number }>;
+      };
+      loadOrCreateUserSyncIdentity?: (nodeId: string, dataDir: string) => {
+        ed25519PrivateKeyPem: string;
+        ed25519PublicKeyPem: string;
+      };
+    }>(CONTRACT_TARGETS.memorySyncBridge);
+    const peerMod = await probeTargetModule<{
+      PeerStateSyncEngine?: new (opts: Record<string, unknown>) => {
+        put(key: string, namespace: string, value: unknown, updatedAtMs?: number): void;
+        allRecords(includeDeleted?: boolean): unknown[];
+        exportEncryptedEnvelope(): unknown;
+      };
+      generatePeerKeypair?: (nodeId: string) => { privateKeyPem: string; publicKeyPem: string };
+    }>("src/core/peerSync.ts", "PeerStateSyncEngine", ["PeerStateSyncEngine", "generatePeerKeypair"]);
+    const engineMod = await probeTargetModule<{
+      LocalEngine?: new (opts: Record<string, unknown>) => {
+        sideQuestion(instructions: string, text: string): Promise<string | null>;
+      };
+    }>("src/core/engine.ts", "LocalEngine", ["LocalEngine"]);
+    const privMod = await probeTargetModule<{
+      extractHostnameFromUrlLike?: (raw: string) => string | null;
+      isBankingUrl?: (raw: string) => boolean;
+    }>("src/core/privacyDefaults.ts", "privacyDefaults", [
+      "extractHostnameFromUrlLike",
+      "isBankingUrl",
+    ]);
+
+    if (
+      typeof apiMod.LocalApiServer !== "function" ||
+      typeof mcpMod.createMcpServer !== "function" ||
+      typeof exclMod.ExclusionPolicy !== "function" ||
+      typeof drpMod.DataRoutingPolicy !== "function" ||
+      typeof memMod.MemoryStore !== "function" ||
+      typeof syncMod.MemorySyncBridge !== "function" ||
+      typeof peerMod.PeerStateSyncEngine !== "function" ||
+      typeof peerMod.generatePeerKeypair !== "function" ||
+      typeof engineMod.LocalEngine !== "function" ||
+      typeof privMod.extractHostnameFromUrlLike !== "function" ||
+      typeof privMod.isBankingUrl !== "function"
+    ) {
+      throw new Error("Missing required module exports.");
+    }
+
+    const exclusionPolicy = new exclMod.ExclusionPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+    });
+    const drp = new drpMod.DataRoutingPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+    });
+
+    // 1. GAP-3 direct URL vectors
+    const gap3Vectors = [
+      "https://%25%32%66chase.com/login",
+      "https://%25%35%63chase.com/login",
+      "target:/%25%32%66%25%32%66chase.com/login",
+      "target:url://chase.com/login",
+      "target:url:/%2f%2fchase.com/login",
+      "a:b:https://chase.com/login",
+    ];
+    for (const u of gap3Vectors) {
+      expect(privMod.extractHostnameFromUrlLike(u), `host:${u}`).toBe("chase.com");
+      expect(privMod.isBankingUrl(u), `bank:${u}`).toBe(true);
+      expect(exclusionPolicy.isExcluded({ url: u }), `excl:${u}`).toBe(true);
+      expect(drp.evaluate({ urls: [u], targetLocality: "remote-internet" }).allowed, `drp:${u}`).toBe(false);
+      expect(
+        (await drp.evaluateAsync({ urls: [u], targetLocality: "remote-internet" })).allowed,
+        `drpAsync:${u}`,
+      ).toBe(false);
+    }
+
+    // 2. GAP-4 MemoryStore.save + MemorySyncBridge push/apply + LocalApiServer/McpServer filtering
+    const store = await openTestStore(sb);
+    sb.onDispose(async () => {
+      store.close();
+    });
+    const policiedMem = new memMod.MemoryStore(join(sb.dataDir, "gap34-policied.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMem.load();
+
+    const gap4Prompts = [
+      "Login at https://cha\tse.com/login",
+      "Login at https://cha\nse.com/login",
+      "Login at https://cha\r\nse.com/login",
+      "Login at http://cha\tse.com/login",
+      "Login at target://cha\tse.com/login",
+      "Login at //cha\tse.com/login",
+    ];
+    for (const txt of gap4Prompts) {
+      expect(exclusionPolicy.isMemoryExcluded({ text: txt }), `memExcl:${JSON.stringify(txt)}`).toBe(true);
+      await expect(
+        policiedMem.save({ kind: "fact", text: txt, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    const rawMemory = await openTestMemory(sb);
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP34_SAFE_FACT Visit https://example.com\nand read docs",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    for (const [idx, u] of [...gap3Vectors, ...gap4Prompts].entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `GAP34_BYPASS_${idx} ${u}`,
+        tags: [u],
+        sourceExcerpt: u,
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const apiToken = "t5-gap34-api-token";
+    const api = new apiMod.LocalApiServer({
+      host: "127.0.0.1",
+      port: 0,
+      bearerToken: apiToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    await api.start();
+    sb.onDispose(() => api.stop());
+
+    const apiRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: "GAP34_", limit: 50 },
+    });
+    expect(apiRes.status).toBe(200);
+    const apiText = JSON.stringify(apiRes.json());
+    expect(apiText).toContain("GAP34_SAFE_FACT");
+    expect(apiText).not.toContain("GAP34_BYPASS_");
+
+    const mcpToken = "t5-gap34-mcp-token";
+    const mcp = await mcpMod.createMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      transport: "http",
+      bearerToken: mcpToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    sb.onDispose(async () => {
+      if (typeof mcp.close === "function") await mcp.close();
+      else if (typeof mcp.stop === "function") await mcp.stop();
+    });
+
+    const mcpRes = await requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
+      method: "POST",
+      bearerToken: mcpToken,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "GAP34_" } },
+      },
+    });
+    const mcpText = JSON.stringify(mcpRes.json());
+    expect(mcpText).toContain("GAP34_SAFE_FACT");
+    expect(mcpText).not.toContain("GAP34_BYPASS_");
+
+    // MemorySyncBridge pushLocalChanges & applyRemoteChanges
+    const kpLocal = peerMod.generatePeerKeypair("node-gap34-local");
+    const kpPeer = peerMod.generatePeerKeypair("node-gap34-peer");
+    const shared = new Uint8Array(32).fill(9);
+    const localSync = new peerMod.PeerStateSyncEngine({
+      nodeId: "node-gap34-local",
+      sharedSecret: shared,
+      privateKeyPem: kpLocal.privateKeyPem,
+      publicKeyPem: kpLocal.publicKeyPem,
+      trustedPeers: { "node-gap34-peer": kpPeer.publicKeyPem },
+    });
+    const remoteSync = new peerMod.PeerStateSyncEngine({
+      nodeId: "node-gap34-peer",
+      sharedSecret: shared,
+      privateKeyPem: kpPeer.privateKeyPem,
+      publicKeyPem: kpPeer.publicKeyPem,
+      trustedPeers: { "node-gap34-local": kpLocal.publicKeyPem },
+    });
+    const syncBridge = new syncMod.MemorySyncBridge({
+      dataDir: sb.dataDir,
+      store,
+      memoryStore: rawMemory,
+      syncEngine: localSync,
+      exclusionPolicy,
+    });
+    const pushed = await syncBridge.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(gap3Vectors.length + gap4Prompts.length);
+
+    remoteSync.put("remote-gap4-tab", "memory", {
+      id: "remote-gap4-tab",
+      kind: "fact",
+      text: "Login https://cha\tse.com/login",
+    });
+    remoteSync.put("remote-gap3-hex", "memory", {
+      id: "remote-gap3-hex",
+      kind: "fact",
+      text: "Check https://%25%32%66chase.com/login",
+    });
+    remoteSync.put("remote-benign-tab", "memory", {
+      id: "remote-benign-tab",
+      kind: "fact",
+      text: "https://safe.com\tnotes",
+    });
+    (localSync as unknown as { importEncryptedEnvelope(env: unknown): { ok: boolean } }).importEncryptedEnvelope(
+      remoteSync.exportEncryptedEnvelope(),
+    );
+    const pulled = await syncBridge.applyRemoteChanges();
+    expect(pulled.applied).toBe(1);
+    expect(pulled.rejected).toBe(2);
+    const allIds = new Set(
+      rawMemory.all(undefined, { includeExcluded: true }).map((m) => m.id),
+    );
+    expect(allIds.has("remote-benign-tab")).toBe(true);
+    expect(allIds.has("remote-gap4-tab")).toBe(false);
+    expect(allIds.has("remote-gap3-hex")).toBe(false);
+
+    // 3. LocalEngine.sideQuestion blocks GAP-3 & GAP-4 while allowing benign multi-line/tabbed prose
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const engine = new engineMod.LocalEngine({
+      modelsDir: join(sb.dataDir, "models"),
+      dataRoutingPolicy: drp,
+      exclusionPolicy,
+      inference: {
+        provider: "openai-compatible",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-t5-gap34",
+      },
+      home: sb.homeDir,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy,
+    });
+    for (const payload of [...gap3Vectors, ...gap4Prompts]) {
+      await expect(engine.sideQuestion("Summarize", `Check ${payload}`)).rejects.toMatchObject({
+        name: "DataRoutingPolicyViolationError",
+      });
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+    expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
+      "cloud-ok",
+    );
+    expect(await engine.sideQuestion("Summarize", "https://safe.com\tnotes")).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
+  });
 });

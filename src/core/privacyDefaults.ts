@@ -137,39 +137,178 @@ export function isBankingHostname(rawHost: string): boolean {
   );
 }
 
+const HEX_BYTE_STICKY_RE = /%[0-9A-Fa-f]{2}/y;
+const LABEL_STICKY_RE = /[A-Za-z0-9+._-]+/y;
+
+function readOneDecodedCharLocal(
+  raw: string,
+  pos: number,
+  depth = 0,
+): { ch: string; end: number } | null {
+  if (depth > 16 || pos >= raw.length) return null;
+  const chAt = raw[pos];
+  if (chAt === undefined) return null;
+  if (chAt !== "%") {
+    return depth > 0 ? { ch: chAt, end: pos + 1 } : null;
+  }
+  HEX_BYTE_STICKY_RE.lastIndex = pos;
+  const m = HEX_BYTE_STICKY_RE.exec(raw);
+  if (!m) return null;
+  let curCh = String.fromCharCode(Number.parseInt(m[0].slice(1), 16));
+  let curEnd = pos + 3;
+  let passes = depth;
+  while (curCh === "%" && passes < 16) {
+    passes += 1;
+    const h1 = readOneDecodedCharLocal(raw, curEnd, passes);
+    if (!h1 || !/[0-9A-Fa-f]/.test(h1.ch)) break;
+    const h2 = readOneDecodedCharLocal(raw, h1.end, passes);
+    if (!h2 || !/[0-9A-Fa-f]/.test(h2.ch)) break;
+    curCh = String.fromCharCode(Number.parseInt(`${h1.ch}${h2.ch}`, 16));
+    curEnd = h2.end;
+  }
+  return { ch: curCh, end: curEnd };
+}
+
+function readSlashRunLocal(
+  raw: string,
+  start: number,
+): { end: number; count: number; allLiteralBackslash: boolean } {
+  let idx = start;
+  let count = 0;
+  let allLiteralBackslash = true;
+  while (idx < raw.length) {
+    const ch = raw[idx];
+    if (ch === "/") {
+      count += 1;
+      allLiteralBackslash = false;
+      idx += 1;
+    } else if (ch === "\\") {
+      count += 1;
+      idx += 1;
+    } else if (ch === "%") {
+      const dec = readOneDecodedCharLocal(raw, idx);
+      if (!dec || (dec.ch !== "/" && dec.ch !== "\\")) break;
+      count += 1;
+      allLiteralBackslash = false;
+      idx = dec.end;
+    } else {
+      break;
+    }
+  }
+  return { end: idx, count, allLiteralBackslash };
+}
+
+interface LabelColonStep {
+  label: string;
+  colonEnd: number;
+  end: number;
+  slashCount: number;
+  allLiteralBackslash: boolean;
+}
+
+function readLabelAndColonLocal(raw: string, start: number): LabelColonStep | null {
+  let idx = start;
+  let label = "";
+  while (idx < raw.length) {
+    const ch = raw[idx];
+    if (ch === ":") {
+      if (!label) return null;
+      const slashRun = readSlashRunLocal(raw, idx + 1);
+      return {
+        label,
+        colonEnd: idx + 1,
+        end: slashRun.end,
+        slashCount: slashRun.count,
+        allLiteralBackslash: slashRun.allLiteralBackslash,
+      };
+    }
+    if (ch === "%") {
+      const dec = readOneDecodedCharLocal(raw, idx);
+      if (!dec) return null;
+      if (dec.ch === ":") {
+        if (!label) return null;
+        const slashRun = readSlashRunLocal(raw, dec.end);
+        return {
+          label,
+          colonEnd: dec.end,
+          end: slashRun.end,
+          slashCount: slashRun.count,
+          allLiteralBackslash: slashRun.allLiteralBackslash,
+        };
+      }
+      if (/^[A-Za-z0-9+._-]$/.test(dec.ch)) {
+        label += dec.ch;
+        idx = dec.end;
+        continue;
+      }
+      return null;
+    }
+    LABEL_STICKY_RE.lastIndex = idx;
+    const lm = LABEL_STICKY_RE.exec(raw);
+    if (!lm) return null;
+    label += lm[0];
+    idx += lm[0].length;
+  }
+  return null;
+}
+
+function decodeAtRunsLocal(raw: string): string {
+  return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+    const dec = safePercentDecodeLocal(seq, 16);
+    if (!dec.includes("@")) return seq;
+    try {
+      return dec
+        .split("@")
+        .map((part) => (part ? encodeURIComponent(part) : ""))
+        .join("@");
+    } catch {
+      return seq;
+    }
+  });
+}
+
 export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
-  // 1. Strip arbitrary non-file/http/https `<label>:` (or `%3a`) immediately before `https?` scheme.
-  let cur = raw.replace(
-    /^(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a)(?=https?(?::|%(?:25)*3a)(?:[/\\]|%(?:25)*(?:2f|5c)))/i,
-    "",
-  );
-  // 2. Collapse `https?` scheme followed by `:`/`%3a` and 2+ slash/backslash/encoded-slash tokens.
-  const httpReplaced = cur.replace(
-    /^(https?)(?:%(?:25)*3a|:)(?:[/\\]|%(?:25)*(?:2f|5c)){2,}/i,
-    "$1://",
-  );
-  if (httpReplaced !== cur || /^https?:\/\//i.test(httpReplaced)) {
-    return httpReplaced;
+  let pos = 0;
+  for (let stepIdx = 0; stepIdx < raw.length; stepIdx += 1) {
+    const step = readLabelAndColonLocal(raw, pos);
+    if (!step) {
+      const slashRun = readSlashRunLocal(raw, pos);
+      if (slashRun.count >= 2 && !slashRun.allLiteralBackslash) {
+        return `//${raw.slice(slashRun.end)}`;
+      }
+      return raw;
+    }
+    const lowerLabel = step.label.toLowerCase();
+    if (lowerLabel === "file") {
+      return pos === 0 && raw.slice(0, 5).toLowerCase() === "file:"
+        ? raw
+        : `file:${raw.slice(step.colonEnd)}`;
+    }
+    if (lowerLabel === "http" || lowerLabel === "https") {
+      if (step.slashCount >= 1) {
+        return `${lowerLabel}://${raw.slice(step.end)}`;
+      }
+      return raw;
+    }
+    if (step.slashCount >= 2) {
+      if (step.allLiteralBackslash) {
+        return raw;
+      }
+      return `//${raw.slice(step.end)}`;
+    }
+    if (step.slashCount === 0) {
+      pos = step.end;
+      continue;
+    }
+    return raw;
   }
-  // 3. Do not rewrite `file:` URIs into `//` URLs.
-  if (/^file(?::|%(?:25)*3a)/i.test(cur)) {
-    return cur;
-  }
-  // 4. Normalize leading `<label>:` + 2+ slash-equivalents (unless pure `\\`) or bare 2+ slash-equivalents.
-  cur = cur.replace(
-    /^([A-Za-z0-9+._-]+)(?:%(?:25)*3a|:)((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/i,
-    (match, label: string, slashes: string) =>
-      /^\\+$/.test(slashes) ? match : `${label}://`,
-  );
-  cur = cur.replace(
-    /^((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/i,
-    (match, slashes: string) => (/^\\+$/.test(slashes) ? match : "//"),
-  );
-  return cur;
+  return raw;
 }
 
 function parseHostnameCandidate(candidate: string): string | null {
-  const trimmed = normalizeLeadingEncodedUrlPrefix(candidate.trim());
+  const noWhatwgWs = candidate.trim().replace(/[\t\r\n]+/g, "");
+  if (!noWhatwgWs) return null;
+  const trimmed = normalizeLeadingEncodedUrlPrefix(noWhatwgWs);
   if (!trimmed || /^file(?::|%(?:25)*3a)/i.test(trimmed)) return null;
   const isHttpScheme = /^https?:\/\//i.test(trimmed);
   const hasScheme = /^[A-Za-z0-9+._-]+:\/\//i.test(trimmed);
@@ -180,7 +319,13 @@ function parseHostnameCandidate(candidate: string): string | null {
       : `https://${trimmed.replace(/^\/\/+/, "")}`;
   try {
     const parsed = new URL(forUrlParse);
-    const host = safePercentDecodeLocal(parsed.hostname).toLowerCase().replace(/\.+$/, "");
+    let hostRaw = parsed.hostname;
+    const hostWithAt = decodeAtRunsLocal(hostRaw);
+    const atIdx = hostWithAt.lastIndexOf("@");
+    if (atIdx >= 0) {
+      hostRaw = hostWithAt.slice(atIdx + 1);
+    }
+    const host = safePercentDecodeLocal(hostRaw).toLowerCase().replace(/\.+$/, "");
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const afterScheme = (
@@ -191,9 +336,9 @@ function parseHostnameCandidate(candidate: string): string | null {
     const delimIdx = afterScheme.search(/[/?#]/);
     const rawAuthPart = delimIdx >= 0 ? afterScheme.slice(0, delimIdx) : afterScheme;
     if (/\s/.test(rawAuthPart)) return null;
-    // Strip userinfo up to the last `@` (including `%40` / `%2540`) before percent-decoding host/path,
+    // Strip userinfo up to the last `@` (including `%40` / `%2540` / `%25%34%30`) before percent-decoding host/path,
     // so `%2F`/`%3F`/`%23`/`%5C` inside userinfo cannot split authority prematurely.
-    const authWithAt = rawAuthPart.replace(/%(?:25)*40/gi, "@");
+    const authWithAt = decodeAtRunsLocal(rawAuthPart);
     const atIdx = authWithAt.lastIndexOf("@");
     const hostSideRaw = atIdx >= 0 ? authWithAt.slice(atIdx + 1) : authWithAt;
     const decodedHostSide = safePercentDecodeLocal(hostSideRaw).replace(/\\/g, "/");

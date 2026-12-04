@@ -1242,4 +1242,118 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
     expect(performance.now() - tStart).toBeLessThan(100);
   });
+
+  it("Tier-5 GAP-3 & GAP-4: blocks hex-encoded %25%32%66 / multi-label URLs and WHATWG ASCII whitespace (\\t/\\n/\\r) inside URLs without breaking benign multi-line prose or O(n) bounds", async () => {
+    const root = await makeTempDir("astra-excl-gap3-gap4-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["https://secret.example.org/vault/*"],
+    });
+    const mem = new MemoryStore(join(root, "mem.json"), undefined, { exclusionPolicy: policy });
+    await mem.load();
+
+    // GAP-3: hex-encoded slashes/colons & multi-label prefixes
+    const gap3Vectors = [
+      "https://%25%32%66chase.com/login",
+      "https://%25%35%63chase.com/login",
+      "https://%25%32%66%63hase.com/login",
+      "https%25%33%61%25%32%66%25%32%66chase.com/login",
+      "target:/%25%32%66%25%32%66chase.com/login",
+      "target%25%33%61/%25%32%66%25%32%66chase.com/login",
+      "target:url://chase.com/login",
+      "target:url:/%2f%2fchase.com/login",
+      "target:url:/%25%32%66%25%32%66chase.com/login",
+      "a:b:https://chase.com/login",
+      "a%3ab%3ahttps%3a%2f%2fchase.com/login",
+      "a%25%33%61b%25%33%61https%25%33%61/%25%32%66%25%32%66chase.com/login",
+      "https://evil.com%25%34%30chase.com/login",
+    ];
+    for (const u of gap3Vectors) {
+      expect(extractHostnameFromUrlLike(u), `host:${u}`).toBe("chase.com");
+      expect(isBankingUrl(u), `bank:${u}`).toBe(true);
+      expect(policy.isExcluded({ url: u }), `excl:${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ text: `Visit ${u}` }), `mem:${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceUri: u }), `uri:${u}`).toBe(true);
+      await expect(
+        mem.save({ kind: "fact", text: `Saved ${u}`, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+    expect(extractHostnameFromUrlLike("//chase.com%2fname@example.com/public")).toBe("example.com");
+    expect(isBankingUrl("//chase.com%2fname@example.com/public")).toBe(false);
+
+    // GAP-4: WHATWG ASCII whitespace (\t, \n, \r) inside schemed & protocol-relative URLs
+    const gap4Texts = [
+      "Login at https://cha\tse.com/login",
+      "Login at https://cha\nse.com/login",
+      "Login at https://cha\r\nse.com/login",
+      "Login at http://cha\tse.com/login",
+      "Login at target://cha\tse.com/login",
+      "Login at target:url://cha\tse.com/login",
+      "Login at //cha\tse.com/login",
+      "Login at h\tttps://cha\tse.com/login",
+      "Login at https:/\t/cha\tse.com/login",
+      "Check\thttps://cha\tse.com/login",
+      "Visit https://example.com\nhttps://cha\tse.com/login",
+      "Login at https://secret.example.org/vau\tlt/keys",
+    ];
+    for (const txt of gap4Texts) {
+      expect(policy.isMemoryExcluded({ text: txt }), `gap4Text:${JSON.stringify(txt)}`).toBe(true);
+      expect(
+        policy.isMemoryExcluded({ sourceExcerpt: txt }),
+        `gap4Excerpt:${JSON.stringify(txt)}`,
+      ).toBe(true);
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(txt, buckets);
+      expect(
+        [...buckets.urls].some((u) => policy.isExcluded({ url: u })),
+        `gap4Signals:${JSON.stringify(txt)}`,
+      ).toBe(true);
+      await expect(
+        mem.save({ kind: "fact", text: txt, provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    // Positive controls: benign multi-line/tabbed prose, POSIX paths, and file:// URIs stay unblocked
+    for (const benign of [
+      "Visit https://example.com\nand read docs",
+      "https://safe.com\tnotes",
+      "Visit https://secret.example.org/docs\nand read notes",
+      "// TODO: fix\nSee /var/www/README.md",
+      "See //usr/bin/env and /%2fusr/bin/env",
+      "file:///tmp/pub/readme.md",
+    ]) {
+      expect(policy.isMemoryExcluded({ text: benign }), `benign:${JSON.stringify(benign)}`).toBe(
+        false,
+      );
+    }
+    const savedBenign = await mem.save({
+      kind: "fact",
+      text: "Visit https://example.com\nand read docs",
+      provenanceClass: "owner_direct",
+    });
+    expect(savedBenign.memory.id).toBeTruthy();
+
+    // Preserves O(n) linear runtime on dense delimiter & tab-in-URL ReDoS payloads
+    const redosStart = performance.now();
+    for (const payload of [
+      ":/a".repeat(1000),
+      "a:".repeat(1000) + "//example.com",
+      `https:${"%25".repeat(5000)}x`,
+      `target:${"/%2f".repeat(2000)}x`,
+      "https://a\tb".repeat(1000),
+    ]) {
+      expect(policy.isExcluded({ url: payload })).toBe(false);
+      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
+    }
+    expect(performance.now() - redosStart).toBeLessThan(250);
+  });
 });

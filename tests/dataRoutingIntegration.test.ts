@@ -2292,4 +2292,68 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       }
     }
   });
+
+  it("Tier-5 GAP-3 & GAP-4: LocalEngine.sideQuestion blocks %25%32%66, multi-label, and ASCII-whitespace-split banking URLs off-machine while allowing benign multi-line/tabbed prose", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(dir, "ws");
+    await mkdir(home, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    let cloudFetchCount = 0;
+    const cloudFetchSpy = async (): Promise<Response> => {
+      cloudFetchCount += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-gap34",
+      },
+      dataRoutingPolicy,
+      exclusionPolicy,
+      home,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    for (const blockedPrompt of [
+      "Check https://%25%32%66chase.com/login",
+      "Check target:url://chase.com/login",
+      "Check a:b:https://chase.com/login",
+      "Check https://cha\tse.com/login",
+      "Check https://cha\nse.com/login",
+      "Check https://cha\r\nse.com/login",
+      "Check http://cha\tse.com/login",
+      "Check target://cha\tse.com/login",
+      "Check //cha\tse.com/login",
+    ]) {
+      await expect(engine.sideQuestion("Summarize", blockedPrompt)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    expect(cloudFetchCount).toBe(0);
+
+    // Positive controls: benign multi-line & tabbed prose succeed
+    expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
+      "cloud-ok",
+    );
+    expect(await engine.sideQuestion("Summarize", "https://safe.com\tnotes")).toBe("cloud-ok");
+    expect(cloudFetchCount).toBe(2);
+  });
 });

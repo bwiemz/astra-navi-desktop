@@ -989,4 +989,79 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       ).toBe(true);
     }
   });
+
+  it("Tier-5 GAP-3 & GAP-4: blocks %25%32%66 / multi-label URLs and ASCII whitespace (\\t/\\n/\\r) inside URLs in DataRoutingPolicy while allowing benign multi-line prose", async () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+
+    const gap3Urls = [
+      "https://%25%32%66chase.com/login",
+      "https://%25%35%63chase.com/login",
+      "target:/%25%32%66%25%32%66chase.com/login",
+      "target:url://chase.com/login",
+      "target:url:/%2f%2fchase.com/login",
+      "a:b:https://chase.com/login",
+      "a%25%33%61b%25%33%61https%25%33%61/%25%32%66%25%32%66chase.com/login",
+    ];
+    for (const u of gap3Urls) {
+      expect(extractHostnameFromUrlLike(u), `host:${u}`).toBe("chase.com");
+      expect(isBankingUrl(u), `bank:${u}`).toBe(true);
+      const syncDec = policy.evaluate({ urls: [u], targetLocality: "remote-internet" });
+      const asyncDec = await policy.evaluateAsync({ urls: [u], targetLocality: "remote-internet" });
+      expect(syncDec.allowed, `sync:${u}`).toBe(false);
+      expect(syncDec.matchedRuleId, `syncRule:${u}`).toBe("default-banking-sites");
+      expect(asyncDec.allowed, `async:${u}`).toBe(false);
+      expect(asyncDec.matchedRuleId, `asyncRule:${u}`).toBe("default-banking-sites");
+    }
+
+    for (const prose of [
+      "Check https://cha\tse.com/login",
+      "Check https://cha\nse.com/login",
+      "Check https://cha\r\nse.com/login",
+      "Check http://cha\tse.com/login",
+      "Check target://cha\tse.com/login",
+      "Check //cha\tse.com/login",
+    ]) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(prose, buckets);
+      const dec = await policy.evaluateAsync({
+        urls: [...buckets.urls],
+        paths: [...buckets.paths],
+        targetLocality: "remote-internet",
+      });
+      expect(dec.allowed, `gap4Prose:${JSON.stringify(prose)}`).toBe(false);
+      expect(dec.matchedRuleId).toBe("default-banking-sites");
+    }
+
+    for (const benign of [
+      "Visit https://example.com\nand read docs",
+      "https://safe.com\tnotes",
+      "file:///tmp/pub/readme.md",
+      "//usr/bin/env",
+    ]) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(benign, buckets);
+      expect(
+        (
+          await policy.evaluateAsync({
+            urls: [...buckets.urls],
+            paths: [...buckets.paths],
+            targetLocality: "remote-internet",
+          })
+        ).allowed,
+        `benign:${JSON.stringify(benign)}`,
+      ).toBe(true);
+    }
+  });
 });

@@ -1271,4 +1271,142 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     expect(exportedJson).not.toContain("chase.com");
     storeA.close();
   });
+
+  it("Tier-5 GAP-3 & GAP-4: MemorySyncBridge pushLocalChanges & applyRemoteChanges block %25%32%66, multi-label, and ASCII-whitespace-split banking URLs while allowing benign multi-line prose", async () => {
+    const dirA = await makeTempDir("astra-sync-gap34-a-");
+    const dirB = await makeTempDir("astra-sync-gap34-b-");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const storeB = new HerStore(join(dirB, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    const memB = new MemoryStore(join(dirB, "memory.json"), storeB, { exclusionPolicy: excl });
+    await memA.load();
+    await memB.load();
+
+    // Seed un-policied store on A with raw GAP-3 & GAP-4 records + benign multi-line prose
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    const benignSaved = await rawMemA.save({
+      kind: "fact",
+      text: "Visit https://example.com\nand read docs",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP3 hex https://%25%32%66chase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP3 multilabel target:url://chase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP4 tab-in-url tag record",
+      tags: ["https://cha\tse.com/login"],
+      provenanceClass: "owner_direct",
+    });
+
+    // Save-time enforcement with exclusionPolicy rejects GAP-3 & GAP-4 directly
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "Login at https://cha\tse.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "Login at https://cha\nse.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const kpA = generatePeerKeypair("node-gap34-a");
+    const kpB = generatePeerKeypair("node-gap34-b");
+    const shared = new Uint8Array(32).fill(0x55);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-gap34-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-gap34-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-gap34-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-gap34-a": kpA.publicKeyPem },
+    });
+
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: dirB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: excl,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(3);
+
+    // Inject crafted remote records directly on peer A to verify applyRemoteChanges() rejects GAP-3 & GAP-4
+    const now = Date.now();
+    engineA.put(
+      "remote-gap3-hex",
+      "memory",
+      { id: "remote-gap3-hex", kind: "fact", text: "Check https://%25%32%66chase.com/login" },
+      now + 1,
+    );
+    engineA.put(
+      "remote-gap3-multi",
+      "memory",
+      { id: "remote-gap3-multi", kind: "fact", text: "Check target:url://chase.com/login" },
+      now + 2,
+    );
+    engineA.put(
+      "remote-gap4-tab",
+      "memory",
+      { id: "remote-gap4-tab", kind: "fact", text: "Login https://cha\tse.com/login" },
+      now + 3,
+    );
+    engineA.put(
+      "remote-gap4-crlf",
+      "memory",
+      { id: "remote-gap4-crlf", kind: "fact", text: "Login https://cha\r\nse.com/login" },
+      now + 4,
+    );
+    engineA.put(
+      "remote-safe-tab",
+      "memory",
+      { id: "remote-safe-tab", kind: "fact", text: "https://safe.com\tnotes" },
+      now + 5,
+    );
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(2);
+    expect(applied.rejected).toBe(4);
+    expect(memB.get(benignSaved.memory.id)).toBeDefined();
+    expect(memB.get("remote-safe-tab")).toBeDefined();
+    expect(memB.get("remote-gap3-hex")).toBeUndefined();
+    expect(memB.get("remote-gap3-multi")).toBeUndefined();
+    expect(memB.get("remote-gap4-tab")).toBeUndefined();
+    expect(memB.get("remote-gap4-crlf")).toBeUndefined();
+
+    storeA.close();
+    storeB.close();
+  });
 });

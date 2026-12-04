@@ -1404,6 +1404,16 @@ export class MemoryStore {
       this.exclusionPolicy?.isMemoryExcluded({
         sourceExcerpt: input.sourceExcerpt,
         tags,
+        text: input.text,
+        points: input.points,
+        reason: input.reason,
+        value: input.value,
+        subject: input.subject,
+        field: input.field,
+      }) ||
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt: input.sourceExcerpt,
+        tags,
         text,
         points: input.points,
         reason: input.reason,
@@ -1616,6 +1626,15 @@ export class MemoryStore {
 
     if (
       relationExcluded ||
+      this.exclusionPolicy?.isMemoryExcluded({
+        tags: [...(mutation.tags ?? []), ...relationStrings],
+        text: rawDisplayText,
+        points: relationStrings.length > 0 ? relationStrings : undefined,
+        reason: mutation.reason,
+        subject: mutation.subject,
+        field: mutation.field,
+        value: mutation.value,
+      }) ||
       this.exclusionPolicy?.isMemoryExcluded({
         tags: [...(mutation.tags ?? []), ...relationStrings],
         text: displayText,
@@ -2352,6 +2371,12 @@ export class MemoryStore {
     const cleanExcerpt = options.sourceExcerpt ? oneLine(options.sourceExcerpt).slice(0, 240) : "";
 
     if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        text: title,
+        points,
+        reason: options.reason,
+        sourceExcerpt: options.sourceExcerpt,
+      }) ||
       this.exclusionPolicy?.isMemoryExcluded({
         text: cleanTitle,
         points: cleanPoints,
