@@ -95,6 +95,23 @@ export function stripMemoriesForCloud(systemPrompt: string): string {
   );
 }
 
+/** Tools whose results are her saved memories or past conversations. */
+const MEMORY_READING_TOOLS: ReadonlySet<string> = new Set(["recall"]);
+
+const MEMORY_RESULT_WITHHELD =
+  "(withheld: saved memories and past conversations stay on this computer)";
+
+/** Replaces what memory-reading tools returned, as `<memories>` is, before it goes off-machine. */
+export function withholdMemoryToolResultsForCloud(
+  toolResults: readonly { tool: string; result: string }[],
+): { tool: string; result: string }[] {
+  return toolResults.map((entry) =>
+    MEMORY_READING_TOOLS.has(entry.tool)
+      ? { tool: entry.tool, result: MEMORY_RESULT_WITHHELD }
+      : entry,
+  );
+}
+
 export function stripNotesForCloud(promptText: string): string {
   return promptText.replace(
     /\n*\[your notes\](?:\s*\(from your own memory;[^)]*\))?[\s\S]*?(?=\n+\[form\]|$)/gi,
@@ -193,7 +210,7 @@ class CascadeAwareSession implements ChatSessionLike {
       const rawStitchedPrompt = buildStitchPrompt(
         safeText,
         primaryReply,
-        toolResults,
+        target.leavesMachine ? withholdMemoryToolResultsForCloud(toolResults) : toolResults,
         this.userAddress?.(),
       );
       const stitchedPrompt = target.leavesMachine

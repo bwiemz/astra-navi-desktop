@@ -3,10 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import { ModelRouter } from "../src/core/modelRouter.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import { OpenAiAdapter } from "../src/core/providers/openai.ts";
+import type { ProviderAdapter } from "../src/core/providers/types.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import {
+  openAiChatReply,
   startRecordingCloud,
   type CloudResponder,
   type RecordingCloud,
@@ -187,5 +191,156 @@ describe("cloud routing leaks: notifications reach no off-machine model before c
     expect(cloud.modelRequests()).toHaveLength(0);
     expect(bodiesContaining(cloud, "88213")).toEqual([]);
     expect(localSideQuestions.some((q) => q.includes("88213"))).toBe(true);
+  });
+});
+
+/** Answers a chat turn by calling `tool` once, then with a plain reply once the result is in. */
+function callsToolOnce(tool: string, args: Record<string, unknown>): CloudResponder {
+  return (req) => {
+    if (!/\/chat\/completions$/.test(req.path)) return null;
+    const body = JSON.parse(req.body) as {
+      stream?: boolean;
+      messages?: { role?: string }[];
+      tools?: { function?: { name?: string } }[];
+    };
+    if (body.stream !== true) return openAiChatReply('{"claimed":0.0}');
+    const sawResult = (body.messages ?? []).some((m) => m.role === "tool");
+    const offered = (body.tools ?? []).some((t) => t.function?.name === tool);
+    if (!sawResult && offered) return openAiChatReply("", [{ name: tool, arguments: args }]);
+    return openAiChatReply("[[neutral]] Here is what I found.");
+  };
+}
+
+function toolResultsSent(cloud: RecordingCloud): string[] {
+  return cloud
+    .modelRequests()
+    .flatMap(
+      (r) =>
+        (JSON.parse(r.body) as { messages?: { role: string; content: string }[] }).messages ?? [],
+    )
+    .filter((m) => m.role === "tool")
+    .map((m) => m.content);
+}
+
+describe("cloud routing leaks: recall keeps saved memories on this computer", () => {
+  it("does not hand saved memories to an off-machine model through the recall tool", async () => {
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: callsToolOnce("recall", { query: "locker combination", where: "notes" }),
+    });
+    const memory = daemon.getMemoryStore();
+    if (!memory) throw new Error("no memory store");
+    await memory.save({
+      kind: "fact",
+      text: "The gym locker combination is 31-7-22.",
+      source: "explicit",
+      reason: "test",
+    });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "What do you remember about my locker combination?",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests().some((r) => r.body.includes('"name":"recall"'))).toBe(true);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+    const results = toolResultsSent(cloud);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((content) => /stay on this computer/i.test(content))).toBe(true);
+  });
+
+  it("does not hand past conversations to an off-machine model either", async () => {
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: callsToolOnce("recall", { query: "locker", where: "conversations" }),
+    });
+    await daemon.getConfigStore().update({ keepConversations: true });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "What did we say about my locker in past conversations?",
+      cloudConsent: true,
+    });
+
+    const results = toolResultsSent(cloud);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((content) => /stay on this computer/i.test(content))).toBe(true);
+  });
+
+  it("withholds what recall returned when a local turn is escalated to a cloud model", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const localHistory: ChatHistoryItem[] = [
+      { type: "system", text: "local" },
+      { type: "user", text: "Look up my locker combination and then plan the gym trip." },
+      {
+        type: "model",
+        response: [
+          {
+            type: "functionCall",
+            name: "recall",
+            params: { query: "locker" },
+            result: "- fact: The gym locker combination is 31-7-22.",
+          },
+          {
+            type: "functionCall",
+            name: "recall",
+            params: { query: "gym" },
+            result: "- fact: Gym opens at six.",
+          },
+          "Found it.",
+        ],
+      },
+    ];
+    const localAdapter: ProviderAdapter = {
+      id: "local-llama",
+      locality: "local-gguf",
+      getModelSpec: (modelId) => ({
+        provider: "local-llama",
+        modelId,
+        label: "local",
+        locality: "local-gguf",
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 8192,
+      }),
+      isAvailable: () => Promise.resolve({ ok: true }),
+      complete: () => Promise.reject(new Error("not used")),
+      createSession: () => {
+        const session = new FakeLocalSession([], "local");
+        session.setChatHistory(localHistory);
+        session.prompt = () => Promise.resolve("Found it.");
+        return session;
+      },
+    };
+    const router = new ModelRouter({
+      providers: [
+        localAdapter,
+        new OpenAiAdapter({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: OPENAI_KEY,
+          fetchImpl: cloud.fetchImpl,
+        }),
+      ],
+      cascadeConfig: {
+        enabled: true,
+        confidenceThreshold: 0.72,
+        escalateOnMultiStep: true,
+        escalateOnHighImpact: true,
+        escalateOnClaimFlag: true,
+      },
+      escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
+      home: "/home/tester",
+    });
+    const { session } = router.createSessionForTask({
+      taskId: "default",
+      systemPrompt: "You are helpful.",
+    });
+
+    await session.prompt("Look up my locker combination and then plan the gym trip.");
+
+    expect(cloud.modelRequests()).toHaveLength(1);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+    expect(bodiesContaining(cloud, "stay on this computer")).toHaveLength(1);
   });
 });

@@ -1215,6 +1215,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.recall,
         () => "Trying to remember",
         async (input) => {
+          // Withheld exactly as `<memories>` and her notes are on an off-machine route.
+          if (host.isOffMachineRoute?.()) {
+            return "Not looked up: saved memories and past conversations stay on this computer and are not given to an off-machine model. On the local model you can ask about them.";
+          }
           if (input.where === "conversations") {
             if (!host.archive) return "Past conversations are not being kept.";
             const said = await host.archive.search(input.query, 4);
