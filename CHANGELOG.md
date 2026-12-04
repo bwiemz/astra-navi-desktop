@@ -5,6 +5,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — External review fixes (2026-12-04)
+Things that behave differently after upgrading:
+- **`offline.autoDetect` is turned off once.** It was on by default, and it sends a HEAD request to a configured provider every minute. A one-time migration (marker `offline.autoDetectDefaultOff`) switches it off. Switch it back on in Settings if you want it.
+- **Plain files left beside encrypted data are refused.** Start once with `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1` to take them in as untrusted imported notes; leftover owner rules also need `ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES=1`.
+- **`ASTRA_NAVI_PASSPHRASE` takes precedence over Linux's `basic_text` keyring.** Recovery keys are made on demand with `astra recovery-key new` or in Settings; you are reminded until you save one.
+- **`astra sync export-key` is removed.** Pairing now has a confirm step, and an address is locked out after 5 wrong codes.
+- **Listeners refuse weak tokens.** A token needs at least 32 characters and about 128 bits. The daemon refuses MCP over stdio. A2A peers each get their own token at enrollment.
+- **Imported workflows never replace an existing one.** A taken id or slug is renamed `<id>-import-<hash>`.
+- **The bundled plugins are signed with a new release key.** The old private key was never kept. The new one lives outside the repository.
+
+### Fixed — External review fixes (2026-12-04)
+Each fix comes with a test through the real `AstraDaemon` that failed before it.
+- **Plaintext at rest:** the journal, traces, the cost audit, reminders, agenda, missions and their step outputs, routines, the offline outbox and compiled skills are sealed. Connector item ids are keyed. `ActionLog` and `CostAuditLog` use a keyed HMAC chain. A cost audit built without her key now joins the keyed chain or is refused. What stays readable on disk is listed in `PRIVACY.md`.
+- **Cloud routing:**
+  - Consent is per model and covers one turn, or the session if you choose.
+  - A session that has read local-only data stays local.
+  - A cloud-bound turn naming excluded data runs on a local model already on disk or is refused; it never starts a download.
+  - Redirects are followed only within the same scheme, host and port, for every model, speech, vision and OCR server.
+  - Local-only work never reaches an off-machine OpenAI-compatible server.
+  - Scrubbing now also covers card numbers, SSNs, IBANs and stated passwords.
+- **Sync:** pairing with a one-time code works end to end between two daemons. Device ids are bound to signing keys. Forgets propagate.
+- **Workflows and agent queue:**
+  - A step runs exactly the invocation that was approved.
+  - Pause, cancel, takeover and a 30-minute default timeout stop the running job.
+  - Regex checks are bounded.
+  - A follow-through correction keeps the model and consent of the turn it corrects.
+- **Listeners:** the `/v1/tasks` listing is scoped to what the token may see. The taint latch and hands-off apply to every listener. Listener secrets are sealed and included in profile backups.
+- **Connectors, dreaming and import:**
+  - An imported `SOUL.md` is held for review and never applied unasked.
+  - Contradictions found while dreaming are queued for you.
+  - Dreaming waits until the screen has been locked for a while, or, with no idle signal, until there has been no chat for a while.
+  - Linked files in an import are refused.
+  - `connectors forget` removes notes saved from that item.
+- **Bundled plugins:** actions that did nothing no longer report success. Network access goes only to declared or configured destinations, through a host-side broker.
+
 ### Added & Hardened — Milestone M5 (`F18`–`F19`, Opt-In Connectors, RAM-Only Screen Timeline, Local Idle Dreaming, Migration/`SKILL.md`, Sync & Offline Auto-Detect)
 - **Default-Off Opt-In Connectors, Scope Prompts, Isolation & RAM-Only Screen Timeline (`F18a`, `F18b`, `F18c`):**
   - Wired `MemoryConnectorManager` (`files`, `email`, `chat`, `browserHistory`, `calendar`, `transcripts`, `screenTimeline`) into `AstraDaemon` (`enforceOptIn: true`), Settings UI/IPC (`#sec-memory`, `#connector-scope-prompt`), and `astra connectors` CLI — keeping every connector **Off by default**, rejecting bulk/unconfirmed enables, and enforcing per-connector scope prompts before ingestion.
