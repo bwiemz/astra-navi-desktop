@@ -8,6 +8,7 @@ import {
   putSecrets,
   readSealedSecrets,
   sealedSecretsText,
+  setAsideSealedSecrets,
   takeSecrets,
   writeSealedSecrets,
 } from "./configSecrets.ts";
@@ -592,6 +593,8 @@ export class ConfigStore {
   private enc: EncryptedStore | null = null;
   /** What `config-secrets.enc` was last known to hold, so an unchanged one is not sealed again. */
   private sealedSecrets: string | null = null;
+  /** Set when an unreadable secrets file could not be moved aside: it is then never overwritten. */
+  private keepSealedSecrets = false;
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
 
@@ -606,6 +609,7 @@ export class ConfigStore {
   useEncryptedStore(enc: EncryptedStore): void {
     this.enc = enc;
     this.sealedSecrets = null;
+    this.keepSealedSecrets = false;
   }
 
   async load(): Promise<Config> {
@@ -680,6 +684,13 @@ export class ConfigStore {
       putSecrets(given, sealed);
     } catch (error) {
       console.warn("[config] could not read the sealed secrets among the settings:", error);
+      try {
+        const kept = await setAsideSealedSecrets(enc);
+        console.warn(`[config] the unreadable secrets were kept as ${kept}; enter the keys again.`);
+      } catch (moveError) {
+        this.keepSealedSecrets = true;
+        console.warn("[config] the unreadable secrets are left as they are:", moveError);
+      }
     }
     return inTheClear.length > 0;
   }
@@ -706,7 +717,7 @@ export class ConfigStore {
       .then(async () => {
         // The secrets are sealed before the file that no longer holds them is written.
         const secretsText = sealedSecretsText(secrets);
-        if (enc && secretsText !== this.sealedSecrets) {
+        if (enc && !this.keepSealedSecrets && secretsText !== this.sealedSecrets) {
           await writeSealedSecrets(enc, secrets);
           this.sealedSecrets = secretsText;
         }

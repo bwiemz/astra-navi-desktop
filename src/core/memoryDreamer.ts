@@ -302,17 +302,18 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         enc ? "" : "memory_dreamer",
         "away",
         enc ? "" : plainSummary,
-        "memory_dreamer",
+        enc ? null : "memory_dreamer",
         "agent_inferred",
         nowIso,
         nowIso,
       );
       if (enc) {
         db.run(
-          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
+          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
           enc.sealField(plainSummary, `ep:${id}:summary`),
           enc.sealField("memory_dreamer", SEALED_CONTEXT.episodeApp(id)),
           enc.sealField("idle:dreaming:memory_graph", SEALED_CONTEXT.episodeBucket(id)),
+          enc.sealField("memory_dreamer", SEALED_CONTEXT.episodeActionKey(id)),
           id,
         );
       }

@@ -42,6 +42,7 @@ interface TextColumn {
 export const SEALED_CONTEXT = {
   episodeApp: (id: number | string): string => `ep:${id}:active_app`,
   episodeBucket: (id: number | string): string => `ep:${id}:context_bucket`,
+  episodeActionKey: (id: number | string): string => `ep:${id}:action_key`,
   actionTool: (id: number | string): string => `action:${id}:tool`,
   actionOutcome: (id: number | string): string => `action:${id}:outcome`,
   orderField: (id: number | string, field: string): string => `order:${id}:${field}`,
@@ -55,6 +56,12 @@ const TEXT_COLUMNS: readonly TextColumn[] = [
     key: "id",
     column: "context_bucket",
     context: SEALED_CONTEXT.episodeBucket,
+  },
+  {
+    table: "episodes",
+    key: "id",
+    column: "action_key",
+    context: SEALED_CONTEXT.episodeActionKey,
   },
   { table: "actions", key: "id", column: "tool", context: SEALED_CONTEXT.actionTool },
   { table: "actions", key: "id", column: "outcome", context: SEALED_CONTEXT.actionOutcome },
@@ -176,6 +183,18 @@ export function isKeyedDigest(value: unknown): boolean {
 /** A column's text as written: sealed when there is a store, as it is otherwise. */
 export function sealText(enc: EncryptedStore | null, value: string, context: string): string {
   return enc ? enc.sealField(value, context) : value;
+}
+
+/** Whether `text` is JSON that `schema` accepts: a legacy file that may be dropped once imported. */
+export function isWellFormedJson(
+  text: string,
+  schema: { safeParse(value: unknown): { success: boolean } },
+): boolean {
+  try {
+    return schema.safeParse(JSON.parse(text)).success;
+  } catch {
+    return false;
+  }
 }
 
 /** A column's text as read back: opened when sealed, as it is otherwise. */

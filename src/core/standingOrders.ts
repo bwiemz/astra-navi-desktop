@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { isStatusCommand } from "./fleetRules.ts";
-import { openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
+import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -496,22 +496,37 @@ export class StandingOrders {
       const store = this.deps.store;
       if (store.isOpen) {
         const enc = store.getEncryptedStore();
-        if (!store.wasBroughtOver("standing-orders.json")) {
-          let imported: StandingOrder[] = [];
+        const broughtOver = store.wasBroughtOver("standing-orders.json");
+        let legacy: string | null = null;
+        let unreadable = false;
+        if (!broughtOver || enc) {
           try {
-            imported = this.parseLegacyOrders(await readFile(this.file, "utf8"));
+            legacy = await readFile(this.file, "utf8");
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
               console.warn("[orders] could not read the standing orders:", error);
+              unreadable = true;
             }
+          }
+        }
+        // A file that could not be read is tried again next time rather than counted as brought over.
+        if (!broughtOver && !unreadable) {
+          let imported: StandingOrder[] = [];
+          try {
+            imported = legacy === null ? [] : this.parseLegacyOrders(legacy);
+          } catch (error) {
+            console.warn("[orders] could not read the standing orders:", error);
           }
           store.together(() => {
             for (const order of imported) this.insertOrder(store, order);
             store.noteBroughtOver("standing-orders.json", this.now());
           });
         }
-        // With her records sealed, the old plain file is not kept once it has been brought over.
-        if (enc) await rm(this.file, { force: true }).catch(() => undefined);
+        // With her records sealed, the old plain file is not kept once it has been brought over;
+        // one that is damaged is left for the user to recover by hand.
+        if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+          await rm(this.file, { force: true }).catch(() => undefined);
+        }
         const rows = store.all<{
           id: string;
           title: string;

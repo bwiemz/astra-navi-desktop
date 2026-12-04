@@ -339,6 +339,10 @@ export class EpisodicGraph {
         sealed.contextBucket,
         SEALED_CONTEXT.episodeBucket(sealed.id),
       ),
+      actionKey:
+        sealed.actionKey === null
+          ? null
+          : this.decodeField(sealed.actionKey, SEALED_CONTEXT.episodeActionKey(sealed.id)),
     };
     const decodedSummary = this.decodeField(episode.summary, `ep:${episode.id}:summary`);
     if (!this.store.hasTable("episode_contexts")) {
@@ -483,18 +487,22 @@ export class EpisodicGraph {
         hasEnc ? "" : entry.activeApp,
         entry.mode,
         hasEnc ? "" : plainSummary,
-        entry.actionKey ?? null,
+        hasEnc ? null : (entry.actionKey ?? null),
         entry.sourceTurnId ?? null,
         provenanceClass,
         validFrom,
         ingestedAt,
       );
       if (hasEnc) {
+        const actionKey = entry.actionKey ?? null;
         this.store.run(
-          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
+          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
           this.encodeField(plainSummary, `ep:${id}:summary`),
           this.encodeField(entry.activeApp, SEALED_CONTEXT.episodeApp(id)),
           this.encodeField(entry.contextBucket, SEALED_CONTEXT.episodeBucket(id)),
+          actionKey === null
+            ? null
+            : this.encodeField(actionKey, SEALED_CONTEXT.episodeActionKey(id)),
           id,
         );
       }

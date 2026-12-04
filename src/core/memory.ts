@@ -1748,7 +1748,7 @@ export class MemoryStore {
             enc ? "" : episodeApp,
             mutation.source_event.mode ?? "active",
             enc ? "" : plainSummary,
-            `${subject}.${field}`,
+            enc ? null : `${subject}.${field}`,
             mutation.source_event.turnId ?? null,
             provenanceClass,
             at,
@@ -1756,10 +1756,11 @@ export class MemoryStore {
           );
           if (enc) {
             db.run(
-              "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
+              "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
               enc.sealField(plainSummary, `ep:${id}:summary`),
               enc.sealField(episodeApp, SEALED_CONTEXT.episodeApp(id)),
               enc.sealField(episodeBucket, SEALED_CONTEXT.episodeBucket(id)),
+              enc.sealField(`${subject}.${field}`, SEALED_CONTEXT.episodeActionKey(id)),
               id,
             );
           }

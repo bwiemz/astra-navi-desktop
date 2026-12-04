@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -148,6 +148,18 @@ export async function readSealedSecrets(enc: EncryptedStore): Promise<ConfigSecr
     throw error;
   }
   return SecretsFileSchema.parse(JSON.parse(raw.toString("utf8"))).secrets;
+}
+
+/**
+ * Moves a sealed secrets file that cannot be read out of the way, under a name no reader or key
+ * rotation looks at, so that writing the settings does not destroy what may be the only copy of
+ * the keys. Returns the name it was kept under.
+ */
+export async function setAsideSealedSecrets(enc: EncryptedStore): Promise<string> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const kept = `config-secrets.unreadable-${stamp}.sealed`;
+  await rename(join(enc.dataDir, CONFIG_SECRETS_FILE), join(enc.dataDir, kept));
+  return kept;
 }
 
 /** The text `writeSealedSecrets` seals, so a caller can tell whether anything changed. */

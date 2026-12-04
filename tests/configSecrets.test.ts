@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -151,6 +151,25 @@ describe("settings secrets sealed at rest", () => {
     });
     expect(existsSync(join(dir, CONFIG_SECRETS_FILE))).toBe(false);
     expect((await sealedConfig(dir, enc).load()).providers.openai.apiKey).toBe("");
+  });
+
+  it("keeps an unreadable secrets file aside instead of overwriting or deleting it", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, passphrase: "config-secrets-pass" });
+    const store = sealedConfig(dir, enc);
+    await store.load();
+    await setEverySecret(store);
+    const damaged = "{ not a sealed envelope";
+    await writeFile(join(dir, CONFIG_SECRETS_FILE), damaged);
+
+    const again = sealedConfig(dir, enc);
+    expect((await again.load()).providers.openai.apiKey).toBe("");
+    // A settings change (the daemon makes one on every start) must not destroy it.
+    await again.update({ firstMetAt: new Date().toISOString() });
+    const kept = readdirSync(dir).filter((name) => name.startsWith("config-secrets.unreadable-"));
+    expect(kept).toHaveLength(1);
+    expect(await readFile(join(dir, kept[0] ?? ""), "utf8")).toBe(damaged);
+    expect(existsSync(join(dir, CONFIG_SECRETS_FILE))).toBe(false);
   });
 
   it("still writes secrets plainly when no EncryptedStore is given (developer scripts)", async () => {

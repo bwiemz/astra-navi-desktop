@@ -12,7 +12,7 @@ import {
 } from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
+import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -402,14 +402,26 @@ export class GameWatch {
       const store = this.options.store;
       if (!store.isOpen) return;
       const enc = store.getEncryptedStore();
-      if (!store.wasBroughtOver("play-log.json")) {
-        let imported: PlaySession[] = [];
+      const broughtOver = store.wasBroughtOver("play-log.json");
+      let legacy: string | null = null;
+      let unreadable = false;
+      if (!broughtOver || enc) {
         try {
-          imported = this.recent(this.parseLegacy(await readFile(this.options.file, "utf8")));
+          legacy = await readFile(this.options.file, "utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[games] could not read the play log:", error);
+            unreadable = true;
           }
+        }
+      }
+      // A file that could not be read is tried again next time rather than counted as brought over.
+      if (!broughtOver && !unreadable) {
+        let imported: PlaySession[] = [];
+        try {
+          imported = legacy === null ? [] : this.recent(this.parseLegacy(legacy));
+        } catch (error) {
+          console.warn("[games] could not read the play log:", error);
         }
         store.together(() => {
           for (const session of imported) {
@@ -423,8 +435,11 @@ export class GameWatch {
           store.noteBroughtOver("play-log.json", this.now());
         });
       }
-      // With her records sealed, the old plain file is not kept once it has been brought over.
-      if (enc) await rm(this.options.file, { force: true }).catch(() => undefined);
+      // With her records sealed, the old plain file is not kept once it has been brought over;
+      // one that is damaged is left for the user to recover by hand.
+      if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+        await rm(this.options.file, { force: true }).catch(() => undefined);
+      }
       store.together(() => {
         const openRow = store.one<{ game: string; started_at: string; last_seen_at: string }>(
           "SELECT game, started_at, last_seen_at FROM play_open WHERE singleton = 1",

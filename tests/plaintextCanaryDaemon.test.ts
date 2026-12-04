@@ -121,6 +121,8 @@ const REMEMBERED = "Locker code is CanaryRememberHeron6634";
 const FORGOTTEN = "CanaryForgetOtter7745 is a passing note";
 const TOOL_CANARY = "mcp_CanaryToolNameYak8890";
 const EPISODE_APP = "CanaryEpisodeAppWren";
+// What a fact-changing episode names, as `subject.field` ("user.employer").
+const EPISODE_ACTION_KEY = "user.CanaryActionKeyFinch";
 const ORDER_TITLE = "CanaryOrderTitleLynx";
 const ORDER_VALUE = "CanaryOrderValueMoose";
 const ORDER_BASELINE = "CanaryOrderBaselineBison";
@@ -280,6 +282,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       activeApp: EPISODE_APP,
       mode: "coding",
       summary: "working",
+      actionKey: EPISODE_ACTION_KEY,
     });
     episodic.recordReaction(episodeId, { kind: "acted", delayMs: 500 });
     actions.add({
@@ -340,6 +343,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       TOOL_CANARY,
       EPISODE_APP,
       EPISODE_APP.toLowerCase(),
+      EPISODE_ACTION_KEY,
       ORDER_TITLE,
       ORDER_VALUE,
       ORDER_BASELINE,
@@ -419,6 +423,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     expect(again.getActionLog()?.verifyChain().ok).toBe(true);
     const episode = again.getEpisodicGraph()?.getEpisode(episodeId);
     expect(episode?.activeApp).toBe(EPISODE_APP);
+    expect(episode?.actionKey).toBe(EPISODE_ACTION_KEY);
     expect(episode?.contextBucket).toBe(
       buildContextBucket({ mode: "coding", app: EPISODE_APP, hour: 10 }),
     );
