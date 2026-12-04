@@ -121,6 +121,7 @@ describe("downloadModelResumable checks the pinned SHA-256 before a model is use
     });
 
     expect(server.requests).toEqual([{ path: "/m.gguf", range: "bytes=80000-" }]);
+    expect(server.credentials).toEqual([]);
     expect(result.resumed).toBe(true);
     expect((await readFile(dest)).equals(payload)).toBe(true);
     expect(existsSync(`${dest}.part`)).toBe(false);

@@ -118,5 +118,6 @@ describe("OCR setup installs only files that match their pinned digest", () => {
     expect((await readFile(join(good, "models", "ocr", "rec.onnx"))).equals(rec)).toBe(true);
     expect((await readFile(join(good, "models", "ocr", "dict.txt"))).equals(dict)).toBe(true);
     expect((await checkBootstrapStatus(bootstrapDirs(good))).ocr.ready).toBe(true);
+    expect(server.credentials).toEqual([]);
   });
 });

@@ -32,6 +32,8 @@ export async function tempDirFor(cleanups: Cleanups, prefix: string): Promise<st
 export interface ServedFiles {
   base: string;
   requests: { path: string; range: string | null }[];
+  /** `authorization` and `cookie` header values any request carried. */
+  credentials: string[];
 }
 
 /**
@@ -45,10 +47,14 @@ export async function serveFiles(
   stall: readonly string[] = [],
 ): Promise<ServedFiles> {
   const requests: ServedFiles["requests"] = [];
+  const credentials: string[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const path = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
     const range = req.headers.range ?? null;
     requests.push({ path, range });
+    for (const value of [req.headers.authorization, req.headers.cookie]) {
+      if (value) credentials.push(value);
+    }
     const body = Object.hasOwn(files, path) ? files[path] : undefined;
     if (!body) {
       res.writeHead(404).end();
@@ -85,5 +91,5 @@ export async function serveFiles(
       }),
   );
   const { port } = server.address() as AddressInfo;
-  return { base: `http://127.0.0.1:${port}`, requests };
+  return { base: `http://127.0.0.1:${port}`, requests, credentials };
 }

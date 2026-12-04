@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { AutoConfig, env as hfEnv } from "@huggingface/transformers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEmbedder } from "../src/core/embedder.ts";
 import { HUB_MODEL_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts";
 import { isWellFormedPin } from "../src/core/pinnedDigest.ts";
@@ -32,7 +32,10 @@ const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 
 const cleanups: Cleanups = [];
-afterEach(() => runCleanups(cleanups));
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await runCleanups(cleanups);
+});
 const tempDir = (prefix: string) => tempDirFor(cleanups, prefix);
 
 const REPO = "test-org/pinned-model";
@@ -90,11 +93,14 @@ describe("transformers.js models load only pinned files that match their digest"
     const server = await serveFiles(cleanups, { [remotePath]: config });
     const cacheDir = await tempDir("astra-pin-hub-ok-");
     useHost(server.base, true);
+    // transformers.js would send this token on its own downloads; the pinned path sends none.
+    vi.stubEnv("HF_TOKEN", "hf_not_a_real_token");
 
     const loaded = await loadConfig(cacheDir);
 
     expect((loaded as unknown as { hidden_size: number }).hidden_size).toBe(8);
     expect(server.requests.map((r) => r.path)).toEqual([remotePath]);
+    expect(server.credentials).toEqual([]);
     expect((await readFile(join(cacheDir, REPO, "config.json"))).equals(config)).toBe(true);
     // The switch is put back as it was.
     expect(hfEnv.allowRemoteModels).toBe(true);
