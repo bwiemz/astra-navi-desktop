@@ -110,7 +110,7 @@ export function safePercentDecode(raw: string, maxPasses = 64): string {
 }
 
 const FILE_URI_PREFIX_RE =
-  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+  /^file:(?:\/\/|[\\/]|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
 
 export function decodeFileUriInput(raw: string): string {
   const trimmed = raw.trim();

@@ -1375,6 +1375,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     const dir = await makeTempDir("astra-mcp-gap5-");
     const home = join(dir, "home");
     const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
     const store = new HerStore(join(dir, "her.db"));
     const memory = new MemoryStore(join(dir, "memory.json"), store);
     await memory.load();
@@ -1388,6 +1389,12 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     await memory.save({
       kind: "fact",
       text: "GAP5_MCP_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_SAFE_BS See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
       provenanceClass: "owner_direct",
       visibility: "public",
     });
@@ -1417,12 +1424,56 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       provenanceClass: "owner_direct",
       visibility: "public",
     });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_BS_TAB",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_TARGET target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_PCT5C file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_ALL file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
     episodic.recordEpisode({
       kind: "contextual_event",
       contextBucket: "work:gap5-mcp-tab",
       activeApp: "editor",
       mode: "active",
       summary: `GAP5_MCP_EP_TAB f\tile://${home}/.ssh/id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-bs",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_MCP_EP_BS file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
     });
     episodic.recordEpisode({
       kind: "contextual_event",
@@ -1465,13 +1516,21 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
 
     const memOut = await callTool("memory_search", { query: "GAP5_MCP_" });
     expect(memOut).toContain("GAP5_MCP_SAFE");
+    expect(memOut).toContain("GAP5_MCP_SAFE_BS");
     expect(memOut).not.toContain("GAP5_MCP_TAB_SCHEME");
     expect(memOut).not.toContain("GAP5_MCP_TAB_FINANCE");
     expect(memOut).not.toContain("GAP5_MCP_LABEL");
     expect(memOut).not.toContain("GAP5_MCP_HEX");
+    expect(memOut).not.toContain("GAP5_MCP_BS1");
+    expect(memOut).not.toContain("GAP5_MCP_BS3");
+    expect(memOut).not.toContain("GAP5_MCP_BS_TAB");
+    expect(memOut).not.toContain("GAP5_MCP_BS_TARGET");
+    expect(memOut).not.toContain("GAP5_MCP_BS_PCT5C");
+    expect(memOut).not.toContain("GAP5_MCP_BS_ALL");
 
     const epOut = await callTool("episodic_search", { query: "GAP5_MCP_" });
     expect(epOut).toContain("GAP5_MCP_EP_SAFE");
     expect(epOut).not.toContain("GAP5_MCP_EP_TAB");
+    expect(epOut).not.toContain("GAP5_MCP_EP_BS");
   });
 });

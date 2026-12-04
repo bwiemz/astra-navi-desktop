@@ -1372,6 +1372,7 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     await mem.load();
 
     const homeNoLeadingSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoLeadingSlash.replace(/\//g, "\\");
     const gap5Vectors = [
       `f\tile://${home}/.ssh/id_rsa`,
       `f\rile://${home}/.ssh/id_rsa`,
@@ -1389,6 +1390,16 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       `file:/%2f%2f${homeNoLeadingSlash}/.ssh/id_rsa`,
       `f\tile%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
       `file:~/fi\tnance/q4.csv`,
+      `file:\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `f\tile:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `target:file:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:%5c%5c%5c${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:%25%35%63%25%35%63%25%35%63${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      `file:/\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file%253a\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeBs}\\fi\tnance\\q4.csv`,
     ];
 
     for (const v of gap5Vectors) {
@@ -1431,6 +1442,8 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       `See\nf\tile://${home}/.ssh/id_rsa`,
       `See\nf\tile:/${home}/.ssh/id_rsa`,
       `See\nf\tile%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `See\nf\tile:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `See\nf\tile:\\\\\\${homeBs}\\.ssh\\id_rsa`,
     ]) {
       expect(policy.isMemoryExcluded({ text: prose }), `prose:${JSON.stringify(prose)}`).toBe(true);
       await expect(
@@ -1441,6 +1454,10 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     // Critical preservation invariants
     expect(policy.isExcluded({ url: "file:///tmp/pub/readme.md" })).toBe(false);
     expect(policy.isExcluded({ path: "file:///tmp/pub/readme.md" })).toBe(false);
+    expect(policy.isExcluded({ url: "file:\\\\\\tmp\\pub\\readme.md" })).toBe(false);
+    expect(policy.isExcluded({ path: "file:\\\\\\tmp\\pub\\readme.md" })).toBe(false);
+    expect(policy.isExcluded({ url: "\\\\server\\share\\public.txt" })).toBe(false);
+    expect(policy.isExcluded({ path: "\\\\server\\share\\public.txt" })).toBe(false);
     expect(
       extractMemoryPathRefs({ sourceExcerpt: "file:///tmp/pub/readme.md" }).some(
         (r) => r.ref === "file://tmp/pub/readme.md",
@@ -1448,6 +1465,8 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     ).toBe(false);
     for (const benign of [
       "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
       "//usr/bin/env",
       "/%2fusr/bin/env",
       "/var/www/README.md",
@@ -1455,13 +1474,18 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       "Visit https://example.com\nand read docs",
       "https://safe.com\tnotes",
       "See\nfile:///tmp/pub/readme.md",
+      "See\nfile:\\\\\\tmp\\pub\\readme.md",
     ]) {
       expect(policy.isMemoryExcluded({ text: benign }), `benign:${JSON.stringify(benign)}`).toBe(false);
     }
 
-    // O(n) performance guard on dense file:// + tab payloads
+    // O(n) performance guard on dense file:// and file:\\\ + tab payloads
     const t0 = performance.now();
-    for (const payload of [":/a".repeat(1000), `file://${"a\tb".repeat(1000)}`]) {
+    for (const payload of [
+      ":/a".repeat(1000),
+      `file://${"a\tb".repeat(1000)}`,
+      `file:\\\\\\${"a\tb".repeat(1000)}`,
+    ]) {
       expect(policy.isExcluded({ url: payload })).toBe(false);
       expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
     }

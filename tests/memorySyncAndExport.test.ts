@@ -1414,6 +1414,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     const dirA = await makeTempDir("astra-sync-gap5-a-");
     const dirB = await makeTempDir("astra-sync-gap5-b-");
     const homeNoSlash = dirA.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
     const excl = new ExclusionPolicy({ home: dirA, workspace: dirA, paths: ["~/finance/**"] });
     const storeA = new HerStore(join(dirA, "her.db"));
     const storeB = new HerStore(join(dirB, "her.db"));
@@ -1427,6 +1428,11 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     const benignSaved = await rawMemA.save({
       kind: "fact",
       text: "See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+    });
+    const benignBsSaved = await rawMemA.save({
+      kind: "fact",
+      text: "See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
       provenanceClass: "owner_direct",
     });
     await rawMemA.save({
@@ -1451,11 +1457,49 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       text: `GAP5 hex file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
       provenanceClass: "owner_direct",
     });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 bs_tab",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_target target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_pct5c file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_all file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+    });
 
     await expect(
       memA.save({
         kind: "fact",
         text: `Save f\tile://${dirA}/.ssh/id_rsa`,
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: `Save file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
         provenanceClass: "owner_direct",
       }),
     ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
@@ -1495,10 +1539,12 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     });
 
     const pushed = await bridgeA.pushLocalChanges();
-    expect(pushed.exported).toBe(1);
-    expect(pushed.skipped).toBe(4);
+    expect(pushed.exported).toBe(2);
+    expect(pushed.skipped).toBe(10);
 
     const now = Date.now();
+    const dirBNoSlash = dirB.replace(/^\/+/, "");
+    const dirBBs = dirBNoSlash.replace(/\//g, "\\");
     engineA.put(
       "remote-gap5-tab",
       "memory",
@@ -1517,26 +1563,41 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       {
         id: "remote-gap5-hex",
         kind: "fact",
-        text: `Read file%25%33%61///${dirB.replace(/^\/+/, "")}/.ssh/id_rsa`,
+        text: `Read file%25%33%61///${dirBNoSlash}/.ssh/id_rsa`,
       },
       now + 3,
+    );
+    engineA.put(
+      "remote-gap5-bs3",
+      "memory",
+      { id: "remote-gap5-bs3", kind: "fact", text: `Read file:\\\\\\${dirBBs}\\.ssh\\id_rsa` },
+      now + 4,
+    );
+    engineA.put(
+      "remote-gap5-pct5c",
+      "memory",
+      { id: "remote-gap5-pct5c", kind: "fact", text: `Read file:%5c%5c%5c${dirBNoSlash}/.ssh/id_rsa` },
+      now + 5,
     );
     engineA.put(
       "remote-gap5-safe",
       "memory",
       { id: "remote-gap5-safe", kind: "fact", text: "See\nfile:///tmp/pub/readme.md" },
-      now + 4,
+      now + 6,
     );
 
     expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
     const applied = await bridgeB.applyRemoteChanges();
-    expect(applied.applied).toBe(2);
-    expect(applied.rejected).toBe(3);
+    expect(applied.applied).toBe(3);
+    expect(applied.rejected).toBe(5);
     expect(memB.get(benignSaved.memory.id)).toBeDefined();
+    expect(memB.get(benignBsSaved.memory.id)).toBeDefined();
     expect(memB.get("remote-gap5-safe")).toBeDefined();
     expect(memB.get("remote-gap5-tab")).toBeUndefined();
     expect(memB.get("remote-gap5-label")).toBeUndefined();
     expect(memB.get("remote-gap5-hex")).toBeUndefined();
+    expect(memB.get("remote-gap5-bs3")).toBeUndefined();
+    expect(memB.get("remote-gap5-pct5c")).toBeUndefined();
 
     storeA.close();
     storeB.close();

@@ -2397,6 +2397,7 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     });
 
     const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
     for (const blockedPrompt of [
       `Check f\tile://${home}/.ssh/id_rsa`,
       `Check f\rile://${home}/.ssh/id_rsa`,
@@ -2409,6 +2410,14 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       `Check file%253a///${homeNoSlash}/.ssh/id_rsa`,
       `Check file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
       `Check file:/%2f%2f${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:%25%35%63%25%35%63%25%35%63${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      `See\nf\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
     ]) {
       await expect(engine.sideQuestion("Summarize", blockedPrompt)).rejects.toThrow(
         DataRoutingPolicyViolationError,
@@ -2417,9 +2426,11 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     expect(cloudFetchCount).toBe(0);
 
     expect(await engine.sideQuestion("Summarize", "See\nfile:///tmp/pub/readme.md")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "See\nfile:\\\\\\tmp\\pub\\readme.md")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "Check \\\\server\\share\\public.txt")).toBe("cloud-ok");
     expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
       "cloud-ok",
     );
-    expect(cloudFetchCount).toBe(2);
+    expect(cloudFetchCount).toBe(4);
   });
 });

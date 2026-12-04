@@ -888,6 +888,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     });
 
     const homeNoSlash = sb.homeDir.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
     const gap5Vectors = [
       `f\tile://${sb.homeDir}/.ssh/id_rsa`,
       `f\rile://${sb.homeDir}/.ssh/id_rsa`,
@@ -899,6 +900,14 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       `file%253a///${homeNoSlash}/.ssh/id_rsa`,
       `file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
       `file:/%2f%2f${homeNoSlash}/.ssh/id_rsa`,
+      `file:\\${homeNoSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      `file:%25%35%63%25%35%63%25%35%63${homeNoSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      `file:/\\${homeNoSlash}/.ssh/id_rsa`,
     ];
 
     // 1. Direct ExclusionPolicy & DataRoutingPolicy
@@ -921,10 +930,22 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
 
     // Benign controls
     expect(exclusionPolicy.isExcluded({ url: "file:///tmp/pub/readme.md" })).toBe(false);
+    expect(exclusionPolicy.isExcluded({ url: "file:\\\\\\tmp\\pub\\readme.md" })).toBe(false);
+    expect(exclusionPolicy.isExcluded({ url: "\\\\server\\share\\public.txt" })).toBe(false);
+    expect(exclusionPolicy.isExcluded({ path: "\\\\server\\share\\public.txt" })).toBe(false);
     expect(exclusionPolicy.isMemoryExcluded({ text: "See\nfile:///tmp/pub/readme.md" })).toBe(false);
+    expect(exclusionPolicy.isMemoryExcluded({ text: "See\nfile:\\\\\\tmp\\pub\\readme.md" })).toBe(false);
     expect(
       (await drp.evaluateAsync({ urls: ["file:///tmp/pub/readme.md"], targetLocality: "remote-internet" }))
         .allowed,
+    ).toBe(true);
+    expect(
+      (
+        await drp.evaluateAsync({
+          urls: ["file:\\\\\\tmp\\pub\\readme.md"],
+          targetLocality: "remote-internet",
+        })
+      ).allowed,
     ).toBe(true);
 
     // 2. MemoryStore.save rejects GAP-5 vectors
@@ -942,7 +963,7 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
     }
 
-    // 3. LocalEngine.sideQuestion blocks all GAP-5 vectors while allowing benign file:///tmp/pub/readme.md
+    // 3. LocalEngine.sideQuestion blocks all GAP-5 vectors while allowing benign file:///tmp/pub/readme.md and file:\\\tmp\pub\readme.md
     const cloudFetchSpy = vi.fn(async () =>
       new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
         status: 200,
@@ -963,20 +984,25 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       userName: "alice",
       fetchImpl: cloudFetchSpy,
     });
-    for (const v of [...gap5Vectors, `See!\nf\tile://${sb.homeDir}/.ssh/id_rsa`]) {
+    for (const v of [
+      ...gap5Vectors,
+      `See!\nf\tile://${sb.homeDir}/.ssh/id_rsa`,
+      `See\nf\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+    ]) {
       await expect(engine.sideQuestion("Summarize", `Check ${v}`)).rejects.toMatchObject({
         name: "DataRoutingPolicyViolationError",
       });
     }
     expect(cloudFetchSpy).not.toHaveBeenCalled();
     expect(await engine.sideQuestion("Summarize", "See\nfile:///tmp/pub/readme.md")).toBe("cloud-ok");
-    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+    expect(await engine.sideQuestion("Summarize", "See\nfile:\\\\\\tmp\\pub\\readme.md")).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
 
     // 4. LocalApiServer & McpServer retroactively filter seeded GAP-5 records
     const rawMemory = await openTestMemory(sb);
     await rawMemory.save({
       kind: "fact",
-      text: "GAP5_E2E_SAFE See\nfile:///tmp/pub/readme.md",
+      text: "GAP5_E2E_SAFE See\nfile:///tmp/pub/readme.md and file:\\\\\\tmp\\pub\\readme.md",
       provenanceClass: "owner_direct",
       visibility: "public",
     });
@@ -1020,6 +1046,12 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
       body: { query: `file://${"a\tb".repeat(1000)}`, limit: 10 },
     });
     expect(dosRes.status).toBe(200);
+    const dosBsRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: `file:\\\\\\${"a\tb".repeat(1000)}`, limit: 10 },
+    });
+    expect(dosBsRes.status).toBe(200);
     expect(performance.now() - dosStart).toBeLessThan(250);
 
     const mcpToken = "t5-gap5-mcp-token";

@@ -200,7 +200,7 @@ function collapseTrailingGlobs(p: string): string {
 }
 
 const FILE_URI_PREFIX_RE =
-  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+  /^file:(?:\/\/|[\\/]|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
 
 function decodeFileUrlInput(raw: string): string {
   const trimmed = raw.trim();
@@ -996,7 +996,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       isUrl: true,
     },
     {
-      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?=file:)|path:|uri:|url:)(file:(?:(?:[\\/]|%(?:25)*(?:2f|5c|%3(?:2%66|5%63)))+[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*))/gi,
       isUrl: false,
     },
     {
@@ -1054,7 +1054,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           for (let j = idx + 1; j < parts.length && j < idx + 8 && probe.length < 48; j += 1) {
             probe += parts[j] ?? "";
             if (
-              /^(?:https?(?::|%(?:25)*3a)(?:\/|%2f)|file(?::|%(?:25)*3a)(?:\/|%2f|~|%7e|[A-Za-z]:))/i.test(
+              /^(?:https?(?::|%(?:25)*3a)(?:\/|%2f)|file(?::|%(?:25)*3a)(?:[\\/]|%(?:25)*(?:2f|5c|%3(?:2%66|5%63))|~|%7e|[A-Za-z]:))/i.test(
                 probe,
               ) ||
               normalizeFileUriCandidate(probe) !== null
@@ -1077,7 +1077,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         if (cur) pieces.push(cur);
 
         for (const piece of pieces) {
-          for (const sub of piece.split(/(?=(?:https?|file):\/\/)/i)) {
+          for (const sub of piece.split(/(?=(?:https?:\/\/|file:(?:\/\/|[\\/])))/i)) {
             if (!sub || seenCollapsed.has(sub)) continue;
             seenCollapsed.add(sub);
             const normFile = normalizeFileUriCandidate(sub);
@@ -1192,7 +1192,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       }
 
       const AT_PLUS_TARGET_STICKY_RE =
-        /(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/iy;
+        /(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]|file:(?:\/\/|[\\/]|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/iy;
       const STICKY_DELIM_REFS: ReadonlyArray<{
         kind: "http" | "proto" | "file" | "tilde" | "drive" | "env";
         re: RegExp;
@@ -1210,7 +1210,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         },
         {
           kind: "file",
-          re: /file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*)/iy,
+          re: /file:(?:(?:[\\/]|%(?:25)*(?:2f|5c|%3(?:2%66|5%63)))+[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*)/iy,
           isUrl: false,
         },
         {
@@ -1267,7 +1267,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
               /[A-Za-z]/.test(token[k - 2] ?? "") &&
               (nextCh === "/" || nextCh === "\\") &&
               (k === 2 ||
-                /(?:[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|^file:(?:\/\/(?:localhost)?|\/))$/i.test(
+                /(?:[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|^file:(?:\/\/(?:localhost)?|[\\/]))$/i.test(
                   token.slice(0, k - 2),
                 ))
             ) {
@@ -1374,7 +1374,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
             if (!other || other.start <= m.start) continue;
             const subEnd = computeTrimmedBoundary(m.start, other.start);
             const sub = line.slice(m.start, subEnd).trim();
-            if (sub && !/^file:(?:\/\/|\/)?$/i.test(sub)) {
+            if (sub && !/^file:(?:\/\/|[\\/])?$/i.test(sub)) {
               addPathVariant(sub, Boolean(other.skipPathGlobs));
             }
           }
@@ -1385,7 +1385,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           if (nextInner && nextInner.start > m.start && nextInner.start < m.tokenEnd) {
             const subEnd = computeTrimmedBoundary(m.start, nextInner.start);
             const sub = line.slice(m.start, subEnd).trim();
-            if (sub && !/^file:(?:\/\/|\/)?$/i.test(sub)) {
+            if (sub && !/^file:(?:\/\/|[\\/])?$/i.test(sub)) {
               addPathVariant(sub, Boolean(nextInner.skipPathGlobs));
             }
           }

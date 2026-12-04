@@ -280,7 +280,7 @@ export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
     }
     const lowerLabel = step.label.toLowerCase();
     if (lowerLabel === "file") {
-      if (step.slashCount >= 1 && !step.allLiteralBackslash) {
+      if (step.slashCount >= 1) {
         return `file:${"/".repeat(step.slashCount)}${raw.slice(step.end)}`;
       }
       return pos === 0 && raw.slice(0, 5).toLowerCase() === "file:"
@@ -309,7 +309,7 @@ export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
 }
 
 const FILE_URI_CANDIDATE_PREFIX_RE =
-  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+  /^file:(?:\/\/|[\\/]|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
 
 export function normalizeFileUriCandidate(raw: string): string | null {
   const trimmed = raw.trim();

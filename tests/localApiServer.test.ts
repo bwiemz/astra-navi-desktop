@@ -1480,6 +1480,7 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     const dir = await makeTempDir("astra-local-api-gap5-");
     const home = join(dir, "home");
     const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
     const store = new HerStore(join(dir, "her.db"));
     const exclusionPolicy = new ExclusionPolicy({
       home,
@@ -1493,6 +1494,12 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     await rawMemory.save({
       kind: "fact",
       text: "GAP5_API_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_SAFE_BS See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
       provenanceClass: "owner_direct",
       visibility: "public",
     });
@@ -1522,12 +1529,56 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
       provenanceClass: "owner_direct",
       visibility: "public",
     });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_BS_TAB",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_TARGET target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_PCT5C file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_ALL file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
     episodic.recordEpisode({
       kind: "contextual_event",
       contextBucket: "work:gap5-tab",
       activeApp: "editor",
       mode: "active",
       summary: `GAP5_API_EP_TAB f\tile://${home}/.ssh/id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-bs",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_API_EP_BS file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
     });
     episodic.recordEpisode({
       kind: "contextual_event",
@@ -1564,11 +1615,19 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     expect(searchRes.status).toBe(200);
     const bodyText = await searchRes.text();
     expect(bodyText).toContain("GAP5_API_SAFE");
+    expect(bodyText).toContain("GAP5_API_SAFE_BS");
     expect(bodyText).toContain("GAP5_API_EP_SAFE");
     expect(bodyText).not.toContain("GAP5_API_TAB_SCHEME");
     expect(bodyText).not.toContain("GAP5_API_TAB_FINANCE");
     expect(bodyText).not.toContain("GAP5_API_LABEL");
     expect(bodyText).not.toContain("GAP5_API_HEX");
+    expect(bodyText).not.toContain("GAP5_API_BS1");
+    expect(bodyText).not.toContain("GAP5_API_BS3");
+    expect(bodyText).not.toContain("GAP5_API_BS_TAB");
+    expect(bodyText).not.toContain("GAP5_API_BS_TARGET");
+    expect(bodyText).not.toContain("GAP5_API_BS_PCT5C");
+    expect(bodyText).not.toContain("GAP5_API_BS_ALL");
     expect(bodyText).not.toContain("GAP5_API_EP_TAB");
+    expect(bodyText).not.toContain("GAP5_API_EP_BS");
   });
 });

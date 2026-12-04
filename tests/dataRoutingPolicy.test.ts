@@ -1068,6 +1068,7 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
   it("Tier-5 GAP-5: blocks WHATWG whitespace, wrapper labels, and nested hex-encoded file: URIs in DataRoutingPolicy while preserving benign file:///tmp/pub/readme.md and O(n) bounds", async () => {
     const home = "/home/alice";
     const homeNoLeadingSlash = home.slice(1);
+    const homeBs = homeNoLeadingSlash.replace(/\//g, "\\");
     const policy = new DataRoutingPolicy({ home, workspace: "/home/alice/work" });
 
     const gap5Vectors = [
@@ -1082,6 +1083,14 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
       `file%25%33%61///${homeNoLeadingSlash}/.ssh/id_rsa`,
       `file:/%2f%2f${homeNoLeadingSlash}/.ssh/id_rsa`,
       `file:~/fi\tnance/q4.csv`,
+      `file:\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `f\tile:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `target:file:\\\\\\${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:%5c%5c%5c${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:%25%35%63%25%35%63%25%35%63${homeNoLeadingSlash}/.ssh/id_rsa`,
+      `file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      `file:/\\${homeNoLeadingSlash}/.ssh/id_rsa`,
     ];
 
     for (const u of gap5Vectors) {
@@ -1125,6 +1134,8 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
 
     for (const benign of [
       "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
       "//usr/bin/env",
       "/%2fusr/bin/env",
       "/var/www/README.md",
@@ -1138,10 +1149,18 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
         (await policy.evaluateAsync({ urls: [benign], targetLocality: "remote-internet" })).allowed,
         `benignAsyncUrl:${benign}`,
       ).toBe(true);
+      expect(
+        policy.evaluate({ paths: [benign], targetLocality: "remote-internet" }).allowed,
+        `benignPath:${benign}`,
+      ).toBe(true);
     }
 
     const t0 = performance.now();
-    for (const payload of [":/a".repeat(1000), `file://${"a\tb".repeat(1000)}`]) {
+    for (const payload of [
+      ":/a".repeat(1000),
+      `file://${"a\tb".repeat(1000)}`,
+      `file:\\\\\\${"a\tb".repeat(1000)}`,
+    ]) {
       expect(policy.evaluate({ urls: [payload], targetLocality: "remote-internet" }).allowed).toBe(true);
     }
     expect(performance.now() - t0).toBeLessThan(100);
