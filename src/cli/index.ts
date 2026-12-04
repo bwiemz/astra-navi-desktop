@@ -126,7 +126,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
-      "  astra memory review [resolve <id>] [--json]",
+      "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
@@ -1009,19 +1009,30 @@ export async function runCli(
 
       if (sub === "review") {
         const action = positional[2];
+        const settleUsage =
+          "Settle it with: astra memory review keep <id> (this note stands, the others are set aside) | both <id> (all stand, not asked again) | edit <id> <corrected text>";
         if (action === "resolve") {
+          // Clearing the mark alone only had the next dreaming pass ask again.
+          out.write(`${settleUsage}\n`);
+          return 0;
+        }
+        if (action === "keep" || action === "both" || action === "edit") {
           const id = positional[3]?.trim() ?? "";
-          if (!id) throw new Error("Usage: astra memory review resolve <id>");
-          const result = (await callMemoryRpc("memory.review.resolve", { id })) as {
-            resolved: boolean;
-          };
-          out.write(
-            asJson
-              ? `${JSON.stringify(result, null, 2)}\n`
-              : result.resolved
-                ? `Cleared the review mark on ${id}.\n`
-                : `${id} was not waiting for review.\n`,
-          );
+          const text = positional.slice(4).join(" ").trim();
+          if (!id || (action === "edit" && !text)) throw new Error(settleUsage);
+          const result = (await callMemoryRpc("memory.review.resolve", {
+            id,
+            choice: action,
+            ...(action === "edit" ? { text } : {}),
+          })) as { resolved: boolean; setAside: string[] };
+          let said: string;
+          if (!result.resolved) said = `${id} was not waiting for review.`;
+          else if (action === "keep") {
+            said = `Kept ${id}; set aside ${result.setAside.join(", ") || "nothing"}.`;
+          } else if (action === "both") {
+            said = `Kept ${id} and the notes it disagreed with; you won't be asked about them again unless one is edited.`;
+          } else said = `Corrected ${id}; it will be checked again on the next pass.`;
+          out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `${said}\n`);
           return 0;
         }
         if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);

@@ -252,8 +252,8 @@ describe("dreaming never merges a fact with its own denial", () => {
     expect(listedByCli.items.map((item) => item.id).sort()).toEqual(
       [allergicId, notAllergicId].sort(),
     );
-    expect(await cli(["memory", "review", "resolve", allergicId, "--standalone"])).toContain(
-      "Cleared",
+    expect(await cli(["memory", "review", "both", allergicId, "--standalone"])).toContain(
+      "won't be asked about them again",
     );
     expect(await cli(["memory", "review", "--standalone"])).toContain("Nothing is waiting");
   });

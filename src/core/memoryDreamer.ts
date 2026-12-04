@@ -387,6 +387,11 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       return item !== undefined && exclusion?.isMemoryExcluded(item) !== true;
     });
     if (unique.length < 2) return;
+    // Pairs the owner already said may both stand are not asked about again.
+    const open = unique.some((a, i) =>
+      unique.slice(i + 1).some((b) => !memory.reviewDismissedBetween(a, b)),
+    );
+    if (!open) return;
     const key = [...unique].sort().join("|");
     if (reviewQueued.some((item) => [...item.ids].sort().join("|") === key)) return;
     reviewQueued.push({ ids: unique, code, reason: REVIEW_QUESTIONS[code] });
@@ -603,13 +608,16 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       const inferredTime = topInferred.validFrom ?? topInferred.updatedAt;
 
       if (inferredTime > ownerTime && !topOwner.pinned) {
-        // Never allow agent_inferred to silently supersede owner_direct: escalate to owner!
-        conflictsForOwner.push({
-          ownerDirectId: topOwner.id,
-          inferredId: topInferred.id,
-          code: "inferred_vs_owner",
-          reason: REVIEW_QUESTIONS.inferred_vs_owner,
-        });
+        // Never allow agent_inferred to silently supersede owner_direct: escalate to owner,
+        // unless the owner already said both may stand.
+        if (!memory.reviewDismissedBetween(topOwner.id, topInferred.id)) {
+          conflictsForOwner.push({
+            ownerDirectId: topOwner.id,
+            inferredId: topInferred.id,
+            code: "inferred_vs_owner",
+            reason: REVIEW_QUESTIONS.inferred_vs_owner,
+          });
+        }
         if (!sameBelief(topOwner, topInferred)) {
           queueReview([topOwner.id, topInferred.id], "inferred_vs_owner");
         }

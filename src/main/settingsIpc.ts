@@ -40,7 +40,12 @@ import {
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
-import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import {
+  MEMORY_KINDS,
+  parseReviewDecision,
+  type MemoryKind,
+  type MemoryStore,
+} from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
   holdImportedPersona,
@@ -1926,6 +1931,35 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         if (!removed) return { ok: false, error: `No memory found with ID "${id}".` };
         deps.onMemoryChanged?.();
         return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+      },
+    );
+    // Settles a note marked "needs your review": keep it (the others are set aside), keep
+    // both (not asked again unless one is edited), or edit it.
+    ipcMain.handle(
+      "settings:memory-resolve-review",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        if (!id) return { ok: false, error: "Memory ID is required." };
+        const decision = parseReviewDecision(rec);
+        if (typeof decision === "string") return { ok: false, error: decision };
+        try {
+          const { resolved } = await store.resolveReview(id, decision);
+          if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
       },
     );
     ipcMain.handle(

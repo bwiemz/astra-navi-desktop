@@ -107,6 +107,21 @@ export const REVIEW_QUESTIONS: Readonly<Record<ReviewCode, string>> = {
   inferred_vs_owner: "A newer guess disagrees with what you said. Which one is true?",
 };
 
+/** How the owner settled a flagged note (see `MemoryStore.resolveReview`). */
+export type ReviewDecision =
+  { choice: "keep" } | { choice: "both" } | { choice: "edit"; text: string };
+
+/** Reads the owner's choice from an RPC or IPC request; a string is the error to show. */
+export function parseReviewDecision(raw: Record<string, unknown>): ReviewDecision | string {
+  const choice = raw["choice"];
+  if (choice === "keep" || choice === "both") return { choice };
+  if (choice === "edit") {
+    const text = typeof raw["text"] === "string" ? raw["text"].trim() : "";
+    return text ? { choice, text } : 'Choosing "edit" needs the corrected "text".';
+  }
+  return 'Choose how to settle it: "keep" (this note stands, the others are set aside), "both" (all stand and are not asked about again) or "edit" (with the corrected "text").';
+}
+
 const MemorySchema = z.object({
   id: z.string(),
   kind: z.enum(MEMORY_KINDS),
@@ -190,6 +205,11 @@ const MemorySchema = z.object({
       flaggedAt: z.string(),
     })
     .optional(),
+  /**
+   * Notes the owner looked at alongside this one and said may both stand ("keep both"). The
+   * pair is not marked again until either note is edited. IDs only, kept on both notes.
+   */
+  reviewDismissed: z.array(z.string().max(120)).max(64).optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
@@ -2288,7 +2308,11 @@ export class MemoryStore {
     for (const id of group) {
       const memory = this.memories.find((m) => m.id === id);
       if (!memory) continue;
-      const others = group.filter((other) => other !== id);
+      // A pair the owner said may both stand is not asked about again.
+      const others = group.filter(
+        (other) => other !== id && !this.reviewDismissedBetween(id, other),
+      );
+      if (others.length === 0) continue;
       const prior = memory.reviewNeeded;
       memory.reviewNeeded = {
         code: prior?.code ?? code,
@@ -2353,16 +2377,71 @@ export class MemoryStore {
     return out;
   }
 
+  /** True when the owner said these two notes may both stand and neither has changed since. */
+  reviewDismissedBetween(a: string, b: string): boolean {
+    const first = this.memories.find((m) => m.id === a);
+    const second = this.memories.find((m) => m.id === b);
+    return (
+      first?.reviewDismissed?.includes(b) === true || second?.reviewDismissed?.includes(a) === true
+    );
+  }
+
   /**
-   * The owner has looked at a flagged note: its mark is removed, and it is taken off the
-   * marks of the notes it disagreed with (a mark left with no counterpart goes too).
+   * Settles a flagged note the way the owner chose, so the next dreaming pass does not ask
+   * again:
+   * - `keep`: this note stands; the notes it disagreed with are set aside (invalidated, kept
+   *   in history).
+   * - `both`: every note stands; the pairs are remembered by ID and not marked again until
+   *   one of them is edited.
+   * - `edit`: this note's text becomes the owner's correction; it is looked at afresh.
+   * Returns false when the note is not waiting for review.
    */
-  async resolveReview(id: string): Promise<boolean> {
+  async resolveReview(
+    id: string,
+    decision: ReviewDecision,
+  ): Promise<{ resolved: boolean; setAside: string[] }> {
     this.assertWritable();
     const memory = this.memories.find((m) => m.id === id);
-    if (!memory?.reviewNeeded) return false;
-    const partners = memory.reviewNeeded.conflictsWith;
-    delete memory.reviewNeeded;
+    if (!memory?.reviewNeeded) return { resolved: false, setAside: [] };
+    const partners = [...memory.reviewNeeded.conflictsWith];
+    if (decision.choice === "edit") {
+      // Editing releases the note's marks and dismissals (see `update`).
+      const updated = await this.update(id, decision.text, { ownerConfirmed: true });
+      return { resolved: updated !== null, setAside: [] };
+    }
+    this.clearReviewBetween(id, partners);
+    const setAside: string[] = [];
+    if (decision.choice === "both") {
+      const dismiss = (note: Memory, other: string): void => {
+        note.reviewDismissed = [...new Set([...(note.reviewDismissed ?? []), other])].slice(-64);
+      };
+      for (const partnerId of partners) {
+        const partner = this.memories.find((m) => m.id === partnerId);
+        if (!partner) continue;
+        dismiss(memory, partnerId);
+        dismiss(partner, id);
+      }
+      await this.persist();
+    } else {
+      await this.persist();
+      const at = new Date().toISOString();
+      for (const partnerId of partners) {
+        if (await this.invalidateFact(partnerId, { at, ownerConfirmed: true })) {
+          setAside.push(partnerId);
+        }
+      }
+    }
+    return { resolved: true, setAside };
+  }
+
+  /** Takes `id` and `partners` off each other's review marks; a mark left empty goes. */
+  private clearReviewBetween(id: string, partners: readonly string[]): void {
+    const memory = this.memories.find((m) => m.id === id);
+    if (memory?.reviewNeeded) {
+      const rest = memory.reviewNeeded.conflictsWith.filter((other) => !partners.includes(other));
+      if (rest.length === 0) delete memory.reviewNeeded;
+      else memory.reviewNeeded = { ...memory.reviewNeeded, conflictsWith: rest };
+    }
     for (const partnerId of partners) {
       const partner = this.memories.find((m) => m.id === partnerId);
       if (!partner?.reviewNeeded) continue;
@@ -2370,14 +2449,34 @@ export class MemoryStore {
       if (rest.length === 0) delete partner.reviewNeeded;
       else partner.reviewNeeded = { ...partner.reviewNeeded, conflictsWith: rest };
     }
-    await this.persist();
-    return true;
   }
 
-  /** Forgotten notes leave the review marks of the notes they disagreed with. */
+  /**
+   * A note whose words changed is a new statement: its marks and the owner's "keep both" with
+   * other notes no longer apply, on either side, and the next pass looks at it afresh.
+   */
+  private releaseReviewState(id: string): void {
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory) return;
+    if (memory.reviewNeeded) this.clearReviewBetween(id, memory.reviewNeeded.conflictsWith);
+    delete memory.reviewDismissed;
+    for (const other of this.memories) {
+      if (!other.reviewDismissed?.includes(id)) continue;
+      const rest = other.reviewDismissed.filter((entry) => entry !== id);
+      if (rest.length === 0) delete other.reviewDismissed;
+      else other.reviewDismissed = rest;
+    }
+  }
+
+  /** Forgotten notes leave the review marks, and the "keep both" lists, of other notes. */
   private dropFromReviews(ids: readonly string[]): void {
     const gone = new Set(ids);
     for (const memory of this.memories) {
+      if (memory.reviewDismissed?.some((id) => gone.has(id))) {
+        const kept = memory.reviewDismissed.filter((id) => !gone.has(id));
+        if (kept.length === 0) delete memory.reviewDismissed;
+        else memory.reviewDismissed = kept;
+      }
       if (!memory.reviewNeeded) continue;
       const rest = memory.reviewNeeded.conflictsWith.filter((id) => !gone.has(id));
       if (rest.length === memory.reviewNeeded.conflictsWith.length) continue;
@@ -2800,6 +2899,7 @@ export class MemoryStore {
         "Blocked updating memory to match ExclusionPolicy.",
       );
     }
+    if (trimmed !== memory.text) this.releaseReviewState(id);
     memory.text = trimmed;
     if (options.kind) memory.kind = options.kind;
     if (options.points) {
