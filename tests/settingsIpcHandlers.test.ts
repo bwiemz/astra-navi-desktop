@@ -1183,6 +1183,98 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(config.value.listeners.localApi.bearerToken).toBe("");
   });
 
+  it("refuses to turn on MCP or Wyoming with a weak token, or A2A without one, and changes nothing", async () => {
+    const dir = await makeTempDir("astra-settings-weak-listeners-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    let listenerSyncCalls = 0;
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(5),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      recentErrors: () => [],
+      onListenersChanged: async () => {
+        listenerSyncCalls += 1;
+      },
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+    controller.openSettings();
+    controller.registerSettingsIpc();
+    const saveHandler = invokeHandlers.get("settings:save");
+    const genTokenHandler = invokeHandlers.get("settings:generate-listener-token");
+    if (!saveHandler || !genTokenHandler)
+      throw new Error("Expected listener settings IPC handlers");
+    const validEvent = { sender: mockWebContents };
+
+    // Tokens typed into config.json by hand: one too short, one long but patterned.
+    await config.update({
+      listeners: {
+        ...config.value.listeners,
+        mcpServer: { ...config.value.listeners.mcpServer, bearerToken: "mcp-token-1" },
+        wyoming: {
+          ...config.value.listeners.wyoming,
+          authToken: `astra_tok_${"w".repeat(40)}`,
+        },
+      },
+    });
+    await expect(
+      saveHandler(validEvent, { listeners: { mcpServer: { enabled: true } } }),
+    ).rejects.toThrow(
+      "The MCP server token is too weak (it is 11 characters long, and a token needs at least 32). Generate a new one.",
+    );
+    await expect(
+      saveHandler(validEvent, { listeners: { wyoming: { enabled: true } } }),
+    ).rejects.toThrow(
+      /^The Wyoming token is too weak \(it is not random enough: .*Generate a new one\.$/,
+    );
+    // A2A with no token at all.
+    await expect(
+      saveHandler(validEvent, { listeners: { a2a: { enabled: true } } }),
+    ).rejects.toThrow("Generate a bearer token before enabling A2A.");
+    expect(config.value.listeners.mcpServer.enabled).toBe(false);
+    expect(config.value.listeners.wyoming.enabled).toBe(false);
+    expect(config.value.listeners.a2a.enabled).toBe(false);
+    expect(listenerSyncCalls).toBe(0);
+
+    // A generated token turns each one on.
+    for (const target of ["mcpServer", "wyoming", "a2a"] as const) {
+      const gen = (await genTokenHandler(validEvent, target)) as { ok: boolean };
+      expect(gen.ok).toBe(true);
+    }
+    const view = (await saveHandler(validEvent, {
+      listeners: {
+        mcpServer: { enabled: true },
+        wyoming: { enabled: true },
+        a2a: { enabled: true },
+      },
+    })) as SettingsView;
+    expect(view.listeners.mcpServer.enabled).toBe(true);
+    expect(view.listeners.wyoming.enabled).toBe(true);
+    expect(view.listeners.a2a.enabled).toBe(true);
+    expect(listenerSyncCalls).toBeGreaterThan(0);
+  });
+
   it("wires offline reduced mode controls, connectivity check, outbox replay, sync summary, and multi-connector guard (F19c-3)", async () => {
     const dir = await makeTempDir("astra-offline-ipc-");
     process.env["ASTRA_NAVI_DATA_DIR"] = dir;

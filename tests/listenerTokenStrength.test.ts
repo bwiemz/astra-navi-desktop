@@ -170,4 +170,71 @@ describe("Listener token strength", () => {
     expect(status.localApi.running).toBe(true);
     expect(status.localApi.error).toBeNull();
   }, 60_000);
+
+  it("keeps the MCP server and the Wyoming bridge off with a weak configured token, and says why", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-weak-mcp-wyoming-token-"));
+    closers.push(() => rm(dir, { recursive: true, force: true }));
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    closers.push(() => daemon.stop());
+    const cfg = daemon.getConfigStore();
+    const configure = async (mcpToken: string, wyomingToken: string): Promise<void> => {
+      await cfg.update({
+        listeners: {
+          ...cfg.value.listeners,
+          mcpServer: {
+            ...cfg.value.listeners.mcpServer,
+            enabled: true,
+            transport: "http",
+            host: "127.0.0.1",
+            port: 0,
+            bearerToken: mcpToken,
+          },
+          wyoming: {
+            ...cfg.value.listeners.wyoming,
+            enabled: true,
+            lanOptIn: false,
+            host: "127.0.0.1",
+            port: 0,
+            authToken: wyomingToken,
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig().catch(() => undefined);
+    };
+
+    // Too short for either.
+    await configure("mcp-token-1", "wyoming-token-1");
+    let status = daemon.getListenersStatus();
+    expect(status.mcpServer.running).toBe(false);
+    expect(status.mcpServer.error).toBe(
+      "The MCP server was not started: its token is too weak to guard it (it is 11 characters long, and a token needs at least 32). Generate a new token in Settings -> Listeners.",
+    );
+    expect(status.wyoming.running).toBe(false);
+    expect(status.wyoming.error).toBe(
+      "The Wyoming bridge was not started: its token is too weak to guard it (it is 15 characters long, and a token needs at least 32). Generate a new token in Settings -> Listeners.",
+    );
+
+    // Long enough, but patterned.
+    await configure(WEAK_TOKEN, `astra_tok_${"w".repeat(40)}`);
+    status = daemon.getListenersStatus();
+    expect(status.mcpServer.running).toBe(false);
+    expect(status.mcpServer.error).toMatch(/^The MCP server was not started: .*not random enough/);
+    expect(status.wyoming.running).toBe(false);
+    expect(status.wyoming.error).toMatch(
+      /^The Wyoming bridge was not started: .*not random enough/,
+    );
+
+    // Generated tokens start both.
+    await configure(generateListenerToken(), generateListenerToken());
+    status = daemon.getListenersStatus();
+    expect(status.mcpServer.running).toBe(true);
+    expect(status.mcpServer.error).toBeNull();
+    expect(status.wyoming.running).toBe(true);
+    expect(status.wyoming.error).toBeNull();
+  }, 60_000);
 });
