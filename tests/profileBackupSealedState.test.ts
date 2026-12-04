@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -119,7 +119,7 @@ describe("Profile backup carries her conversation, journal, skills, outbox and M
     }
   });
 
-  it("restores them on another machine's keyring, where her daemon reads them back", async () => {
+  it("restores them on another machine's keyring, where they open with its key", async () => {
     const root = await mkdtemp(join(tmpdir(), "astra-sealed-backup-"));
     dirs.push(root);
     const dirA = join(root, "machine-a");
@@ -148,7 +148,8 @@ describe("Profile backup carries her conversation, journal, skills, outbox and M
 
     const b = await boot(dirB, keyringB);
     try {
-      // Her daemon on B reads each one with B's key; one that did not open would be set aside.
+      // Her daemon on B reads the journal, the skills and the outbox with B's key at start;
+      // one that did not open would be set aside.
       expect(b.getLearner()?.waiting).toBe(1);
       expect(
         b
@@ -164,6 +165,8 @@ describe("Profile backup carries her conversation, journal, skills, outbox and M
       await b.stop();
     }
 
+    // The conversation is read in on her first turn, and the pins when a server connects;
+    // both open with B's key.
     const enc = encryptedStore(dirB, keyringB);
     expect(JSON.parse((await new SealedDocument(historyFile(dirB), enc).read()) ?? "null")).toEqual(
       CONVERSATION,
@@ -184,5 +187,53 @@ describe("Profile backup carries her conversation, journal, skills, outbox and M
       expect(existsSync(join(dirB, name))).toBe(false);
     }
     expect((await readdir(dirB)).filter((name) => name.includes(".unopened-"))).toEqual([]);
+  }, 60_000);
+
+  it("leaves out MCP tool pins that no longer open, says so, and still backs up the rest", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-sealed-backup-"));
+    dirs.push(root);
+    const dirA = join(root, "machine-a");
+    const dirB = join(root, "machine-b");
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const keyringA = memoryKeyring();
+    const keyringB = memoryKeyring();
+    await setUpMachineA(dirA, keyringA);
+
+    // The pins on A are damaged: one character of their sealed text is changed. Her daemon
+    // starts anyway (it refuses only pinned MCP tools until the pins are reset).
+    const lockPath = join(dirA, "mcp-tools.lock.enc");
+    const envelope = JSON.parse(await readFile(lockPath, "utf8")) as { ciphertext: string };
+    const first = envelope.ciphertext[0] === "A" ? "B" : "A";
+    envelope.ciphertext = first + envelope.ciphertext.slice(1);
+    await writeFile(lockPath, JSON.stringify(envelope));
+
+    const archive = join(root, "profile.anprof");
+    const summary = await exportProfileBackup(dirA, archive, {
+      passphrase: PASSPHRASE,
+      encryptedStore: encryptedStore(dirA, keyringA),
+    });
+    const names = summary.files.map((f) => f.name);
+    expect(names).not.toContain("mcp-tools.lock.enc");
+    expect(names).toEqual(
+      expect.arrayContaining(SEALED_FILES.filter((name) => name !== "mcp-tools.lock.enc")),
+    );
+    expect(summary.skipped).toEqual([
+      { name: "mcp-tools.lock.enc", why: expect.stringContaining("astra mcp reset-pins --yes") },
+    ]);
+
+    const encB = encryptedStore(dirB, keyringB);
+    encB.verifyKeyAccess();
+    await importProfileBackup(archive, dirB, {
+      passphrase: PASSPHRASE,
+      targetEncryptedStore: encB,
+    });
+    expect(existsSync(join(dirB, "mcp-tools.lock.enc"))).toBe(false);
+    const b = await boot(dirB, keyringB);
+    try {
+      expect(b.getLearner()?.waiting).toBe(1);
+    } finally {
+      await b.stop();
+    }
   }, 60_000);
 });

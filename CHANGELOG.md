@@ -43,7 +43,7 @@ Each fix has a regression test that failed before the fix.
   - Regex checks are bounded.
   - A follow-through correction keeps the model and consent of the turn it corrects.
 - **Listeners:** the `/v1/tasks` listing is scoped to what the token may see. The taint latch and hands-off apply to every listener. Listener secrets are sealed and included in profile backups.
-- **Profile backups:** a `.anprof` backup now also holds the conversation in progress, her journal, compiled skills, the offline outbox and the MCP tool pins; before, a restore lost them. Recorded workflows, missions' step outputs and the sync identity are still not included, and the README now says so.
+- **Profile backups:** a `.anprof` backup now also holds the conversation in progress, her journal, compiled skills, the offline outbox and the MCP tool pins; before, a restore lost them. Recorded workflows, missions' step outputs and the sync identity are still not included, and the README now says so. If the MCP tool pins no longer open, the export now leaves them out and says how to reset them; before, the whole export failed.
 - **Connectors, dreaming and import:**
   - An imported `SOUL.md` is held for review and never applied unasked.
   - Contradictions found while dreaming are queued for you.

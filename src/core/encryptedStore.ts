@@ -761,7 +761,7 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
  * feature with a way to reset it, so one that does not open does not stop the start:
  * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`).
  */
-const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
+export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
 
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;

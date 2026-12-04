@@ -295,7 +295,8 @@ export function wireSystem(
       try {
         const res = await bridge.exportProfileBackup({ passphrase });
         if (res.ok) {
-          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, AES-256-GCM + SHA-256 verified): ${res.path}`;
+          const leftOut = (res.summary.skipped ?? []).map((skip) => ` ${skip.why}`).join("");
+          profileStatus.textContent = `Exported ${res.summary.files.length} files (${res.summary.totalBytes} B, AES-256-GCM + SHA-256 verified): ${res.path}${leftOut}`;
           stamp("Exported profile");
         } else if (!res.canceled) {
           profileStatus.textContent = `Export failed: ${res.error ?? "Unknown error"}`;

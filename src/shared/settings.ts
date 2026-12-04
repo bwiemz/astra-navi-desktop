@@ -27,6 +27,8 @@ export interface ProfileBackupSummary {
   storeKeyMode?: "raw" | "backup-passphrase";
   files: { name: string; bytes: number; sha256: string }[];
   totalBytes: number;
+  /** Files left out because they no longer open, and what to do about each. */
+  skipped?: { name: string; why: string }[];
 }
 
 export interface ProfileRestoreResult {

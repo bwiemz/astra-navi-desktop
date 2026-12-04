@@ -29,6 +29,7 @@ import {
   EncryptedStore,
   KEY_SLOTS_FILE,
   KeyUnavailableError,
+  SELF_CHECKED_SEALED_FILES,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import {
@@ -384,6 +385,7 @@ export async function exportProfileBackup(
   }
 
   const packed: z.infer<typeof BackupFileSchema>[] = [];
+  const skipped: { name: string; why: string }[] = [];
   let totalBytes = 0;
 
   for (const name of PROFILE_STATE_FILES) {
@@ -402,6 +404,16 @@ export async function exportProfileBackup(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
       }
+    }
+    // Her daemon starts with a damaged one of these and only refuses its feature until it is
+    // reset; re-sealing it for the backup would fail the whole export, so it is left out.
+    if (
+      options.encryptedStore &&
+      SELF_CHECKED_SEALED_FILES.has(name) &&
+      !opensWith(options.encryptedStore, raw, name)
+    ) {
+      skipped.push({ name, why: SELF_CHECKED_SKIP_REASONS[name] ?? "it no longer opens" });
+      continue;
     }
     totalBytes += raw.length;
     if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
@@ -473,7 +485,24 @@ export async function exportProfileBackup(
     storeKeyMode,
     files: packed.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
     totalBytes,
+    ...(skipped.length > 0 ? { skipped } : {}),
   };
+}
+
+/** Why a self-checked sealed file that does not open was left out of a backup. */
+const SELF_CHECKED_SKIP_REASONS: Readonly<Record<string, string>> = {
+  "mcp-tools.lock.enc":
+    "The MCP tool pins no longer open, so they were left out. Start them over with " +
+    "astra mcp reset-pins --yes, then approve each MCP server's tools again.",
+};
+
+function opensWith(store: EncryptedStore, raw: Buffer, name: string): boolean {
+  try {
+    store.unseal(raw.toString("utf8"), name);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseAndVerifyArchive(
