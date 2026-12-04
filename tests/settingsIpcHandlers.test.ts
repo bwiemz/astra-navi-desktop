@@ -1054,6 +1054,11 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(mcpScopedView.listeners.mcpServer.allowedVisibilities).toEqual(["shared"]);
     expect(JSON.stringify(mcpScopedView)).not.toContain(mcpGen.token);
 
+    // The daemon cannot serve MCP over its own stdin, so Settings refuses to enable stdio.
+    await expect(
+      saveHandler(validEvent, { listeners: { mcpServer: { transport: "stdio" } } }),
+    ).rejects.toThrow(/stdio/i);
+
     const wyomingGen = (await genTokenHandler(validEvent, "wyoming")) as {
       ok: boolean;
       token: string;

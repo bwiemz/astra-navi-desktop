@@ -26,6 +26,14 @@ export const ALL_LOCAL_API_SCOPES: readonly LocalApiScope[] = [
   "read:a2a",
 ] as const;
 
+/**
+ * The daemon's standard input is not an MCP client (it is a terminal, a pipe from the
+ * service manager, or nothing), and serving MCP over it would read stdin until it closes,
+ * which is never for a daemon. So the daemon serves MCP only over loopback HTTP.
+ */
+export const MCP_STDIO_IN_DAEMON_ERROR =
+  'The MCP server cannot use the "stdio" transport inside the daemon: the daemon\'s standard input is not an MCP client. Switch listeners.mcpServer.transport to "http" (loopback, bearer token).';
+
 export type McpServerScope = "read:memory" | "read:episodes" | "read:coach" | "read:events";
 
 export const ALL_MCP_SERVER_SCOPES: readonly McpServerScope[] = [
@@ -780,6 +788,27 @@ export class PerClientRateLimiter {
       retryAfterSeconds: 0,
       resetAtMs: oldest + this.windowMs,
     };
+  }
+
+  /**
+   * Reports whether `key` is over its limit without counting this call. Lets a listener
+   * refuse a client that has used up its budget of failed sign-ins, while signed-in
+   * requests never spend that shared per-address budget.
+   */
+  check(key: string): RateLimitResult {
+    const now = this.nowFn();
+    const kept = this.pruneKey(key, now);
+    const oldest = kept[0] ?? now;
+    const resetAtMs = oldest + this.windowMs;
+    if (kept.length >= this.limit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil((resetAtMs - now) / 1000)),
+        resetAtMs,
+      };
+    }
+    return { allowed: true, remaining: this.limit - kept.length, retryAfterSeconds: 0, resetAtMs };
   }
 
   get trackedKeyCount(): number {

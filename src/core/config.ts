@@ -4,6 +4,12 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
+import {
+  collectConfigSecrets,
+  mergeConfigSecrets,
+  withoutConfigSecrets,
+  type ConfigSecretVault,
+} from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
@@ -607,9 +613,46 @@ export class ConfigStore {
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
+  /** Where secret settings (listener tokens) are sealed instead of config.json. */
+  private vault: ConfigSecretVault | null = null;
+  /** True once the vault was read on load: only then may a write replace its contents. */
+  private vaultLoaded = false;
+  /** Secrets config.json held in plain text when loaded; kept there if the vault is unreadable. */
+  private plaintextOnDisk: Record<string, string> = {};
 
   constructor(file: string) {
     this.file = file;
+  }
+
+  /**
+   * Keeps secret settings out of config.json: they are written to the vault and blanked
+   * on disk, and merged back in memory on load. Plain-text ones found on load are sealed.
+   */
+  useSecretVault(vault: ConfigSecretVault | null): void {
+    this.vault = vault;
+    this.vaultLoaded = false;
+    this.plaintextOnDisk = {};
+  }
+
+  /**
+   * Merges sealed secrets into the loaded config. Returns true when config.json held
+   * secrets in plain text that can now be sealed. When the vault cannot be read, nothing
+   * is merged and later writes leave the vault alone, so its tokens are never wiped.
+   */
+  private mergeSealedSecrets(): boolean {
+    if (!this.vault) return false;
+    this.plaintextOnDisk = collectConfigSecrets(this.current);
+    let sealed: Record<string, string> = {};
+    try {
+      sealed = this.vault.read();
+      this.vaultLoaded = true;
+    } catch (error) {
+      this.vaultLoaded = false;
+      console.warn("[config] could not read sealed settings; leaving them untouched:", error);
+    }
+    const merged = mergeConfigSecrets(this.current, sealed);
+    this.current = merged.config;
+    return this.vaultLoaded && merged.plaintextFound;
   }
 
   async load(): Promise<Config> {
@@ -620,6 +663,7 @@ export class ConfigStore {
       const parsed = ConfigSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
         this.current = parsed.data;
+        const plaintextSecrets = this.mergeSealedSecrets();
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
@@ -646,12 +690,16 @@ export class ConfigStore {
             character: { ...this.current.character, wakeAliasMigrated: true },
           });
         }
+        // Tokens an earlier version wrote in plain text: seal them and blank config.json.
+        if (plaintextSecrets) await this.update({});
       } else {
         console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
         this.current = {
           ...this.current,
           character: { ...this.current.character, wakeAliasMigrated: true },
         };
+        // Keep the sealed tokens, so the next save does not replace them with nothing.
+        this.mergeSealedSecrets();
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -662,6 +710,7 @@ export class ConfigStore {
         ...this.current,
         character: { ...this.current.character, wakeAliasMigrated: true },
       };
+      this.mergeSealedSecrets();
     }
     return this.current;
   }
@@ -673,10 +722,21 @@ export class ConfigStore {
   update(patch: Partial<Config>): Promise<void> {
     this.current = { ...this.current, ...patch };
     this.onChange?.();
-    const snapshot = JSON.stringify(this.current, null, 2);
+    const vault = this.vault;
+    // Without a successful read the vault is never overwritten (that would wipe its tokens),
+    // and plain-text values already on disk stay as they were; nothing new is written plain.
+    const sealing = vault !== null && this.vaultLoaded;
+    const secrets = sealing ? collectConfigSecrets(this.current) : {};
+    const snapshot = JSON.stringify(
+      vault ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk) : this.current,
+      null,
+      2,
+    );
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        // Sealed first, so a token is never blanked on disk before it is kept elsewhere.
+        if (sealing) vault.write(secrets);
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
         try {
