@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +8,9 @@ import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
+import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
@@ -753,6 +755,135 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(noRunnerRes.message).toMatch(/Task runner unavailable/i);
     expect(await agentQueue.get("q-task-no-runner")).toBeUndefined();
   });
+
+  it("reaches the running daemon's queue, task runner and workflows when the app hands it none of its own (F17a)", async () => {
+    const root = await makeTempDir("astra-mc-daemon-");
+    const dataDir = join(root, "data");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const prevWorkspace = process.env["ASTRA_NAVI_WORKSPACE"];
+    process.env["ASTRA_NAVI_WORKSPACE"] = workspaceDir;
+    cleanups.push(async () => {
+      if (prevWorkspace === undefined) Reflect.deleteProperty(process.env, "ASTRA_NAVI_WORKSPACE");
+      else process.env["ASTRA_NAVI_WORKSPACE"] = prevWorkspace;
+    });
+    const { attachMissionControlRuntime, createMissionControlIpc } =
+      await import("../src/main/missionControlIpc.ts");
+    attachMissionControlRuntime(null);
+
+    // The daemon as the app starts it: it wires its own queue and workflow runner.
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspaceDir,
+      encryptionPassphrase: "mc-daemon-test",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    // Her local model, scripted: a queued task's turn answers "LOCAL-REPLY done.".
+    useScriptedLocalModel(daemon, () => []);
+    const queue = daemon.getAgentQueue();
+    const recorder = daemon.getWorkflowRecorder();
+    if (!queue || !recorder) throw new Error("Expected the daemon's queue and recorder");
+
+    // Mission Control built with the deps the app gives it (src/main/index.ts): no queue,
+    // task runner or workflows of its own.
+    const ctrl = createMissionControlIpc({
+      appOrigin: "astranavi://app",
+      config: daemon.getConfigStore(),
+      dataDir: () => dataDir,
+      workspaceDir,
+      board: () => daemon.getMissionBoard(),
+      approvalDesk: () => daemon.getApprovalDesk(),
+      memoryStore: () => daemon.getMemoryStore(),
+      episodic: () => daemon.getEpisodicGraph(),
+      orders: () => daemon.getStandingOrders(),
+      skills: () => daemon.getCompiledSkills(),
+      traces: daemon.traces,
+      recall: () => daemon.getRecall(),
+      brain: () => daemon.getBrain(),
+      isAuthorizedSender: (ev) => (ev as { sender?: { id?: number } }).sender?.id === 7,
+    });
+    ctrl.registerIpc();
+    const queueAction = ipcHandlers.get("mc:queue-action");
+    const snapshot = ipcHandlers.get("mc:snapshot");
+    if (!queueAction || !snapshot) throw new Error("Expected Mission Control handlers");
+    const ev = { sender: { id: 7 } };
+    const settled = async (id: string, state: string) =>
+      vi.waitFor(async () => expect((await queue.get(id))?.state).toBe(state), {
+        timeout: 8_000,
+      });
+
+    // A task goes to the daemon's queue and runs as a turn of her Brain.
+    const taskRes = (await queueAction(ev, {
+      action: "enqueue",
+      id: "mc-task",
+      title: "Summarise",
+      task: "Summarise the notes",
+    })) as { ok: boolean };
+    expect(taskRes.ok).toBe(true);
+    await settled("mc-task", "done");
+    expect(String((await queue.get("mc-task"))?.output)).toContain("LOCAL-REPLY done.");
+
+    // A saved workflow runs on the daemon's runner: its step really ran.
+    const marks = join(workspaceDir, "marks.txt");
+    const m = JSON.stringify(marks);
+    const save = async (name: string, steps: { id: string; command: string }[]) => {
+      await recorder.startRecording({ name });
+      for (const s of steps) {
+        await recorder.recordStep({
+          id: s.id,
+          tier: "os_api",
+          tool: "run_command",
+          args: { command: s.command },
+        });
+      }
+      const spec = await recorder.stopRecording();
+      await recorder.save(spec);
+      return spec;
+    };
+    const quick = await save("Mark", [{ id: "mark", command: `printf x >> ${m}` }]);
+    const wfRes = (await queueAction(ev, {
+      action: "enqueue",
+      id: "mc-wf",
+      title: "Mark",
+      workflowId: quick.id,
+      approvedStepIds: ["mark"],
+    })) as { ok: boolean };
+    expect(wfRes.ok).toBe(true);
+    await settled("mc-wf", "done");
+    expect(await readFile(marks, "utf8")).toBe("x");
+
+    // Cancel from Mission Control stops the daemon's running job inside its step.
+    const slow = await save("Slow", [{ id: "slow", command: `sleep 1.2; printf y >> ${m}` }]);
+    await queueAction(ev, {
+      action: "enqueue",
+      id: "mc-slow",
+      title: "Slow",
+      workflowId: slow.id,
+      approvedStepIds: ["slow"],
+    });
+    await settled("mc-slow", "running");
+    await new Promise((r) => setTimeout(r, 200));
+    const cancelRes = (await queueAction(ev, { action: "cancel", id: "mc-slow" })) as {
+      ok: boolean;
+    };
+    expect(cancelRes.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 1_800));
+    expect(await readFile(marks, "utf8")).toBe("x");
+    expect((await queue.get("mc-slow"))?.state).toBe("cancelled");
+
+    // And its dashboard shows those same jobs.
+    const snap = (await snapshot(ev)) as MissionControlM4Snapshot;
+    expect(snap.agentQueue.map((j) => [j.id, j.state])).toEqual(
+      expect.arrayContaining([
+        ["mc-task", "done"],
+        ["mc-wf", "done"],
+        ["mc-slow", "cancelled"],
+      ]),
+    );
+  }, 30_000);
 
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
     (globalThis as Record<string, unknown>)["document"] = {

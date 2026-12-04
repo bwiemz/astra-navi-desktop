@@ -754,6 +754,54 @@ describe("compileSafeRegex input cap: quadratic patterns on 256K characters", ()
     );
     expect(performance.now() - t0).toBeLessThan(ciBudget(250));
   });
+
+  it("checks a step's whole output up to 8,192 characters for a possibly-quadratic pattern and 65,536 otherwise, and refuses one more", async () => {
+    expect(MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH).toBe(8_192);
+    expect(MAX_SAFE_REGEX_INPUT_LENGTH).toBe(65_536);
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const rec = new WorkflowRecorder({ dataDir });
+    let output = "";
+    const runner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      recorder: rec,
+      stepExecutor: async () => ({ ok: true, output }),
+    });
+    const record = async (name: string, expectedOutputPattern: string): Promise<string> => {
+      await rec.startRecording({ name });
+      await rec.recordStep({
+        id: "s1",
+        tier: "os_api",
+        tool: TOOLS.calculate,
+        args: { expression: "1+1" },
+        expectedOutputPattern,
+      });
+      const spec = await rec.stopRecording();
+      await rec.save(spec);
+      return spec.id;
+    };
+    // `\s+$` can take time that grows with the square of the text; `DONE$` cannot.
+    const quadratic = await record("Quadratic Check", "\\s+$");
+    const linear = await record("Linear Check", "DONE$");
+    const run = async (id: string, text: string): Promise<{ ok: boolean; reason?: string }> => {
+      output = text;
+      return runner.execute(id, {});
+    };
+
+    expect(await run(quadratic, `${"a".repeat(8_191)} `)).toMatchObject({ ok: true });
+    expect((await run(quadratic, `${"a".repeat(8_192)} `)).reason).toBe(
+      'Refused to match step "s1" expectedOutputPattern: the text is 8193 characters, more than the 8192 this pattern may safely be run on.',
+    );
+    // The other pattern reads text far past 8,192 characters, up to 65,536.
+    expect(await run(linear, `${"x".repeat(8_189)}DONE`)).toMatchObject({ ok: true });
+    expect(await run(linear, `${"x".repeat(65_532)}DONE`)).toMatchObject({ ok: true });
+    expect((await run(linear, `${"x".repeat(65_533)}DONE`)).reason).toBe(
+      'Refused to match step "s1" expectedOutputPattern: the text is 65537 characters, more than the 65536 this pattern may safely be run on.',
+    );
+  });
 });
 
 describe("long text is matched a piece at a time when that gives the same answer", () => {

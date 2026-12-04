@@ -19,6 +19,8 @@ import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore, packVector } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
+import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 const tempDirs: string[] = [];
 
@@ -459,6 +461,90 @@ describe("purging connector data removes it from every store and index", () => {
     expect((JSON.parse(confirmed.out) as { memoryIds: string[] }).memoryIds).toEqual([chatNoteId]);
     // Several standalone CLI runs each open the store: ~3 s idle, past 5 s on a loaded machine.
   }, 30_000);
+
+  it("through the daemon, remember after search_connectors saves an untrusted local-only note, leaves the owner's matching note theirs, and connectors.purge removes only the connector's", async () => {
+    const root = await makeTempDir("astra-conn-remember-daemon-");
+    const dataDir = join(root, "data");
+    const srcDir = join(root, "src");
+    await mkdir(srcDir, { recursive: true });
+    const emlPath = join(srcDir, "plan.eml");
+    await writeFile(
+      emlPath,
+      `From: alice@local.test\r\nSubject: Rollout\r\n\r\nRollout code is ${EMAIL_CANARY}.`,
+    );
+    const ownerText = `The rollout code is ${EMAIL_CANARY}`;
+    const fromEmailText = `Rollout code from my email: ${EMAIL_CANARY}`;
+
+    const { daemon, rpc } = await startDaemon(dataDir);
+    try {
+      await rpc("connectors.enable", {
+        kind: "email",
+        scopePromptConfirmed: true,
+        sources: [emlPath],
+      });
+      await rpc("connectors.ingest", { kind: "email" });
+      const memory = daemon.getMemoryStore();
+      const brain = daemon.getBrain();
+      if (!memory || !brain) throw new Error("expected the daemon's memory and Brain");
+      const { memory: owners } = await memory.save({
+        kind: "fact",
+        text: ownerText,
+        source: "explicit",
+        provenanceClass: "owner_direct",
+        tags: ["work"],
+      });
+
+      // Her model looks the code up in the email connector, then saves two notes.
+      const { toolResults } = useScriptedLocalModel(daemon, (text) =>
+        text.includes("rollout code")
+          ? [
+              { name: TOOLS.searchConnectors, params: { query: "Rollout" } },
+              { name: TOOLS.remember, params: { kind: "fact", text: ownerText } },
+              { name: TOOLS.remember, params: { kind: "fact", text: fromEmailText } },
+            ]
+          : [],
+      );
+      // The owner says yes to saving, over the permission.answer RPC.
+      const onEvent = (event: string, params: unknown): void => {
+        const ev = params as BrainEvent;
+        if (event !== "brain:event" || ev.type !== "permission") return;
+        void rpc("permission.answer", { id: ev.request.id, decision: "allow" });
+      };
+      await daemon.sendChat(
+        { taskId: "default", text: "Look up the rollout code in my email and remember it." },
+        onEvent,
+      );
+      expect(toolResults[0]).toContain(EMAIL_CANARY);
+      expect(toolResults[1]).toMatch(/Already knew that/);
+      expect(toolResults[2]).toMatch(/Saved/);
+      // Reading the connector tainted the conversation.
+      expect(brain.hasReadOutsideText()).toBe(true);
+
+      // The owner's note is as they left it: trusted, in her instructions, not the connector's.
+      const ownersAfter = memory.get(owners.id);
+      expect(ownersAfter?.tags).toEqual(["work"]);
+      expect(ownersAfter && isUntrustedOrLocalOnlyMemory(ownersAfter)).toBe(false);
+      expect(memory.all().some((m) => m.id === owners.id)).toBe(true);
+      // The new note carries the connector's taint and stays out of her instructions.
+      const saved = memory.allHistory().find((m) => m.text === fromEmailText);
+      expect(saved).toMatchObject({
+        trust: "untrusted",
+        tainted: true,
+        classification: "local-only",
+        connectorKind: "email",
+      });
+      expect(saved?.tags).toContain("connector:email");
+      expect(memory.all().some((m) => m.id === saved?.id)).toBe(false);
+      expect(brain.instructions()).not.toContain(fromEmailText);
+
+      const purged = (await rpc("connectors.purge", { kind: "email" })) as { memoryIds: string[] };
+      expect(purged.memoryIds).toEqual([saved?.id]);
+      expect(memory.get(saved?.id ?? "")).toBeUndefined();
+      expect(memory.get(owners.id)?.text).toBe(ownerText);
+    } finally {
+      await daemon.stop();
+    }
+  });
 
   it("clears the RAM-only screen timeline by entry and by connector", async () => {
     const dataDir = await makeTempDir("astra-conn-purge-st-");

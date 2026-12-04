@@ -638,7 +638,7 @@ describe("review: the agent queue can stop work", () => {
     expect((await jobState(list, "job-cancel"))?.state).toBe("cancelled");
   });
 
-  it("pause stops the run, and resume carries on without redoing finished steps", async () => {
+  it("pause stops the run inside its step, and resume carries on without redoing finished steps", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
     const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
     const recorder = must(daemon.getWorkflowRecorder(), "recorder");
@@ -646,7 +646,12 @@ describe("review: the agent queue can stop work", () => {
     const t = JSON.stringify(trail);
     const wf = await saveWorkflow(recorder, "A Wait C", [
       { id: "a", tier: "os_api", tool: "run_command", args: { command: `printf a >> ${t}` } },
-      { id: "wait", tier: "os_api", tool: "run_command", args: { command: "sleep 1" } },
+      {
+        id: "wait",
+        tier: "os_api",
+        tool: "run_command",
+        args: { command: `sleep 1.2; printf b >> ${t}` },
+      },
       { id: "c", tier: "os_api", tool: "run_command", args: { command: `printf c >> ${t}` } },
     ]);
     const list = rpc("queue.list");
@@ -659,17 +664,18 @@ describe("review: the agent queue can stop work", () => {
       },
       RPC_CTX,
     );
-    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true));
+    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true), { timeout: 5_000 });
     await rpc("queue.pause")({ id: "job-pause" }, RPC_CTX);
-    await new Promise((r) => setTimeout(r, 1_500));
-    // Paused inside "wait": "c" never ran.
+    await new Promise((r) => setTimeout(r, 2_000));
+    // Paused inside "wait": its own write never happened, and "c" never ran.
     expect(await readFile(trail, "utf8")).toBe("a");
 
     await rpc("queue.resume")({ id: "job-pause" }, RPC_CTX);
     await vi.waitFor(async () => expect((await jobState(list, "job-pause"))?.state).toBe("done"), {
       timeout: 5_000,
     });
-    expect(await readFile(trail, "utf8")).toBe("ac");
+    // "a" is not done again; "wait", stopped partway, runs again in full, then "c".
+    expect(await readFile(trail, "utf8")).toBe("abc");
   });
 
   it("fails a job that runs past its timeout and kills the step it was in", async () => {

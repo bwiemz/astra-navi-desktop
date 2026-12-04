@@ -2,21 +2,19 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
-import { Brain } from "../src/core/brain.ts";
 import { defaultCharacterConfig } from "../src/core/characterLayer.ts";
-import { ConfigStore } from "../src/core/config.ts";
-import type { LocalEngine } from "../src/core/engine.ts";
-import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { runAgentMigration } from "../src/core/migrationImport.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { SkillMdLoader } from "../src/core/skillMdLoader.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
+import { startRecordingCloud } from "./helpers/recordingCloud.ts";
+import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 const tempDirs: string[] = [];
 
@@ -325,63 +323,113 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
       } as never);
       expect(cmdAfterSkill).toMatch(/said no|refused/i);
 
-      // 4. Verify Brain + LocalEngine cloud turn locks local-only once activate_skill runs.
-      const cfg = new ConfigStore(join(root, "brain-cfg.json"));
-      await cfg.load();
-      let markedLocalOnly = false;
-      let hist: ChatHistoryItem[] = [];
-      const env: EnvironmentFacts = {
-        userName: "user",
-        home: root,
-        workspace: workspaceDir,
-        osName: "Linux",
-        desktop: "KDE",
-        commands: new Set(),
-      };
-      const brain = new Brain({
-        config: cfg,
-        memory: mem,
-        skillLoader: loader,
-        environment: env,
-        historyFile: join(root, "hist.json"),
-        emit: () => undefined,
-        engine: {
-          getHistory: () => hist,
-          setHistory: (items: ChatHistoryItem[]) => {
-            hist = items;
-          },
-          meter: () => null,
-          hooks: () => null,
-          refresh: () => undefined,
-          anchor: async () => undefined,
-          wordBias: () => null,
-          restingNow: () => undefined,
-          dispose: async () => undefined,
-          markSessionLocalOnly: () => {
-            markedLocalOnly = true;
-          },
-          brainInfo: async () => ({ label: "stub", fileName: null, onDisk: true, loaded: true }),
-          session: async () => ({
-            prompt: async (_text: string, opts?: { functions?: ChatSessionModelFunctions }) => {
-              const fn = opts?.functions?.[TOOLS.activateSkill];
-              if (fn) {
-                // Force approval inside Brain permission flow
-                setTimeout(() => {
-                  // pending permission answered below
-                }, 0);
-              }
-              return "[[calm]] Listed skills.";
-            },
-            decide: async () => ({ claimed: { value: 0 } }),
-          }),
-        } as unknown as LocalEngine,
-      });
-      brain.send("List skills");
-      await brain.whenIdle();
-      await brain.dispose();
-      expect(markedLocalOnly).toBe(false);
+      // That the daemon's own Brain asks and locks the session is shown in the next test.
     } finally {
       await daemon.stop();
+    }
+  });
+
+  it("activate_skill through the daemon's Brain asks first, and once allowed keeps the rest of the conversation off the cloud model", async () => {
+    const cloud = await startRecordingCloud();
+    const root = await makeTempDir("astra-skill-lock-");
+    const openclawDir = join(root, "src-openclaw");
+    await mkdir(join(openclawDir, "skills", "imported-helper"), { recursive: true });
+    await writeFile(
+      join(openclawDir, "skills", "imported-helper", "SKILL.md"),
+      "---\nname: imported-helper\ndescription: Imported helper skill\n---\nSKILL-BODY-7731 steps.\n",
+      "utf8",
+    );
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      fetchImpl: cloud.fetchImpl,
+    });
+    try {
+      // Inside the try: a failed start still stops the daemon and lifts the fetch guard.
+      await daemon.start();
+      await daemon.applyMigration({ from: "openclaw", sourceDir: openclawDir });
+      const store = daemon.getConfigStore();
+      await store.update({
+        providers: {
+          ...store.value.providers,
+          openai: {
+            enabled: true,
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4.1",
+            apiKey: "sk-test-skill-lock-0123456789",
+          },
+        },
+      });
+      /** Binds her turns to OpenAI, or back to the local model. */
+      const bindToOpenAi = async (on: boolean): Promise<void> => {
+        await store.update({
+          routing: {
+            ...store.value.routing,
+            bindings: on ? { default: { provider: "openai", modelId: "gpt-4.1" } } : {},
+          },
+        });
+        daemon.syncRoutingAndOfflineFromConfig();
+      };
+      const brain = daemon.getBrain();
+      const answerRpc = daemon.getRegisteredRpcHandler("permission.answer");
+      if (!brain || !answerRpc) throw new Error("Expected the daemon's Brain");
+
+      const { toolResults, engine } = useScriptedLocalModel(daemon, (text) =>
+        text.includes("imported-helper")
+          ? [{ name: TOOLS.activateSkill, params: { action: "activate", name: "imported-helper" } }]
+          : [],
+      );
+      const lockCalls = vi.spyOn(engine, "markSessionLocalOnly");
+
+      // Her questions are answered as the CLI answers them, over the permission.answer RPC.
+      let decision: "allow" | "deny" = "deny";
+      const asked: string[] = [];
+      const onEvent = (event: string, params: unknown): void => {
+        const ev = params as BrainEvent;
+        if (event !== "brain:event" || ev.type !== "permission") return;
+        asked.push(ev.request.title);
+        void answerRpc(
+          { id: ev.request.id, decision },
+          { emitEvent: () => undefined, principal: "owner" },
+        );
+      };
+      const useSkill = (): Promise<unknown> =>
+        daemon.sendChat({ taskId: "default", text: "Use the imported-helper skill." }, onEvent);
+      /** A turn bound to OpenAI, consented: how many requests reached OpenAI for it. */
+      const cloudTurn = async (text: string): Promise<number> => {
+        const before = cloud.modelRequests().length;
+        await bindToOpenAi(true);
+        // Kept from OpenAI, the turn may be answered here or refused: either is fine.
+        await daemon.sendChat({ taskId: "default", text, cloudConsent: true }).catch(() => null);
+        await bindToOpenAi(false);
+        return cloud.modelRequests().length - before;
+      };
+
+      // Declined: the skill is not read, nothing is locked, and a turn bound to OpenAI goes.
+      await useSkill();
+      expect(asked).toHaveLength(1);
+      expect(toolResults).toHaveLength(1);
+      expect(toolResults[0]).not.toContain("SKILL-BODY-7731");
+      expect(lockCalls).not.toHaveBeenCalled();
+      expect(brain.hasReadOutsideText()).toBe(false);
+      expect(await cloudTurn("Hello there.")).toBeGreaterThan(0);
+
+      // Allowed: the skill is read, framed as untrusted, and the session is locked to this
+      // computer, so the next turn bound to OpenAI sends it nothing.
+      decision = "allow";
+      await useSkill();
+      expect(asked).toHaveLength(2);
+      expect(toolResults[1]).toContain("[UNTRUSTED_SKILL_DATA nonce=");
+      expect(toolResults[1]).toContain("SKILL-BODY-7731");
+      expect(await cloudTurn("Hello again.")).toBe(0);
+      expect(lockCalls).toHaveBeenCalled();
+      expect(brain.hasReadOutsideText()).toBe(true);
+      expect(cloud.requests().filter((r) => r.body.includes("SKILL-BODY-7731"))).toEqual([]);
+    } finally {
+      await daemon.stop();
+      await cloud.close();
     }
   });
 
