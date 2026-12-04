@@ -743,6 +743,22 @@ export class AstraDaemon {
         enc,
       );
       const { nodeId } = identity;
+      // Settings entries listed under a peer's former id follow it to its key-bound id.
+      const aliases = identity.nodeIdAliases ?? {};
+      const lanPeers = this.config.value.wave2.lanPeers;
+      if (lanPeers.some((p) => aliases[p.id])) {
+        void this.config
+          .update({
+            wave2: {
+              ...this.config.value.wave2,
+              lanPeers: lanPeers.map((p) => ({ ...p, id: aliases[p.id] ?? p.id })),
+            },
+          })
+          .catch((error: unknown) => {
+            // The resolver below still matches the former ids, so sync keeps working meanwhile.
+            this.uiBridge.onError?.("sync", error);
+          });
+      }
       // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
       // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({
@@ -750,7 +766,9 @@ export class AstraDaemon {
         privateKeyPem: identity.ed25519PrivateKeyPem,
         publicKeyPem: identity.ed25519PublicKeyPem,
         pairedPeerKeys: (peerId) => {
-          const listed = this.config.value.wave2.lanPeers.find((p) => p.id === peerId);
+          const listed = this.config.value.wave2.lanPeers.find(
+            (p) => (aliases[p.id] ?? p.id) === peerId,
+          );
           const keys = this.syncBridge?.pairedPeerKeys(peerId) ?? null;
           if (!listed || !keys) return null;
           return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
@@ -3923,17 +3941,6 @@ export class AstraDaemon {
         return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
       },
       "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
-      "sync.exportRecoveryKey": (params) => {
-        const { bridge } = this.ensureSyncSubsystem();
-        const passphrase =
-          typeof params["passphrase"] === "string" && params["passphrase"].trim()
-            ? params["passphrase"]
-            : undefined;
-        return {
-          recoveryBundle: bridge.exportRecoveryKey(passphrase),
-          passphraseProtected: Boolean(passphrase),
-        };
-      },
       // Recovery key for the local owner's CLI (this socket needs the owner's token). The
       // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
       "recoveryKey.status": () => ({

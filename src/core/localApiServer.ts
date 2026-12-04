@@ -1749,7 +1749,7 @@ export function registerEcosystemSubsystem(
           const srv = createServer((req, res) => {
             // One-time-code pairing; refuses unless a code was opened on this device.
             const handled =
-              req.url === "/sync/pair"
+              req.url === "/sync/pair" || req.url === "/sync/pair/confirm"
                 ? pairing.handleHttp(req, res)
                 : engine.handleHttpRequest(req, res, {
                     beforeExport: async () => {
