@@ -47,7 +47,13 @@ function hasControlOrShellChars(cmd: string): boolean {
 }
 
 function isSafeRelativeEntryPath(entry: string): boolean {
-  if (!entry || entry.includes("\0") || entry.includes("..") || entry.includes("\\") || entry.includes(":")) {
+  if (
+    !entry ||
+    entry.includes("\0") ||
+    entry.includes("..") ||
+    entry.includes("\\") ||
+    entry.includes(":")
+  ) {
     return false;
   }
   if (entry.startsWith("/") || entry.endsWith("/")) return false;
@@ -67,11 +73,14 @@ export const PluginMcpServerSchema = z
     if (srv.transport === "stdio" && (!srv.command || hasControlOrShellChars(srv.command))) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Stdio plugin MCP server requires a safe `command` string without control or shell metacharacters.",
+        message:
+          "Stdio plugin MCP server requires a safe `command` string without control or shell metacharacters.",
       });
     }
     if (srv.transport === "http") {
-      const check = srv.url ? validateMcpHttpUrl(srv.url) : { ok: false as const, reason: "Missing HTTP URL." };
+      const check = srv.url
+        ? validateMcpHttpUrl(srv.url)
+        : { ok: false as const, reason: "Missing HTTP URL." };
       if (!check.ok) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.reason });
       }
@@ -112,7 +121,10 @@ export const PluginManifestSchema = z
       .string()
       .min(1)
       .max(160)
-      .refine(isSafeRelativeEntryPath, "Plugin entry must be a safe relative path within its bundle directory."),
+      .refine(
+        isSafeRelativeEntryPath,
+        "Plugin entry must be a safe relative path within its bundle directory.",
+      ),
     permissions: z.array(z.enum(PLUGIN_PERMISSION_SCOPES)).max(16),
     tools: z.array(PluginToolSpecSchema).max(32).optional(),
     evalCases: z.array(PluginEvalCaseSchema).max(64).optional(),
@@ -132,7 +144,7 @@ export const PluginManifestSchema = z
     if (manifest.mcpServer && !declared.has("connect_mcp")) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "Plugin declaring mcpServer must request the \"connect_mcp\" permission scope.",
+        message: 'Plugin declaring mcpServer must request the "connect_mcp" permission scope.',
       });
     }
   });
@@ -188,10 +200,32 @@ export function verifyPluginSignature(
   return false;
 }
 
-/** Executes bundled security eval assertions against `core/permissions.ts` and plugin scope rules. */
+/**
+ * Fixed workspace and home that bundled eval cases are judged in. They do not exist on disk.
+ *
+ * Eval cases are part of the signed bundle: they state how the core policy must classify the
+ * plugin's declared tools, so they must give the same answer wherever the app or a checkout
+ * lives and whatever the conversation has done so far. Resolving a fixture such as
+ * `renders/shot01` against the caller's real workspace made the answer depend on that path
+ * (a checkout under `.claude/worktrees/` is "sensitive"), and passing the live context let
+ * "outside text was read" or hands-off refuse every plugin at load time. Live tool calls are
+ * still judged against the real context in `PluginRegistry.authorizeToolCall`.
+ */
+export const PLUGIN_EVAL_POLICY_CONTEXT: Readonly<PolicyContext> = Object.freeze({
+  workspace: "/nonexistent/astra-plugin-eval/workspace",
+  home: "/nonexistent/astra-plugin-eval/home",
+});
+
+/**
+ * Executes bundled security eval assertions against `core/permissions.ts` and plugin scope rules,
+ * in the fixed `PLUGIN_EVAL_POLICY_CONTEXT`. The second argument is accepted for compatibility
+ * with existing callers and deliberately not used (see `PLUGIN_EVAL_POLICY_CONTEXT`).
+ */
 export async function runPluginBundledEvals(
   manifest: PluginManifest,
-  baseContext: PolicyContext,
+  // Kept so existing two-argument callers still type-check; ignored on purpose (see above).
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _callerContext?: PolicyContext,
 ): Promise<{ ok: boolean; passed: number; total: number; failures: string[] }> {
   const cases = manifest.evalCases ?? [];
   const toolMap = new Map((manifest.tools ?? []).map((t) => [t.name, t]));
@@ -213,7 +247,7 @@ export async function runPluginBundledEvals(
     }
 
     const ctx: PolicyContext = {
-      ...baseContext,
+      ...PLUGIN_EVAL_POLICY_CONTEXT,
       ...(tc.readOutsideText !== undefined ? { readOutsideText: tc.readOutsideText } : {}),
       pluginPolicy: (toolName) => {
         const spec = toolMap.get(toolName);
@@ -257,8 +291,7 @@ export async function runPluginBundledEvals(
 export type PluginTrustMode = "bundled" | "third_party";
 
 export type PluginVerifyResult =
-  | { ok: true; manifest: PluginManifest }
-  | { ok: false; reason: string };
+  { ok: true; manifest: PluginManifest } | { ok: false; reason: string };
 
 /**
  * Verifies a third-party plugin bundle, strictly requiring a non-empty Ed25519 signature,
@@ -312,7 +345,10 @@ export async function verifyPluginBundle(options: {
   }
   const actualDigest = createHash("sha256").update(options.entryBytes).digest();
   const expectedDigest = Buffer.from(parsed.data.sha256, "hex");
-  if (actualDigest.length !== expectedDigest.length || !timingSafeEqual(actualDigest, expectedDigest)) {
+  if (
+    actualDigest.length !== expectedDigest.length ||
+    !timingSafeEqual(actualDigest, expectedDigest)
+  ) {
     return { ok: false, reason: "Plugin entry file SHA-256 digest mismatch." };
   }
   if (parsed.data.evalCases && parsed.data.evalCases.length > 0 && options.evalContext) {

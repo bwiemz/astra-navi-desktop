@@ -2,7 +2,7 @@ import { execFile, type ExecException } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
 import {
   buildBwrapArgs,
@@ -19,7 +19,7 @@ import {
   type PluginTrustMode,
 } from "./pluginSdk.ts";
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
-import { isInside, isPrivatePath } from "./riskRules.ts";
+import { isInside, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 export interface PluginSandboxOptions {
@@ -111,9 +111,7 @@ export function resetBwrapNodeAllowsNetCacheForTest(): void {
   bwrapNodeAllowsNetInFlight = null;
 }
 
-export function probeBwrapNodeAllowsNet(
-  runExecFile: ProbeExecFileFn = execFile,
-): Promise<boolean> {
+export function probeBwrapNodeAllowsNet(runExecFile: ProbeExecFileFn = execFile): Promise<boolean> {
   if (bwrapNodeAllowsNetCache !== null) {
     return Promise.resolve(bwrapNodeAllowsNetCache);
   }
@@ -164,6 +162,13 @@ export function probeBwrapNodeAllowsNet(
   }
 
   return inFlight;
+}
+
+/** True when `path` lies inside one of her own data folders (`PolicyContext.privateDirs`). */
+function isInsidePrivateDir(path: string, context: PolicyContext): boolean {
+  return (context.privateDirs ?? []).some(
+    (dir) => typeof dir === "string" && dir.trim().length > 1 && isInside(path, dir),
+  );
 }
 
 function scrubUnknown(value: unknown, depth = 0): unknown {
@@ -1075,13 +1080,25 @@ export class PluginSandbox {
       ? resolve(entryPath)
       : resolve(this.pluginsDir ?? this.workspaceDir ?? process.cwd(), entryPath);
     const realEntry = await realpath(resolvedInput).catch(() => resolvedInput);
-    if (isPrivatePath(resolvedInput, ctx) || isPrivatePath(realEntry, ctx)) {
+    const pluginsDir = this.pluginsDir;
+    const realPluginsDir = pluginsDir
+      ? await realpath(pluginsDir).catch(() => resolve(pluginsDir))
+      : null;
+    // The host chooses where the plugins folder lives, so only the part of the entry path the
+    // bundle controls (below that folder) is judged by the sensitive-name patterns; her own data
+    // folders are refused wherever they are. Judging the whole path refused every bundled plugin
+    // when the app ran from a checkout under a `.claude/` folder.
+    const insidePluginsDir = realPluginsDir !== null && isInside(realEntry, realPluginsDir);
+    const privateEntry = insidePluginsDir
+      ? isSensitivePath(relative(realPluginsDir, realEntry)) ||
+        isInsidePrivateDir(resolvedInput, ctx) ||
+        isInsidePrivateDir(realEntry, ctx)
+      : isPrivatePath(resolvedInput, ctx) || isPrivatePath(realEntry, ctx);
+    if (privateEntry) {
       return "Refused loading plugin entry from a private path.";
     }
-    const pluginsDir = this.pluginsDir;
-    if (pluginsDir) {
-      const realPluginsDir = await realpath(pluginsDir).catch(() => resolve(pluginsDir));
-      const allowedInPlugins = isInside(realEntry, realPluginsDir);
+    if (realPluginsDir !== null) {
+      const allowedInPlugins = insidePluginsDir;
       const wsDir = this.workspaceDir;
       const allowedInWorkspace = wsDir
         ? isInside(realEntry, await realpath(wsDir).catch(() => resolve(wsDir)))
@@ -1220,7 +1237,11 @@ export class PluginSandbox {
           if (!trimmed) continue;
           const resolved = resolve(trimmed);
           const real = await realpath(resolved).catch(() => resolved);
-          if (isPrivatePath(trimmed, ctx) || isPrivatePath(resolved, ctx) || isPrivatePath(real, ctx)) {
+          if (
+            isPrivatePath(trimmed, ctx) ||
+            isPrivatePath(resolved, ctx) ||
+            isPrivatePath(real, ctx)
+          ) {
             throw new Error(`Refused private configured plugin root "${trimmed}".`);
           }
           if (!out.includes(resolved)) out.push(resolved);
@@ -1426,9 +1447,7 @@ export class PluginSandbox {
         };
       }
 
-      const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(
-        () => null,
-      );
+      const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(() => null);
       if (rawResult !== null) {
         try {
           const parsed = JSON.parse(rawResult) as {
@@ -1500,7 +1519,9 @@ export class PluginSandbox {
     await Promise.allSettled([...this.activeExecutions]);
     const dirs = [...this.tempDirs];
     this.tempDirs.clear();
-    await Promise.all(dirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)));
+    await Promise.all(
+      dirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)),
+    );
   }
 
   async close(): Promise<void> {
