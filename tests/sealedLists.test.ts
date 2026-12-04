@@ -335,6 +335,46 @@ describe("her lists, sealed", () => {
       );
       expect(holding(dir, "Canary")).toEqual([]);
     });
+
+    it("keeps a missions file that does not open aside, and seals every plain step output", async () => {
+      const { dir, enc } = await sealedDir();
+      const file = join(dir, "missions.json");
+      // Step output an older version kept for a mission the board no longer names.
+      await mkdir(join(dir, "mission-artifacts", "m-orphan"), { recursive: true });
+      await writeFile(join(dir, "mission-artifacts", "m-orphan", "output.txt"), "CanaryOrphanOut");
+      // A full plain copy an older version's interrupted save left behind.
+      await writeFile(`${file}.1a2b3c4d.tmp`, "CanaryStrayTemporary");
+      // A sealed missions file that no longer opens.
+      await enc.writeEncrypted("missions.enc", JSON.stringify({ version: 1, missions: [] }));
+      const damaged = readFileSync(join(dir, "missions.enc"));
+      damaged[damaged.length - 1] = (damaged[damaged.length - 1] ?? 0) ^ 0xff;
+      await writeFile(join(dir, "missions.enc"), damaged);
+
+      const board = new MissionBoard(deps(file, enc));
+      cleanups.push(() => board.dispose());
+      await board.load();
+      expect(board.list()).toEqual([]);
+      const added = await board.add(mission("CanaryNewMission"));
+      await until(() => board.get(added.id)?.state === "completed");
+      await board.whenSaved();
+      await board.dispose();
+
+      // What did not open is kept, byte for byte, beside the new list.
+      const aside = readdirSync(dir).filter((n) => n.startsWith("missions.enc.unopened-"));
+      expect(aside).toHaveLength(1);
+      expect(readFileSync(join(dir, aside[0] ?? "")).equals(damaged)).toBe(true);
+      const saved = JSON.parse((await enc.readEncrypted("missions.enc")).toString("utf8")) as {
+        missions: DurableMission[];
+      };
+      expect(saved.missions.map((m) => m.title)).toEqual(["CanaryNewMission"]);
+      // The orphaned output is sealed, not lost; nothing is left in plain text.
+      expect(
+        (await enc.readEncrypted("mission-artifact.m-orphan.output.txt.enc")).toString("utf8"),
+      ).toBe("CanaryOrphanOut");
+      expect(existsSync(join(dir, "mission-artifacts"))).toBe(false);
+      expect(existsSync(`${file}.1a2b3c4d.tmp`)).toBe(false);
+      expect(holding(dir, "Canary")).toEqual([]);
+    });
   });
 
   it("without a store each stays the plain file it was", async () => {

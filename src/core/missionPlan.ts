@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { chmod, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { describeCron, nextCronTime, parseCron } from "./cron.ts";
@@ -859,33 +860,45 @@ export class MissionBoard {
   }
 
   /**
-   * Step outputs an older version kept in plain files under `artifactsDir`: each one a
-   * mission still names is sealed, checked and deleted, and then the folder goes.
+   * Step outputs an older version kept in plain files, one folder per mission under
+   * `artifactsDir`: each file is sealed under its folder's name, read back and checked, and
+   * only then deleted, whether or not the board still names its mission (it may have been
+   * lost with an unreadable missions file, kept aside). A folder goes once it is empty; a
+   * file that cannot be read or sealed stays where it is.
    */
   private async sealPlainArtifacts(enc: EncryptedStore): Promise<void> {
     const root = resolve(this.artifactsDir());
-    for (const mission of this.missions) {
-      const baseDir = resolve(root, mission.id);
-      if (!baseDir.startsWith(`${root}${sep}`)) continue;
-      for (const step of mission.steps) {
-        for (const artifact of step.artifacts ?? []) {
-          const target = resolve(baseDir, artifact.file);
-          if (!target.startsWith(`${baseDir}${sep}`)) continue;
-          let text: string;
-          try {
-            text = await readFile(target, "utf8");
-          } catch {
-            continue;
-          }
-          const name = sealedArtifactName(mission.id, artifact.file);
-          await enc.writeEncrypted(name, text);
-          if ((await enc.readEncrypted(name)).toString("utf8") !== text) {
-            throw new Error(`Could not verify the sealed copy "${name}".`);
-          }
+    let folders: string[];
+    try {
+      folders = await readdir(root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const folder of folders) {
+      const baseDir = join(root, folder);
+      let entries: Dirent[];
+      try {
+        entries = await readdir(baseDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const target = join(baseDir, entry.name);
+        try {
+          const bytes = await readFile(target);
+          const name = sealedArtifactName(folder, entry.name);
+          await enc.writeEncrypted(name, bytes);
+          if (!(await enc.readEncrypted(name)).equals(bytes)) continue;
+          await rm(target, { force: true });
+        } catch (error) {
+          console.warn(`[missions] a step output could not be sealed; it is left as it is:`, error);
         }
       }
+      await rmdir(baseDir).catch(() => undefined);
     }
-    await rm(root, { recursive: true, force: true });
+    await rmdir(root).catch(() => undefined);
   }
 
   /** Deletes the sealed step outputs of a mission that is let go. */

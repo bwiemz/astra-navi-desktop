@@ -43,11 +43,34 @@ async function dropPlain(plainFile: string): Promise<void> {
   await rm(`${plainFile}.tmp`, { force: true });
 }
 
+/**
+ * Older versions also wrote `<file>.<8 hex>.tmp` and then renamed it into place: a crash
+ * between the two left a full plaintext copy behind, which nothing else would ever remove.
+ */
+async function dropStrayTemporaries(plainFile: string): Promise<void> {
+  const folder = dirname(plainFile);
+  const stem = `${basename(plainFile)}.`;
+  let names: string[];
+  try {
+    names = await readdir(folder);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name.startsWith(stem) && /^[0-9a-f]{8}\.tmp$/.test(name.slice(stem.length))) {
+      await rm(join(folder, name), { force: true });
+    }
+  }
+}
+
 /** One JSON document, sealed whole. */
 export class SealedDocument {
   readonly plainFile: string;
   readonly sealedName: string;
   private readonly enc: EncryptedStore | null;
+  /** The sealed copy was there but did not open: it is moved aside, never written over. */
+  private unopened = false;
+  private swept = false;
 
   constructor(plainFile: string, enc?: EncryptedStore | null) {
     this.plainFile = plainFile;
@@ -55,7 +78,10 @@ export class SealedDocument {
     this.enc = enc ?? null;
   }
 
-  /** The document's text, or null when there is none yet. */
+  /**
+   * The document's text, or null when there is none yet. Throws when the sealed copy is
+   * there but does not open; the next `write` then keeps it beside the new one (see there).
+   */
   async read(): Promise<string | null> {
     const enc = this.enc;
     if (!enc) {
@@ -66,12 +92,17 @@ export class SealedDocument {
         throw error;
       }
     }
+    await this.sweep();
     try {
       const text = (await enc.readEncrypted(this.sealedName)).toString("utf8");
+      this.unopened = false;
       await dropPlain(this.plainFile);
       return text;
     } catch (error) {
-      if (!isMissing(error)) throw error;
+      if (!isMissing(error)) {
+        this.unopened = true;
+        throw error;
+      }
     }
     let legacy: Buffer;
     try {
@@ -96,8 +127,27 @@ export class SealedDocument {
       await writePlainPrivate(this.plainFile, text);
       return;
     }
+    if (this.unopened) {
+      // A list that would not open was read as empty: what is written now would replace it.
+      // It is kept instead, under a name no reader or key rotation takes for one of hers.
+      const aside = `${this.sealedName}.unopened-${Date.now()}`;
+      try {
+        await rename(join(this.enc.dataDir, this.sealedName), join(this.enc.dataDir, aside));
+        console.warn(`[sealed] "${this.sealedName}" did not open; it is kept as "${aside}".`);
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+      this.unopened = false;
+    }
+    await this.sweep();
     await this.enc.writeEncrypted(this.sealedName, text);
     await dropPlain(this.plainFile);
+  }
+
+  private async sweep(): Promise<void> {
+    if (this.swept) return;
+    this.swept = true;
+    await dropStrayTemporaries(this.plainFile);
   }
 }
 
@@ -125,6 +175,7 @@ export class SealedLog {
   /** The number the next closed segment takes, once the folder has been looked at. */
   private nextSegment: number | null = null;
   private writing: Promise<void> = Promise.resolve();
+  private readOnly = false;
 
   constructor(plainFile: string, options: SealedLogOptions = {}) {
     this.plainFile = plainFile;
@@ -158,12 +209,22 @@ export class SealedLog {
   /**
    * From now on records are sealed with `enc`. A plaintext file left by an older version is
    * sealed as a closed segment and deleted. Resolves once that is done.
+   *
+   * With `readOnly`, nothing on disk is changed, now or later: the plaintext file is read
+   * where it is, and `append` and `clear` refuse. For a reader beside a running daemon (the
+   * export script), which must not number a segment the daemon may be numbering too.
    */
-  useEncryptedStore(enc: EncryptedStore): Promise<void> {
+  useEncryptedStore(enc: EncryptedStore, options: { readOnly?: boolean } = {}): Promise<void> {
     this.enc = enc;
     this.open = null;
     this.nextSegment = null;
+    this.readOnly = options.readOnly === true;
+    if (this.readOnly) return this.whenWritten();
     return this.queue(() => this.sealLegacy());
+  }
+
+  private refuseIfReadOnly(): void {
+    if (this.readOnly) throw new Error(`"${this.stem}" was opened to be read only.`);
   }
 
   private queue(work: () => Promise<void>): Promise<void> {
@@ -205,6 +266,7 @@ export class SealedLog {
   /** Adds lines (each ending in "\n") to the end. Resolves once they are written. */
   append(lines: string): Promise<void> {
     return this.queue(async () => {
+      this.refuseIfReadOnly();
       const enc = this.enc;
       if (!enc) {
         await mkdir(dirname(this.plainFile), { recursive: true });
@@ -243,6 +305,14 @@ export class SealedLog {
     const texts: string[] = [];
     const enc = this.enc;
     if (enc) {
+      // Read only, an older version's plaintext file has not been sealed: it is the oldest part.
+      if (this.readOnly) {
+        try {
+          texts.push((await readFileNoFollow(this.plainFile)).toString("utf8"));
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+        }
+      }
       for (const name of await this.segmentNames(enc)) {
         texts.push((await enc.readEncrypted(name)).toString("utf8"));
       }
@@ -270,6 +340,7 @@ export class SealedLog {
   /** Deletes every segment and the plaintext file, once anything being written has been. */
   clear(): Promise<void> {
     return this.queue(async () => {
+      this.refuseIfReadOnly();
       await rm(this.plainFile, { force: true });
       const enc = this.enc;
       if (enc) {
