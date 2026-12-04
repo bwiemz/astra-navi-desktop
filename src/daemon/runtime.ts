@@ -85,7 +85,7 @@ import {
 } from "../core/missionPlan.ts";
 import { judgeStep, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
-import { ModelRouter } from "../core/modelRouter.ts";
+import { ModelRouter, unusedBindingBaseUrlMessage } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
 import {
@@ -98,6 +98,7 @@ import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
   offMachineConsentKey,
+  providerSendsToBindingBaseUrl,
   type EffectiveInferenceLocality,
   type OpenAiServerPreset,
 } from "../core/openaiBackend.ts";
@@ -159,6 +160,7 @@ import {
 } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import {
+  adapterBaseUrl,
   AnthropicAdapter,
   GeminiAdapter,
   LocalLlamaAdapter,
@@ -528,6 +530,8 @@ export class AstraDaemon {
   private lastDreamingWindow: DreamingWindowState | null = null;
   private lastTurnEndedAtMs = 0;
   private readonly offMachineConsentedTargets = new Set<string>();
+  /** Saved binding addresses already reported as set aside, so each is warned about once. */
+  private readonly warnedUnusedBindingUrls = new Set<string>();
   private lastEffectiveConsentTarget = "";
   /** Where each hybrid.run brief now out at a model off this machine is going. */
   private readonly hybridCallsOut: EffectiveInferenceLocality[] = [];
@@ -1537,6 +1541,43 @@ export class AstraDaemon {
     });
   }
 
+  /**
+   * Binds a task as the config has it. A saved `baseUrl` the provider would not send to
+   * (Anthropic, Gemini, the built-in model) is set aside with a warning: such bindings
+   * were accepted before `model.bindTask` refused them, and a config that still has one
+   * must start, routed and described by the provider's own address.
+   */
+  private bindFromConfig(
+    router: ModelRouter,
+    taskId: string,
+    binding: Config["routing"]["bindings"][string],
+  ): void {
+    const savedUrl = binding.baseUrl?.trim();
+    const keepUrl = savedUrl !== undefined && providerSendsToBindingBaseUrl(binding.provider);
+    if (savedUrl && !keepUrl) {
+      const warned = `${taskId}\u0000${binding.provider}\u0000${savedUrl}`;
+      if (!this.warnedUnusedBindingUrls.has(warned)) {
+        this.warnedUnusedBindingUrls.add(warned);
+        let host = "an address";
+        try {
+          host = new URL(savedUrl).host || host;
+        } catch {
+          // Not a URL: named without it.
+        }
+        console.warn(
+          `[daemon] routing.bindings.${taskId}: ignoring its baseUrl (${host}). ${unusedBindingBaseUrlMessage(binding.provider)}`,
+        );
+      }
+    }
+    router.bindTask({
+      taskId,
+      provider: binding.provider,
+      modelId: binding.modelId,
+      ...(keepUrl && binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
+      ...(binding.preset ? { preset: binding.preset } : {}),
+    });
+  }
+
   syncRoutingAndOfflineFromConfig(): void {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
@@ -1551,13 +1592,7 @@ export class AstraDaemon {
         if (!Object.hasOwn(cfg.routing.bindings, taskId)) this.modelRouter.unbindTask(taskId);
       }
       for (const [taskId, binding] of Object.entries(cfg.routing.bindings)) {
-        this.modelRouter.bindTask({
-          taskId,
-          provider: binding.provider,
-          modelId: binding.modelId,
-          ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
-          ...(binding.preset ? { preset: binding.preset } : {}),
-        });
+        this.bindFromConfig(this.modelRouter, taskId, binding);
       }
       this.modelRouter.setCascadeConfig({
         enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
@@ -1595,10 +1630,15 @@ export class AstraDaemon {
    */
   private hybridCallLocality(call: HybridCloudCall): EffectiveInferenceLocality {
     const modelId = call.modelId ?? "";
-    const baseUrl = call.adapter.getModelSpec(modelId).baseUrl?.trim();
+    const baseUrl = adapterBaseUrl(call.adapter, modelId);
     return describeEffectiveInferenceLocality({
       inference: this.config.value.inference,
-      binding: { provider: call.adapter.id, modelId, ...(baseUrl ? { baseUrl } : {}) },
+      activeRoute: {
+        provider: call.adapter.id,
+        modelId,
+        locality: call.adapter.locality,
+        ...(baseUrl ? { baseUrl } : {}),
+      },
       providers: this.config.value.providers,
     });
   }
@@ -2337,13 +2377,7 @@ export class AstraDaemon {
 
     this.registerProvidersFromConfig(this.config.value);
     for (const [taskId, binding] of Object.entries(this.config.value.routing.bindings)) {
-      this.modelRouter.bindTask({
-        taskId,
-        provider: binding.provider,
-        modelId: binding.modelId,
-        ...(binding.baseUrl ? { baseUrl: binding.baseUrl } : {}),
-        ...(binding.preset ? { preset: binding.preset } : {}),
-      });
+      this.bindFromConfig(this.modelRouter, taskId, binding);
     }
 
     this.startShipServices(this.environment.workspace);

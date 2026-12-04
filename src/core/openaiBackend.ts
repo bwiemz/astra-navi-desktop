@@ -297,8 +297,23 @@ const DEFAULT_PROVIDER_URLS: Readonly<Record<"openai" | "anthropic" | "gemini" |
   mlx: "http://127.0.0.1:8080",
 };
 
+/**
+ * Whether a task binding's own `baseUrl` is where that provider sends. Only an
+ * OpenAI-compatible server and a local MLX server can be bound to an address of their own
+ * (the OpenAI key goes only to the address it was configured for). Anthropic and Gemini
+ * always send to `providers.<p>.baseUrl`, and the built-in model has no address, so the
+ * router refuses such a binding address and nothing may describe one as the destination.
+ */
+export function providerSendsToBindingBaseUrl(provider: string): boolean {
+  return provider === "openai" || provider === "mlx";
+}
+
 export interface EffectiveInferenceLocalityInput {
   inference: InferenceBackendConfig;
+  /**
+   * The route the router resolved: its adapter's provider, and `baseUrl`, the address that
+   * adapter sends to (not the binding's), so the description is of the real destination.
+   */
   activeRoute?: {
     provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
     modelId: string;
@@ -352,9 +367,15 @@ export function describeEffectiveInferenceLocality(
     return describeInferenceLocality(input.inference);
   }
   const provider = route.provider;
+  // A binding's own address is described only for a provider that sends there; any other
+  // goes to its configured address, as the router sends it.
+  const routeBaseUrl =
+    route === input.activeRoute || providerSendsToBindingBaseUrl(provider)
+      ? route.baseUrl?.trim()
+      : undefined;
   const modelLabel = route.modelId?.trim() || provider;
   if (provider === "mlx") {
-    const rawUrl = route.baseUrl?.trim() || DEFAULT_PROVIDER_URLS.mlx;
+    const rawUrl = routeBaseUrl || DEFAULT_PROVIDER_URLS.mlx;
     const checked = classifyInferenceEndpoint(rawUrl);
     const host = checked.ok ? checked.host : "127.0.0.1:8080";
     return {
@@ -375,7 +396,7 @@ export function describeEffectiveInferenceLocality(
       : provider === "anthropic"
         ? input.providers?.anthropic?.baseUrl
         : input.providers?.gemini?.baseUrl;
-  const effectiveUrl = route.baseUrl?.trim() || configuredUrl?.trim() || defaultUrl;
+  const effectiveUrl = routeBaseUrl || configuredUrl?.trim() || defaultUrl;
   const checked = classifyInferenceEndpoint(effectiveUrl);
   if (!checked.ok) {
     const fallbackLocality: InferenceScope =

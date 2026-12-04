@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore } from "../src/core/config.ts";
 import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import type { Notice, NoticeWatch } from "../src/core/notices.ts";
@@ -92,6 +93,8 @@ async function startCloudDaemon(
     brainOverrides?: AstraDaemonOptions["brainOverrides"];
     /** Starts on the data folder an earlier daemon in the test used, as the next launch. */
     dataDir?: string;
+    /** Keeps the task bindings saved in that folder instead of binding to OpenAI. */
+    keepSavedBindings?: boolean;
   } = {},
 ): Promise<CloudDaemon> {
   const cloud = await startRecordingCloud(options.responder);
@@ -120,13 +123,17 @@ async function startCloudDaemon(
         apiKey: OPENAI_KEY,
       },
     },
-    routing: {
-      ...store.value.routing,
-      bindings:
-        options.bindDefaultToOpenAi === false
-          ? {}
-          : { default: { provider: "openai", modelId: "gpt-4.1" } },
-    },
+    ...(options.keepSavedBindings
+      ? {}
+      : {
+          routing: {
+            ...store.value.routing,
+            bindings:
+              options.bindDefaultToOpenAi === false
+                ? {}
+                : { default: { provider: "openai" as const, modelId: "gpt-4.1" } },
+          },
+        }),
   });
   daemon.syncRoutingAndOfflineFromConfig();
 
@@ -1057,6 +1064,188 @@ describe("cloud routing leaks: a provider key only goes to the address it was co
     const sent = cloud.modelRequests();
     expect(sent.map((r) => r.host)).toEqual(["llm.elsewhere.example"]);
     expect(sent[0]?.headers.authorization).toBeUndefined();
+  });
+});
+
+describe("cloud routing leaks: the host shown for consent is the host the request goes to", () => {
+  const PROXY = "https://model-proxy.example.net";
+  const models = { anthropic: "claude-sonnet-4-5", gemini: "gemini-2.5-pro" } as const;
+  /**
+   * Where each provider's key was configured: not its usual address, so an address that is
+   * right only by default cannot pass.
+   */
+  const GATEWAYS = {
+    anthropic: "anthropic.gateway.example",
+    gemini: "gemini.gateway.example",
+  } as const;
+  /** Providers that always send to the address their key was configured for. */
+  const OWN_ADDRESS_PROVIDERS = ["anthropic", "gemini"] as const;
+  /** Providers a binding cannot give an address of their own, with a model to bind. */
+  const NO_BINDING_ADDRESS = [
+    ["anthropic", models.anthropic],
+    ["gemini", models.gemini],
+    ["local-llama", "auto"],
+  ] as const;
+
+  const anthropicAndGeminiReplies: CloudResponder = (req) => {
+    if (/\/messages$/.test(req.path)) {
+      return jsonReply({
+        content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+        usage: { input_tokens: 9, output_tokens: 3 },
+      });
+    }
+    if (/:(?:generateContent|streamGenerateContent)$/.test(req.path)) {
+      return jsonReply({
+        candidates: [{ content: { parts: [{ text: "[[neutral]] Gemini reply." }] } }],
+        usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 3 },
+      });
+    }
+    return null;
+  };
+
+  /** A data folder whose saved settings enable Anthropic and Gemini at `GATEWAYS`. */
+  async function savedSettings(
+    bindings: ConfigStore["value"]["routing"]["bindings"],
+  ): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-cloud-leaks-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const store = new ConfigStore(join(dir, "config.json"));
+    await store.load();
+    await store.update({
+      providers: {
+        ...store.value.providers,
+        anthropic: {
+          enabled: true,
+          baseUrl: `https://${GATEWAYS.anthropic}`,
+          model: models.anthropic,
+          apiKey: "sk-ant-test-0123456789",
+        },
+        gemini: {
+          enabled: true,
+          baseUrl: `https://${GATEWAYS.gemini}`,
+          model: models.gemini,
+          apiKey: "gm-test-0123456789",
+        },
+      },
+      routing: { ...store.value.routing, bindings },
+    });
+    return dir;
+  }
+
+  /** Bound to OpenAI, with Anthropic and Gemini enabled at `GATEWAYS`. */
+  async function withAnthropicAndGemini(): Promise<CloudDaemon> {
+    const dir = await savedSettings({});
+    return startCloudDaemon({ dataDir: dir, responder: anthropicAndGeminiReplies });
+  }
+
+  interface ShownTarget {
+    provider: string;
+    scope: string;
+    host: string | null;
+  }
+
+  async function shownTarget(rpc: CloudDaemon["rpc"], taskId: string): Promise<ShownTarget> {
+    const state = (await rpc("routing.getSessionConsent", { taskId })) as {
+      activeTarget: ShownTarget;
+    };
+    return state.activeTarget;
+  }
+
+  it.each(OWN_ADDRESS_PROVIDERS)(
+    "sends %s turns to the host their consent named, though a saved binding names another",
+    async (provider) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      cleanups.push(() => {
+        warn.mockRestore();
+        return Promise.resolve();
+      });
+      // Saved before such bindings were refused: an address the provider does not send to.
+      const dir = await savedSettings({
+        default: { provider, modelId: models[provider], baseUrl: PROXY },
+      });
+      const { daemon, cloud, rpc } = await startCloudDaemon({
+        dataDir: dir,
+        responder: anthropicAndGeminiReplies,
+        keepSavedBindings: true,
+      });
+      daemon.syncRoutingAndOfflineFromConfig();
+
+      const shown = await shownTarget(rpc, "default");
+      expect(shown).toMatchObject({ provider, host: GATEWAYS[provider] });
+      expect(daemon.getEffectiveInferenceLocality().host).toBe(GATEWAYS[provider]);
+      await rpc("chat.send", {
+        taskId: "default",
+        text: "Plan the gym trip for me.",
+        cloudConsent: true,
+        cloudConsentTarget: offMachineConsentKey(shown),
+      });
+      const hybrid = (await rpc("hybrid.run", {
+        taskId: "default",
+        query: "Compare two public sorting algorithms.",
+        cloudConsent: true,
+        cloudConsentTarget: offMachineConsentKey(shown),
+      })) as { usedCloud: boolean };
+
+      expect(hybrid.usedCloud).toBe(true);
+      for (const marker of ["Plan the gym trip", "Compare two public sorting"]) {
+        const sent = cloud.modelRequests().filter((r) => r.body.includes(marker));
+        expect(sent.length, marker).toBeGreaterThan(0);
+        expect(new Set(sent.map((r) => r.host)), marker).toEqual(new Set([shown.host]));
+      }
+      expect(cloud.requests().filter((r) => r.host === "model-proxy.example.net")).toEqual([]);
+      // The saved address is set aside out loud, once, not silently and not at every sync.
+      const warnings = warn.mock.calls.filter((call) =>
+        String(call[0]).includes("model-proxy.example.net"),
+      );
+      expect(warnings).toHaveLength(1);
+    },
+  );
+
+  it.each(NO_BINDING_ADDRESS)(
+    "refuses a model.bindTask baseUrl for %s, which would not send there",
+    async (provider, modelId) => {
+      const { daemon, cloud, rpc } = await withAnthropicAndGemini();
+      const before = await shownTarget(rpc, "default");
+
+      await expect(
+        rpc("model.bindTask", { taskId: "default", provider, modelId, baseUrl: PROXY }),
+      ).rejects.toThrow(/baseUrl/);
+
+      expect(daemon.getConfigStore().value.routing.bindings["default"]).toEqual({
+        provider: "openai",
+        modelId: "gpt-4.1",
+      });
+      expect(daemon.getModelRouter()?.getBinding("default")).toMatchObject({
+        provider: "openai",
+        modelId: "gpt-4.1",
+      });
+      expect(await shownTarget(rpc, "default")).toEqual(before);
+      expect(cloud.requests()).toEqual([]);
+    },
+  );
+
+  it("still binds OpenAI to its own address, shown and sent there without the key (control)", async () => {
+    const { cloud, rpc } = await withAnthropicAndGemini();
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "openai",
+      modelId: "other-model",
+      baseUrl: "https://llm.elsewhere.example/v1",
+    });
+
+    const shown = await shownTarget(rpc, "default");
+    await rpc("chat.send", {
+      taskId: "default",
+      text: "Plan the gym trip for me.",
+      cloudConsent: true,
+      cloudConsentTarget: offMachineConsentKey(shown),
+    });
+
+    expect(shown).toMatchObject({ provider: "openai", host: "llm.elsewhere.example" });
+    const sent = cloud.modelRequests().filter((r) => r.body.includes("Plan the gym trip"));
+    expect(sent.length).toBeGreaterThan(0);
+    expect(new Set(sent.map((r) => r.host))).toEqual(new Set(["llm.elsewhere.example"]));
+    expect(sent.map((r) => r.headers.authorization ?? null)).toEqual(sent.map(() => null));
   });
 });
 
