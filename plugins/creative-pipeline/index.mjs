@@ -1,5 +1,5 @@
-import { realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
+import { isAbsolute, join, parse, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // plugins/creative-pipeline/index.ts
 const SENSITIVE_PATTERNS = [
@@ -97,30 +97,104 @@ function decodeFileUriInput(raw) {
 	else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
 	return decoded;
 }
-function canonicalSync(path) {
-	const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-	if (!isAbsolute(clean)) return clean;
-	let current = clean;
-	for (let pass = 0; pass < 64; pass += 1) {
-		let probe = current;
-		const tail = [];
-		let next;
-		for (;;) try {
-			next = join(realpathSync.native(probe), ...tail);
-			break;
-		} catch {
-			const parent = dirname(probe);
-			if (parent === probe) {
-				next = resolve(current);
+function resolveCanonicalSync(inputPath) {
+	const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+	if (!isAbsolute(clean)) return {
+		path: clean,
+		loop: false
+	};
+	let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+	let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+	const buildPath = (segs) => segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+	const queue = clean.slice(currentRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+	let dotDotCount = 0;
+	for (const s of queue) if (s === "..") dotDotCount += 1;
+	const resolvedSegs = [];
+	let missingDepth = 0;
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift();
+		if (seg === void 0 || seg === ".") continue;
+		if (seg === "..") {
+			dotDotCount -= 1;
+			if (missingDepth > 0) missingDepth -= 1;
+			if (resolvedSegs.length > 0) resolvedSegs.pop();
+			continue;
+		}
+		if (missingDepth > 0) {
+			if (dotDotCount === 0) {
+				resolvedSegs.push(seg, ...queue);
 				break;
 			}
-			tail.unshift(basename(probe));
-			probe = parent;
+			resolvedSegs.push(seg);
+			missingDepth += 1;
+			continue;
 		}
-		if (next === current) return next;
-		current = next;
+		resolvedSegs.push(seg);
+		const candidate = buildPath(resolvedSegs);
+		let st;
+		try {
+			st = lstatSync(candidate);
+		} catch (err) {
+			const code = err?.code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				missingDepth = 1;
+				if (dotDotCount === 0 && queue.length > 0) {
+					resolvedSegs.push(...queue);
+					break;
+				}
+			}
+			continue;
+		}
+		if (st.isSymbolicLink()) {
+			hops += 1;
+			if (hops > 64) return {
+				path: candidate,
+				loop: true
+			};
+			let rawTarget;
+			try {
+				rawTarget = readlinkSync(candidate);
+			} catch {
+				return {
+					path: candidate,
+					loop: true
+				};
+			}
+			let targetNorm = rawTarget.replace(/\\/g, "/");
+			if (/^\/\/\?\/UNC\//i.test(targetNorm)) targetNorm = `//${targetNorm.slice(8)}`;
+			else if (/^\/\/[?.]\//.test(targetNorm)) targetNorm = targetNorm.slice(4);
+			const targetRoot = parse(targetNorm).root;
+			if (targetRoot) {
+				currentRoot = targetRoot.replace(/\\/g, "/");
+				currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.slice(targetRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else if (targetNorm.startsWith("/")) {
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else {
+				resolvedSegs.pop();
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			}
+		}
 	}
-	return current;
+	return {
+		path: buildPath(resolvedSegs),
+		loop: false
+	};
+}
+function canonicalSync(path) {
+	return resolveCanonicalSync(path).path;
 }
 function normalizeComparePath(path) {
 	const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
@@ -184,15 +258,23 @@ function createCreativePipelinePlugin(deps) {
 			reason: `Refused sensitive output path "${clean}".`
 		};
 		const baseRoot = deps.approvedRenderRoots[0] ? resolve(deps.approvedRenderRoots[0]) : process.cwd();
-		const abs = isAbsolute(clean) ? resolve(clean) : resolve(baseRoot, clean);
-		const realAbs = canonicalSync(abs);
+		const decodedClean = decodeFileUriInput(clean);
+		const abs = isAbsolute(decodedClean) ? resolve(decodedClean) : resolve(baseRoot, decodedClean);
+		const realRes = resolveCanonicalSync(isAbsolute(decodedClean) ? decodedClean : join(baseRoot, decodedClean));
+		if (realRes.loop) return {
+			ok: false,
+			reason: `Refused unresolvable symlink output path "${clean}".`
+		};
+		const realAbs = realRes.path;
 		if (isSensitivePath(abs) || isSensitivePath(realAbs)) return {
 			ok: false,
 			reason: `Refused sensitive output path "${clean}".`
 		};
 		if (!deps.approvedRenderRoots.some((root) => {
 			const resolvedRoot = resolve(root);
-			const realRoot = canonicalSync(resolvedRoot);
+			const realRootRes = resolveCanonicalSync(resolvedRoot);
+			if (realRootRes.loop) return false;
+			const realRoot = realRootRes.path;
 			if (isSensitivePath(resolvedRoot) || isSensitivePath(realRoot)) return false;
 			return isInside(abs, resolvedRoot) && isInside(realAbs, realRoot);
 		})) return {

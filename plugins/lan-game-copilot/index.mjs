@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // plugins/lan-game-copilot/index.ts
 const SENSITIVE_PATTERNS = [
@@ -100,30 +100,104 @@ function decodeFileUriInput(raw) {
 	else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
 	return decoded;
 }
-function canonicalSync(path) {
-	const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-	if (!isAbsolute(clean)) return clean;
-	let current = clean;
-	for (let pass = 0; pass < 64; pass += 1) {
-		let probe = current;
-		const tail = [];
-		let next;
-		for (;;) try {
-			next = join(realpathSync.native(probe), ...tail);
-			break;
-		} catch {
-			const parent = dirname(probe);
-			if (parent === probe) {
-				next = resolve(current);
+function resolveCanonicalSync(inputPath) {
+	const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+	if (!isAbsolute(clean)) return {
+		path: clean,
+		loop: false
+	};
+	let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+	let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+	const buildPath = (segs) => segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+	const queue = clean.slice(currentRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+	let dotDotCount = 0;
+	for (const s of queue) if (s === "..") dotDotCount += 1;
+	const resolvedSegs = [];
+	let missingDepth = 0;
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift();
+		if (seg === void 0 || seg === ".") continue;
+		if (seg === "..") {
+			dotDotCount -= 1;
+			if (missingDepth > 0) missingDepth -= 1;
+			if (resolvedSegs.length > 0) resolvedSegs.pop();
+			continue;
+		}
+		if (missingDepth > 0) {
+			if (dotDotCount === 0) {
+				resolvedSegs.push(seg, ...queue);
 				break;
 			}
-			tail.unshift(basename(probe));
-			probe = parent;
+			resolvedSegs.push(seg);
+			missingDepth += 1;
+			continue;
 		}
-		if (next === current) return next;
-		current = next;
+		resolvedSegs.push(seg);
+		const candidate = buildPath(resolvedSegs);
+		let st;
+		try {
+			st = lstatSync(candidate);
+		} catch (err) {
+			const code = err?.code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				missingDepth = 1;
+				if (dotDotCount === 0 && queue.length > 0) {
+					resolvedSegs.push(...queue);
+					break;
+				}
+			}
+			continue;
+		}
+		if (st.isSymbolicLink()) {
+			hops += 1;
+			if (hops > 64) return {
+				path: candidate,
+				loop: true
+			};
+			let rawTarget;
+			try {
+				rawTarget = readlinkSync(candidate);
+			} catch {
+				return {
+					path: candidate,
+					loop: true
+				};
+			}
+			let targetNorm = rawTarget.replace(/\\/g, "/");
+			if (/^\/\/\?\/UNC\//i.test(targetNorm)) targetNorm = `//${targetNorm.slice(8)}`;
+			else if (/^\/\/[?.]\//.test(targetNorm)) targetNorm = targetNorm.slice(4);
+			const targetRoot = parse(targetNorm).root;
+			if (targetRoot) {
+				currentRoot = targetRoot.replace(/\\/g, "/");
+				currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.slice(targetRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else if (targetNorm.startsWith("/")) {
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else {
+				resolvedSegs.pop();
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			}
+		}
 	}
-	return current;
+	return {
+		path: buildPath(resolvedSegs),
+		loop: false
+	};
+}
+function canonicalSync(path) {
+	return resolveCanonicalSync(path).path;
 }
 function normalizeComparePath(path) {
 	const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
@@ -404,12 +478,18 @@ async function validateReadOnlyTelemetryPath(filePath, approvedDirs, options = {
 	if (isForbiddenProcessMemoryPath(candidate)) throw new Error(`Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${candidate}".`);
 	if (isPrivatePath(candidate, policyCtx)) throw new Error(`Refused sensitive telemetry file path "${candidate}".`);
 	if (options.exclusionPolicy?.isExcluded({ path: candidate })) throw new Error(`Refused telemetry file "${candidate}" excluded by ExclusionPolicy.`);
-	const realCandidate = options.skipRealpath ? candidate : existsSync(candidate) ? await realpath(candidate).catch(() => candidate) : canonicalSync(candidate);
+	let realCandidate = candidate;
+	if (!options.skipRealpath) {
+		const rawRes = resolveCanonicalSync(isAbsolute(trimmed) ? trimmed : join(process.cwd(), trimmed));
+		const resolvedRes = resolveCanonicalSync(candidate);
+		if (rawRes.loop || resolvedRes.loop) throw new Error(`Refused telemetry symlink loop "${trimmed}".`);
+		realCandidate = existsSync(candidate) && rawRes.path === resolvedRes.path ? await realpath(candidate).catch(() => rawRes.path) : rawRes.path;
+	}
 	if (isForbiddenProcessMemoryPath(realCandidate)) throw new Error(`Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${realCandidate}".`);
 	let matchedRealPath = null;
 	for (const dir of approvedDirs) {
 		const resolvedDir = resolve(dir);
-		const realDir = options.skipRealpath ? resolvedDir : await realpath(resolvedDir).catch(() => resolvedDir);
+		const realDir = options.skipRealpath ? resolvedDir : await realpath(resolvedDir).catch(() => resolveCanonicalSync(resolvedDir).path);
 		if (isPrivatePath(resolvedDir, policyCtx) || isPrivatePath(realDir, policyCtx)) continue;
 		const rel = relative(realDir, realCandidate);
 		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {

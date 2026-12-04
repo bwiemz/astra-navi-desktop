@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep } from "node:path";
+import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   CANONICAL_BANKING_DOMAINS,
@@ -331,62 +332,121 @@ function canonicalSync(rawPath: string, home: string, workspace: string): {
 } {
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
-  if (existsSync(abs)) {
+  const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
+  if (existsSync(rawAbs)) {
     try {
-      return { logical: abs, real: realpathSync.native(abs) };
+      return { logical: abs, real: realpathSync.native(rawAbs) };
     } catch {
-      // Fall through to ancestor walk if abs disappeared or raised EACCES/ELOOP.
+      // Fall through to top-down walk if rawAbs disappeared or raised EACCES/ELOOP.
     }
   }
-  const root = parse(abs).root;
-  const rel = abs.slice(root.length);
-  const segments = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
-  if (segments.length <= 8) {
-    let current = abs;
-    const tail: string[] = [];
-    for (;;) {
-      if (existsSync(current)) {
-        try {
-          const real = join(realpathSync.native(current), ...tail);
-          return { logical: abs, real };
-        } catch {
-          // Walk up if current failed realpathSync despite existsSync.
+  const clean = rawAbs.replace(/\\/g, "/");
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string => {
+    const joined = segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+    return sep === "\\" ? joined.replace(/\//g, "\\") : joined;
+  };
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
         }
       }
-      const parent = dirname(current);
-      if (parent === current) return { logical: abs, real: abs };
-      tail.unshift(basename(current));
-      current = parent;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { logical: abs, real: candidate };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { logical: abs, real: candidate };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
     }
   }
-  let lo = 1;
-  let hi = segments.length - 1;
-  let bestCount = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const prefix = join(root, ...segments.slice(0, mid));
-    if (existsSync(prefix)) {
-      bestCount = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  while (bestCount > 0) {
-    const bestPrefix = join(root, ...segments.slice(0, bestCount));
-    try {
-      const realBase = realpathSync.native(bestPrefix);
-      return { logical: abs, real: join(realBase, ...segments.slice(bestCount)) };
-    } catch {
-      bestCount -= 1;
-    }
-  }
-  try {
-    const realRoot = realpathSync.native(root);
-    return { logical: abs, real: join(realRoot, ...segments) };
-  } catch {
-    return { logical: abs, real: abs };
-  }
+
+  return { logical: abs, real: buildPath(resolvedSegs) };
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {

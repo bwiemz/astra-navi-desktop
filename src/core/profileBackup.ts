@@ -596,10 +596,10 @@ async function preflightRestoreTargetDir(
 
   for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
     const existing = resolve(realTargetDir, name);
+    await assertNotSymlinkIfExists(existing, "existing state file");
     if (!isInside(existing, realTargetDir)) {
       throw new Error(`Unsafe restore path "${name}".`);
     }
-    await assertNotSymlinkIfExists(existing, "existing state file");
     if (isLockedRecovery && isRecoveryEnvelopeTarget(name)) {
       try {
         const st = await lstat(existing);
@@ -861,10 +861,10 @@ export async function importProfileBackup(
 
     for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
       const existing = resolve(realTargetDir, name);
+      await assertNotSymlinkIfExists(existing, "existing state file");
       if (!isInside(existing, realTargetDir)) {
         throw new Error(`Unsafe restore path "${name}".`);
       }
-      await assertNotSymlinkIfExists(existing, "existing state file");
       try {
         const bytes = await readRegularFileBounded(
           existing,

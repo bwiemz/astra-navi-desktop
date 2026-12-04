@@ -1598,26 +1598,34 @@ export class McpServer {
             : DEFAULT_SEARCH_LIMIT;
 
         const seenIds = new Set<string>();
+        const rejectedIds = new Set<string>();
         const matches: Record<string, unknown>[] = [];
         if (this.memory && query) {
           for (const hit of this.memory.search(query, limit * 2)) {
-            if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity) || seenIds.has(hit.id)) {
+            if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+            if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity)) {
+              rejectedIds.add(hit.id);
               continue;
             }
             seenIds.add(hit.id);
             matches.push(this.sanitizeMemoryRecord(hit));
           }
           const lowerQ = query.toLowerCase();
-          for (const candidate of this.listFilteredMemories(ctx, grantCheck.pathGlobs, identity)) {
+          for (const candidate of this.memory.all()) {
             if (matches.length >= limit) break;
-            if (seenIds.has(candidate.id)) continue;
+            if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) continue;
             if (
-              candidate.text.toLowerCase().includes(lowerQ) ||
-              candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+              !candidate.text.toLowerCase().includes(lowerQ) &&
+              !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
             ) {
-              seenIds.add(candidate.id);
-              matches.push(this.sanitizeMemoryRecord(candidate));
+              continue;
             }
+            if (!this.isMemoryAllowed(candidate, ctx, grantCheck.pathGlobs, identity)) {
+              rejectedIds.add(candidate.id);
+              continue;
+            }
+            seenIds.add(candidate.id);
+            matches.push(this.sanitizeMemoryRecord(candidate));
           }
         }
 

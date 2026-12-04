@@ -7,9 +7,9 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { extname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { inflateRawSync, inflateSync } from "node:zlib";
@@ -149,32 +149,117 @@ function decodeFileUriInput(raw: string): string {
   return decoded;
 }
 
-function canonicalSync(path: string): string {
-  const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-  if (!isAbsolute(clean)) return clean;
-  let current = clean;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        next = join(realpathSync.native(probe), ...tail);
+function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return { path: clean, loop: false };
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { path: candidate, loop: true };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { path: candidate, loop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) return next;
-    current = next;
   }
-  return current;
+
+  return { path: buildPath(resolvedSegs), loop: false };
+}
+
+function canonicalSync(path: string): string {
+  return resolveCanonicalSync(path).path;
 }
 
 function normalizeComparePath(path: string): string {
@@ -691,7 +776,7 @@ export class VaultRagIndex {
       throw new Error("VaultRagIndex requires at least one approved root directory.");
     }
     this.approvedRoots = options.approvedRoots.map((r) => resolve(r));
-    this.realRoots = this.approvedRoots.map((r) => (existsSync(r) ? realpathSync(r) : r));
+    this.realRoots = this.approvedRoots.map((r) => (existsSync(r) ? realpathSync(r) : canonicalSync(r)));
     const defaultRoot = this.approvedRoots[0];
     if (!defaultRoot) {
       throw new Error("VaultRagIndex requires at least one approved root directory.");
@@ -707,7 +792,8 @@ export class VaultRagIndex {
   }
 
   isAllowedPath(candidatePath: string): { ok: true; realPath: string; root: string } | { ok: false; reason: string } {
-    const resolved = resolve(candidatePath);
+    const cleanInput = decodeFileUriInput(candidatePath);
+    const resolved = resolve(cleanInput);
     const normalized = resolved.replace(/\\/g, "/");
     if (FORBIDDEN_PATH_SEGMENT_RE.test(normalized) || FORBIDDEN_SECRET_EXT_RE.test(normalized)) {
       return { ok: false, reason: `Refused sensitive file/directory path "${candidatePath}".` };
@@ -721,6 +807,25 @@ export class VaultRagIndex {
     const inLogicalRootIdx = this.approvedRoots.findIndex((r) => isInside(resolved, r));
     if (inLogicalRootIdx === -1) {
       return { ok: false, reason: `Path "${candidatePath}" is outside approved vault roots.` };
+    }
+    const rawAbs = isAbsolute(cleanInput) ? cleanInput : resolve(candidatePath);
+    const canonRes = resolveCanonicalSync(rawAbs);
+    if (canonRes.loop) {
+      return { ok: false, reason: `Cannot resolve symlink loop for "${candidatePath}".` };
+    }
+    const canonTarget = canonRes.path;
+    const canonNorm = canonTarget.replace(/\\/g, "/");
+    if (FORBIDDEN_PATH_SEGMENT_RE.test(canonNorm) || FORBIDDEN_SECRET_EXT_RE.test(canonNorm)) {
+      return { ok: false, reason: `Symlink target "${canonTarget}" resolves into sensitive location.` };
+    }
+    if (isPrivatePath(canonTarget, this.policyContext)) {
+      return { ok: false, reason: `Symlink target "${canonTarget}" is private.` };
+    }
+    if (this.exclusionPolicy?.isExcluded({ path: canonTarget })) {
+      return { ok: false, reason: `Symlink target "${canonTarget}" is excluded by ExclusionPolicy.` };
+    }
+    if (!this.realRoots.some((rr) => isInside(canonTarget, rr))) {
+      return { ok: false, reason: `Symlink target "${canonTarget}" escapes approved vault roots.` };
     }
     if (!existsSync(resolved)) {
       return { ok: false, reason: `Path "${candidatePath}" does not exist.` };

@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync } from "node:fs";
 import { realpath, readFile, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
@@ -123,32 +123,117 @@ function decodeFileUriInput(raw: string): string {
   return decoded;
 }
 
-function canonicalSync(path: string): string {
-  const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-  if (!isAbsolute(clean)) return clean;
-  let current = clean;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        next = join(realpathSync.native(probe), ...tail);
+function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return { path: clean, loop: false };
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { path: candidate, loop: true };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { path: candidate, loop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) return next;
-    current = next;
   }
-  return current;
+
+  return { path: buildPath(resolvedSegs), loop: false };
+}
+
+function canonicalSync(path: string): string {
+  return resolveCanonicalSync(path).path;
 }
 
 function normalizeComparePath(path: string): string {
@@ -641,11 +726,19 @@ export async function validateReadOnlyTelemetryPath(
     throw new Error(`Refused telemetry file "${candidate}" excluded by ExclusionPolicy.`);
   }
 
-  const realCandidate = options.skipRealpath
-    ? candidate
-    : existsSync(candidate)
-      ? await realpath(candidate).catch(() => candidate)
-      : canonicalSync(candidate);
+  let realCandidate = candidate;
+  if (!options.skipRealpath) {
+    const rawCandidate = isAbsolute(trimmed) ? trimmed : join(process.cwd(), trimmed);
+    const rawRes = resolveCanonicalSync(rawCandidate);
+    const resolvedRes = resolveCanonicalSync(candidate);
+    if (rawRes.loop || resolvedRes.loop) {
+      throw new Error(`Refused telemetry symlink loop "${trimmed}".`);
+    }
+    realCandidate =
+      existsSync(candidate) && rawRes.path === resolvedRes.path
+        ? await realpath(candidate).catch(() => rawRes.path)
+        : rawRes.path;
+  }
   if (isForbiddenProcessMemoryPath(realCandidate)) {
     throw new Error(
       `Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${realCandidate}".`,
@@ -657,7 +750,7 @@ export async function validateReadOnlyTelemetryPath(
     const resolvedDir = resolve(dir);
     const realDir = options.skipRealpath
       ? resolvedDir
-      : await realpath(resolvedDir).catch(() => resolvedDir);
+      : await realpath(resolvedDir).catch(() => resolveCanonicalSync(resolvedDir).path);
     if (isPrivatePath(resolvedDir, policyCtx) || isPrivatePath(realDir, policyCtx)) {
       continue;
     }

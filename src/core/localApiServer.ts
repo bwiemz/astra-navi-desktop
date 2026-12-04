@@ -850,26 +850,36 @@ export class LocalApiServer {
           : 10;
 
       const seenIds = new Set<string>();
+      const rejectedIds = new Set<string>();
       const results: Record<string, unknown>[] = [];
       if (this.memory) {
         for (const hit of this.memory.search(query, limit * 2)) {
-          if (!this.isMemoryAllowed(hit, ctx, identity) || seenIds.has(hit.id)) continue;
+          if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+          if (!this.isMemoryAllowed(hit, ctx, identity)) {
+            rejectedIds.add(hit.id);
+            continue;
+          }
           seenIds.add(hit.id);
           results.push(this.sanitizeMemory(hit));
         }
         const lowerQ = query.trim().toLowerCase();
         for (const candidate of this.memory.all()) {
           if (results.length >= limit) break;
-          if (!this.isMemoryAllowed(candidate, ctx, identity) || seenIds.has(candidate.id)) {
+          if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) {
             continue;
           }
           if (
-            candidate.text.toLowerCase().includes(lowerQ) ||
-            candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+            !candidate.text.toLowerCase().includes(lowerQ) &&
+            !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
           ) {
-            seenIds.add(candidate.id);
-            results.push(this.sanitizeMemory(candidate));
+            continue;
           }
+          if (!this.isMemoryAllowed(candidate, ctx, identity)) {
+            rejectedIds.add(candidate.id);
+            continue;
+          }
+          seenIds.add(candidate.id);
+          results.push(this.sanitizeMemory(candidate));
         }
       }
 

@@ -15,7 +15,7 @@ import { isInside } from "./riskRules.ts";
  * The corresponding private signing key is never stored in the repository.
  */
 export const BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAMrt9gisYtDf4DXq6PriurU1PxdMQxsD/+1iC/JCLX6M=
+MCowBQYDK2VwAyEAflaV3FEM8r4VCS6IEH+KYVpvYFddqrIMpki/fu9qIfc=
 -----END PUBLIC KEY-----
 `;
 
