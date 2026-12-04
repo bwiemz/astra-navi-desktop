@@ -608,6 +608,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       mcpServers: buildMcpServerViews(config.value.mcp.servers, deps.mcpHub?.() ?? null),
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
       recallModelDownloadAllowed: config.value.helperModels.recall,
+      recallModelFailure: deps.recall?.()?.embedder?.lastFailure?.() ?? null,
       wakeAliasWarnings: wakeAliasWarnings(
         config.value.voice.otherNames,
         config.value.character.displayName,

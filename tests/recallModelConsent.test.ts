@@ -121,6 +121,16 @@ describe("the recall model is downloaded only with the user's yes", () => {
       timeout: 10_000,
     });
     expect(fromHub(fetched)[0]).toContain("Xenova/multilingual-e5-small");
+
+    // The download failing is said where status is shown, not left looking like "not yet".
+    await vi.waitFor(
+      async () => {
+        const failed = (await rpc(daemon, "model.recall.status")) as RecallModelStatus;
+        expect(failed).toMatchObject({ state: "unavailable", matching: "words" });
+        expect(failed.detail).toMatch(/could not be loaded \(.*test: no network.*\)/);
+      },
+      { timeout: 10_000 },
+    );
   }, 60_000);
 
   it("the yes is kept across a restart, and a copy already on disk is read without fetching", async () => {

@@ -18,6 +18,8 @@ export interface Embedder {
   embed(texts: readonly string[], kind: "query" | "passage"): Promise<Float32Array[]>;
   /** Optional readiness status surfaced in Settings for semantic MCP routing. */
   status?(): EmbedderStatus;
+  /** Why the model last failed to load (a download that failed, a file that did not match). */
+  lastFailure?(): string | null;
 }
 
 export const DistilledEmbedderAdapterSchema = z.object({
@@ -115,6 +117,7 @@ export class LocalEmbedder implements Embedder {
   private extractor: Promise<Extractor> | null = null;
   private adapter: DistilledEmbedderAdapter | null = null;
   private loadState: EmbedderStatus = "unavailable";
+  private failure: string | null = null;
 
   constructor(cacheDir: string, options: LocalEmbedderOptions = {}) {
     this.cacheDir = cacheDir;
@@ -125,6 +128,10 @@ export class LocalEmbedder implements Embedder {
     if (this.loadState === "ready" || this.loadState === "downloading") return this.loadState;
     if (!this.mayDownload() && !this.isOnDisk()) return "not-downloaded";
     return this.loadState;
+  }
+
+  lastFailure(): string | null {
+    return this.failure;
   }
 
   /** Whether every file the model needs is already in the cache folder on this computer. */
@@ -223,13 +230,15 @@ export class LocalEmbedder implements Embedder {
       this.extractor = loading;
       loading.then(
         () => {
-          if (this.extractor === loading) this.loadState = "ready";
+          if (this.extractor !== loading) return;
+          this.loadState = "ready";
+          this.failure = null;
         },
-        () => {
-          if (this.extractor === loading) {
-            this.extractor = null;
-            this.loadState = "unavailable";
-          }
+        (error: unknown) => {
+          if (this.extractor !== loading) return;
+          this.extractor = null;
+          this.loadState = "unavailable";
+          this.failure = error instanceof Error ? error.message : String(error);
         },
       );
     }

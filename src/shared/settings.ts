@@ -149,6 +149,8 @@ export interface SettingsView {
   semanticRoutingStatus?: "ready" | "downloading" | "unavailable" | "not-downloaded";
   /** Whether the user allowed fetching the recall model (multilingual-e5-small). */
   recallModelDownloadAllowed?: boolean;
+  /** Why the recall model last failed to load or download, when it did. */
+  recallModelFailure?: string | null;
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */

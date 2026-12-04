@@ -346,6 +346,7 @@ export function showRecallModelStatus(view: SettingsView): void {
   const statusEl = element("recall-model-status");
   const button = element<HTMLButtonElement>("recall-model-download");
   const state = view.semanticRoutingStatus ?? "unavailable";
+  const failure = state === "unavailable" ? (view.recallModelFailure ?? null) : null;
   statusEl.textContent =
     state === "ready"
       ? "Ready · notes are found by meaning (multilingual-e5-small, on this computer)."
@@ -356,7 +357,10 @@ export function showRecallModelStatus(view: SettingsView): void {
           : view.recallModelDownloadAllowed === true
             ? "Not loaded yet · it loads (or downloads) the next time she looks something up."
             : "On this computer · it loads the next time she looks something up.";
-  button.hidden = state !== "not-downloaded";
+  if (failure !== null) {
+    statusEl.textContent = `Could not load it (${failure}) · notes are found by their words. Try again below.`;
+  }
+  button.hidden = state !== "not-downloaded" && failure === null;
 }
 
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {

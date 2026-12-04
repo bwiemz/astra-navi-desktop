@@ -3525,7 +3525,7 @@ export class AstraDaemon {
     const local = embedder instanceof LocalEmbedder ? embedder : null;
     const state: EmbedderStatus = embedder?.status?.() ?? "unavailable";
     const downloadAllowed = this.config.value.helperModels.recall;
-    const detail =
+    const usual =
       state === "ready"
         ? "Notes are found by meaning."
         : state === "downloading"
@@ -3535,6 +3535,12 @@ export class AstraDaemon {
             : downloadAllowed
               ? "The recall model is not loaded yet; it loads (or downloads) the next time she looks something up."
               : "The recall model is on this computer and loads the next time she looks something up.";
+    // A load that failed (a download that broke off, a file that did not match its pin).
+    const failure = state === "unavailable" ? (embedder?.lastFailure?.() ?? null) : null;
+    const detail =
+      failure === null
+        ? usual
+        : `The recall model could not be loaded (${failure}), so notes are found by their words. Try again with \`astra models recall download\` or in Settings.`;
     return {
       model: RECALL_MODEL_NAME,
       sizeMb: RECALL_MODEL_SIZE_MB,
