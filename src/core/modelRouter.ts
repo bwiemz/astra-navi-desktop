@@ -2,6 +2,7 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   buildStitchPrompt,
   DEFAULT_CASCADE_CONFIG,
+  EscalationRefusedError,
   shouldEscalate,
   type CascadeConfig,
   type CascadeDecision,
@@ -24,6 +25,7 @@ import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
   classifyInferenceEndpoint,
+  scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
@@ -109,35 +111,58 @@ export function stripNotesForCloud(promptText: string): string {
   );
 }
 
+interface EscalationInput {
+  text: string;
+  primaryReply: string;
+  toolResults: readonly { tool: string; result: string }[];
+  /**
+   * The session has read something that stays on this computer (a memory, a connector
+   * record...), in this turn or an earlier one: any reply of it may quote that.
+   */
+  sessionReadLocalOnly: boolean;
+}
+
+type EscalationSessionFactory = (input: EscalationInput) => Promise<{
+  session: ChatSessionLike;
+  targetLabel: string;
+  leavesMachine: boolean;
+} | null>;
+
+/** True when a history item records a call to a tool whose result stays on this computer. */
+function callsLocalOnlyTool(item: ChatHistoryItem): boolean {
+  return (
+    item.type === "model" &&
+    item.response.some(
+      (part) =>
+        typeof part === "object" &&
+        part.type === "functionCall" &&
+        LOCAL_ONLY_RESULT_TOOLS.has(part.name),
+    )
+  );
+}
+
 class CascadeAwareSession implements ChatSessionLike {
   private readonly primary: ChatSessionLike;
-  private readonly escalateSessionFactory?: (input: {
-    text: string;
-    primaryReply: string;
-    toolResults: readonly { tool: string; result: string }[];
-  }) => Promise<{
-    session: ChatSessionLike;
-    targetLabel: string;
-    leavesMachine: boolean;
-  } | null>;
+  private readonly escalateSessionFactory?: EscalationSessionFactory;
   private readonly cascadeConfig: CascadeConfig;
   private readonly userAddress?: () => string;
   private readonly home?: string;
   private readonly userName?: string;
+  private readonly isSessionLocalOnly?: () => boolean;
+  /** Set once any turn of this session ran a local-only tool; cleared with its history. */
+  private readLocalOnly = false;
 
   constructor(
     primary: ChatSessionLike,
     cascadeConfig: CascadeConfig,
-    escalateSessionFactory?: (input: {
-      text: string;
-      primaryReply: string;
-      toolResults: readonly { tool: string; result: string }[];
-    }) => Promise<{ session: ChatSessionLike; targetLabel: string; leavesMachine: boolean } | null>,
+    escalateSessionFactory?: EscalationSessionFactory,
     userAddress?: () => string,
     home?: string,
     userName?: string,
+    isSessionLocalOnly?: () => boolean,
   ) {
     this.primary = primary;
+    this.isSessionLocalOnly = isSessionLocalOnly;
     this.cascadeConfig = cascadeConfig;
     this.escalateSessionFactory = escalateSessionFactory;
     this.userAddress = userAddress;
@@ -150,6 +175,8 @@ class CascadeAwareSession implements ChatSessionLike {
   }
 
   setChatHistory(items: ReturnType<ChatSessionLike["getChatHistory"]>): void {
+    // A new conversation starts afresh; carried-over turns are checked when it escalates.
+    if (items.every((item) => item.type === "system")) this.readLocalOnly = false;
     this.primary.setChatHistory(items);
   }
 
@@ -160,6 +187,10 @@ class CascadeAwareSession implements ChatSessionLike {
     }
 
     const history = this.primary.getChatHistory();
+    // What an earlier turn recalled may be repeated in this turn's reply, which a stitched
+    // escalation hands on: so the whole session counts, not only this turn's tool calls.
+    if (history.some(callsLocalOnlyTool)) this.readLocalOnly = true;
+    const sessionReadLocalOnly = this.readLocalOnly || this.isSessionLocalOnly?.() === true;
     const lastModel = [...history].reverse().find((h) => h.type === "model");
     const plannedToolCalls: PlannedToolCall[] = [];
     const toolResults: { tool: string; result: string }[] = [];
@@ -187,7 +218,12 @@ class CascadeAwareSession implements ChatSessionLike {
       return primaryReply;
     }
 
-    const target = await this.escalateSessionFactory({ text, primaryReply, toolResults });
+    const target = await this.escalateSessionFactory({
+      text,
+      primaryReply,
+      toolResults,
+      sessionReadLocalOnly,
+    });
     if (!target) {
       return primaryReply;
     }
@@ -206,7 +242,14 @@ class CascadeAwareSession implements ChatSessionLike {
       const stitchedPrompt = target.leavesMachine
         ? scrubTextForCloud(rawStitchedPrompt, new Map(), this.home, this.userName)
         : rawStitchedPrompt;
-      const escalatedReply = await target.session.prompt(stitchedPrompt, options);
+      let escalatedReply: string;
+      try {
+        escalatedReply = await target.session.prompt(stitchedPrompt, options);
+      } catch (error) {
+        // Refused before anything was sent: the reply already given stands.
+        if (error instanceof EscalationRefusedError) return primaryReply;
+        throw error;
+      }
       if (!target.leavesMachine) {
         this.primary.setChatHistory(target.session.getChatHistory());
       } else {
@@ -356,7 +399,33 @@ export class ModelRouter {
     return this.exclusionPolicy;
   }
 
-  private scrubRequestForOffMachine<T extends ProviderCompletionRequest>(request: T): T {
+  private scrubRequestForOffMachine<T extends ProviderCompletionRequest>(
+    request: T,
+    target: ProviderAdapter,
+  ): T {
+    // What a local-only tool returned (a memory, a connector record, a notification) is
+    // not sent off this machine at all, scrubbed or not: as on every other path.
+    for (const item of request.messages) {
+      if ("role" in item || item.type !== "model") continue;
+      for (const part of item.response) {
+        if (
+          typeof part === "object" &&
+          part.type === "functionCall" &&
+          LOCAL_ONLY_RESULT_TOOLS.has(part.name)
+        ) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: `What ${part.name} returned stays on this computer.`,
+              matchedRuleId: "local-only-tool-result",
+            },
+            target.locality,
+            target.id,
+          );
+        }
+      }
+    }
     const scrub = (raw: string): string =>
       scrubTextForCloud(raw, new Map(), this.home, this.userName);
     const scrubbedSystem =
@@ -384,7 +453,18 @@ export class ModelRouter {
       if (item.type === "model") {
         return {
           ...item,
-          response: item.response.map((part) => (typeof part === "string" ? scrub(part) : part)),
+          // A tool call's arguments and result are scrubbed like the text around them.
+          response: item.response.map((part) =>
+            typeof part === "string"
+              ? scrub(part)
+              : part.type === "functionCall"
+                ? {
+                    ...part,
+                    params: scrubJsonValueStrings(part.params, scrub),
+                    result: scrubJsonValueStrings(part.result, scrub),
+                  }
+                : part,
+          ),
         };
       }
       return item;
@@ -765,7 +845,7 @@ export class ModelRouter {
         );
       }
       const outbound = !isLocalOnlyLocality(target.locality)
-        ? this.scrubRequestForOffMachine(request)
+        ? this.scrubRequestForOffMachine(request, target)
         : request;
       return target.complete(outbound);
     }
@@ -809,7 +889,7 @@ export class ModelRouter {
       }
     }
     const outbound = !isLocalOnlyLocality(route.adapter.locality)
-      ? this.scrubRequestForOffMachine(request)
+      ? this.scrubRequestForOffMachine(request, route.adapter)
       : request;
     return route.adapter.complete({
       ...outbound,
@@ -823,6 +903,11 @@ export class ModelRouter {
     taskId: string;
     systemPrompt: string;
     context?: TaskRoutingContext;
+    /**
+     * Asked at each escalation: whether the conversation has read something that stays on
+     * this computer. Live, because the session outlives the turn that read it.
+     */
+    isSessionLocalOnly?: () => boolean;
   }): { session: ChatSessionLike; route: ResolvedTaskRoute } {
     const route = this.resolveForTask(options.taskId, options.context);
     const primary = route.adapter.createSession({
@@ -845,11 +930,12 @@ export class ModelRouter {
         if (!targetAdapter) return null;
         const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
         // What a local-only tool returned (a memory, a connector record, a notification)
-        // may be quoted anywhere in the local reply, so such a turn is not escalated
-        // off-machine at all: redacting the tool result alone would not keep it here.
+        // may be quoted anywhere in a later local reply, so a session that read any is not
+        // escalated off-machine at all: redacting the tool result alone would not keep it here.
         if (
           leavesMachine &&
-          escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool))
+          (escalationInput.sessionReadLocalOnly ||
+            escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool)))
         ) {
           return null;
         }
@@ -909,6 +995,7 @@ export class ModelRouter {
       this.userAddress,
       this.home,
       this.userName,
+      options.isSessionLocalOnly,
     );
 
     return { session: wrapped, route };

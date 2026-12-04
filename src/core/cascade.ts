@@ -118,6 +118,18 @@ export function shouldEscalate(
 }
 
 /**
+ * Thrown before the first step of an escalated session sends anything, when the
+ * escalation may not happen (no consent for that model, or policy keeps the turn here).
+ * The cascade then keeps the reply it already has instead of failing the turn.
+ */
+export class EscalationRefusedError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "EscalationRefusedError";
+  }
+}
+
+/**
  * Builds the seamless escalation handoff prompt for the 9B model after the small brain
  * already spoke or retrieved initial tool context, preventing duplicate opening filler.
  */

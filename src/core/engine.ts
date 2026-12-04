@@ -1821,6 +1821,7 @@ export class LocalEngine {
             taskId: this.activeTaskId,
             systemPrompt: effectiveSystem,
             context: this.activeTaskContext,
+            isSessionLocalOnly: () => this.sessionLocalOnly,
           });
           const label = `${created.route.binding.modelId} (${created.route.adapter.id})`;
           this.routedSession = { key: routeKey, session: created.session, label };

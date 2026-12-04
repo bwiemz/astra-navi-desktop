@@ -955,25 +955,18 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       emit: (ev) => events.push(ev),
     });
 
-    // 1. Unconsented cascade escalation fails closed with 0 cloud fetches
+    // 1. Unconsented cascade escalation fails closed with 0 cloud fetches: the escalation is
+    // refused before it sends anything, and the local reply stands.
     brain.send("First inspect the project directory and then summarize it step by step.");
     await brain.whenIdle();
     expect(cloudPayloads.length).toBe(0);
-    expect(
-      events.some(
-        (e) =>
-          typeof e === "object" &&
-          e !== null &&
-          (e as { type?: string; message?: string }).type === "error" &&
-          /Off-machine inference consent required/i.test(
-            (e as { message?: string }).message ?? "",
-          ),
-      ),
-    ).toBe(true);
+    expect(events.map((e) => (e as { type?: string }).type)).not.toContain("error");
 
-    // 2. Consented cascade escalation strips <memories> and [your notes] and updates persona intro
+    // 2. Consented cascade escalation strips <memories> and [your notes] and updates persona intro.
+    // Consent names the model it is for: the turn starts locally, so it names the escalation's.
     brain.send("First inspect the project directory and then summarize it step by step.", {
       cloudConsent: true,
+      cloudConsentTarget: "openai:remote-internet:api.openai.com",
     });
     await brain.whenIdle();
     expect(cloudPayloads.length).toBe(1);
