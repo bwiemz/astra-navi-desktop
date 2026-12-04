@@ -49,7 +49,7 @@ Every experimental addition relative to `main` is assigned to an explicit post-v
 ### Wave 3 (`v1.3`) — Voice Cloning Studio, Acoustic Sensors, Webcam Presence & iOS Station
 - `src/core/voiceCloneStudio.ts`: Opt-in 4–16s reference clip analyzer + `.bundle` packager with quality, consent, slug, and secret-scrubbing gates (`tests/voiceCloneSecurityAudit.test.ts`).
 - `src/core/acousticEvents.ts`: Acoustic event detector and barge-in/interrupt primitives (`tests/voiceAndAcousticRd.test.ts`).
-- `src/core/webcamPresenceOnnx.ts`: In-memory local presence detector (`tests/webcamPresence.test.ts`).
+- `src/core/webcamPresenceOnnx.ts`: In-memory local presence detector (`tests/webcamPresence.test.ts`). Nothing in the app switches it on yet: only its own definition names `setWebcamPresenceEnabled` in `src/renderer/src/stage.ts`.
 - `ios-app/Sources/{AstraStationApp.swift,AstraAppIntents.swift,OfflineOutboxQueue.swift}`.
 - `docs/LIVE2D_LICENSING_AUDIT.md`.
 
