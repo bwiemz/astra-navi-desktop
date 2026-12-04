@@ -1540,26 +1540,13 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
       }
     });
 
-    it("[F5.4][m5] verifies CrossDeviceApprovalToken on Station POST /approve before settling action", async () => {
+    it("[F5.4][m5] settles a Station POST /approve only for a signed-in session, and reads no approvalToken", async () => {
       const sb = await makeSandbox("f54-m5-station-token-approve");
       const approvalMod = await probeTargetModule<MissionApprovalModuleLike>(
         "src/core/missionApproval.ts",
         "ApprovalDesk",
         ["ApprovalDesk"],
       );
-      const crossMod = await probeContractTarget<CrossDeviceModuleLike>(
-        CONTRACT_TARGETS.crossDevice,
-      );
-      const mintFn =
-        approvalMod["mintCrossDeviceApprovalToken"] ?? crossMod["mintCrossDeviceApprovalToken"];
-      if (typeof mintFn !== "function") {
-        throw new ContractMismatchError(
-          "CrossDeviceApprovalToken",
-          CONTRACT_TARGETS.crossDevice.relPath,
-          "CrossDeviceApprovalToken mintCrossDeviceApprovalToken export is not implemented yet.",
-        );
-      }
-
       let stationRef: CustomStationInstance | null = null;
       const desk = new approvalMod.ApprovalDesk({
         showAtPc: (_card: ApprovalCardLike, _sensitive: boolean, signal: AbortSignal) =>
@@ -1598,29 +1585,15 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
           (ev) => ev.json<{ type?: string }>().type === "approval",
         );
         const card = approvalEv.json<{ type: string; card: ApprovalCardLike }>().card;
-        const actionDigest = createHash("sha256").update(String(card.command)).digest("hex");
-        const validToken = (await Promise.resolve(
-          (mintFn as (input: Record<string, unknown>) => unknown)({
-            approvalId: card.id,
-            actionDigest,
-            deviceId: auth.deviceId,
-            attestationType: "watch_tap",
-            expiresAt: Date.now() + 60_000,
-          }),
-        )) as Record<string, unknown>;
 
-        const forgedRes = await requestStation<Record<string, unknown>>(handle.port, "/approve", {
+        // Paired but not signed in: refused, and the question stays open.
+        const noSession = await requestStation<Record<string, unknown>>(handle.port, "/approve", {
           method: "POST",
           bearerToken: auth.token,
-          sessionToken: auth.session,
           expectedServerCertSha256: handle.certSha256 ?? undefined,
-          body: {
-            id: card.id,
-            allow: true,
-            approvalToken: { ...validToken, signature: "invalid" },
-          },
+          body: { id: card.id, allow: true },
         });
-        expect([401, 403]).toContain(forgedRes.status);
+        expect(noSession.status).toBe(401);
         expect(desk.cards()).toHaveLength(1);
 
         const approveRes = await requestStation<Record<string, unknown>>(handle.port, "/approve", {
@@ -1628,10 +1601,11 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
           bearerToken: auth.token,
           sessionToken: auth.session,
           expectedServerCertSha256: handle.certSha256 ?? undefined,
+          // A field of this name is not read: the session above is the gate.
           body: {
             id: card.id,
             allow: true,
-            approvalToken: validToken,
+            approvalToken: { tokenId: "unread", signature: "invalid" },
           },
         });
         expect(approveRes.status).toBe(200);

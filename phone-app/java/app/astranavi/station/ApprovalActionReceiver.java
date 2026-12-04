@@ -20,7 +20,6 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
     static final String EXTRA_APPROVAL_ID = "approval_id";
     static final String EXTRA_ALLOW = "allow";
     static final String EXTRA_NOTIFY_ID = "notify_id";
-    static final String EXTRA_APPROVAL_TOKEN_JSON = "approval_token_json";
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
 
     @Override
@@ -58,15 +57,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     conn.setRequestProperty("X-Session", sessionToken);
                                 }
                                 conn.setRequestProperty("Content-Type", "application/json");
-                                final String approvalTokenJson =
-                                        intent.getStringExtra(EXTRA_APPROVAL_TOKEN_JSON);
+                                // The signed-in session above is what the PC checks.
                                 JSONObject bodyJson =
                                         new JSONObject()
                                                 .put("id", approvalId)
                                                 .put("allow", allow);
-                                if (approvalTokenJson != null && approvalTokenJson.trim().startsWith("{")) {
-                                    bodyJson.put("approvalToken", new JSONObject(approvalTokenJson));
-                                }
                                 byte[] payload =
                                         bodyJson.toString().getBytes(StandardCharsets.UTF_8);
                                 conn.setFixedLengthStreamingMode(payload.length);

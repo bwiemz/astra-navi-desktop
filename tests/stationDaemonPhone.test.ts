@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { StepQuestion } from "../src/core/missionPlan.ts";
 import type { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -237,6 +238,107 @@ describe("the Station the daemon builds, as a paired phone uses it", () => {
     };
     expect(atDesk.ok).toBe(true);
     expect(atDesk.ticket?.summary).toBe("Pick up the draft");
+  }, 60_000);
+
+  it("takes a signed-in phone's answer to a mission step on its session alone, refuses one without a session, and leaves a sensitive step to the PC", async () => {
+    const { daemon, port, token, session } = await daemonStation();
+    const desk = daemon.getApprovalDesk();
+    if (!desk) throw new Error("Expected the daemon's ApprovalDesk");
+    const stop = new AbortController();
+    const question = (sensitive: boolean, reason: string): StepQuestion => ({
+      mission: {
+        id: "m-1a2b3c",
+        title: "Render",
+        goal: "Render the scene",
+        createdAt: new Date().toISOString(),
+        state: "awaiting_approval",
+        steps: [],
+        notBefore: null,
+        yieldToGames: false,
+        note: null,
+        finishedAt: null,
+      },
+      index: 0,
+      step: {
+        title: "Run blender",
+        where: "here",
+        whereName: "this PC",
+        command: "blender --background scene.blend",
+        state: "asking",
+        retries: 0,
+        tried: 0,
+        output: "",
+        approved: null,
+        finishedAt: null,
+      },
+      sensitive,
+      reason,
+    });
+    const asked = desk.ask(question(false, "Render frame"), stop.signal);
+    const askedSensitive = desk.ask(question(true, "Read the keyring"), stop.signal);
+    try {
+      const card = desk.cards()[0];
+      if (!card) throw new Error("Expected the step's question to be open");
+
+      const noSession = await call(port, "/approve", {
+        method: "POST",
+        token,
+        body: { id: card.id, allow: true },
+      });
+      expect(noSession.status).toBe(401);
+      expect(desk.cards()).toHaveLength(1);
+
+      const notPaired = await call(port, "/approve", {
+        method: "POST",
+        session,
+        body: { id: card.id, allow: true },
+      });
+      expect(notPaired.status).toBe(401);
+      expect(desk.cards()).toHaveLength(1);
+
+      // Whatever a client sends as an "approvalToken", the gate is the signed-in session.
+      const answered = await call(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: {
+          id: card.id,
+          allow: true,
+          approvalToken: { tokenId: "x", signature: "not-checked-by-anything" },
+        },
+      });
+      expect(answered.status).toBe(200);
+      await expect(asked).resolves.toMatchObject({
+        allowed: true,
+        by: { from: "device", name: "Test Phone" },
+      });
+
+      const twice = await call(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: { id: card.id, allow: true },
+      });
+      expect(twice.status).toBe(409);
+
+      // A step that touches where passwords or keys are kept is never offered to a phone,
+      // and an answer sent for it anyway is refused: it stays open for the PC.
+      expect(desk.cards()).toHaveLength(0);
+      const keyring = desk.allCards()[0];
+      if (!keyring) throw new Error("Expected the sensitive step's question to be open");
+      const fromPhone = await call(port, "/approve", {
+        method: "POST",
+        token,
+        session,
+        body: { id: keyring.id, allow: true },
+      });
+      expect(fromPhone.status).toBe(409);
+      expect(desk.allCards().map((card) => card.id)).toEqual([keyring.id]);
+    } finally {
+      stop.abort();
+      await asked.catch(() => undefined);
+      await askedSensitive.catch(() => undefined);
+    }
   }, 60_000);
 
   it("serves over TLS the certificate whose fingerprint it shows for the phone to pin", async () => {

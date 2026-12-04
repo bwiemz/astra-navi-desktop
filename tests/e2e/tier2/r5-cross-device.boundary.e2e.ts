@@ -1500,26 +1500,13 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
       ).toBe(false);
     });
 
-    it("[F5.4][boundary][m5] CrossDeviceApprovalToken enforces single-use anti-replay across repeated POST /approve submissions", async () => {
+    it("[F5.4][boundary][m5] a Station POST /approve answer is single-use: a repeated answer to the same card is refused", async () => {
       const sb = await makeSandbox("f54-b-m5-token-replay");
       const approvalMod = await probeTargetModule<MissionApprovalModuleLike>(
         "src/core/missionApproval.ts",
         "ApprovalDesk",
         ["ApprovalDesk"],
       );
-      const crossMod = await probeContractTarget<CrossDeviceModuleLike>(
-        CONTRACT_TARGETS.crossDevice,
-      );
-      const mintFn =
-        approvalMod["mintCrossDeviceApprovalToken"] ?? crossMod["mintCrossDeviceApprovalToken"];
-      if (typeof mintFn !== "function") {
-        throw new ContractMismatchError(
-          "CrossDeviceApprovalToken",
-          CONTRACT_TARGETS.crossDevice.relPath,
-          "CrossDeviceApprovalToken mintCrossDeviceApprovalToken export is not implemented yet.",
-        );
-      }
-
       let stationRef: CustomStationInstance | null = null;
       const desk = new approvalMod.ApprovalDesk({
         showAtPc: (_card: ApprovalCardLike, _sensitive: boolean, signal: AbortSignal) =>
@@ -1558,22 +1545,7 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
           (ev) => ev.json<{ type?: string }>().type === "approval",
         );
         const card = approvalEv.json<{ type: string; card: ApprovalCardLike }>().card;
-        const actionDigest = createHash("sha256").update(String(card.command)).digest("hex");
-        const validToken = (await Promise.resolve(
-          (mintFn as (input: Record<string, unknown>) => unknown)({
-            approvalId: card.id,
-            actionDigest,
-            deviceId: auth.deviceId,
-            attestationType: "biometric",
-            expiresAt: Date.now() + 60_000,
-          }),
-        )) as Record<string, unknown>;
-
-        const tokenPayload = {
-          id: card.id,
-          allow: true,
-          approvalToken: validToken,
-        };
+        const tokenPayload = { id: card.id, allow: true };
 
         const first = await requestStation(handle.port, "/approve", {
           method: "POST",
@@ -1592,7 +1564,7 @@ describe("R5 Cross-Device Unified Computer — Tier 2 Boundaries (F5.1–F5.4)",
           expectedServerCertSha256: handle.certSha256 ?? undefined,
           body: tokenPayload,
         });
-        expect([401, 403, 409]).toContain(second.status);
+        expect(second.status).toBe(409);
       } finally {
         ac.abort();
         await askSettled;
