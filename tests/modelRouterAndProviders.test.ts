@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -515,6 +515,112 @@ describe("ModelRouter & multi-provider adapters", () => {
     });
     const okReply = await benignSession.prompt("First inspect target:/%2fexample.com/docs and then summarize step by step");
     expect(okReply).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tier-5 GAP-1 & GAP-2: blocks dangling workspace symlinks and symlink loops in resolveForTask/createSessionForTask and blocks multi-slash encoded URL escalation", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const ws = join(home, "ws");
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await mkdir(join(home, "finance"), { recursive: true });
+    await mkdir(join(home, ".ssh"), { recursive: true });
+
+    const budgetLink = join(ws, "budget-link");
+    const relFinance = join(ws, "sub", "rel-finance");
+    const sshDangling = join(ws, "ssh-dangling-link");
+    const loopA = join(ws, "loopA");
+    const loopB = join(ws, "loopB");
+    await symlink(join(home, "finance", "q4-taxes.csv"), budgetLink);
+    await symlink("../../finance/q4-taxes.csv", relFinance);
+    await symlink(join(home, ".ssh", "nonexistent_key"), sshDangling);
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+    await writeFile(join(ws, "safe.txt"), "safe", "utf8");
+
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-escalated" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const openai = new OpenAiAdapter({
+      apiKey: "sk-openai-gap12",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const drp = new DataRoutingPolicy({ home, workspace: ws });
+    const router = new ModelRouter({
+      providers: [local, openai],
+      dataRoutingPolicy: drp,
+      initialBindings: [
+        { taskId: "cloud-t", provider: "openai", modelId: "gpt-4o", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "openai", modelId: "gpt-4o" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      expect(() =>
+        router.resolveForTask("cloud-t", { paths: [badPath], strictPinned: true }),
+      ).toThrow(/Data routing policy blocked|local-only/i);
+
+      const created = router.createSessionForTask({
+        taskId: "cloud-t",
+        systemPrompt: "sys",
+        context: { paths: [badPath] },
+      });
+      expect(created.route.adapter.id).toBe("local-llama");
+      expect(created.route.decision.mode).toBe("local-only");
+      expect(await created.session.prompt("hello")).toBe("local-draft");
+    }
+
+    for (const u of [
+      "target:/%2f%2fchase.com/login",
+      "url:/%2f%2fchase.com/login",
+      "href:/%2f%2fchase.com/login",
+      "target:/%2f%5cchase.com/login",
+      "target:%2f%2f%2fchase.com/login",
+      "target:/%252f%252fchase.com/login",
+      "https:/%2f%2fchase.com/login",
+      "https://%2fchase.com/login",
+      "target:https:/%2f%2fchase.com/login",
+      "https:/%2fchase.com/login",
+      "http:/%2f%2fchase.com/login",
+      "https://%5cchase.com/login",
+    ]) {
+      const { session } = router.createSessionForTask({
+        taskId: "local-t",
+        systemPrompt: "sys",
+      });
+      await session.prompt(`First inspect ${u} and then summarize step by step`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Positive control: benign POSIX path still escalates
+    const { session: okSession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+    });
+    const escalated = await okSession.prompt(
+      "First inspect /%2fusr/bin/env and /var/www/README.md and then summarize step by step",
+    );
+    expect(escalated).toBe("cloud-escalated");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
   });
 });

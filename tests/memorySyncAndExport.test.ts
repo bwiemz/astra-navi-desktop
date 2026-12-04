@@ -1209,4 +1209,66 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("Tier-5 GAP-2: MemorySyncBridge and MemoryStore reject/skip encoded multi-slash banking URLs while exporting benign POSIX path records", async () => {
+    const dirA = await makeTempDir("astra-sync-gap2-a-");
+    const dirB = await makeTempDir("astra-sync-gap2-b-");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    await memA.load();
+
+    // Bypass save-time exclusion via un-policied store to also test retroactive MemorySyncBridge pushLocalChanges() filtering
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync public note //usr/bin/env /var/www/README.md",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync banking bypass target:/%2f%2fchase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync banking bypass https:/%2f%2fchase.com/login",
+      provenanceClass: "owner_direct",
+    });
+
+    // Save-time enforcement with exclusionPolicy also rejects GAP-2 vectors directly
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "direct save target:/%2f%2fchase.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const idA = loadOrCreateUserSyncIdentity("node-a", dirA);
+    const idB = loadOrCreateUserSyncIdentity("node-b", dirB);
+    const secret = deriveSharedSecretFromX25519(idA.x25519PrivateKeyPem, idB.x25519PublicKeyPem);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-a",
+      sharedSecret: secret,
+      privateKeyPem: idA.ed25519PrivateKeyPem,
+      publicKeyPem: idA.ed25519PublicKeyPem,
+    });
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(2);
+    const exportedJson = JSON.stringify(engineA.allRecords(false));
+    expect(exportedJson).toContain("sync public note");
+    expect(exportedJson).not.toContain("chase.com");
+    storeA.close();
+  });
 });

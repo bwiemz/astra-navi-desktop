@@ -20,6 +20,7 @@ import {
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
   isPrivateWindowTitle,
+  normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 
@@ -612,28 +613,21 @@ function safePercentDecodeNonWs(raw: string, maxPasses = 64): string {
   return cur;
 }
 
-function normalizeLeadingEncodedUrlPrefix(raw: string): string {
-  return raw
-    .replace(
-      /^([a-z][a-z0-9+.-]*)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/i,
-      "$1://",
-    )
-    .replace(
-      /^(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/i,
-      "//",
-    );
-}
-
 function normalizeEncodedUrlPrefixesInText(raw: string): string {
   return raw
     .replace(
-      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%)(https?)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/gi,
+      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|%)(https?)(?:%(?:25)*3a|:)(?:[/\\]|%(?:25)*(?:2f|5c)){2,}/gi,
       "$1$2://",
     )
     .replace(
-      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))((?:(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a))?)(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/gi,
-      (_match, p1: string, p2: string) =>
-        `${p1}${p2 ? p2.replace(/%(?:25)*3a$/i, ":") : ""}//`,
+      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))((?:(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a))?)((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/gi,
+      (match, p1: string, p2: string, slashes: string, offset: number, fullStr: string) => {
+        if (/^\\+$/.test(slashes)) return match;
+        if (!p2 && p1 === ":" && /(?:^|[^A-Za-z0-9+._-])(?:file|https?):$/i.test(fullStr.slice(0, offset + 1))) {
+          return match;
+        }
+        return `${p1}${p2 ? p2.replace(/%(?:25)*3a$/i, ":") : ""}//`;
+      },
     );
 }
 
@@ -717,14 +711,19 @@ const WINDOWS_ENV_PATH_PREFIX_RE =
 function isFileOrUrlToken(token: string): "url" | "path" | null {
   const t = token.trim();
   if (!t) return null;
+  const tStripped = t.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
   const prefixNorm = normalizeLeadingEncodedUrlPrefix(t);
+  const prefixNormStripped = prefixNorm.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
   const decoded = safePercentDecode(t).trim();
   const decodedNonWs = safePercentDecodeNonWs(t).trim();
   if (
     /^https?:\/\//i.test(t) ||
     PROTOCOL_RELATIVE_URL_RE.test(t) ||
+    PROTOCOL_RELATIVE_URL_RE.test(tStripped) ||
     (prefixNorm !== t &&
-      (/^https?:\/\//i.test(prefixNorm) || PROTOCOL_RELATIVE_URL_RE.test(prefixNorm))) ||
+      (/^https?:\/\//i.test(prefixNorm) ||
+        PROTOCOL_RELATIVE_URL_RE.test(prefixNorm) ||
+        PROTOCOL_RELATIVE_URL_RE.test(prefixNormStripped))) ||
     (decoded !== t && (/^https?:\/\//i.test(decoded) || PROTOCOL_RELATIVE_URL_RE.test(decoded))) ||
     (decodedNonWs !== t &&
       decodedNonWs !== decoded &&
@@ -1898,6 +1897,13 @@ export class ExclusionPolicy {
 
     const normalizedInput = normalizeLeadingEncodedUrlPrefix(trimmed);
     collectUrlForms(normalizedInput);
+    const labelSchemeMatch = /^(?!https?:)([A-Za-z0-9+._-]+):\/\//i.exec(normalizedInput);
+    if (
+      labelSchemeMatch &&
+      (normalizedInput !== trimmed || !/^(?:ftp|ftps|wss?):\/\//i.test(normalizedInput))
+    ) {
+      collectUrlForms(`//${normalizedInput.slice(labelSchemeMatch[0].length)}`);
+    }
 
     for (const hostLower of hostCandidates) {
       if (isBankingHostname(hostLower)) return true;

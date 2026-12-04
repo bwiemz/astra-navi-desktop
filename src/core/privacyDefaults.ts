@@ -137,30 +137,55 @@ export function isBankingHostname(rawHost: string): boolean {
   );
 }
 
-function normalizeLeadingEncodedUrlPrefix(raw: string): string {
-  return raw
-    .replace(
-      /^([a-z][a-z0-9+.-]*)(?:%(?:25)*3a(?:[/\\]|%(?:25)*(?:2f|5c)){2}|:(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2}))/i,
-      "$1://",
-    )
-    .replace(
-      /^(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/i,
-      "//",
-    );
+export function normalizeLeadingEncodedUrlPrefix(raw: string): string {
+  // 1. Strip arbitrary non-file/http/https `<label>:` (or `%3a`) immediately before `https?` scheme.
+  let cur = raw.replace(
+    /^(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a)(?=https?(?::|%(?:25)*3a)(?:[/\\]|%(?:25)*(?:2f|5c)))/i,
+    "",
+  );
+  // 2. Collapse `https?` scheme followed by `:`/`%3a` and 2+ slash/backslash/encoded-slash tokens.
+  const httpReplaced = cur.replace(
+    /^(https?)(?:%(?:25)*3a|:)(?:[/\\]|%(?:25)*(?:2f|5c)){2,}/i,
+    "$1://",
+  );
+  if (httpReplaced !== cur || /^https?:\/\//i.test(httpReplaced)) {
+    return httpReplaced;
+  }
+  // 3. Do not rewrite `file:` URIs into `//` URLs.
+  if (/^file(?::|%(?:25)*3a)/i.test(cur)) {
+    return cur;
+  }
+  // 4. Normalize leading `<label>:` + 2+ slash-equivalents (unless pure `\\`) or bare 2+ slash-equivalents.
+  cur = cur.replace(
+    /^([A-Za-z0-9+._-]+)(?:%(?:25)*3a|:)((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/i,
+    (match, label: string, slashes: string) =>
+      /^\\+$/.test(slashes) ? match : `${label}://`,
+  );
+  cur = cur.replace(
+    /^((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/i,
+    (match, slashes: string) => (/^\\+$/.test(slashes) ? match : "//"),
+  );
+  return cur;
 }
 
 function parseHostnameCandidate(candidate: string): string | null {
   const trimmed = normalizeLeadingEncodedUrlPrefix(candidate.trim());
-  if (!trimmed) return null;
-  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  if (!trimmed || /^file(?::|%(?:25)*3a)/i.test(trimmed)) return null;
+  const isHttpScheme = /^https?:\/\//i.test(trimmed);
+  const hasScheme = /^[A-Za-z0-9+._-]+:\/\//i.test(trimmed);
+  const forUrlParse = isHttpScheme
+    ? trimmed
+    : hasScheme
+      ? `https://${trimmed.replace(/^[A-Za-z0-9+._-]+:\/\//i, "")}`
+      : `https://${trimmed.replace(/^\/\/+/, "")}`;
   try {
-    const parsed = new URL(hasScheme ? trimmed : `https://${trimmed}`);
+    const parsed = new URL(forUrlParse);
     const host = safePercentDecodeLocal(parsed.hostname).toLowerCase().replace(/\.+$/, "");
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const afterScheme = (
       hasScheme
-        ? trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+        ? trimmed.replace(/^[A-Za-z0-9+._-]+:\/\//i, "")
         : trimmed.replace(/^\/\/+/, "")
     ).replace(/\\/g, "/");
     const delimIdx = afterScheme.search(/[/?#]/);

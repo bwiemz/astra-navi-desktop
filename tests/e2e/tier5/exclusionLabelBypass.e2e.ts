@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACT_TARGETS,
@@ -241,5 +242,297 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(mcpMemText).toContain("T5_E2E_SAFE_FACT");
     expect(mcpMemText).not.toContain("T5_E2E_BYPASS_TARGET");
     expect(mcpMemText).not.toContain("T5_E2E_BYPASS_LINK");
+  });
+
+  it("blocks multi-slash & encoded-slash banking URL prefixes across ExclusionPolicy, DataRoutingPolicy, MemoryStore, LocalApiServer, McpServer, MemorySyncBridge, and CascadeAwareSession without benign false positives or ReDoS", async () => {
+    const sb = await makeSandbox("t5-gap2-multi-slash");
+
+    const apiMod = await probeContractTarget<{
+      LocalApiServer?: new (opts: Record<string, unknown>) => LocalApiServerLike;
+    }>(CONTRACT_TARGETS.localApiServer);
+    const mcpMod = await probeContractTarget<{
+      createMcpServer?: (opts: Record<string, unknown>) => Promise<McpServerLike>;
+    }>(CONTRACT_TARGETS.mcpServer);
+    const exclMod = await probeContractTarget<{
+      ExclusionPolicy?: new (opts: Record<string, unknown>) => {
+        isExcluded(target: { url?: string }): boolean;
+        isMemoryExcluded(mem: { text?: string }): boolean;
+      };
+    }>(CONTRACT_TARGETS.exclusionPolicy);
+    const drpMod = await probeContractTarget<{
+      DataRoutingPolicy?: new (opts?: Record<string, unknown>) => {
+        evaluate(input: Record<string, unknown>): { allowed: boolean; matchedRuleId?: string };
+        evaluateAsync(input: Record<string, unknown>): Promise<{ allowed: boolean; matchedRuleId?: string }>;
+      };
+    }>(CONTRACT_TARGETS.dataRoutingPolicy);
+    const memMod = await probeTargetModule<{
+      MemoryStore?: new (
+        file: string,
+        store?: unknown,
+        opts?: Record<string, unknown>,
+      ) => {
+        load(): Promise<void>;
+        save(input: Record<string, unknown>): Promise<{ memory: { id: string } }>;
+      };
+    }>("src/core/memory.ts", "MemoryStore", ["MemoryStore"]);
+    const syncMod = await probeContractTarget<{
+      MemorySyncBridge?: new (opts: Record<string, unknown>) => {
+        pushLocalChanges(): Promise<{ exported: number; skipped: number; tombstones: number }>;
+      };
+      loadOrCreateUserSyncIdentity?: (nodeId: string, dataDir: string) => {
+        ed25519PrivateKeyPem: string;
+        ed25519PublicKeyPem: string;
+      };
+    }>(CONTRACT_TARGETS.memorySyncBridge);
+    const peerMod = await probeTargetModule<{
+      PeerStateSyncEngine?: new (opts: Record<string, unknown>) => {
+        allRecords(includeDeleted?: boolean): unknown[];
+      };
+    }>("src/core/peerSync.ts", "PeerStateSyncEngine", ["PeerStateSyncEngine"]);
+    const routerMod = await probeTargetModule<{
+      ModelRouter?: new (opts: Record<string, unknown>) => {
+        createSessionForTask(opts: Record<string, unknown>): {
+          session: { prompt(text: string): Promise<string> };
+        };
+      };
+    }>("src/core/modelRouter.ts", "ModelRouter", ["ModelRouter"]);
+    const cascadeMod = await probeTargetModule<{
+      DEFAULT_CASCADE_CONFIG?: Record<string, unknown>;
+    }>("src/core/cascade.ts", "Cascade", ["DEFAULT_CASCADE_CONFIG"]);
+    const providersMod = await probeTargetModule<{
+      LocalLlamaAdapter?: new (opts: Record<string, unknown>) => unknown;
+      OpenAiAdapter?: new (opts: Record<string, unknown>) => unknown;
+    }>("src/core/providers/index.ts", "Providers", ["LocalLlamaAdapter", "OpenAiAdapter"]);
+
+    if (
+      typeof apiMod.LocalApiServer !== "function" ||
+      typeof mcpMod.createMcpServer !== "function" ||
+      typeof exclMod.ExclusionPolicy !== "function" ||
+      typeof drpMod.DataRoutingPolicy !== "function" ||
+      typeof memMod.MemoryStore !== "function" ||
+      typeof syncMod.MemorySyncBridge !== "function" ||
+      typeof syncMod.loadOrCreateUserSyncIdentity !== "function" ||
+      typeof peerMod.PeerStateSyncEngine !== "function" ||
+      typeof routerMod.ModelRouter !== "function" ||
+      !cascadeMod.DEFAULT_CASCADE_CONFIG ||
+      typeof providersMod.LocalLlamaAdapter !== "function" ||
+      typeof providersMod.OpenAiAdapter !== "function"
+    ) {
+      throw new Error("Missing required module exports.");
+    }
+
+    const exclusionPolicy = new exclMod.ExclusionPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+    });
+    const drp = new drpMod.DataRoutingPolicy({
+      home: sb.homeDir,
+      workspace: sb.workspaceDir,
+    });
+
+    const bypassVectors = [
+      "target:/%2f%2fchase.com/login",
+      "url:/%2f%2fchase.com/login",
+      "href:/%2f%2fchase.com/login",
+      "target:/%2f%5cchase.com/login",
+      "target:%2f%2f%2fchase.com/login",
+      "target:/%252f%252fchase.com/login",
+      "https:/%2f%2fchase.com/login",
+      "https://%2fchase.com/login",
+      "target:https:/%2f%2fchase.com/login",
+      "https:/%2fchase.com/login",
+      "http:/%2f%2fchase.com/login",
+      "https://%5cchase.com/login",
+    ];
+    const benignControls = [
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+    ];
+
+    // 1. Direct ExclusionPolicy & DataRoutingPolicy checks
+    for (const u of bypassVectors) {
+      expect(exclusionPolicy.isExcluded({ url: u }), `isExcluded:${u}`).toBe(true);
+      expect(exclusionPolicy.isMemoryExcluded({ text: `note ${u}` }), `isMemoryExcluded:${u}`).toBe(true);
+      expect(drp.evaluate({ urls: [u], targetLocality: "remote-internet" }).allowed, `drpSync:${u}`).toBe(false);
+      expect(
+        (await drp.evaluateAsync({ urls: [u], targetLocality: "remote-internet" })).allowed,
+        `drpAsync:${u}`,
+      ).toBe(false);
+    }
+    for (const b of benignControls) {
+      expect(exclusionPolicy.isExcluded({ url: b }), `benignUrl:${b}`).toBe(false);
+      expect(exclusionPolicy.isMemoryExcluded({ text: `see ${b}` }), `benignMem:${b}`).toBe(false);
+      expect(drp.evaluate({ urls: [b], targetLocality: "remote-internet" }).allowed, `benignDrp:${b}`).toBe(true);
+    }
+
+    // 2. CascadeAwareSession must refuse cloud escalation on all vectors while allowing benign POSIX paths
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-escalated" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const cloud = new providersMod.OpenAiAdapter({
+      apiKey: "sk-oai-t5-gap2",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o",
+      fetchImpl: cloudFetchSpy,
+    });
+    const local = new providersMod.LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new routerMod.ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: drp,
+      initialBindings: [
+        { taskId: "default", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "openai", modelId: "gpt-4o" },
+      cascadeConfig: { ...cascadeMod.DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+    for (const [idx, u] of bypassVectors.entries()) {
+      const { session } = router.createSessionForTask({
+        taskId: `t5-gap2-cascade-${idx}`,
+        systemPrompt: "sys",
+      });
+      await session.prompt(`First check ${u} and then report step by step`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    const { session: okSession } = router.createSessionForTask({
+      taskId: "t5-gap2-benign",
+      systemPrompt: "sys",
+    });
+    expect(
+      await okSession.prompt("First check /%2fusr/bin/env and /var/www/README.md and then report step by step"),
+    ).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Save-time MemoryStore rejection + retroactive LocalApiServer/McpServer/MemorySyncBridge filtering
+    const store = await openTestStore(sb);
+    sb.onDispose(async () => {
+      store.close();
+    });
+    const policiedMem = new memMod.MemoryStore(join(sb.dataDir, "policied-memory.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMem.load();
+    await expect(
+      policiedMem.save({
+        kind: "fact",
+        text: "GAP2_SAVE_BLOCK target:/%2f%2fchase.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    // Seed un-policied store for retroactive filtering across API, MCP, and MemorySyncBridge
+    const rawMemory = await openTestMemory(sb);
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP2_SAFE_FACT //usr/bin/env /%2fusr/bin/env /var/www/README.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    for (const [idx, u] of bypassVectors.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `GAP2_BYPASS_${idx} ${u}`,
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const apiToken = "t5-gap2-api-token";
+    const api = new apiMod.LocalApiServer({
+      host: "127.0.0.1",
+      port: 0,
+      bearerToken: apiToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    await api.start();
+    sb.onDispose(() => api.stop());
+
+    const apiRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: "GAP2_", limit: 50 },
+    });
+    expect(apiRes.status).toBe(200);
+    const apiText = JSON.stringify(apiRes.json());
+    expect(apiText).toContain("GAP2_SAFE_FACT");
+    expect(apiText).not.toContain("GAP2_BYPASS_");
+
+    const dosStart = performance.now();
+    const dosRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: ":/a".repeat(1000), limit: 10 },
+    });
+    expect(dosRes.status).toBe(200);
+    expect(performance.now() - dosStart).toBeLessThan(250);
+
+    const mcpToken = "t5-gap2-mcp-token";
+    const mcp = await mcpMod.createMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      transport: "http",
+      bearerToken: mcpToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+    });
+    sb.onDispose(async () => {
+      if (typeof mcp.close === "function") await mcp.close();
+      else if (typeof mcp.stop === "function") await mcp.stop();
+    });
+
+    const mcpRes = await requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
+      method: "POST",
+      bearerToken: mcpToken,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "GAP2_" } },
+      },
+    });
+    const mcpText = JSON.stringify(mcpRes.json());
+    expect(mcpText).toContain("GAP2_SAFE_FACT");
+    expect(mcpText).not.toContain("GAP2_BYPASS_");
+
+    const id = syncMod.loadOrCreateUserSyncIdentity("node-gap2", sb.dataDir);
+    const syncEngine = new peerMod.PeerStateSyncEngine({
+      nodeId: "node-gap2",
+      sharedSecret: new Uint8Array(32).fill(7),
+      privateKeyPem: id.ed25519PrivateKeyPem,
+      publicKeyPem: id.ed25519PublicKeyPem,
+    });
+    const syncBridge = new syncMod.MemorySyncBridge({
+      dataDir: sb.dataDir,
+      store,
+      memoryStore: rawMemory,
+      syncEngine,
+      exclusionPolicy,
+    });
+    const pushed = await syncBridge.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(bypassVectors.length);
+    const exportedStr = JSON.stringify(syncEngine.allRecords(false));
+    expect(exportedStr).toContain("GAP2_SAFE_FACT");
+    expect(exportedStr).not.toContain("GAP2_BYPASS_");
   });
 });

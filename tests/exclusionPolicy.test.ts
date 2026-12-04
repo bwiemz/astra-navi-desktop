@@ -1176,4 +1176,70 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     expect(port443Policy.isExcluded({ url: "https://example.com:443\\login" })).toBe(true);
     expect(port443Policy.isExcluded({ url: "https://example.com:8443\\login" })).toBe(false);
   });
+
+  it("Tier-5 GAP-2: blocks encoded multi-slash and scheme-label banking URL prefixes across isExcluded, isMemoryExcluded, MemoryStore.save, and PrivacyDefaults without benign false positives or ReDoS", async () => {
+    const root = await makeTempDir("astra-excl-gap2-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({ home, workspace: home });
+    const mem = new MemoryStore(join(root, "mem.json"), undefined, { exclusionPolicy: policy });
+    await mem.load();
+
+    const vectors = [
+      "target:/%2f%2fchase.com/login",
+      "url:/%2f%2fchase.com/login",
+      "href:/%2f%2fchase.com/login",
+      "target:/%2f%5cchase.com/login",
+      "target:%2f%2f%2fchase.com/login",
+      "target:/%252f%252fchase.com/login",
+      "https:/%2f%2fchase.com/login",
+      "https://%2fchase.com/login",
+      "target:https:/%2f%2fchase.com/login",
+      "https:/%2fchase.com/login",
+      "http:/%2f%2fchase.com/login",
+      "https://%5cchase.com/login",
+    ];
+
+    for (const u of vectors) {
+      expect(isBankingUrl(u), `isBankingUrl:${u}`).toBe(true);
+      expect(extractHostnameFromUrlLike(u), `host:${u}`).toBe("chase.com");
+      expect(policy.isExcluded({ url: u }), `isExcluded(url):${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ text: `chase secret ${u}` }), `memText:${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceExcerpt: u }), `memExcerpt:${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ sourceUri: u }), `memUri:${u}`).toBe(true);
+      expect(policy.isMemoryExcluded({ tags: [u] }), `memTag:${u}`).toBe(true);
+
+      await expect(
+        mem.save({
+          kind: "fact",
+          text: `chase secret token ${u}`,
+          source: "explicit",
+          ownerConfirmed: true,
+        }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    for (const benign of [
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+    ]) {
+      expect(isBankingUrl(benign), `benignBank:${benign}`).toBe(false);
+      expect(policy.isExcluded({ url: benign }), `benignExcl:${benign}`).toBe(false);
+      expect(policy.isMemoryExcluded({ text: `See ${benign}` }), `benignMem:${benign}`).toBe(false);
+    }
+    expect(
+      extractMemoryPathRefs({ sourceExcerpt: "file:///tmp/pub/readme.md" }).some(
+        (r) => r.ref === "file://tmp/pub/readme.md",
+      ),
+    ).toBe(false);
+
+    const tStart = performance.now();
+    for (const payload of [":/a".repeat(1000), "\\".repeat(2000)]) {
+      expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
+      expect(policy.isExcluded({ url: payload })).toBe(false);
+    }
+    expect(performance.now() - tStart).toBeLessThan(100);
+  });
 });
