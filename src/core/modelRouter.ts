@@ -21,6 +21,7 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
   classifyInferenceEndpoint,
   type BeforeModelStepHook,
@@ -92,23 +93,6 @@ export function stripMemoriesForCloud(systemPrompt: string): string {
   return systemPrompt.replace(
     /<memories>[\s\S]*?<\/memories>/gi,
     "<memories>\n(excluded — off-machine model)\n</memories>",
-  );
-}
-
-/** Tools whose results are her saved memories or past conversations. */
-const MEMORY_READING_TOOLS: ReadonlySet<string> = new Set(["recall"]);
-
-const MEMORY_RESULT_WITHHELD =
-  "(withheld: saved memories and past conversations stay on this computer)";
-
-/** Replaces what memory-reading tools returned, as `<memories>` is, before it goes off-machine. */
-export function withholdMemoryToolResultsForCloud(
-  toolResults: readonly { tool: string; result: string }[],
-): { tool: string; result: string }[] {
-  return toolResults.map((entry) =>
-    MEMORY_READING_TOOLS.has(entry.tool)
-      ? { tool: entry.tool, result: MEMORY_RESULT_WITHHELD }
-      : entry,
   );
 }
 
@@ -210,7 +194,7 @@ class CascadeAwareSession implements ChatSessionLike {
       const rawStitchedPrompt = buildStitchPrompt(
         safeText,
         primaryReply,
-        target.leavesMachine ? withholdMemoryToolResultsForCloud(toolResults) : toolResults,
+        toolResults,
         this.userAddress?.(),
       );
       const stitchedPrompt = target.leavesMachine
@@ -829,6 +813,15 @@ export class ModelRouter {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
         const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
+        // What a local-only tool returned (a memory, a connector record, a notification)
+        // may be quoted anywhere in the local reply, so such a turn is not escalated
+        // off-machine at all: redacting the tool result alone would not keep it here.
+        if (
+          leavesMachine &&
+          escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool))
+        ) {
+          return null;
+        }
         const buckets: PrivacySignalBuckets = {
           paths: new Set<string>(options.context?.paths ?? []),
           urls: new Set<string>(options.context?.urls ?? []),

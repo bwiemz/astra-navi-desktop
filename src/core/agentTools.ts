@@ -27,6 +27,7 @@ import {
   buildActionPreview,
   changesSomething,
   hasShellExpansion,
+  LOCAL_ONLY_RESULT_TOOLS,
   resolveToolPath,
   TOOLS,
   toolVerdict,
@@ -123,6 +124,9 @@ const ENOUGH_SEARCHING =
  */
 const SAME_CALL_AGAIN =
   "Not run again: you have just made this exact call twice in a row and got the same answer both times. It is above. Stop using tools now and tell Captain what it said.";
+/** A `LOCAL_ONLY_RESULT_TOOLS` tool asked for on an off-machine route. */
+const STAYS_ON_THIS_COMPUTER =
+  "Not looked up: this stays on this computer and is not given to an off-machine model (saved memories, past conversations, connectors, skills, notifications, the calendar, PC audio). On the local model Captain can ask about it.";
 
 /** What has happened so far in the reply a tool host belongs to. A host lives for one reply. */
 interface ReplyLedger {
@@ -505,6 +509,12 @@ function gate<Input>(
     if (host.step() > MAX_STEPS_PER_REPLY) {
       audit("refused", "refused", "reply step limit reached");
       return "Too many steps for one reply. Stop using tools now and tell the user what you found so far.";
+    }
+    // Withheld exactly as `<memories>` and her notes are: what these return is read only
+    // by the local model.
+    if (LOCAL_ONLY_RESULT_TOOLS.has(toolName) && host.isOffMachineRoute?.()) {
+      audit("refused", "refused", "local-only data on an off-machine route");
+      return adapt(STAYS_ON_THIS_COMPUTER);
     }
     try {
       // Before anything else: with her hands off the controls nothing that changes
@@ -1215,10 +1225,6 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.recall,
         () => "Trying to remember",
         async (input) => {
-          // Withheld exactly as `<memories>` and her notes are on an off-machine route.
-          if (host.isOffMachineRoute?.()) {
-            return "Not looked up: saved memories and past conversations stay on this computer and are not given to an off-machine model. On the local model you can ask about them.";
-          }
           if (input.where === "conversations") {
             if (!host.archive) return "Past conversations are not being kept.";
             const said = await host.archive.search(input.query, 4);
@@ -1261,9 +1267,6 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.searchConnectors,
         () => "Searching local connectors",
         async (input) => {
-          if (host.isOffMachineRoute?.()) {
-            return "Not searched: connector data is strictly local-only and cannot be accessed when routing to an off-machine or cloud model.";
-          }
           if (!host.connectors) {
             return "No memory connectors are configured.";
           }

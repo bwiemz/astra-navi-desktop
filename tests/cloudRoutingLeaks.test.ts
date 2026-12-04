@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import type { ProviderAdapter } from "../src/core/providers/types.ts";
@@ -225,7 +226,7 @@ function toolResultsSent(cloud: RecordingCloud): string[] {
 describe("cloud routing leaks: recall keeps saved memories on this computer", () => {
   it("does not hand saved memories to an off-machine model through the recall tool", async () => {
     const { daemon, cloud } = await startCloudDaemon({
-      responder: callsToolOnce("recall", { query: "locker combination", where: "notes" }),
+      responder: callsToolOnce(TOOLS.recall, { query: "locker combination", where: "notes" }),
     });
     const memory = daemon.getMemoryStore();
     if (!memory) throw new Error("no memory store");
@@ -246,12 +247,12 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
     expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
     const results = toolResultsSent(cloud);
     expect(results.length).toBeGreaterThan(0);
-    expect(results.every((content) => /stay on this computer/i.test(content))).toBe(true);
+    expect(results.every((content) => /stays on this computer/i.test(content))).toBe(true);
   });
 
   it("does not hand past conversations to an off-machine model either", async () => {
     const { daemon, cloud } = await startCloudDaemon({
-      responder: callsToolOnce("recall", { query: "locker", where: "conversations" }),
+      responder: callsToolOnce(TOOLS.recall, { query: "locker", where: "conversations" }),
     });
     await daemon.getConfigStore().update({ keepConversations: true });
 
@@ -263,31 +264,28 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
 
     const results = toolResultsSent(cloud);
     expect(results.length).toBeGreaterThan(0);
-    expect(results.every((content) => /stay on this computer/i.test(content))).toBe(true);
+    expect(results.every((content) => /stays on this computer/i.test(content))).toBe(true);
   });
 
-  it("withholds what recall returned when a local turn is escalated to a cloud model", async () => {
-    const cloud = await startRecordingCloud();
-    cleanups.push(() => cloud.close());
+  /** A router whose local turn already ran `calls` and replied `reply`, escalating to OpenAI. */
+  const escalatingRouter = (
+    cloud: RecordingCloud,
+    calls: { name: string; result: string }[],
+    reply: string,
+  ): ModelRouter => {
     const localHistory: ChatHistoryItem[] = [
       { type: "system", text: "local" },
       { type: "user", text: "Look up my locker combination and then plan the gym trip." },
       {
         type: "model",
         response: [
-          {
-            type: "functionCall",
-            name: "recall",
-            params: { query: "locker" },
-            result: "- fact: The gym locker combination is 31-7-22.",
-          },
-          {
-            type: "functionCall",
-            name: "recall",
-            params: { query: "gym" },
-            result: "- fact: Gym opens at six.",
-          },
-          "Found it.",
+          ...calls.map((call, index) => ({
+            type: "functionCall" as const,
+            name: call.name,
+            params: { query: `q${index}` },
+            result: call.result,
+          })),
+          reply,
         ],
       },
     ];
@@ -309,11 +307,11 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
       createSession: () => {
         const session = new FakeLocalSession([], "local");
         session.setChatHistory(localHistory);
-        session.prompt = () => Promise.resolve("Found it.");
+        session.prompt = () => Promise.resolve(reply);
         return session;
       },
     };
-    const router = new ModelRouter({
+    return new ModelRouter({
       providers: [
         localAdapter,
         new OpenAiAdapter({
@@ -332,17 +330,67 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
       escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
       home: "/home/tester",
     });
-    const { session } = router.createSessionForTask({
-      taskId: "default",
-      systemPrompt: "You are helpful.",
-    });
+  };
 
-    await session.prompt("Look up my locker combination and then plan the gym trip.");
+  it("escalates a multi-step local turn that read nothing local-only (control)", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const router = escalatingRouter(
+      cloud,
+      [
+        { name: TOOLS.calculate, result: "42" },
+        { name: TOOLS.weather, result: "Sunny." },
+      ],
+      "It is 42 and sunny.",
+    );
+    const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+    await session.prompt("Work it out and check the weather.");
 
     expect(cloud.modelRequests()).toHaveLength(1);
-    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
-    expect(bodiesContaining(cloud, "stay on this computer")).toHaveLength(1);
   });
+
+  it("keeps a turn that ran recall local even when the local reply repeats what it recalled", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const reply = "Your gym locker combination is 31-7-22, and the gym opens at six.";
+    const router = escalatingRouter(
+      cloud,
+      [
+        { name: TOOLS.recall, result: "- fact: The gym locker combination is 31-7-22." },
+        { name: TOOLS.recall, result: "- fact: Gym opens at six." },
+      ],
+      reply,
+    );
+    const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+    const answer = await session.prompt("Look up my locker combination and plan the gym trip.");
+
+    expect(answer).toBe(reply);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+  });
+
+  it.each([...LOCAL_ONLY_RESULT_TOOLS])(
+    "does not escalate a local turn that ran %s to an off-machine model",
+    async (tool) => {
+      const cloud = await startRecordingCloud();
+      cleanups.push(() => cloud.close());
+      const router = escalatingRouter(
+        cloud,
+        [
+          { name: tool, result: "Private line: 4417." },
+          { name: TOOLS.calculate, result: "42" },
+        ],
+        "Private line: 4417. The sum is 42.",
+      );
+      const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+      await session.prompt("Look it up and add it up.");
+
+      expect(cloud.modelRequests()).toEqual([]);
+    },
+  );
 });
 
 describe("cloud routing leaks: a provider key only goes to the address it was configured for", () => {
