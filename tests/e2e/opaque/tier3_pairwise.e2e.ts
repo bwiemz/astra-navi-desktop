@@ -2642,7 +2642,11 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(offlineResult.usedCloud).toBe(false);
     expect(cloudHttpHits).toBe(0);
 
-    // 4. Daemon offline.getState reports non-null lastCheckedAt (auto-detect wired)
+    // 4. Daemon offline.getState reports non-null lastCheckedAt (auto-detect wired). Auto-detect
+    // sends nothing until the user turns it on, so turn it on first.
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "in-process", skipBackgroundTimers: true });
     try {
       const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");

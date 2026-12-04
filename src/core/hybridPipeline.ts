@@ -872,6 +872,17 @@ export class HybridPipeline {
       eligibleForCloud.push(item);
     }
 
+    // Saved memories never go to a model off this machine, scrubbed or not, whatever the
+    // policy says of them. A run that drew on any is answered by the local model instead.
+    const memoryItems = sorted.filter((item) => item.sourceKind === "memory");
+    if (cloudLeavesMachine && memoryItems.length > 0) {
+      heldBack("Saved memories stay on this machine; the local model answered.");
+      for (const item of memoryItems) {
+        if (eligibleForCloud.includes(item)) excludedPaths.push(item.id);
+      }
+      return this.runLocalFallback(req, sorted.slice(0, maxItems), sorted.length, excludedPaths);
+    }
+
     const safeForCloud = eligibleForCloud.slice(0, maxItems);
     if (excludedPaths.length > 0 && safeForCloud.length === 0) {
       heldBack("Everything the request would draw on is kept on this machine.");

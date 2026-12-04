@@ -679,11 +679,10 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
       useRecall: true,
       maxItemsForBrief: 10,
     });
-    expect(hpRes.usedCloud).toBe(true);
-    const sentToCloud = cloudPayloads[0] ?? "";
-    expect(sentToCloud).not.toContain("SUBJ_FLD_FIN_PATH");
-    expect(sentToCloud).not.toContain("SUBJ_FLD_SSH_PATH");
-    expect(sentToCloud).toContain("SUBJ_FLD_SAFE_POS");
+    // No saved memory goes to an off-machine model, not even SUBJ_FLD_SAFE_POS (it used to):
+    // the local model answers, and nothing is sent.
+    expect(hpRes.usedCloud).toBe(false);
+    expect(cloudPayloads).toHaveLength(0);
   });
 
   it("screens ScreenTimelineConnector.recordActivity title against ExclusionPolicy BEFORE mutating entries(), SQLite screen_timeline, or MemoryStore", async () => {

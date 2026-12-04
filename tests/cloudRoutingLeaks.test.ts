@@ -735,6 +735,60 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
   });
 });
 
+describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model", () => {
+  /** A daemon whose recall can find a saved note without the meaning model (not in tests). */
+  async function daemonWithNote(): Promise<CloudDaemon> {
+    const started = await startCloudDaemon();
+    const memory = started.daemon.getMemoryStore();
+    const recall = started.daemon.getRecall();
+    if (!memory || !recall) throw new Error("no memory store or recall");
+    await memory.save({
+      kind: "fact",
+      text: "Captain's sister Mara moved to Lisbon in March.",
+      source: "explicit",
+      reason: "test",
+    });
+    const relevant = recall.relevant.bind(recall);
+    recall.relevant = (query, options) =>
+      relevant(query, { ...options, allowLexicalFallback: true });
+    return started;
+  }
+
+  it("answers from saved memories locally and sends nothing to the bound cloud model", async () => {
+    const { daemon, cloud, rpc, localSideQuestions } = await daemonWithNote();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Where did my sister Mara move?",
+      useRecall: true,
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(bodiesContaining(cloud, "Lisbon")).toEqual([]);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(result.usedCloud).toBe(false);
+    // The note was still used: the local model was given it.
+    expect(localSideQuestions.some((text) => text.includes("Lisbon"))).toBe(true);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => entry.provider)).toEqual(["openai"]);
+    expect(blocked[0]?.seenSummary).toMatch(/saved memories/i);
+  });
+
+  it("still sends a run that recalled nothing to the bound cloud model (control)", async () => {
+    const { cloud, rpc } = await daemonWithNote();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Compare quicksort and mergesort.",
+      useRecall: true,
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(bodiesContaining(cloud, "Lisbon")).toEqual([]);
+  });
+});
+
 describe("cloud routing leaks: the cost audit records off-machine attempts that did not finish", () => {
   it("records a chat turn that policy kept off the bound cloud model", async () => {
     const { daemon, cloud } = await startCloudDaemon();
