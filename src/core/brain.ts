@@ -737,6 +737,18 @@ export class Brain {
     this.abort?.abort();
   }
 
+  /**
+   * Stops one task's work and nobody else's: its messages still waiting are dropped, and
+   * its reply is stopped if it is the one being written. A queued job uses this to stop.
+   */
+  cancelTask(taskId: string): void {
+    this.backlog = this.backlog.filter((message) => message.taskId !== taskId);
+    if (this.turnActive && this.activeTaskId === taskId) {
+      this.denyAllPending();
+      this.abort?.abort();
+    }
+  }
+
   answerPermission(id: string, decision: PermissionDecision): void {
     this.pendingPermissions.get(id)?.(decision);
   }
@@ -2206,8 +2218,11 @@ export class Brain {
         renderedCommand?: string;
         renderedAction?: string;
         verdict: { decision: string; reason?: string; sensitive?: boolean };
+        /** The exact call that runs if approved (tool, target, text), from the runner. */
+        exactAction?: string;
       }): Promise<boolean> => {
         const detail =
+          ctx.exactAction ??
           ctx.renderedCommand ??
           ctx.renderedAction ??
           (Object.keys(ctx.renderedArgs).length > 0

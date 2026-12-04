@@ -931,12 +931,19 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 message: "Task runner unavailable for queued task.",
               };
             }
+            // Steps already finished by an earlier run of this job are not done again on resume.
+            let nextStep = 0;
             const run =
               workflowId && wfRt
-                ? async () => {
+                ? async ({ signal }: { signal: AbortSignal }) => {
                     const res = (await wfRt.run(workflowId, req.params ?? {}, {
                       ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
                       ...(req.approvedStepIds ? { approvedStepIds: req.approvedStepIds } : {}),
+                      signal,
+                      startAtStep: nextStep,
+                      onStepComplete: (index) => {
+                        nextStep = index + 1;
+                      },
                     })) as { ok?: boolean; reason?: string };
                     if (res && res.ok === false) {
                       throw new Error(res.reason ?? `Workflow "${workflowId}" failed.`);

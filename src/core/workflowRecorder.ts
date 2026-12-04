@@ -717,6 +717,25 @@ export class WorkflowRecorder {
     return targetPath;
   }
 
+  /**
+   * Saves a workflow under an id that has no file yet. Never replaces one: fails with
+   * EEXIST instead, so an imported workflow cannot take the place of an existing one.
+   */
+  async saveNew(workflow: WorkflowSpec): Promise<string> {
+    const parsed = WorkflowSpecSchema.parse(workflow);
+    const targetPath = this.filePathFor(parsed.id);
+    const dir = this.workflowsDir();
+    const payload = JSON.stringify(parsed, null, 2);
+    const write = this.writeChain.then(async () => {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeFile(targetPath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    });
+    // A refused write must not hold up the saves queued behind it.
+    this.writeChain = write.catch(() => undefined);
+    await write;
+    return targetPath;
+  }
+
   async load(id: string): Promise<WorkflowSpec | null> {
     if (!this.dataDir) return null;
     if (!WORKFLOW_ID_RE.test(id)) return null;

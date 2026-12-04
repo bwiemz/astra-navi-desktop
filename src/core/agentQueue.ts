@@ -35,6 +35,17 @@ export interface AgentJob {
   approvalId?: string;
 }
 
+/**
+ * What a job's `run` is given. `signal` aborts when the job is paused, cancelled, taken over,
+ * completed or failed from outside, or runs past its time limit: a run must stop at the next
+ * safe point once it fires. The queue keeps the job's slot until `run` has really returned, so
+ * a run that ignores the signal still counts against the concurrency limit.
+ */
+export interface AgentJobRunContext {
+  job: AgentJob;
+  signal: AbortSignal;
+}
+
 export interface AgentJobSpec {
   id?: string;
   title: string;
@@ -44,7 +55,9 @@ export interface AgentJobSpec {
   workflowId?: string;
   requiresApproval?: boolean;
   approvalId?: string;
-  run?: (ctx: { job: AgentJob; signal: AbortSignal }) => Promise<unknown>;
+  /** Longest one run may take before it is stopped and the job failed. Defaults to the queue's. */
+  timeoutMs?: number;
+  run?: (ctx: AgentJobRunContext) => Promise<unknown>;
 }
 
 export interface AgentQueueEvent {
@@ -56,17 +69,32 @@ export interface AgentQueueEvent {
 export interface AgentQueueManagerOptions {
   maxConcurrency?: number;
   maxQueueSize?: number;
+  /** Default time limit for one run of a job (ms). Jobs without a `run` are not timed. */
+  jobTimeoutMs?: number;
   workspaceManager?: IsolatedWorkspaceManager;
   now?: () => Date;
   onEvent?: (event: AgentQueueEvent) => void;
+}
+
+/** A queued workflow or task that has not finished in half an hour is treated as stuck. */
+export const DEFAULT_AGENT_JOB_TIMEOUT_MS = 30 * 60_000;
+const MAX_AGENT_JOB_TIMEOUT_MS = 24 * 60 * 60_000;
+
+function clampTimeout(raw: number | undefined, fallback: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return fallback;
+  return Math.min(MAX_AGENT_JOB_TIMEOUT_MS, Math.max(1, Math.floor(raw)));
 }
 
 interface InternalJobEntry {
   job: AgentJob;
   seq: number;
   requiresApproval: boolean;
-  run?: (ctx: { job: AgentJob; signal: AbortSignal }) => Promise<unknown>;
+  timeoutMs: number;
+  run?: (ctx: AgentJobRunContext) => Promise<unknown>;
   controller?: AbortController;
+  /** True from the moment `run` is called until it has settled, whatever the job's state says. */
+  inFlight: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 const JOB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
@@ -74,6 +102,7 @@ const JOB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
 export class AgentQueueManager {
   readonly maxConcurrency: number;
   readonly maxQueueSize: number;
+  readonly jobTimeoutMs: number;
   private readonly now: () => Date;
   private readonly listeners = new Set<(event: AgentQueueEvent) => void>();
   private readonly jobs = new Map<string, InternalJobEntry>();
@@ -85,6 +114,7 @@ export class AgentQueueManager {
   constructor(options: AgentQueueManagerOptions = {}) {
     this.maxConcurrency = Math.max(1, Math.min(32, Math.floor(options.maxConcurrency ?? 3)));
     this.maxQueueSize = Math.max(1, Math.min(500, Math.floor(options.maxQueueSize ?? 50)));
+    this.jobTimeoutMs = clampTimeout(options.jobTimeoutMs, DEFAULT_AGENT_JOB_TIMEOUT_MS);
     this.now = options.now ?? (() => new Date());
     this.workspaceManager = options.workspaceManager;
     if (options.onEvent) this.listeners.add(options.onEvent);
@@ -140,12 +170,27 @@ export class AgentQueueManager {
     return count;
   }
 
+  /**
+   * Slots in use: jobs shown as running, plus any job whose `run` has not returned yet. A job
+   * that was paused, cancelled or timed out keeps its slot until its work has really stopped,
+   * so pausing or cancelling can never let more than `maxConcurrency` runs go at once.
+   */
   private runningCount(): number {
     let count = 0;
     for (const entry of this.jobs.values()) {
-      if (entry.job.state === "running") count += 1;
+      if (entry.inFlight || entry.job.state === "running") count += 1;
     }
     return count;
+  }
+
+  /** Tells a job's run to stop, and stops timing it. The slot is freed when the run returns. */
+  private stopRun(entry: InternalJobEntry, why: string): void {
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    entry.controller?.abort(new Error(why));
+    entry.controller = undefined;
   }
 
   async enqueue(spec: AgentJobSpec): Promise<AgentJob> {
@@ -194,6 +239,8 @@ export class AgentQueueManager {
       job,
       seq: this.nextSeq++,
       requiresApproval: Boolean(spec.requiresApproval),
+      timeoutMs: clampTimeout(spec.timeoutMs, this.jobTimeoutMs),
+      inFlight: false,
       ...(spec.run ? { run: spec.run } : {}),
     };
     this.jobs.set(id, entry);
@@ -211,8 +258,14 @@ export class AgentQueueManager {
 
   private pump(): void {
     while (this.runningCount() < this.maxConcurrency) {
+      // A job whose previous run is still winding down waits for it: one job never runs twice at once.
       const queued = [...this.jobs.values()]
-        .filter((e) => e.job.state === "queued" && !this.isWorkspaceUnderUserControl(e.job.workspaceId))
+        .filter(
+          (e) =>
+            e.job.state === "queued" &&
+            !e.inFlight &&
+            !this.isWorkspaceUnderUserControl(e.job.workspaceId),
+        )
         .sort((a, b) => b.job.priority - a.job.priority || a.seq - b.seq);
       const next = queued[0];
       if (!next) break;
@@ -234,26 +287,53 @@ export class AgentQueueManager {
     }
 
     const runner = entry.run;
+    entry.inFlight = true;
+    const timer = setTimeout(() => {
+      if (entry.controller !== controller || entry.job.state !== "running") return;
+      entry.timer = undefined;
+      const why = `Timed out after ${entry.timeoutMs} ms.`;
+      this.stopRun(entry, why);
+      this.setState(entry, "failed");
+      entry.job.finishedAt = this.now().toISOString();
+      entry.job.error = why;
+      this.emit("failed", entry.job);
+    }, entry.timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    entry.timer = timer;
+
+    const settle = (
+      outcome: { ok: true; output: unknown } | { ok: false; error: unknown },
+    ): void => {
+      entry.inFlight = false;
+      const current = entry.controller === controller;
+      if (current) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        entry.timer = undefined;
+        entry.controller = undefined;
+      }
+      if (current && entry.job.state === "running" && !controller.signal.aborted) {
+        entry.job.finishedAt = this.now().toISOString();
+        if (outcome.ok) {
+          this.setState(entry, "done");
+          entry.job.output = outcome.output;
+          this.emit("done", entry.job);
+        } else {
+          this.setState(entry, "failed");
+          entry.job.error =
+            outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          this.emit("failed", entry.job);
+        }
+      }
+      // The slot this run held is free only now.
+      this.pump();
+    };
+
     void Promise.resolve()
       .then(() => runner({ job: structuredClone(entry.job), signal: controller.signal }))
-      .then((output) => {
-        if (entry.job.state !== "running" || controller.signal.aborted) return;
-        this.setState(entry, "done");
-        entry.job.finishedAt = this.now().toISOString();
-        entry.job.output = output;
-        entry.controller = undefined;
-        this.emit("done", entry.job);
-        this.pump();
-      })
-      .catch((err: unknown) => {
-        if (entry.job.state !== "running" || controller.signal.aborted) return;
-        this.setState(entry, "failed");
-        entry.job.finishedAt = this.now().toISOString();
-        entry.job.error = err instanceof Error ? err.message : String(err);
-        entry.controller = undefined;
-        this.emit("failed", entry.job);
-        this.pump();
-      });
+      .then(
+        (output) => settle({ ok: true, output }),
+        (error: unknown) => settle({ ok: false, error }),
+      );
   }
 
   async pause(id: string): Promise<AgentJob> {
@@ -265,8 +345,7 @@ export class AgentQueueManager {
     if (entry.job.state === "paused") {
       throw new Error(`Agent job "${id}" is already paused.`);
     }
-    entry.controller?.abort();
-    entry.controller = undefined;
+    this.stopRun(entry, "Paused.");
     this.setState(entry, "paused");
     this.emit("paused", entry.job);
     this.pump();
@@ -300,8 +379,7 @@ export class AgentQueueManager {
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Cannot cancel job "${id}" in terminal state "${entry.job.state}".`);
     }
-    entry.controller?.abort();
-    entry.controller = undefined;
+    this.stopRun(entry, "Cancelled.");
     this.setState(entry, "cancelled");
     entry.job.finishedAt = this.now().toISOString();
     this.emit("cancelled", entry.job);
@@ -315,7 +393,7 @@ export class AgentQueueManager {
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Job "${id}" is already in terminal state "${entry.job.state}".`);
     }
-    entry.controller = undefined;
+    this.stopRun(entry, "Marked done from outside the queue.");
     this.setState(entry, "done");
     entry.job.finishedAt = this.now().toISOString();
     if (output !== undefined) entry.job.output = output;
@@ -330,7 +408,7 @@ export class AgentQueueManager {
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Job "${id}" is already in terminal state "${entry.job.state}".`);
     }
-    entry.controller = undefined;
+    this.stopRun(entry, "Marked failed from outside the queue.");
     this.setState(entry, "failed");
     entry.job.finishedAt = this.now().toISOString();
     entry.job.error = error;
@@ -348,8 +426,7 @@ export class AgentQueueManager {
         control === "user_control" &&
         (entry.job.state === "running" || entry.job.state === "queued")
       ) {
-        entry.controller?.abort();
-        entry.controller = undefined;
+        this.stopRun(entry, "The user took over this workspace.");
         this.setState(entry, "takeover");
         this.emit("takeover", entry.job);
         changed = true;
@@ -382,8 +459,7 @@ export class AgentQueueManager {
     this.unsubscribeWorkspace = undefined;
     for (const entry of this.jobs.values()) {
       if (!TERMINAL_AGENT_STATES.has(entry.job.state)) {
-        entry.controller?.abort();
-        entry.controller = undefined;
+        this.stopRun(entry, "The queue was shut down.");
         this.setState(entry, "cancelled");
         entry.job.finishedAt = this.now().toISOString();
       }
@@ -403,7 +479,16 @@ export interface WorkspaceWorkflowRuntimeRef {
       params?: Record<string, unknown>,
       options?: {
         dryRun?: boolean;
+        /**
+         * Step approvals: a key from `workflow.preview` (bound to that step and its exact
+         * content), or a bare step id that names exactly one step of the workflow.
+         */
         approvedStepIds?: readonly string[];
+        /** Stops the run between and within steps. */
+        signal?: AbortSignal;
+        /** First step to run (0-based), for carrying on after a pause without redoing steps. */
+        startAtStep?: number;
+        onStepComplete?: (stepIndex: number) => void;
         approveStep?: (ctx: {
           stepIndex: number;
           step: { id: string };
