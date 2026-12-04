@@ -19,6 +19,7 @@ Things that behave differently after upgrading:
 - **The recall model waits for your yes.** Until you allow it (`astra models recall download`, the `model.recall.allow` RPC, or Settings -> Her memory), recall matches words only and nothing is downloaded for it.
 - **The Workbench's "Cross-Source Memory Bridges" switch (`tier10.semanticBridges`) is removed.** It changed nothing; an older `config.json` that sets it still loads, and the key is dropped.
 - **`borrow_phone_camera` says at once that it cannot take a picture** and asks you nothing; there is no camera transport yet.
+- **Benchmarks:** the three brain tiers were re-measured on the final commit of these fixes (212 cases each, honesty three more times). Nothing leaked in any run; the scores and what was checked about them are in `evals/results/BENCHMARKS.md` §17, and the README table now shows them. Stated test counts are now the measured 311 unit and 78 e2e files.
 
 ### Fixed — External review fixes (2026-12-04)
 

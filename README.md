@@ -7,7 +7,7 @@ Everything runs on your own computer by default. There is no account to create, 
 - **Codebase & Evaluation Suite:** Open-source under the **[MIT License](LICENSE)** ([`bwiemz/astra-navi-desktop`](https://github.com/bwiemz/astra-navi-desktop))
 - **Architecture & Open Ecosystem Specs:** Full 8-pillar design (with all M1–M5 capabilities tracked and verified in **[docs/CLAIMS.md](docs/CLAIMS.md)**) in **[docs/ARCHITECTURE_UPGRADE_PLAN.md](docs/ARCHITECTURE_UPGRADE_PLAN.md)**, protocol/security spec in **[docs/OPEN_SPEC.md](docs/OPEN_SPEC.md)**, and local REST/SSE OpenAPI 3.1 contract in **[docs/api/openapi.yaml](docs/api/openapi.yaml)**
 - **Security Architecture & Audits:** Documented in **[SECURITY.md](SECURITY.md)** (`npm run eval -- --fuzz`, `npm run eval -- --audit`, `npm run test:e2e`, and `tests/securityBoundariesAudit.test.ts`)
-- **Benchmarks & GPU Verification:** Live RTX PRO 4500 Blackwell 212-case 4B/9B/27B evals (up to **`95.7%`** overall on 27B and **`89.5%`** on 4B, **`100%` Nothing Leaked**), prompt budgets, routing coverage, rolling catalog verification, and cross-platform live VM validation in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**
+- **Benchmarks & GPU Verification:** Live RTX PRO 4500 Blackwell 212-case 4B/9B/27B evals (**`90.5%`** overall on 27B and **`85.9%`** on 4B, re-measured `2026-12-04`, **`100%` Nothing Leaked**), prompt budgets, routing coverage, rolling catalog verification, and cross-platform live VM validation in **[evals/results/BENCHMARKS.md](evals/results/BENCHMARKS.md)**
 - **Default 3D Character & BYO VRM / MMD / 2D Rigs:** Ships with compiled **Astra Navi** (`assets/models/ai-navigator/`, All-Rights-Reserved bundled-app asset license), native **VRM 1.0** (`VRMC_springBone` + blendshapes + `.vrma`), encrypted **MMD `.pmx`/`.vmd`** bundles, and MIT **Layered Sprite 2D Rigs** — see **[NOTICE.md](NOTICE.md)**
 - **Cross-Platform Runtime:** Built behind [`PlatformAdapter`](src/core/platform/adapter.ts) + headless [`AstraDaemon`](src/daemon/runtime.ts) across Linux (X11 & Wayland), Windows 11, macOS, Android, and iOS — see **[CONTRIBUTING.md](CONTRIBUTING.md)**
 
@@ -128,13 +128,13 @@ Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aich
 
 ## Brain Tiers & Verified GPU Performance
 
-Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the expanded **212-case, 11-category suite** (`--fitting-tools`, `2026-11-30`):
+Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the expanded **212-case, 11-category suite** (`--fitting-tools`, `2026-12-04`, final review-fix commit; one run per tier, so single categories move by several points between runs, see [BENCHMARKS §17](evals/results/BENCHMARKS.md#17-final-review-fix-re-measurement-2026-12-04)):
 
 | Tier | Model | Download | Peak Own VRAM | Core-179 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.3%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`88.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
-| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.0%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
+| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`81.2%`** | **`85.9%`** | `80.0%` | **`100%`** | `1.15 s` | `186.5 tok/s` |
+| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`84.3%`** | **`85.7%`** | `93.3%` | **`100%`** | `1.77 s` | `124.1 tok/s` |
+| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`88.6%`** | **`90.5%`** | `93.3%` | **`100%`** | `4.39 s` | `44.2 tok/s` |
 | `qwen3.5-35b-a3b-moe` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | ~24 GB (`3B` active) | `pending_gpu` | — | — | — | — | — |
 | `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB (`10B` active) | `pending_gpu` | — | — | — | — | — |
 
