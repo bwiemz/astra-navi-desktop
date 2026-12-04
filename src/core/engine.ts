@@ -52,6 +52,7 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
+import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { isLocalOnlyLocality, type ProviderKind, type ProviderLocality } from "./providers/types.ts";
@@ -2895,6 +2896,14 @@ export class LocalEngine {
       } finally {
         this.download = null;
       }
+    }
+    if (chosen.download) {
+      // A catalog model is used only when it is the file pinned for it: one downloaded before
+      // digests were pinned, or put at its path by other means, is checked once here (a fresh
+      // download was checked before it was moved into place). A mismatch removes the file, so
+      // the next attempt downloads the pinned one, and this turn fails with the reason.
+      options.onStatus({ stage: "loading", label: chosen.label });
+      await ensureFileMatchesPin(chosen.path, { sha256: chosen.download.sha256 }, chosen.label);
     }
     // Settings may have changed while the download ran; what was asked for then is stale.
     if (this.options.choice !== options.choice || this.disposed) {

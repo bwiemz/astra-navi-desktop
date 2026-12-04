@@ -135,7 +135,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
           expectedSha256: "0".repeat(64),
           fetchImpl: vi.fn(async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
         }),
-      ).rejects.toThrow(/SHA-256 verification failed/i);
+      ).rejects.toThrow(/does not match the SHA-256 .* its publisher lists/i);
       await expect(stat(`${badDest}.part`)).rejects.toThrow();
 
       // Abort mid-stream with cleanupPartialOnAbort cleans up .part
@@ -145,6 +145,7 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
         downloadModelResumable({
           url: "https://example.local/abort.gguf",
           destPath: abortDest,
+          expectedSha256: expectedSha,
           cleanupPartialOnAbort: true,
           signal: controller.signal,
           fetchImpl: vi.fn(async () => {
