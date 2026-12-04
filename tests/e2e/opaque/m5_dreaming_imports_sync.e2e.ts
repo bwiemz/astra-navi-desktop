@@ -443,6 +443,8 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     const coordinator = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => reachable,
       onReplayJob: async (job) => {
         replayedPayloads.push(job.payload);

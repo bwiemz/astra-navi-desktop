@@ -2499,6 +2499,8 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     const replayed: string[] = [];
     const offline = new OfflineCoordinator({
       outboxFile: join(envA.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => online,
       onReplayJob: async (job) => {
         replayed.push(job.idempotencyKey);
@@ -2611,6 +2613,8 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     // 3. OfflineCoordinator + HybridPipeline enforce 0 cloud requests when offline
     const offline = new OfflineCoordinator({
       outboxFile: join(env.dataDir, "offline-outbox.json"),
+      // Auto-detection is off unless asked for; this coordinator probes.
+      autoDetect: true,
       probeConnectivity: async () => false,
     });
     const state = await offline.checkConnectivity();

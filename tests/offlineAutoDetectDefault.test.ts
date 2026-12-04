@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
-import type { NetworkInterfacesProvider } from "../src/core/offlineCoordinator.ts";
+import {
+  OfflineCoordinator,
+  type NetworkInterfacesProvider,
+} from "../src/core/offlineCoordinator.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { startRecordingCloud, type RecordingCloud } from "./helpers/recordingCloud.ts";
@@ -149,5 +152,54 @@ describe("offline auto-detection in a config written by an older version", () =>
     const reloaded = new ConfigStore(file);
     await reloaded.load();
     expect(reloaded.value.offline.autoDetect).toBe(true);
+  });
+});
+
+describe("turning offline auto-detection off", () => {
+  it("does not leave the app offline from what auto-detection last saw", async () => {
+    const dir = await tempDir();
+    const store = new ConfigStore(join(dir, "config.json"));
+    await store.load();
+    await store.update({ offline: { ...store.value.offline, autoDetect: true } });
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      // No network interface at all: auto-detection takes the app offline at start.
+      networkInterfaces: () => ({}),
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const offline = daemon.getOfflineCoordinator();
+    if (!offline) throw new Error("no offline coordinator");
+    expect(offline.isOffline()).toBe(true);
+
+    const handler = daemon.getRegisteredRpcHandler("offline.setAutoDetect");
+    if (!handler) throw new Error("no offline.setAutoDetect handler");
+    await handler({ autoDetect: false }, { emitEvent: () => undefined, principal: "test" });
+
+    expect(offline.isOffline()).toBe(false);
+    expect(offline.getState()).toMatchObject({ online: true, mode: "normal", reason: null });
+  });
+
+  it("keeps offline mode the user forced", () => {
+    const offline = new OfflineCoordinator({ forcedOffline: true, autoDetect: true });
+    offline.setAutoDetect(false);
+    expect(offline.isOffline()).toBe(true);
+  });
+
+  it("is off in a coordinator made without saying, so it probes nothing", async () => {
+    let probes = 0;
+    const offline = new OfflineCoordinator({
+      probeConnectivity: () => {
+        probes += 1;
+        return Promise.resolve(false);
+      },
+    });
+
+    const state = await offline.checkConnectivity();
+
+    expect(probes).toBe(0);
+    expect(state).toMatchObject({ autoDetect: false, online: true });
   });
 });
