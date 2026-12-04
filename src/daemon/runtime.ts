@@ -17,6 +17,7 @@ import { takeAwayMessage } from "../core/awayMessage.ts";
 import { Brain } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
+import { SealedConfigSecrets } from "../core/configSecrets.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
 import {
@@ -1943,6 +1944,8 @@ export class AstraDaemon {
     encryptedStore.verifyKeyAccess();
     this.encryptedStore = encryptedStore;
 
+    // Listener tokens are sealed, never left in config.json.
+    this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
     await this.config.load();
 
     this.startupGuard = new StartupGuard(this.dataPath, 2);

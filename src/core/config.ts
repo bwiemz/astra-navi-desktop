@@ -4,6 +4,12 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
+import {
+  collectConfigSecrets,
+  mergeConfigSecrets,
+  withoutConfigSecrets,
+  type ConfigSecretVault,
+} from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
@@ -582,9 +588,19 @@ export class ConfigStore {
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
+  /** Where secret settings (listener tokens) are sealed instead of config.json. */
+  private vault: ConfigSecretVault | null = null;
 
   constructor(file: string) {
     this.file = file;
+  }
+
+  /**
+   * Keeps secret settings out of config.json: they are written to the vault and blanked
+   * on disk, and merged back in memory on load. Plain-text ones found on load are sealed.
+   */
+  useSecretVault(vault: ConfigSecretVault | null): void {
+    this.vault = vault;
   }
 
   async load(): Promise<Config> {
@@ -595,6 +611,18 @@ export class ConfigStore {
       const parsed = ConfigSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
         this.current = parsed.data;
+        let plaintextSecrets = false;
+        if (this.vault) {
+          let sealed: Record<string, string> = {};
+          try {
+            sealed = this.vault.read();
+          } catch (error) {
+            console.warn("[config] could not read sealed settings:", error);
+          }
+          const merged = mergeConfigSecrets(this.current, sealed);
+          this.current = merged.config;
+          plaintextSecrets = merged.plaintextFound;
+        }
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
@@ -621,6 +649,8 @@ export class ConfigStore {
             character: { ...this.current.character, wakeAliasMigrated: true },
           });
         }
+        // Tokens an earlier version wrote in plain text: seal them and blank config.json.
+        if (plaintextSecrets) await this.update({});
       } else {
         console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
         this.current = {
@@ -648,10 +678,18 @@ export class ConfigStore {
   update(patch: Partial<Config>): Promise<void> {
     this.current = { ...this.current, ...patch };
     this.onChange?.();
-    const snapshot = JSON.stringify(this.current, null, 2);
+    const vault = this.vault;
+    const secrets = vault ? collectConfigSecrets(this.current) : {};
+    const snapshot = JSON.stringify(
+      vault ? withoutConfigSecrets(this.current) : this.current,
+      null,
+      2,
+    );
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        // Sealed first, so a token is never blanked on disk before it is kept elsewhere.
+        vault?.write(secrets);
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
         try {
