@@ -27,7 +27,7 @@ export function renderWorkbenchWave2Panel(
     el(
       "p",
       "muted",
-      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline, and LAN Peer Sync supports encrypted CRDT deltas (inbound /sync listener is opt-in and off by default).",
+      "Approved Ed25519-signed plugins run inside rootless Linux bubblewrap (bwrap) and wire into live chat, daemon RPCs, and CLI (failing closed on macOS/Windows or when bwrap is unavailable). Local Vault RAG feeds Recall & HybridPipeline. Encrypted memory sync works between devices paired with a one-time code in a terminal (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   wrap.append(previewBanner);
@@ -130,7 +130,7 @@ export function renderWorkbenchWave2Panel(
   syncCard.append(protectionsRow);
 
   if (snapshot.lanPeers.length === 0) {
-    syncCard.append(el("div", "muted", "No LAN peers paired yet."));
+    syncCard.append(el("div", "muted", "No LAN peers listed yet."));
   } else {
     for (const peer of snapshot.lanPeers) {
       const row = el("div", "list-row row-between");
@@ -179,7 +179,7 @@ export function renderWorkbenchWave2Panel(
   const peerPemInput = document.createElement("textarea");
   peerPemInput.rows = 3;
   peerPemInput.placeholder = "-----BEGIN PUBLIC KEY----- (Ed25519 SPKI PEM)";
-  const pairBtn = el("button", "btn-primary", "Pair LAN Peer");
+  const pairBtn = el("button", "btn-primary", "Add to Peer List");
   pairBtn.type = "button";
   pairBtn.dataset.action = "wave2-peer-pair";
   pairBtn.addEventListener("click", async () => {
@@ -198,7 +198,16 @@ export function renderWorkbenchWave2Panel(
     }
     await ops.refresh();
   });
-  peerGrid.append(peerRow1, peerPemInput, pairBtn);
+  peerGrid.append(
+    peerRow1,
+    peerPemInput,
+    pairBtn,
+    el(
+      "p",
+      "muted",
+      "Adding a device here only lists it. It syncs once paired with a one-time code: run astra sync pair-code on one device and astra sync pair on the other.",
+    ),
+  );
   syncCard.append(peerGrid);
 
   // 3. Opt-In Signed Plugins & Permission Scopes

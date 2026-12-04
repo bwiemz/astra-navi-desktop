@@ -556,7 +556,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         });
         return {
           ok: true,
-          message: `Paired LAN peer "${id}" (${validated.normalizedEndpoint}, fp ${fingerprintPem(pem)}).`,
+          message: `Listed LAN peer "${id}" (${validated.normalizedEndpoint}, fp ${fingerprintPem(pem)}). It syncs once paired with a one-time code (astra sync pair-code / astra sync pair).`,
         };
       },
     );
