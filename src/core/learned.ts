@@ -42,6 +42,8 @@ export interface MemoryManagerEntry {
   alwaysInPrompt: boolean;
   whyRemembered: string;
   sourceExcerpt: string | null;
+  /** Present when a background pass found notes that disagree with this one. */
+  needsReview?: { reason: string; conflictsWith: string[]; flaggedAt: string };
 }
 
 export interface MemoryManagerSnapshot {
@@ -145,6 +147,15 @@ export function inspectMemoryItem(memory: Memory): MemoryManagerEntry {
     alwaysInPrompt: pinned || ALWAYS_LOADED_KINDS.has(memory.kind),
     whyRemembered: explainWhyRemembered(memory),
     sourceExcerpt: memory.sourceExcerpt?.trim() || null,
+    ...(memory.reviewNeeded
+      ? {
+          needsReview: {
+            reason: memory.reviewNeeded.reason,
+            conflictsWith: [...memory.reviewNeeded.conflictsWith],
+            flaggedAt: memory.reviewNeeded.flaggedAt,
+          },
+        }
+      : {}),
   };
 }
 

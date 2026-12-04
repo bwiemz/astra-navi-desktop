@@ -2,7 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli/index.ts";
+import { deduplicateMemories, runNightlyHygiene } from "../src/core/hygiene.ts";
+import type { Memory } from "../src/core/memory.ts";
 import type { DreamingReport, DreamingWindowState } from "../src/core/memoryDreamer.ts";
+import { negationCount, oppositePolarity } from "../src/core/polarity.ts";
+import { packVector } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const tempDirs: string[] = [];
@@ -34,10 +39,9 @@ const OPEN_WINDOW: Partial<DreamingWindowState> = {
   conversationActive: false,
 };
 
-async function startDaemon(
-  probe: () => Partial<DreamingWindowState>,
-): Promise<{
+async function startDaemon(probe: () => Partial<DreamingWindowState>): Promise<{
   daemon: AstraDaemon;
+  dir: string;
   run: (params: Record<string, unknown>) => Promise<DreamingReport>;
 }> {
   const dir = await makeTempDir("astra-dream-gates-");
@@ -55,6 +59,7 @@ async function startDaemon(
   await setEnabled({ enabled: true }, { emitEvent: () => undefined });
   return {
     daemon,
+    dir,
     run: async (params) => (await rpcRun(params, { emitEvent: () => undefined })) as DreamingReport,
   };
 }
@@ -98,5 +103,207 @@ describe("dreaming.run cannot override the idle gates", () => {
     } finally {
       await daemon.stop();
     }
+  });
+});
+
+/** A unit vector pointing mostly along the first axis, tilted by `tilt` into the second. */
+function nearVector(tilt: number): Float32Array {
+  const v = new Float32Array(8);
+  v[0] = 1;
+  v[1] = tilt;
+  const norm = Math.hypot(1, tilt);
+  v[0] = 1 / norm;
+  v[1] = tilt / norm;
+  return v;
+}
+
+/** Stores a passage embedding exactly where Recall keeps real ones, so dreaming reads it. */
+function storeVector(daemon: AstraDaemon, id: string, vector: Float32Array): void {
+  const store = daemon.getStore();
+  if (!store) throw new Error("expected the daemon's store");
+  store.run(
+    "INSERT OR REPLACE INTO memory_vectors (id, kind, hash, vector) VALUES (?, 'passage', ?, ?)",
+    id,
+    `test-${id}`,
+    packVector(vector),
+  );
+}
+
+describe("dreaming never merges a fact with its own denial", () => {
+  it("polarity: negations, contractions and opposite words are told apart from restatements", () => {
+    expect(oppositePolarity("I am allergic to penicillin", "I am not allergic to penicillin")).toBe(
+      true,
+    );
+    expect(oppositePolarity("Owner likes cilantro", "Owner doesn't like cilantro")).toBe(true);
+    expect(oppositePolarity("Owner likes cilantro", "Owner dislikes cilantro")).toBe(true);
+    expect(oppositePolarity("Owner doesn't like cilantro", "Owner does not like cilantro")).toBe(
+      false,
+    );
+    expect(oppositePolarity("Owner never drinks coffee", "Owner does not drink coffee")).toBe(
+      false,
+    );
+    expect(oppositePolarity("I like green tea", "I really like green tea")).toBe(false);
+    expect(negationCount("我不喜欢香菜")).toBe(1);
+  });
+
+  it("keeps both penicillin notes, queues them for review, and still merges true duplicates (real daemon RPC)", async () => {
+    const { daemon, dir, run } = await startDaemon(() => ({ ...OPEN_WINDOW }));
+    let allergicId: string;
+    let notAllergicId: string;
+    try {
+      const memory = daemon.getMemoryStore();
+      if (!memory) throw new Error("expected the memory store");
+      // Saved the way the remember tool saves: the owner's own words.
+      const allergic = await memory.save({
+        kind: "profile",
+        text: "I am allergic to penicillin",
+        source: "explicit",
+        validFrom: "2026-10-01T09:00:00.000Z",
+      });
+      const notAllergic = await memory.save({
+        kind: "profile",
+        text: "I am not allergic to penicillin",
+        source: "explicit",
+        validFrom: "2026-11-01T09:00:00.000Z",
+      });
+      const tea = await memory.save({
+        kind: "preference",
+        text: "I like green tea",
+        source: "explicit",
+      });
+      const teaAgain = await memory.save({
+        kind: "preference",
+        text: "I really like green tea",
+        source: "explicit",
+      });
+      allergicId = allergic.memory.id;
+      notAllergicId = notAllergic.memory.id;
+      // Sentence embeddings put a statement and its denial almost on top of each other.
+      storeVector(daemon, allergicId, nearVector(0));
+      storeVector(daemon, notAllergicId, nearVector(0.25)); // cosine ~0.97
+      storeVector(daemon, tea.memory.id, new Float32Array([0, 0, 1, 0, 0, 0, 0, 0]));
+      storeVector(daemon, teaAgain.memory.id, new Float32Array([0, 0, 1, 0.2, 0, 0, 0, 0]));
+
+      const report = await run({});
+      expect(report.ran).toBe(true);
+      expect(report.invalidatedIds).not.toContain(allergicId);
+      expect(report.invalidatedIds).not.toContain(notAllergicId);
+      expect(memory.get(allergicId)?.validUntil ?? null).toBeNull();
+      expect(memory.get(notAllergicId)?.validUntil ?? null).toBeNull();
+      expect(report.reviewQueued.map((item) => [...item.ids].sort())).toContainEqual(
+        [allergicId, notAllergicId].sort(),
+      );
+      expect(memory.get(allergicId)?.reviewNeeded?.conflictsWith).toEqual([notAllergicId]);
+      expect(memory.get(notAllergicId)?.reviewNeeded?.conflictsWith).toEqual([allergicId]);
+
+      // Dedupe still works for a real restatement.
+      expect(report.mergedGroups).toHaveLength(1);
+      expect([tea.memory.id, teaAgain.memory.id]).toContain(
+        report.mergedGroups[0]?.invalidatedDuplicateIds[0],
+      );
+
+      const listReview = daemon.getRegisteredRpcHandler("memory.review.list");
+      const listed = (await listReview?.({}, { emitEvent: () => undefined })) as {
+        items: { id: string; needsReview?: unknown; conflictsWith: { id: string }[] }[];
+      };
+      expect(listed.items.map((item) => item.id).sort()).toEqual(
+        [allergicId, notAllergicId].sort(),
+      );
+      expect(listed.items.every((item) => item.needsReview !== undefined)).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
+
+    // The owner sees the same queue from the CLI, and settles it there.
+    const cli = async (args: string[]): Promise<string> => {
+      let stdout = "";
+      const code = await runCli(args, {
+        stdout: { write: (s) => void (stdout += s) },
+        stderr: { write: () => undefined },
+        createDaemon: () =>
+          new AstraDaemon({
+            dataDirOverride: dir,
+            startIpcServer: false,
+            skipBackgroundTimers: true,
+          }),
+      });
+      expect(code).toBe(0);
+      return stdout;
+    };
+    const listedByCli = JSON.parse(await cli(["memory", "review", "--standalone", "--json"])) as {
+      items: { id: string }[];
+    };
+    expect(listedByCli.items.map((item) => item.id).sort()).toEqual(
+      [allergicId, notAllergicId].sort(),
+    );
+    expect(await cli(["memory", "review", "resolve", allergicId, "--standalone"])).toContain(
+      "Cleared",
+    );
+    expect(await cli(["memory", "review", "--standalone"])).toContain("Nothing is waiting");
+  });
+
+  it("does not settle two different owner values for one slot by itself", async () => {
+    const { daemon, run } = await startDaemon(() => ({ ...OPEN_WINDOW }));
+    try {
+      const memory = daemon.getMemoryStore();
+      if (!memory) throw new Error("expected the memory store");
+      const older = await memory.save({
+        kind: "fact",
+        text: "Owner's blood type is A+",
+        source: "explicit",
+        subject: "owner",
+        field: "blood_type",
+        value: "A+",
+        validFrom: "2026-09-01T00:00:00.000Z",
+      });
+      const newer = await memory.save({
+        kind: "fact",
+        text: "Owner's blood type is O-",
+        source: "explicit",
+        subject: "owner",
+        field: "blood_type",
+        value: "O-",
+        validFrom: "2026-10-01T00:00:00.000Z",
+      });
+      const report = await run({});
+      expect(report.ran).toBe(true);
+      expect(report.supersededIds).not.toContain(older.memory.id);
+      expect(memory.get(older.memory.id)?.validUntil ?? null).toBeNull();
+      expect(report.reviewQueued.map((item) => [...item.ids].sort())).toContainEqual(
+        [older.memory.id, newer.memory.id].sort(),
+      );
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("nightly hygiene keeps opposite notes and reports them as a contradiction", async () => {
+    const at = "2026-11-01T00:00:00.000Z";
+    const note = (id: string, text: string): Memory => ({
+      id,
+      kind: "profile",
+      text,
+      points: [],
+      tags: [],
+      createdAt: at,
+      updatedAt: at,
+      hits: 0,
+    });
+    const memories = [
+      note("p1", "I am allergic to penicillin"),
+      note("p2", "I am not allergic to penicillin"),
+    ];
+    const vectors = new Map([
+      ["p1", nearVector(0)],
+      ["p2", nearVector(0.25)],
+    ]);
+    expect(deduplicateMemories(memories, vectors).dropIds).toEqual([]);
+    const report = await runNightlyHygiene({
+      window: { enabled: true, onAcPower: true, gameActive: false, idleMinutes: 30, hour: 3 },
+      memories,
+      vectors,
+    });
+    expect(report.deduped.dropIds).toEqual([]);
+    expect(report.contradictions.some((c) => c.kind === "polarity")).toBe(true);
   });
 });

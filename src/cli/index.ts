@@ -124,6 +124,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
+      "  astra memory review [resolve <id>] [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
@@ -919,6 +920,68 @@ export async function runCli(
         return 1;
       }
       return 0;
+    }
+
+    if (cmd === "memory") {
+      const callMemoryRpc = async (
+        method: string,
+        rpcParams: Record<string, unknown> = {},
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Memory handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (sub === "review") {
+        const action = positional[2];
+        if (action === "resolve") {
+          const id = positional[3]?.trim() ?? "";
+          if (!id) throw new Error("Usage: astra memory review resolve <id>");
+          const result = (await callMemoryRpc("memory.review.resolve", { id })) as {
+            resolved: boolean;
+          };
+          out.write(
+            asJson
+              ? `${JSON.stringify(result, null, 2)}\n`
+              : result.resolved
+                ? `Cleared the review mark on ${id}.\n`
+                : `${id} was not waiting for review.\n`,
+          );
+          return 0;
+        }
+        if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
+        const result = (await callMemoryRpc("memory.review.list")) as {
+          items: {
+            id: string;
+            text: string;
+            reason: string;
+            conflictsWith: { id: string; text: string }[];
+          }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else if (result.items.length === 0) {
+          out.write("Nothing is waiting for your review.\n");
+        } else {
+          for (const item of result.items) {
+            out.write(`- [${item.id}] ${item.text}\n    ${item.reason}\n`);
+            for (const other of item.conflictsWith) {
+              out.write(`    disagrees with [${other.id}] ${other.text}\n`);
+            }
+          }
+        }
+        return 0;
+      }
+
+      throw new Error(`Unknown memory subcommand: ${sub ?? ""}`);
     }
 
     if (cmd === "sync") {

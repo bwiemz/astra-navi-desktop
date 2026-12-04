@@ -1739,6 +1739,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };
@@ -1755,6 +1756,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };

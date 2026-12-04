@@ -868,6 +868,33 @@ export function registerMemorySubsystem(
         return { ok: true, removed, id };
       },
 
+      // Notes a background pass found to disagree; nothing was changed on the owner's behalf.
+      "memory.review.list": () => {
+        const { memory } = resolveContext();
+        const visible = (m: Memory): boolean => !deps.exclusionPolicy?.isMemoryExcluded(m);
+        return {
+          items: memory
+            .needingReview()
+            .filter((entry) => visible(entry.memory))
+            .map((entry) => ({
+              ...inspectMemoryItem(entry.memory),
+              reason: entry.memory.reviewNeeded?.reason ?? "",
+              flaggedAt: entry.memory.reviewNeeded?.flaggedAt ?? null,
+              conflictsWith: entry.conflictsWith
+                .filter(visible)
+                .map((other) => ({ id: other.id, kind: other.kind, text: other.text })),
+            })),
+        };
+      },
+
+      "memory.review.resolve": async (params) => {
+        const { memory } = resolveContext();
+        const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+        if (!id) throw new Error('memory.review.resolve requires a non-empty "id".');
+        const resolved = await memory.resolveReview(id);
+        return { ok: true, resolved, id };
+      },
+
       "memory.episodes": (params) => {
         const { store } = resolveContext();
         const episodic = getEpisodic(daemon, store);

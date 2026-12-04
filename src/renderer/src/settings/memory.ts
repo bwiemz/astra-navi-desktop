@@ -41,7 +41,15 @@ function renderList(onView: (fresh: SettingsView) => void): void {
   const q = searchQuery.trim().toLowerCase();
   const visible = currentSnapshot.entries.filter((entry) => {
     if (filterKind === "pinned" && !entry.pinned) return false;
-    if (filterKind !== "all" && filterKind !== "pinned" && entry.kind !== filterKind) return false;
+    if (filterKind === "review" && !entry.needsReview) return false;
+    if (
+      filterKind !== "all" &&
+      filterKind !== "pinned" &&
+      filterKind !== "review" &&
+      entry.kind !== filterKind
+    ) {
+      return false;
+    }
     if (!q) return true;
     return (
       entry.text.toLowerCase().includes(q) ||
@@ -85,6 +93,14 @@ function renderList(onView: (fresh: SettingsView) => void): void {
         pinBadge.className = "mcp-badge mcp-badge-ok";
         pinBadge.textContent = "Pinned";
         badgeGroup.append(pinBadge);
+      }
+
+      if (entry.needsReview) {
+        const reviewBadge = document.createElement("span");
+        reviewBadge.className = "mcp-badge mcp-badge-off";
+        reviewBadge.textContent = "Needs your review";
+        reviewBadge.title = `${entry.needsReview.reason} (disagrees with ${entry.needsReview.conflictsWith.join(", ")})`;
+        badgeGroup.append(reviewBadge);
       }
 
       const srcBadge = document.createElement("span");

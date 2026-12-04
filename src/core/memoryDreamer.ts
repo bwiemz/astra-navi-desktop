@@ -11,6 +11,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
+import { oppositePolarity } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
@@ -20,8 +21,12 @@ import { unpackVector, type HerStore } from "./store.ts";
  * Runs strictly when the user is away and no game is active (plus optional AC/thermal guards):
  * - Deduplicates and consolidates verified `owner_direct` / `agent_inferred` facts,
  *   bi-temporally invalidating redundant entries (`valid_until = now`, `invalidated_by_episode_id`).
- * - Resolves same-tier `(subject, field)` supersessions without ever letting `agent_inferred`
- *   silently overwrite `owner_direct` or pinned beliefs (surfaces conflicts for owner review).
+ *   Only true duplicates merge: two notes where one denies the other ("allergic" against
+ *   "not allergic") are a contradiction, however similar their embeddings.
+ * - Never settles a contradiction itself. Notes that disagree (opposite polarity, or different
+ *   values for one `(subject, field)`) all stay as they are and are marked "needs your
+ *   review" for the owner. The one thing it does settle: an `agent_inferred` guess that the
+ *   owner's own newer (or pinned) word has replaced.
  * - Materializes missing entity-graph edges for verified structured facts.
  * - NEVER promotes, consolidates, or merges `outside_tainted` entries (quarantines & skips them).
  * - NEVER modifies or overwrites the immutable human-authored `Owner Rules` block.
@@ -95,6 +100,12 @@ export interface DreamingRunDeps {
   now?: () => Date;
 }
 
+/** Notes found to disagree, left untouched and marked for the owner to settle. */
+export interface DreamReviewItem {
+  ids: string[];
+  reason: string;
+}
+
 export interface DreamingReport {
   ran: boolean;
   localOnly: true;
@@ -106,12 +117,32 @@ export interface DreamingReport {
   skippedOutsideTaintedIds: string[];
   quarantinedIds: string[];
   conflictsForOwner: DreamConflict[];
+  /** Contradictions marked "needs your review" on the notes themselves. */
+  reviewQueued: DreamReviewItem[];
   edgesConsolidated: number;
   vacuumed: boolean;
 }
 
 function normalizeKey(text: string): string {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
+}
+
+/** A short quote of a note for a review prompt. */
+function clip(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 60 ? `${flat.slice(0, 57)}...` : flat;
+}
+
+/** The `(subject, field)` a structured note is about, for a review prompt. */
+function slotLabel(memory: Memory): string {
+  return `${memory.subject ?? ""} ${memory.field ?? ""}`.trim() || "this";
+}
+
+/** Two notes about one `(subject, field)` hold the same belief: same value, same polarity. */
+function sameBelief(a: Memory, b: Memory): boolean {
+  const valueA = normalizeKey(a.value ?? a.text);
+  const valueB = normalizeKey(b.value ?? b.text);
+  return valueA === valueB && !oppositePolarity(a.text, b.text);
 }
 
 /** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
@@ -263,6 +294,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       skippedOutsideTaintedIds: [],
       quarantinedIds: [],
       conflictsForOwner: [],
+      reviewQueued: [],
       edgesConsolidated: 0,
       vacuumed: false,
     };
@@ -323,6 +355,14 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const supersededIds: string[] = [];
   const invalidatedIds: string[] = [];
   const conflictsForOwner: DreamConflict[] = [];
+  const reviewQueued: DreamReviewItem[] = [];
+  const queueReview = (ids: readonly string[], reason: string): void => {
+    const unique = [...new Set(ids)];
+    if (unique.length < 2) return;
+    const key = [...unique].sort().join("|");
+    if (reviewQueued.some((item) => [...item.ids].sort().join("|") === key)) return;
+    reviewQueued.push({ ids: unique, reason });
+  };
   let edgesConsolidated = 0;
 
   // Phase 1: Isolate & quarantine any `outside_tainted` or sleeper-poisoned entries.
@@ -423,6 +463,15 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       }
 
       if (sim >= threshold) {
+        // Close in meaning but one says the reverse of the other: a contradiction for the
+        // owner, never a duplicate. Neither note is merged or invalidated.
+        if (oppositePolarity(canonical.text, other.text)) {
+          queueReview(
+            [canonical.id, other.id],
+            `These notes say opposite things ("${clip(canonical.text)}" / "${clip(other.text)}"); which one is true?`,
+          );
+          continue;
+        }
         consumed.add(other.id);
         duplicates.push(other);
         if (sim > maxSim) maxSim = sim;
@@ -476,6 +525,34 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const remainingVerified = memory
     .all()
     .filter((m) => isActiveMemory(m) && isTrustedProvenance(inferProvenanceClass(m)));
+  /**
+   * Newest first. An older entry that says the same thing as the newest is a duplicate and
+   * is superseded; one that says something different is a contradiction and is queued for
+   * the owner with both left valid.
+   */
+  const settleSameTier = async (newestFirst: readonly Memory[]): Promise<void> => {
+    const [latest, ...older] = newestFirst;
+    if (!latest) return;
+    const disagreeing: string[] = [];
+    for (const item of older) {
+      if (item.pinned) continue;
+      if (!sameBelief(latest, item)) {
+        disagreeing.push(item.id);
+        continue;
+      }
+      if (await memory.invalidateFact(item.id, { episodeId, at: nowIso })) {
+        supersededIds.push(item.id);
+        invalidatedIds.push(item.id);
+        deps.recall?.drop([item.id]);
+      }
+    }
+    if (disagreeing.length > 0) {
+      queueReview(
+        [latest.id, ...disagreeing],
+        `Notes about ${slotLabel(latest)} disagree; which one is current?`,
+      );
+    }
+  };
   const bySlot = new Map<string, Memory[]>();
   for (const item of remainingVerified) {
     if (!item.subject || !item.field) continue;
@@ -514,8 +591,14 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
           inferredValue: topInferred.value ?? topInferred.text,
           reason: `Inferred belief "${topInferred.value ?? topInferred.text}" disagrees with owner_direct "${topOwner.value ?? topOwner.text}"; awaiting owner confirmation.`,
         });
+        if (!sameBelief(topOwner, topInferred)) {
+          queueReview(
+            [topOwner.id, topInferred.id],
+            `A newer guess about ${slotLabel(topOwner)} disagrees with what you said; which one is true?`,
+          );
+        }
       } else {
-        // Owner belief is newer or pinned: invalidate stale agent_inferred contradictions.
+        // The owner's own newer or pinned word replaces older guesses about the same thing.
         for (const stale of inferredItems) {
           if (await memory.invalidateFact(stale.id, { episodeId, at: nowIso })) {
             supersededIds.push(stale.id);
@@ -524,25 +607,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
           }
         }
       }
-      // Also supersede older same-tier owner_direct entries if multiple exist.
-      for (const oldOwner of ownerItems.slice(1)) {
-        if (oldOwner.pinned) continue;
-        if (await memory.invalidateFact(oldOwner.id, { episodeId, at: nowIso })) {
-          supersededIds.push(oldOwner.id);
-          invalidatedIds.push(oldOwner.id);
-          deps.recall?.drop([oldOwner.id]);
-        }
-      }
+      // Older owner_direct entries: a restatement of the newest merges, a disagreement waits.
+      await settleSameTier(ownerItems);
     } else if (newestProv === "owner_direct" || newestProv === "agent_inferred") {
-      // Same provenance tier: newest valid_from supersedes older entries.
-      for (const older of sortedByTime.slice(1)) {
-        if (older.pinned) continue;
-        if (await memory.invalidateFact(older.id, { episodeId, at: nowIso })) {
-          supersededIds.push(older.id);
-          invalidatedIds.push(older.id);
-          deps.recall?.drop([older.id]);
-        }
-      }
+      await settleSameTier(sortedByTime);
     }
   }
 
@@ -576,6 +644,12 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     edgesConsolidated += 1;
   }
 
+  // Mark every contradiction on the notes themselves so the owner sees it wherever they look
+  // at memory. Nothing about the notes changes besides that mark.
+  for (const item of reviewQueued) {
+    await memory.flagForReview(item.ids, item.reason, { at: nowIso });
+  }
+
   // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
   memory.syncToStore();
 
@@ -600,6 +674,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     skippedOutsideTaintedIds,
     quarantinedIds,
     conflictsForOwner,
+    reviewQueued,
     edgesConsolidated,
     vacuumed,
   };
