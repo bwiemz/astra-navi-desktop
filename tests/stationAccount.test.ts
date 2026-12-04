@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   KEY_WITHIN_MS,
   PASSWORD_COST,
@@ -166,38 +166,63 @@ describe("the name and password for her station", () => {
     expect(account.mustWait("phone")).toBeGreaterThan(0);
   });
 
-  it("keeps the cost the password was hashed at, and raises an old one at the next sign-in", async () => {
-    await account.set("captain", PASSWORD);
-    const file = join(dir, "account.json");
-    const written = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-    expect(written["cost"]).toBe(CHEAP);
-
-    // A file from before the cost was kept in it: made at the first cost, and saying nothing.
-    const old = new StationAccount({ dir, now: () => now, cost: 1 << 15 });
-    await old.set("captain", PASSWORD);
-    const before = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-    delete before["cost"];
-    await writeFile(file, JSON.stringify(before), "utf8");
-
-    const today = new StationAccount({ dir, now: () => now });
-    await today.load();
-    expect(await today.signIn("phone", "captain", "wrong password")).toBeNull();
-    const token = (await today.signIn("phone", "captain", PASSWORD)) ?? "";
-    expect(today.check("phone", token)).toBe(true);
-    // Hashed again at today's cost while the password was at hand; the session stands.
-    let after: Record<string, unknown> = {};
-    for (let tries = 0; tries < 200 && after["cost"] !== PASSWORD_COST; tries += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      after = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-    }
-    expect(after["cost"]).toBe(PASSWORD_COST);
-    expect(after["hash"]).not.toBe(before["hash"]);
-    expect(today.check("phone", token)).toBe(true);
-    const reread = new StationAccount({ dir, now: () => now });
-    await reread.load();
-    expect(await reread.signIn("laptop", "captain", PASSWORD)).not.toBeNull();
-    expect(await reread.signIn("laptop", "captain", "wrong password")).toBeNull();
+  it("hashes at PASSWORD_COST when no cost is given", { timeout: 20_000 }, async () => {
+    // The one place these tests pay the real cost (about a third of a second and 128 MB),
+    // once, so that the tests below can raise to a cheaper "today's cost" and still show
+    // that today's cost, left alone, is PASSWORD_COST.
+    const real = new StationAccount({ dir, now: () => now });
+    await real.load();
+    await real.set("captain", PASSWORD);
+    const written = JSON.parse(await readFile(join(dir, "account.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(written["cost"]).toBe(PASSWORD_COST);
   });
+
+  it(
+    "keeps the cost the password was hashed at, and raises an old one at the next sign-in",
+    { timeout: 15_000 },
+    async () => {
+      await account.set("captain", PASSWORD);
+      const file = join(dir, "account.json");
+      const written = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+      expect(written["cost"]).toBe(CHEAP);
+
+      // A file from before the cost was kept in it: made at the first cost, and saying nothing.
+      const old = new StationAccount({ dir, now: () => now, cost: 1 << 15 });
+      await old.set("captain", PASSWORD);
+      const before = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+      delete before["cost"];
+      await writeFile(file, JSON.stringify(before), "utf8");
+
+      // Today's cost: the least one above the first, rather than PASSWORD_COST itself, which
+      // made this test hash at 128 MB three times and time out on a slow or busy machine. That
+      // PASSWORD_COST is today's cost by default is the test above.
+      const TODAY = 1 << 16;
+      const today = new StationAccount({ dir, now: () => now, cost: TODAY });
+      await today.load();
+      expect(await today.signIn("phone", "captain", "wrong password")).toBeNull();
+      const token = (await today.signIn("phone", "captain", PASSWORD)) ?? "";
+      expect(today.check("phone", token)).toBe(true);
+      // Hashed again at today's cost while the password was at hand (in the background, so
+      // wait for the file to say so); the session stands.
+      let after: Record<string, unknown> = {};
+      await vi.waitFor(
+        async () => {
+          after = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+          expect(after["cost"]).toBe(TODAY);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+      expect(after["hash"]).not.toBe(before["hash"]);
+      expect(today.check("phone", token)).toBe(true);
+      const reread = new StationAccount({ dir, now: () => now, cost: TODAY });
+      await reread.load();
+      expect(await reread.signIn("laptop", "captain", PASSWORD)).not.toBeNull();
+      expect(await reread.signIn("laptop", "captain", "wrong password")).toBeNull();
+    },
+  );
 
   it("takes no cost from the file that is not one", async () => {
     await account.set("captain", PASSWORD);
