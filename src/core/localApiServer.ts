@@ -171,6 +171,58 @@ function mayReadTaskContent(identity: VerifiedListenerToken): boolean {
   );
 }
 
+const TASK_EVENT_SEGMENTS = new Set(["task", "tasks", "job", "jobs", "queue"]);
+const TASK_METADATA_KEYS = [
+  "id",
+  "jobId",
+  "taskId",
+  "type",
+  "state",
+  "status",
+  "priority",
+  "createdAt",
+  "startedAt",
+  "finishedAt",
+  "workspaceId",
+  "workflowId",
+] as const;
+
+function isTaskEventName(eventName: string): boolean {
+  return eventName
+    .toLowerCase()
+    .split(/[./:_-]/)
+    .some((segment) => TASK_EVENT_SEGMENTS.has(segment.trim()));
+}
+
+function pickTaskMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of TASK_METADATA_KEYS) {
+    const v = value[key];
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+/** The metadata of a task event: ids, states and times, never titles, task text or output. */
+function taskEventMetadata(data: Record<string, unknown>): Record<string, unknown> {
+  const job = data["job"];
+  return {
+    ...pickTaskMetadata(data),
+    ...(typeof job === "object" && job !== null && !Array.isArray(job)
+      ? {
+          job: {
+            ...pickTaskMetadata(job as Record<string, unknown>),
+            hasOutput: (job as Record<string, unknown>)["output"] !== undefined,
+            hasError: Boolean((job as Record<string, unknown>)["error"]),
+          },
+        }
+      : {}),
+    contentWithheld: true,
+  };
+}
+
 function describeJobForClient(job: AgentJob, withContent: boolean): Record<string, unknown> {
   const metadata: Record<string, unknown> = {
     id: job.id,
@@ -603,17 +655,22 @@ export class LocalApiServer {
       return;
     }
     const scrubbedData = scrubUnknown(data) as Record<string, unknown>;
-    const envelope = {
-      event: cleanName,
-      data: scrubbedData,
-      at: new Date().toISOString(),
-    };
-    const serialized = `event: ${cleanName}\ndata: ${JSON.stringify(envelope)}\n\n`;
+    const at = new Date().toISOString();
+    const frameFor = (payload: Record<string, unknown>): string =>
+      `event: ${cleanName}\ndata: ${JSON.stringify({ event: cleanName, data: payload, at })}\n\n`;
+    const serialized = frameFor(scrubbedData);
+    // Task events can carry a job's text; tokens that may not read it get metadata only.
+    const metadataOnly = isTaskEventName(cleanName)
+      ? frameFor(taskEventMetadata(scrubbedData))
+      : serialized;
     for (const client of this.sseClients.entries()) {
       if (!this.isEventVisibleToClient(cleanName, data, client.identity)) {
         continue;
       }
-      this.sseClients.writeFrame(client, serialized);
+      this.sseClients.writeFrame(
+        client,
+        mayReadTaskContent(client.identity) ? serialized : metadataOnly,
+      );
     }
     if (this.options.eventBus?.isEnabled()) {
       this.options.eventBus.emit({
@@ -993,9 +1050,11 @@ export class LocalApiServer {
           ? this.options.agentQueue()
           : this.options.agentQueue;
       const contentScope = mayReadTaskContent(identity);
-      const tasks = (queueMgr ? queueMgr.listSync() : []).map((job) =>
-        describeJobForClient(job, contentScope && this.isRecordPayloadAllowed(job, ctx)),
-      );
+      // A tainted or excluded job is not listed at all, not even its id; the rest are
+      // listed with their text only for a token whose scope already reaches everything.
+      const tasks = (queueMgr ? queueMgr.listSync() : [])
+        .filter((job) => this.isRecordPayloadAllowed(job, ctx))
+        .map((job) => describeJobForClient(job, contentScope));
       this.sendJson(res, 200, { tasks });
       return;
     }
