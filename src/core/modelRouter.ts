@@ -719,7 +719,17 @@ export class ModelRouter {
         if (!decision.allowed) {
           throw new DataRoutingPolicyViolationError(decision, preferred.locality, preferred.id);
         }
-        throw new Error("Offline reduced mode active and no local model is ready on this machine.");
+        // Held back by offline mode alone: refused the same way as by the data it carries.
+        throw new DataRoutingPolicyViolationError(
+          {
+            allowed: false,
+            mode: "local-only",
+            reason: "Offline reduced mode is on and no local model is ready on this machine.",
+            matchedRuleId: "offline-mode",
+          },
+          preferred.locality,
+          preferred.id,
+        );
       }
 
       const fallbackDecision = this.dataRoutingPolicy.evaluate({
