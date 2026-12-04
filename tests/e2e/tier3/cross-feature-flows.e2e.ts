@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -1422,6 +1422,36 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
+    const certMod = await probeTargetModule<{
+      generateSelfSignedCertPem?: (opts?: {
+        commonName?: string;
+        ipAddresses?: string[];
+        days?: number;
+      }) => { certPem: string; keyPem: string };
+    }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+    if (typeof certMod.generateSelfSignedCertPem !== "function") {
+      throw new ContractMismatchError(
+        "SelfSignedCert",
+        "src/core/selfSignedCert.ts",
+        "Expected generateSelfSignedCertPem export.",
+      );
+    }
+    const genCertPem = certMod.generateSelfSignedCertPem;
+    const genMtls = (cn: string) => {
+      const generated = genCertPem({
+        commonName: cn,
+        ipAddresses: ["127.0.0.1"],
+        days: 2,
+      });
+      const sha256 = createHash("sha256")
+        .update(new X509Certificate(generated.certPem).raw)
+        .digest("hex");
+      return { ...generated, sha256 };
+    };
+    const certA = genMtls("node-a");
+    const certPeer = genMtls("peer1");
+    const tokenA = "t3-a2a-node-a";
+    const tokenPeer = "t3-a2a-peer1";
     const transportA = new transportMod.A2aTransport({
       nodeId: "node-a",
       host: "127.0.0.1",
@@ -1429,6 +1459,10 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { peer1: kpPeer.publicKey },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeerCerts: { peer1: certPeer.sha256 },
+      bearerToken: tokenA,
+      peerBearerTokens: { peer1: tokenPeer },
     });
     const transportPeer = new transportMod.A2aTransport({
       nodeId: "peer1",
@@ -1437,6 +1471,10 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       privateKeyPem: kpPeer.privateKey,
       publicKeyPem: kpPeer.publicKey,
       trustedPeers: { "node-a": kpA.publicKey },
+      tls: { keyPem: certPeer.keyPem, certPem: certPeer.certPem },
+      trustedPeerCerts: { "node-a": certA.sha256 },
+      bearerToken: tokenPeer,
+      peerBearerTokens: { "node-a": tokenA },
       onMessage: async (msg: { payload: Record<string, unknown> }) => {
         const slots = Array.isArray(msg.payload["slots"]) ? msg.payload["slots"] : [];
         return { accepted: true, confirmedSlot: slots[0] ?? null };
@@ -1461,7 +1499,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
         : undefined) ??
       transportPeer.url ??
       "";
-    expect(peerUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+    expect(peerUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+/);
 
     const reply = await transportA.send(peerUrl, {
       targetPeerId: "peer1",

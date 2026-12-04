@@ -159,8 +159,69 @@ export interface SettingsView {
   bootstrapStatus?: BootstrapStatusView;
   /** At-rest encryption and key-recovery status metadata (never includes secret keys). */
   encryption?: EncryptionRecoveryStatusView;
+  /** Default-off external & local listener servers (never includes raw tokens). */
+  listeners: ListenersSettingsView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
+}
+
+export type ListenerTargetId = "localApi" | "mcpServer" | "a2a" | "wyoming";
+
+export interface ListenerStatusView {
+  enabled: boolean;
+  running: boolean;
+  host: string;
+  port: number;
+  baseUrl: string | null;
+  hasToken: boolean;
+  lanOptIn?: boolean;
+  error: string | null;
+}
+
+export interface ListenersSettingsView {
+  localApi: ListenerStatusView & {
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
+  };
+  mcpServer: ListenerStatusView & {
+    transport: "http" | "stdio";
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
+  };
+  a2a: ListenerStatusView & {
+    allowPublicRelay: boolean;
+  };
+  wyoming: ListenerStatusView;
+}
+
+export interface ListenersSettingsPatch {
+  localApi?: Partial<{
+    enabled: boolean;
+    host: string;
+    port: number;
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
+  }>;
+  mcpServer?: Partial<{
+    enabled: boolean;
+    transport: "http" | "stdio";
+    host: string;
+    port: number;
+    allowedNamespaces: string[];
+    allowedVisibilities: ("public" | "shared" | "private")[];
+  }>;
+  a2a?: Partial<{
+    enabled: boolean;
+    lanOptIn: boolean;
+    host: string;
+    port: number;
+  }>;
+  wyoming?: Partial<{
+    enabled: boolean;
+    lanOptIn: boolean;
+    host: string;
+    port: number;
+  }>;
 }
 
 export interface BootstrapComponentView {
@@ -407,6 +468,7 @@ export interface SettingsPatch {
     apiKey: string;
   }>;
   tier10?: Partial<Tier10Settings>;
+  listeners?: ListenersSettingsPatch;
 }
 
 export type SettingsPage = "learned" | "actions" | "self-check";
@@ -580,6 +642,10 @@ export interface SettingsBridge {
   previewAvatarWindow(): void;
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
+  generateListenerToken(
+    listener: ListenerTargetId,
+  ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
+  clearListenerToken(listener: ListenerTargetId): Promise<SettingsView>;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -604,6 +670,12 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
       readNotices: false,
       workInPrograms: false,
       station: false,
+      listeners: {
+        localApi: { enabled: false },
+        mcpServer: { enabled: false },
+        a2a: { enabled: false },
+        wyoming: { enabled: false },
+      },
       tier10: {
         semanticBridges: false,
         signedPlugins: false,

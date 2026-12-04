@@ -910,4 +910,176 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     );
     restoredDb.close();
   });
+
+  it("enforces listener opt-in defaults, sender isolation, bind policy, and token redaction in Settings IPC", async () => {
+    const dir = await makeTempDir("astra-settings-listeners-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+
+    let listenerSyncCalls = 0;
+    const leakedErrors: string[] = [];
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(5),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      recentErrors: () => leakedErrors,
+      onListenersChanged: async () => {
+        listenerSyncCalls += 1;
+      },
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    controller.openSettings();
+    controller.registerSettingsIpc();
+
+    const validEvent = { sender: mockWebContents };
+    const rogueEvent = { sender: { id: 999 } };
+
+    const loadHandler = invokeHandlers.get("settings:load");
+    const saveHandler = invokeHandlers.get("settings:save");
+    const genTokenHandler = invokeHandlers.get("settings:generate-listener-token");
+    const clearTokenHandler = invokeHandlers.get("settings:clear-listener-token");
+    const exportBundleHandler = invokeHandlers.get("settings:export-support-bundle");
+    if (!loadHandler || !saveHandler || !genTokenHandler || !clearTokenHandler || !exportBundleHandler) {
+      throw new Error("Expected listener settings IPC handlers");
+    }
+
+    // Sender isolation on new handlers
+    await expect(genTokenHandler(rogueEvent, "localApi")).rejects.toThrow(/Not allowed/i);
+    await expect(clearTokenHandler(rogueEvent, "localApi")).rejects.toThrow(/Not allowed/i);
+
+    // Defaults are all off with no token
+    const initialView = (await loadHandler(validEvent)) as SettingsView;
+    expect(initialView.listeners.localApi.enabled).toBe(false);
+    expect(initialView.listeners.localApi.hasToken).toBe(false);
+    expect(initialView.listeners.mcpServer.enabled).toBe(false);
+    expect(initialView.listeners.a2a.enabled).toBe(false);
+    expect(initialView.listeners.a2a.lanOptIn).toBe(false);
+    expect(initialView.listeners.wyoming.enabled).toBe(false);
+    expect(initialView.listeners.wyoming.lanOptIn).toBe(false);
+
+    // Cannot enable Local API before a token is generated
+    await expect(
+      saveHandler(validEvent, { listeners: { localApi: { enabled: true } } }),
+    ).rejects.toThrow(/token/i);
+
+    // Loopback-only enforcement for localApi and mcpServer
+    await expect(
+      saveHandler(validEvent, { listeners: { localApi: { host: "0.0.0.0" } } }),
+    ).rejects.toThrow(/loopback/i);
+    await expect(
+      saveHandler(validEvent, { listeners: { mcpServer: { host: "192.168.1.50" } } }),
+    ).rejects.toThrow(/loopback/i);
+
+    // LAN opt-in & public host rejection for a2a & wyoming
+    await expect(
+      saveHandler(validEvent, { listeners: { a2a: { host: "192.168.1.50" } } }),
+    ).rejects.toThrow(/lanOptIn/i);
+    await expect(
+      saveHandler(validEvent, { listeners: { wyoming: { host: "8.8.8.8", lanOptIn: true } } }),
+    ).rejects.toThrow(/private LAN/i);
+    await expect(
+      saveHandler(validEvent, {
+        listeners: { a2a: { host: "169.254.169.254", lanOptIn: true } },
+      }),
+    ).rejects.toThrow();
+
+    // Generate token returns raw token once, never exposes it in settings:load or support bundle
+    const genRes = (await genTokenHandler(validEvent, "localApi")) as {
+      ok: boolean;
+      token: string;
+      view: SettingsView;
+    };
+    expect(genRes.ok).toBe(true);
+    expect(genRes.token).toMatch(/^astra_tok_/);
+    expect(genRes.view.listeners.localApi.hasToken).toBe(true);
+    expect(JSON.stringify(genRes.view)).not.toContain(genRes.token);
+
+    const reloadedView = (await loadHandler(validEvent)) as SettingsView;
+    expect(reloadedView.listeners.localApi.hasToken).toBe(true);
+    expect(JSON.stringify(reloadedView)).not.toContain(genRes.token);
+
+    // Enable localApi and valid LAN opt-in for wyoming
+    const enabledView = (await saveHandler(validEvent, {
+      listeners: {
+        localApi: { enabled: true, port: 47955 },
+      },
+    })) as SettingsView;
+    expect(enabledView.listeners.localApi.enabled).toBe(true);
+    expect(enabledView.listeners.localApi.port).toBe(47955);
+    expect(listenerSyncCalls).toBeGreaterThanOrEqual(1);
+
+    // Patch and load mcpServer allowedNamespaces & allowedVisibilities without exposing tokens
+    const mcpGen = (await genTokenHandler(validEvent, "mcpServer")) as {
+      ok: boolean;
+      token: string;
+    };
+    expect(mcpGen.ok).toBe(true);
+    const mcpScopedView = (await saveHandler(validEvent, {
+      listeners: {
+        mcpServer: {
+          enabled: true,
+          allowedNamespaces: ["work"],
+          allowedVisibilities: ["shared"],
+        },
+      },
+    })) as SettingsView;
+    expect(mcpScopedView.listeners.mcpServer.enabled).toBe(true);
+    expect(mcpScopedView.listeners.mcpServer.allowedNamespaces).toEqual(["work"]);
+    expect(mcpScopedView.listeners.mcpServer.allowedVisibilities).toEqual(["shared"]);
+    expect(JSON.stringify(mcpScopedView)).not.toContain(mcpGen.token);
+
+    const wyomingGen = (await genTokenHandler(validEvent, "wyoming")) as {
+      ok: boolean;
+      token: string;
+    };
+    expect(wyomingGen.ok).toBe(true);
+    const wyomingLanView = (await saveHandler(validEvent, {
+      listeners: { wyoming: { enabled: true, lanOptIn: true, host: "192.168.1.77" } },
+    })) as SettingsView;
+    expect(wyomingLanView.listeners.wyoming.enabled).toBe(true);
+    expect(wyomingLanView.listeners.wyoming.lanOptIn).toBe(true);
+    expect(wyomingLanView.listeners.wyoming.host).toBe("192.168.1.77");
+
+    // Support bundle export scrubs all listener tokens
+    leakedErrors.push(`Local API auth failed for token ${genRes.token}`);
+    leakedErrors.push(`Wyoming auth failed for token ${wyomingGen.token}`);
+    const exportRes = (await exportBundleHandler(validEvent)) as {
+      path: string;
+      bytes: number;
+      redactions: number;
+    };
+    expect(exportRes.path).toBeTruthy();
+    const bundleRaw = await readFile(exportRes.path, "utf8");
+    expect(bundleRaw).not.toContain(genRes.token);
+    expect(bundleRaw).not.toContain(wyomingGen.token);
+
+    // Clearing token disables listener and clears secret
+    const clearedView = (await clearTokenHandler(validEvent, "localApi")) as SettingsView;
+    expect(clearedView.listeners.localApi.enabled).toBe(false);
+    expect(clearedView.listeners.localApi.hasToken).toBe(false);
+    expect(config.value.listeners.localApi.bearerToken).toBe("");
+  });
 });

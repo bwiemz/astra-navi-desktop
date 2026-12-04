@@ -1,23 +1,34 @@
 import { randomBytes, sign, verify } from "node:crypto";
 import { lookup as dnsLookupDefault } from "node:dns/promises";
-import {
-  createServer as createHttpServer,
-  request as httpRequest,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createServer as createHttpsServer,
   request as httpsRequest,
   type Server as HttpsServer,
 } from "node:https";
 import { isIP, type AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
+import {
+  DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+  ListenerTokenRegistry,
+  PerClientRateLimiter,
+  applyHardenedHttpServerTimeouts,
+  buildHardenedHttpServerOptions,
+  extractBearerToken,
+  isStrictLoopbackHost,
+  normalizeClientIp,
+  scrubSecretsRecursive,
+  validateListenerBindHost,
+  type ListenerTokenInput,
+} from "./listenerSecurity.ts";
+import type { PolicyContext } from "./permissions.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { isPrivateIpv4, isPublicIp } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -45,6 +56,7 @@ export interface A2aTransportMessage {
   skillId: string;
   payload: Record<string, unknown>;
   expectedCertSha256?: string;
+  bearerToken?: string;
   taskId?: string;
   sourcePaths?: readonly string[];
 }
@@ -70,15 +82,21 @@ export interface A2aTransportOptions {
   nodeId: string;
   host?: string;
   port?: number;
+  lanOptIn?: boolean;
   privateKeyPem: string;
   publicKeyPem: string;
   trustedPeers?: Readonly<Record<string, string>>;
   trustedPeerCerts?: Readonly<Record<string, string>>;
+  allowedClientCertSha256?: readonly string[];
+  bearerToken?: string;
+  tokens?: readonly ListenerTokenInput[];
+  peerBearerTokens?: Readonly<Record<string, string>>;
+  outboundBearerToken?: string;
   tls?: A2aTransportTlsOptions;
   relayUrl?: string;
   allowPublicRelay?: boolean;
   trustedRelays?: readonly string[];
-  mode?: "http" | "https" | "relay" | "local";
+  mode?: "https" | "relay" | "local";
   offlineQueue?: boolean;
   fetchImpl?: typeof fetch;
   dnsLookup?: (
@@ -89,8 +107,18 @@ export interface A2aTransportOptions {
     | { address: string; family: number }
   >;
   maxPayloadBytes?: number;
+  maxResponseBytes?: number;
   maxSkewMs?: number;
+  rateLimitPerMinute?: number;
+  rateLimitNow?: () => number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
+  maxConnections?: number;
+  nonceStorePath?: string;
+  dataDir?: string;
   now?: () => number;
+  policyContext?: PolicyContext | (() => PolicyContext);
   policyEngine?: A2aPolicyEngine;
   onMessage?: (
     msg: A2aTransportIncomingContext,
@@ -109,6 +137,7 @@ export interface A2aOutboxEntry {
 
 const BLOCKED_METADATA_HOSTS = new Set(["metadata.google.internal", "169.254.169.254"]);
 const DEFAULT_MAX_PAYLOAD_BYTES = 128 * 1024;
+const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const MAX_SEEN_NONCES = 10_000;
 
 function formatIpv4FromGroups(hi: number, lo: number): string {
@@ -254,8 +283,11 @@ export function validateA2aPeerUrl(
   } catch {
     return { ok: false, reason: "Invalid A2A peer URL." };
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, reason: `Unsupported A2A URL scheme "${parsed.protocol}".` };
+  if (parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      reason: `A2A requires https: (plain "${parsed.protocol}" is rejected).`,
+    };
   }
   if (parsed.username || parsed.password) {
     return { ok: false, reason: "A2A URLs must not embed credentials." };
@@ -335,18 +367,8 @@ function envelopeBodyBytes(unsigned: Omit<A2aSignedEnvelope, "signature">): Buff
   });
 }
 
-function scrubRecordStrings(value: unknown, depth = 0): unknown {
-  if (depth > 16) return "[truncated]";
-  if (typeof value === "string") return withoutSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => scrubRecordStrings(item, depth + 1));
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubRecordStrings(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
+function scrubRecordStrings(value: unknown): unknown {
+  return scrubSecretsRecursive(value, withoutSecrets);
 }
 
 export class A2aTransport {
@@ -357,28 +379,46 @@ export class A2aTransport {
   readonly publicKeyPem: string;
   private readonly trustedPeers = new Map<string, string>();
   private readonly trustedPeerCerts = new Map<string, string>();
+  private readonly allowedClientCertSha256 = new Set<string>();
+  private readonly peerBearerTokens = new Map<string, string>();
+  private readonly outboundBearerToken?: string;
+  private readonly tokenRegistry: ListenerTokenRegistry;
+  private readonly preAuthLimiter: PerClientRateLimiter;
+  private readonly clientLimiter: PerClientRateLimiter;
   private readonly tls?: A2aTransportTlsOptions;
   private readonly relayUrl?: string;
   private readonly allowPublicRelay: boolean;
+  private readonly lanOptIn: boolean;
   private readonly trustedRelays?: readonly string[];
-  private readonly mode: "http" | "https" | "relay" | "local";
+  private readonly mode: "https" | "relay" | "local";
   private readonly offlineQueue: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly hasCustomFetchImpl: boolean;
   private readonly hasCustomDnsLookup: boolean;
   private readonly dnsLookup: NonNullable<A2aTransportOptions["dnsLookup"]>;
   private readonly maxPayloadBytes: number;
+  private readonly maxResponseBytes: number;
   private readonly maxSkewMs: number;
+  private readonly headersTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly keepAliveTimeoutMs?: number;
+  private readonly maxConnections: number;
+  private readonly nonceStorePath?: string;
+  private nonceWriteChain: Promise<void> = Promise.resolve();
   private readonly now: () => number;
+  private readonly policyContext?: PolicyContext | (() => PolicyContext);
   private readonly policyEngine?: A2aPolicyEngine;
   private readonly onMessage?: A2aTransportOptions["onMessage"];
   private readonly localDeliver?: A2aTransportOptions["localDeliver"];
-  private readonly seenNonces = new Set<string>();
+  private readonly seenNonces = new Map<string, number>();
   private readonly outbox: A2aOutboxEntry[] = [];
-  private server: Server | HttpsServer | null = null;
+  private server: HttpsServer | null = null;
   private listenUrl = "";
 
   constructor(options: A2aTransportOptions) {
+    if ((options.mode as string | undefined) === "http") {
+      throw new Error('A2A plain "http" mode is disabled; use "https", "relay", or "local".');
+    }
     this.nodeId = options.nodeId;
     this.host = (options.host ?? "127.0.0.1").trim();
     this.port = options.port ?? 0;
@@ -388,13 +428,53 @@ export class A2aTransport {
       this.trustedPeers.set(id, pem);
     }
     for (const [id, sha] of Object.entries(options.trustedPeerCerts ?? {})) {
-      this.trustedPeerCerts.set(id, sha);
+      if (sha && sha.trim()) {
+        this.trustedPeerCerts.set(id, sha.trim());
+      }
     }
+    for (const sha of options.allowedClientCertSha256 ?? []) {
+      if (sha && sha.trim()) {
+        this.allowedClientCertSha256.add(sha.trim());
+      }
+    }
+    for (const [id, tok] of Object.entries(options.peerBearerTokens ?? {})) {
+      if (tok && tok.trim()) {
+        this.peerBearerTokens.set(id, tok.trim());
+      }
+    }
+    this.outboundBearerToken = options.outboundBearerToken?.trim() || options.bearerToken?.trim() || undefined;
     this.tls = options.tls;
     this.relayUrl = options.relayUrl;
     this.allowPublicRelay = options.allowPublicRelay ?? false;
+    this.lanOptIn = options.lanOptIn ?? false;
     this.trustedRelays = options.trustedRelays;
-    this.mode = options.mode ?? (options.tls ? "https" : "http");
+    this.mode = options.mode ?? "https";
+
+    const tokenEntries: ListenerTokenInput[] = [...(options.tokens ?? [])];
+    if (options.bearerToken && options.bearerToken.trim()) {
+      tokenEntries.push({
+        id: "a2a_primary",
+        label: "Primary A2A Token",
+        token: options.bearerToken.trim(),
+        scopes: ["a2a:exchange"],
+      });
+    }
+    this.tokenRegistry = new ListenerTokenRegistry(tokenEntries, {
+      defaultScopes: ["a2a:exchange"],
+    });
+
+    if (this.mode !== "local") {
+      const bindCheck = validateListenerBindHost("a2a", this.host, {
+        lanOptIn: this.lanOptIn,
+        allowPublicHostPolicy: this.allowPublicRelay,
+      });
+      if (!bindCheck.ok) {
+        throw new Error(`Refused A2A transport bind host "${this.host}": ${bindCheck.reason}`);
+      }
+      this.host = bindCheck.host;
+      this.assertHardenedServerConfig();
+    }
+
     this.offlineQueue = options.offlineQueue ?? false;
     this.hasCustomFetchImpl = typeof options.fetchImpl === "function";
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -402,11 +482,62 @@ export class A2aTransport {
     this.dnsLookup =
       options.dnsLookup ?? ((hostname) => dnsLookupDefault(hostname, { all: true }));
     this.maxPayloadBytes = Math.max(1024, options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES);
+    this.maxResponseBytes = Math.max(
+      1024,
+      options.maxResponseBytes ?? this.maxPayloadBytes,
+    );
     this.maxSkewMs = Math.max(5_000, options.maxSkewMs ?? MAX_FEDERATION_SKEW_MS);
+    this.headersTimeoutMs = Math.max(100, options.headersTimeoutMs ?? 10_000);
+    this.requestTimeoutMs = Math.max(
+      100,
+      options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    );
+    this.keepAliveTimeoutMs = options.keepAliveTimeoutMs;
+    this.maxConnections = Math.max(4, options.maxConnections ?? 64);
+
+    const rateLimitPerMinute = Math.max(
+      1,
+      Math.trunc(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MIN),
+    );
+    this.preAuthLimiter = new PerClientRateLimiter({
+      limit: Math.max(rateLimitPerMinute * 2, 60),
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.clientLimiter = new PerClientRateLimiter({
+      limit: rateLimitPerMinute,
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+
+    this.nonceStorePath =
+      options.nonceStorePath?.trim() ||
+      (options.dataDir?.trim() ? join(options.dataDir.trim(), "a2a-nonces.json") : undefined);
     this.now = options.now ?? (() => Date.now());
+    this.policyContext = options.policyContext;
     this.policyEngine = options.policyEngine;
     this.onMessage = options.onMessage;
     this.localDeliver = options.localDeliver;
+
+    this.loadNoncesFromDiskSync();
+  }
+
+  private assertHardenedServerConfig(): void {
+    if (!this.tls?.keyPem?.trim() || !this.tls?.certPem?.trim()) {
+      throw new Error("A2aTransport requires mTLS credentials (tls.keyPem and tls.certPem).");
+    }
+    const hasTrustAnchor =
+      Boolean(this.tls.caPem?.trim()) ||
+      this.trustedPeerCerts.size > 0 ||
+      this.allowedClientCertSha256.size > 0;
+    if (!hasTrustAnchor) {
+      throw new Error(
+        "A2aTransport mTLS requires tls.caPem or at least one pinned peer/client certificate.",
+      );
+    }
+    if (this.tokenRegistry.size === 0) {
+      throw new Error("A2aTransport requires a non-empty bearerToken or tokens list.");
+    }
   }
 
   get url(): string {
@@ -417,23 +548,96 @@ export class A2aTransport {
     return [...this.outbox];
   }
 
-  addTrustedPeer(peerId: string, publicKeyPem: string, certSha256?: string): void {
+  addTrustedPeer(peerId: string, publicKeyPem: string, certSha256?: string, bearerToken?: string): void {
     this.trustedPeers.set(peerId, publicKeyPem);
-    if (certSha256) this.trustedPeerCerts.set(peerId, certSha256);
+    if (certSha256?.trim()) this.trustedPeerCerts.set(peerId, certSha256.trim());
+    if (bearerToken?.trim()) this.peerBearerTokens.set(peerId, bearerToken.trim());
+  }
+
+  private pruneExpiredNonces(nowMs: number): void {
+    for (const [key, expiresAtMs] of this.seenNonces.entries()) {
+      if (expiresAtMs < nowMs) {
+        this.seenNonces.delete(key);
+      }
+    }
+  }
+
+  private loadNoncesFromDiskSync(): void {
+    if (!this.nonceStorePath || !existsSync(this.nonceStorePath)) return;
+    try {
+      const raw = readFileSync(this.nonceStorePath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+      const nowMs = this.now();
+      for (const [k, exp] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof exp === "number" && Number.isFinite(exp) && exp >= nowMs) {
+          this.seenNonces.set(k, exp);
+        }
+      }
+      while (this.seenNonces.size > MAX_SEEN_NONCES) {
+        const oldest = this.seenNonces.keys().next().value;
+        if (oldest === undefined) break;
+        this.seenNonces.delete(oldest);
+      }
+    } catch {
+      // Ignore corrupt/unreadable nonce cache on startup; fresh map stays bounded.
+    }
+  }
+
+  private scheduleNoncePersistence(): void {
+    if (!this.nonceStorePath) return;
+    const storePath = this.nonceStorePath;
+    const snapshot: Record<string, number> = {};
+    for (const [k, exp] of this.seenNonces.entries()) {
+      snapshot[k] = exp;
+    }
+    const payload = `${JSON.stringify(snapshot)}\n`;
+    this.nonceWriteChain = this.nonceWriteChain
+      .then(async () => {
+        await mkdir(dirname(storePath), { recursive: true, mode: 0o700 });
+        const tmpPath = `${storePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+          await chmod(tmpPath, 0o600).catch(() => undefined);
+          await rename(tmpPath, storePath);
+        } finally {
+          await rm(tmpPath, { force: true }).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
   }
 
   private rememberNonce(nonceKey: string): void {
-    this.seenNonces.add(nonceKey);
+    const nowMs = this.now();
+    this.pruneExpiredNonces(nowMs);
+    this.seenNonces.set(nonceKey, nowMs + this.maxSkewMs * 2);
     while (this.seenNonces.size > MAX_SEEN_NONCES) {
       const oldest = this.seenNonces.keys().next().value;
       if (oldest === undefined) break;
       this.seenNonces.delete(oldest);
     }
+    this.scheduleNoncePersistence();
+  }
+
+  private resolvePolicyContext(): PolicyContext | undefined {
+    return typeof this.policyContext === "function" ? this.policyContext() : this.policyContext;
   }
 
   async handleEnvelope(
     envelope: A2aSignedEnvelope,
+    context?: { clientCertSha?: string; requireClientCert?: boolean },
   ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const ctx = this.resolvePolicyContext();
+    if (ctx?.handsOff === true) {
+      return { status: 403, body: { ok: false, error: "Hands-off mode blocks A2A exchange." } };
+    }
+    if (ctx?.visualTaint === true || ctx?.sight?.isVisuallyTainted() === true) {
+      return {
+        status: 403,
+        body: { ok: false, error: "Active visual taint latch blocks A2A exchange." },
+      };
+    }
+
     if (
       !envelope ||
       typeof envelope.senderId !== "string" ||
@@ -451,6 +655,23 @@ export class A2aTransport {
     const senderPubPem = this.trustedPeers.get(envelope.senderId);
     if (!senderPubPem) {
       return { status: 403, body: { ok: false, error: "Untrusted or unknown A2A sender." } };
+    }
+
+    const expectedSenderCert = this.trustedPeerCerts.get(envelope.senderId);
+    if (expectedSenderCert) {
+      if (context?.clientCertSha !== undefined) {
+        if (!fingerprintsEqual(context.clientCertSha, expectedSenderCert)) {
+          return {
+            status: 403,
+            body: { ok: false, error: "Client mTLS certificate does not match A2A senderId." },
+          };
+        }
+      } else if (context?.requireClientCert) {
+        return {
+          status: 401,
+          body: { ok: false, error: "Client mTLS certificate required for A2A senderId." },
+        };
+      }
     }
 
     if (envelope.targetPeerId && envelope.targetPeerId !== this.nodeId) {
@@ -484,6 +705,7 @@ export class A2aTransport {
       return { status: 401, body: { ok: false, error: "Invalid A2A Ed25519 signature." } };
     }
 
+    this.pruneExpiredNonces(this.now());
     const nonceKey = `${envelope.senderId}:${envelope.nonce}`;
     if (this.seenNonces.has(nonceKey)) {
       return { status: 409, body: { ok: false, error: "Replayed A2A nonce rejected." } };
@@ -509,6 +731,7 @@ export class A2aTransport {
         direction: "inbound",
         skillId: envelope.skillId,
         payload: cleanPayload,
+        ...(ctx ? { policyContext: ctx } : {}),
       });
       if (!decision.allowed) {
         return { status: 403, body: { ok: false, error: decision.reason } };
@@ -551,6 +774,112 @@ export class A2aTransport {
     };
   }
 
+  private isInboundClientIpAllowed(clientIp: string): boolean {
+    if (!clientIp || clientIp === "unknown") return false;
+    if (!this.lanOptIn) {
+      return isStrictLoopbackHost(clientIp);
+    }
+    if (isStrictLoopbackHost(clientIp) || isPrivateLanHost(clientIp)) {
+      return true;
+    }
+    if (this.allowPublicRelay) {
+      const mapped = normalizeMappedIpv4(clientIp);
+      return (
+        !BLOCKED_METADATA_HOSTS.has(clientIp) &&
+        !BLOCKED_METADATA_HOSTS.has(mapped) &&
+        !isSpecialUseOrNonUnicastIpv4(mapped) &&
+        !classifyBlockedTransitionIpv6(clientIp)
+      );
+    }
+    return false;
+  }
+
+  private isPinnedClientCertAllowed(clientCertSha: string): boolean {
+    for (const allowedSha of this.allowedClientCertSha256) {
+      if (fingerprintsEqual(clientCertSha, allowedSha)) return true;
+    }
+    for (const peerSha of this.trustedPeerCerts.values()) {
+      if (fingerprintsEqual(clientCertSha, peerSha)) return true;
+    }
+    return false;
+  }
+
+  private readJsonBody(req: IncomingMessage): Promise<
+    | { ok: true; data: A2aSignedEnvelope }
+    | { ok: false; status: 400 | 408 | 413; error: string }
+  > {
+    return new Promise((resolveBody) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let done = false;
+
+      const onData = (chunk: Buffer): void => {
+        if (done) return;
+        total += chunk.length;
+        if (total > this.maxPayloadBytes) {
+          done = true;
+          cleanup();
+          req.pause();
+          resolveBody({ ok: false, status: 413, error: "A2A payload too large." });
+          return;
+        }
+        chunks.push(chunk);
+      };
+
+      const onEnd = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            resolveBody({ ok: false, status: 400, error: "Expected JSON object body." });
+            return;
+          }
+          resolveBody({ ok: true, data: parsed as A2aSignedEnvelope });
+        } catch {
+          resolveBody({ ok: false, status: 400, error: "Invalid JSON body." });
+        }
+      };
+
+      const onError = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolveBody({ ok: false, status: 400, error: "Request stream error." });
+      };
+
+      const onClose = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolveBody({ ok: false, status: 400, error: "Request stream closed." });
+      };
+
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        req.pause();
+        resolveBody({ ok: false, status: 408, error: "A2A request body timeout." });
+      }, this.requestTimeoutMs);
+      timer.unref?.();
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("close", onClose);
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("close", onClose);
+    });
+  }
+
   async start(): Promise<{ url: string; port: number }> {
     if (this.listenUrl) {
       const port = this.server ? (this.server.address() as AddressInfo).port : 0;
@@ -561,84 +890,161 @@ export class A2aTransport {
       return { url: this.listenUrl, port: 0 };
     }
 
+    this.assertHardenedServerConfig();
+    if (!this.tls) {
+      throw new Error("A2aTransport requires mTLS credentials.");
+    }
+    const tlsCfg = this.tls;
+
+    const bindCheck = validateListenerBindHost("a2a", this.host, {
+      lanOptIn: this.lanOptIn,
+      allowPublicHostPolicy: this.allowPublicRelay,
+    });
+    if (!bindCheck.ok) {
+      throw new Error(`Refused A2A transport bind host "${this.host}": ${bindCheck.reason}`);
+    }
     const formattedHost = this.host.includes(":") && !this.host.startsWith("[")
       ? `[${this.host}]`
       : this.host;
-    const bindUrlCheck = validateA2aPeerUrl(`http://${formattedHost}:1`);
-    if (!bindUrlCheck.ok || !bindUrlCheck.isLan) {
+    const bindUrlCheck = validateA2aPeerUrl(`https://${formattedHost}:1`, {
+      allowPublicRelay: this.allowPublicRelay,
+    });
+    if (!bindUrlCheck.ok || (!bindUrlCheck.isLan && !this.allowPublicRelay)) {
       throw new Error(`Refused non-LAN A2A transport bind host "${this.host}".`);
     }
 
-    const requestHandler = (req: IncomingMessage, res: ServerResponse): void => {
-      const sendJson = (status: number, body: unknown): void => {
-        const serialized = JSON.stringify(body);
-        res.writeHead(status, {
-          "content-type": "application/json; charset=utf-8",
-          "content-length": String(Buffer.byteLength(serialized)),
+    const sendJson = (
+      res: ServerResponse,
+      status: number,
+      body: unknown,
+      extraHeaders: Record<string, string> = {},
+    ): void => {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      const scrubbed = scrubRecordStrings(body);
+      let serialized = JSON.stringify(scrubbed);
+      let effectiveStatus = status;
+      if (Buffer.byteLength(serialized, "utf8") > this.maxResponseBytes) {
+        effectiveStatus = status >= 400 ? status : 502;
+        serialized = JSON.stringify({
+          ok: false,
+          error: "A2A response exceeded maximum allowed size.",
         });
-        res.end(serialized);
-      };
-
-      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
-      if (req.method !== "POST" || (urlPath !== "/" && urlPath !== "/a2a" && urlPath !== "/a2a/message")) {
-        sendJson(404, { ok: false, error: "Not found" });
-        return;
       }
-
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let aborted = false;
-
-      req.on("data", (chunk: Buffer) => {
-        if (aborted) return;
-        total += chunk.length;
-        if (total > this.maxPayloadBytes) {
-          aborted = true;
-          req.pause();
-          const serialized = JSON.stringify({ ok: false, error: "A2A payload too large." });
-          res.writeHead(413, {
-            "content-type": "application/json; charset=utf-8",
-            "content-length": String(Buffer.byteLength(serialized)),
-            connection: "close",
-          });
-          res.end(serialized);
-          return;
-        }
-        chunks.push(chunk);
+      const shouldClose = effectiveStatus === 408 || effectiveStatus === 413;
+      res.writeHead(effectiveStatus, {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": String(Buffer.byteLength(serialized)),
+        ...extraHeaders,
+        ...(shouldClose ? { connection: "close" } : {}),
       });
-
-      req.on("end", () => {
-        if (aborted) return;
-        let parsed: A2aSignedEnvelope;
-        try {
-          parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as A2aSignedEnvelope;
-        } catch {
-          sendJson(400, { ok: false, error: "Invalid JSON body." });
-          return;
+      res.end(serialized, () => {
+        if (shouldClose) {
+          res.socket?.destroy();
         }
-        void this.handleEnvelope(parsed)
-          .then((result) => sendJson(result.status, result.body))
-          .catch((err: unknown) => {
-            sendJson(500, {
-              ok: false,
-              error: withoutSecrets(err instanceof Error ? err.message : String(err)),
-            });
-          });
       });
     };
 
-    const server: Server | HttpsServer = this.tls
-      ? createHttpsServer(
-          {
-            key: this.tls.keyPem,
-            cert: this.tls.certPem,
-            ...(this.tls.caPem ? { ca: this.tls.caPem } : {}),
-            requestCert: this.tls.requestCert ?? Boolean(this.tls.caPem),
-            rejectUnauthorized: Boolean(this.tls.caPem),
-          },
-          requestHandler,
-        )
-      : createHttpServer(requestHandler);
+    const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const clientIp = normalizeClientIp(req.socket?.remoteAddress);
+      if (!this.isInboundClientIpAllowed(clientIp)) {
+        sendJson(res, 403, { ok: false, error: "A2A peer IP rejected by listener policy." });
+        return;
+      }
+
+      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      if (!preAuthRate.allowed) {
+        sendJson(
+          res,
+          429,
+          { ok: false, error: "A2A rate limit exceeded." },
+          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+        );
+        return;
+      }
+
+      const tlsSocket = req.socket as TLSSocket;
+      if (tlsCfg.caPem && !tlsSocket.authorized) {
+        sendJson(res, 401, { ok: false, error: "Client mTLS certificate required or untrusted." });
+        return;
+      }
+      const peerCert = tlsSocket.getPeerCertificate?.(true);
+      if (!peerCert || !Buffer.isBuffer(peerCert.raw) || peerCert.raw.length === 0) {
+        sendJson(res, 401, { ok: false, error: "Client mTLS certificate required." });
+        return;
+      }
+      const clientCertSha = certDerSha256(peerCert.raw);
+      const mustVerifyPins =
+        !tlsCfg.caPem ||
+        this.allowedClientCertSha256.size > 0 ||
+        this.trustedPeerCerts.size > 0;
+      if (mustVerifyPins && !this.isPinnedClientCertAllowed(clientCertSha)) {
+        sendJson(res, 403, { ok: false, error: "Client mTLS certificate is not authorized." });
+        return;
+      }
+
+      const authIdentity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+      if (!authIdentity) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      const rate = this.clientLimiter.consume(`ip:${clientIp}|tok:${authIdentity.id}`);
+      if (!rate.allowed) {
+        sendJson(
+          res,
+          429,
+          { ok: false, error: "A2A rate limit exceeded." },
+          { "Retry-After": String(rate.retryAfterSeconds) },
+        );
+        return;
+      }
+
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+      if (req.method !== "POST" || (urlPath !== "/" && urlPath !== "/a2a" && urlPath !== "/a2a/message")) {
+        sendJson(res, 404, { ok: false, error: "Not found" });
+        return;
+      }
+
+      const body = await this.readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: body.error });
+        return;
+      }
+
+      const result = await this.handleEnvelope(body.data, {
+        clientCertSha,
+        requireClientCert: true,
+      });
+      sendJson(res, result.status, result.body);
+    };
+
+    const timeoutOpts = {
+      headersTimeoutMs: this.headersTimeoutMs,
+      requestTimeoutMs: this.requestTimeoutMs,
+      keepAliveTimeoutMs: this.keepAliveTimeoutMs,
+      maxConnections: this.maxConnections,
+    };
+
+    const server = createHttpsServer(
+      {
+        ...buildHardenedHttpServerOptions(timeoutOpts),
+        key: tlsCfg.keyPem,
+        cert: tlsCfg.certPem,
+        ...(tlsCfg.caPem ? { ca: tlsCfg.caPem } : {}),
+        requestCert: true,
+        rejectUnauthorized: Boolean(tlsCfg.caPem),
+      },
+      (req, res) => {
+        void requestHandler(req, res).catch((err: unknown) => {
+          sendJson(res, 500, {
+            ok: false,
+            error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        });
+      },
+    );
+    applyHardenedHttpServerTimeouts(server, timeoutOpts);
+    server.on("clientError", (_err, socket) => socket.destroy());
 
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
@@ -650,8 +1056,7 @@ export class A2aTransport {
 
     this.server = server;
     const addr = server.address() as AddressInfo;
-    const proto = this.tls ? "https" : "http";
-    this.listenUrl = `${proto}://${formattedHost}:${addr.port}`;
+    this.listenUrl = `https://${formattedHost}:${addr.port}`;
     return { url: this.listenUrl, port: addr.port };
   }
 
@@ -809,34 +1214,92 @@ export class A2aTransport {
     };
   }
 
+  private readLimitedNodeResponse(
+    res: IncomingMessage,
+    resolveReq: (val: { status: number; text: string }) => void,
+    rejectReq: (err: Error) => void,
+  ): void {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    res.on("data", (c: Buffer) => {
+      if (settled) return;
+      total += c.length;
+      if (total > this.maxResponseBytes) {
+        settled = true;
+        res.destroy();
+        rejectReq(new Error("A2A peer response exceeded maximum allowed size."));
+        return;
+      }
+      chunks.push(c);
+    });
+    res.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      rejectReq(err instanceof Error ? err : new Error(String(err)));
+    });
+    res.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolveReq({
+        status: res.statusCode ?? 500,
+        text: Buffer.concat(chunks).toString("utf8"),
+      });
+    });
+  }
+
+  private async readLimitedFetchResponse(res: Response): Promise<string> {
+    if (!res.body) {
+      const text = await res.text();
+      if (Buffer.byteLength(text, "utf8") > this.maxResponseBytes) {
+        throw new Error("A2A peer response exceeded maximum allowed size.");
+      }
+      return text;
+    }
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > this.maxResponseBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("A2A peer response exceeded maximum allowed size.");
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
   private async sendNodeRequest(
     url: URL,
     bodyStr: string,
+    bearerToken?: string,
     pinned?: { address: string; family: 4 | 6 },
   ): Promise<{ status: number; text: string }> {
-    const isHttps = url.protocol === "https:";
-    const sendFn = isHttps ? httpsRequest : httpRequest;
+    if (url.protocol !== "https:") {
+      throw new Error(`A2A requires https: (plain "${url.protocol}" is rejected).`);
+    }
     const bareHostname = url.hostname.replace(/^\[(.*)\]$/, "$1");
     return await new Promise((resolveReq, rejectReq) => {
-      const req = sendFn(
+      const req = httpsRequest(
         {
-          protocol: url.protocol,
+          protocol: "https:",
           hostname: bareHostname,
-          port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+          port: url.port ? Number(url.port) : 443,
           path: `${url.pathname}${url.search}`,
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Content-Length": String(Buffer.byteLength(bodyStr)),
+            ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
           },
           agent: false,
-          ...(isHttps
-            ? {
-                rejectUnauthorized: true,
-                ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
-                ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
-              }
-            : {}),
+          rejectUnauthorized: true,
+          ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
+          ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
           ...(pinned
             ? {
                 lookup: (_host, opts, cb) => {
@@ -850,17 +1313,12 @@ export class A2aTransport {
             : {}),
         },
         (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("error", rejectReq);
-          res.on("end", () => {
-            resolveReq({
-              status: res.statusCode ?? 500,
-              text: Buffer.concat(chunks).toString("utf8"),
-            });
-          });
+          this.readLimitedNodeResponse(res, resolveReq, rejectReq);
         },
       );
+      req.setTimeout(this.requestTimeoutMs, () => {
+        req.destroy(new Error("A2A outbound request timed out."));
+      });
       req.on("error", rejectReq);
       req.write(bodyStr);
       req.end();
@@ -871,13 +1329,17 @@ export class A2aTransport {
     url: URL,
     bodyStr: string,
     expectedCertSha256: string,
+    bearerToken?: string,
     pinned?: { address: string; family: 4 | 6 },
   ): Promise<{ status: number; text: string }> {
+    if (url.protocol !== "https:") {
+      throw new Error(`A2A requires https: (plain "${url.protocol}" is rejected).`);
+    }
     const bareHostname = url.hostname.replace(/^\[(.*)\]$/, "$1");
     return await new Promise((resolveReq, rejectReq) => {
       const req = httpsRequest(
         {
-          protocol: url.protocol,
+          protocol: "https:",
           hostname: bareHostname,
           port: url.port ? Number(url.port) : 443,
           path: `${url.pathname}${url.search}`,
@@ -885,6 +1347,7 @@ export class A2aTransport {
           headers: {
             "Content-Type": "application/json",
             "Content-Length": String(Buffer.byteLength(bodyStr)),
+            ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
           },
           agent: false,
           rejectUnauthorized: Boolean(this.tls?.caPem),
@@ -903,17 +1366,13 @@ export class A2aTransport {
             : {}),
         },
         (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("error", rejectReq);
-          res.on("end", () => {
-            resolveReq({
-              status: res.statusCode ?? 500,
-              text: Buffer.concat(chunks).toString("utf8"),
-            });
-          });
+          this.readLimitedNodeResponse(res, resolveReq, rejectReq);
         },
       );
+
+      req.setTimeout(this.requestTimeoutMs, () => {
+        req.destroy(new Error("A2A outbound request timed out."));
+      });
 
       let pinChecked = false;
       req.on("socket", (socket) => {
@@ -953,6 +1412,18 @@ export class A2aTransport {
   }
 
   async send(targetUrl: string, message: A2aTransportMessage): Promise<A2aTransportSendResult> {
+    const ctx = this.resolvePolicyContext();
+    if (ctx?.handsOff === true) {
+      return { ok: false, status: 403, error: "Hands-off mode blocks outbound A2A exchange." };
+    }
+    if (ctx?.visualTaint === true || ctx?.sight?.isVisuallyTainted() === true) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Active visual taint latch blocks outbound A2A exchange.",
+      };
+    }
+
     let outboundPayload = message.payload;
 
     if (this.policyEngine) {
@@ -963,11 +1434,18 @@ export class A2aTransport {
         taskId: message.taskId,
         payload: outboundPayload,
         sourcePaths: message.sourcePaths,
+        ...(ctx ? { policyContext: ctx } : {}),
       });
       if (!decision.allowed) {
         return { ok: false, status: 403, error: decision.reason };
       }
       outboundPayload = decision.filteredPayload ?? decision.sanitizedPayload ?? {};
+    } else if (ctx?.readOutsideText === true) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Active taint latch blocks outbound A2A exchange.",
+      };
     }
 
     const guarded = guardA2aTaskPayload(
@@ -1019,6 +1497,10 @@ export class A2aTransport {
     const expectedCert =
       message.expectedCertSha256 ??
       (message.targetPeerId ? this.trustedPeerCerts.get(message.targetPeerId) : undefined);
+    const outboundBearer =
+      message.bearerToken?.trim() ||
+      (message.targetPeerId ? this.peerBearerTokens.get(message.targetPeerId) : undefined) ||
+      this.outboundBearerToken;
 
     try {
       const ipCheck = await this.resolveAndValidatePeerIp(urlCheck.url, urlCheck.isLan);
@@ -1029,29 +1511,39 @@ export class A2aTransport {
       let status: number;
       let text: string;
       let isOpaqueRedirect = false;
-      if (urlCheck.url.protocol === "https:" && expectedCert) {
+      if (expectedCert) {
         const pinnedRes = await this.sendPinnedHttps(
           urlCheck.url,
           bodyStr,
           expectedCert,
+          outboundBearer,
           ipCheck.pinned,
         );
         status = pinnedRes.status;
         text = pinnedRes.text;
       } else if (!this.hasCustomFetchImpl) {
-        const nodeRes = await this.sendNodeRequest(urlCheck.url, bodyStr, ipCheck.pinned);
+        const nodeRes = await this.sendNodeRequest(
+          urlCheck.url,
+          bodyStr,
+          outboundBearer,
+          ipCheck.pinned,
+        );
         status = nodeRes.status;
         text = nodeRes.text;
       } else {
         const res = await this.fetchImpl(urlCheck.url.toString(), {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(outboundBearer ? { Authorization: `Bearer ${outboundBearer}` } : {}),
+          },
           body: bodyStr,
           redirect: "manual",
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
         });
         status = res.status;
         isOpaqueRedirect = res.type === "opaqueredirect";
-        text = await res.text();
+        text = await this.readLimitedFetchResponse(res);
       }
 
       if (isOpaqueRedirect || (status >= 300 && status < 400)) {
@@ -1136,10 +1628,12 @@ export class A2aTransport {
   }
 
   async close(): Promise<void> {
+    await this.nonceWriteChain;
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
     this.listenUrl = "";
+    srv.closeAllConnections?.();
     await new Promise<void>((resolveClose) => {
       srv.close(() => resolveClose());
     });

@@ -20,6 +20,10 @@ interface CapabilityGrantRecordLike {
 }
 
 interface CapabilityGrantsModuleLike extends Record<string, unknown> {
+  extractPolicyRequestPaths?: (
+    sources: readonly unknown[],
+    options?: { maxDepth?: number },
+  ) => string[];
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
@@ -71,7 +75,18 @@ interface WorkflowRecorderModuleLike extends Record<string, unknown> {
 }
 
 interface WorkflowRunnerModuleLike extends Record<string, unknown> {
-  WorkflowRunner?: new (options: Record<string, unknown>) => unknown;
+  WorkflowRunner?: new (options: Record<string, unknown>) => {
+    execute(
+      workflowOrId: string,
+      params?: Readonly<Record<string, unknown>>,
+      options?: {
+        callerApproved?: boolean;
+        enforcedPathGlobs?: readonly string[];
+        enforcedHome?: string;
+        enforcedWorkspace?: string;
+      },
+    ): Promise<{ ok: boolean; reason?: string }>;
+  };
 }
 
 const activeSandboxes: E2eSandbox[] = [];
@@ -90,7 +105,7 @@ afterEach(async () => {
 });
 
 describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path Grants + Multi-Slash/file:~ Chains", () => {
-  it("blocks decoy workspace path + custom/nested/template path escapes on POST /v1/workflows/:id/run, POST /v1/tasks, and McpServer tools/call", async () => {
+  it("blocks decoy workspace path + custom/nested/template path escapes via extractPolicyRequestPaths, WorkflowRunner, and McpServer tools/call while keeping LocalApiServer strictly read-only", async () => {
     const sb = await makeSandbox("t5-api-wf-nested");
     const apiMod = await probeContractTarget<LocalApiModuleLike>(CONTRACT_TARGETS.localApiServer);
     const mcpMod = await probeContractTarget<McpServerModuleLike>(CONTRACT_TARGETS.mcpServer);
@@ -107,6 +122,7 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       typeof apiMod.LocalApiServer !== "function" ||
       typeof mcpMod.createMcpServer !== "function" ||
       typeof grantsMod.CapabilityGrantStore !== "function" ||
+      typeof grantsMod.extractPolicyRequestPaths !== "function" ||
       typeof recMod.WorkflowRecorder !== "function" ||
       typeof runMod.WorkflowRunner !== "function"
     ) {
@@ -212,7 +228,8 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
     const allowedMainPath = join(cppSrcDir, "main.cpp");
     const allowedOrgPath = join(orgDir, "notes.txt");
 
-    // 1. POST /v1/workflows/:id/run rejections (all 403, 0 executions, 0 quota consumed)
+    // 1. LocalApiServer strictly rejects POST /v1/workflows/:id/run (404, 0 executions, 0 quota consumed),
+    // AND extractPolicyRequestPaths + CapabilityGrantStore.match still reject all nested/encoded/composite escapes
     const wfRejectedPayloads: Array<{ wfId: string; body: Record<string, unknown>; label: string }> = [
       {
         wfId: wfDoc.id,
@@ -290,13 +307,42 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
           body: tc.body,
         },
       );
-      expect(res.status, tc.label).toBe(403);
+      expect(res.status, tc.label).toBe(404);
       expect(executedArgs.length, tc.label).toBe(beforeExecs);
       expect(grants.get(apiGrant.grantId)?.remainingInvocations, tc.label).toBe(beforeRem);
+
+      if (tc.wfId === wfDoc.id) {
+        const extracted = grantsMod.extractPolicyRequestPaths([tc.body]);
+        expect(
+          grants.match({
+            taskId: "api-scoped-task",
+            toolName: "workflow.run",
+            paths: extracted,
+            requiresPathMatch: true,
+            home: sb.homeDir,
+            workspace: wsDir,
+          }),
+          `extractPolicyRequestPaths grant check: ${tc.label}`,
+        ).toBeNull();
+      }
     }
 
+    // WorkflowRunner directly blocks step template ~/finance/{{filename}} under enforcedPathGlobs
+    const finRunRes = await runner.execute(
+      wfFin.id,
+      { filename: "tax.pdf" },
+      {
+        enforcedPathGlobs: [join(wsDir, "**")],
+        enforcedHome: sb.homeDir,
+        enforcedWorkspace: wsDir,
+        callerApproved: true,
+      },
+    );
+    expect(finRunRes.ok).toBe(false);
+    expect(executedArgs.some((a) => String(a["path"]).includes("finance"))).toBe(false);
+
     // 2. Repair attempt during workflow execution MUST NOT reach stepExecutor with ~/finance/tax.pdf
-    const repairRes = await requestLocalApi<{ result?: { ok: boolean; reason?: string } }>(
+    const repairApiRes = await requestLocalApi<{ error?: string }>(
       api.baseUrl,
       `/v1/workflows/${wfRepair.id}/run`,
       {
@@ -309,12 +355,22 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         },
       },
     );
-    expect(repairRes.status).toBe(200);
-    expect(repairRes.json().result?.ok).toBe(false);
+    expect(repairApiRes.status).toBe(404);
+    const repairRunRes = await runner.execute(
+      wfRepair.id,
+      { docPath: allowedCppPath },
+      {
+        enforcedPathGlobs: [join(wsDir, "**")],
+        enforcedHome: sb.homeDir,
+        enforcedWorkspace: wsDir,
+        callerApproved: true,
+      },
+    );
+    expect(repairRunRes.ok).toBe(false);
     expect(executedArgs.some((a) => String(a["path"]).includes("finance"))).toBe(false);
     executedArgs.length = 0;
 
-    // 3. POST /v1/workflows/:id/run positive controls (valid workspace paths allowed)
+    // 3. Direct grant/runner positive controls (valid workspace paths allowed), while LocalApiServer rejects mutating POST
     const wfAllowedPayloads: Array<{ body: Record<string, unknown>; expectedPath: string }> = [
       {
         body: {
@@ -347,21 +403,31 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
       },
     ];
     for (const tc of wfAllowedPayloads) {
-      const res = await requestLocalApi<{ result?: { ok: boolean } }>(
-        api.baseUrl,
-        `/v1/workflows/${wfDoc.id}/run`,
-        {
-          method: "POST",
-          bearerToken: apiToken,
-          body: tc.body,
-        },
-      );
-      expect(res.status, `Expected allow for ${tc.expectedPath}`).toBe(200);
-      expect(res.json().result?.ok).toBe(true);
+      const extracted = grantsMod.extractPolicyRequestPaths([tc.body]);
+      expect(
+        grants.match({
+          taskId: "api-scoped-task",
+          toolName: "workflow.run",
+          paths: extracted,
+          requiresPathMatch: true,
+          home: sb.homeDir,
+          workspace: wsDir,
+        }),
+        `Expected positive grant match for ${tc.expectedPath}`,
+      ).not.toBeNull();
+      const paramsObj = (tc.body["params"] ?? {}) as Record<string, unknown>;
+      const runRes = await runner.execute(wfDoc.id, paramsObj, {
+        enforcedPathGlobs: [join(wsDir, "**")],
+        enforcedHome: sb.homeDir,
+        enforcedWorkspace: wsDir,
+        callerApproved: true,
+      });
+      expect(runRes.ok, `Expected allow for ${tc.expectedPath}`).toBe(true);
       expect(executedArgs[executedArgs.length - 1]).toEqual({ path: tc.expectedPath });
     }
 
-    // 4. POST /v1/tasks rejections (403, 0 quota consumed)
+    // 4. LocalApiServer rejects POST /v1/tasks (405 Method Not Allowed, 0 quota consumed)
+    // AND extractPolicyRequestPaths + CapabilityGrantStore.match reject all finance/traversal escapes
     const taskRejectedPayloads: Array<{ label: string; body: Record<string, unknown> }> = [
       {
         label: "decoy path + filePath=~/finance/tax.pdf",
@@ -415,33 +481,54 @@ describe("Tier 5 Adversarial — LocalApiServer/McpServer Nested & Workflow Path
         bearerToken: apiToken,
         body: tc.body,
       });
-      expect(res.status, tc.label).toBe(403);
+      expect(res.status, tc.label).toBe(405);
       expect(grants.get(apiGrant.grantId)?.remainingInvocations, tc.label).toBe(beforeRem);
+
+      const extracted = grantsMod.extractPolicyRequestPaths([tc.body]);
+      expect(
+        grants.match({
+          taskId: "api-scoped-task",
+          toolName: "task.create",
+          paths: extracted,
+          requiresPathMatch: true,
+          home: sb.homeDir,
+          workspace: wsDir,
+        }),
+        `extractPolicyRequestPaths grant check: ${tc.label}`,
+      ).toBeNull();
     }
 
-    // 5. POST /v1/tasks positive controls (201)
-    const okTask1 = await requestLocalApi<{ task?: { id: string } }>(api.baseUrl, "/v1/tasks", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: {
+    // 5. Positive grant match for safe workspace task payloads while LocalApiServer keeps POST /v1/tasks disabled (405)
+    for (const okBody of [
+      {
         taskId: "api-scoped-task",
         title: "Read workspace C++ notes",
         path: allowedCppPath,
       },
-    });
-    expect(okTask1.status).toBe(201);
-
-    const okTask2 = await requestLocalApi<{ task?: { id: string } }>(api.baseUrl, "/v1/tasks", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: {
+      {
         taskId: "api-scoped-task",
         title: "Read nested workspace paths",
         filePath: allowedOrgPath,
         nested: { docPath: allowedMainPath },
       },
-    });
-    expect(okTask2.status).toBe(201);
+    ]) {
+      expect(
+        grants.match({
+          taskId: "api-scoped-task",
+          toolName: "task.create",
+          paths: grantsMod.extractPolicyRequestPaths([okBody]),
+          requiresPathMatch: true,
+          home: sb.homeDir,
+          workspace: wsDir,
+        }),
+      ).not.toBeNull();
+      const res = await requestLocalApi<{ error?: string }>(api.baseUrl, "/v1/tasks", {
+        method: "POST",
+        bearerToken: apiToken,
+        body: okBody,
+      });
+      expect(res.status).toBe(405);
+    }
 
     // 6. McpServer tools/call nested/custom-key path check
     const mcpToken = "t5-nested-mcp-token";

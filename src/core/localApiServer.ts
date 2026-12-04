@@ -1,23 +1,46 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
-import type { A2aTransport } from "./a2aTransport.ts";
+import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { AgentQueueManager } from "./agentQueue.ts";
-import {
-  canonicalizeGrantPathSync,
-  extractPolicyRequestPaths,
-  RequestPathDepthError,
-  type CapabilityGrantStore,
-} from "./capabilityGrants.ts";
+import { canonicalizeGrantPathSync, type CapabilityGrantStore } from "./capabilityGrants.ts";
+import type { Config } from "./config.ts";
 import type { CostAuditLog } from "./costAudit.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
 import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  ALL_LOCAL_API_SCOPES,
+  DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+  ListenerTokenRegistry,
+  PerClientRateLimiter,
+  SseClientRegistry,
+  applyHardenedHttpServerTimeouts,
+  buildHardenedHttpServerOptions,
+  disableSocketTimeoutForSse,
+  extractBearerToken,
+  formatHostForUrl,
+  isMemoryInAccessScope,
+  normalizeClientIp,
+  scrubSecretsRecursive,
+  validateHttpHostHeader,
+  validateHttpOriginHeader,
+  validateListenerBindHost,
+  type ListenerTokenInput,
+  type LocalApiScope,
+  type MemoryAccessScope,
+  type MemoryScopeCandidate,
+  type MemorySensitivity,
+  type MemoryVisibility,
+  type VerifiedListenerToken,
+} from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { extractMemoryPathRefs, McpServer, type McpServerOptions } from "./mcpServer.ts";
 import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
@@ -30,6 +53,7 @@ import {
   withoutSecrets,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
+import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -37,7 +61,12 @@ import type { WorkflowRunner } from "./workflowRunner.ts";
 export interface LocalApiServerOptions {
   host?: string;
   port?: number;
-  bearerToken: string;
+  bearerToken?: string;
+  bearerTokenScopes?: readonly LocalApiScope[];
+  bearerTokenMemoryScope?: MemoryAccessScope;
+  tokens?: readonly ListenerTokenInput[];
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
   dataDir?: string;
   encryptedStore?: EncryptedStore;
   keyring?: KeyringSecretBackend;
@@ -56,29 +85,22 @@ export interface LocalApiServerOptions {
   workflowRecorder?: WorkflowRecorder;
   workflowRunner?: WorkflowRunner;
   mcpHub?: McpHub;
-  mcpServer?: McpServer;
+  mcpServer?: McpServer | (() => McpServer | null | undefined);
   a2aPolicy?: A2aPolicyEngine;
-  a2aTransport?: A2aTransport;
+  a2aTransport?: A2aTransport | (() => A2aTransport | null | undefined);
   rateLimitPerMinute?: number;
+  rateLimitNow?: () => number;
   maxBodyBytes?: number;
-}
-
-interface LocalTaskFallback {
-  id: string;
-  title: string;
-  task: string;
-  priority: number;
-  status: string;
-  createdAt: string;
+  maxSseClients?: number;
+  maxSseClientsPerClient?: number;
+  sseHeartbeatMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
 }
 
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
-
-function isLoopbackHost(rawHost: string): boolean {
-  const clean = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
-}
 
 function safeDecodePathParam(raw: string): string | null {
   try {
@@ -91,57 +113,95 @@ function safeDecodePathParam(raw: string): string | null {
   }
 }
 
-function bearerTokensMatch(authHeader: string | undefined, expectedToken: string): boolean {
-  if (!authHeader || !expectedToken) return false;
-  const prefix = "Bearer ";
-  if (!authHeader.startsWith(prefix)) return false;
-  const presented = Buffer.from(authHeader.slice(prefix.length), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (presented.length !== expected.length) return false;
-  return timingSafeEqual(presented, expected);
+function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandidate {
+  const namespace = typeof data["namespace"] === "string" ? data["namespace"] : undefined;
+  const rawVis =
+    typeof data["visibility"] === "string" ? data["visibility"].trim().toLowerCase() : undefined;
+  const visibility: MemoryVisibility | undefined =
+    rawVis === "public" || rawVis === "shared" || rawVis === "private" ? rawVis : undefined;
+  const rawSens =
+    typeof data["sensitivity"] === "string" ? data["sensitivity"].trim().toLowerCase() : undefined;
+  const sensitivity: MemorySensitivity | undefined =
+    rawSens === "normal" || rawSens === "sensitive" ? rawSens : undefined;
+  const kind = typeof data["kind"] === "string" ? (data["kind"] as Memory["kind"]) : undefined;
+  const tags = Array.isArray(data["tags"])
+    ? data["tags"].filter((t): t is string => typeof t === "string")
+    : undefined;
+  return {
+    ...(namespace !== undefined ? { namespace } : {}),
+    ...(visibility !== undefined ? { visibility } : {}),
+    ...(sensitivity !== undefined ? { sensitivity } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }
 
-function scrubUnknown(value: unknown, depth = 0): unknown {
-  if (depth > 16) return "[truncated]";
-  if (typeof value === "string") return withoutSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => scrubUnknown(item, depth + 1));
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubUnknown(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
+function scrubUnknown(value: unknown): unknown {
+  return scrubSecretsRecursive(value, withoutSecrets);
 }
 
 export class LocalApiServer {
   private readonly options: LocalApiServerOptions;
   private readonly host: string;
   private readonly requestedPort: number;
+  private boundPort = 0;
   private readonly rateLimitPerMinute: number;
   private readonly maxBodyBytes: number;
+  private readonly tokenRegistry: ListenerTokenRegistry;
+  private readonly preAuthLimiter: PerClientRateLimiter;
+  private readonly clientLimiter: PerClientRateLimiter;
+  private readonly sseClients: SseClientRegistry<VerifiedListenerToken>;
   private memory: MemoryStore | null;
   private episodicGraph: EpisodicGraph | null;
   private ownedStore: HerStore | null = null;
   private server: Server | null = null;
   private listenBaseUrl = "";
-  private readonly sseClients = new Set<ServerResponse>();
-  private readonly requestTimestamps: number[] = [];
-  private readonly fallbackTasks: LocalTaskFallback[] = [];
   private unsubscribeBus: (() => void) | null = null;
 
   constructor(options: LocalApiServerOptions) {
-    if (!options.bearerToken || !options.bearerToken.trim()) {
-      throw new Error("LocalApiServer requires a non-empty bearerToken.");
+    const tokenEntries: ListenerTokenInput[] = [...(options.tokens ?? [])];
+    if (options.bearerToken && options.bearerToken.trim()) {
+      tokenEntries.push({
+        id: "primary",
+        label: "Primary Local API Token",
+        token: options.bearerToken.trim(),
+        scopes: options.bearerTokenScopes ?? ALL_LOCAL_API_SCOPES,
+        memoryScope: options.bearerTokenMemoryScope,
+      });
     }
+    if (tokenEntries.length === 0) {
+      throw new Error("LocalApiServer requires a non-empty bearerToken or tokens list.");
+    }
+    this.tokenRegistry = new ListenerTokenRegistry(tokenEntries, {
+      defaultScopes: ["read:health"],
+    });
     this.options = options;
-    this.host = (options.host ?? "127.0.0.1").trim();
+    const rawHost = (options.host ?? "127.0.0.1").trim();
+    const bindCheck = validateListenerBindHost("localApi", rawHost);
+    if (!bindCheck.ok) {
+      throw new Error(`Refused non-loopback LocalApiServer bind host "${rawHost}": ${bindCheck.reason}`);
+    }
+    this.host = bindCheck.host;
     this.requestedPort = options.port ?? 0;
     this.rateLimitPerMinute = Math.max(
       1,
       Math.trunc(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MIN),
     );
+    this.preAuthLimiter = new PerClientRateLimiter({
+      limit: Math.max(this.rateLimitPerMinute * 2, 60),
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.clientLimiter = new PerClientRateLimiter({
+      limit: this.rateLimitPerMinute,
+      windowMs: 60_000,
+      now: options.rateLimitNow,
+    });
+    this.sseClients = new SseClientRegistry<VerifiedListenerToken>({
+      maxClients: options.maxSseClients ?? 16,
+      maxPerClient: options.maxSseClientsPerClient ?? 4,
+      heartbeatMs: options.sseHeartbeatMs ?? 25_000,
+    });
     this.maxBodyBytes = Math.max(1024, Math.trunc(options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES));
     this.memory = options.memory ?? null;
     this.episodicGraph = options.episodicGraph ?? null;
@@ -194,8 +254,13 @@ export class LocalApiServer {
     }
   }
 
-  private isMemoryAllowed(m: Memory, ctx: PolicyContext = this.resolvePolicyContext()): boolean {
+  private isMemoryAllowed(
+    m: Memory,
+    ctx: PolicyContext = this.resolvePolicyContext(),
+    identity?: VerifiedListenerToken,
+  ): boolean {
     if (!isActiveMemory(m)) return false;
+    if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
     if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
       if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) {
@@ -295,6 +360,12 @@ export class LocalApiServer {
   }
 
   private isEpisodeAllowed(ep: EpisodeRecord, ctx: PolicyContext): boolean {
+    if (
+      ep.provenanceClass === "outside_tainted" ||
+      (ep.validUntil !== null && ep.validUntil !== undefined)
+    ) {
+      return false;
+    }
     if (this.options.exclusionPolicy?.isEpisodeExcluded(ep)) {
       return false;
     }
@@ -328,110 +399,114 @@ export class LocalApiServer {
     return true;
   }
 
-  private extractRequestPaths(
-    bodyData: Record<string, unknown>,
-    nested?: Record<string, unknown>,
-  ): string[] {
-    return extractPolicyRequestPaths([bodyData, nested]);
-  }
-
-  private async extractWorkflowPaths(
-    wfId: string,
-    params: Readonly<Record<string, unknown>>,
-  ): Promise<string[]> {
-    const wfSpec =
-      (await this.options.workflowRecorder?.load(wfId)) ??
-      (await this.options.workflowRunner?.getWorkflow?.(wfId)) ??
-      null;
-    if (!wfSpec) return [];
-    const subst = (raw: string): string =>
-      raw.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (match, name: string) => {
-        if (!Object.hasOwn(params, name)) return match;
-        const val = params[name];
-        if (val === undefined || val === null) return match;
-        return String(val);
-      });
-    const sources: unknown[] = [];
-    for (const step of wfSpec.steps) {
-      const renderedArgs: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(step.args)) {
-        renderedArgs[k] = typeof v === "string" ? subst(v) : v;
-      }
-      sources.push(renderedArgs);
-      if (typeof step.command === "string") {
-        sources.push({ command: subst(step.command) });
-      }
-      if (typeof step.action === "string") {
-        sources.push({ action: subst(step.action) });
-      }
-      if (typeof step.selector === "string") {
-        sources.push({ selector: subst(step.selector) });
-      } else if (step.selector !== undefined) {
-        sources.push({ selector: step.selector });
-      }
-      if (step.preCheck && "path" in step.preCheck && typeof step.preCheck.path === "string") {
-        sources.push({ path: subst(step.preCheck.path) });
-      }
-      if (step.postCheck && "path" in step.postCheck && typeof step.postCheck.path === "string") {
-        sources.push({ path: subst(step.postCheck.path) });
-      }
+  private getExternalReadBlockReason(ctx: PolicyContext): string | null {
+    if (ctx.handsOff === true) {
+      return "Hands-off mode blocks external API reads.";
     }
-    return extractPolicyRequestPaths(sources);
+    if (
+      ctx.visualTaint === true ||
+      ctx.sight?.isVisuallyTainted() === true ||
+      ctx.readOutsideText === true
+    ) {
+      return "Active taint latch blocks external API reads.";
+    }
+    return null;
   }
 
-  private checkAndConsumeGrant(
-    toolCandidates: readonly string[],
+  private isRecordPayloadAllowed(
+    value: unknown,
     ctx: PolicyContext,
-    bodyData: Record<string, unknown>,
-    paths: readonly string[] = [],
-  ): { ok: true; grantId?: string; pathGlobs?: readonly string[] } | { ok: false; reason: string } {
-    const grants = this.options.capabilityGrants;
-    if (!grants) {
-      return { ok: true };
+    depth = 0,
+  ): boolean {
+    if (depth > 8 || value === null || value === undefined) return true;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return true;
+      for (const { ref, isUrlField } of extractMemoryPathRefs({ sourceExcerpt: trimmed })) {
+        if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) return false;
+      }
+      return true;
     }
-    const reqTaskId =
-      typeof bodyData["taskId"] === "string" && bodyData["taskId"].trim()
-        ? bodyData["taskId"].trim()
-        : undefined;
-    const ctxTaskId = ctx.taskId?.trim() || undefined;
-    if (reqTaskId && ctxTaskId && reqTaskId !== ctxTaskId) {
-      return { ok: false, reason: "Mismatched taskId for CapabilityGrant." };
+    if (Array.isArray(value)) {
+      return value.every((item) => this.isRecordPayloadAllowed(item, ctx, depth + 1));
     }
-    const effectiveTaskId = reqTaskId ?? ctxTaskId;
-    if (!effectiveTaskId) {
-      return {
-        ok: false,
-        reason: "Local API execution requires an explicit taskId bound to a CapabilityGrant.",
-      };
-    }
-
-    const now = Date.now();
-    for (const toolName of toolCandidates) {
-      const matched = grants.match({
-        taskId: effectiveTaskId,
-        toolName,
-        paths,
-        requiresPathMatch: true,
-        readOutsideText: ctx.readOutsideText,
-        home: ctx.home,
-        workspace: ctx.workspace,
-        now,
-      });
-      if (matched) {
-        if (!grants.consume(matched.grantId, now)) {
-          return { ok: false, reason: "CapabilityGrant invocation quota exhausted." };
-        }
-        return {
-          ok: true,
-          grantId: matched.grantId,
-          ...(matched.pathGlobs ? { pathGlobs: matched.pathGlobs } : {}),
-        };
+    if (typeof value === "object") {
+      const obj = value as Record<string, unknown>;
+      if (obj["tainted"] === true || obj["provenanceClass"] === "outside_tainted") {
+        return false;
+      }
+      for (const v of Object.values(obj)) {
+        if (!this.isRecordPayloadAllowed(v, ctx, depth + 1)) return false;
       }
     }
-    return {
-      ok: false,
-      reason: `No active CapabilityGrant permits "${toolCandidates[0] ?? "action"}".`,
-    };
+    return true;
+  }
+
+  private isEventVisibleToClient(
+    eventName: string,
+    data: Record<string, unknown>,
+    identity: VerifiedListenerToken,
+  ): boolean {
+    if (!this.tokenRegistry.hasScope(identity, "read:events")) {
+      return false;
+    }
+    const segments = eventName
+      .trim()
+      .toLowerCase()
+      .split(/[./:_-]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (segments.includes("memory") || segments.includes("memories")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:memory")) return false;
+      if (!isMemoryInAccessScope(toMemoryScopeCandidate(data), identity.memoryScope)) {
+        return false;
+      }
+      const nested = data["memory"];
+      if (
+        typeof nested === "object" &&
+        nested !== null &&
+        !Array.isArray(nested) &&
+        !isMemoryInAccessScope(
+          toMemoryScopeCandidate(nested as Record<string, unknown>),
+          identity.memoryScope,
+        )
+      ) {
+        return false;
+      }
+      const batch = data["memories"];
+      if (Array.isArray(batch)) {
+        for (const item of batch) {
+          if (
+            typeof item === "object" &&
+            item !== null &&
+            !Array.isArray(item) &&
+            !isMemoryInAccessScope(
+              toMemoryScopeCandidate(item as Record<string, unknown>),
+              identity.memoryScope,
+            )
+          ) {
+            return false;
+          }
+        }
+      }
+    }
+    if (segments.includes("task") || segments.includes("tasks")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:tasks")) return false;
+    }
+    if (segments.includes("workflow") || segments.includes("workflows")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:workflows")) return false;
+    }
+    if (segments.includes("mcp")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:mcp")) return false;
+    }
+    if (segments.includes("a2a")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:a2a")) return false;
+    }
+    if (segments.includes("health")) {
+      if (!this.tokenRegistry.hasScope(identity, "read:health")) return false;
+    }
+    return true;
   }
 
   private sanitizeMemory(m: Memory): Record<string, unknown> {
@@ -441,6 +516,8 @@ export class LocalApiServer {
       text: withoutSecrets(m.text),
       provenanceClass: inferProvenanceClass(m),
       tags: m.tags.map((t) => withoutSecrets(t)),
+      ...(m.namespace ? { namespace: m.namespace } : {}),
+      ...(m.visibility ? { visibility: m.visibility } : {}),
       createdAt: m.createdAt,
       updatedAt: m.updatedAt,
     };
@@ -448,6 +525,13 @@ export class LocalApiServer {
 
   emitEvent(eventName: string, data: Record<string, unknown> = {}): void {
     const cleanName = eventName.replace(/[\r\n]/g, "").trim() || "message";
+    const ctx = this.resolvePolicyContext();
+    if (this.getExternalReadBlockReason(ctx) !== null) {
+      return;
+    }
+    if (!this.isRecordPayloadAllowed(data, ctx)) {
+      return;
+    }
     const scrubbedData = scrubUnknown(data) as Record<string, unknown>;
     const envelope = {
       event: cleanName,
@@ -455,12 +539,11 @@ export class LocalApiServer {
       at: new Date().toISOString(),
     };
     const serialized = `event: ${cleanName}\ndata: ${JSON.stringify(envelope)}\n\n`;
-    for (const client of this.sseClients) {
-      if (client.writableEnded || client.destroyed) {
-        this.sseClients.delete(client);
+    for (const client of this.sseClients.entries()) {
+      if (!this.isEventVisibleToClient(cleanName, data, client.identity)) {
         continue;
       }
-      client.write(serialized);
+      this.sseClients.writeFrame(client, serialized);
     }
     if (this.options.eventBus?.isEnabled()) {
       this.options.eventBus.emit({
@@ -475,43 +558,36 @@ export class LocalApiServer {
     this.emitEvent(eventName, data);
   }
 
-  private checkRateLimit(): boolean {
-    const now = Date.now();
-    const cutoff = now - 60_000;
-    while (this.requestTimestamps.length > 0 && (this.requestTimestamps[0] ?? 0) <= cutoff) {
-      this.requestTimestamps.shift();
-    }
-    if (this.requestTimestamps.length >= this.rateLimitPerMinute) {
-      return false;
-    }
-    this.requestTimestamps.push(now);
-    return true;
-  }
-
   private readJsonBody(req: IncomingMessage): Promise<
     | { ok: true; data: Record<string, unknown> }
-    | { ok: false; status: 400 | 413; error: string }
+    | { ok: false; status: 400 | 408 | 413; error: string }
   > {
+    const bodyTimeoutMs = Math.max(
+      100,
+      this.options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    );
     return new Promise((resolveBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
       let done = false;
 
-      req.on("data", (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         if (done) return;
         total += chunk.length;
         if (total > this.maxBodyBytes) {
           done = true;
+          cleanup();
           req.pause();
           resolveBody({ ok: false, status: 413, error: "Payload too large" });
           return;
         }
         chunks.push(chunk);
-      });
+      };
 
-      req.on("end", () => {
+      const onEnd = (): void => {
         if (done) return;
         done = true;
+        cleanup();
         const raw = Buffer.concat(chunks).toString("utf8").trim();
         if (!raw) {
           resolveBody({ ok: true, data: {} });
@@ -527,42 +603,134 @@ export class LocalApiServer {
         } catch {
           resolveBody({ ok: false, status: 400, error: "Invalid JSON body" });
         }
-      });
+      };
 
-      req.on("error", () => {
+      const onError = (): void => {
         if (done) return;
         done = true;
+        cleanup();
         resolveBody({ ok: false, status: 400, error: "Request stream error" });
-      });
+      };
+
+      const onClose = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolveBody({ ok: false, status: 400, error: "Request stream closed" });
+      };
+
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        req.pause();
+        resolveBody({ ok: false, status: 408, error: "Request body timeout" });
+      }, bodyTimeoutMs);
+      timer.unref?.();
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("close", onClose);
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("close", onClose);
     });
   }
 
-  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+  private sendJson(
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+    extraHeaders: Record<string, string> = {},
+  ): void {
+    if (res.destroyed || res.writableEnded) return;
     const scrubbed = scrubUnknown(body);
     const json = JSON.stringify(scrubbed);
+    const shouldClose = status === 408 || status === 413;
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": String(Buffer.byteLength(json)),
-      ...(status === 413 ? { Connection: "close" } : {}),
+      ...extraHeaders,
+      ...(shouldClose ? { Connection: "close" } : {}),
     });
-    res.end(json);
+    res.end(json, () => {
+      if (shouldClose) {
+        res.socket?.destroy();
+      }
+    });
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!bearerTokensMatch(req.headers.authorization, this.options.bearerToken)) {
-      this.sendJson(res, 401, { error: "Unauthorized" });
+    const hostCheck = validateHttpHostHeader(req, {
+      mode: "loopback",
+      expectedPort: this.boundPort || undefined,
+      allowedHosts: this.options.allowedHosts,
+    });
+    if (!hostCheck.ok) {
+      this.sendJson(res, 403, { error: hostCheck.reason });
       return;
     }
 
-    if (!this.checkRateLimit()) {
-      this.sendJson(res, 429, { error: "Rate limit exceeded" });
+    const originCheck = validateHttpOriginHeader(req, {
+      expectedPort: this.boundPort || undefined,
+      allowedOrigins: this.options.allowedOrigins,
+      boundHost: this.host,
+    });
+    if (!originCheck.ok) {
+      this.sendJson(res, 403, { error: originCheck.reason });
       return;
     }
 
     const method = (req.method ?? "GET").toUpperCase();
+    if (method === "OPTIONS") {
+      this.sendJson(res, 403, { error: "Cross-origin preflight requests are disabled." });
+      return;
+    }
+
+    const clientIp = normalizeClientIp(req.socket?.remoteAddress);
+    const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+    if (!preAuthRate.allowed) {
+      this.sendJson(
+        res,
+        429,
+        { error: "Rate limit exceeded" },
+        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+      );
+      return;
+    }
+
+    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+    if (!identity) {
+      this.sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    const clientKey = `ip:${clientIp}|tok:${identity.id}`;
+    const rate = this.clientLimiter.consume(clientKey);
+    if (!rate.allowed) {
+      this.sendJson(
+        res,
+        429,
+        { error: "Rate limit exceeded" },
+        { "Retry-After": String(rate.retryAfterSeconds) },
+      );
+      return;
+    }
+
     const pathname = (req.url ?? "/").split("?")[0] ?? "/";
 
     if (method === "GET" && pathname === "/v1/health") {
+      if (!this.tokenRegistry.hasScope(identity, "read:health")) {
+        this.sendJson(res, 403, { error: "Insufficient token scope." });
+        return;
+      }
+      const ctx = this.resolvePolicyContext();
       const offline = this.options.offlineCoordinator?.getState() ?? {
         online: true,
         mode: "normal" as const,
@@ -575,26 +743,76 @@ export class LocalApiServer {
         ok: true,
         mode: offline.mode,
         offline,
+        handsOff: ctx.handsOff === true,
         version: "1.0.0",
       });
       return;
     }
 
+    if (/^\/v1\/workflows\/[^/]+\/run$/.test(pathname)) {
+      this.sendJson(res, 404, {
+        error: "LocalApiServer is strictly read-only; workflow execution is disabled.",
+      });
+      return;
+    }
+
+    if (
+      pathname === "/v1/run_command" ||
+      pathname === "/v1/operate" ||
+      pathname === "/v1/commands" ||
+      pathname.startsWith("/v1/tools/")
+    ) {
+      this.sendJson(res, 404, {
+        error: "LocalApiServer is strictly read-only; command and tool execution routes are disabled.",
+      });
+      return;
+    }
+
+    if (pathname === "/v1/tasks" && method !== "GET") {
+      this.sendJson(
+        res,
+        405,
+        { error: "LocalApiServer is strictly read-only; POST /v1/tasks is disabled." },
+        { Allow: "GET" },
+      );
+      return;
+    }
+
+    const requireActiveReadAccess = (requiredScope: LocalApiScope): PolicyContext | null => {
+      if (!this.tokenRegistry.hasScope(identity, requiredScope)) {
+        this.sendJson(res, 403, { error: "Insufficient token scope." });
+        return null;
+      }
+      const ctx = this.resolvePolicyContext();
+      const blockReason = this.getExternalReadBlockReason(ctx);
+      if (blockReason) {
+        this.sendJson(res, 403, { error: blockReason });
+        return null;
+      }
+      return ctx;
+    };
+
     if (method === "GET" && pathname === "/v1/events") {
+      const ctx = requireActiveReadAccess("read:events");
+      if (!ctx) return;
+      const added = this.sseClients.tryAdd(req, res, clientKey, identity);
+      if (!added.ok) {
+        this.sendJson(res, added.status, { error: added.reason });
+        return;
+      }
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
       });
-      res.write(": connected\n\n");
-      this.sseClients.add(res);
-      req.on("close", () => {
-        this.sseClients.delete(res);
-      });
+      disableSocketTimeoutForSse(req, res);
+      this.sseClients.writeFrame(added.entry, ": connected\n\n");
       return;
     }
 
     if (method === "POST" && pathname === "/v1/memory/search") {
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
       const body = await this.readJsonBody(req);
       if (!body.ok) {
         this.sendJson(res, body.status, { error: body.error });
@@ -610,19 +828,20 @@ export class LocalApiServer {
           ? Math.max(1, Math.min(50, Math.trunc(body.data["limit"])))
           : 10;
 
-      const ctx = this.resolvePolicyContext();
       const seenIds = new Set<string>();
       const results: Record<string, unknown>[] = [];
       if (this.memory) {
         for (const hit of this.memory.search(query, limit * 2)) {
-          if (!this.isMemoryAllowed(hit, ctx) || seenIds.has(hit.id)) continue;
+          if (!this.isMemoryAllowed(hit, ctx, identity) || seenIds.has(hit.id)) continue;
           seenIds.add(hit.id);
           results.push(this.sanitizeMemory(hit));
         }
         const lowerQ = query.trim().toLowerCase();
         for (const candidate of this.memory.all()) {
           if (results.length >= limit) break;
-          if (!this.isMemoryAllowed(candidate, ctx) || seenIds.has(candidate.id)) continue;
+          if (!this.isMemoryAllowed(candidate, ctx, identity) || seenIds.has(candidate.id)) {
+            continue;
+          }
           if (
             candidate.text.toLowerCase().includes(lowerQ) ||
             candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
@@ -633,48 +852,51 @@ export class LocalApiServer {
         }
       }
 
-      const episodes = this.episodicGraph
-        ? this.episodicGraph
-            .queryEpisodes({
-              query,
-              limit: Math.min(200, limit * 5),
-              includeInvalidated: false,
-              includeOutsideTainted: false,
-              exclusionPolicy: this.options.exclusionPolicy,
-            })
-            .filter((ep) => this.isEpisodeAllowed(ep, ctx))
-            .slice(0, limit)
-            .map((ep) => ({
-              id: ep.id,
-              kind: ep.kind,
-              at: ep.at,
-              activeApp: ep.activeApp,
-              summary: withoutSecrets(ep.summary),
-            }))
-        : [];
+      const episodes =
+        this.episodicGraph && identity.memoryScope.allowEpisodes
+          ? this.episodicGraph
+              .queryEpisodes({
+                query,
+                limit: Math.min(200, limit * 5),
+                includeInvalidated: false,
+                includeOutsideTainted: false,
+                exclusionPolicy: this.options.exclusionPolicy,
+              })
+              .filter((ep) => this.isEpisodeAllowed(ep, ctx))
+              .slice(0, limit)
+              .map((ep) => ({
+                id: ep.id,
+                kind: ep.kind,
+                at: ep.at,
+                activeApp: ep.activeApp,
+                summary: withoutSecrets(ep.summary),
+              }))
+          : [];
 
       this.sendJson(res, 200, { results: results.slice(0, limit), episodes });
       return;
     }
 
     if (method === "GET" && pathname === "/v1/memory") {
-      const ctx = this.resolvePolicyContext();
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
       const memories = (this.memory?.all() ?? [])
-        .filter((m) => this.isMemoryAllowed(m, ctx))
+        .filter((m) => this.isMemoryAllowed(m, ctx, identity))
         .map((m) => this.sanitizeMemory(m));
       this.sendJson(res, 200, { memories });
       return;
     }
 
     if (method === "GET" && pathname.startsWith("/v1/memory/")) {
+      const ctx = requireActiveReadAccess("read:memory");
+      if (!ctx) return;
       const memId = safeDecodePathParam(pathname.slice("/v1/memory/".length));
       if (memId === null) {
         this.sendJson(res, 400, { error: "Invalid URL encoding" });
         return;
       }
-      const ctx = this.resolvePolicyContext();
       const found = memId ? this.memory?.get(memId) : undefined;
-      if (!found || !this.isMemoryAllowed(found, ctx)) {
+      if (!found || !this.isMemoryAllowed(found, ctx, identity)) {
         this.sendJson(res, 404, { error: "Memory not found" });
         return;
       }
@@ -683,175 +905,44 @@ export class LocalApiServer {
     }
 
     if (method === "GET" && pathname === "/v1/tasks") {
-      const tasks = this.options.agentQueue
-        ? this.options.agentQueue.listSync()
-        : [...this.fallbackTasks];
+      const ctx = requireActiveReadAccess("read:tasks");
+      if (!ctx) return;
+      const tasks = (this.options.agentQueue ? this.options.agentQueue.listSync() : []).filter(
+        (job) => this.isRecordPayloadAllowed(job, ctx),
+      );
       this.sendJson(res, 200, { tasks });
       return;
     }
 
-    if (method === "POST" && pathname === "/v1/tasks") {
-      const body = await this.readJsonBody(req);
-      if (!body.ok) {
-        this.sendJson(res, body.status, { error: body.error });
-        return;
-      }
-      const title = body.data["title"];
-      if (typeof title !== "string" || !title.trim()) {
-        this.sendJson(res, 400, { error: "Missing required string field: title" });
-        return;
-      }
-      const ctx = this.resolvePolicyContext();
-      if (ctx.handsOff === true) {
-        this.sendJson(res, 403, { error: "Hands-off mode blocks task creation." });
-        return;
-      }
-      const taskGrantTools =
-        typeof body.data["workflowId"] === "string" && body.data["workflowId"].trim()
-          ? [`workflow:${body.data["workflowId"].trim()}`, "task.create", "tasks.enqueue", "agent_queue"]
-          : ["task.create", "tasks.enqueue", "agent_queue"];
-      let taskPaths: string[];
-      try {
-        taskPaths = this.extractRequestPaths(body.data);
-      } catch (err) {
-        if (err instanceof RequestPathDepthError) {
-          this.sendJson(res, 403, { error: err.message });
-          return;
-        }
-        throw err;
-      }
-      const taskGrantCheck = this.checkAndConsumeGrant(
-        taskGrantTools,
-        ctx,
-        body.data,
-        taskPaths,
-      );
-      if (!taskGrantCheck.ok) {
-        this.sendJson(res, 403, { error: taskGrantCheck.reason });
-        return;
-      }
-
-      if (this.options.agentQueue) {
-        const job = await this.options.agentQueue.enqueue({
-          title: title.trim(),
-          ...(typeof body.data["task"] === "string" ? { task: body.data["task"] } : {}),
-          ...(typeof body.data["priority"] === "number"
-            ? { priority: body.data["priority"] }
-            : {}),
-          ...(typeof body.data["workspaceId"] === "string"
-            ? { workspaceId: body.data["workspaceId"] }
-            : {}),
-          ...(typeof body.data["workflowId"] === "string"
-            ? { workflowId: body.data["workflowId"] }
-            : {}),
-        });
-        this.emitEvent("task.created", { id: job.id, title: job.title, state: job.state });
-        this.sendJson(res, 201, { task: job });
-        return;
-      }
-
-      const taskRecord: LocalTaskFallback = {
-        id: `task_${randomUUID()}`,
-        title: title.trim(),
-        task: typeof body.data["task"] === "string" ? body.data["task"] : title.trim(),
-        priority: typeof body.data["priority"] === "number" ? body.data["priority"] : 0,
-        status: "queued",
-        createdAt: new Date().toISOString(),
-      };
-      this.fallbackTasks.push(taskRecord);
-      this.emitEvent("task.created", { id: taskRecord.id, title: taskRecord.title, status: taskRecord.status });
-      this.sendJson(res, 201, { task: taskRecord });
-      return;
-    }
-
     if (method === "GET" && pathname === "/v1/workflows") {
+      const ctx = requireActiveReadAccess("read:workflows");
+      if (!ctx) return;
       const workflows = this.options.workflowRecorder
         ? await this.options.workflowRecorder.list()
         : [];
       this.sendJson(res, 200, {
-        workflows: workflows.map((w) => ({
-          id: w.id,
-          name: w.name,
-          version: w.version,
-          status: w.status,
-          stepCount: w.steps.length,
-          updatedAt: w.updatedAt,
-        })),
+        workflows: workflows
+          .filter(
+            (w) =>
+              w.provenanceClass !== "outside_tainted" &&
+              w.status !== "revoked" &&
+              this.isRecordPayloadAllowed(w.name, ctx),
+          )
+          .map((w) => ({
+            id: w.id,
+            name: withoutSecrets(w.name),
+            version: w.version,
+            status: w.status,
+            stepCount: w.steps.length,
+            updatedAt: w.updatedAt,
+          })),
       });
       return;
     }
 
-    const wfRunMatch = /^\/v1\/workflows\/([^/]+)\/run$/.exec(pathname);
-    if (method === "POST" && wfRunMatch?.[1]) {
-      const wfId = safeDecodePathParam(wfRunMatch[1]);
-      if (wfId === null) {
-        this.sendJson(res, 400, { error: "Invalid URL encoding" });
-        return;
-      }
-      const body = await this.readJsonBody(req);
-      if (!body.ok) {
-        this.sendJson(res, body.status, { error: body.error });
-        return;
-      }
-      const ctx = this.resolvePolicyContext();
-      if (ctx.handsOff === true) {
-        this.sendJson(res, 403, { error: "Hands-off mode blocks workflow execution." });
-        return;
-      }
-      const params =
-        typeof body.data["params"] === "object" &&
-        body.data["params"] !== null &&
-        !Array.isArray(body.data["params"])
-          ? (body.data["params"] as Record<string, unknown>)
-          : {};
-      let wfCombinedPaths: string[];
-      try {
-        const reqPaths = this.extractRequestPaths(body.data, params);
-        const stepPaths = this.options.capabilityGrants
-          ? await this.extractWorkflowPaths(wfId, params)
-          : [];
-        wfCombinedPaths = [...new Set([...reqPaths, ...stepPaths])];
-      } catch (err) {
-        if (err instanceof RequestPathDepthError) {
-          this.sendJson(res, 403, { error: err.message });
-          return;
-        }
-        throw err;
-      }
-      const wfGrantCheck = this.checkAndConsumeGrant(
-        [`workflow:${wfId}`, "workflow.run", "workflow_run"],
-        ctx,
-        body.data,
-        wfCombinedPaths,
-      );
-      if (!wfGrantCheck.ok) {
-        this.sendJson(res, 403, { error: wfGrantCheck.reason });
-        return;
-      }
-      if (!this.options.workflowRunner) {
-        this.sendJson(res, 404, { error: "WorkflowRunner is not configured." });
-        return;
-      }
-      try {
-        const result =
-          wfGrantCheck.pathGlobs && wfGrantCheck.pathGlobs.length > 0
-            ? await this.options.workflowRunner.execute(wfId, params, {
-                enforcedPathGlobs: wfGrantCheck.pathGlobs,
-                enforcedHome: ctx.home,
-                enforcedWorkspace: ctx.workspace,
-              })
-            : await this.options.workflowRunner.execute(wfId, params);
-        this.emitEvent("workflow.executed", { workflowId: wfId, ok: result.ok });
-        this.sendJson(res, 200, { result });
-      } catch (err) {
-        this.sendJson(res, 404, {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return;
-    }
-
     if (method === "GET" && pathname === "/v1/mcp") {
+      const ctx = requireActiveReadAccess("read:mcp");
+      if (!ctx) return;
       const inboundTools = this.options.mcpHub
         ? this.options.mcpHub.listPrefixedTools().map((t) => ({
             fullName: t.fullName,
@@ -859,10 +950,14 @@ export class LocalApiServer {
             description: withoutSecrets(t.tool.description ?? ""),
           }))
         : [];
-      const outboundServer = this.options.mcpServer
+      const mcpSrv =
+        typeof this.options.mcpServer === "function"
+          ? this.options.mcpServer()
+          : this.options.mcpServer;
+      const outboundServer = mcpSrv
         ? {
-            running: Boolean(this.options.mcpServer.baseUrl),
-            baseUrl: this.options.mcpServer.baseUrl || null,
+            running: Boolean(mcpSrv.baseUrl),
+            baseUrl: mcpSrv.baseUrl || null,
           }
         : null;
       this.sendJson(res, 200, { inboundTools, outboundServer });
@@ -870,16 +965,40 @@ export class LocalApiServer {
     }
 
     if (method === "GET" && pathname === "/v1/a2a") {
+      const ctx = requireActiveReadAccess("read:a2a");
+      if (!ctx) return;
       const peers = this.options.a2aPolicy ? this.options.a2aPolicy.listPeers() : {};
       const rulesCount = this.options.a2aPolicy ? this.options.a2aPolicy.listRules().length : 0;
-      const transport = this.options.a2aTransport
+      const a2aTx =
+        typeof this.options.a2aTransport === "function"
+          ? this.options.a2aTransport()
+          : this.options.a2aTransport;
+      const transport = a2aTx
         ? {
-            nodeId: this.options.a2aTransport.nodeId,
-            url: this.options.a2aTransport.url || null,
-            outboxCount: this.options.a2aTransport.getOutbox().length,
+            nodeId: a2aTx.nodeId,
+            url: a2aTx.url || null,
+            outboxCount: a2aTx.getOutbox().length,
           }
         : null;
       this.sendJson(res, 200, { peers, rulesCount, transport });
+      return;
+    }
+
+    if (
+      pathname === "/v1/health" ||
+      pathname === "/v1/events" ||
+      pathname === "/v1/memory" ||
+      pathname.startsWith("/v1/memory/") ||
+      pathname === "/v1/workflows" ||
+      pathname === "/v1/mcp" ||
+      pathname === "/v1/a2a"
+    ) {
+      this.sendJson(
+        res,
+        405,
+        { error: `Method ${method} is not allowed on read-only endpoint.` },
+        { Allow: "GET" },
+      );
       return;
     }
 
@@ -888,7 +1007,8 @@ export class LocalApiServer {
 
   async start(): Promise<void> {
     if (this.server) return;
-    if (!isLoopbackHost(this.host)) {
+    const bindCheck = validateListenerBindHost("localApi", this.host);
+    if (!bindCheck.ok) {
       throw new Error(`Refused non-loopback LocalApiServer bind host "${this.host}".`);
     }
     await this.ensureStoresLoaded();
@@ -900,7 +1020,12 @@ export class LocalApiServer {
       });
     }
 
-    const server = createServer((req, res) => {
+    const timeoutOpts = {
+      headersTimeoutMs: this.options.headersTimeoutMs,
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      keepAliveTimeoutMs: this.options.keepAliveTimeoutMs,
+    };
+    const server = createServer(buildHardenedHttpServerOptions(timeoutOpts), (req, res) => {
       void this.handleRequest(req, res).catch((err: unknown) => {
         if (!res.headersSent) {
           this.sendJson(res, 500, {
@@ -909,6 +1034,8 @@ export class LocalApiServer {
         }
       });
     });
+    applyHardenedHttpServerTimeouts(server, timeoutOpts);
+    server.on("clientError", (_err, socket) => socket.destroy());
 
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
@@ -920,6 +1047,7 @@ export class LocalApiServer {
 
     this.server = server;
     const addr = server.address() as AddressInfo;
+    this.boundPort = addr.port;
     const formattedHost = this.host.includes(":") && !this.host.startsWith("[")
       ? `[${this.host}]`
       : this.host;
@@ -931,17 +1059,14 @@ export class LocalApiServer {
       this.unsubscribeBus();
       this.unsubscribeBus = null;
     }
-    for (const client of this.sseClients) {
-      if (!client.writableEnded) {
-        client.end();
-      }
-    }
-    this.sseClients.clear();
+    this.sseClients.closeAll();
 
     if (this.server) {
       const srv = this.server;
       this.server = null;
+      this.boundPort = 0;
       this.listenBaseUrl = "";
+      srv.closeAllConnections?.();
       await new Promise<void>((resolveClose) => {
         srv.close(() => resolveClose());
       });
@@ -958,6 +1083,29 @@ export class LocalApiServer {
   }
 }
 
+export interface WyomingBridgeLike {
+  start(): Promise<{ host: string; port: number }>;
+  stop(): Promise<void>;
+  address(): { host: string; port: number } | null;
+}
+
+export interface ListenerRuntimeState {
+  enabled: boolean;
+  running: boolean;
+  host: string;
+  port: number;
+  baseUrl: string | null;
+  lanOptIn?: boolean;
+  error: string | null;
+}
+
+export interface ListenersRuntimeStatus {
+  localApi: ListenerRuntimeState;
+  mcpServer: ListenerRuntimeState;
+  a2a: ListenerRuntimeState;
+  wyoming: ListenerRuntimeState;
+}
+
 export interface EcosystemSubsystemDeps {
   eventBus?: LocalEventBus;
   enableEventBus?: boolean;
@@ -969,6 +1117,15 @@ export interface EcosystemSubsystemDeps {
   startLocalApi?: boolean;
   a2aPolicy?: A2aPolicyEngine;
   a2aTransport?: A2aTransport;
+  a2aFactory?: (opts: Partial<A2aTransportOptions> & { host: string; port: number; lanOptIn: boolean; bearerToken: string; allowPublicRelay: boolean }) => Promise<A2aTransport> | A2aTransport;
+  wyomingBridge?: WyomingBridgeLike;
+  wyomingFactory?: (opts: {
+    host: string;
+    port: number;
+    lanOptIn: boolean;
+    bus: LocalEventBus;
+    authToken: string;
+  }) => Promise<WyomingBridgeLike> | WyomingBridgeLike;
   pluginSandbox?: PluginSandbox;
   exclusionPolicy?: ExclusionPolicy;
 }
@@ -979,30 +1136,412 @@ export interface EcosystemSubsystemHandle {
   localApiServer: LocalApiServer | null;
   a2aPolicy: A2aPolicyEngine | null;
   a2aTransport: A2aTransport | null;
+  wyomingBridge: WyomingBridgeLike | null;
   pluginSandbox: PluginSandbox | null;
+  syncFromConfig(cfg: Config): Promise<void>;
+  getListenersStatus(): ListenersRuntimeStatus;
 }
 
 /**
  * Registers the M6 Ecosystem subsystem (`"ecosystem"`) onto `AstraDaemon`, wiring
- * `LocalEventBus`, optional `McpServer`, `LocalApiServer`, `A2aPolicyEngine`,
- * `A2aTransport`, and `PluginSandbox` without modifying `src/daemon/runtime.ts`.
+ * `LocalEventBus`, opt-in `McpServer`, `LocalApiServer`, `A2aPolicyEngine`,
+ * `A2aTransport`, `WyomingBridgeServer`, and `PluginSandbox`.
+ * By default (when `listeners.*.enabled === false` and no explicit test overrides
+ * are passed), ZERO TCP/HTTP listeners are created or bound on daemon boot.
  */
 export function registerEcosystemSubsystem(
   daemon: AstraDaemon,
   deps: EcosystemSubsystemDeps = {},
 ): EcosystemSubsystemHandle {
   const eventBus = deps.eventBus ?? new LocalEventBus({ enabled: deps.enableEventBus ?? false });
+  const externalMcp = Boolean(deps.mcpServer || deps.startMcpServer || deps.mcpServerOptions);
+  const externalLocalApi = Boolean(deps.localApiServer || deps.startLocalApi || deps.localApiOptions);
+  const externalA2a = Boolean(deps.a2aTransport);
+  const externalWyoming = Boolean(deps.wyomingBridge);
+
   let mcpServer: McpServer | null = deps.mcpServer ?? null;
   let localApiServer: LocalApiServer | null = deps.localApiServer ?? null;
+  let a2aTransport: A2aTransport | null = deps.a2aTransport ?? null;
+  let wyomingBridge: WyomingBridgeLike | null = deps.wyomingBridge ?? null;
   let ctxRef: DaemonSubsystemContext | null = null;
+
+  let activeLocalApiSig = "";
+  let activeMcpSig = "";
+  let activeA2aSig = "";
+  let activeWyomingSig = "";
+
+  const listenerErrors: Record<"localApi" | "mcpServer" | "a2a" | "wyoming", string | null> = {
+    localApi: null,
+    mcpServer: null,
+    a2a: null,
+    wyoming: null,
+  };
+
+  const livePolicyContext = (ctx: DaemonSubsystemContext): (() => PolicyContext) => {
+    return () => ({
+      workspace: daemon.getWorkspaceDir(),
+      home: daemon.getEnvironment()?.home,
+      privateDirs: [ctx.dataDir],
+      handsOff: daemon.getConfigStore().value.handsOff,
+      sight: daemon.getSight() ?? undefined,
+    });
+  };
+
+  const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
+    if (!ctxRef) return;
+    const ctx = ctxRef;
+    const listeners = cfg.listeners;
+    const errors: Error[] = [];
+
+    if (!externalMcp) {
+      const mc = listeners.mcpServer;
+      if (!mc.enabled) {
+        if (mcpServer) {
+          await mcpServer.stop().catch(() => undefined);
+          mcpServer = null;
+        }
+        activeMcpSig = "";
+        listenerErrors.mcpServer = null;
+      } else {
+        const sig = JSON.stringify([
+          mc.transport,
+          mc.host,
+          mc.port,
+          mc.bearerToken,
+          mc.allowedNamespaces,
+          mc.allowedVisibilities,
+        ]);
+        if (!mcpServer || sig !== activeMcpSig) {
+          if (mcpServer) {
+            await mcpServer.stop().catch(() => undefined);
+            mcpServer = null;
+          }
+          try {
+            let normalizedHost = mc.host;
+            if (mc.transport === "http") {
+              const bindCheck = validateListenerBindHost("mcpServer", mc.host);
+              if (!bindCheck.ok) throw new Error(bindCheck.reason);
+              normalizedHost = bindCheck.host;
+              if (!mc.bearerToken.trim()) {
+                throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
+              }
+            }
+            const nextMcp = new McpServer({
+              transport: mc.transport,
+              host: normalizedHost,
+              port: mc.port,
+              ...(mc.transport === "http" ? { bearerToken: mc.bearerToken.trim() } : {}),
+              bearerTokenMemoryScope: {
+                namespaces: mc.allowedNamespaces,
+                visibilities: mc.allowedVisibilities,
+              },
+              dataDir: ctx.dataDir,
+              encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
+              memory: ctx.memory,
+              episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
+              exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
+              policyContext: livePolicyContext(ctx),
+            });
+            await nextMcp.start();
+            mcpServer = nextMcp;
+            activeMcpSig = sig;
+            listenerErrors.mcpServer = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.mcpServer = msg;
+            activeMcpSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalA2a) {
+      const ac = listeners.a2a;
+      if (!ac.enabled) {
+        if (a2aTransport) {
+          await a2aTransport.close().catch(() => undefined);
+          a2aTransport = null;
+        }
+        activeA2aSig = "";
+        listenerErrors.a2a = null;
+      } else {
+        const sig = JSON.stringify([
+          ac.lanOptIn,
+          ac.host,
+          ac.port,
+          ac.bearerToken,
+          ac.allowPublicRelay,
+          ac.caPem ?? "",
+          ac.certPem ?? "",
+          ac.keyPem ?? "",
+          ac.allowedClientCertSha256 ?? [],
+        ]);
+        if (!a2aTransport || sig !== activeA2aSig) {
+          if (a2aTransport) {
+            await a2aTransport.close().catch(() => undefined);
+            a2aTransport = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("a2a", ac.host, {
+              lanOptIn: ac.lanOptIn,
+              allowPublicHostPolicy: ac.allowPublicRelay,
+            });
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!ac.bearerToken.trim()) {
+              throw new Error("A2A listener requires an explicit bearer token before enabling.");
+            }
+            let nextA2a: A2aTransport;
+            if (deps.a2aFactory) {
+              nextA2a = await deps.a2aFactory({
+                host: bindCheck.host,
+                port: ac.port,
+                lanOptIn: ac.lanOptIn,
+                bearerToken: ac.bearerToken.trim(),
+                allowPublicRelay: ac.allowPublicRelay,
+              });
+            } else {
+              const kp = generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+              });
+              let tlsCert: { keyPem: string; certPem: string };
+              if (ac.certPem?.trim() && ac.keyPem?.trim()) {
+                tlsCert = { keyPem: ac.keyPem.trim(), certPem: ac.certPem.trim() };
+              } else {
+                const keyFile = join(ctx.dataDir, "a2a", "key.pem");
+                const certFile = join(ctx.dataDir, "a2a", "cert.pem");
+                if (existsSync(keyFile) && existsSync(certFile)) {
+                  tlsCert = {
+                    keyPem: await readFile(keyFile, "utf8"),
+                    certPem: await readFile(certFile, "utf8"),
+                  };
+                } else {
+                  tlsCert = await writeSelfSignedCertFiles(keyFile, certFile, {
+                    commonName: "astra-a2a",
+                    ipAddresses: [bindCheck.host],
+                    days: 30,
+                  });
+                }
+              }
+              const caPem = ac.caPem?.trim() || tlsCert.certPem;
+              nextA2a = new A2aTransport({
+                nodeId: "astra-local",
+                host: bindCheck.host,
+                port: ac.port,
+                lanOptIn: ac.lanOptIn,
+                allowPublicRelay: ac.allowPublicRelay,
+                mode: "https",
+                bearerToken: ac.bearerToken.trim(),
+                nonceStorePath: join(ctx.dataDir, "a2a-nonces.json"),
+                ...(ac.allowedClientCertSha256?.length
+                  ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
+                  : {}),
+                tls: {
+                  keyPem: tlsCert.keyPem,
+                  certPem: tlsCert.certPem,
+                  caPem,
+                  requestCert: true,
+                },
+                privateKeyPem: kp.privateKey,
+                publicKeyPem: kp.publicKey,
+                policyContext: livePolicyContext(ctx),
+                policyEngine: deps.a2aPolicy,
+              });
+            }
+            await nextA2a.start();
+            a2aTransport = nextA2a;
+            activeA2aSig = sig;
+            listenerErrors.a2a = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.a2a = msg;
+            activeA2aSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalWyoming) {
+      const wc = listeners.wyoming;
+      if (!wc.enabled) {
+        if (wyomingBridge) {
+          await wyomingBridge.stop().catch(() => undefined);
+          wyomingBridge = null;
+        }
+        activeWyomingSig = "";
+        listenerErrors.wyoming = null;
+      } else {
+        const sig = JSON.stringify([wc.lanOptIn, wc.host, wc.port, wc.authToken]);
+        if (!wyomingBridge || sig !== activeWyomingSig) {
+          if (wyomingBridge) {
+            await wyomingBridge.stop().catch(() => undefined);
+            wyomingBridge = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("wyoming", wc.host, {
+              lanOptIn: wc.lanOptIn,
+            });
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!wc.authToken.trim()) {
+              throw new Error("Wyoming listener requires an explicit auth token before enabling.");
+            }
+            const nextWyoming = deps.wyomingFactory
+              ? await deps.wyomingFactory({
+                  host: bindCheck.host,
+                  port: wc.port,
+                  lanOptIn: wc.lanOptIn,
+                  bus: eventBus,
+                  authToken: wc.authToken.trim(),
+                })
+              : await (async () => {
+                  const mod = await import("../../plugins/home-assistant-mqtt/wyoming.ts");
+                  return new mod.WyomingBridgeServer({
+                    host: bindCheck.host,
+                    port: wc.port,
+                    lanOptIn: wc.lanOptIn,
+                    authToken: wc.authToken.trim(),
+                    bus: eventBus,
+                  });
+                })();
+            await nextWyoming.start();
+            wyomingBridge = nextWyoming;
+            activeWyomingSig = sig;
+            listenerErrors.wyoming = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.wyoming = msg;
+            activeWyomingSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (!externalLocalApi) {
+      const lc = listeners.localApi;
+      if (!lc.enabled) {
+        if (localApiServer) {
+          await localApiServer.stop().catch(() => undefined);
+          localApiServer = null;
+        }
+        activeLocalApiSig = "";
+        listenerErrors.localApi = null;
+      } else {
+        const sig = JSON.stringify([
+          lc.host,
+          lc.port,
+          lc.bearerToken,
+          lc.allowedNamespaces,
+          lc.allowedVisibilities,
+        ]);
+        if (!localApiServer || sig !== activeLocalApiSig) {
+          if (localApiServer) {
+            await localApiServer.stop().catch(() => undefined);
+            localApiServer = null;
+          }
+          try {
+            const bindCheck = validateListenerBindHost("localApi", lc.host);
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            if (!lc.bearerToken.trim()) {
+              throw new Error("Local API listener requires an explicit bearer token before enabling.");
+            }
+            const nextLocalApi = new LocalApiServer({
+              host: bindCheck.host,
+              port: lc.port,
+              bearerToken: lc.bearerToken.trim(),
+              bearerTokenMemoryScope: {
+                namespaces: lc.allowedNamespaces,
+                visibilities: lc.allowedVisibilities,
+              },
+              dataDir: ctx.dataDir,
+              encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
+              memory: ctx.memory,
+              episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
+              exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
+              offlineCoordinator: ctx.offlineCoordinator,
+              mcpHub: ctx.mcpHub,
+              mcpServer: () => mcpServer,
+              a2aPolicy: deps.a2aPolicy,
+              a2aTransport: () => a2aTransport,
+              eventBus,
+              policyContext: livePolicyContext(ctx),
+            });
+            await nextLocalApi.start();
+            localApiServer = nextLocalApi;
+            activeLocalApiSig = sig;
+            listenerErrors.localApi = null;
+          } catch (err) {
+            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+            listenerErrors.localApi = msg;
+            activeLocalApiSig = "";
+            errors.push(new Error(msg));
+          }
+        }
+      }
+    }
+
+    if (throwOnError && errors.length > 0) {
+      throw errors[0];
+    }
+  };
+
+  const getListenersStatus = (): ListenersRuntimeStatus => {
+    const cfg = daemon.getConfigStore().value.listeners;
+    const wyomingAddr = wyomingBridge?.address() ?? null;
+    const wyomingUrl = wyomingAddr
+      ? `wyoming://${formatHostForUrl(wyomingAddr.host)}:${wyomingAddr.port}`
+      : null;
+    return {
+      localApi: {
+        enabled: cfg.localApi.enabled || Boolean(localApiServer),
+        running: Boolean(localApiServer?.baseUrl),
+        host: cfg.localApi.host,
+        port: cfg.localApi.port,
+        baseUrl: localApiServer?.baseUrl || null,
+        error: listenerErrors.localApi,
+      },
+      mcpServer: {
+        enabled: cfg.mcpServer.enabled || Boolean(mcpServer),
+        running: Boolean(mcpServer?.baseUrl),
+        host: cfg.mcpServer.host,
+        port: cfg.mcpServer.port,
+        baseUrl: mcpServer?.baseUrl || null,
+        error: listenerErrors.mcpServer,
+      },
+      a2a: {
+        enabled: cfg.a2a.enabled || Boolean(a2aTransport),
+        running: Boolean(a2aTransport?.url),
+        host: cfg.a2a.host,
+        port: cfg.a2a.port,
+        baseUrl: a2aTransport?.url || null,
+        lanOptIn: cfg.a2a.lanOptIn,
+        error: listenerErrors.a2a,
+      },
+      wyoming: {
+        enabled: cfg.wyoming.enabled || Boolean(wyomingBridge),
+        running: Boolean(wyomingAddr),
+        host: cfg.wyoming.host,
+        port: wyomingAddr?.port ?? cfg.wyoming.port,
+        baseUrl: wyomingUrl,
+        lanOptIn: cfg.wyoming.lanOptIn,
+        error: listenerErrors.wyoming,
+      },
+    };
+  };
 
   daemon.registerSubsystem("ecosystem", {
     async start(ctx) {
       ctxRef = ctx;
       if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
         const mcpTransport = deps.mcpServerOptions?.transport ?? "http";
+        const hasMcpAuth =
+          deps.mcpServerOptions?.bearerToken !== undefined ||
+          Boolean(deps.mcpServerOptions?.tokens?.length) ||
+          Boolean(deps.mcpServerOptions?.tokenBindings);
         const mcpToken =
-          deps.mcpServerOptions?.bearerToken === undefined && mcpTransport === "http"
+          !hasMcpAuth && mcpTransport === "http"
             ? randomUUID()
             : deps.mcpServerOptions?.bearerToken;
         mcpServer = new McpServer({
@@ -1011,63 +1550,70 @@ export function registerEcosystemSubsystem(
           encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-          exclusionPolicy: deps.exclusionPolicy,
-          policyContext: {
-            workspace: ctx.workspaceDir,
-            home: daemon.getEnvironment()?.home,
-            privateDirs: [ctx.dataDir],
-          },
+          exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
+          policyContext: livePolicyContext(ctx),
           ...deps.mcpServerOptions,
-          ...(mcpTransport === "http" ? { bearerToken: mcpToken } : {}),
+          ...(mcpTransport === "http" && mcpToken !== undefined ? { bearerToken: mcpToken } : {}),
         });
         await mcpServer.start();
       }
       if (!localApiServer && (deps.startLocalApi || deps.localApiOptions)) {
-        const token = deps.localApiOptions?.bearerToken ?? randomUUID();
+        const hasApiAuth =
+          deps.localApiOptions?.bearerToken !== undefined ||
+          Boolean(deps.localApiOptions?.tokens?.length);
+        const token = !hasApiAuth ? randomUUID() : deps.localApiOptions?.bearerToken;
         localApiServer = new LocalApiServer({
           ...deps.localApiOptions,
-          bearerToken: token,
+          ...(token !== undefined ? { bearerToken: token } : {}),
           dataDir: ctx.dataDir,
           encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
           memory: ctx.memory,
           episodicGraph: ctx.daemon.getEpisodicGraph() ?? undefined,
-          exclusionPolicy: deps.exclusionPolicy,
+          exclusionPolicy: deps.exclusionPolicy ?? ctx.memory.getExclusionPolicy() ?? undefined,
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,
-          mcpServer: mcpServer ?? undefined,
+          mcpServer: () => mcpServer,
           a2aPolicy: deps.a2aPolicy,
-          a2aTransport: deps.a2aTransport,
+          a2aTransport: () => a2aTransport,
           eventBus,
-          policyContext: {
-            workspace: ctx.workspaceDir,
-            home: daemon.getEnvironment()?.home,
-            privateDirs: [ctx.dataDir],
-          },
+          policyContext: livePolicyContext(ctx),
         });
         await localApiServer.start();
       }
+      await syncFromConfig(ctx.config.value, false);
     },
     async stop() {
-      await localApiServer?.stop();
-      await mcpServer?.stop();
-      await deps.a2aTransport?.close();
-      await deps.pluginSandbox?.dispose();
+      await localApiServer?.stop().catch(() => undefined);
+      localApiServer = null;
+      await mcpServer?.stop().catch(() => undefined);
+      mcpServer = null;
+      await a2aTransport?.close().catch(() => undefined);
+      a2aTransport = null;
+      await wyomingBridge?.stop().catch(() => undefined);
+      wyomingBridge = null;
+      await deps.pluginSandbox?.dispose().catch(() => undefined);
       eventBus.dispose();
     },
     health() {
       return {
         ok: true,
-        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"})`,
+        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"}, a2a=${a2aTransport?.url || "off"}, wyoming=${wyomingBridge?.address() ? "on" : "off"})`,
       };
     },
     rpcHandlers: {
-      "ecosystem.health": async () => ({
-        ok: true,
-        apiUrl: localApiServer?.baseUrl || null,
-        mcpUrl: mcpServer?.baseUrl || null,
-        eventBusEnabled: eventBus.isEnabled(),
-        offline: ctxRef?.offlineCoordinator.getState() ?? null,
-      }),
+      "ecosystem.health": async () => {
+        const status = getListenersStatus();
+        return {
+          ok: true,
+          apiUrl: status.localApi.baseUrl,
+          mcpUrl: status.mcpServer.baseUrl,
+          a2aUrl: status.a2a.baseUrl,
+          wyomingAddress: wyomingBridge?.address() ?? null,
+          listeners: status,
+          eventBusEnabled: eventBus.isEnabled(),
+          offline: ctxRef?.offlineCoordinator.getState() ?? null,
+        };
+      },
       "ecosystem.events.publish": async (params) => {
         const eventName = typeof params["event"] === "string" ? params["event"] : "ecosystem.event";
         const data =
@@ -1099,10 +1645,21 @@ export function registerEcosystemSubsystem(
 
   return {
     eventBus,
-    mcpServer,
-    localApiServer,
+    get mcpServer() {
+      return mcpServer;
+    },
+    get localApiServer() {
+      return localApiServer;
+    },
     a2aPolicy: deps.a2aPolicy ?? null,
-    a2aTransport: deps.a2aTransport ?? null,
+    get a2aTransport() {
+      return a2aTransport;
+    },
+    get wyomingBridge() {
+      return wyomingBridge;
+    },
     pluginSandbox: deps.pluginSandbox ?? null,
+    syncFromConfig: (cfg: Config) => syncFromConfig(cfg, true),
+    getListenersStatus,
   };
 }

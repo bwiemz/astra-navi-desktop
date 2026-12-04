@@ -639,7 +639,7 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
         bearerToken: apiToken,
         body: { taskId: "t5-uri-ws-only", title: badTitle },
       });
-      expect(taskRes.status, `POST /v1/tasks(${badTitle})`).toBe(403);
+      expect(taskRes.status, `POST /v1/tasks(${badTitle})`).toBe(405);
     }
   });
 
@@ -915,7 +915,8 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
     expect(epText).toContain("SPACE_EP_CPP");
     expect(epText).not.toContain("SPACE_EP_BYPASS");
 
-    // 3. LocalApiServer POST /v1/tasks allows space-workspace prose titles, blocks finance prose
+    // 3. LocalApiServer GET /v1/memory, GET /v1/memory/:id, and POST /v1/memory/search allow space-workspace
+    // records/episodes while blocking trailing/leading finance bypasses; POST /v1/tasks is strictly read-only (405)
     const apiToken = "t5-space-api";
     const api = new apiMod.LocalApiServer({
       bearerToken: apiToken,
@@ -931,20 +932,53 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
     });
     const apiUrl = api.baseUrl ?? "";
 
-    for (const okTitle of [
+    const apiList = await requestLocalApi(apiUrl, "/v1/memory", {
+      method: "GET",
+      bearerToken: apiToken,
+    });
+    expect(apiList.status).toBe(200);
+    expect(apiList.text).toContain("SPACE_WS_NOTES");
+    expect(apiList.text).toContain("SPACE_WS_CPP");
+    expect(apiList.text).toContain("SPACE_WS_CPP_SRC");
+    expect(apiList.text).not.toContain("SPACE_WS_TRAILING_BYPASS");
+    expect(apiList.text).not.toContain("SPACE_WS_LEADING_BYPASS");
+
+    for (const okMem of [memSpaceNotes, memSpaceCpp, memSpaceCppSrc]) {
+      const getOk = await requestLocalApi(apiUrl, `/v1/memory/${encodeURIComponent(okMem.memory.id)}`, {
+        method: "GET",
+        bearerToken: apiToken,
+      });
+      expect(getOk.status, `GET /v1/memory/${okMem.memory.id}`).toBe(200);
+      expect(getOk.text).toContain(okMem.memory.text);
+    }
+
+    for (const badMem of [memTrailingBypass, memLeadingBypass]) {
+      const getBad = await requestLocalApi(apiUrl, `/v1/memory/${encodeURIComponent(badMem.memory.id)}`, {
+        method: "GET",
+        bearerToken: apiToken,
+      });
+      expect(getBad.status, `GET /v1/memory/${badMem.memory.id}`).toBe(404);
+    }
+
+    const apiSearch = await requestLocalApi(apiUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: "SPACE", limit: 25 },
+    });
+    expect(apiSearch.status).toBe(200);
+    expect(apiSearch.text).toContain("SPACE_WS_NOTES");
+    expect(apiSearch.text).toContain("SPACE_WS_CPP");
+    expect(apiSearch.text).toContain("SPACE_WS_CPP_SRC");
+    expect(apiSearch.text).toContain("SPACE_EP_NOTES");
+    expect(apiSearch.text).toContain("SPACE_EP_CPP");
+    expect(apiSearch.text).not.toContain("SPACE_WS_TRAILING_BYPASS");
+    expect(apiSearch.text).not.toContain("SPACE_WS_LEADING_BYPASS");
+    expect(apiSearch.text).not.toContain("SPACE_EP_BYPASS");
+
+    for (const title of [
       `Review ${spaceNotes} before meeting`,
       `Review ${spaceCppNotes} before meeting`,
       `Inspect ${spaceCppMain}`,
-    ]) {
-      const res = await requestLocalApi(apiUrl, "/v1/tasks", {
-        method: "POST",
-        bearerToken: apiToken,
-        body: { taskId: "t-space", title: okTitle },
-      });
-      expect(res.status, `POST /v1/tasks(${okTitle})`).toBe(201);
-    }
-
-    for (const badTitle of [
       "Review ~/finance/tax.pdf",
       `Review ${spaceNotes} and ~/finance/tax.pdf`,
       `${spaceNotes} and ~/finance/tax.pdf`,
@@ -953,9 +987,9 @@ describe("Tier 5 Adversarial — file://~/... URI Isolation & Space-Containing W
       const res = await requestLocalApi(apiUrl, "/v1/tasks", {
         method: "POST",
         bearerToken: apiToken,
-        body: { taskId: "t-space", title: badTitle },
+        body: { taskId: "t-space", title },
       });
-      expect(res.status, `POST /v1/tasks(${badTitle})`).toBe(403);
+      expect(res.status, `POST /v1/tasks(${title})`).toBe(405);
     }
   });
 });

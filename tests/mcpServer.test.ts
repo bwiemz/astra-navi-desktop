@@ -1,5 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -10,6 +11,7 @@ import { CostAuditLog } from "../src/core/costAudit.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { GuidedCoach } from "../src/core/guidedCoach.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { createMcpServer, McpServer } from "../src/core/mcpServer.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -417,6 +419,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       tools: ["memory_search"],
       maxInvocations: 2,
     });
+    const costAudit = new CostAuditLog({ file: join(dir, "audit.jsonl"), store });
     const tokenAlice = "tok-alice-secret";
     const tokenBob = "tok-bob-secret";
 
@@ -424,6 +427,7 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
       dataDir: dir,
       memory,
       grants,
+      costAudit,
       tokenBindings: {
         [tokenAlice]: { principal: "mcp:alice", taskId: "task-A" },
         [tokenBob]: { principal: "mcp:bob", taskId: "task-B" },
@@ -497,5 +501,628 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(aliceJson.error).toBeUndefined();
     expect(JSON.stringify(aliceJson.result)).toContain("Principal scoped fact");
     expect(grants.get(grantA.grantId)?.remainingInvocations).toBe(1);
+
+    // CostAudit records the matched grant's taskId ("task-A") rather than falling back to "mcp-server"
+    const aliceAuditEntries = costAudit.query({ taskId: "task-A" });
+    expect(aliceAuditEntries.length).toBeGreaterThanOrEqual(1);
+    expect(aliceAuditEntries[0]?.grantId).toBe(grantA.grantId);
+    expect(aliceAuditEntries[0]?.taskId).toBe("task-A");
+
+    // Bob cannot reuse Alice's Mcp-Session-Id on tools/list
+    const bobToolsListHijack = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenBob}`,
+        "Mcp-Session-Id": aliceSid,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 501, method: "tools/list", params: {} }),
+    });
+    expect(bobToolsListHijack.headers.get("mcp-session-id")).toBeNull();
+    const bobToolsListJson = (await bobToolsListHijack.json()) as {
+      error?: { code: number; message: string };
+      result?: unknown;
+    };
+    expect(bobToolsListJson.error?.code).toBe(-32003);
+    expect(bobToolsListJson.error?.message).toMatch(/session principal mismatch/i);
+    expect(bobToolsListJson.result).toBeUndefined();
+
+    // DELETE session is scoped to matching token + principal
+    const bobDelete = await fetch(srv.baseUrl, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tokenBob}`, "Mcp-Session-Id": aliceSid },
+    });
+    expect(bobDelete.status).toBe(404);
+    const aliceDelete = await fetch(srv.baseUrl, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tokenAlice}`, "Mcp-Session-Id": aliceSid },
+    });
+    expect(aliceDelete.status).toBe(204);
+  });
+
+  it("F14b: enforces Host/Origin/OPTIONS checks, raw-TCP duplicate header checks, scoped token permissions, and MemoryAccessScope isolation", async () => {
+    const dir = await makeTempDir("astra-mcp-f14b-scope-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const coach = new GuidedCoach();
+    await coach.start("Review project structure");
+
+    const defaultPublic = await memory.save({
+      kind: "fact",
+      text: "DEFAULT_PUBLIC_FACT",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    const defaultShared = await memory.save({
+      kind: "fact",
+      text: "DEFAULT_SHARED_FACT",
+      provenanceClass: "owner_direct",
+      visibility: "shared",
+    });
+    const defaultPrivate = await memory.save({
+      kind: "fact",
+      text: "DEFAULT_PRIVATE_SECRET",
+      provenanceClass: "owner_direct",
+      visibility: "private",
+    });
+    const sensitiveFact = await memory.save({
+      kind: "fact",
+      text: "SENSITIVE_DEFAULT_SECRET",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+      sensitivity: "sensitive",
+    });
+    const privWithPubTag = await memory.save({
+      kind: "fact",
+      text: "MONOTONIC_PRIV_PUB_TAG",
+      provenanceClass: "owner_direct",
+      visibility: "private",
+      tags: ["visibility:public"],
+    });
+    const workSharedFact = await memory.save({
+      kind: "fact",
+      text: "WORK_SHARED_FACT",
+      provenanceClass: "owner_direct",
+      namespace: "work",
+      visibility: "shared",
+    });
+    const workPref = await memory.save({
+      kind: "preference",
+      text: "WORK_PREFERENCE_SECRET",
+      provenanceClass: "owner_direct",
+      namespace: "work",
+      visibility: "shared",
+    });
+
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "personal:notes",
+      activeApp: "Notes",
+      mode: "active",
+      summary: "GLOBAL_EPISODE_ENTRY",
+    });
+
+    const coachOnlyToken = generateListenerToken();
+    const publicOnlyToken = generateListenerToken();
+    const defaultReaderToken = generateListenerToken();
+    const workFactToken = generateListenerToken();
+    const eventsOnlyToken = generateListenerToken();
+
+    const nowMs = 1_000_000;
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      coach,
+      rateLimitPerMinute: 100,
+      rateLimitNow: () => nowMs,
+      tokens: [
+        {
+          id: "tok-coach-only",
+          token: coachOnlyToken,
+          scopes: ["read:coach"],
+        },
+        {
+          id: "tok-public-only",
+          token: publicOnlyToken,
+          scopes: ["read:memory"],
+          memoryScope: { visibilities: ["public"] },
+        },
+        {
+          id: "tok-default-reader",
+          token: defaultReaderToken,
+          scopes: ["read:memory", "read:episodes", "read:events"],
+        },
+        {
+          id: "tok-work-fact",
+          token: workFactToken,
+          scopes: ["read:memory"],
+          memoryScope: { namespaces: ["work"], visibilities: ["shared"], kinds: ["fact"] },
+        },
+        {
+          id: "tok-events-only",
+          token: eventsOnlyToken,
+          scopes: ["read:events"],
+        },
+      ],
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const port = Number(new URL(srv.baseUrl).port);
+
+    // 1. Host, Origin, OPTIONS, and raw-TCP duplicate header checks
+    const sendRaw = (rawRequest: string): Promise<string> =>
+      new Promise((resolveRaw, rejectRaw) => {
+        const chunks: Buffer[] = [];
+        const sock = createConnection({ host: "127.0.0.1", port }, () => {
+          sock.write(rawRequest);
+        });
+        sock.on("data", (chunk: Buffer | string) =>
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk),
+        );
+        sock.on("end", () => resolveRaw(Buffer.concat(chunks).toString("utf8")));
+        sock.on("close", () => resolveRaw(Buffer.concat(chunks).toString("utf8")));
+        sock.on("error", rejectRaw);
+      });
+
+    expect(
+      await sendRaw(
+        `POST / HTTP/1.1\r\nHost: evil.com:${port}\r\nAuthorization: Bearer ${defaultReaderToken}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+      ),
+    ).toMatch(/^HTTP\/1\.1 403\b/);
+    expect(
+      await sendRaw(
+        `POST / HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer ${defaultReaderToken}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+      ),
+    ).toMatch(/^HTTP\/1\.1 403\b/);
+    expect(
+      await sendRaw(
+        `POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.com:${port}\r\nAuthorization: Bearer ${defaultReaderToken}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+      ),
+    ).toMatch(/^HTTP\/1\.1 403\b/);
+    expect(
+      await sendRaw(
+        `POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer ${defaultReaderToken}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+      ),
+    ).toMatch(/^HTTP\/1\.1 403\b/);
+
+    const evilOriginRes = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${defaultReaderToken}`,
+        Origin: "https://evil.com",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(evilOriginRes.status).toBe(403);
+    expect(evilOriginRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    const nullOriginRes = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${defaultReaderToken}`,
+        Origin: "null",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(nullOriginRes.status).toBe(403);
+
+    const optionsRes = await fetch(srv.baseUrl, {
+      method: "OPTIONS",
+      headers: { Origin: `http://127.0.0.1:${port}` },
+    });
+    expect(optionsRes.status).toBe(403);
+    expect(optionsRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    const sameOriginRes = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${defaultReaderToken}`,
+        Origin: `http://127.0.0.1:${port}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(sameOriginRes.status).toBe(200);
+    expect(sameOriginRes.headers.get("access-control-allow-origin")).toBeNull();
+
+    const rpcCall = async (token: string, method: string, params: Record<string, unknown> = {}) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: Math.floor(Math.random() * 10000), method, params }),
+      });
+      return (await res.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+    };
+
+    // 2. Scope filtering on tools/list, resources/list, resources/read, tools/call
+    const coachTools = await rpcCall(coachOnlyToken, "tools/list");
+    expect((coachTools.result?.["tools"] as unknown[]) ?? []).toHaveLength(0);
+
+    const coachMemCall = await rpcCall(coachOnlyToken, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "DEFAULT" },
+    });
+    expect(coachMemCall.error?.code).toBe(-32003);
+
+    const coachResList = await rpcCall(coachOnlyToken, "resources/list");
+    const coachResUris = ((coachResList.result?.["resources"] as { uri: string }[]) ?? []).map((r) => r.uri);
+    expect(coachResUris).toEqual(["astra://coach/current"]);
+
+    const coachReadMem = await rpcCall(coachOnlyToken, "resources/read", {
+      uri: `astra://memory/${defaultPublic.memory.id}`,
+    });
+    expect(coachReadMem.error?.code).toBe(-32003);
+
+    const coachReadCoach = await rpcCall(coachOnlyToken, "resources/read", {
+      uri: "astra://coach/current",
+    });
+    expect(JSON.stringify(coachReadCoach.result)).toContain("Review project structure");
+
+    // eventsOnly token cannot list or read memory/coach
+    const eventsResList = await rpcCall(eventsOnlyToken, "resources/list");
+    expect(eventsResList.error?.code).toBe(-32003);
+
+    // 3. MemoryAccessScope & monotonic visibility + allowEpisodes isolation
+    const pubSearch = await rpcCall(publicOnlyToken, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "DEFAULT" },
+    });
+    const pubText = JSON.stringify(pubSearch.result);
+    expect(pubText).toContain("DEFAULT_PUBLIC_FACT");
+    expect(pubText).not.toContain("DEFAULT_SHARED_FACT");
+    expect(pubText).not.toContain("DEFAULT_PRIVATE_SECRET");
+    expect(pubText).not.toContain("SENSITIVE_DEFAULT_SECRET");
+    expect(pubText).not.toContain("MONOTONIC_PRIV_PUB_TAG");
+    expect(pubText).not.toContain("GLOBAL_EPISODE_ENTRY");
+
+    const pubEpisodic = await rpcCall(publicOnlyToken, "tools/call", {
+      name: "episodic_search",
+      arguments: { query: "GLOBAL_EPISODE" },
+    });
+    expect(pubEpisodic.error?.code).toBe(-32003);
+
+    const workSearch = await rpcCall(workFactToken, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "WORK" },
+    });
+    const workText = JSON.stringify(workSearch.result);
+    expect(workText).toContain("WORK_SHARED_FACT");
+    expect(workText).not.toContain(workPref.memory.id);
+    expect(workText).not.toContain("WORK_PREFERENCE_SECRET");
+    expect(workText).not.toContain("DEFAULT_PUBLIC_FACT");
+    expect(workText).not.toContain("GLOBAL_EPISODE_ENTRY");
+
+    const workGetPrivate = await rpcCall(workFactToken, "tools/call", {
+      name: "memory_get",
+      arguments: { id: defaultPrivate.memory.id },
+    });
+    expect(workGetPrivate.error?.code).toBe(-32002);
+
+    // Default reader sees public + shared in "" namespace + episodes, never private/sensitive/work
+    const defList = await rpcCall(defaultReaderToken, "resources/list");
+    const defListText = JSON.stringify(defList.result);
+    expect(defListText).toContain(defaultPublic.memory.id);
+    expect(defListText).toContain(defaultShared.memory.id);
+    expect(defListText).not.toContain(defaultPrivate.memory.id);
+    expect(defListText).not.toContain(sensitiveFact.memory.id);
+    expect(defListText).not.toContain(privWithPubTag.memory.id);
+    expect(defListText).not.toContain(workSharedFact.memory.id);
+    expect(defListText).not.toContain("astra://coach/current");
+
+    const defEpisodic = await rpcCall(defaultReaderToken, "tools/call", {
+      name: "episodic_search",
+      arguments: { query: "GLOBAL_EPISODE" },
+    });
+    expect(JSON.stringify(defEpisodic.result)).toContain("GLOBAL_EPISODE_ENTRY");
+
+    // 4. Null / non-object POST body returns 400 cleanly without crashing
+    const nullPost = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${defaultReaderToken}`,
+      },
+      body: "null",
+    });
+    expect(nullPost.status).toBe(400);
+    expect(((await nullPost.json()) as { error?: { code: number } }).error?.code).toBe(-32600);
+
+    const healthCheck = await rpcCall(defaultReaderToken, "tools/list");
+    expect(healthCheck.error).toBeUndefined();
+  });
+
+  it("F14b: hard-blocks handsOff, visualTaint, sight.isVisuallyTainted, ungranted readOutsideText, and tainted/expired episodes", async () => {
+    const dir = await makeTempDir("astra-mcp-f14b-taint-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    await memory.save({
+      kind: "fact",
+      text: "TAINT_TEST_CLEAN_FACT",
+      provenanceClass: "owner_direct",
+    });
+    const episodic = new EpisodicGraph(store);
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:doc",
+      activeApp: "Editor",
+      mode: "active",
+      provenanceClass: "outside_tainted",
+      summary: "TAINTED_EPISODE_SHOULD_HIDE",
+    });
+
+    const token = generateListenerToken();
+
+    // 1. Ungranted server blocks readOutsideText, visualTaint, sight.isVisuallyTainted, handsOff across GET SSE & RPC
+    let handsOff = false;
+    let visualTaint = false;
+    let readOutsideText = false;
+    let sightTainted = false;
+
+    const ungrantedSrv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      bearerToken: token,
+      policyContext: () => ({
+        workspace: dir,
+        home: dir,
+        handsOff,
+        visualTaint,
+        readOutsideText,
+        sight: { isVisuallyTainted: () => sightTainted } as never,
+      }),
+    });
+    closers.push(async () => {
+      await ungrantedSrv.close();
+      store.close();
+    });
+
+    const callUngranted = async (method: string, params: Record<string, unknown> = {}) => {
+      const res = await fetch(ungrantedSrv.baseUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return (await res.json()) as { result?: unknown; error?: { code: number; message: string } };
+    };
+
+    // Baseline clean call hides outside_tainted episodes
+    const cleanEp = await callUngranted("tools/call", {
+      name: "episodic_search",
+      arguments: { query: "TAINTED_EPISODE" },
+    });
+    expect(JSON.stringify(cleanEp.result)).not.toContain("TAINTED_EPISODE_SHOULD_HIDE");
+
+    for (const toggle of [
+      () => {
+        handsOff = true;
+      },
+      () => {
+        handsOff = false;
+        visualTaint = true;
+      },
+      () => {
+        visualTaint = false;
+        sightTainted = true;
+      },
+      () => {
+        sightTainted = false;
+        readOutsideText = true;
+      },
+    ]) {
+      toggle();
+      const sseBlocked = await fetch(ungrantedSrv.baseUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(sseBlocked.status).toBe(403);
+      expect((await callUngranted("resources/list")).error?.code).toBe(-32003);
+      expect(
+        (await callUngranted("resources/read", { uri: "astra://coach/current" })).error?.code,
+      ).toBe(-32003);
+      expect(
+        (
+          await callUngranted("tools/call", {
+            name: "memory_search",
+            arguments: { query: "TAINT_TEST_CLEAN_FACT" },
+          })
+        ).error?.code,
+      ).toBe(-32003);
+    }
+
+    // 2. Even with activeGrant { allowUnderReadOutsideText: true }, visualTaint & sight.isVisuallyTainted MUST still hard-block without consuming grant quota
+    const grants = new CapabilityGrantStore({ home: dir });
+    const allowOutsideGrant = grants.issue({
+      taskId: "grant-visual-taint-check",
+      tools: ["memory_search", "memory_read"],
+      maxInvocations: 3,
+      allowUnderReadOutsideText: true,
+    });
+    let grantVisualTaint = true;
+    let grantSightTaint = false;
+    const grantedSrv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      bearerToken: token,
+      activeGrant: allowOutsideGrant,
+      policyContext: () => ({
+        workspace: dir,
+        home: dir,
+        readOutsideText: true,
+        visualTaint: grantVisualTaint,
+        sight: { isVisuallyTainted: () => grantSightTaint } as never,
+      }),
+    });
+    closers.push(() => grantedSrv.close());
+
+    const blockedByVisual = await fetch(grantedSrv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "TAINT_TEST_CLEAN_FACT" } },
+      }),
+    });
+    expect(((await blockedByVisual.json()) as { error?: { code: number } }).error?.code).toBe(-32003);
+    expect(allowOutsideGrant.remainingInvocations).toBe(3);
+
+    grantVisualTaint = false;
+    grantSightTaint = true;
+    const blockedBySight = await fetch(grantedSrv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "TAINT_TEST_CLEAN_FACT" } },
+      }),
+    });
+    expect(((await blockedBySight.json()) as { error?: { code: number } }).error?.code).toBe(-32003);
+    expect(allowOutsideGrant.remainingInvocations).toBe(3);
+  });
+
+  it("F14b: enforces per-client rate limits, GET SSE caps/scopes, Slowloris/Slow-POST timeouts, and clean stop()", async () => {
+    const tokenA = generateListenerToken();
+    const tokenB = generateListenerToken();
+    const noEventsToken = generateListenerToken();
+    let nowMs = 5_000_000;
+
+    const srv = await createMcpServer({
+      rateLimitPerMinute: 2,
+      rateLimitNow: () => nowMs,
+      maxSseClients: 2,
+      maxSseClientsPerClient: 1,
+      headersTimeoutMs: 150,
+      requestTimeoutMs: 200,
+      tokens: [
+        { id: "client-a", token: tokenA, scopes: ["read:memory", "read:events"] },
+        { id: "client-b", token: tokenB, scopes: ["read:memory", "read:events"] },
+        { id: "no-events", token: noEventsToken, scopes: ["read:memory"] },
+      ],
+    });
+    closers.push(() => srv.close());
+
+    const port = Number(new URL(srv.baseUrl).port);
+
+    // 1. Per-client rate limit returns 429 + Retry-After for Client A while Client B succeeds
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/list" }),
+      });
+      expect(ok.status).toBe(200);
+    }
+    const limitedA = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    });
+    expect(limitedA.status).toBe(429);
+    expect(Number(limitedA.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+
+    const okB = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+    });
+    expect(okB.status).toBe(200);
+
+    nowMs += 61_000;
+
+    // 2. GET SSE requires read:events scope and enforces per-client/global SSE caps + stays open past requestTimeoutMs
+    const sseForbidden = await fetch(srv.baseUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${noEventsToken}` },
+    });
+    expect(sseForbidden.status).toBe(403);
+
+    const sseCtrlA = new AbortController();
+    const sseResA = await fetch(srv.baseUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tokenA}` },
+      signal: sseCtrlA.signal,
+    });
+    expect(sseResA.status).toBe(200);
+
+    const sseDupA = await fetch(srv.baseUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    expect(sseDupA.status).toBe(429);
+
+    const sseCtrlB = new AbortController();
+    const sseResB = await fetch(srv.baseUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tokenB}` },
+      signal: sseCtrlB.signal,
+    });
+    expect(sseResB.status).toBe(200);
+
+    // Stay open past requestTimeoutMs (200ms)
+    await new Promise((r) => setTimeout(r, 260));
+    sseCtrlA.abort();
+    sseCtrlB.abort();
+
+    // 3. Slowloris partial headers close promptly (< 1500ms)
+    const slowloris = await new Promise<{ elapsedMs: number }>((resolveTest, rejectTest) => {
+      const startMs = Date.now();
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(`POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`);
+      });
+      const failTimer = setTimeout(() => {
+        sock.destroy();
+        rejectTest(new Error("MCP Slowloris socket stayed open beyond 1500ms"));
+      }, 1500);
+      sock.on("close", () => {
+        clearTimeout(failTimer);
+        resolveTest({ elapsedMs: Date.now() - startMs });
+      });
+      sock.on("error", () => undefined);
+    });
+    expect(slowloris.elapsedMs).toBeLessThan(1500);
+
+    // 4. Slow-POST incomplete body returns 408 and closes promptly (< 1500ms)
+    const slowPost = await new Promise<{ elapsedMs: number; data: string }>((resolveTest, rejectTest) => {
+      const startMs = Date.now();
+      const chunks: Buffer[] = [];
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(
+          `POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${tokenB}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"jsonrpc":"2.0",`,
+        );
+      });
+      const failTimer = setTimeout(() => {
+        sock.destroy();
+        rejectTest(new Error("MCP Slow-POST socket stayed open beyond 1500ms"));
+      }, 1500);
+      sock.on("data", (c: Buffer | string) =>
+        chunks.push(typeof c === "string" ? Buffer.from(c) : c),
+      );
+      sock.on("close", () => {
+        clearTimeout(failTimer);
+        resolveTest({
+          elapsedMs: Date.now() - startMs,
+          data: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+      sock.on("error", () => undefined);
+    });
+    expect(slowPost.elapsedMs).toBeLessThan(1500);
+    expect(slowPost.data).toMatch(/^HTTP\/1\.1 408\b/);
   });
 });

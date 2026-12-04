@@ -35,7 +35,11 @@ import { HybridPipeline } from "../core/hybridPipeline.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
-import { registerEcosystemSubsystem } from "../core/localApiServer.ts";
+import {
+  registerEcosystemSubsystem,
+  type EcosystemSubsystemHandle,
+  type ListenersRuntimeStatus,
+} from "../core/localApiServer.ts";
 import { McpHub } from "../core/mcpClient.ts";
 import { MemoryStore } from "../core/memory.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
@@ -373,6 +377,7 @@ export class AstraDaemon {
   private guidedCoach: GuidedCoach | null = null;
   private spatialBinder: SpatialContextBinder | null = null;
   private safetyHandle: SafetySubsystemHandle | null = null;
+  private ecosystemHandle: EcosystemSubsystemHandle | null = null;
   private ipcServer: DaemonIpcServer | null = null;
   private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
@@ -543,6 +548,55 @@ export class AstraDaemon {
   }
   getSafetyHandle(): SafetySubsystemHandle | null {
     return this.safetyHandle;
+  }
+  getEcosystemHandle(): EcosystemSubsystemHandle | null {
+    return this.ecosystemHandle;
+  }
+  async syncListenersFromConfig(): Promise<void> {
+    if (!this.ecosystemHandle) return;
+    await this.ecosystemHandle.syncFromConfig(this.config.value);
+  }
+  getListenersStatus(): ListenersRuntimeStatus {
+    if (this.ecosystemHandle) {
+      return this.ecosystemHandle.getListenersStatus();
+    }
+    const lc = this.config.value.listeners;
+    return {
+      localApi: {
+        enabled: lc.localApi.enabled,
+        running: false,
+        host: lc.localApi.host,
+        port: lc.localApi.port,
+        baseUrl: null,
+        error: null,
+      },
+      mcpServer: {
+        enabled: lc.mcpServer.enabled,
+        running: false,
+        host: lc.mcpServer.host,
+        port: lc.mcpServer.port,
+        baseUrl: null,
+        error: null,
+      },
+      a2a: {
+        enabled: lc.a2a.enabled,
+        running: false,
+        host: lc.a2a.host,
+        port: lc.a2a.port,
+        baseUrl: null,
+        lanOptIn: lc.a2a.lanOptIn,
+        error: null,
+      },
+      wyoming: {
+        enabled: lc.wyoming.enabled,
+        running: false,
+        host: lc.wyoming.host,
+        port: lc.wyoming.port,
+        baseUrl: null,
+        lanOptIn: lc.wyoming.lanOptIn,
+        error: null,
+      },
+    };
   }
   resetStoreHandle(): void {
     this.episodicGraph = null;
@@ -1344,7 +1398,7 @@ export class AstraDaemon {
       });
     }
     if (!this.subsystems.has("ecosystem")) {
-      registerEcosystemSubsystem(this, {});
+      this.ecosystemHandle = registerEcosystemSubsystem(this, {});
     }
 
     // Start registered subsystems in order with error isolation.
@@ -2339,6 +2393,7 @@ export class AstraDaemon {
       const closingBrain = this.brain;
       this.brain = null;
       this.safetyHandle = null;
+      this.ecosystemHandle = null;
       this.guidedCoach = null;
       this.spatialBinder = null;
       this.semanticResolver = null;

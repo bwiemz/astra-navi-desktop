@@ -8,6 +8,7 @@ import type { CostAuditLog } from "./costAudit.ts";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import { extractMemoryPathRefs, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
+import type { PolicyContext } from "./permissions.ts";
 import { decodeFileUriInput, isPrivatePath, isSensitivePath, safePercentDecode } from "./riskRules.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
 
@@ -47,6 +48,7 @@ export interface A2aPolicyRequest {
   payload: Record<string, unknown>;
   sourcePaths?: readonly string[];
   spendUsd?: number;
+  policyContext?: PolicyContext;
 }
 
 export interface A2aPolicyDecision {
@@ -67,6 +69,7 @@ export interface A2aPolicyEngineOptions {
   capabilityGrants?: CapabilityGrantStore;
   costAudit?: CostAuditLog;
   dataRoutingPolicy?: DataRoutingPolicy;
+  policyContext?: PolicyContext | (() => PolicyContext);
   home?: string;
   workspace?: string;
 }
@@ -484,6 +487,7 @@ export class A2aPolicyEngine {
   private readonly capabilityGrants?: CapabilityGrantStore;
   private readonly costAudit?: CostAuditLog;
   private readonly dataRoutingPolicy: DataRoutingPolicy;
+  private readonly policyContext?: PolicyContext | (() => PolicyContext);
   private readonly home: string;
   private readonly workspace: string;
 
@@ -492,6 +496,7 @@ export class A2aPolicyEngine {
     this.workspace = options.workspace ?? process.cwd();
     this.capabilityGrants = options.capabilityGrants;
     this.costAudit = options.costAudit;
+    this.policyContext = options.policyContext;
     this.dataRoutingPolicy =
       options.dataRoutingPolicy ??
       new DataRoutingPolicy({
@@ -707,6 +712,22 @@ export class A2aPolicyEngine {
     if (!peer) {
       return this.deny("Unknown A2A peer denied by default.");
     }
+    const ctx =
+      request.policyContext ??
+      (typeof this.policyContext === "function" ? this.policyContext() : this.policyContext);
+    if (ctx?.handsOff === true) {
+      return this.deny("Hands-off mode blocks A2A disclosure.", { trustTier: peer.trustTier });
+    }
+    if (ctx?.visualTaint === true || ctx?.sight?.isVisuallyTainted() === true) {
+      return this.deny("Active visual taint latch blocks A2A disclosure.", {
+        trustTier: peer.trustTier,
+      });
+    }
+    if (ctx?.readOutsideText === true && !this.capabilityGrants && direction === "outbound") {
+      return this.deny("Active taint latch blocks outbound A2A disclosure.", {
+        trustTier: peer.trustTier,
+      });
+    }
     if (peer.trustTier === "untrusted") {
       return this.deny("Untrusted A2A peer denied.", { trustTier: peer.trustTier });
     }
@@ -743,6 +764,7 @@ export class A2aPolicyEngine {
           toolName: `a2a:${request.skillId}`,
           paths: request.sourcePaths,
           requiresPathMatch: true,
+          readOutsideText: ctx?.readOutsideText,
           home: this.home,
           workspace: this.workspace,
         }) ??
@@ -751,6 +773,7 @@ export class A2aPolicyEngine {
           toolName: request.skillId,
           paths: request.sourcePaths,
           requiresPathMatch: true,
+          readOutsideText: ctx?.readOutsideText,
           home: this.home,
           workspace: this.workspace,
         });

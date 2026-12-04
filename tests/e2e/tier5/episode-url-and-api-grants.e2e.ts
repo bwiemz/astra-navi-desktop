@@ -314,7 +314,7 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
     expect(openSummaries).not.toContain("Excluded bank URL url_probe");
   });
 
-  it("enforces LocalApiServerOptions.capabilityGrants on POST /v1/workflows/:id/run and POST /v1/tasks (403 with 0 executions when ungranted)", async () => {
+  it("enforces strictly read-only LocalApiServer (404/405 on POST /v1/workflows/:id/run and POST /v1/tasks even with valid CapabilityGrants, while GET read routes succeed)", async () => {
     const sb = await makeSandbox("t5-local-api-grants");
     const apiMod = await probeContractTarget<LocalApiModuleLike>(CONTRACT_TARGETS.localApiServer);
     const grantsMod = await probeContractTarget<CapabilityGrantsModuleLike>(
@@ -374,13 +374,13 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
     await api.start();
     sb.onDispose(() => api.stop());
 
-    // 1. With 0 grants: missing taskId and ungranted taskId MUST fail with 403 and execute 0 times
+    // 1. With 0 grants: mutating routes are strictly disabled (404/405) with 0 executions
     const missingTaskIdWf = await requestLocalApi(api.baseUrl, `/v1/workflows/${wf.id}/run`, {
       method: "POST",
       bearerToken,
       body: {},
     });
-    expect(missingTaskIdWf.status).toBe(403);
+    expect(missingTaskIdWf.status).toBe(404);
     expect(wfExecutedCount).toBe(0);
 
     const ungrantedWf = await requestLocalApi(api.baseUrl, `/v1/workflows/${wf.id}/run`, {
@@ -388,7 +388,7 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
       bearerToken,
       body: { taskId: "ungranted-task" },
     });
-    expect(ungrantedWf.status).toBe(403);
+    expect(ungrantedWf.status).toBe(404);
     expect(wfExecutedCount).toBe(0);
 
     const ungrantedTask = await requestLocalApi(api.baseUrl, "/v1/tasks", {
@@ -396,49 +396,49 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
       bearerToken,
       body: { title: "Unauthorized task", taskId: "ungranted-task" },
     });
-    expect(ungrantedTask.status).toBe(403);
+    expect(ungrantedTask.status).toBe(405);
 
-    // 2. Grant workflow.run (maxInvocations: 1): 1st succeeds (200), 2nd fails (403)
+    // 2. Even with valid workflow.run and task.create grants, LocalApiServer remains strictly read-only (404/405, 0 quota consumed)
     const wfGrant = grants.issue({
       taskId: "wf-grant-task",
       tools: ["workflow.run"],
       maxInvocations: 1,
     });
-    const grantedWf1 = await requestLocalApi(api.baseUrl, `/v1/workflows/${wf.id}/run`, {
+    const grantedWf = await requestLocalApi(api.baseUrl, `/v1/workflows/${wf.id}/run`, {
       method: "POST",
       bearerToken,
       body: { taskId: "wf-grant-task" },
     });
-    expect(grantedWf1.status).toBe(200);
-    expect(wfExecutedCount).toBe(1);
-    expect(grants.get(wfGrant.grantId)?.remainingInvocations).toBe(0);
+    expect(grantedWf.status).toBe(404);
+    expect(wfExecutedCount).toBe(0);
+    expect(grants.get(wfGrant.grantId)?.remainingInvocations).toBe(1);
 
-    const grantedWf2 = await requestLocalApi(api.baseUrl, `/v1/workflows/${wf.id}/run`, {
-      method: "POST",
-      bearerToken,
-      body: { taskId: "wf-grant-task" },
-    });
-    expect(grantedWf2.status).toBe(403);
-    expect(wfExecutedCount).toBe(1);
-
-    // 3. Grant task.create (maxInvocations: 1): 1st succeeds (201), 2nd fails (403)
-    grants.issue({
+    const taskGrant = grants.issue({
       taskId: "queue-grant-task",
       tools: ["task.create"],
       maxInvocations: 1,
     });
-    const grantedTask1 = await requestLocalApi(api.baseUrl, "/v1/tasks", {
+    const grantedTask = await requestLocalApi(api.baseUrl, "/v1/tasks", {
       method: "POST",
       bearerToken,
       body: { title: "Granted task", taskId: "queue-grant-task" },
     });
-    expect(grantedTask1.status).toBe(201);
+    expect(grantedTask.status).toBe(405);
+    expect(grants.get(taskGrant.grantId)?.remainingInvocations).toBe(1);
 
-    const grantedTask2 = await requestLocalApi(api.baseUrl, "/v1/tasks", {
-      method: "POST",
+    // 3. Read-only GET endpoints remain available
+    const workflowsGet = await requestLocalApi<{ workflows: unknown[] }>(api.baseUrl, "/v1/workflows", {
+      method: "GET",
       bearerToken,
-      body: { title: "Exhausted task", taskId: "queue-grant-task" },
     });
-    expect(grantedTask2.status).toBe(403);
+    expect(workflowsGet.status).toBe(200);
+    expect(Array.isArray(workflowsGet.json().workflows)).toBe(true);
+
+    const tasksGet = await requestLocalApi<{ tasks: unknown[] }>(api.baseUrl, "/v1/tasks", {
+      method: "GET",
+      bearerToken,
+    });
+    expect(tasksGet.status).toBe(200);
+    expect(Array.isArray(tasksGet.json().tasks)).toBe(true);
   });
 });

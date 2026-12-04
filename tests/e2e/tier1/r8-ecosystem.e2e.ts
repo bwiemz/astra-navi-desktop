@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -560,6 +560,36 @@ function instantiateA2aPolicyEngine(
     );
   }
   return engine;
+}
+
+async function generateE2eMtlsCert(
+  commonName: string,
+): Promise<{ certPem: string; keyPem: string; sha256: string }> {
+  const certMod = await probeTargetModule<{
+    generateSelfSignedCertPem?: (opts?: {
+      commonName?: string;
+      ipAddresses?: string[];
+      days?: number;
+    }) => { certPem: string; keyPem: string };
+  }>("src/core/selfSignedCert.ts", "SelfSignedCert", ["generateSelfSignedCertPem"]);
+  if (typeof certMod.generateSelfSignedCertPem !== "function") {
+    throw new ContractMismatchError(
+      "SelfSignedCert",
+      "src/core/selfSignedCert.ts",
+      "Expected generateSelfSignedCertPem export.",
+    );
+  }
+  const { certPem, keyPem } = certMod.generateSelfSignedCertPem({
+    commonName,
+    ipAddresses: ["127.0.0.1"],
+    days: 2,
+  });
+  const x509 = new X509Certificate(certPem);
+  return {
+    certPem,
+    keyPem,
+    sha256: createHash("sha256").update(x509.raw).digest("hex"),
+  };
 }
 
 function instantiateA2aTransport(
@@ -1437,6 +1467,11 @@ rl.on("line", (line) => {
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
 
+    const certA = await generateE2eMtlsCert("peer-a");
+    const certB = await generateE2eMtlsCert("peer-b");
+    const tokenA = "t1-a2a-token-a";
+    const tokenB = "t1-a2a-token-b";
+
     const receivedFrom: string[] = [];
     const transportA = instantiateA2aTransport(sb, mod, {
       nodeId: "peer-a",
@@ -1445,6 +1480,10 @@ rl.on("line", (line) => {
       privateKeyPem: kpA.privateKey,
       publicKeyPem: kpA.publicKey,
       trustedPeers: { "peer-b": kpB.publicKey },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeerCerts: { "peer-b": certB.sha256 },
+      bearerToken: tokenA,
+      peerBearerTokens: { "peer-b": tokenB },
     });
     const transportB = instantiateA2aTransport(sb, mod, {
       nodeId: "peer-b",
@@ -1453,6 +1492,10 @@ rl.on("line", (line) => {
       privateKeyPem: kpB.privateKey,
       publicKeyPem: kpB.publicKey,
       trustedPeers: { "peer-a": kpA.publicKey },
+      tls: { keyPem: certB.keyPem, certPem: certB.certPem },
+      trustedPeerCerts: { "peer-a": certA.sha256 },
+      bearerToken: tokenB,
+      peerBearerTokens: { "peer-a": tokenA },
       onMessage: async (msg: {
         senderId: string;
         skillId: string;
@@ -1481,8 +1524,8 @@ rl.on("line", (line) => {
         : undefined) ??
       transportB.url ??
       "";
-    expect(urlA).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
-    expect(urlB).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+    expect(urlA).toMatch(/^https:\/\/127\.0\.0\.1:\d+/);
+    expect(urlB).toMatch(/^https:\/\/127\.0\.0\.1:\d+/);
 
     const res = await transportA.send(urlB, {
       targetPeerId: "peer-b",
@@ -1543,6 +1586,10 @@ rl.on("line", (line) => {
 
     const wireMessages: Record<string, unknown>[] = [];
     const bobFreeSlots = ["2026-12-02T16:00Z/17:00Z"];
+    const certAlice = await generateE2eMtlsCert("alice");
+    const certBob = await generateE2eMtlsCert("bob");
+    const tokenAlice = "t1-alice-token";
+    const tokenBob = "t1-bob-token";
 
     const transportAlice = instantiateA2aTransport(sb, transportMod, {
       nodeId: "alice",
@@ -1551,6 +1598,10 @@ rl.on("line", (line) => {
       privateKeyPem: kpAlice.privateKey,
       publicKeyPem: kpAlice.publicKey,
       trustedPeers: { bob: kpBob.publicKey },
+      tls: { keyPem: certAlice.keyPem, certPem: certAlice.certPem },
+      trustedPeerCerts: { bob: certBob.sha256 },
+      bearerToken: tokenAlice,
+      peerBearerTokens: { bob: tokenBob },
     });
     const transportBob = instantiateA2aTransport(sb, transportMod, {
       nodeId: "bob",
@@ -1559,6 +1610,10 @@ rl.on("line", (line) => {
       privateKeyPem: kpBob.privateKey,
       publicKeyPem: kpBob.publicKey,
       trustedPeers: { alice: kpAlice.publicKey },
+      tls: { keyPem: certBob.keyPem, certPem: certBob.certPem },
+      trustedPeerCerts: { alice: certAlice.sha256 },
+      bearerToken: tokenBob,
+      peerBearerTokens: { alice: tokenAlice },
       onMessage: async (msg: {
         senderId: string;
         skillId: string;
@@ -1594,7 +1649,7 @@ rl.on("line", (line) => {
         : undefined) ??
       transportBob.url ??
       "";
-    expect(bobUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+    expect(bobUrl).toMatch(/^https:\/\/127\.0\.0\.1:\d+/);
 
     const aliceOutDecision = await policyAlice.evaluate({
       peerId: "bob",

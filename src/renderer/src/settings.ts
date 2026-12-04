@@ -10,6 +10,7 @@ import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.t
 import { showStation, wireDevices } from "./settings/devices.ts";
 import { showMachines, wireFleet } from "./settings/fleet.ts";
 import { showMcpServers, wireMcpSettings } from "./settings/mcp.ts";
+import { showListeners, wireListeners } from "./settings/listeners.ts";
 import { showCharacterAndVision, wireCharacterAndVision } from "./settings/character.ts";
 import { refreshMemoryManager, wireMemoryManager } from "./settings/memory.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
@@ -132,6 +133,7 @@ function show(view: SettingsView): void {
         ].join(" ");
   showStation(view, show);
   showMcpServers(view, show);
+  showListeners(view);
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
@@ -336,6 +338,7 @@ wireOnboarding(show, save);
 wireDevices(show);
 wireCharacterAndVision(show, save);
 wireMcpSettings(show);
+wireListeners(show, save);
 wireMemoryManager(show);
 wireInferenceBackend(save);
 wireFleet(show);

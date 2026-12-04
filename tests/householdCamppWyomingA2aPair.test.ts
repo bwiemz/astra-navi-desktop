@@ -228,9 +228,11 @@ describe("Phase 4.2: Wyoming Protocol JSON-over-TCP Satellite Bridge Round-Trip"
 
     const synthPayload = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
     let transcribedBytes = 0;
+    const wyomingToken = "wyoming-pair-test-token-1234";
     const bridge = haPlugin.createWyomingBridge({
       host: "127.0.0.1",
       port: 0,
+      authToken: wyomingToken,
       onTranscribe: async (audioPcm, format) => {
         transcribedBytes = audioPcm.length;
         expect(format.rate).toBe(16_000);
@@ -246,7 +248,7 @@ describe("Phase 4.2: Wyoming Protocol JSON-over-TCP Satellite Bridge Round-Trip"
     });
 
     const addr = await bridge.start();
-    const client = new WyomingTcpClient("127.0.0.1", addr.port);
+    const client = new WyomingTcpClient("127.0.0.1", addr.port, { authToken: wyomingToken });
     try {
       await client.connect();
 

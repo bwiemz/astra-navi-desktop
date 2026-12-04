@@ -228,6 +228,7 @@
       <a href="#sec-agenda">Agenda</a>
       <a href="#sec-devices">Devices</a>
       <a href="#sec-mcp">MCP tools</a>
+      <a href="#sec-listeners" class="advanced-only">Listeners</a>
       <a href="#sec-machines" class="advanced-only">Machines</a>
       <a href="#sec-memory">Memory</a>
       <a href="#sec-search" class="advanced-only">Search</a>
@@ -757,6 +758,82 @@
             <span id="mcp-note" class="why" role="status" aria-live="polite"></span>
           </div>
         </form>
+      </section>
+
+      <section id="sec-listeners" class="panel advanced-only">
+        <h2>Local &amp; LAN Listeners (Off by default)</h2>
+        <p class="note">
+          All external network listeners are disabled by default. Local API (strictly read-only) and
+          MCP HTTP Server are restricted to loopback (<code>127.0.0.1</code> / <code>::1</code>).
+          A2A and Wyoming allow private LAN binding only with explicit LAN opt-in.
+        </p>
+        <div id="listener-token-once" class="banner" role="status" hidden>
+          <p id="listener-token-once-label"></p>
+          <code id="listener-token-once-value"></code>
+          <button id="listener-token-once-dismiss" type="button" class="quiet">Hide</button>
+        </div>
+
+        <label class="row switch">
+          <input id="listener-localapi-enabled" type="checkbox" />
+          <span class="what">Local API (strictly read-only, loopback-only)</span>
+          <span id="listener-localapi-status" class="why">Off</span>
+        </label>
+        <div class="row">
+          <span class="what">Local API bind</span>
+          <input id="listener-localapi-host" type="text" maxlength="120" value="127.0.0.1" />
+          <input id="listener-localapi-port" type="number" min="0" max="65535" value="47822" />
+          <button id="listener-localapi-gen" type="button">Generate token</button>
+          <button id="listener-localapi-clear" type="button" class="danger">Clear token</button>
+        </div>
+
+        <label class="row switch">
+          <input id="listener-mcp-enabled" type="checkbox" />
+          <span class="what">MCP Server (read-only, loopback-only)</span>
+          <span id="listener-mcp-status" class="why">Off</span>
+        </label>
+        <div class="row">
+          <span class="what">MCP bind</span>
+          <input id="listener-mcp-host" type="text" maxlength="120" value="127.0.0.1" />
+          <input id="listener-mcp-port" type="number" min="0" max="65535" value="47823" />
+          <button id="listener-mcp-gen" type="button">Generate token</button>
+          <button id="listener-mcp-clear" type="button" class="danger">Clear token</button>
+        </div>
+
+        <label class="row switch">
+          <input id="listener-a2a-enabled" type="checkbox" />
+          <span class="what">A2A Agent Transport (HTTPS / mTLS)</span>
+          <span id="listener-a2a-status" class="why">Off</span>
+        </label>
+        <label class="row switch">
+          <input id="listener-a2a-lan" type="checkbox" />
+          <span class="what">Allow private LAN connections for A2A</span>
+          <span class="why">Required before binding A2A to a private LAN IP.</span>
+        </label>
+        <div class="row">
+          <span class="what">A2A bind</span>
+          <input id="listener-a2a-host" type="text" maxlength="120" value="127.0.0.1" />
+          <input id="listener-a2a-port" type="number" min="0" max="65535" value="47824" />
+          <button id="listener-a2a-gen" type="button">Generate token</button>
+          <button id="listener-a2a-clear" type="button" class="danger">Clear token</button>
+        </div>
+
+        <label class="row switch">
+          <input id="listener-wyoming-enabled" type="checkbox" />
+          <span class="what">Wyoming Voice Bridge (authenticated TCP)</span>
+          <span id="listener-wyoming-status" class="why">Off</span>
+        </label>
+        <label class="row switch">
+          <input id="listener-wyoming-lan" type="checkbox" />
+          <span class="what">Allow private LAN connections for Wyoming</span>
+          <span class="why">Required before binding Wyoming to a private LAN IP.</span>
+        </label>
+        <div class="row">
+          <span class="what">Wyoming bind</span>
+          <input id="listener-wyoming-host" type="text" maxlength="120" value="127.0.0.1" />
+          <input id="listener-wyoming-port" type="number" min="0" max="65535" value="10700" />
+          <button id="listener-wyoming-gen" type="button">Generate token</button>
+          <button id="listener-wyoming-clear" type="button" class="danger">Clear token</button>
+        </div>
       </section>
 
       <section id="sec-machines" class="panel advanced-only">

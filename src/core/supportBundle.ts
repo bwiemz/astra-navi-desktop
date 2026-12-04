@@ -96,6 +96,20 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "credentialLiterals",
   "extraSecretLiterals",
   "mcpEnvLiterals",
+  "bearerToken",
+  "token",
+  "tokenHash",
+  "tokens",
+  "tokenBindings",
+  "psk",
+  "wyomingPsk",
+  "sharedSecret",
+  "authToken",
+  "keyPem",
+  "privateKeyPem",
+  "listeners",
+  "localApi",
+  "mcpServer",
 ] as const;
 
 const COMMON_NON_SECRET_LITERALS = new Set([
@@ -257,6 +271,12 @@ export interface ConfigRedactionSource {
       env?: Record<string, string>;
     }[];
   };
+  listeners?: {
+    localApi?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
+    mcpServer?: { bearerToken?: string | null; tokens?: readonly { token?: string | null }[] };
+    a2a?: { bearerToken?: string | null; privateKeyPem?: string | null; keyPem?: string | null };
+    wyoming?: { authToken?: string | null; psk?: string | null; bearerToken?: string | null };
+  };
 }
 
 /**
@@ -281,6 +301,16 @@ export function collectConfigRedactionLists(
     config.providers?.openai?.apiKey,
     config.providers?.anthropic?.apiKey,
     config.providers?.gemini?.apiKey,
+    config.listeners?.localApi?.bearerToken,
+    ...(config.listeners?.localApi?.tokens ?? []).map((t) => t?.token),
+    config.listeners?.mcpServer?.bearerToken,
+    ...(config.listeners?.mcpServer?.tokens ?? []).map((t) => t?.token),
+    config.listeners?.a2a?.bearerToken,
+    config.listeners?.a2a?.privateKeyPem,
+    config.listeners?.a2a?.keyPem,
+    config.listeners?.wyoming?.authToken,
+    config.listeners?.wyoming?.psk,
+    config.listeners?.wyoming?.bearerToken,
   ]);
 
   const rawIdentifiers = nonEmpty([
@@ -538,6 +568,7 @@ export function redactSupportText(
   collectGroup2Spans(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "[hidden]", 3);
   collectGroup2Spans(/(:\/\/[^\s/:@]+:)([^\s/@]+)@/g, "[hidden]", 3);
   collectFullSpans(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
+  collectFullSpans(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]", 3);
   collectFullSpans(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]", 3);
   collectFullSpans(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]", 3);
@@ -804,6 +835,7 @@ export function assertSupportBundleSafe(jsonText: string): void {
   }
   if (
     /\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
+    /\bastra_tok_[A-Za-z0-9_-]{16,}\b/.test(jsonText) ||
     /\bAIza[0-9A-Za-z_-]{20,}\b/.test(jsonText) ||
     /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.test(jsonText)
   ) {

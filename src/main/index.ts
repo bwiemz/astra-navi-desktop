@@ -790,6 +790,46 @@ const settings = createSettingsController({
     sendToWindow("app:state", appState(false));
     rebuildTrayMenu();
   },
+  listenersStatus: () =>
+    daemon?.getListenersStatus() ?? {
+      localApi: {
+        enabled: config.value.listeners.localApi.enabled,
+        running: false,
+        host: config.value.listeners.localApi.host,
+        port: config.value.listeners.localApi.port,
+        baseUrl: null,
+        error: null,
+      },
+      mcpServer: {
+        enabled: config.value.listeners.mcpServer.enabled,
+        running: false,
+        host: config.value.listeners.mcpServer.host,
+        port: config.value.listeners.mcpServer.port,
+        baseUrl: null,
+        error: null,
+      },
+      a2a: {
+        enabled: config.value.listeners.a2a.enabled,
+        running: false,
+        host: config.value.listeners.a2a.host,
+        port: config.value.listeners.a2a.port,
+        baseUrl: null,
+        lanOptIn: config.value.listeners.a2a.lanOptIn,
+        error: null,
+      },
+      wyoming: {
+        enabled: config.value.listeners.wyoming.enabled,
+        running: false,
+        host: config.value.listeners.wyoming.host,
+        port: config.value.listeners.wyoming.port,
+        baseUrl: null,
+        lanOptIn: config.value.listeners.wyoming.lanOptIn,
+        error: null,
+      },
+    },
+  onListenersChanged: async () => {
+    await daemon?.syncListenersFromConfig();
+  },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
   sendToWindow,
