@@ -1784,12 +1784,17 @@ export class ExclusionPolicy {
   }
 
   private matchesApp(app: string): boolean {
-    const lowerApp = app.trim().toLowerCase();
-    if (!lowerApp) return false;
+    const trimmed = app.trim();
+    if (!trimmed) return false;
+    const decoded = safePercentDecode(trimmed).trim();
+    const variants =
+      decoded && decoded !== trimmed
+        ? [trimmed.toLowerCase(), decoded.toLowerCase()]
+        : [trimmed.toLowerCase()];
     for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
       for (const pattern of rule.apps) {
         const lowerPat = pattern.toLowerCase();
-        if (lowerApp === lowerPat || lowerApp.includes(lowerPat)) {
+        if (variants.some((v) => v === lowerPat || v.includes(lowerPat))) {
           return true;
         }
       }
@@ -2456,6 +2461,8 @@ export function collectPrivacySignalsFromValue(
   options: {
     treatStringsAsTitles?: boolean;
     scanAppsInStrings?: boolean;
+    scanDomainCandidates?: boolean;
+    exclusionPolicy?: ExclusionPolicy;
     depth?: number;
     seen?: WeakSet<object>;
   } = {},
@@ -2477,13 +2484,45 @@ export function collectPrivacySignalsFromValue(
     for (const m of text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
       buckets.urls.add(m);
     }
+    const decodedText = text.includes("%") ? safePercentDecode(text).trim() : "";
+    if (options.scanDomainCandidates) {
+      const domainSources =
+        decodedText && decodedText !== text && !/[@]|%40/i.test(text)
+          ? [text, decodedText]
+          : [text];
+      for (const src of domainSources) {
+        for (const candidate of extractDomainCandidates(src)) {
+          if (
+            isBankingHostname(candidate.split(/[/:?#\\]/, 1)[0] ?? "") ||
+            options.exclusionPolicy?.isExcluded({ url: candidate })
+          ) {
+            buckets.urls.add(candidate);
+          }
+        }
+      }
+    }
     if (options.treatStringsAsTitles) {
       buckets.titles.add(text);
     }
     if (options.scanAppsInStrings) {
       const lower = text.toLowerCase();
+      const lowerDecoded = decodedText && decodedText !== text ? decodedText.toLowerCase() : "";
       for (const appName of CANONICAL_PRIVATE_APPS) {
-        if (lower.includes(appName)) buckets.apps.add(appName);
+        if (lower.includes(appName) || (lowerDecoded && lowerDecoded.includes(appName))) {
+          buckets.apps.add(appName);
+        }
+      }
+      if (options.exclusionPolicy) {
+        for (const rule of options.exclusionPolicy.listRules()) {
+          for (const appName of rule.apps) {
+            const trimmedApp = appName.trim();
+            if (!trimmedApp) continue;
+            const lowerApp = trimmedApp.toLowerCase();
+            if (lower.includes(lowerApp) || (lowerDecoded && lowerDecoded.includes(lowerApp))) {
+              buckets.apps.add(trimmedApp);
+            }
+          }
+        }
       }
     }
     if (
@@ -2563,4 +2602,63 @@ export function collectPrivacySignalsFromValue(
       });
     }
   }
+}
+
+export function collectOffMachinePrivacySignals(
+  values: readonly unknown[],
+  buckets: PrivacySignalBuckets,
+  exclusionPolicy?: ExclusionPolicy | null,
+): void {
+  for (const val of values) {
+    if (val === undefined || val === null) continue;
+    collectPrivacySignalsFromValue(val, buckets, {
+      treatStringsAsTitles: true,
+      scanAppsInStrings: true,
+      scanDomainCandidates: true,
+      ...(exclusionPolicy ? { exclusionPolicy } : {}),
+    });
+  }
+}
+
+export function findExclusionPolicyViolation(
+  buckets: PrivacySignalBuckets,
+  exclusionPolicy: ExclusionPolicy,
+): { field: "path" | "url" | "app" | "title"; value: string; reason: string } | null {
+  for (const p of buckets.paths) {
+    if (exclusionPolicy.isExcluded({ path: p })) {
+      return {
+        field: "path",
+        value: p,
+        reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
+      };
+    }
+  }
+  for (const u of buckets.urls) {
+    if (exclusionPolicy.isExcluded({ url: u })) {
+      return {
+        field: "url",
+        value: u,
+        reason: `Excluded URL cannot be disclosed to off-machine model: ${u}`,
+      };
+    }
+  }
+  for (const app of buckets.apps) {
+    if (exclusionPolicy.isExcluded({ app })) {
+      return {
+        field: "app",
+        value: app,
+        reason: `Excluded application cannot be disclosed to off-machine model: ${app}`,
+      };
+    }
+  }
+  for (const title of buckets.titles) {
+    if (exclusionPolicy.isExcluded({ title })) {
+      return {
+        field: "title",
+        value: title,
+        reason: `Excluded window title cannot be disclosed to off-machine model: ${title}`,
+      };
+    }
+  }
+  return null;
 }

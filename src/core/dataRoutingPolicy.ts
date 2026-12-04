@@ -636,6 +636,14 @@ export class DataRoutingPolicy {
     return [...byId.values()].sort((a, b) => b.priority - a.priority);
   }
 
+  getHome(): string {
+    return this.home;
+  }
+
+  getWorkspace(): string {
+    return this.workspace;
+  }
+
   getRules(): DataRoutingRule[] {
     return this.rules.map((r) => cloneRule(r));
   }
@@ -707,7 +715,18 @@ export class DataRoutingPolicy {
       };
     }
 
-    const appsLower = (input.apps ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean);
+    const appsLower = [
+      ...new Set(
+        (input.apps ?? []).flatMap((a) => {
+          const trimmed = a.trim();
+          if (!trimmed) return [];
+          const decoded = safePercentDecode(trimmed).trim();
+          return decoded && decoded !== trimmed
+            ? [trimmed.toLowerCase(), decoded.toLowerCase()]
+            : [trimmed.toLowerCase()];
+        }),
+      ),
+    ];
     const dataKindsLower = (input.dataKinds ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);
     const provLower = (input.provenance ?? []).map((p) => String(p).trim().toLowerCase()).filter(Boolean);
     const provSet = new Set(input.provenance ?? []);

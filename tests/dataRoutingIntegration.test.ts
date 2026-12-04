@@ -2433,4 +2433,192 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
     );
     expect(cloudFetchCount).toBe(4);
   });
+
+  it("Tier-5 GAP-7D: blocks incognito titles, bare banking domains, percent-encoded password managers, and custom ExclusionPolicy rules across Brain.runTurn, sideQuestion, openWorker, and filterHistoryForCloud", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, dataDir: dir });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+    const policy = new DataRoutingPolicy({ home, workspace });
+
+    let cloudCalls = 0;
+    const cloudBodies: string[] = [];
+    const fetchSpy: typeof fetch = async (_input, init) => {
+      cloudCalls += 1;
+      const body = typeof init?.body === "string" ? init.body : "";
+      cloudBodies.push(body);
+      if (body.includes('"stream":false') && body.includes("claimed")) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.includes('"stream":true')) {
+        return sseJsonResponse({ choices: [{ delta: { content: "[[neutral]] Cloud ok." } }] });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-side-ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-openai-gap7d-1234",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const router = new ModelRouter({
+      dataRoutingPolicy: policy,
+      exclusionPolicy,
+      home,
+      userName: "AliceOwner",
+    });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-openai-gap7d-1234",
+        fetchImpl: fetchSpy,
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const brainEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    // Seed local history with GAP-7D vectors + 1 clean coding turn to test filterHistoryForCloud
+    await writeFile(
+      join(dir, "history.json"),
+      JSON.stringify([
+        { type: "user", text: "Summarize My Bank - Incognito" },
+        { type: "model", response: ["PRIVATE_TAB_SECRET_CANARY"] },
+        { type: "user", text: "Check chase.com balance" },
+        { type: "model", response: ["CHASE_BARE_SECRET_CANARY"] },
+        { type: "user", text: "Open Kee%50assXC" },
+        { type: "model", response: ["KEEPASS_PCT_SECRET_CANARY"] },
+        { type: "user", text: "Open CustomSecretApp at secret-corp.internal/admin" },
+        { type: "model", response: ["CUSTOM_EXCL_SECRET_CANARY"] },
+        { type: "user", text: "Explain TypeScript generics" },
+        { type: "model", response: ["Generics parameterize types cleanly."] },
+      ]),
+      "utf8",
+    );
+
+    const brainErrors: string[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine: brainEngine,
+      historyFile: join(dir, "history.json"),
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      canPromptOffMachineConsent: false,
+      emit: (ev) => {
+        if (ev.type === "error") brainErrors.push(ev.message);
+      },
+    });
+
+    const attackVectors = [
+      "Summarize My Bank - Incognito",
+      "Check chase.com",
+      "Open Kee%50assXC",
+      "Open CustomSecretApp",
+      "Inspect secret-corp.internal/admin",
+    ];
+    for (const vec of attackVectors) {
+      const beforeErrs = brainErrors.length;
+      brain.send(vec, { cloudConsent: true });
+      await brain.whenIdle();
+      expect(brainErrors.length, vec).toBe(beforeErrs + 1);
+    }
+    expect(cloudCalls).toBe(0);
+
+    // Consented benign turn with allowHistoryTransfer: true transfers ONLY the clean coding turn
+    brain.send("Continue helping with TypeScript generics", {
+      cloudConsent: true,
+      allowHistoryTransfer: true,
+    });
+    await brain.whenIdle();
+    const sentPromptBodies = cloudBodies.filter((b) => !b.includes('"stream":false'));
+    expect(sentPromptBodies).toHaveLength(1);
+    expect(sentPromptBodies[0]).toContain("Explain TypeScript generics");
+    expect(sentPromptBodies[0]).not.toContain("PRIVATE_TAB_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("CHASE_BARE_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("KEEPASS_PCT_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("CUSTOM_EXCL_SECRET_CANARY");
+    await brain.dispose();
+
+    // Direct openAi-compatible LocalEngine sideQuestion & openWorker also block all GAP-7D vectors
+    const directCallsBefore = cloudCalls;
+    const remoteEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-gap7d.example.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-remote-gap7d-1234",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      home,
+      userName: "AliceOwner",
+      fetchImpl: fetchSpy,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    for (const vec of attackVectors) {
+      await expect(remoteEngine.sideQuestion("Summarize", vec)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    const worker = await remoteEngine.openWorker("Research assistant instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      for (const vec of attackVectors) {
+        await expect(worker.session.prompt(vec)).rejects.toThrow(DataRoutingPolicyViolationError);
+      }
+      expect(cloudCalls).toBe(directCallsBefore);
+      const safeSide = await remoteEngine.sideQuestion("Summarize", "Clean TypeScript notes");
+      expect(safeSide).toBe("cloud-side-ok");
+    } finally {
+      await worker.close();
+    }
+  });
 });

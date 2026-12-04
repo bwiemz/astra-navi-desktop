@@ -2024,8 +2024,16 @@ export class AstraDaemon {
       this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
     }
 
+    const exclusionPolicy = new ExclusionPolicy({
+      home: this.environment.home,
+      workspace: this.environment.workspace,
+      dataDir: this.dataPath,
+    });
+    memory.setExclusionPolicy(exclusionPolicy);
+
     this.modelRouter = new ModelRouter({
       dataRoutingPolicy: this.dataRoutingPolicy,
+      exclusionPolicy,
       offlineCoordinator: this.offlineCoordinator,
       cascadeConfig: {
         enabled: this.config.value.routing.cascadeEnabled || this.config.value.tier10.modelCascade,
@@ -2035,6 +2043,8 @@ export class AstraDaemon {
         escalateOnClaimFlag: true,
       },
       userAddress: () => this.config.value.character.userAddress,
+      home: this.environment.home,
+      userName: this.environment.userName,
       fetchImpl: this.options.fetchImpl,
     });
 
@@ -2042,12 +2052,6 @@ export class AstraDaemon {
       this.platformAdapter
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
-
-    const exclusionPolicy = new ExclusionPolicy({
-      home: this.environment.home,
-      workspace: this.environment.workspace,
-      dataDir: this.dataPath,
-    });
 
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),

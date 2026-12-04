@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
-import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
+import { DataRoutingPolicy, DataRoutingPolicyViolationError } from "../src/core/dataRoutingPolicy.ts";
 import { LocalEngine } from "../src/core/engine.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
@@ -622,5 +623,149 @@ describe("ModelRouter & multi-provider adapters", () => {
     );
     expect(escalated).toBe("cloud-escalated");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tier-5 GAP-7B & GAP-7C: ModelRouter.dispatch and CascadeAwareSession enforce privacy signals, ExclusionPolicy, and cloud scrubbing", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const ws = join(home, "ws");
+    await mkdir(ws, { recursive: true });
+
+    const cloudBodies: string[] = [];
+    const cloudFetchSpy = vi.fn(async (_url: string, init?: RequestInit) => {
+      cloudBodies.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(
+        JSON.stringify({ content: [{ type: "text", text: "cloud-ok" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-gap7bc-test",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace: ws });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      userName: "AliceOwner",
+      initialBindings: [
+        { taskId: "cloud-t", provider: "anthropic", modelId: "claude-sonnet-4-6", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    // GAP-7B: dispatch() blocks providerOverride and downgrades non-strict cloud route on sensitive messages/systemPrompt
+    const sensitivePayloads = [
+      "Summarize ~/finance/q4.csv",
+      "Read ~/.ssh/id_rsa",
+      "Visit https://chase.com/login",
+      "Check chase.com",
+      "My Bank - Incognito",
+      "Open KeePassXC",
+      "Open Kee%50assXC",
+      "Open CustomSecretApp",
+      "Visit secret-corp.internal/admin",
+      "Read ~/CustomVault/ledger.md",
+    ];
+    for (const payload of sensitivePayloads) {
+      await expect(
+        router.dispatch({
+          taskId: "cloud-t",
+          providerOverride: "anthropic",
+          messages: [{ role: "user", content: payload }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      await expect(
+        router.dispatch({
+          taskId: "cloud-t",
+          providerOverride: "anthropic",
+          systemPrompt: payload,
+          messages: [{ role: "user", content: "hi" }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      const downgraded = await router.dispatch({
+        taskId: "cloud-t",
+        messages: [{ role: "user", content: payload }],
+        dataClassification: "workspace",
+      });
+      expect(downgraded.provider).toBe("local-llama");
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // GAP-7B: benign dispatch succeeds and scrubs secrets/emails/home path
+    const okDispatch = await router.dispatch({
+      taskId: "cloud-t",
+      providerOverride: "anthropic",
+      messages: [
+        {
+          role: "user",
+          content: `Summarize ${home}/notes.txt for alice@example.com without sk-ant-api03-SECRETKEY1234567890`,
+        },
+      ],
+      dataClassification: "workspace",
+    });
+    expect(okDispatch.text).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+    expect(cloudBodies[0]).not.toContain(home);
+    expect(cloudBodies[0]).not.toContain("alice@example.com");
+    expect(cloudBodies[0]).not.toContain("SECRETKEY1234567890");
+
+    // GAP-7C: CascadeAwareSession never escalates to cloud on private titles, password managers, bare banking domains, or custom rules
+    for (const prompt of [
+      "Summarize My Bank - Incognito step by step",
+      "Summarize KeePassXC step by step",
+      "Summarize LastPass step by step",
+      "Summarize Kee%50assXC step by step",
+      "Check chase.com step by step",
+      "Inspect CustomSecretApp step by step",
+      "Inspect secret-corp.internal/admin step by step",
+      "Summarize ~/CustomVault/ledger.md step by step",
+    ]) {
+      const { session } = router.createSessionForTask({
+        taskId: "local-t",
+        systemPrompt: "sys",
+      });
+      const reply = await session.prompt(prompt);
+      expect(reply).toBe("local-draft");
+    }
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+
+    // Positive control: benign multi-step prompt escalates cleanly
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+    });
+    const escalatedReply = await benignSession.prompt(
+      "Analyze TypeScript module boundaries step by step",
+    );
+    expect(escalatedReply).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -2,9 +2,11 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import {
+  collectOffMachinePrivacySignals,
   collectPrivacySignalsFromValue,
   extractDomainCandidates,
   extractMemoryPathRefs,
+  findExclusionPolicyViolation,
   type ExclusionPolicy,
   type PrivacySignalBuckets,
 } from "./exclusionPolicy.ts";
@@ -571,43 +573,42 @@ export class HybridPipeline {
       null;
     const cloudLeavesMachine = !isLocalOnlyLocality(cloudAdapter.locality);
 
+    const expandPercentDecodedStrings = (values?: readonly string[]): string[] => {
+      const out: string[] = [];
+      for (const raw of values ?? []) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        out.push(trimmed);
+        const decoded = safePercentDecode(trimmed).trim();
+        if (decoded && decoded !== trimmed) out.push(decoded);
+      }
+      return out;
+    };
+
     // Screen the task metadata AND req.query for local-only / excluded paths, URLs, apps, titles, and dataKinds.
     const taskBuckets: PrivacySignalBuckets = {
       paths: new Set<string>(req.taskPaths?.map((p) => p.trim()).filter(Boolean) ?? []),
       urls: new Set<string>(req.taskUrls?.map((u) => u.trim()).filter(Boolean) ?? []),
-      apps: new Set<string>(req.taskApps?.map((a) => a.trim()).filter(Boolean) ?? []),
-      titles: new Set<string>(req.taskTitles?.map((t) => t.trim()).filter(Boolean) ?? []),
+      apps: new Set<string>(expandPercentDecodedStrings(req.taskApps)),
+      titles: new Set<string>(expandPercentDecodedStrings(req.taskTitles)),
       dataKinds: new Set<string>(req.taskDataKinds?.map((k) => k.trim()).filter(Boolean) ?? []),
     };
+    if (req.taskTitles && req.taskTitles.length > 0) {
+      collectOffMachinePrivacySignals(req.taskTitles, taskBuckets, activeExclusion);
+    }
     const trimmedQuery = req.query.trim();
     if (trimmedQuery) {
-      collectPrivacySignalsFromValue(trimmedQuery, taskBuckets, {
-        treatStringsAsTitles: true,
-        scanAppsInStrings: true,
-      });
+      collectOffMachinePrivacySignals([trimmedQuery], taskBuckets, activeExclusion);
       const decodedQuery = safePercentDecode(trimmedQuery).trim();
       if (decodedQuery && decodedQuery !== trimmedQuery) {
         collectPrivacySignalsFromValue(decodedQuery, taskBuckets, {
           treatStringsAsTitles: true,
           scanAppsInStrings: true,
+          ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
         });
       }
       for (const u of extractUrlsFromTextFields([trimmedQuery])) {
         taskBuckets.urls.add(u);
-      }
-      if (activeExclusion) {
-        const lowerQuery = trimmedQuery.toLowerCase();
-        const lowerDecoded = decodedQuery.toLowerCase();
-        for (const rule of activeExclusion.listRules()) {
-          for (const appName of rule.apps) {
-            const trimmedApp = appName.trim();
-            if (!trimmedApp) continue;
-            const lowerApp = trimmedApp.toLowerCase();
-            if (lowerQuery.includes(lowerApp) || (lowerDecoded && lowerDecoded.includes(lowerApp))) {
-              taskBuckets.apps.add(trimmedApp);
-            }
-          }
-        }
       }
     }
 
@@ -624,10 +625,7 @@ export class HybridPipeline {
     const taskExcludedByPolicy =
       cloudLeavesMachine &&
       activeExclusion !== null &&
-      ([...taskBuckets.paths].some((p) => activeExclusion.isExcluded({ path: p })) ||
-        [...taskBuckets.urls].some((u) => activeExclusion.isExcluded({ url: u })) ||
-        [...taskBuckets.apps].some((a) => activeExclusion.isExcluded({ app: a })) ||
-        [...taskBuckets.titles].some((t) => activeExclusion.isExcluded({ title: t })) ||
+      (findExclusionPolicyViolation(taskBuckets, activeExclusion) !== null ||
         (trimmedQuery.length > 0 &&
           activeExclusion.isMemoryExcluded({ text: trimmedQuery, sourceExcerpt: trimmedQuery })));
 
@@ -645,33 +643,28 @@ export class HybridPipeline {
           : item.path
             ? [item.path]
             : [];
-      const textUrlSet = new Set<string>(extractUrlsFromTextFields([item.text]));
+      const textUrlSet = new Set<string>(extractUrlsFromTextFields([item.text, ...(item.titles ?? [])]));
       const textExtractedPathsForItem: string[] = [];
       const itemTextApps = new Set<string>();
-      if (item.text.trim()) {
+      const itemTextTitles = new Set<string>();
+      if (item.text.trim() || (item.titles && item.titles.length > 0)) {
         const textBuckets: PrivacySignalBuckets = {
           paths: new Set<string>(),
           urls: textUrlSet,
           apps: itemTextApps,
-          titles: new Set<string>(),
+          titles: itemTextTitles,
           dataKinds: new Set<string>(),
         };
-        collectPrivacySignalsFromValue(item.text, textBuckets, {
-          scanAppsInStrings: true,
-        });
+        collectOffMachinePrivacySignals([item.text, ...(item.titles ?? [])], textBuckets, activeExclusion);
+        const decodedText = safePercentDecode(item.text).trim();
+        if (decodedText && decodedText !== item.text.trim()) {
+          collectPrivacySignalsFromValue(decodedText, textBuckets, {
+            scanAppsInStrings: true,
+            ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
+          });
+        }
         for (const p of textBuckets.paths) {
           textExtractedPathsForItem.push(p);
-        }
-        if (activeExclusion) {
-          const lowerText = item.text.toLowerCase();
-          for (const rule of activeExclusion.listRules()) {
-            for (const appName of rule.apps) {
-              const trimmedApp = appName.trim();
-              if (trimmedApp && lowerText.includes(trimmedApp.toLowerCase())) {
-                itemTextApps.add(trimmedApp);
-              }
-            }
-          }
         }
       }
       const mergedPaths = [
@@ -687,11 +680,13 @@ export class HybridPipeline {
         ...(item.dataKinds ?? []),
       ];
       const evalApps = [
-        ...new Set(
-          [...(item.app ? [item.app] : []), ...(item.apps ?? []), ...itemTextApps]
-            .map((a) => a.trim())
-            .filter(Boolean),
-        ),
+        ...new Set([
+          ...expandPercentDecodedStrings([
+            ...(item.app ? [item.app] : []),
+            ...(item.apps ?? []),
+          ]),
+          ...itemTextApps,
+        ]),
       ];
       const evalUrls = [
         ...new Set(
@@ -701,11 +696,11 @@ export class HybridPipeline {
         ),
       ];
       const evalTitles = [
-        ...new Set(
-          [...(item.titles ?? []), ...(item.text.trim() ? [item.text] : [])]
-            .map((t) => t.trim())
-            .filter(Boolean),
-        ),
+        ...new Set([
+          ...expandPercentDecodedStrings(item.titles),
+          ...(item.text.trim() ? [item.text.trim()] : []),
+          ...itemTextTitles,
+        ]),
       ];
       const itemDecision = await this.policy.evaluateAsync({
         paths: evalPaths,

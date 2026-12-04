@@ -43,12 +43,13 @@ import {
   type InferenceBackendConfig,
 } from "./openaiBackend.ts";
 import {
+  DataRoutingPolicy,
   DataRoutingPolicyViolationError,
-  type DataRoutingPolicy,
 } from "./dataRoutingPolicy.ts";
 import {
-  collectPrivacySignalsFromValue,
-  type ExclusionPolicy,
+  collectOffMachinePrivacySignals,
+  ExclusionPolicy,
+  findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
@@ -726,6 +727,14 @@ export class LocalEngine {
 
   setExclusionPolicy(policy: ExclusionPolicy | undefined): void {
     this.exclusionPolicy = policy;
+  }
+
+  getExclusionPolicy(): ExclusionPolicy | undefined {
+    return this.exclusionPolicy ?? this.modelRouter?.getExclusionPolicy();
+  }
+
+  getDataRoutingPolicy(): DataRoutingPolicy | undefined {
+    return this.dataRoutingPolicy ?? this.modelRouter?.getDataRoutingPolicy();
   }
 
   setModelRouter(router: ModelRouter | undefined): void {
@@ -1662,64 +1671,44 @@ export class LocalEngine {
         groups.push([item]);
       }
     }
-    const policy = this.dataRoutingPolicy ?? this.modelRouter?.getDataRoutingPolicy();
+    const policy =
+      this.dataRoutingPolicy ??
+      this.modelRouter?.getDataRoutingPolicy() ??
+      new DataRoutingPolicy({
+        home: this.options.home,
+        workspace: this.options.home,
+      });
+    const activeExclusion =
+      this.exclusionPolicy ??
+      this.modelRouter?.getExclusionPolicy() ??
+      new ExclusionPolicy({
+        home: this.options.home,
+        workspace: this.options.home,
+      });
     const kept: ChatHistoryItem[] = [];
     for (const group of groups) {
       const buckets = {
         paths: new Set<string>(this.activeTaskContext.paths ?? []),
-        urls: new Set<string>(),
+        urls: new Set<string>(this.activeTaskContext.urls ?? []),
         apps: new Set<string>(this.activeTaskContext.apps ?? []),
-        titles: new Set<string>(),
+        titles: new Set<string>(this.activeTaskContext.titles ?? []),
         dataKinds: new Set<string>([...(this.activeTaskContext.dataKinds ?? []), "history"]),
       };
       for (const item of group) {
         if (item.type === "user") {
-          collectPrivacySignalsFromValue(item.text, buckets, { scanAppsInStrings: true });
+          collectOffMachinePrivacySignals([item.text], buckets, activeExclusion);
         } else if (item.type === "model") {
           for (const part of item.response) {
             if (typeof part === "string") {
-              collectPrivacySignalsFromValue(part, buckets, { scanAppsInStrings: true });
+              collectOffMachinePrivacySignals([part], buckets, activeExclusion);
             } else if (typeof part === "object" && part.type === "functionCall") {
-              collectPrivacySignalsFromValue(part.params, buckets, { scanAppsInStrings: true });
-              collectPrivacySignalsFromValue(part.result, buckets, { scanAppsInStrings: true });
+              collectOffMachinePrivacySignals([part.params, part.result], buckets, activeExclusion);
             }
           }
         }
       }
-      let blocked = false;
-      if (this.exclusionPolicy) {
-        for (const p of buckets.paths) {
-          if (this.exclusionPolicy.isExcluded({ path: p })) {
-            blocked = true;
-            break;
-          }
-        }
-        if (!blocked) {
-          for (const u of buckets.urls) {
-            if (this.exclusionPolicy.isExcluded({ url: u })) {
-              blocked = true;
-              break;
-            }
-          }
-        }
-        if (!blocked) {
-          for (const app of buckets.apps) {
-            if (this.exclusionPolicy.isExcluded({ app })) {
-              blocked = true;
-              break;
-            }
-          }
-        }
-        if (!blocked) {
-          for (const title of buckets.titles) {
-            if (this.exclusionPolicy.isExcluded({ title })) {
-              blocked = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!blocked && policy) {
+      let blocked = findExclusionPolicyViolation(buckets, activeExclusion) !== null;
+      if (!blocked) {
         const decision = await policy.evaluateAsync({
           paths: [...buckets.paths],
           urls: [...buckets.urls],
@@ -1861,10 +1850,39 @@ export class LocalEngine {
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
       const checked = classifyInferenceEndpoint(remote.baseUrl);
+      if (checked.ok && checked.leavesMachine) {
+        const activeExcl = this.exclusionPolicy ?? this.modelRouter?.getExclusionPolicy();
+        if (activeExcl) {
+          const violation = findExclusionPolicyViolation(
+            {
+              paths: new Set(this.activeTaskContext.paths ?? []),
+              urls: new Set(this.activeTaskContext.urls ?? []),
+              apps: new Set(this.activeTaskContext.apps ?? []),
+              titles: new Set(this.activeTaskContext.titles ?? []),
+              dataKinds: new Set(this.activeTaskContext.dataKinds ?? []),
+            },
+            activeExcl,
+          );
+          if (violation) {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: violation.reason,
+                matchedRuleId: "exclusion-policy",
+              },
+              checked.scope,
+              "openai",
+            );
+          }
+        }
+      }
       if (this.dataRoutingPolicy && checked.ok) {
         this.dataRoutingPolicy.assertAllowed({
           paths: this.activeTaskContext.paths,
           apps: this.activeTaskContext.apps,
+          urls: this.activeTaskContext.urls,
+          titles: this.activeTaskContext.titles,
           provenance: this.activeTaskContext.provenance,
           dataKinds: this.activeTaskContext.dataKinds,
           targetProvider: "openai",
@@ -2170,90 +2188,54 @@ export class LocalEngine {
         "openai",
       );
     }
+    const activeExclusion =
+      this.exclusionPolicy ??
+      this.modelRouter?.getExclusionPolicy() ??
+      new ExclusionPolicy({
+        home: this.options.home,
+        workspace: this.options.home,
+      });
     const buckets = {
       paths: new Set<string>(this.activeTaskContext.paths ?? []),
-      urls: new Set<string>(),
+      urls: new Set<string>(this.activeTaskContext.urls ?? []),
       apps: new Set<string>(this.activeTaskContext.apps ?? []),
-      titles: new Set<string>(),
+      titles: new Set<string>(this.activeTaskContext.titles ?? []),
       dataKinds: new Set<string>([
         ...(this.activeTaskContext.dataKinds ?? []),
         ...extraDataKinds,
       ]),
     };
-    for (const val of extraValues) {
-      collectPrivacySignalsFromValue(val, buckets, { scanAppsInStrings: true });
+    collectOffMachinePrivacySignals(extraValues, buckets, activeExclusion);
+    const violation = findExclusionPolicyViolation(buckets, activeExclusion);
+    if (violation) {
+      throw new DataRoutingPolicyViolationError(
+        {
+          allowed: false,
+          mode: "local-only",
+          reason: violation.reason,
+          matchedRuleId: "exclusion-policy",
+        },
+        scope,
+        "openai",
+      );
     }
-    if (this.exclusionPolicy) {
-      for (const p of buckets.paths) {
-        if (this.exclusionPolicy.isExcluded({ path: p })) {
-          throw new DataRoutingPolicyViolationError(
-            {
-              allowed: false,
-              mode: "local-only",
-              reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
-              matchedRuleId: "exclusion-policy",
-            },
-            scope,
-            "openai",
-          );
-        }
-      }
-      for (const u of buckets.urls) {
-        if (this.exclusionPolicy.isExcluded({ url: u })) {
-          throw new DataRoutingPolicyViolationError(
-            {
-              allowed: false,
-              mode: "local-only",
-              reason: `Excluded URL cannot be disclosed to off-machine model: ${u}`,
-              matchedRuleId: "exclusion-policy",
-            },
-            scope,
-            "openai",
-          );
-        }
-      }
-      for (const app of buckets.apps) {
-        if (this.exclusionPolicy.isExcluded({ app })) {
-          throw new DataRoutingPolicyViolationError(
-            {
-              allowed: false,
-              mode: "local-only",
-              reason: `Excluded application cannot be disclosed to off-machine model: ${app}`,
-              matchedRuleId: "exclusion-policy",
-            },
-            scope,
-            "openai",
-          );
-        }
-      }
-      for (const title of buckets.titles) {
-        if (this.exclusionPolicy.isExcluded({ title })) {
-          throw new DataRoutingPolicyViolationError(
-            {
-              allowed: false,
-              mode: "local-only",
-              reason: `Excluded window title cannot be disclosed to off-machine model: ${title}`,
-              matchedRuleId: "exclusion-policy",
-            },
-            scope,
-            "openai",
-          );
-        }
-      }
-    }
-    const policy = this.dataRoutingPolicy ?? this.modelRouter?.getDataRoutingPolicy();
-    if (policy) {
-      await policy.assertAllowedAsync({
-        paths: [...buckets.paths],
-        urls: [...buckets.urls],
-        apps: [...buckets.apps],
-        titles: [...buckets.titles],
-        provenance: this.activeTaskContext.provenance,
-        dataKinds: [...buckets.dataKinds],
-        targetProvider: "openai",
-        targetLocality: scope,
+    const policy =
+      this.dataRoutingPolicy ??
+      this.modelRouter?.getDataRoutingPolicy() ??
+      new DataRoutingPolicy({
+        home: this.options.home,
+        workspace: this.options.home,
       });
-    }
+    await policy.assertAllowedAsync({
+      paths: [...buckets.paths],
+      urls: [...buckets.urls],
+      apps: [...buckets.apps],
+      titles: [...buckets.titles],
+      provenance: this.activeTaskContext.provenance,
+      dataKinds: [...buckets.dataKinds],
+      targetProvider: "openai",
+      targetLocality: scope,
+    });
   }
 
   /**

@@ -2688,4 +2688,125 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       await daemon.stop();
     }
   });
+
+  it("Tier-5 GAP-7A: percent-decodes item.text, useScreen, item.app/apps, taskApps, and taskTitles before app/exclusion screening while allowing benign items", async () => {
+    const dir = await makeTempDir();
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-gap7a-fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-gap7a-test-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud benign answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+
+    const pipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      exclusionPolicy,
+      readLocalScreen: async () => ({ text: "Password vault Kee%50assXC" }),
+      home: dir,
+    });
+
+    const itemKee = await pipeline.run({
+      taskId: "gap7a-item-kee",
+      query: "Summarize notes",
+      items: [{ id: "i1", sourceKind: "document", text: "Stored in Kee%50assXC" }],
+    });
+    expect(itemKee.usedCloud).toBe(false);
+    expect(itemKee.excludedPaths).toEqual(["app:keepass"]);
+
+    const itemCustom = await pipeline.run({
+      taskId: "gap7a-item-custom",
+      query: "Summarize notes",
+      items: [{ id: "i2", sourceKind: "document", text: "Stored in Custom%53ecretApp" }],
+    });
+    expect(itemCustom.usedCloud).toBe(false);
+    expect(itemCustom.excludedPaths).toEqual(["app:CustomSecretApp"]);
+
+    const itemAppField = await pipeline.run({
+      taskId: "gap7a-item-app-field",
+      query: "Summarize notes",
+      items: [{ id: "i3", sourceKind: "document", app: "Kee%50assXC", text: "safe" }],
+    });
+    expect(itemAppField.usedCloud).toBe(false);
+
+    const itemAppsField = await pipeline.run({
+      taskId: "gap7a-item-apps-field",
+      query: "Summarize notes",
+      items: [{ id: "i4", sourceKind: "document", apps: ["Custom%53ecretApp"], text: "safe" }],
+    });
+    expect(itemAppsField.usedCloud).toBe(false);
+
+    const taskAppsPct = await pipeline.run({
+      taskId: "gap7a-task-apps",
+      query: "Summarize notes",
+      taskApps: ["Kee%50assXC"],
+    });
+    expect(taskAppsPct.usedCloud).toBe(false);
+
+    const taskCustomAppsPct = await pipeline.run({
+      taskId: "gap7a-task-custom-apps",
+      query: "Summarize notes",
+      taskApps: ["Custom%53ecretApp"],
+    });
+    expect(taskCustomAppsPct.usedCloud).toBe(false);
+
+    const taskTitlesPct = await pipeline.run({
+      taskId: "gap7a-task-titles",
+      query: "Summarize notes",
+      taskTitles: ["Vault - Kee%50assXC"],
+    });
+    expect(taskTitlesPct.usedCloud).toBe(false);
+
+    const useScreenPct = await pipeline.run({
+      taskId: "gap7a-screen-pct",
+      query: "Summarize notes",
+      useScreen: true,
+    });
+    expect(useScreenPct.usedCloud).toBe(false);
+    expect(useScreenPct.excludedPaths).toEqual(["app:keepass"]);
+    expect(cloudCalls).toBe(0);
+
+    // Benign negative control routes to cloud cleanly
+    const benign = await pipeline.run({
+      taskId: "gap7a-benign",
+      query: "Summarize clean TypeScript modules",
+      taskApps: ["vscode"],
+      taskTitles: ["README.md - Visual Studio Code"],
+      items: [{ id: "ok1", sourceKind: "document", app: "vscode", text: "Clean module summary" }],
+    });
+    expect(benign.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(cloudPayloads[0]).toContain("Clean module summary");
+  });
 });

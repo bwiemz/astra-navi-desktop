@@ -23,12 +23,17 @@ import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction
 import type { ConfigStore } from "./config.ts";
 import { computeCostUsd, disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
 import {
+  DataRoutingPolicy,
   DataRoutingPolicyViolationError,
-  type DataRoutingPolicy,
 } from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
 import type { LocalEngine } from "./engine.ts";
-import { collectPrivacySignalsFromValue, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  collectOffMachinePrivacySignals,
+  collectPrivacySignalsFromValue,
+  ExclusionPolicy,
+  findExclusionPolicyViolation,
+} from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
@@ -529,8 +534,16 @@ export class Brain {
     this.costAudit = deps.costAudit ?? null;
     this.dryRunner = deps.dryRunner ?? null;
     this.dryRunMode = deps.dryRunMode === true;
-    this.exclusionPolicy = deps.exclusionPolicy ?? null;
-    this.dataRoutingPolicy = deps.dataRoutingPolicy ?? null;
+    this.exclusionPolicy =
+      deps.exclusionPolicy ??
+      deps.memory?.getExclusionPolicy?.() ??
+      deps.engine.getExclusionPolicy?.() ??
+      null;
+    this.dataRoutingPolicy =
+      deps.dataRoutingPolicy ??
+      deps.engine.getDataRoutingPolicy?.() ??
+      deps.engine.getModelRouter?.()?.getDataRoutingPolicy() ??
+      null;
     this.offlineCoordinator = deps.offlineCoordinator ?? null;
     this.moodStream = new MoodStream(
       {
@@ -1142,6 +1155,11 @@ export class Brain {
       }
       if (signal.aborted) return;
 
+      const activeExclusion =
+        this.exclusionPolicy ??
+        deps.memory?.getExclusionPolicy?.() ??
+        deps.engine.getExclusionPolicy?.() ??
+        null;
       const turnPaths = new Set<string>();
       const turnUrls = new Set<string>();
       const turnApps = new Set<string>();
@@ -1159,18 +1177,17 @@ export class Brain {
         titles: turnTitles,
         dataKinds: turnDataKinds,
       };
-      collectPrivacySignalsFromValue(effectiveMessageText, privacyBuckets);
+      collectOffMachinePrivacySignals([effectiveMessageText], privacyBuckets, activeExclusion);
       const onScreen = message.event ? "" : (deps.screen?.next() ?? "");
       if (onScreen) {
         turnDataKinds.add("screen");
-        collectPrivacySignalsFromValue(onScreen, privacyBuckets, {
-          treatStringsAsTitles: true,
-          scanAppsInStrings: true,
-        });
+        collectOffMachinePrivacySignals([onScreen], privacyBuckets, activeExclusion);
       }
       deps.engine.setActiveTask?.(turnTaskId, {
         paths: [...turnPaths],
         apps: [...turnApps],
+        urls: [...turnUrls],
+        titles: [...turnTitles],
         provenance: [...turnProvenance],
         dataKinds: [...turnDataKinds],
       });
@@ -1261,115 +1278,59 @@ export class Brain {
             targetProvider,
           );
         }
-        const extraPaths = new Set(turnPaths);
-        const extraUrls = new Set(turnUrls);
-        for (const extraValue of extraValues) {
-          if (extraValue !== undefined) {
-            collectPrivacySignalsFromValue(
-              extraValue,
-              {
-                paths: extraPaths,
-                urls: extraUrls,
-                apps: turnApps,
-                titles: turnTitles,
-                dataKinds: turnDataKinds,
-              },
-              { scanAppsInStrings: true },
-            );
-          }
-        }
-        if (this.exclusionPolicy) {
-          for (const p of extraPaths) {
-            if (this.exclusionPolicy.isExcluded({ path: p })) {
-              throw new DataRoutingPolicyViolationError(
-                {
-                  allowed: false,
-                  mode: "local-only",
-                  reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
-                  matchedRuleId: "exclusion-policy",
-                },
-                targetLocality,
-                targetProvider,
-              );
-            }
-          }
-          for (const u of extraUrls) {
-            if (this.exclusionPolicy.isExcluded({ url: u })) {
-              throw new DataRoutingPolicyViolationError(
-                {
-                  allowed: false,
-                  mode: "local-only",
-                  reason: `Excluded URL cannot be disclosed to off-machine model: ${u}`,
-                  matchedRuleId: "exclusion-policy",
-                },
-                targetLocality,
-                targetProvider,
-              );
-            }
-          }
-          for (const app of turnApps) {
-            if (this.exclusionPolicy.isExcluded({ app })) {
-              throw new DataRoutingPolicyViolationError(
-                {
-                  allowed: false,
-                  mode: "local-only",
-                  reason: `Excluded application cannot be disclosed to off-machine model: ${app}`,
-                  matchedRuleId: "exclusion-policy",
-                },
-                targetLocality,
-                targetProvider,
-              );
-            }
-          }
-          for (const title of turnTitles) {
-            if (this.exclusionPolicy.isExcluded({ title })) {
-              throw new DataRoutingPolicyViolationError(
-                {
-                  allowed: false,
-                  mode: "local-only",
-                  reason: `Excluded window title cannot be disclosed to off-machine model: ${title}`,
-                  matchedRuleId: "exclusion-policy",
-                },
-                targetLocality,
-                targetProvider,
-              );
-            }
-          }
-        }
-        if (this.readOutsideText) turnProvenance.add("outside_tainted");
-        if (this.turnReadLocalOnly || this.sessionReadLocalOnly) {
-          turnDataKinds.add("local-only");
-          turnProvenance.add("outside_tainted");
-        }
-        const policy =
-          this.dataRoutingPolicy ?? deps.engine.getModelRouter?.()?.getDataRoutingPolicy();
-        if (policy) {
-          await policy.assertAllowedAsync({
-            paths: [...extraPaths],
-            apps: [...turnApps],
-            urls: [...extraUrls],
-            titles: [...turnTitles],
-            provenance: [...turnProvenance],
-            dataKinds: [...turnDataKinds],
-            targetProvider,
-            targetLocality,
+        const stepBuckets = {
+          paths: new Set(turnPaths),
+          urls: new Set(turnUrls),
+          apps: new Set(turnApps),
+          titles: new Set(turnTitles),
+          dataKinds: new Set(turnDataKinds),
+        };
+        const stepExclusion =
+          this.exclusionPolicy ??
+          deps.memory?.getExclusionPolicy?.() ??
+          deps.engine.getExclusionPolicy?.() ??
+          new ExclusionPolicy({
+            home: deps.environment.home,
+            workspace: deps.environment.workspace,
           });
-        } else if (
-          turnDataKinds.has("local-only") ||
-          this.turnReadLocalOnly ||
-          this.sessionReadLocalOnly
-        ) {
+        collectOffMachinePrivacySignals(extraValues, stepBuckets, stepExclusion);
+        const violation = findExclusionPolicyViolation(stepBuckets, stepExclusion);
+        if (violation) {
           throw new DataRoutingPolicyViolationError(
             {
               allowed: false,
               mode: "local-only",
-              reason: "Session contains local-only connector data and cannot leave this machine.",
-              matchedRuleId: "locked-local-only-connector",
+              reason: violation.reason,
+              matchedRuleId: "exclusion-policy",
             },
             targetLocality,
             targetProvider,
           );
         }
+        if (this.readOutsideText) turnProvenance.add("outside_tainted");
+        if (this.turnReadLocalOnly || this.sessionReadLocalOnly) {
+          stepBuckets.dataKinds.add("local-only");
+          turnDataKinds.add("local-only");
+          turnProvenance.add("outside_tainted");
+        }
+        const policy =
+          this.dataRoutingPolicy ??
+          deps.engine.getDataRoutingPolicy?.() ??
+          deps.engine.getModelRouter?.()?.getDataRoutingPolicy() ??
+          new DataRoutingPolicy({
+            home: deps.environment.home,
+            workspace: deps.environment.workspace,
+          });
+        await policy.assertAllowedAsync({
+          paths: [...stepBuckets.paths],
+          apps: [...stepBuckets.apps],
+          urls: [...stepBuckets.urls],
+          titles: [...stepBuckets.titles],
+          provenance: [...turnProvenance],
+          dataKinds: [...stepBuckets.dataKinds],
+          targetProvider,
+          targetLocality,
+        });
       };
 
       const turnConsentedTargets = new Set<string>();
@@ -1511,19 +1472,25 @@ export class Brain {
               handler: async (params: unknown) => {
                 for (const k of disclosedKindsForTool(toolName)) turnDataKinds.add(k);
                 collectPrivacySignalsFromValue(params, privacyBuckets, {
-                  scanAppsInStrings: isScreenOrWindowTool,
+                  scanAppsInStrings: true,
+                  scanDomainCandidates: true,
                   treatStringsAsTitles: isScreenOrWindowTool,
+                  ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
                 });
                 deps.engine.setActiveTask?.(turnTaskId, {
                   paths: [...turnPaths],
                   apps: [...turnApps],
+                  urls: [...turnUrls],
+                  titles: [...turnTitles],
                   provenance: [...turnProvenance],
                   dataKinds: [...turnDataKinds],
                 });
                 const result = await origHandler(params as never);
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
-                  scanAppsInStrings: isScreenOrWindowTool,
+                  scanAppsInStrings: true,
+                  scanDomainCandidates: true,
                   treatStringsAsTitles: isScreenOrWindowTool,
+                  ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
                 });
                 if (this.readOutsideText) turnProvenance.add("outside_tainted");
                 if (this.turnReadUnsaved || this.turnReadLocalOnly || this.sessionReadLocalOnly) {
@@ -1535,6 +1502,8 @@ export class Brain {
                 deps.engine.setActiveTask?.(turnTaskId, {
                   paths: [...turnPaths],
                   apps: [...turnApps],
+                  urls: [...turnUrls],
+                  titles: [...turnTitles],
                   provenance: [...turnProvenance],
                   dataKinds: [...turnDataKinds],
                 });
@@ -1595,15 +1564,23 @@ export class Brain {
         const targetLocality = ctx.locality ?? activeLocality?.scope ?? "local-gguf";
         const targetProvider =
           ctx.provider ?? toProviderKind(activeLocality?.provider);
+        const targetLeavesMachine =
+          targetLocality !== "local-gguf" && targetLocality !== "local-loopback";
+        const effectiveSystem =
+          targetLeavesMachine && !activeLocality?.leavesMachine
+            ? this.instructions({
+                provider: targetProvider ?? "openai-compatible",
+                scope: targetLocality,
+                host: ctx.host ?? null,
+                leavesMachine: true,
+                label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
+              })
+            : ctx.systemPrompt;
         await assertOffMachineStepAllowed(
           { provider: targetProvider, locality: targetLocality },
-          [ctx.systemPrompt, ctx.messages],
+          [effectiveSystem, ctx.messages],
         );
-        if (
-          targetLocality !== "local-gguf" &&
-          targetLocality !== "local-loopback" &&
-          !turnDryRun
-        ) {
+        if (targetLeavesMachine && !turnDryRun) {
           const sameAsInitialTarget = Boolean(
             activeLocality?.leavesMachine &&
               toProviderKind(activeLocality.provider) === targetProvider &&
@@ -1618,20 +1595,11 @@ export class Brain {
             });
           }
         }
-        if (targetLocality === "local-gguf" || targetLocality === "local-loopback") {
+        if (!targetLeavesMachine) {
           return {};
         }
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
-        const effectiveSystem = !activeLocality?.leavesMachine
-          ? this.instructions({
-              provider: targetProvider ?? "openai-compatible",
-              scope: targetLocality,
-              host: ctx.host ?? null,
-              leavesMachine: true,
-              label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
-            })
-          : ctx.systemPrompt;
         return {
           systemPrompt: scrub(effectiveSystem),
           scrubText: scrub,

@@ -7,10 +7,14 @@ import { createTools, guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
+import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { ModelRouter } from "../src/core/modelRouter.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 import type { ProviderCompletionRequest, ProviderResponse } from "../src/core/providers/types.ts";
 import { QuarantinedReader, sanitizeExtractedValue } from "../src/core/quarantinedReader.ts";
 import { htmlToText, pageLinks } from "../src/core/web.ts";
@@ -705,5 +709,133 @@ describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
     expect(promptsSeen[0]).not.toContain("<|im_start|>");
     expect(promptsSeen[0]).not.toContain("<tool_call>");
     await brain.dispose();
+  });
+
+  it("Tier-5 GAP-7B: QuarantinedReader backed by ModelRouter blocks off-machine leaks across email/web/notice/mcp/file and falls back locally when non-override", async () => {
+    let cloudCalls = 0;
+    const cloudBodies: string[] = [];
+    const localAdapter = new LocalLlamaAdapter(
+      {
+        createNativeSession: async () => ({
+          getChatHistory: () => [],
+          setChatHistory: () => undefined,
+          prompt: async () =>
+            JSON.stringify({
+              summary: "Local quarantined summary",
+              keyPoints: [],
+              containsSuspiciousInstructions: false,
+            }),
+          decide: async () => ({ claimed: { value: 0 } }),
+          dispose: () => undefined,
+        }),
+        sideQuestion: async () =>
+          JSON.stringify({
+            summary: "Local quarantined summary",
+            keyPoints: [],
+            containsSuspiciousInstructions: false,
+          }),
+        isAvailable: async () => ({ ok: true }),
+        getModelLabel: () => "Local 9B",
+        getContextWindow: () => 16384,
+      },
+      "local-9b",
+    );
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-qr-gap7b",
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        cloudCalls += 1;
+        cloudBodies.push(typeof init?.body === "string" ? init.body : "");
+        return new Response(
+          JSON.stringify({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  summary: "Cloud benign summary",
+                  keyPoints: [],
+                  containsSuspiciousInstructions: false,
+                }),
+              },
+            ],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home: root, workspace: root });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+    const drp = new DataRoutingPolicy({ home: root, workspace: root });
+    const router = new ModelRouter({
+      providers: [localAdapter, cloudAdapter],
+      dataRoutingPolicy: drp,
+      exclusionPolicy,
+      home: root,
+      initialBindings: [
+        {
+          taskId: "default",
+          provider: "anthropic",
+          modelId: "claude-sonnet-4-6",
+          pinnedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const reader = new QuarantinedReader({
+      client: router,
+      dataRoutingPolicy: drp,
+      exclusionPolicy,
+      home: root,
+    });
+
+    const sensitiveInputs = [
+      { source: "email" as const, ref: "msg-1", content: "Attachment ~/finance/q4.csv" },
+      { source: "web" as const, ref: "https://chase.com/login", content: "Sign in page" },
+      { source: "notice" as const, ref: "n-1", content: "Window: My Bank - Incognito" },
+      { source: "mcp" as const, ref: "tool-1", content: "Key at ~/.ssh/id_rsa and KeePassXC" },
+      { source: "file" as const, ref: join(root, "doc.txt"), content: "Open CustomSecretApp at secret-corp.internal/admin" },
+    ];
+
+    // 1. With providerOverride: "anthropic", fails closed with 0 cloud calls
+    for (const item of sensitiveInputs) {
+      const res = await reader.summarizeUntrusted({
+        source: item.source,
+        sourceRef: item.ref,
+        content: item.content,
+      });
+      // Non-override downgrades cleanly to local-llama with 0 cloud calls
+      expect(res.ok, `${item.source}:downgrade`).toBe(true);
+      expect(res.provenance.provider, `${item.source}:downgrade`).toBe("local-llama");
+
+      const strictRes = await reader.extract({
+        source: item.source,
+        sourceRef: item.ref,
+        content: item.content,
+        schema: z.object({
+          summary: z.string(),
+          keyPoints: z.array(z.string()).default([]),
+          containsSuspiciousInstructions: z.boolean().default(false),
+        }),
+        extractionGoal: "Summarize",
+        providerOverride: "anthropic",
+      });
+      expect(strictRes.ok, `${item.source}:strict`).toBe(false);
+    }
+    expect(cloudCalls).toBe(0);
+
+    // 2. Benign payload succeeds on cloud and scrubs home path
+    const benignRes = await reader.summarizeUntrusted({
+      source: "email",
+      sourceRef: "msg-benign",
+      content: `Meeting notes from ${root}/notes.txt about TypeScript modules.`,
+    });
+    expect(benignRes.ok).toBe(true);
+    expect(benignRes.provenance.provider).toBe("anthropic");
+    expect(cloudCalls).toBe(1);
+    expect(cloudBodies[0]).not.toContain(root);
   });
 });
