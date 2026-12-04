@@ -12,7 +12,8 @@ import { createHandsTools } from "../src/core/handsTools.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { NoticeWatch } from "../src/core/notices.ts";
 import { createPlatformAdapter } from "../src/core/platform/adapter.ts";
-import { parsePipeWireStreams } from "../src/core/platform/linux.ts";
+import { LinuxPlatformAdapter, parsePipeWireStreams } from "../src/core/platform/linux.ts";
+import { MacOsPlatformAdapter } from "../src/core/platform/macos.ts";
 import {
   assertSafeDesktopDispatch,
   isTerminalApp,
@@ -37,6 +38,7 @@ import {
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import { ShipEars, type EarsProcess } from "../src/core/shipEars.ts";
 import { Sight } from "../src/core/sight.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 function fakeHost(workspace: string, policyOverrides: Partial<PolicyContext> = {}): ToolHost {
   let steps = 0;
@@ -68,9 +70,39 @@ describe("PlatformAdapter & Windows/Linux backends", () => {
   it("creates linux or win32 adapters via createPlatformAdapter", () => {
     const linux = createPlatformAdapter({ platform: "linux", scriptDir: "/tmp/s" });
     expect(linux.platform).toBe("linux");
+    expect(linux).toBeInstanceOf(LinuxPlatformAdapter);
 
     const win = createPlatformAdapter({ platform: "win32", scriptDir: "/tmp/s" });
     expect(win.platform).toBe("win32");
+    expect(win).toBeInstanceOf(WindowsPlatformAdapter);
+    // The Windows adapter brings its own window, accessibility and capture backends.
+    expect(typeof win.windowManager.layout).toBe("function");
+    expect(typeof win.accessibilityTree.controls).toBe("function");
+    expect(typeof win.screenCapture.captureScreen).toBe("function");
+  });
+
+  it("the daemon drives the desktop through the adapter for the system it runs on", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-daemon-adapter-"));
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    try {
+      await daemon.start();
+      const expected =
+        process.platform === "win32"
+          ? WindowsPlatformAdapter
+          : process.platform === "darwin"
+            ? MacOsPlatformAdapter
+            : LinuxPlatformAdapter;
+      const adapter = daemon.getPlatformAdapter();
+      expect(adapter).toBeInstanceOf(expected);
+      expect(adapter?.platform).toBe(process.platform);
+    } finally {
+      await daemon.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("parses Win32 window layouts, UIA controls, QUNS game state, VRAM, and multi-monitor DPI coordinates", () => {
