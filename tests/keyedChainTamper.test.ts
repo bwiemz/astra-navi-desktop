@@ -1,11 +1,16 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { computeActionEntryHash, GENESIS_HASH } from "../src/core/actionLog.ts";
-import { computeCostAuditHash, type CostAuditEntry } from "../src/core/costAudit.ts";
+import {
+  computeCostAuditHash,
+  CostAuditLog,
+  registerSafetySubsystem,
+  type CostAuditEntry,
+} from "../src/core/costAudit.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -44,12 +49,15 @@ function mockSafeStorage(): ElectronSafeStorageLike {
   };
 }
 
-async function rig(): Promise<{ dataDir: string; boot: () => Promise<AstraDaemon> }> {
+async function rig(): Promise<{
+  dataDir: string;
+  boot: (beforeStart?: (daemon: AstraDaemon) => void) => Promise<AstraDaemon>;
+}> {
   const root = await mkdtemp(join(tmpdir(), "astra-keyed-tamper-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, "data");
   const safeStorage = mockSafeStorage();
-  const boot = async (): Promise<AstraDaemon> => {
+  const boot = async (beforeStart?: (daemon: AstraDaemon) => void): Promise<AstraDaemon> => {
     const daemon = new AstraDaemon({
       dataDirOverride: dataDir,
       workspaceDirOverride: join(root, "workspace"),
@@ -61,6 +69,7 @@ async function rig(): Promise<{ dataDir: string; boot: () => Promise<AstraDaemon
       secretBackend: probeElectronSafeStorage(safeStorage, "linux"),
     });
     cleanups.push(() => daemon.stop());
+    beforeStart?.(daemon);
     await daemon.start();
     return daemon;
   };
@@ -226,5 +235,115 @@ describe.each(MARKER_CASES)("a keyed chain is keyed once, never again$label", ({
       .all()
       .map((row) => row["entry_hash"]);
     expect(after).toEqual(planted);
+  }, 60_000);
+});
+
+/** Every file under `dir` that holds `needle`. */
+function filesHolding(dir: string, needle: string): string[] {
+  const hits: string[] = [];
+  const walk = (at: string): void => {
+    if (!existsSync(at)) return;
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      const full = join(at, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && readFileSync(full).includes(needle)) hits.push(full);
+    }
+  };
+  walk(dir);
+  return hits;
+}
+
+describe("a cost audit handed to the daemon without her store", () => {
+  it.each([
+    { loadedFirst: false, label: "" },
+    { loadedFirst: true, label: ", even one loaded before" },
+  ])(
+    "is given her store and key$label: no plain copy of what she saw, and a chain her audit vouches for",
+    async ({ loadedFirst }) => {
+      const { dataDir, boot } = await rig();
+      const file = join(dataDir, "cost-audit.jsonl");
+      const handedIn = new CostAuditLog({ file });
+      if (loadedFirst) await handedIn.load();
+      const first = await boot((daemon) => {
+        registerSafetySubsystem(daemon, { costAudit: handedIn });
+      });
+      handedIn.record({
+        taskId: "handed-in",
+        kind: "content_seen",
+        sourceKind: "file",
+        seenSummary: "file:CanaryHandedInHeron.txt",
+        disclosedTargets: ["CanaryHandedInPeer"],
+        inputTokens: 1,
+      });
+      await handedIn.flush();
+      // Not written to a plain copy beside her sealed records, but into her.db with a keyed chain.
+      expect(existsSync(file)).toBe(false);
+      expect(handedIn.verifyChain().ok).toBe(true);
+      const row = first
+        .getStore()
+        ?.one<{ entry_hash: string }>(
+          "SELECT entry_hash FROM cost_audit WHERE task_id = 'handed-in'",
+        );
+      expect(row?.entry_hash.startsWith("hm1:")).toBe(true);
+      await first.stop();
+      expect(existsSync(file)).toBe(false);
+      expect(filesHolding(dataDir, "CanaryHandedIn")).toEqual([]);
+
+      // The next start, with another one handed in: the entry is there and the chain checks out.
+      const next = new CostAuditLog({ file });
+      await boot((daemon) => {
+        registerSafetySubsystem(daemon, { costAudit: next });
+      });
+      expect(next.query({ taskId: "handed-in" }).map((entry) => entry.seenSummary)).toEqual([
+        "file:CanaryHandedInHeron.txt",
+      ]);
+      expect(next.verifyChain().ok).toBe(true);
+    },
+    60_000,
+  );
+
+  it("forgets a plain copy it loaded before: its chain starts again from her.db", async () => {
+    const { dataDir, boot } = await rig();
+    // Her log is keyed at the first start, with nothing in it yet.
+    await (await boot()).stop();
+    const file = join(dataDir, "cost-audit.jsonl");
+    const planted = {
+      seq: 7,
+      taskId: "PlantedLoadedCanary",
+      kind: "model_call",
+      entryHash: "f".repeat(64),
+    };
+    await writeFile(file, `${JSON.stringify(planted)}\n`);
+    const handedIn = new CostAuditLog({ file });
+    await handedIn.load();
+    const daemon = await boot((d) => {
+      registerSafetySubsystem(d, { costAudit: handedIn });
+    });
+    const entry = handedIn.record({ taskId: "after-plain", kind: "model_call", inputTokens: 1 });
+    expect(entry.seq).toBe(1);
+    expect(handedIn.verifyChain().ok).toBe(true);
+    expect(handedIn.query({ taskId: "PlantedLoadedCanary" })).toEqual([]);
+    expect(existsSync(file)).toBe(false);
+    expect(
+      daemon.getStore()?.all<{ seq: number }>("SELECT seq FROM cost_audit ORDER BY seq"),
+    ).toEqual([{ seq: 1 }]);
+  }, 60_000);
+
+  it("is refused if it was used before the daemon started, and nothing of it reaches her.db", async () => {
+    const { dataDir, boot } = await rig();
+    const used = new CostAuditLog({ file: join(dataDir, "cost-audit.jsonl") });
+    used.record({ taskId: "used-before", kind: "model_call", inputTokens: 1 });
+    const daemon = await boot((d) => {
+      registerSafetySubsystem(d, { costAudit: used });
+    });
+    const safety = (await daemon.health()).subsystems["safety"];
+    expect(safety?.ok).toBe(false);
+    expect(safety?.detail).toMatch(/recorded without her store/);
+    const store = daemon.getStore();
+    const hasTable = store?.one("SELECT name FROM sqlite_master WHERE name = 'cost_audit'");
+    const rows = hasTable
+      ? (store?.all("SELECT seq FROM cost_audit WHERE task_id = 'used-before'") ?? [])
+      : [];
+    expect(rows).toEqual([]);
   }, 60_000);
 });
