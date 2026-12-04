@@ -284,7 +284,7 @@ describe("redacted support bundle", () => {
           },
           "homelab-ops": {
             destinations: ["192.168.50.14:9100"],
-            settings: { homelabHealthUrls: ["http://192.168.50.14:9100/metrics"] },
+            settings: { homelabHealthUrls: ["http://192.168.50.14:9100/metrics"], mode: "on" },
           },
         },
       },
@@ -292,6 +292,9 @@ describe("redacted support bundle", () => {
     expect(lists.credentials).toEqual(
       expect.arrayContaining(["ha-long-lived-token-abc123", "obs-pw-xyz789"]),
     );
+    // An ordinary setting is not a credential (credentials are scrubbed at any length).
+    expect(lists.credentials).not.toContain("on");
+    expect(lists.credentials).not.toContain("http://192.168.50.10:8123");
     expect(lists.identifiers).toEqual(
       expect.arrayContaining([
         "http://192.168.50.10:8123",

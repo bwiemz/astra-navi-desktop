@@ -310,10 +310,15 @@ export function describePluginNetDestinations(
     const existing = views.find((v) => v.destination === formatDestination(d));
     if (existing) {
       // The user configuring it as well lifts a refusal on the plugin's own declaration.
-      if (origin === "user" && existing.refused) {
-        delete existing.refused;
+      if (origin === "user") {
         existing.origin = "user";
-        destinations.push(d);
+        if (existing.refused) {
+          delete existing.refused;
+          destinations.push({ ...d, origin: "user" });
+        } else {
+          const kept = destinations.find((e) => e.host === d.host && e.port === d.port);
+          if (kept) kept.origin = "user";
+        }
       }
       return;
     }
@@ -321,7 +326,8 @@ export function describePluginNetDestinations(
     if (origin === "plugin" && reserved.has(d.port) && isLoopbackHost(d.host)) {
       view.refused = `${view.destination} is one of Astra's own services; a plugin reaches it only if you configure it for that plugin.`;
     } else {
-      destinations.push(d);
+      // A name that only resolves to loopback is caught by the broker at connect time.
+      destinations.push({ ...d, origin });
     }
     views.push(view);
   };
@@ -852,11 +858,12 @@ export class PluginSandbox {
     const allowWriteWs = perms.has("write_workspace");
     const allowWeb = perms.has("read_web");
     const allowMcp = perms.has("connect_mcp");
+    const reservedPorts = this.reservedLoopbackPorts?.() ?? [];
     const destinationsRes = collectPluginNetDestinations(verifiedManifest, {
       allowMcp,
       allowWeb,
       configured: request.networkDestinations,
-      reservedLoopbackPorts: this.reservedLoopbackPorts?.() ?? [],
+      reservedLoopbackPorts: reservedPorts,
     });
     if (!destinationsRes.ok) {
       return this.blockedResult(destinationsRes.reason);
@@ -913,6 +920,7 @@ export class PluginSandbox {
             socketPath,
             destinations,
             allowPublicWeb: allowWeb,
+            reservedLoopbackPorts: reservedPorts,
             ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
           });
         } catch (err) {

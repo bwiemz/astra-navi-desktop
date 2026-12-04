@@ -321,11 +321,14 @@ export function collectConfigRedactionLists(
               : [],
       ),
     );
-  const looksLikeUrlSetting = (name: string): boolean =>
-    /(url|urls|host|hosts|endpoint)$/i.test(name);
+  // Only secret-named settings are strict credentials (scrubbed at any length); other text
+  // settings (URLs, hosts, modes, paths) go through the identifier rules, which skip very
+  // short values and common words.
+  const looksLikeSecretSetting = (name: string): boolean =>
+    /(token|secret|password|passwd|pass|pin|api[-_]?key|key|auth|credential|bearer)/i.test(name);
 
   const credentials = nonEmpty([
-    ...pluginSettingStrings((name) => !looksLikeUrlSetting(name)),
+    ...pluginSettingStrings(looksLikeSecretSetting),
     config.search?.braveApiKey,
     config.inference?.apiKey,
     config.providers?.openai?.apiKey,
@@ -354,7 +357,7 @@ export function collectConfigRedactionLists(
     ...mcpServers.map((s) => s?.url),
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
     ...pluginConnections.flatMap((c) => c?.destinations ?? []),
-    ...pluginSettingStrings(looksLikeUrlSetting),
+    ...pluginSettingStrings((name) => !looksLikeSecretSetting(name)),
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
     ...mcpRedaction.identifiers,
