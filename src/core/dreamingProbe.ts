@@ -3,7 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { readLinuxGpuVram } from "./cardWatch.ts";
-import { sessionIdleMs } from "./idleCheck.ts";
+import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
 import {
   DEFAULT_DREAM_MIN_IDLE_MINUTES,
   type DreamingWindowState,
@@ -120,7 +120,9 @@ export interface DreamingProbeDeps {
   minIdleMinutes?: number;
   nowMs?: () => number;
   isOnAcPowerFn?: () => Promise<boolean>;
+  /** Desktop idle time alone (no screen lock reading); `desktopIdleFn` wins when both are given. */
   sessionIdleMsFn?: () => Promise<number | null>;
+  desktopIdleFn?: () => Promise<DesktopIdle>;
   readGpuTempFn?: () => Promise<number | null>;
   readGpuVramFn?: () => Promise<{
     freeBytes: number | null;
@@ -150,12 +152,19 @@ export async function probeDreamingWindow(deps: DreamingProbeDeps): Promise<Drea
   const now = (deps.nowMs ?? (() => Date.now()))();
   const minIdle = deps.minIdleMinutes ?? DEFAULT_DREAM_MIN_IDLE_MINUTES;
 
-  const [onAcPower, desktopIdleMs, gpuTempC, adapterVram, linuxVram, engineFreeBytes] =
-    await Promise.all([
+  const readDesktopIdle = async (): Promise<DesktopIdle> => {
+    if (deps.desktopIdleFn) return deps.desktopIdleFn();
+    if (!deps.sessionIdleMsFn) return desktopIdle();
+    const idleMs = await deps.sessionIdleMsFn();
+    return { idleMs, signal: idleMs === null ? "none" : "desktop" };
+  };
+  const [onAcPower, desktop, gpuTempC, adapterVram, linuxVram, engineFreeBytes] = await Promise.all(
+    [
       deps.isOnAcPowerFn ? deps.isOnAcPowerFn() : isOnAcPower(),
-      deps.sessionIdleMsFn ? deps.sessionIdleMsFn() : sessionIdleMs(),
+      readDesktopIdle(),
       deps.readGpuTempFn ? deps.readGpuTempFn() : defaultReadGpuTemp(),
-      deps.platformAdapter?.gameDetector.gpuVramStatus?.().catch(() => null) ?? Promise.resolve(null),
+      deps.platformAdapter?.gameDetector.gpuVramStatus?.().catch(() => null) ??
+        Promise.resolve(null),
       deps.readGpuVramFn
         ? deps.readGpuVramFn()
         : readLinuxGpuVram()
@@ -169,26 +178,36 @@ export async function probeDreamingWindow(deps: DreamingProbeDeps): Promise<Drea
                 : null,
             )
             .catch(() => null),
-      deps.engineFreeVramBytesFn ? deps.engineFreeVramBytesFn().catch(() => null) : Promise.resolve(null),
-    ]);
+      deps.engineFreeVramBytesFn
+        ? deps.engineFreeVramBytesFn().catch(() => null)
+        : Promise.resolve(null),
+    ],
+  );
 
   const vramTotalBytes = adapterVram?.totalBytes ?? linuxVram?.totalBytes ?? null;
   const vramFreeBytes = adapterVram?.freeBytes ?? linuxVram?.freeBytes ?? engineFreeBytes ?? null;
   const gpuBusyPercent = linuxVram?.busyPercent ?? null;
 
+  // Minutes since a chat turn really ended; null when there has been none since start, which
+  // says nothing about whether anyone is at the desktop.
   const turnIdleMinutes =
-    deps.lastTurnEndedAtMs > 0
-      ? Math.max(0, (now - deps.lastTurnEndedAtMs) / 60_000)
-      : minIdle;
+    deps.lastTurnEndedAtMs > 0 ? Math.max(0, (now - deps.lastTurnEndedAtMs) / 60_000) : null;
   const desktopIdleMinutes =
-    desktopIdleMs !== null && Number.isFinite(desktopIdleMs) ? desktopIdleMs / 60_000 : null;
+    desktop.idleMs !== null && Number.isFinite(desktop.idleMs) ? desktop.idleMs / 60_000 : null;
+  // What decides whether the user is away. Unknown means present: a desktop that reports
+  // nothing never counts as idle. Only when it reports nothing at all does the last chat count.
+  const idleSignal: NonNullable<DreamingWindowState["idleSignal"]> =
+    desktopIdleMinutes !== null ? desktop.signal : turnIdleMinutes !== null ? "last-chat" : "none";
+  const awayMinutes = desktopIdleMinutes ?? turnIdleMinutes;
   const idleMinutes =
-    desktopIdleMinutes !== null ? Math.min(desktopIdleMinutes, turnIdleMinutes) : turnIdleMinutes;
+    awayMinutes === null
+      ? 0
+      : desktopIdleMinutes !== null && turnIdleMinutes !== null
+        ? Math.min(desktopIdleMinutes, turnIdleMinutes)
+        : awayMinutes;
 
   const userAway =
-    !deps.conversationActive &&
-    !deps.gameActive &&
-    (desktopIdleMinutes === null ? turnIdleMinutes >= minIdle : desktopIdleMinutes >= minIdle);
+    !deps.conversationActive && !deps.gameActive && awayMinutes !== null && awayMinutes >= minIdle;
 
   const vramYielded = Boolean(deps.yieldToGames && deps.gameActive);
 
@@ -208,5 +227,6 @@ export async function probeDreamingWindow(deps: DreamingProbeDeps): Promise<Drea
     gpuBusyPercent,
     idleMinutes,
     minIdleMinutes: minIdle,
+    idleSignal,
   };
 }

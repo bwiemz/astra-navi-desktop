@@ -55,6 +55,11 @@ export interface DreamingWindowState {
   /** Optional minutes away/idle; checked against `minIdleMinutes` when provided. */
   idleMinutes?: number;
   minIdleMinutes?: number;
+  /**
+   * What `userAway` was judged from: the desktop's idle time, how long the screen has been
+   * locked, the time since the last chat (only when the desktop tells neither), or nothing.
+   */
+  idleSignal?: "desktop" | "screen-lock" | "last-chat" | "none";
   /** Optional power & thermal guards. */
   onAcPower?: boolean;
   gpuTempC?: number | null;
@@ -147,6 +152,23 @@ function sameBelief(a: Memory, b: Memory): boolean {
 }
 
 /** Evaluates whether overnight/idle Dreaming consolidation is permitted right now. */
+/** Why the user counts as present, in words `dreaming.status` can show. */
+function presenceReason(state: DreamingWindowState): string {
+  const present = "Deferred: user is currently present (not away).";
+  if (state.gameActive || state.conversationActive === true) return present;
+  const wait = state.minIdleMinutes ?? 0;
+  switch (state.idleSignal) {
+    case "screen-lock":
+      return `Deferred: this desktop does not report idle time, so dreaming waits until the screen has been locked for ${wait} minutes.`;
+    case "last-chat":
+      return `Deferred: this desktop reports neither idle time nor screen lock, so dreaming waits until ${wait} minutes after your last chat.`;
+    case "none":
+      return "Deferred: can't tell whether you're away: this desktop reports neither idle time nor screen lock, and there has been no chat since start, so you count as present.";
+    default:
+      return present;
+  }
+}
+
 export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDecision {
   if (state.enabled === false) {
     return { allowed: false, reason: "Deferred: idle memory dreaming is disabled." };
@@ -158,7 +180,7 @@ export function canRunMemoryDreaming(state: DreamingWindowState): DreamingGateDe
     };
   }
   if (!state.userAway) {
-    return { allowed: false, reason: "Deferred: user is currently present (not away)." };
+    return { allowed: false, reason: presenceReason(state) };
   }
   if (state.gameActive) {
     return { allowed: false, reason: "Deferred: a game is active." };
