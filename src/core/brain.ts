@@ -942,6 +942,9 @@ export class Brain {
     this.sessionLocalOnlySources.clear();
     this.deps.engine.clearSessionLocalOnly?.();
     this.instructionsDirty = false;
+    // The conversation saved at the last launch is over too: a message sent before the empty
+    // one below is written must not read it back in, with its text and its lock.
+    this.savedConversationLoad ??= Promise.resolve();
     this.deps.engine.setHistory([]);
     // Unloading makes the next message start from a fresh system prompt with current memories.
     // Her test suite starts over hundreds of times and keeps the model in memory instead.

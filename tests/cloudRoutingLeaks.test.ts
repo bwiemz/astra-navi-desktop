@@ -1558,6 +1558,43 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
   });
 
+  it("does not bring the old conversation back for a message sent while a new one is starting", async () => {
+    const first = await sessionThatReadNotifications();
+    await first.daemon.stop();
+
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    // Hold the new conversation while it lets go of the model, before it saves itself empty.
+    const engine = daemon.getEngine() as unknown as { unload: () => Promise<void> };
+    const unload = engine.unload.bind(engine);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.unload = async () => {
+      await held;
+      await unload();
+    };
+    const starting = daemon.getBrain()?.newConversation();
+    try {
+      const reply = (await rpc("chat.send", {
+        taskId: "default",
+        text: "Plan a picnic.",
+        cloudConsent: true,
+      })) as { ok: boolean };
+      expect(reply.ok).toBe(true);
+    } finally {
+      release();
+      await starting;
+    }
+
+    // The message belongs to the new conversation: the old one, which read the notifications,
+    // is not read back in, so neither its text nor its lock comes with it.
+    expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
+    expect(bodiesContaining(cloud, "Who messaged me?")).toEqual([]);
+    expect(JSON.stringify(daemon.getEngine()?.getHistory())).not.toContain("Who messaged me?");
+  });
+
   it("keeps it on this machine after a restart when its only exchange is taken back", async () => {
     const first = await sessionThatReadNotifications();
     await first.daemon.stop();
