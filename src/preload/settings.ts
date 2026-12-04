@@ -180,6 +180,14 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:reveal-recovery-key") as Promise<
       { ok: true; recoveryKey: string } | { ok: false; error: string }
     >,
+  takePendingRecoveryKey: () =>
+    ipcRenderer.invoke("settings:take-pending-recovery-key") as Promise<
+      { ok: true; recoveryKey: string } | { ok: false; error: string }
+    >,
+  acknowledgeRecoveryKey: (input) =>
+    ipcRenderer.invoke("settings:acknowledge-recovery-key", input) as Promise<
+      { ok: true; status: EncryptionRecoveryStatusView } | { ok: false; error: string }
+    >,
   setRecoveryPassphrase: (input) =>
     ipcRenderer.invoke("settings:set-recovery-passphrase", input) as Promise<
       | { ok: true; status: EncryptionRecoveryStatusView }

@@ -296,6 +296,12 @@ export const RecoverEncryptionSchema = z
     "Provide a recovery key or recovery passphrase.",
   );
 
+export const AcknowledgeRecoveryKeySchema = z
+  .object({
+    recoveryKey: z.string().min(1).max(256),
+  })
+  .strict();
+
 export const QuarantineLockedDataSchema = z
   .object({
     confirmText: z.string().max(32),

@@ -30,6 +30,31 @@
       <button id="clear-safe-mode" type="button">Clear Safe Mode &amp; Resume Hooks</button>
     </div>
 
+    <div
+      id="recovery-key-pending-banner"
+      class="banner encryption-recovery-banner"
+      role="alert"
+      hidden
+    >
+      <div class="enc-recovery-head">
+        <strong>Save your recovery key</strong>
+        <p class="why">
+          Your memories are encrypted with a key that only this computer's keyring (or your
+          passphrase) can open. If you reinstall, move to another computer, or lose the keyring,
+          this recovery key is the only way back in. It is shown here once and is never stored in
+          readable form, so write it down or keep it in a password manager.
+        </p>
+      </div>
+      <div class="enc-recovery-actions">
+        <button id="enc-pending-show" type="button">Show Recovery Key</button>
+      </div>
+      <div id="enc-pending-key-box" class="enc-key-box" hidden>
+        <code id="enc-pending-key-value" class="firewall-cmd"></code>
+        <button id="enc-pending-ack" type="button">I Have Saved It</button>
+      </div>
+      <p id="enc-pending-status" class="why" role="status" aria-live="polite"></p>
+    </div>
+
     <div id="encryption-recovery-banner" class="banner encryption-recovery-banner" role="alert" hidden>
       <div class="enc-recovery-head">
         <strong>Encrypted storage is locked</strong>
