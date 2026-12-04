@@ -1392,6 +1392,21 @@ export function registerEcosystemSubsystem(
     clientTokens = new ListenerClientTokens({ encryptedStore });
     return clientTokens;
   };
+  /**
+   * Part of a listener's restart signature. Never throws: an unreadable token file must
+   * not stop the other listeners. Building the listener reads the tokens again inside its
+   * own try, so that listener alone fails, with the reason in its status.
+   */
+  const clientTokenSignature = (
+    ctx: DaemonSubsystemContext,
+    listener: ClientTokenListener,
+  ): string => {
+    try {
+      return listenerClients(ctx)?.signature(listener) ?? "";
+    } catch {
+      return "unreadable";
+    }
+  };
   const requireListenerClients = (): ListenerClientTokens => {
     const clients = ctxRef ? listenerClients(ctxRef) : null;
     if (!clients) throw new Error("Client tokens need the daemon's encrypted store.");
@@ -1435,7 +1450,7 @@ export function registerEcosystemSubsystem(
           mc.bearerToken,
           mc.allowedNamespaces,
           mc.allowedVisibilities,
-          listenerClients(ctx)?.signature("mcpServer") ?? "",
+          clientTokenSignature(ctx, "mcpServer"),
         ]);
         if (!mcpServer || sig !== activeMcpSig) {
           if (mcpServer) {
@@ -1598,7 +1613,7 @@ export function registerEcosystemSubsystem(
           wc.host,
           wc.port,
           wc.authToken,
-          listenerClients(ctx)?.signature("wyoming") ?? "",
+          clientTokenSignature(ctx, "wyoming"),
         ]);
         if (!wyomingBridge || sig !== activeWyomingSig) {
           if (wyomingBridge) {
@@ -1663,7 +1678,7 @@ export function registerEcosystemSubsystem(
           lc.bearerToken,
           lc.allowedNamespaces,
           lc.allowedVisibilities,
-          listenerClients(ctx)?.signature("localApi") ?? "",
+          clientTokenSignature(ctx, "localApi"),
         ]);
         if (!localApiServer || sig !== activeLocalApiSig) {
           if (localApiServer) {
