@@ -49,7 +49,8 @@ interface FakeDesktop {
 /** Replaces the parts of the daemon's platform adapter that would touch the real desktop. */
 async function fakeDesktop(adapter: PlatformAdapter): Promise<FakeDesktop> {
   const state: FakeDesktop = { controls: [], text: [], captures: 0 };
-  // So small that Sight stops before OCR or a vision model (nothing is downloaded or run).
+  // look_at_screen crops the window out of this screen; a crop under 8 px makes
+  // Sight.lookAtWindowWithSom return before OCR or a vision model (nothing is loaded).
   const tinyPng = await sharp({
     create: { width: 4, height: 4, channels: 3, background: { r: 255, g: 255, b: 255 } },
   })
