@@ -88,6 +88,40 @@ interface DaemonRuntimeModuleLike extends Record<string, unknown> {
   AstraDaemon?: new (options: Record<string, unknown>) => AstraDaemonLike;
 }
 
+/**
+ * A turn whose text names something private is kept on the local model by the router. The
+ * e2e daemon has no model, so a stand-in answers for it and records what it was asked:
+ * loading llama.cpp here would use the graphics card and start a model download.
+ */
+function standInForLocalModel(daemon: AstraDaemonLike): string[] {
+  const prompts: string[] = [];
+  const engine = daemon.getEngine() as unknown as {
+    nativeLocalSession: (systemPrompt: string) => Promise<unknown>;
+    isDownloaded: () => Promise<boolean>;
+  } | null;
+  if (!engine) throw new Error("Expected daemon engine.");
+  engine.isDownloaded = () => Promise.resolve(true);
+  engine.nativeLocalSession = (systemPrompt: string) => {
+    let history: unknown[] = [{ type: "system", text: systemPrompt }];
+    return Promise.resolve({
+      getChatHistory: () => [...history],
+      setChatHistory: (items: unknown[]) => {
+        history = [...items];
+      },
+      prompt: (text: string, options?: { onTextChunk?: (delta: string) => void }) => {
+        prompts.push(text);
+        const reply = "[[neutral]] Local reply.";
+        options?.onTextChunk?.(reply);
+        history.push({ type: "user", text }, { type: "model", response: [reply] });
+        return Promise.resolve(reply);
+      },
+      decide: () => Promise.resolve({ claimed: { value: 0 } }),
+      dispose: () => undefined,
+    });
+  };
+  return prompts;
+}
+
 interface EngineModuleLike extends Record<string, unknown> {
   LocalEngine?: new (options: Record<string, unknown>) => {
     sideQuestion(instructions: string, text: string): Promise<string | null>;
@@ -452,6 +486,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
 
     await daemon.start();
     sb.onDispose(() => daemon.stop());
+    const localPrompts = standInForLocalModel(daemon);
 
     const exclusionPolicy = daemon.getMemoryStore()?.getExclusionPolicy();
     exclusionPolicy?.addRule({
@@ -500,13 +535,14 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
         }),
       ).rejects.toThrow(/Data routing policy blocked|Excluded/i);
 
-      await expect(
-        client.call("chat.send", {
-          taskId: "t5-gap8-chat",
-          text: vec,
-          cloudConsent: true,
-        }),
-      ).rejects.toThrow(/Data routing policy blocked|Excluded/i);
+      // Kept on this computer: the local model answers it, nothing is sent.
+      const kept = (await client.call("chat.send", {
+        taskId: "t5-gap8-chat",
+        text: vec,
+        cloudConsent: true,
+      })) as { ok: boolean };
+      expect(kept.ok).toBe(true);
+      expect(localPrompts.some((prompt) => prompt.includes(vec))).toBe(true);
 
       await expect(remoteEngine.sideQuestion("Summarize", vec)).rejects.toThrow(
         /Data routing policy blocked|Excluded/i,
