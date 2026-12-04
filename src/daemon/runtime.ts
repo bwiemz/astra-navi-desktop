@@ -1721,7 +1721,12 @@ export class AstraDaemon {
     };
   }
 
-  async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
+  /**
+   * Runs one dreaming pass if, and only if, the probed machine state allows it. A manual run
+   * (CLI, settings, RPC) gets no way around the gates: the user being present, a game, the
+   * graphics card, battery and heat are read from the machine, never taken from the caller.
+   */
+  async runDreamingNow(): Promise<DreamingReport> {
     if (!this.memoryDreamer) {
       return {
         ran: false,
@@ -1785,7 +1790,6 @@ export class AstraDaemon {
       };
       const windowState: DreamingWindowState = {
         ...authoritativeProbe,
-        ...(overrideWindow ?? {}),
         enabled,
         localOnly: customProbe.localOnly ?? true,
         inferenceLocalityLeavesMachine:
@@ -3681,36 +3685,8 @@ export class AstraDaemon {
         }
         return this.setDreamingEnabled(params["enabled"]);
       },
-      "dreaming.run": async (params) => {
-        const rawWindow = params["window"];
-        let windowOverride: Partial<DreamingWindowState> | undefined;
-        if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
-          const blockedKeys = new Set([
-            "enabled",
-            "localOnly",
-            "inferenceLocalityLeavesMachine",
-            "gameActive",
-            "vramYielded",
-            "vramFreeBytes",
-            "vramTotalBytes",
-            "minFreeVramRatio",
-            "freeVramRatio",
-            "gpuBusyPercent",
-            "gpuBusyPct",
-            "maxGpuBusyPercent",
-            "gpuTempC",
-            "cpuThrottled",
-            "onAcPower",
-            "conversationActive",
-          ]);
-          windowOverride = Object.fromEntries(
-            Object.entries(rawWindow as Record<string, unknown>).filter(
-              ([key]) => !blockedKeys.has(key),
-            ),
-          ) as Partial<DreamingWindowState>;
-        }
-        return this.runDreamingNow(windowOverride);
-      },
+      // Any "window" the caller sends is ignored: the gates are probed, never supplied.
+      "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
       "migration.preview": (params) => {
         const from = params["from"];
