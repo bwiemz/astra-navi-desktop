@@ -2341,7 +2341,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       expect(serialized).toContain("Seeded JSON-LD export verification episode");
     });
 
-    it("F2.6-T1-04: Lossless exportMemoryBundle() -> importMemoryBundle() round-trip across fresh sandboxes", async () => {
+    it("F2.6-T1-04: exportMemoryBundle() -> importMemoryBundle() round-trip across fresh sandboxes keeps text, reason and lineage, marked imported and unpinned", async () => {
       const sb1 = await makeSandbox("f26-t1-04-src");
       const sb2 = await makeSandbox("f26-t1-04-dst");
       const mod = await probeContractTarget<MemoryExportModuleLike>(CONTRACT_TARGETS.memoryExport);
@@ -2420,8 +2420,11 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
         .all()
         .find((m) => m.id === hwFact.memory.id || m.text === hwFact.memory.text);
       expect(importedHw).toBeDefined();
-      expect(importedHw?.provenanceClass).toBe("owner_direct");
-      expect(importedHw?.pinned).toBe(true);
+      expect(importedHw?.id).toBe(hwFact.memory.id);
+      expect(importedHw?.reason).toBe("Hardware inventory");
+      // A file is not the owner's word: what it brings is marked imported and arrives unpinned.
+      expect(importedHw?.provenanceClass).toBe("imported");
+      expect(importedHw?.pinned).not.toBe(true);
 
       const lineage = mem2.beliefLineage("owner", "shell");
       expect(lineage).toHaveLength(2);

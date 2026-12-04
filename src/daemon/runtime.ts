@@ -95,6 +95,7 @@ import {
   OfflineCoordinator,
   type DeferredOutboxJob,
   type NetworkInterfacesProvider,
+  type OfflineState,
 } from "../core/offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
@@ -214,7 +215,7 @@ import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
-import { VaultRagIndex } from "../core/vaultRag.ts";
+import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
@@ -487,6 +488,9 @@ export class AstraDaemon {
   private modelRouter: ModelRouter | null = null;
   private hybridPipeline: HybridPipeline | null = null;
   private vaultRagIndex: VaultRagIndex | null = null;
+  /** The approved folders `vaultRagIndex` was built for, and its read of them in progress. */
+  private vaultRagRootsKey = "";
+  private vaultRagIndexing: Promise<VaultReindexStats | null> | null = null;
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
   private syncPairing: SyncPairing | null = null;
@@ -540,6 +544,10 @@ export class AstraDaemon {
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
+  /** The offline mode last seen, so going offline is acted on once per change. */
+  private offlineMode: OfflineState["mode"] = "normal";
+  /** What going offline set off (remote MCP servers put in the outbox), in order. */
+  private offlineDeferral: Promise<void> = Promise.resolve();
   private dreamingRunning = false;
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
@@ -835,7 +843,11 @@ export class AstraDaemon {
     return {
       initialized: Boolean(this.syncEngine && this.syncBridge),
       nodeId: this.syncEngine?.nodeId ?? null,
-      pairedPeers: this.config.value.wave2.lanPeers.length,
+      // Devices this one has really paired with, not every peer listed in the Workbench:
+      // listing a peer is not pairing it, and with no sync identity nothing is paired.
+      pairedPeers: this.config.value.wave2.lanPeers.filter(
+        (peer) => this.syncEngine?.isPeerTrusted(peer.id) === true,
+      ).length,
       recordCount: this.syncEngine?.allRecords(false).length ?? 0,
       listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
       listenerRunning: ls?.running ?? false,
@@ -1713,10 +1725,17 @@ export class AstraDaemon {
     const roots = this.config.value.wave2.vaultRoots;
     if (!roots.length || !this.environment) {
       this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+      this.vaultRagIndexing = null;
       this.hybridPipeline?.setVaultRag(undefined, []);
       this.recall?.setVaultRag(null);
       return undefined;
     }
+    // Every config change comes through here: an index for the same folders is kept, not
+    // rebuilt and read again from disk.
+    const rootsKey = JSON.stringify(roots);
+    if (this.vaultRagIndex && rootsKey === this.vaultRagRootsKey) return this.vaultRagIndex;
+    this.vaultRagRootsKey = rootsKey;
     this.vaultRagIndex = new VaultRagIndex({
       approvedRoots: roots,
       policyContext: {
@@ -1729,7 +1748,28 @@ export class AstraDaemon {
     });
     this.hybridPipeline?.setVaultRag(this.vaultRagIndex, roots);
     this.recall?.setVaultRag(this.vaultRagIndex);
-    return this.vaultRagIndex;
+    // A new index holds nothing until it has read the folders: read them now, in the
+    // background, or searching the approved folders would find nothing.
+    const index = this.vaultRagIndex;
+    this.vaultRagIndexing = index.reindex().catch((error: unknown) => {
+      this.uiBridge.onError?.("vault", error);
+      return null;
+    });
+    return index;
+  }
+
+  /**
+   * Reads the approved Vault folders again (the Workbench's Reindex), so files added or
+   * changed since are searched. Null when no folder is approved.
+   */
+  async reindexVault(): Promise<VaultReindexStats | null> {
+    const index = this.syncVaultRagFromConfig();
+    if (!index) return null;
+    await this.vaultRagIndexing;
+    if (index !== this.vaultRagIndex) return this.reindexVault();
+    const run = index.reindex();
+    this.vaultRagIndexing = run.catch(() => null);
+    return run;
   }
 
   private async syncWithPairedPeers(): Promise<{
@@ -1825,16 +1865,62 @@ export class AstraDaemon {
     }
   }
 
+  /**
+   * `astra offline on|off`: saved in config. What going offline puts in the outbox (remote MCP
+   * servers) is there before this returns.
+   */
+  async setForcedOffline(forced: boolean): Promise<OfflineState | null> {
+    this.offlineCoordinator?.setForcedOffline(forced);
+    await this.config.update({ offline: { ...this.config.value.offline, forced } });
+    await this.offlineDeferral;
+    return this.offlineCoordinator?.getState() ?? null;
+  }
+
+  /** Acts on going offline (once per change): remote MCP servers go into the outbox. */
+  private noteOfflineState(state: OfflineState): void {
+    const was = this.offlineMode;
+    this.offlineMode = state.mode;
+    if (state.mode !== "offline_reduced" || was === "offline_reduced") return;
+    this.offlineDeferral = this.offlineDeferral
+      .then(() => this.deferRemoteMcpWhileOffline())
+      .catch((error: unknown) => {
+        this.uiBridge.onError?.("offline", error);
+      });
+  }
+
+  /**
+   * Offline, remote (HTTP) MCP servers are disconnected (or, at start, never connected) and
+   * their reconnection waits in the sealed outbox until `offline replay`, or a connectivity
+   * check that finds the network, runs it. Local (stdio) servers are left as they are.
+   */
+  private async deferRemoteMcpWhileOffline(): Promise<void> {
+    const coordinator = this.offlineCoordinator;
+    if (!coordinator?.isOffline()) return;
+    const remote = this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && coordinator.shouldSkipRemoteMcp(s.transport),
+    );
+    if (remote.length === 0) return;
+    for (const server of remote) {
+      if (this.mcpHub?.getClient(server.id)) await this.mcpHub.unregisterServer(server.id);
+    }
+    await coordinator.enqueueDeferredJob({
+      kind: "remote_mcp",
+      payload: { servers: remote.map((s) => s.id) },
+      idempotencyKey: "remote_mcp:reconnect",
+    });
+  }
+
   private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean | "skip"> {
     if (job.kind === "remote_mcp") {
-      const activeMcpServers = this.config.value.mcp.servers.filter(
-        (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
-      );
-      if (this.mcpHub && activeMcpServers.length > 0) {
-        await this.mcpHub.syncServers(activeMcpServers);
-        return true;
-      }
-      return "skip";
+      const enabled = this.config.value.mcp.servers.filter((s) => s.enabled !== false);
+      const remote = enabled.filter((s) => s.transport !== "stdio");
+      // Removed or switched off meanwhile: nothing is left to reconnect.
+      if (remote.length === 0) return true;
+      if (!this.mcpHub) return "skip";
+      // The whole list, as at start: syncServers closes any server it is not given.
+      const { errors } = await this.mcpHub.syncServers(enabled);
+      // Kept (and counted as failed) until every remote server is back.
+      return remote.every((s) => errors[s.id] === undefined);
     }
     if (job.kind === "cloud_sync") {
       if (this.config.value.wave2.lanPeers.length === 0) {
@@ -2327,12 +2413,18 @@ export class AstraDaemon {
         : true,
       probeConnectivity: () => this.probeConnectivityNow(),
       onReplayJob: (job) => this.handleOfflineReplayJob(job),
-      onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
+      onStateChange: (state) => {
+        this.ipcServer?.broadcastEvent("offline:state", state);
+        this.noteOfflineState(state);
+      },
     });
     await this.offlineCoordinator.load();
     if (this.config.value.offline.autoDetect) {
       this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
     }
+    // Started offline: remote MCP servers are not connected below, and wait in the outbox.
+    this.noteOfflineState(this.offlineCoordinator.getState());
+    await this.offlineDeferral;
 
     const exclusionPolicy = new ExclusionPolicy({
       home: this.environment.home,
@@ -2826,9 +2918,10 @@ export class AstraDaemon {
     });
 
     const initialVaultRag = this.syncVaultRagFromConfig();
+    // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
+    // none there is no pin, and nothing to sync with it.
     const shouldAutoInitSync =
       this.config.value.listeners.sync.enabled ||
-      this.config.value.wave2.lanPeers.length > 0 ||
       existsSync(join(this.dataPath, "sync-identity.enc")) ||
       existsSync(join(this.dataPath, "sync-identity.json"));
     if (shouldAutoInitSync) {
@@ -2868,7 +2961,8 @@ export class AstraDaemon {
         exclusionPolicy,
         encryptedStore: this.encryptedStore ?? undefined,
         ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
-        ...(initialVaultRag ? { vaultRag: initialVaultRag } : {}),
+        // No fixed Vault index: memory.search then uses Recall's, which follows the approved
+        // folders as they change. A fixed one kept searching folders revoked since boot.
         syncBridge: () => this.ensureSyncSubsystem().bridge,
       });
     }
@@ -2935,11 +3029,13 @@ export class AstraDaemon {
       }
     }
 
+    // Started before the background services: the idle dreaming and connectivity timers
+    // start only on a started daemon, so with this after them, ones the user turned on in an
+    // earlier session never ran after a restart.
+    this.started = true;
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
-
-    this.started = true;
   }
 
   private scheduleBackgroundServices(): void {
@@ -3852,14 +3948,7 @@ export class AstraDaemon {
         return { rules: this.dataRoutingPolicy.getRules() };
       },
       "offline.getState": () => this.offlineCoordinator?.getState() ?? null,
-      "offline.setForced": async (params) => {
-        const forced = params["forced"] === true;
-        const state = this.offlineCoordinator?.setForcedOffline(forced) ?? null;
-        await this.config.update({
-          offline: { ...this.config.value.offline, forced },
-        });
-        return state;
-      },
+      "offline.setForced": (params) => this.setForcedOffline(params["forced"] === true),
       "offline.check": async () => {
         if (!this.offlineCoordinator) return null;
         return this.offlineCoordinator.checkConnectivity({ forceProbe: true });
@@ -4234,6 +4323,8 @@ export class AstraDaemon {
     this.syncEngine = null;
     this.syncPairing = null;
     this.vaultRagIndex = null;
+    this.vaultRagRootsKey = "";
+    this.vaultRagIndexing = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();

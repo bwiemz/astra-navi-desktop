@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
@@ -128,6 +129,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [keep <id> | both <id> | edit <id> <text>] [--json]",
+      "  astra memory export [--format jsonld|yaml|markdown] [--out <file>] | import <file> [--json]",
       "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
@@ -661,12 +663,7 @@ export async function runCli(
           deps,
           standalone,
           (c) => c.call("offline.setForced", { forced }),
-          async (d) => {
-            const state = d.getOfflineCoordinator()?.setForcedOffline(forced) ?? null;
-            const cfg = d.getConfigStore();
-            await cfg.update({ offline: { ...cfg.value.offline, forced } });
-            return state;
-          },
+          (d) => d.setForcedOffline(forced),
         );
         out.write(
           asJson
@@ -1188,6 +1185,76 @@ export async function runCli(
         );
         return result;
       };
+
+      if (sub === "export") {
+        const formatFlag = flags["format"] === undefined ? "jsonld" : flags["format"];
+        if (formatFlag !== "jsonld" && formatFlag !== "yaml" && formatFlag !== "markdown") {
+          throw new Error(
+            "Usage: astra memory export [--format jsonld|yaml|markdown] [--out <file>]",
+          );
+        }
+        const bundle = (await callMemoryRpc("memory.export", { format: formatFlag })) as Record<
+          string,
+          unknown
+        >;
+        const body =
+          formatFlag === "yaml"
+            ? String(bundle["yaml"] ?? "")
+            : formatFlag === "markdown"
+              ? String(bundle["markdown"] ?? "")
+              : `${JSON.stringify(bundle, null, 2)}\n`;
+        const outFlag = flags["out"];
+        if (typeof outFlag === "string" && outFlag.trim()) {
+          // Your notes in the clear: readable by you only, and never written over another file.
+          const target = resolve(outFlag);
+          await writeFile(target, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+          const count = Array.isArray(bundle["memories"])
+            ? bundle["memories"].length
+            : Number(bundle["memoryCount"] ?? 0);
+          out.write(
+            asJson
+              ? `${JSON.stringify({ ok: true, path: target, format: formatFlag, memories: count }, null, 2)}\n`
+              : `Exported ${count} notes to ${target}\n`,
+          );
+        } else {
+          out.write(body);
+        }
+        return 0;
+      }
+
+      if (sub === "import") {
+        const fileArg = positional[2]?.trim() ?? "";
+        if (!fileArg) throw new Error("Usage: astra memory import <file>");
+        const result = (await callMemoryRpc("memory.import", { path: resolve(fileArg) })) as {
+          format: string;
+          importedMemories: number;
+          importedEdges: number;
+          importedEpisodes: number;
+          skippedMemories: number;
+          skippedEdges: number;
+          skippedEpisodes: number;
+          ownerRulesNotImported: number;
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const lines = [
+            `Imported ${result.importedMemories} notes, ${result.importedEdges} links and ${result.importedEpisodes} episodes (${result.format}), marked as imported and unpinned.`,
+          ];
+          if (result.skippedMemories + result.skippedEdges + result.skippedEpisodes > 0) {
+            lines.push(
+              `Left as they are here: ${result.skippedMemories} notes, ${result.skippedEdges} links and ${result.skippedEpisodes} episodes (already here, excluded, or on the same subject as a note you pinned or wrote).`,
+            );
+          }
+          if (result.ownerRulesNotImported > 0) {
+            lines.push(
+              `${result.ownerRulesNotImported} owner rules in the file were not imported; add the ones you want again yourself.`,
+            );
+          }
+          out.write(`${lines.join("\n")}\n`);
+        }
+        return 0;
+      }
 
       if (sub === "review") {
         const action = positional[2];

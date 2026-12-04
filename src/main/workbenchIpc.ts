@@ -14,6 +14,7 @@ import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
+import type { VaultReindexStats } from "../core/vaultRag.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
@@ -34,6 +35,8 @@ export interface WorkbenchDeps {
   pluginsDir?: string;
   onPluginsChanged?: () => Promise<void> | void;
   onVaultChanged?: () => Promise<void> | void;
+  /** Reads the approved Vault folders again into the daemon's index (Reindex). */
+  reindexVault?: () => Promise<VaultReindexStats | null>;
   encryptedStore?(): EncryptedStore | null;
   exclusionPolicy?(): ExclusionPolicy | null;
   syncEngine?(): PeerStateSyncEngine | null;
@@ -108,6 +111,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     ensureSync: deps.ensureSync,
     onPluginsChanged: deps.onPluginsChanged,
     onVaultChanged: deps.onVaultChanged,
+    reindexVault: deps.reindexVault,
     isAuthorizedSender: fromWorkbenchWindow,
   });
 
