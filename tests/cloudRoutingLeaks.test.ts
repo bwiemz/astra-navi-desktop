@@ -20,6 +20,7 @@ import {
   openAiChatReply,
   startRecordingCloud,
   type CloudResponder,
+  type RecordedCloudRequest,
   type RecordingCloud,
 } from "./helpers/recordingCloud.ts";
 
@@ -641,8 +642,11 @@ describe("cloud routing leaks: a session that read local-only data stays on this
 
 describe("cloud routing leaks: consent covers the model it was given for, not an escalation", () => {
   /** Bound to OpenAI, with Anthropic enabled as the model a cascade escalates to. */
-  async function escalatingToAnthropic(): Promise<CloudDaemon> {
+  async function escalatingToAnthropic(
+    options: { supportsPermissionPrompts?: boolean } = {},
+  ): Promise<CloudDaemon> {
     const started = await startCloudDaemon({
+      ...options,
       responder: (req) =>
         /\/messages$/.test(req.path)
           ? jsonReply({
@@ -718,6 +722,47 @@ describe("cloud routing leaks: consent covers the model it was given for, not an
     const calls = auditEntries(daemon, "model_call").sort((a, b) => a.seq - b.seq);
     expect(calls.map((entry) => entry.provider)).toEqual(["openai", "anthropic"]);
     expect(calls[1]?.seenSummary).toContain(`consent ${anthropicTarget} (this session)`);
+  });
+
+  it("keeps Allow for session to the model it was given for: another model is asked about", async () => {
+    const { daemon, cloud, rpc } = await escalatingToAnthropic({ supportsPermissionPrompts: true });
+    // The user answers the desktop's question: "Allow for session" for OpenAI, no to anything else.
+    const asked: string[] = [];
+    const answerQuestions = (event: string, params: unknown): void => {
+      const ev = params as { type?: string; request?: { id: string; detail: string } };
+      if (event !== "brain:event" || ev.type !== "permission" || !ev.request) return;
+      const { id, detail } = ev.request;
+      asked.push(detail);
+      const decision = /openai/i.test(detail) ? "allow-session" : "deny";
+      queueMicrotask(() => void rpc("permission.answer", { id, decision }));
+    };
+    const plan = "Plan the gym trip and then the shopping, step by step.";
+
+    await daemon.sendChat({ taskId: "default", text: plan }, answerQuestions);
+    // Asked about OpenAI, allowed for the session; the escalation to Anthropic asked again.
+    expect(asked.map((detail) => /openai/i.test(detail))).toEqual([true, false]);
+    expect(asked[1]).toMatch(/anthropic/i);
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+    expect(anthropicRequests(cloud)).toEqual([]);
+
+    // A later turn goes to OpenAI without asking; Anthropic is still asked about, and refused.
+    await daemon.sendChat({ taskId: "default", text: `Again: ${plan}` }, answerQuestions);
+    expect(asked.filter((detail) => /openai/i.test(detail))).toHaveLength(1);
+    expect(bodiesContaining(cloud, "Again: Plan").length).toBeGreaterThan(0);
+    expect(anthropicRequests(cloud)).toEqual([]);
+
+    // Bound to Anthropic now: OpenAI's allowance does not carry the turn there.
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+    await expect(
+      daemon.sendChat({ taskId: "default", text: "Hello, Anthropic." }, answerQuestions),
+    ).rejects.toThrow(/denied for anthropic/i);
+    expect(asked.at(-1)).toMatch(/anthropic/i);
+    expect(anthropicRequests(cloud)).toEqual([]);
+    expect(bodiesContaining(cloud, "Hello, Anthropic.")).toEqual([]);
   });
 });
 
@@ -862,6 +907,117 @@ describe("cloud routing leaks: a provider key only goes to the address it was co
         .filter((r) => JSON.stringify(r.headers).includes(OPENAI_KEY))
         .every((r) => r.host === "api.openai.com"),
     ).toBe(true);
+  });
+
+  it("sends each provider's own key to its own address only, and nothing from inference.*", async () => {
+    const keys = {
+      openai: "sk-own-openai-block-0123456789",
+      anthropic: "sk-ant-own-anthropic-block-0123456789",
+      gemini: "gm-own-gemini-block-0123456789",
+      inference: "sk-inference-block-only-0123456789",
+    };
+    const hosts = {
+      openai: "openai.isolation.example",
+      anthropic: "anthropic.isolation.example",
+      gemini: "gemini.isolation.example",
+      inference: "inference.isolation.example",
+    };
+    const { daemon, cloud, rpc } = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      responder: (req) => {
+        if (/\/messages$/.test(req.path)) {
+          return jsonReply({
+            content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+            usage: { input_tokens: 9, output_tokens: 3 },
+          });
+        }
+        if (/:(?:generateContent|streamGenerateContent)$/.test(req.path)) {
+          return jsonReply({
+            candidates: [{ content: { parts: [{ text: "[[neutral]] Gemini reply." }] } }],
+            usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 3 },
+          });
+        }
+        return null;
+      },
+    });
+    const store = daemon.getConfigStore();
+    await store.update({
+      // A remote OpenAI-compatible server set in Settings -> Mind: its key and address must
+      // not be what any provider falls back to.
+      inference: {
+        ...store.value.inference,
+        provider: "openai-compatible",
+        baseUrl: `https://${hosts.inference}/v1`,
+        model: "inference-model",
+        apiKey: keys.inference,
+      },
+      providers: {
+        ...store.value.providers,
+        openai: {
+          enabled: true,
+          baseUrl: `https://${hosts.openai}/v1`,
+          model: "gpt-4.1",
+          apiKey: keys.openai,
+        },
+        anthropic: {
+          enabled: true,
+          baseUrl: `https://${hosts.anthropic}`,
+          model: "claude-sonnet-4-5",
+          apiKey: keys.anthropic,
+        },
+        gemini: {
+          enabled: true,
+          baseUrl: `https://${hosts.gemini}`,
+          model: "gemini-2.5-pro",
+          apiKey: keys.gemini,
+        },
+      },
+    });
+    daemon.syncRoutingAndOfflineFromConfig();
+    const bound = [
+      ["openai", "gpt-4.1"],
+      ["anthropic", "claude-sonnet-4-5"],
+      ["gemini", "gemini-2.5-pro"],
+    ] as const;
+    for (const [provider, modelId] of bound) {
+      await rpc("model.bindTask", { taskId: `on-${provider}`, provider, modelId });
+      await daemon.sendChat({
+        taskId: `on-${provider}`,
+        text: `A turn for ${provider}.`,
+        cloudConsent: true,
+      });
+    }
+
+    const sent = cloud.modelRequests();
+    for (const [provider] of bound) {
+      const own = sent.filter((r) => r.body.includes(`A turn for ${provider}.`));
+      expect(own.length, provider).toBeGreaterThan(0);
+      expect(
+        own.every((r) => r.host === hosts[provider]),
+        provider,
+      ).toBe(true);
+    }
+    expect(sent.find((r) => r.host === hosts.openai)?.headers.authorization).toBe(
+      `Bearer ${keys.openai}`,
+    );
+    expect(sent.find((r) => r.host === hosts.anthropic)?.headers["x-api-key"]).toBe(keys.anthropic);
+    expect(sent.find((r) => r.host === hosts.gemini)?.headers["x-goog-api-key"]).toBe(keys.gemini);
+    expect(sent.find((r) => r.host === hosts.openai)?.body).toContain('"model":"gpt-4.1"');
+    expect(sent.find((r) => r.host === hosts.gemini)?.path).toContain("gemini-2.5-pro");
+    // Every key goes to its own provider's address and nowhere else; the inference.* key
+    // and address are used by none of them.
+    const everything = (r: RecordedCloudRequest): string =>
+      `${r.originalUrl} ${JSON.stringify(r.headers)} ${r.body}`;
+    for (const provider of ["openai", "anthropic", "gemini"] as const) {
+      const carrying = cloud.requests().filter((r) => everything(r).includes(keys[provider]));
+      expect(carrying.length, provider).toBeGreaterThan(0);
+      expect(
+        carrying.every((r) => r.host === hosts[provider]),
+        provider,
+      ).toBe(true);
+    }
+    expect(cloud.requests().filter((r) => everything(r).includes(keys.inference))).toEqual([]);
+    expect(cloud.requests().filter((r) => r.host === hosts.inference)).toEqual([]);
   });
 
   it("does not attach the key when the router dispatches to a redirected base URL", async () => {
