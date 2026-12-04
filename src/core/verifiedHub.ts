@@ -75,8 +75,8 @@ class VerifiedHubCache {
   private readonly failures: Failure[] = [];
   private seq = 0;
   fetchImpl: typeof fetch = fetch;
-  /** False while model downloads are switched off (`env.allowRemoteModels` was false). */
-  downloadsAllowed = true;
+  /** Off while model downloads are switched off (`env.allowRemoteModels` set to false). */
+  downloadSwitch: DownloadSwitch = { allowed: true };
   private readonly env: TransformersEnvLike;
 
   constructor(env: TransformersEnvLike) {
@@ -203,7 +203,7 @@ class VerifiedHubCache {
     path: string,
     digest: PinnedDigest,
   ): Promise<void> {
-    if (!this.downloadsAllowed) {
+    if (!this.downloadSwitch.allowed) {
       throw new Error(
         `${repo}/${file} has not been downloaded, and model downloads are switched off.`,
       );
@@ -249,12 +249,35 @@ function pinnedDigestOf(pin: HubPinnedFile): PinnedDigest {
 
 const caches = new WeakMap<object, VerifiedHubCache>();
 
-/** Loads running against one `env`, and whether downloads were allowed before the first began. */
-interface EnvLoads {
-  active: number;
-  downloadsAllowed: boolean;
+/** What `env.allowRemoteModels` was last set to, once the verified cache has taken it over. */
+interface DownloadSwitch {
+  allowed: boolean;
 }
-const loadsByEnv = new WeakMap<object, EnvLoads>();
+const downloadSwitches = new WeakMap<object, DownloadSwitch>();
+
+/**
+ * From the first load on, `env.allowRemoteModels` reads false to transformers.js for good.
+ * It checks the switch when the verified cache has no file for it, and fetches the file from
+ * `main` itself, unchecked, if it reads true. A request of a load that has already failed (one
+ * of several files asked for together) can reach that check after the load has ended, so the
+ * switch cannot be put back between loads. What it is set to is kept here instead, and
+ * decides only whether the verified cache may download a pinned file.
+ */
+function takeDownloadSwitch(env: TransformersEnvLike): DownloadSwitch {
+  const taken = downloadSwitches.get(env);
+  if (taken) return taken;
+  const downloadSwitch: DownloadSwitch = { allowed: env.allowRemoteModels };
+  Object.defineProperty(env, "allowRemoteModels", {
+    configurable: true,
+    enumerable: true,
+    get: () => false,
+    set: (value: unknown) => {
+      downloadSwitch.allowed = value === true;
+    },
+  });
+  downloadSwitches.set(env, downloadSwitch);
+  return downloadSwitch;
+}
 
 /**
  * transformers.js's own local model folder. A path holding a NUL byte cannot exist on any file
@@ -296,11 +319,11 @@ function configureVerifiedHub(
 }
 
 /**
- * Runs a transformers.js load with only pinned, checked files. While it runs,
- * `env.allowRemoteModels` is false, so transformers.js never fetches a file itself; the
- * verified cache downloads a missing pinned file only if `env.allowRemoteModels` was true
- * before the load (the switch that keeps model downloads off, as the tests do), and the
- * switch is put back afterwards. If the load fails because a file did not match its pin,
+ * Runs a transformers.js load with only pinned, checked files. `env.allowRemoteModels` reads
+ * false to transformers.js from then on, so it never fetches a file itself, during the load or
+ * after it (see `takeDownloadSwitch`); the verified cache downloads a missing pinned file only
+ * while the switch was last set to true (setting it to false keeps model downloads off, as the
+ * tests do). If the load fails because a file did not match its pin,
  * could not be downloaded, or is not pinned, that reason is thrown instead of
  * transformers.js's own "file was not found locally".
  */
@@ -309,28 +332,17 @@ export async function loadFromVerifiedHub<T>(
   options: VerifiedHubOptions,
   load: () => Promise<T>,
 ): Promise<T> {
-  let loads = loadsByEnv.get(env);
-  if (!loads || loads.active === 0) {
-    loads = { active: 0, downloadsAllowed: env.allowRemoteModels };
-    loadsByEnv.set(env, loads);
-  }
-  loads.active += 1;
-  env.allowRemoteModels = false;
+  const downloadSwitch = takeDownloadSwitch(env);
+  const cache = configureVerifiedHub(env, options);
+  cache.downloadSwitch = downloadSwitch;
+  const mark = cache.mark();
   try {
-    const cache = configureVerifiedHub(env, options);
-    cache.downloadsAllowed = loads.downloadsAllowed;
-    const mark = cache.mark();
-    try {
-      return await load();
-    } catch (error) {
-      const failures = cache.failuresSince(mark);
-      const reason =
-        failures.find((f) => !/is not a file of the pinned/.test(f.message)) ?? failures[0];
-      if (reason) throw new Error(reason.message, { cause: error });
-      throw error;
-    }
-  } finally {
-    loads.active -= 1;
-    if (loads.active === 0) env.allowRemoteModels = loads.downloadsAllowed;
+    return await load();
+  } catch (error) {
+    const failures = cache.failuresSince(mark);
+    const reason =
+      failures.find((f) => !/is not a file of the pinned/.test(f.message)) ?? failures[0];
+    if (reason) throw new Error(reason.message, { cause: error });
+    throw error;
   }
 }

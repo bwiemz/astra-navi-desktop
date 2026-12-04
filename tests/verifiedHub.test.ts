@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { AutoConfig, env as hfEnv } from "@huggingface/transformers";
@@ -102,8 +104,12 @@ describe("transformers.js models load only pinned files that match their digest"
     expect(server.requests.map((r) => r.path)).toEqual([remotePath]);
     expect(server.credentials).toEqual([]);
     expect((await readFile(join(cacheDir, REPO, "config.json"))).equals(config)).toBe(true);
-    // The switch is put back as it was.
-    expect(hfEnv.allowRemoteModels).toBe(true);
+    // transformers.js is never told it may fetch on its own, even after the load; the switch
+    // still allows the verified cache's downloads, so a later load fetches its pinned file.
+    expect(hfEnv.allowRemoteModels).toBe(false);
+    const laterDir = await tempDir("astra-pin-hub-later-");
+    await loadConfig(laterDir);
+    expect(server.requests.map((r) => r.path)).toEqual([remotePath, remotePath]);
   });
 
   it("deletes a model file download that does not match its pin and fails the load with the reason", async () => {
@@ -186,6 +192,66 @@ describe("transformers.js models load only pinned files that match their digest"
     await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
     await loadConfig(cacheDir);
     expect(server.requests.map((r) => r.path)).toEqual([remotePath]);
+  });
+
+  it("lets no file request still under way when a load fails fetch its file itself, unpinned", async () => {
+    // Two files are asked for together, as Sight asks for its model, processor and tokenizer.
+    // The first is not pinned and fails the load at once; the second's pinned download is held
+    // until then, and what comes back does not match its pin. transformers.js, finding no file
+    // in the cache, would fetch it from `main` itself if downloads looked switched on by then.
+    const other = "test-org/pinned-other";
+    const otherPinned = `/${other}/resolve/${REVISION}/config.json`;
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let otherAnswered = (): void => undefined;
+    const answered = new Promise<void>((resolve) => {
+      otherAnswered = resolve;
+    });
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      const path = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+      paths.push(path);
+      if (path === otherPinned) {
+        void held.then(() => {
+          res.on("finish", otherAnswered);
+          res.writeHead(200).end('{"model_type":"tampered"}');
+        });
+        return;
+      }
+      if (path.includes("/resolve/main/")) {
+        res.writeHead(200, { "content-type": "application/json" }).end(config);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const { port } = server.address() as AddressInfo;
+    useHost(`http://127.0.0.1:${port}`, true);
+    const cacheDir = await tempDir("astra-pin-hub-straggler-");
+    const twoRepos: Record<string, HubPinnedRepo> = {
+      [REPO]: {
+        revision: REVISION,
+        files: { "tokenizer.json": { size: config.length, gitBlobSha1: gitBlobSha1Hex(config) } },
+      },
+      [other]: pins[REPO] as HubPinnedRepo,
+    };
+
+    const load = loadFromVerifiedHub(
+      hfEnv,
+      { repos: [REPO, other], cacheDir, pins: twoRepos },
+      () => Promise.all([AutoConfig.from_pretrained(REPO), AutoConfig.from_pretrained(other)]),
+    );
+    await expect(load).rejects.toThrow(`${REPO}/config.json is not a file of the pinned commit`);
+    release();
+    await answered;
+    // The second request's own failure comes after the load ended; give it time to finish.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    expect(paths).toContain(otherPinned);
+    expect(paths.filter((path) => path.includes("/resolve/main/"))).toEqual([]);
   });
 
   it("routes the embedding, speech, voice and picture model loaders through the pinned files", async () => {

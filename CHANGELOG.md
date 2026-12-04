@@ -54,6 +54,7 @@ Each fix has a regression test that failed before the fix.
 - **Seen on screen:** reading the screen to find words to click, the click grounder's picture of a window, a workflow step that looked at the screen, and trouble her screen watch read off a window now all count as having seen the screen, as `look_at_screen` did, so later web searches and outside actions ask first. When several notices are told together, every window they came from is checked.
 - **MCP:** a server whose tools changed can be approved after you see the whole change (`astra mcp pending`, `astra mcp approve <id> --fingerprint <f>`, or Settings). A damaged pin file no longer stops her from starting; MCP is refused until `astra mcp reset-pins --yes`. Server entries the hub would drop are refused when saved.
 - **Phone outboxes:** an item the station refuses for good is dropped with a notice saying which and why, instead of holding up everything behind it.
+- **Pinned model files:** when a model load failed with other files still being fetched, transformers.js could fetch those itself from `main`, unchecked. It is now never allowed to fetch on its own; only the verified cache downloads, from the pinned commit.
 
 ### Added & Hardened — Milestone M5 (`F18`–`F19`, Opt-In Connectors, RAM-Only Screen Timeline, Local Idle Dreaming, Migration/`SKILL.md`, Sync & Offline Auto-Detect)
 - **Default-Off Opt-In Connectors, Scope Prompts, Isolation & RAM-Only Screen Timeline (`F18a`, `F18b`, `F18c`):**
