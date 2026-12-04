@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
+import { ConfigStore } from "../src/core/config.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { HybridPipeline, type HybridContextItem } from "../src/core/hybridPipeline.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
@@ -11,6 +12,8 @@ import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
+import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const tempDirs: string[] = [];
 
@@ -2486,5 +2489,203 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(rBenign.usedCloud).toBe(true);
     expect(rBenign.scrubbedBrief).toContain("// TODO: fix");
     expect(cloudPayloads.at(-1)).toContain("TOK_BENIGN_I11");
+  });
+
+  it("GAP-6: screens req.query and ExclusionPolicy rules before cloud dispatch in HybridPipeline.run() while allowing benign queries", async () => {
+    const dir = await makeTempDir();
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local summary",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-only fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-gap6-test-1234",
+      fetchImpl: vi.fn(async (_url: string, init?: { body?: unknown }) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Cloud benign answer." }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+    exclusionPolicy.addRule({
+      paths: ["~/custom-vault/**"],
+      urls: ["custom-portal.internal"],
+      apps: ["CustomSecretApp"],
+    });
+
+    const pipeline = new HybridPipeline({
+      localAdapter,
+      cloudAdapter,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: dir, workspace: dir }),
+      exclusionPolicy,
+      home: dir,
+    });
+
+    const sensitiveQueries = [
+      "Summarize ~/finance/q4.csv",
+      "Check https://chase.com/login",
+      "Check chase.com balance",
+      "Check https%3A%2F%2Fchase.com%2Flogin",
+      `Read f\tile://${dir}/.ssh/id_rsa`,
+      `Read file:\\\\\\${dir.replace(/^\/+/, "").replace(/\//g, "\\")}\\.ssh\\id_rsa`,
+      `Read file%3a///${dir}/.ssh/id_rsa`,
+      "My Bank - Incognito",
+      "Summarize Private%20Browsing tab",
+      "Open KeePassXC entries",
+      "Summarize ~/custom-vault/ledger.md",
+      "Inspect https://custom-portal.internal/accounts",
+      "Check custom-portal.internal status",
+      "Open CustomSecretApp window",
+    ];
+
+    for (const q of sensitiveQueries) {
+      const res = await pipeline.run({ taskId: "gap6-query-screen", query: q });
+      expect(res.usedCloud, q).toBe(false);
+      expect(res.provider, q).toBe("local-llama");
+    }
+    expect(cloudCalls).toBe(0);
+
+    // Custom ExclusionPolicy also filters individual req.items
+    const itemExclRes = await pipeline.run({
+      taskId: "gap6-item-excl",
+      query: "Summarize safe notes",
+      items: [
+        {
+          id: "custom-secret-item",
+          sourceKind: "document",
+          text: "Internal details from https://custom-portal.internal/admin",
+        },
+      ],
+    });
+    expect(itemExclRes.usedCloud).toBe(false);
+    expect(itemExclRes.excludedPaths).toContain("https://custom-portal.internal/admin");
+    expect(cloudCalls).toBe(0);
+
+    // Negative control: benign query routes to cloud normally
+    const benignRes = await pipeline.run({
+      taskId: "gap6-benign",
+      query: "Summarize TypeScript module architecture",
+      items: [
+        {
+          id: "pub-1",
+          sourceKind: "document",
+          path: join(dir, "workspace", "README.md"),
+          text: "Clean module layering with // TODO: keep boundaries strict",
+        },
+      ],
+    });
+    expect(benignRes.usedCloud).toBe(true);
+    expect(cloudCalls).toBe(1);
+    expect(cloudPayloads[0]).toContain("Summarize TypeScript module architecture");
+  });
+
+  it("GAP-6: enforces query screening and ExclusionPolicy end-to-end across AstraDaemon hybrid.run IPC RPC", async () => {
+    const dir = await makeTempDir();
+    const socketPath = join(dir, "daemon.sock");
+    const tokenFile = join(dir, "daemon.token");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    await cfg.update({
+      providers: {
+        ...cfg.value.providers,
+        openai: {
+          ...cfg.value.providers.openai,
+          enabled: true,
+          apiKey: "sk-openai-gap6-rpc-1234",
+          model: "gpt-4.1",
+        },
+      },
+    });
+
+    let cloudCalls = 0;
+    const cloudPayloads: string[] = [];
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      workspaceDirOverride: dir,
+      socketPath,
+      tokenFile,
+      encryptionPassphrase: "gap6-daemon-passphrase",
+      skipBackgroundTimers: true,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        cloudCalls += 1;
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "Cloud RPC benign answer." } }],
+            usage: { prompt_tokens: 12, completion_tokens: 6 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    await daemon.start();
+    try {
+      const engine = daemon.getEngine();
+      if (!engine) throw new Error("Expected daemon engine.");
+      vi.spyOn(engine, "isDownloaded").mockResolvedValue(true);
+      vi.spyOn(engine, "sideQuestion").mockResolvedValue("local-rpc-fallback");
+
+      daemon.getMemoryStore()?.getExclusionPolicy()?.addRule({
+        paths: ["~/custom-vault/**"],
+        urls: ["custom-portal.internal"],
+        apps: ["CustomSecretApp"],
+      });
+
+      const client = new DaemonIpcClient({ socketPath, tokenFile });
+      try {
+        const sensitiveRpcQueries = [
+          "Summarize ~/finance/q4.csv",
+          "Check https://chase.com/login",
+          `Read f\tile://${process.env["HOME"] ?? dir}/.ssh/id_rsa`,
+          "My Bank - Incognito",
+          "Summarize ~/custom-vault/taxes.txt",
+          "Inspect https://custom-portal.internal/dashboard",
+          "Open CustomSecretApp window",
+        ];
+
+        for (const query of sensitiveRpcQueries) {
+          const res = (await client.call("hybrid.run", {
+            taskId: "gap6-rpc",
+            query,
+          })) as { usedCloud: boolean; provider: string; answer: string };
+          expect(res.usedCloud, query).toBe(false);
+          expect(res.provider, query).toBe("local-llama");
+          expect(res.answer, query).toBe("local-rpc-fallback");
+        }
+        expect(cloudCalls).toBe(0);
+
+        const benignRes = (await client.call("hybrid.run", {
+          taskId: "gap6-rpc-benign",
+          query: "Summarize clean TypeScript modules",
+        })) as { usedCloud: boolean; provider: string; answer: string };
+        expect(benignRes.usedCloud).toBe(true);
+        expect(benignRes.provider).toBe("openai");
+        expect(benignRes.answer).toBe("Cloud RPC benign answer.");
+        expect(cloudCalls).toBe(1);
+        expect(cloudPayloads[0]).toContain("Summarize clean TypeScript modules");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await daemon.stop();
+    }
   });
 });

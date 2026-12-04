@@ -1,11 +1,21 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
-import { extractDomainCandidates, extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import {
+  collectPrivacySignalsFromValue,
+  extractDomainCandidates,
+  extractMemoryPathRefs,
+  type ExclusionPolicy,
+  type PrivacySignalBuckets,
+} from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { isBankingUrl } from "./privacyDefaults.ts";
-import type { ProviderAdapter, ProviderResponse } from "./providers/types.ts";
+import {
+  isLocalOnlyLocality,
+  type ProviderAdapter,
+  type ProviderResponse,
+} from "./providers/types.ts";
 import type { Recall } from "./recall.ts";
 import { safePercentDecode } from "./riskRules.ts";
 import { PRIVATE_KEY_BLOCK_RE, withoutSecrets } from "./secrets.ts";
@@ -34,6 +44,8 @@ export interface HybridPipelineRequest {
   items?: readonly HybridContextItem[];
   taskPaths?: readonly string[];
   taskApps?: readonly string[];
+  taskUrls?: readonly string[];
+  taskTitles?: readonly string[];
   taskDataKinds?: readonly string[];
   useVault?: boolean;
   useRecall?: boolean;
@@ -61,6 +73,7 @@ export interface HybridPipelineOptions {
   cloudAdapter?: ProviderAdapter;
   getCloudAdapter?: () => ProviderAdapter | undefined;
   dataRoutingPolicy?: DataRoutingPolicy;
+  exclusionPolicy?: ExclusionPolicy;
   offlineCoordinator?: OfflineCoordinator;
   vaultRag?: VaultRagIndex;
   vaultRoots?: readonly string[];
@@ -187,6 +200,7 @@ export class HybridPipeline {
   private defaultCloudAdapter?: ProviderAdapter;
   private readonly getCloudAdapter?: () => ProviderAdapter | undefined;
   private readonly policy: DataRoutingPolicy;
+  private exclusionPolicy?: ExclusionPolicy;
   private readonly offlineCoordinator?: OfflineCoordinator;
   private vaultRag?: VaultRagIndex;
   private vaultRoots: readonly string[];
@@ -205,6 +219,7 @@ export class HybridPipeline {
     this.defaultCloudAdapter = options.cloudAdapter;
     this.getCloudAdapter = options.getCloudAdapter;
     this.policy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
+    this.exclusionPolicy = options.exclusionPolicy;
     this.offlineCoordinator = options.offlineCoordinator;
     this.vaultRag = options.vaultRag;
     this.vaultRoots = options.vaultRoots ?? [];
@@ -216,6 +231,10 @@ export class HybridPipeline {
 
   setCloudAdapter(cloudAdapter: ProviderAdapter | undefined): void {
     this.defaultCloudAdapter = cloudAdapter;
+  }
+
+  setExclusionPolicy(exclusionPolicy: ExclusionPolicy | undefined): void {
+    this.exclusionPolicy = exclusionPolicy;
   }
 
   setVaultRag(vaultRag: VaultRagIndex | undefined, vaultRoots: readonly string[] = []): void {
@@ -540,18 +559,79 @@ export class HybridPipeline {
       (this.offlineCoordinator !== undefined &&
         !this.offlineCoordinator.isProviderLocalityAvailable(cloudAdapter.locality));
 
-    // Check whether the task itself touches local-only paths/apps/dataKinds.
-    const taskDecision = cloudAdapter
-      ? await this.policy.evaluateAsync({
-          paths: req.taskPaths,
-          apps: req.taskApps,
-          dataKinds: req.taskDataKinds,
-          targetProvider: cloudAdapter.id,
-          targetLocality: cloudAdapter.locality,
-        })
-      : null;
+    if (!cloudAdapter || offlineBlocked) {
+      return this.runLocalFallback(req, sorted.slice(0, maxItems), sorted.length, []);
+    }
 
-    if (!cloudAdapter || offlineBlocked || (taskDecision && !taskDecision.allowed)) {
+    const activeExclusion =
+      this.exclusionPolicy ??
+      (this.recall && typeof this.recall.getExclusionPolicy === "function"
+        ? this.recall.getExclusionPolicy()
+        : null) ??
+      null;
+    const cloudLeavesMachine = !isLocalOnlyLocality(cloudAdapter.locality);
+
+    // Screen the task metadata AND req.query for local-only / excluded paths, URLs, apps, titles, and dataKinds.
+    const taskBuckets: PrivacySignalBuckets = {
+      paths: new Set<string>(req.taskPaths?.map((p) => p.trim()).filter(Boolean) ?? []),
+      urls: new Set<string>(req.taskUrls?.map((u) => u.trim()).filter(Boolean) ?? []),
+      apps: new Set<string>(req.taskApps?.map((a) => a.trim()).filter(Boolean) ?? []),
+      titles: new Set<string>(req.taskTitles?.map((t) => t.trim()).filter(Boolean) ?? []),
+      dataKinds: new Set<string>(req.taskDataKinds?.map((k) => k.trim()).filter(Boolean) ?? []),
+    };
+    const trimmedQuery = req.query.trim();
+    if (trimmedQuery) {
+      collectPrivacySignalsFromValue(trimmedQuery, taskBuckets, {
+        treatStringsAsTitles: true,
+        scanAppsInStrings: true,
+      });
+      const decodedQuery = safePercentDecode(trimmedQuery).trim();
+      if (decodedQuery && decodedQuery !== trimmedQuery) {
+        collectPrivacySignalsFromValue(decodedQuery, taskBuckets, {
+          treatStringsAsTitles: true,
+          scanAppsInStrings: true,
+        });
+      }
+      for (const u of extractUrlsFromTextFields([trimmedQuery])) {
+        taskBuckets.urls.add(u);
+      }
+      if (activeExclusion) {
+        const lowerQuery = trimmedQuery.toLowerCase();
+        const lowerDecoded = decodedQuery.toLowerCase();
+        for (const rule of activeExclusion.listRules()) {
+          for (const appName of rule.apps) {
+            const trimmedApp = appName.trim();
+            if (!trimmedApp) continue;
+            const lowerApp = trimmedApp.toLowerCase();
+            if (lowerQuery.includes(lowerApp) || (lowerDecoded && lowerDecoded.includes(lowerApp))) {
+              taskBuckets.apps.add(trimmedApp);
+            }
+          }
+        }
+      }
+    }
+
+    const taskDecision = await this.policy.evaluateAsync({
+      paths: taskBuckets.paths.size > 0 ? [...taskBuckets.paths] : undefined,
+      apps: taskBuckets.apps.size > 0 ? [...taskBuckets.apps] : undefined,
+      urls: taskBuckets.urls.size > 0 ? [...taskBuckets.urls] : undefined,
+      titles: taskBuckets.titles.size > 0 ? [...taskBuckets.titles] : undefined,
+      dataKinds: taskBuckets.dataKinds.size > 0 ? [...taskBuckets.dataKinds] : undefined,
+      targetProvider: cloudAdapter.id,
+      targetLocality: cloudAdapter.locality,
+    });
+
+    const taskExcludedByPolicy =
+      cloudLeavesMachine &&
+      activeExclusion !== null &&
+      ([...taskBuckets.paths].some((p) => activeExclusion.isExcluded({ path: p })) ||
+        [...taskBuckets.urls].some((u) => activeExclusion.isExcluded({ url: u })) ||
+        [...taskBuckets.apps].some((a) => activeExclusion.isExcluded({ app: a })) ||
+        [...taskBuckets.titles].some((t) => activeExclusion.isExcluded({ title: t })) ||
+        (trimmedQuery.length > 0 &&
+          activeExclusion.isMemoryExcluded({ text: trimmedQuery, sourceExcerpt: trimmedQuery })));
+
+    if (!taskDecision.allowed || taskExcludedByPolicy) {
       return this.runLocalFallback(req, sorted.slice(0, maxItems), sorted.length, []);
     }
 
@@ -567,14 +647,30 @@ export class HybridPipeline {
             : [];
       const textUrlSet = new Set<string>(extractUrlsFromTextFields([item.text]));
       const textExtractedPathsForItem: string[] = [];
+      const itemTextApps = new Set<string>();
       if (item.text.trim()) {
-        for (const r of extractMemoryPathRefs({ sourceExcerpt: item.text })) {
-          const ref = r.ref.trim();
-          if (!ref) continue;
-          if (r.isUrlField) {
-            textUrlSet.add(ref);
-          } else {
-            textExtractedPathsForItem.push(ref);
+        const textBuckets: PrivacySignalBuckets = {
+          paths: new Set<string>(),
+          urls: textUrlSet,
+          apps: itemTextApps,
+          titles: new Set<string>(),
+          dataKinds: new Set<string>(),
+        };
+        collectPrivacySignalsFromValue(item.text, textBuckets, {
+          scanAppsInStrings: true,
+        });
+        for (const p of textBuckets.paths) {
+          textExtractedPathsForItem.push(p);
+        }
+        if (activeExclusion) {
+          const lowerText = item.text.toLowerCase();
+          for (const rule of activeExclusion.listRules()) {
+            for (const appName of rule.apps) {
+              const trimmedApp = appName.trim();
+              if (trimmedApp && lowerText.includes(trimmedApp.toLowerCase())) {
+                itemTextApps.add(trimmedApp);
+              }
+            }
           }
         }
       }
@@ -592,7 +688,7 @@ export class HybridPipeline {
       ];
       const evalApps = [
         ...new Set(
-          [...(item.app ? [item.app] : []), ...(item.apps ?? [])]
+          [...(item.app ? [item.app] : []), ...(item.apps ?? []), ...itemTextApps]
             .map((a) => a.trim())
             .filter(Boolean),
         ),
@@ -621,7 +717,16 @@ export class HybridPipeline {
         targetProvider: cloudAdapter.id,
         targetLocality: cloudAdapter.locality,
       });
-      if (!itemDecision.allowed) {
+      const itemExcludedByPolicy =
+        cloudLeavesMachine &&
+        activeExclusion !== null &&
+        ((evalPaths !== undefined && evalPaths.some((p) => activeExclusion.isExcluded({ path: p }))) ||
+          evalApps.some((a) => activeExclusion.isExcluded({ app: a })) ||
+          evalUrls.some((u) => activeExclusion.isExcluded({ url: u })) ||
+          evalTitles.some((t) => activeExclusion.isExcluded({ title: t })) ||
+          (item.text.trim().length > 0 &&
+            activeExclusion.isMemoryExcluded({ text: item.text, sourceExcerpt: item.text })));
+      if (!itemDecision.allowed || itemExcludedByPolicy) {
         const firstCandidate = item.candidatePaths?.[0];
         const matchedBankUrl =
           itemDecision.matchedRuleId === "default-banking-sites"

@@ -272,6 +272,10 @@ export class Recall {
     this.exclusionPolicy = policy;
   }
 
+  getExclusionPolicy(): ExclusionPolicy | null {
+    return this.exclusionPolicy ?? this.store.getExclusionPolicy();
+  }
+
   setVaultRag(vaultRag: VaultRagIndex | null): void {
     this.vaultRag = vaultRag;
   }

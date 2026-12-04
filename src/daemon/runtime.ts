@@ -2497,6 +2497,7 @@ export class AstraDaemon {
         cloudAdapter: this.resolvePreferredCloudAdapter(),
         getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
         dataRoutingPolicy: this.dataRoutingPolicy,
+        exclusionPolicy,
         offlineCoordinator: this.offlineCoordinator,
         ...(initialVaultRag
           ? {
@@ -3807,6 +3808,18 @@ export class AstraDaemon {
           taskId,
           ...(Array.isArray(params["taskPaths"])
             ? { taskPaths: params["taskPaths"].filter((p): p is string => typeof p === "string") }
+            : {}),
+          ...(Array.isArray(params["taskApps"])
+            ? { taskApps: params["taskApps"].filter((a): a is string => typeof a === "string") }
+            : {}),
+          ...(Array.isArray(params["taskUrls"])
+            ? { taskUrls: params["taskUrls"].filter((u): u is string => typeof u === "string") }
+            : {}),
+          ...(Array.isArray(params["taskTitles"])
+            ? { taskTitles: params["taskTitles"].filter((t): t is string => typeof t === "string") }
+            : {}),
+          ...(Array.isArray(params["taskDataKinds"])
+            ? { taskDataKinds: params["taskDataKinds"].filter((k): k is string => typeof k === "string") }
             : {}),
           ...(typeof params["useVault"] === "boolean" ? { useVault: params["useVault"] } : {}),
           ...(typeof params["useRecall"] === "boolean" ? { useRecall: params["useRecall"] } : {}),
