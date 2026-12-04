@@ -294,7 +294,10 @@ function isPrivateLanHost(host: string): boolean {
 
 export interface HomelabProbeResult {
   url: string;
+  /** Something answered HTTP at all. */
   reachable: boolean;
+  /** It answered with a non-error status (below 500). */
+  healthy: boolean;
   httpStatus?: number;
   latencyMs?: number;
   error?: string;
@@ -362,40 +365,26 @@ export function createHomelabOpsPlugin(deps: HomelabOpsDeps = {}) {
           }
           const smart = smartText !== null ? parseSmartHealth(smartText) : null;
           const ups = upscText !== null ? parseUpscOutput(upscText) : null;
-          const reachable = probes.filter((pr) => pr.reachable).length;
-          const snap: TelemetrySnapshot = {
-            takenAt: Date.now(),
-            gpu: { tempC: null, vramUsedMb: null, vramTotalMb: null, throttled: false },
-            cpu: { throttled: false },
-            storage: {
-              smartHealthy: smart ? smart.healthy : null,
-              wearPercent: smart ? smart.wearPercent : null,
-              poolHealth: zpoolText !== null ? parsePoolHealth(zpoolText) : "unknown",
-            },
-            power: ups ?? { onUpsBattery: false, upsLoadPercent: null, batteryRuntimeSec: null },
-            network: {
-              gatewayRttMs: null,
-              packetLossPct:
-                probes.length > 0
-                  ? Math.round(((probes.length - reachable) / probes.length) * 100)
-                  : null,
-              lanPresenceOnline: probes.length > 0 ? reachable > 0 : null,
-            },
-          };
-          const policy = evaluateHeavyJobPolicy(snap);
+          // GPU, CPU throttling and (without upsc output) power are never measured here, so
+          // there is no heavy-job verdict: a missing reading must not read as "fine".
+          const unmeasured = [
+            "gpu",
+            "cpu",
+            ...(ups ? [] : ["power"]),
+            ...(smart ? [] : ["smart"]),
+            ...(zpoolText !== null ? [] : ["pool"]),
+          ];
           return {
             ok: true,
             host,
             probes,
-            measured: {
-              endpoints: probes.length,
-              smart: smart !== null,
-              pool: zpoolText !== null,
-              ups: ups !== null,
-            },
-            snapshot: snap,
-            heavyJobAllowed: policy.allowed,
-            deferReasons: policy.deferReasons,
+            endpointsAnswering: probes.filter((pr) => pr.reachable).length,
+            endpointsHealthy: probes.filter((pr) => pr.healthy).length,
+            smart,
+            poolHealth: zpoolText !== null ? parsePoolHealth(zpoolText) : "unknown",
+            ups,
+            unmeasured,
+            heavyJobAllowed: null,
             outsideText: true,
           };
         }
@@ -477,10 +466,21 @@ export async function probeHealthUrls(
           signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         });
         await res.body?.cancel().catch(() => undefined);
-        return { url, reachable: true, httpStatus: res.status, latencyMs: Date.now() - started };
+        return {
+          url,
+          reachable: true,
+          healthy: res.status < 500,
+          httpStatus: res.status,
+          latencyMs: Date.now() - started,
+        };
       } catch (err) {
         const e = err as { message?: string; cause?: { message?: string } };
-        return { url, reachable: false, error: e.cause?.message ?? e.message ?? String(err) };
+        return {
+          url,
+          reachable: false,
+          healthy: false,
+          error: e.cause?.message ?? e.message ?? String(err),
+        };
       }
     }),
   );

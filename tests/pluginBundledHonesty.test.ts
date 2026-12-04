@@ -388,8 +388,9 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
 
   it("homelab-ops: health_summary probes the configured hosts and reports the dead one", async () => {
     let hits = 0;
-    const server = createHttpServer((_req, res) => {
+    const server = createHttpServer((req, res) => {
       hits += 1;
+      res.statusCode = req.url === "/failing" ? 503 : 200;
       res.end("ok");
     });
     const live = await listen(server);
@@ -398,24 +399,34 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
       "homelab-ops",
       "plugin:homelab.health_summary",
       {},
-      { homelabHealthUrls: [`http://127.0.0.1:${live}/health`, `http://127.0.0.1:${dead}/`] },
+      {
+        homelabHealthUrls: [
+          `http://127.0.0.1:${live}/health`,
+          `http://127.0.0.1:${dead}/`,
+          `http://127.0.0.1:${live}/failing`,
+        ],
+      },
       [`127.0.0.1:${live}`, `127.0.0.1:${dead}`],
     );
     expect(res["ok"]).toBe(true);
-    expect(hits).toBe(1);
+    expect(hits).toBe(2);
     const probes = res["probes"] as Array<{ url: string; reachable: boolean; httpStatus?: number }>;
-    expect(probes).toHaveLength(2);
-    expect(probes[0]).toMatchObject({ reachable: true, httpStatus: 200 });
-    expect(probes[1]).toMatchObject({ reachable: false });
-    const snapshot = res["snapshot"] as {
-      network: { packetLossPct: number | null; lanPresenceOnline: boolean | null };
-      storage: { smartHealthy: boolean | null; poolHealth: string };
-      power: { upsLoadPercent: number | null };
-    };
-    expect(snapshot.network).toMatchObject({ packetLossPct: 50, lanPresenceOnline: true });
-    // Nothing that was not measured is reported as healthy.
-    expect(snapshot.storage).toMatchObject({ smartHealthy: null, poolHealth: "unknown" });
-    expect(snapshot.power.upsLoadPercent).toBeNull();
+    expect(probes).toHaveLength(3);
+    expect(probes[0]).toMatchObject({ reachable: true, healthy: true, httpStatus: 200 });
+    expect(probes[1]).toMatchObject({ reachable: false, healthy: false });
+    // A 503 answered, but it is not healthy.
+    expect(probes[2]).toMatchObject({ reachable: true, healthy: false, httpStatus: 503 });
+    expect(res).toMatchObject({ endpointsAnswering: 2, endpointsHealthy: 1 });
+    // Nothing that was not measured is reported as healthy, and with GPU/CPU/power unmeasured
+    // there is no "safe to run heavy jobs" verdict.
+    expect(res).toMatchObject({
+      smart: null,
+      poolHealth: "unknown",
+      ups: null,
+      heavyJobAllowed: null,
+    });
+    expect(res["unmeasured"]).toEqual(["gpu", "cpu", "power", "smart", "pool"]);
+    expect(res).not.toHaveProperty("snapshot");
 
     const unconfigured = await run("homelab-ops", "plugin:homelab.health_summary", {});
     expect(unconfigured["ok"]).toBe(false);
