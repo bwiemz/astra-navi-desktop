@@ -106,6 +106,11 @@ const MemorySchema = z.object({
   source: z.enum(MEMORY_SOURCES).optional(),
   /** Out-of-band provenance class stored outside the fact text. */
   provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
+  /**
+   * For `peer_synced` copies: the paired device that wrote the record. Only that device may
+   * update or delete this copy through sync.
+   */
+  syncOriginNodeId: z.string().max(80).optional(),
   /** Plain-English explanation for "why do you remember this?". */
   reason: z.string().max(240).optional(),
   /** Optional short sanitized excerpt from the conversation where it originated. */

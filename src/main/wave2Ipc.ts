@@ -523,6 +523,14 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           publicKeyPem: pem,
           pairedAt: new Date().toISOString(),
         };
+        const listed = deps.config.value.wave2.lanPeers.find((p) => p.id === id);
+        if (listed && listed.publicKeyPem.trim() !== pem) {
+          // Swapping the key under a known id would hand that device's identity to someone else.
+          return {
+            ok: false,
+            message: `Peer "${id}" is already paired with a different key; remove it first.`,
+          };
+        }
         const remaining = deps.config.value.wave2.lanPeers.filter((p) => p.id !== id);
         if (remaining.length >= 24) {
           return { ok: false, message: "Maximum of 24 paired LAN nodes reached." };
@@ -552,7 +560,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (nextPeers.length === deps.config.value.wave2.lanPeers.length) {
           return { ok: false, message: `Peer "${target}" not found.` };
         }
-        getSyncEngine().revokePeer(target);
+        // The bridge also drops the sealed pin, so re-adding the entry cannot revive sync
+        // without a new one-time-code pairing.
+        const bridge = getSyncBridge();
+        if (bridge) bridge.revokeDevice(target);
+        else getSyncEngine().revokePeer(target);
         await deps.config.update({
           wave2: { ...deps.config.value.wave2, lanPeers: nextPeers },
         });
@@ -588,6 +600,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
             engine: syncEngine,
             host: parsed.hostname,
             port,
+            peerNodeId: peer.id,
             timeoutMs: 4000,
           });
           if (res.ok && syncBridge) {
