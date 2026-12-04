@@ -1264,6 +1264,7 @@ export class LocalEngine {
     }
     const binding = explicitBinding ?? (this.modelRouter ? this.modelRouter.getBinding(taskId) : null);
     let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
+    let downgradedToLocal = false;
     if (this.modelRouter && binding) {
       try {
         const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
@@ -1273,14 +1274,18 @@ export class LocalEngine {
           locality: resolved.adapter.locality,
           baseUrl: resolved.binding.baseUrl,
         };
+        downgradedToLocal =
+          resolved.downgradedFrom !== undefined && isLocalOnlyLocality(resolved.adapter.locality);
       } catch {
         activeRoute = null;
       }
     }
+    // A cloud binding the router has set aside for this turn (local-only data, offline) is
+    // not where the turn goes: `session()` opens the local model, so that is what is reported.
     return describeEffectiveInferenceLocality({
       inference: inf,
       activeRoute,
-      binding,
+      binding: downgradedToLocal ? null : binding,
       providers: this.options.providerConfigs?.(),
     });
   }

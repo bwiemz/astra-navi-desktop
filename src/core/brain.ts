@@ -1141,11 +1141,13 @@ export class Brain {
       let effectiveMessageText = message.text;
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
+        // Runs before this turn's off-machine consent is asked for, so it must never leave
+        // the machine: what it reads (a notification, a job's output) is local-only.
         const q = await this.quarantinedReader.summarizeUntrusted({
           source: "notice",
           sourceRef: "brain.announce",
           content: message.text,
-          classification: "private",
+          classification: "local-only",
           taskId: turnTaskId,
           signal,
         });
@@ -1169,6 +1171,9 @@ export class Brain {
       );
       const turnDataKinds = new Set<string>(["prompt"]);
       if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
+      // An announcement carrying outside text (a notification, a job's output, a calendar
+      // entry someone else wrote) is told by the local model: that text is local-only.
+      if (message.outsideText) turnDataKinds.add("local-only");
       if (message.allowHistoryTransfer === true) turnDataKinds.add("history");
       const privacyBuckets = {
         paths: turnPaths,
