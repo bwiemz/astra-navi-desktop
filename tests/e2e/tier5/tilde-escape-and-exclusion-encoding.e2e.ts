@@ -857,8 +857,10 @@ describe("Tier 5 Adversarial — Tilde Dot-Dot Escape, Exclusion Double-Encoding
     await symlink(bundlePath, symLeaf);
     await expect(runner.importWorkflow(symLeaf)).rejects.toThrow(/symlink/i);
 
-    // Positive control: direct non-symlink path succeeds
+    // Positive control: direct non-symlink path succeeds. The recorded workflow still holds
+    // its id, and an import never replaces an existing workflow, so the copy is renamed.
     const imported = await runner.importWorkflow(bundlePath);
-    expect(imported.id).toBe(wf.id);
+    expect(imported.id).not.toBe(wf.id);
+    expect(imported.id.startsWith(`${wf.id}-import-`)).toBe(true);
   });
 });
