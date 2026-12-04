@@ -1,5 +1,5 @@
 import { generateKeyPairSync, X509Certificate } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -370,5 +370,67 @@ describe("Rule-Governed Inter-Person A2A Ecosystem (F8.2)", () => {
     expect(mismatchRes.ok).toBe(false);
     expect(mismatchRes.error).toMatch(/fingerprint/i);
     expect(receivedBodyBytes).toBe(0);
+  });
+
+  it("Tier-5 GAP-1: A2aPolicyEngine.evaluate() blocks dangling workspace symlinks into ~/finance/** and ~/.ssh/** and symlink loops", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-a2a-dangling-"));
+    tempDirs.push(root);
+    const home = join(root, "home");
+    const ws = join(home, "ws");
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await mkdir(join(home, "finance"), { recursive: true });
+    await mkdir(join(home, ".ssh"), { recursive: true });
+
+    const budgetLink = join(ws, "budget-link");
+    const relFinance = join(ws, "sub", "rel-finance");
+    const sshDangling = join(ws, "ssh-dangling-link");
+    const loopA = join(ws, "loopA");
+    const loopB = join(ws, "loopB");
+    const safeDoc = join(ws, "notes.md");
+
+    await symlink(join(home, "finance", "q4-taxes.csv"), budgetLink);
+    await symlink("../../finance/q4-taxes.csv", relFinance);
+    await symlink(join(home, ".ssh", "nonexistent_key"), sshDangling);
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+    await writeFile(safeDoc, "public notes", "utf8");
+
+    const engine = new A2aPolicyEngine({
+      home,
+      workspace: ws,
+      peers: {
+        "peer-1": { trustTier: "trusted", allowedSkills: ["summarize"] },
+      },
+      rules: [
+        {
+          id: "allow-peer-1",
+          effect: "allow",
+          trustTiers: ["trusted"],
+          directions: ["outbound"],
+          skills: ["summarize"],
+          allowFields: ["text"],
+        },
+      ],
+    });
+
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      const dec = engine.evaluate({
+        peerId: "peer-1",
+        direction: "outbound",
+        skillId: "summarize",
+        payload: { text: "summary" },
+        sourcePaths: [badPath],
+      });
+      expect(dec.allowed, `a2a:${badPath}`).toBe(false);
+    }
+
+    const ok = engine.evaluate({
+      peerId: "peer-1",
+      direction: "outbound",
+      skillId: "summarize",
+      payload: { text: "summary" },
+      sourcePaths: [safeDoc],
+    });
+    expect(ok.allowed).toBe(true);
   });
 });

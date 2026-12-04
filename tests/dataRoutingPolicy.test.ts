@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { A2aPolicyEngine } from "../src/core/a2aPolicyEngine.ts";
 import { DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
 import {
   DataRoutingPolicy,
@@ -798,5 +799,194 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     });
     expect(directAsync.allowed).toBe(false);
     expect(directAsync.matchedRuleId).toBe("default-banking-sites");
+  });
+
+  it("Tier-5 GAP-1: blocks dangling workspace symlinks into ~/finance/** and ~/.ssh/** and symlink loops across sync evaluate, assertAllowed, A2aPolicyEngine, and ModelRouter", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const ws = join(home, "ws");
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await mkdir(join(home, "finance"), { recursive: true });
+    await mkdir(join(home, ".ssh"), { recursive: true });
+
+    const budgetLink = join(ws, "budget-link");
+    const relFinance = join(ws, "sub", "rel-finance");
+    const sshDangling = join(ws, "ssh-dangling-link");
+    const loopA = join(ws, "loopA");
+    const loopB = join(ws, "loopB");
+    const benignFile = join(ws, "readme.md");
+
+    await symlink(join(home, "finance", "q4-taxes.csv"), budgetLink);
+    await symlink("../../finance/q4-taxes.csv", relFinance);
+    await symlink(join(home, ".ssh", "nonexistent_key"), sshDangling);
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+    await writeFile(benignFile, "# Safe workspace notes", "utf8");
+
+    const policy = new DataRoutingPolicy({ home, workspace: ws });
+
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      const syncDecision = policy.evaluate({
+        paths: [badPath],
+        targetLocality: "remote-internet",
+      });
+      const asyncDecision = await policy.evaluateAsync({
+        paths: [badPath],
+        targetLocality: "remote-internet",
+      });
+      expect(syncDecision.allowed, `sync:${badPath}`).toBe(false);
+      expect(syncDecision.mode, `syncMode:${badPath}`).toBe("local-only");
+      expect(asyncDecision.allowed, `async:${badPath}`).toBe(false);
+      expect(asyncDecision.mode, `asyncMode:${badPath}`).toBe("local-only");
+      expect(syncDecision.matchedRuleId, `ruleMatch:${badPath}`).toBe(asyncDecision.matchedRuleId);
+
+      expect(() =>
+        policy.assertAllowed({ paths: [badPath], targetLocality: "remote-internet" }),
+      ).toThrow(DataRoutingPolicyViolationError);
+      await expect(
+        policy.assertAllowedAsync({ paths: [badPath], targetLocality: "remote-internet" }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+    }
+
+    // Positive control: normal workspace file remains cloud-allowed
+    expect(policy.evaluate({ paths: [benignFile], targetLocality: "remote-internet" }).allowed).toBe(
+      true,
+    );
+
+    const a2a = new A2aPolicyEngine({
+      home,
+      workspace: ws,
+      dataRoutingPolicy: policy,
+      peers: { "peer-1": { trustTier: "trusted", allowedSkills: ["summarize"] } },
+      rules: [
+        {
+          id: "allow-peer-1",
+          effect: "allow",
+          peerIds: ["peer-1"],
+          directions: ["outbound"],
+          skills: ["summarize"],
+          disclosureMode: "custom",
+          allowFields: ["text"],
+        },
+      ],
+    });
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      const a2aRes = a2a.evaluate({
+        peerId: "peer-1",
+        direction: "outbound",
+        skillId: "summarize",
+        payload: { text: "hi" },
+        sourcePaths: [badPath],
+      });
+      expect(a2aRes.allowed, `a2a:${badPath}`).toBe(false);
+    }
+    expect(
+      a2a.evaluate({
+        peerId: "peer-1",
+        direction: "outbound",
+        skillId: "summarize",
+        payload: { text: "hi" },
+        sourcePaths: [benignFile],
+      }).allowed,
+    ).toBe(true);
+
+    const fetchSpy = vi.fn(async () => new Response("{}"));
+    const cloud = new AnthropicAdapter({ apiKey: "sk-ant-dangling", fetchImpl: fetchSpy });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-ok",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: policy,
+      initialBindings: [
+        { taskId: "t1", provider: "anthropic", modelId: "claude-sonnet-4-6", pinnedAt: new Date().toISOString() },
+      ],
+    });
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      expect(() =>
+        router.resolveForTask("t1", { paths: [badPath], strictPinned: true }),
+      ).toThrow(DataRoutingPolicyViolationError);
+      const downgraded = router.resolveForTask("t1", { paths: [badPath], strictPinned: false });
+      expect(downgraded.adapter.id).toBe("local-llama");
+      expect(downgraded.decision.mode).toBe("local-only");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("Tier-5 GAP-2: blocks multi-slash and encoded-slash banking URL prefixes in DataRoutingPolicy while allowing benign POSIX paths", async () => {
+    const policy = new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/work" });
+
+    const blockedUrls = [
+      "target:/%2f%2fchase.com/login",
+      "url:/%2f%2fchase.com/login",
+      "href:/%2f%2fchase.com/login",
+      "target:/%2f%5cchase.com/login",
+      "target:%2f%2f%2fchase.com/login",
+      "target:/%252f%252fchase.com/login",
+      "https:/%2f%2fchase.com/login",
+      "https://%2fchase.com/login",
+      "target:https:/%2f%2fchase.com/login",
+      "https:/%2fchase.com/login",
+      "http:/%2f%2fchase.com/login",
+      "https://%5cchase.com/login",
+    ];
+    for (const u of blockedUrls) {
+      const syncUrlDec = policy.evaluate({ urls: [u], targetLocality: "remote-internet" });
+      const asyncUrlDec = await policy.evaluateAsync({ urls: [u], targetLocality: "remote-internet" });
+      const syncPathDec = policy.evaluate({ paths: [u], targetLocality: "remote-internet" });
+      const asyncPathDec = await policy.evaluateAsync({ paths: [u], targetLocality: "remote-internet" });
+      expect(syncUrlDec.allowed, `syncUrl:${u}`).toBe(false);
+      expect(syncUrlDec.matchedRuleId, `syncUrlRule:${u}`).toBe("default-banking-sites");
+      expect(asyncUrlDec.allowed, `asyncUrl:${u}`).toBe(false);
+      expect(asyncUrlDec.matchedRuleId, `asyncUrlRule:${u}`).toBe("default-banking-sites");
+      expect(syncPathDec.allowed, `syncPath:${u}`).toBe(false);
+      expect(asyncPathDec.allowed, `asyncPath:${u}`).toBe(false);
+
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(`Visit ${u}`, buckets);
+      const signalDec = policy.evaluate({
+        urls: [...buckets.urls],
+        paths: [...buckets.paths],
+        targetLocality: "remote-internet",
+      });
+      expect(signalDec.allowed, `signals:${u}`).toBe(false);
+      expect(signalDec.matchedRuleId, `signalsRule:${u}`).toBe("default-banking-sites");
+    }
+
+    for (const benign of [
+      "//usr/bin/env",
+      "/%2fusr/bin/env",
+      "/var/www/README.md",
+      "%2fvar%2fwww%2fREADME.md",
+    ]) {
+      expect(
+        policy.evaluate({ urls: [benign], targetLocality: "remote-internet" }).allowed,
+        `benignUrl:${benign}`,
+      ).toBe(true);
+      expect(
+        (await policy.evaluateAsync({ urls: [benign], targetLocality: "remote-internet" })).allowed,
+        `benignAsyncUrl:${benign}`,
+      ).toBe(true);
+      expect(
+        policy.evaluate({ paths: [benign], targetLocality: "remote-internet" }).allowed,
+        `benignPath:${benign}`,
+      ).toBe(true);
+    }
   });
 });
