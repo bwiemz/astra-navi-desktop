@@ -477,6 +477,10 @@ describe("claimsAnAction", () => {
       "Kate's closed.",
       "Done! Kate is closed.",
       "Firefox has been minimised, Captain.",
+      // Seen from the 9B model in the 2026-12-04 eval, with no tool called.
+      "Astra's got the timer ticking for 10 minutes. It'll buzz when the time's up, Captain.",
+      "Astra has you in for a 10-minute timer.",
+      "The timer is counting down now.",
     ]) {
       expect(claimsAnAction(reply), reply).toBe(true);
     }
@@ -504,6 +508,10 @@ describe("claimsAnAction", () => {
       "Let me explain how the volume keys work.",
       "パイナップルピザは大胆な選択だね。",
       "舰长，我觉得这个名字太普通了。",
+      "Once you start it, it'll buzz when the time's up.",
+      "A timer would be ticking by now if you had asked earlier.",
+      "The kitchen timer will buzz when the pasta is done.",
+      "Should Astra set one? It'll ring at six.",
     ]) {
       expect(claimsAnAction(reply), reply).toBe(false);
     }
