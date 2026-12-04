@@ -58,6 +58,7 @@ export interface TaskRoutingContext {
   titles?: readonly string[];
   provenance?: readonly ProvenanceClass[];
   dataKinds?: readonly string[];
+  dataClassification?: DataClassification;
   strictPinned?: boolean;
 }
 
@@ -515,6 +516,11 @@ export class ModelRouter {
     const preferred = registered
       ? this.resolveScopedAdapter(registered, binding)
       : this.resolveExplicitLoopbackOpenAi(binding);
+    const effectiveDataKinds =
+      context.dataClassification === "local-only" &&
+      !(context.dataKinds ?? []).some((k) => k.trim().toLowerCase() === "local-only")
+        ? [...(context.dataKinds ?? []), "local-only"]
+        : context.dataKinds;
     if (!preferred) {
       const localFallback = this.pickLocalFallbackAdapter();
       if (!localFallback || context.strictPinned) {
@@ -526,7 +532,7 @@ export class ModelRouter {
         urls: context.urls,
         titles: context.titles,
         provenance: context.provenance,
-        dataKinds: context.dataKinds,
+        dataKinds: effectiveDataKinds,
         targetProvider: localFallback.id,
         targetLocality: localFallback.locality,
       });
@@ -549,7 +555,7 @@ export class ModelRouter {
       urls: context.urls,
       titles: context.titles,
       provenance: context.provenance,
-      dataKinds: context.dataKinds,
+      dataKinds: effectiveDataKinds,
       targetProvider: preferred.id,
       targetLocality: preferred.locality,
     });
@@ -559,7 +565,7 @@ export class ModelRouter {
       urls: new Set((context.urls ?? []).map((u) => u.trim()).filter(Boolean)),
       apps: new Set((context.apps ?? []).map((a) => a.trim()).filter(Boolean)),
       titles: new Set((context.titles ?? []).map((t) => t.trim()).filter(Boolean)),
-      dataKinds: new Set((context.dataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
+      dataKinds: new Set((effectiveDataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
     };
     const exclViolation =
       rawDecision.allowed && !isLocalOnlyLocality(preferred.locality)
@@ -602,7 +608,7 @@ export class ModelRouter {
         urls: context.urls,
         titles: context.titles,
         provenance: context.provenance,
-        dataKinds: context.dataKinds,
+        dataKinds: effectiveDataKinds,
         targetProvider: localFallback.id,
         targetLocality: localFallback.locality,
       });
@@ -655,6 +661,9 @@ export class ModelRouter {
       titles: new Set((request.titles ?? []).map((t) => t.trim()).filter(Boolean)),
       dataKinds: new Set((request.dataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
     };
+    if (request.dataClassification === "local-only") {
+      buckets.dataKinds.add("local-only");
+    }
     collectOffMachinePrivacySignals(
       [request.systemPrompt, request.messages],
       buckets,
@@ -667,6 +676,7 @@ export class ModelRouter {
       titles: [...buckets.titles],
       provenance: request.provenance,
       dataKinds: [...buckets.dataKinds],
+      dataClassification: request.dataClassification,
       strictPinned: request.allowFallback === false,
     };
 
@@ -741,6 +751,17 @@ export class ModelRouter {
       targetLocality: route.adapter.locality,
     });
     if (!isLocalOnlyLocality(route.adapter.locality)) {
+      if (request.dataClassification === "local-only") {
+        throw new DataRoutingPolicyViolationError(
+          {
+            allowed: false,
+            mode: "local-only",
+            reason: "Explicit local-only classification cannot leave device.",
+          },
+          route.adapter.locality,
+          route.adapter.id,
+        );
+      }
       const exclViolation = findExclusionPolicyViolation(buckets, this.exclusionPolicy);
       if (exclViolation) {
         throw new DataRoutingPolicyViolationError(
@@ -798,6 +819,12 @@ export class ModelRouter {
           titles: new Set<string>(options.context?.titles ?? []),
           dataKinds: new Set<string>(options.context?.dataKinds ?? []),
         };
+        if (
+          options.context?.dataClassification === "local-only" ||
+          route.dataClassification === "local-only"
+        ) {
+          buckets.dataKinds.add("local-only");
+        }
         const sources = [
           escalationInput.text,
           escalationInput.primaryReply,

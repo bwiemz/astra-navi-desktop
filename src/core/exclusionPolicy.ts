@@ -816,24 +816,80 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
 const DOMAIN_CANDIDATE_RE =
   /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\]|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\]|(?:url|uri):)\/\/)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@\\])/gi;
 
-export function extractDomainCandidates(text: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
+interface DomainCandidateMatch {
+  candidate: string;
+  line: string;
+  candStart: number;
+  candEnd: number;
+}
+
+function isEmailAddressDomainMatch(
+  line: string,
+  candStart: number,
+  candidate: string,
+): boolean {
+  if (candStart <= 0 || line[candStart - 1] !== "@") return false;
+  // Email address domains never contain URL path segments or backslashes.
+  if (/[/:\\]/.test(candidate)) return false;
+  let localStart = candStart - 1;
+  while (localStart > 0 && /[A-Za-z0-9._%+-]/.test(line[localStart - 1] ?? "")) {
+    localStart -= 1;
+  }
+  if (localStart === candStart - 1) return false;
+  if (localStart === 0) return true;
+  const prevChar = line[localStart - 1] ?? "";
+  if (/[\s"'`()<>[\]{},;|&=?!#*]/.test(prevChar)) return true;
+  if (prevChar === ":" && /(?:^|[\s"'`()<>[\]{},;|])mailto:$/i.test(line.slice(0, localStart))) {
+    return true;
+  }
+  return false;
+}
+
+function isUrlUserinfoDomainMatch(
+  line: string,
+  candStart: number,
+  candEnd: number,
+): boolean {
+  if (candEnd >= line.length || line[candEnd] !== "@") return false;
+  let tokenStart = candStart;
+  while (tokenStart > 0 && !/[\s"'`()<>[\]{},;|]/.test(line[tokenStart - 1] ?? "")) {
+    tokenStart -= 1;
+  }
+  const tokenPrefix = line.slice(tokenStart, candStart);
+  return /^(?:[a-z][a-z0-9+.-]*:)?\/\/[^\s"'`()<>[\]{},;@]*$/i.test(tokenPrefix);
+}
+
+function scanDomainCandidateMatches(text: string): DomainCandidateMatch[] {
+  const out: DomainCandidateMatch[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
     DOMAIN_CANDIDATE_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = DOMAIN_CANDIDATE_RE.exec(line)) !== null) {
-      const candidate = (m[1] ?? "").trim().replace(/\\/g, "/");
-      if (!candidate) continue;
-      if (!seen.has(candidate)) {
-        seen.add(candidate);
-        out.push(candidate);
+      const rawCand = m[1] ?? "";
+      const candidate = rawCand.trim().replace(/\\/g, "/");
+      if (candidate) {
+        const candEnd = m.index + m[0].length;
+        const candStart = candEnd - rawCand.length;
+        out.push({ candidate, line, candStart, candEnd });
       }
       // Step back 1 char so adjacent delimited tokens (e.g. `@host1,@host2`) are all scanned.
       if (DOMAIN_CANDIDATE_RE.lastIndex > 0) {
         DOMAIN_CANDIDATE_RE.lastIndex -= 1;
       }
+    }
+  }
+  return out;
+}
+
+export function extractDomainCandidates(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(text)) {
+    if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      out.push(candidate);
     }
   }
   return out;
@@ -2487,11 +2543,11 @@ export function collectPrivacySignalsFromValue(
     const decodedText = text.includes("%") ? safePercentDecode(text).trim() : "";
     if (options.scanDomainCandidates) {
       const domainSources =
-        decodedText && decodedText !== text && !/[@]|%40/i.test(text)
-          ? [text, decodedText]
-          : [text];
+        decodedText && decodedText !== text ? [text, decodedText] : [text];
       for (const src of domainSources) {
-        for (const candidate of extractDomainCandidates(src)) {
+        for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(src)) {
+          if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
+          if (isEmailAddressDomainMatch(line, candStart, candidate)) continue;
           if (
             isBankingHostname(candidate.split(/[/:?#\\]/, 1)[0] ?? "") ||
             options.exclusionPolicy?.isExcluded({ url: candidate })

@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Embedder } from "../src/core/embedder.ts";
 import {
+  collectOffMachinePrivacySignals,
   collectPrivacySignalsFromValue,
   ExclusionPolicy,
   extractDomainCandidates,
   extractMemoryPathRefs,
+  findExclusionPolicyViolation,
 } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { extractHostnameFromUrlLike, isBankingUrl, isPrivateWindowTitle } from "../src/core/privacyDefaults.ts";
@@ -1490,5 +1492,61 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
     }
     expect(performance.now() - t0).toBeLessThan(100);
+  });
+
+  it("Tier-5 GAP-8A: screens percent-decoded domains even when @ or %40 appears in text while avoiding false positives on email domains and URL userinfo", async () => {
+    const root = await makeTempDir("astra-excl-gap8a-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const policy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["secret-corp.internal"],
+    });
+
+    const blockedVectors = [
+      "Email alice@example.com about ch%61se.com/login",
+      "Contact alice@example.com re secret-corp%2einternal/admin",
+      "User%40host check ch%61se.com/account",
+      "From: alice%40example.com;ch%61se.com",
+      "Notify alice@example.com?ch%61se.com/portal",
+      "Email alice@example.com about %63hase.com",
+      "Email alice@chase.com/login",
+      "Visit //user:p%40ss@chase.com%2faccounts",
+      "Visit //@chase.com/accounts",
+    ];
+    for (const vec of blockedVectors) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectOffMachinePrivacySignals([vec], buckets, policy);
+      const violation = findExclusionPolicyViolation(buckets, policy);
+      expect(violation, `blocked:${vec}`).not.toBeNull();
+    }
+
+    const benignVectors = [
+      "Email alice@example.com about example.com/docs",
+      "Email alice@chase.com",
+      "Send mailto:alice@secret-corp.internal about docs.example.org/guide",
+      "//user:p%40ss@example.com/public",
+      "https://user:p%40ss@example.com/public",
+      "User%40host check example.com/account",
+    ];
+    for (const vec of benignVectors) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectOffMachinePrivacySignals([vec], buckets, policy);
+      const violation = findExclusionPolicyViolation(buckets, policy);
+      expect(violation, `benign:${vec}`).toBeNull();
+    }
   });
 });

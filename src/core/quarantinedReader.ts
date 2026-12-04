@@ -295,6 +295,9 @@ export class QuarantinedReader {
       titles: new Set<string>(),
       dataKinds: new Set<string>([req.source]),
     };
+    if (req.classification === "local-only") {
+      buckets.dataKinds.add("local-only");
+    }
     collectOffMachinePrivacySignals(
       [
         req.extractionGoal,
@@ -339,52 +342,61 @@ export class QuarantinedReader {
           "id" in this.client && typeof (this.client as ProviderAdapter).id === "string"
             ? (this.client as ProviderAdapter).id
             : req.providerOverride;
-        const shouldEnforceDirect =
-          Boolean(this.dataRoutingPolicy || this.exclusionPolicy) ||
-          (adapterLocality !== undefined && !isLocalOnlyLocality(adapterLocality));
-        if (shouldEnforceDirect) {
-          const effectiveLocality: ProviderLocality = adapterLocality ?? "remote-internet";
-          if (!isLocalOnlyLocality(effectiveLocality)) {
-            const policy = this.dataRoutingPolicy ?? new DataRoutingPolicy();
-            await policy.assertAllowedAsync({
-              paths: [...buckets.paths],
-              apps: [...buckets.apps],
-              urls: [...buckets.urls],
-              titles: [...buckets.titles],
-              provenance: ["outside_tainted"],
-              dataKinds: [...buckets.dataKinds],
-              targetProvider: adapterId,
-              targetLocality: effectiveLocality,
-            });
-            const excl = this.exclusionPolicy ?? new ExclusionPolicy();
-            const violation = findExclusionPolicyViolation(buckets, excl);
-            if (violation) {
-              throw new DataRoutingPolicyViolationError(
-                {
-                  allowed: false,
-                  mode: "local-only",
-                  reason: violation.reason,
-                  matchedRuleId: "exclusion-policy",
-                },
-                effectiveLocality,
-                adapterId,
-              );
-            }
+        const effectiveLocality: ProviderLocality = adapterLocality ?? "remote-internet";
+        if (!isLocalOnlyLocality(effectiveLocality)) {
+          if (req.classification === "local-only") {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: "Explicit local-only classification cannot leave device.",
+              },
+              effectiveLocality,
+              adapterId,
+            );
+          }
+          const policy =
+            this.dataRoutingPolicy ??
+            new DataRoutingPolicy(this.home ? { home: this.home } : undefined);
+          await policy.assertAllowedAsync({
+            paths: [...buckets.paths],
+            apps: [...buckets.apps],
+            urls: [...buckets.urls],
+            titles: [...buckets.titles],
+            provenance: ["outside_tainted"],
+            dataKinds: [...buckets.dataKinds],
+            targetProvider: adapterId,
+            targetLocality: effectiveLocality,
+          });
+          const excl =
+            this.exclusionPolicy ??
+            new ExclusionPolicy(this.home ? { home: this.home } : undefined);
+          const violation = findExclusionPolicyViolation(buckets, excl);
+          if (violation) {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: violation.reason,
+                matchedRuleId: "exclusion-policy",
+              },
+              effectiveLocality,
+              adapterId,
+            );
           }
         }
-        const outboundReq =
-          adapterLocality !== undefined && !isLocalOnlyLocality(adapterLocality)
-            ? {
-                ...completionReq,
-                systemPrompt: scrubTextForCloud(systemPrompt, new Map(), this.home, this.userName),
-                messages: [
-                  {
-                    role: "user" as const,
-                    content: scrubTextForCloud(userContent, new Map(), this.home, this.userName),
-                  },
-                ],
-              }
-            : completionReq;
+        const outboundReq = !isLocalOnlyLocality(effectiveLocality)
+          ? {
+              ...completionReq,
+              systemPrompt: scrubTextForCloud(systemPrompt, new Map(), this.home, this.userName),
+              messages: [
+                {
+                  role: "user" as const,
+                  content: scrubTextForCloud(userContent, new Map(), this.home, this.userName),
+                },
+              ],
+            }
+          : completionReq;
         response = await this.client.complete(outboundReq);
       }
     } catch (err) {

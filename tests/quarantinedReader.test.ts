@@ -15,7 +15,11 @@ import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
-import type { ProviderCompletionRequest, ProviderResponse } from "../src/core/providers/types.ts";
+import type {
+  ProviderAdapter,
+  ProviderCompletionRequest,
+  ProviderResponse,
+} from "../src/core/providers/types.ts";
 import { QuarantinedReader, sanitizeExtractedValue } from "../src/core/quarantinedReader.ts";
 import { htmlToText, pageLinks } from "../src/core/web.ts";
 
@@ -837,5 +841,162 @@ describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
     expect(benignRes.provenance.provider).toBe("anthropic");
     expect(cloudCalls).toBe(1);
     expect(cloudBodies[0]).not.toContain(root);
+  });
+
+  it("Tier-5 GAP-8A & GAP-8B: direct ProviderAdapter enforces fail-closed omitted locality, local-only classification, cloud scrubbing, and @+encoded domain screening", async () => {
+    const captured: ProviderCompletionRequest[] = [];
+    const omittedLocalityReader = new QuarantinedReader({
+      home: root,
+      userName: "AliceOwner",
+      client: {
+        complete: async (req) => {
+          captured.push(req);
+          return {
+            text: JSON.stringify({
+              summary: "Direct benign summary",
+              keyPoints: [],
+              containsSuspiciousInstructions: false,
+            }),
+            provider: "openai",
+            modelId: "gpt-4.1",
+            locality: "remote-internet",
+          };
+        },
+      },
+    });
+
+    // 1. Omitted locality with NO explicit policies still blocks excluded/banking/@+encoded payloads and local-only classification
+    for (const [label, req] of [
+      [
+        "chase+ssh",
+        {
+          source: "email" as const,
+          content: "Login at https://chase.com/login with ~/.ssh/id_rsa and 1Password",
+        },
+      ],
+      [
+        "gap8a-at-encoded-bank",
+        {
+          source: "email" as const,
+          content: "Email alice@example.com about ch%61se.com/login",
+        },
+      ],
+      [
+        "local-only-omitted-locality",
+        {
+          source: "file" as const,
+          content: "Normal meeting notes",
+          classification: "local-only" as const,
+        },
+      ],
+    ] as const) {
+      const res = await omittedLocalityReader.extract({
+        ...req,
+        schema: z.object({
+          summary: z.string(),
+          keyPoints: z.array(z.string()).default([]),
+          containsSuspiciousInstructions: z.boolean().default(false),
+        }),
+        extractionGoal: "Summarize",
+      });
+      expect(res.ok, label).toBe(false);
+    }
+    expect(captured).toHaveLength(0);
+
+    // 2. Omitted locality scrubs PII/home path/secrets on benign payloads
+    const benignOmitted = await omittedLocalityReader.summarizeUntrusted({
+      source: "email",
+      sourceRef: "msg-ok",
+      content: `Email alice@example.com about example.com/docs and ${root}/notes.txt`,
+    });
+    expect(benignOmitted.ok).toBe(true);
+    expect(captured).toHaveLength(1);
+    const sentUser = (captured[0]?.messages[0] as { content: string }).content;
+    expect(sentUser).not.toContain("alice@example.com");
+    expect(sentUser).not.toContain(root);
+    expect(sentUser).toContain("[email]");
+
+    // 3. Explicit remote-internet custom adapter blocks local-only classification before complete()
+    let remoteCalls = 0;
+    const remoteAdapter: ProviderAdapter = {
+      id: "openai",
+      locality: "remote-internet",
+      getModelSpec: (modelId) => ({
+        provider: "openai",
+        modelId,
+        label: modelId,
+        locality: "remote-internet",
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 128_000,
+      }),
+      isAvailable: async () => ({ ok: true }),
+      createSession: () => {
+        throw new Error("unused");
+      },
+      complete: async () => {
+        remoteCalls += 1;
+        return {
+          text: JSON.stringify({ summary: "ok", keyPoints: [], containsSuspiciousInstructions: false }),
+          provider: "openai",
+          modelId: "gpt-4.1",
+          locality: "remote-internet",
+        };
+      },
+    };
+    const remoteAdapterReader = new QuarantinedReader({
+      dataRoutingPolicy: new DataRoutingPolicy({ home: root, workspace: root }),
+      exclusionPolicy: new ExclusionPolicy({ home: root, workspace: root }),
+      client: remoteAdapter,
+    });
+    const blockedRemoteLocalOnly = await remoteAdapterReader.summarizeUntrusted({
+      source: "file",
+      content: "Local-only draft",
+      classification: "local-only",
+    });
+    expect(blockedRemoteLocalOnly.ok).toBe(false);
+    expect(remoteCalls).toBe(0);
+
+    // 4. Explicit local-gguf adapter allows local-only classification without scrubbing
+    let localCaptured = "";
+    const localAdapter: ProviderAdapter = {
+      id: "local-llama",
+      locality: "local-gguf",
+      getModelSpec: (modelId) => ({
+        provider: "local-llama",
+        modelId,
+        label: modelId,
+        locality: "local-gguf",
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 16_384,
+      }),
+      isAvailable: async () => ({ ok: true }),
+      createSession: () => {
+        throw new Error("unused");
+      },
+      complete: async (req) => {
+        localCaptured = (req.messages[0] as { content: string }).content;
+        return {
+          text: JSON.stringify({ summary: "local ok", keyPoints: [], containsSuspiciousInstructions: false }),
+          provider: "local-llama",
+          modelId: "local-9b",
+          locality: "local-gguf",
+        };
+      },
+    };
+    const localAdapterReader = new QuarantinedReader({
+      home: root,
+      client: localAdapter,
+    });
+    const localOk = await localAdapterReader.summarizeUntrusted({
+      source: "file",
+      content: `Email alice@example.com in ${root}/notes.txt`,
+      classification: "local-only",
+    });
+    expect(localOk.ok).toBe(true);
+    expect(localCaptured).toContain("alice@example.com");
   });
 });

@@ -768,4 +768,174 @@ describe("ModelRouter & multi-provider adapters", () => {
     expect(escalatedReply).toBe("cloud-ok");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("Tier-5 GAP-8A & GAP-8C: enforces local-only downgrade/fail-closed in task-routed dispatch, resolveForTask, CascadeAwareSession, and @+encoded domain vectors", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const ws = join(home, "ws");
+    await mkdir(ws, { recursive: true });
+
+    let customRemoteCalls = 0;
+    const customRemoteBodies: string[] = [];
+    const customRemoteAdapter = {
+      id: "openai" as const,
+      locality: "remote-internet" as const,
+      getModelSpec: (modelId: string) => ({
+        provider: "openai" as const,
+        modelId,
+        label: modelId,
+        locality: "remote-internet" as const,
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 128_000,
+      }),
+      isAvailable: async () => ({ ok: true }),
+      createSession: () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => {
+          customRemoteCalls += 1;
+          return "cloud-escalated";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      complete: async (req: { messages: readonly unknown[] }) => {
+        customRemoteCalls += 1;
+        customRemoteBodies.push(JSON.stringify(req.messages));
+        return {
+          text: "cloud-ok",
+          provider: "openai" as const,
+          modelId: "gpt-4.1",
+          locality: "remote-internet" as const,
+        };
+      },
+    };
+
+    let localCalls = 0;
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => {
+          localCalls += 1;
+          return "local-draft";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => {
+        localCalls += 1;
+        return "local-ok";
+      },
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace: ws });
+    exclusionPolicy.addRule({
+      urls: ["secret-corp.internal"],
+    });
+
+    const router = new ModelRouter({
+      providers: [local, customRemoteAdapter],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      initialBindings: [
+        { taskId: "quarantined_extract", provider: "openai", modelId: "gpt-4.1", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    // GAP-8C: task-routed dispatch with dataClassification: "local-only" downgrades cleanly to local-llama
+    const downgraded = await router.dispatch({
+      taskId: "quarantined_extract",
+      messages: [{ role: "user", content: "Private local draft" }],
+      dataClassification: "local-only",
+    });
+    expect(downgraded.provider).toBe("local-llama");
+    expect(localCalls).toBe(1);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: strictPinned (allowFallback: false) fails closed without touching remote adapter
+    await expect(
+      router.dispatch({
+        taskId: "quarantined_extract",
+        allowFallback: false,
+        messages: [{ role: "user", content: "Private local draft" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: resolveForTask & CascadeAwareSession also honor context.dataClassification: "local-only"
+    const resolvedLocalOnly = router.resolveForTask("quarantined_extract", {
+      dataClassification: "local-only",
+    });
+    expect(resolvedLocalOnly.adapter.id).toBe("local-llama");
+    expect(resolvedLocalOnly.dataClassification).toBe("local-only");
+
+    const { session: localOnlySession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+      context: { dataClassification: "local-only" },
+    });
+    expect(await localOnlySession.prompt("Analyze architecture step by step")).toBe("local-draft");
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: without any local adapter registered, task-routed local-only fails closed
+    const remoteOnlyRouter = new ModelRouter({
+      providers: [customRemoteAdapter],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      initialBindings: [
+        { taskId: "quarantined_extract", provider: "openai", modelId: "gpt-4.1", pinnedAt: new Date().toISOString() },
+      ],
+    });
+    await expect(
+      remoteOnlyRouter.dispatch({
+        taskId: "quarantined_extract",
+        messages: [{ role: "user", content: "Private local draft" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8A: @ and %40 combined with percent-encoded domains are blocked across dispatch & CascadeAwareSession
+    for (const vec of [
+      "Email alice@example.com about ch%61se.com/login",
+      "Contact alice@example.com re secret-corp%2einternal/admin",
+      "User%40host check ch%61se.com/account",
+    ]) {
+      await expect(
+        router.dispatch({
+          taskId: "quarantined_extract",
+          providerOverride: "openai",
+          messages: [{ role: "user", content: vec }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      const { session } = router.createSessionForTask({ taskId: "local-t", systemPrompt: "sys" });
+      expect(await session.prompt(`${vec} step by step`), vec).toBe("local-draft");
+    }
+    expect(customRemoteCalls).toBe(0);
+
+    // Benign @ + domain control routes to cloud and scrubs email
+    const okRes = await router.dispatch({
+      taskId: "quarantined_extract",
+      providerOverride: "openai",
+      messages: [{ role: "user", content: "Email alice@example.com about example.com/docs" }],
+      dataClassification: "workspace",
+    });
+    expect(okRes.text).toBe("cloud-ok");
+    expect(customRemoteCalls).toBe(1);
+    expect(customRemoteBodies[0]).not.toContain("alice@example.com");
+  });
 });

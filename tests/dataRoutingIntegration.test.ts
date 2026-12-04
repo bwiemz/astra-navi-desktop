@@ -2621,4 +2621,177 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       await worker.close();
     }
   });
+
+  it("Tier-5 GAP-8A: blocks @/%40 + percent-encoded domains across Brain.runTurn, filterHistoryForCloud, assertOffMachinePayloadAllowed, sideQuestion, and openWorker while allowing benign email+domain", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const cloudBodies: string[] = [];
+    let cloudCalls = 0;
+    const fetchSpy = (async (_input: string | URL | Request, init?: RequestInit) => {
+      cloudCalls += 1;
+      const body = typeof init?.body === "string" ? init.body : "";
+      cloudBodies.push(body);
+      if (body.includes('"response_format"') || body.includes("claimed")) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.includes('"stream":true')) {
+        return sseJsonResponse({ choices: [{ delta: { content: "Cloud ok." } }] });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-side-ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const policy = new DataRoutingPolicy({ home, workspace });
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, urls: ["secret-corp.internal"] });
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-openai-gap8a-1234",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const router = new ModelRouter({ dataRoutingPolicy: policy, exclusionPolicy, home });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-openai-gap8a-1234",
+        fetchImpl: fetchSpy,
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      providerConfigs: () => config.value.providers,
+      home,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const gap8Vectors = [
+      "Email alice@example.com about ch%61se.com/login",
+      "Contact alice@example.com re secret-corp%2einternal/admin",
+      "User%40host check ch%61se.com/account",
+    ];
+    const benignControl = "Email alice@example.com about example.com/docs";
+
+    // 1. filterHistoryForCloud & assertOffMachinePayloadAllowed
+    const filtered = await (
+      engine as unknown as {
+        filterHistoryForCloud(
+          h: unknown[],
+          p: string,
+          l: string,
+        ): Promise<Array<{ type: string; text?: string }>>;
+      }
+    ).filterHistoryForCloud(
+      [...gap8Vectors.map((text) => ({ type: "user" as const, text })), { type: "user" as const, text: benignControl }],
+      "openai",
+      "remote-internet",
+    );
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]?.text).toBe(benignControl);
+
+    for (const vec of gap8Vectors) {
+      await expect(
+        (
+          engine as unknown as {
+            assertOffMachinePayloadAllowed(scope: "remote-internet", values: unknown[]): Promise<void>;
+          }
+        ).assertOffMachinePayloadAllowed("remote-internet", [vec]),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+    }
+
+    // 2. Brain.runTurn blocks all GAP-8A vectors before fetch, while allowing benign control
+    const brainErrors: string[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine,
+      historyFile: join(dir, "history.json"),
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      canPromptOffMachineConsent: false,
+      emit: (ev) => {
+        if (ev.type === "error") brainErrors.push(ev.message);
+      },
+    });
+    for (const vec of gap8Vectors) {
+      const prev = brainErrors.length;
+      brain.send(vec, { cloudConsent: true });
+      await brain.whenIdle();
+      expect(brainErrors.length, vec).toBe(prev + 1);
+    }
+    expect(cloudCalls).toBe(0);
+
+    brain.send(benignControl, { cloudConsent: true });
+    await brain.whenIdle();
+    expect(cloudCalls).toBeGreaterThanOrEqual(1);
+    expect(cloudBodies.join("\n")).not.toContain("alice@example.com");
+    await brain.dispose();
+
+    // 3. OpenAI-compatible LocalEngine sideQuestion & openWorker block GAP-8A vectors before fetch
+    const callsAfterBrain = cloudCalls;
+    const remoteEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-gap8a.example.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-remote-gap8a-1234",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      home,
+      fetchImpl: fetchSpy,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+    const worker = await remoteEngine.openWorker("Research assistant instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      for (const vec of gap8Vectors) {
+        await expect(remoteEngine.sideQuestion("Summarize", vec)).rejects.toThrow(
+          DataRoutingPolicyViolationError,
+        );
+        await expect(worker.session.prompt(vec)).rejects.toThrow(DataRoutingPolicyViolationError);
+      }
+      expect(cloudCalls).toBe(callsAfterBrain);
+      const okSide = await remoteEngine.sideQuestion("Summarize", benignControl);
+      expect(okSide).toBe("cloud-side-ok");
+      expect(cloudBodies[cloudBodies.length - 1]).not.toContain("alice@example.com");
+    } finally {
+      await worker.close();
+    }
+  });
 });
