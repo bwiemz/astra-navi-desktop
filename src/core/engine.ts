@@ -795,11 +795,13 @@ export class LocalEngine {
 
   unbindTaskModel(taskId: string): boolean {
     if (!this.modelRouter) return false;
-    if (taskId === this.activeTaskId) {
+    // Tasks without a binding of their own follow "default", so it can move the active one.
+    const movesActive = taskId === this.activeTaskId || taskId === "default";
+    if (movesActive) {
       this.syncHistoryFromActiveSession();
     }
     const removed = this.modelRouter.unbindTask(taskId);
-    if (removed && taskId === this.activeTaskId) {
+    if (removed && movesActive) {
       this.routedStale = true;
     }
     return removed;

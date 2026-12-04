@@ -421,9 +421,12 @@ export class ModelRouter {
     return { ...binding };
   }
 
+  /**
+   * Takes a task's binding away. Unbinding "default" is allowed: tasks without a binding
+   * of their own then use her local model again (see `getBinding`).
+   */
   unbindTask(taskId: string): boolean {
-    if (taskId === "default") return false;
-    return this.bindings.delete(taskId);
+    return this.bindings.delete(taskId.trim() || "default");
   }
 
   getDirectBinding(taskId = "default"): ModelBinding | undefined {

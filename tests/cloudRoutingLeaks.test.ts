@@ -528,3 +528,44 @@ describe("cloud routing leaks: a one-off --model applies to exactly one turn", (
     expect(bodiesContaining(cloud, "without consent")).toEqual([]);
   });
 });
+
+describe("cloud routing leaks: the default task can be unbound", () => {
+  it("sends nothing more to the cloud once the default binding is removed over RPC", async () => {
+    const { daemon, cloud, localPrompts, rpc } = await startCloudDaemon();
+    // Control: while bound, the default task does go to the cloud.
+    await daemon.sendChat({ taskId: "default", text: "Before unbinding.", cloudConsent: true });
+    const whileBound = cloud.modelRequests().length;
+    expect(whileBound).toBeGreaterThan(0);
+
+    expect(await rpc("model.unbindTask", { taskId: "default" })).toEqual({ removed: true });
+    // A client that remembered consent for the old target still sends cloudConsent.
+    await daemon.sendChat({
+      taskId: "default",
+      text: "After unbinding: my PIN is 5512.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toHaveLength(whileBound);
+    expect(bodiesContaining(cloud, "5512")).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes("After unbinding"))).toBe(true);
+    expect(daemon.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
+    expect(daemon.getConfigStore().value.routing.bindings["default"]).toBeUndefined();
+  });
+
+  it("drops a binding taken out of the config when the config is synced", async () => {
+    const { daemon, cloud, localPrompts } = await startCloudDaemon();
+    const store = daemon.getConfigStore();
+    await store.update({ routing: { ...store.value.routing, bindings: {} } });
+    daemon.syncRoutingAndOfflineFromConfig();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Settings say local now: my PIN is 5512.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes("Settings say local now"))).toBe(true);
+    expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(false);
+  });
+});

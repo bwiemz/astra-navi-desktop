@@ -1394,6 +1394,10 @@ export class AstraDaemon {
     }
     if (this.modelRouter) {
       this.registerProvidersFromConfig(cfg);
+      // A binding taken out of the config (Settings, a hand edit) is taken off the router too.
+      for (const { taskId } of this.modelRouter.listBindings()) {
+        if (!Object.hasOwn(cfg.routing.bindings, taskId)) this.modelRouter.unbindTask(taskId);
+      }
       for (const [taskId, binding] of Object.entries(cfg.routing.bindings)) {
         this.modelRouter.bindTask({
           taskId,
