@@ -962,7 +962,7 @@ export async function runCli(
           items: {
             id: string;
             text: string;
-            reason: string;
+            question: string;
             conflictsWith: { id: string; text: string }[];
           }[];
         };
@@ -972,7 +972,7 @@ export async function runCli(
           out.write("Nothing is waiting for your review.\n");
         } else {
           for (const item of result.items) {
-            out.write(`- [${item.id}] ${item.text}\n    ${item.reason}\n`);
+            out.write(`- [${item.id}] ${item.text}\n    ${item.question}\n`);
             for (const other of item.conflictsWith) {
               out.write(`    disagrees with [${other.id}] ${other.text}\n`);
             }

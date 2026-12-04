@@ -99,7 +99,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
         const reviewBadge = document.createElement("span");
         reviewBadge.className = "mcp-badge mcp-badge-off";
         reviewBadge.textContent = "Needs your review";
-        reviewBadge.title = `${entry.needsReview.reason} (disagrees with ${entry.needsReview.conflictsWith.join(", ")})`;
+        reviewBadge.title = `${entry.needsReview.question} (disagrees with ${entry.needsReview.conflictsWith.join(", ")})`;
         badgeGroup.append(reviewBadge);
       }
 

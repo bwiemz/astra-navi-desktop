@@ -750,6 +750,20 @@ export function registerMemorySubsystem(
     return { store, memory, dataDir: ctxRef?.dataDir ?? daemon.getDataDir() };
   };
 
+  /** A note's review as the owner may see it now: excluded notes on either side are left out. */
+  const reviewVisibleTo = (
+    memory: MemoryStore,
+    item: Memory,
+  ): ReturnType<MemoryStore["reviewOf"]> => {
+    if (deps.exclusionPolicy?.isMemoryExcluded(item)) return null;
+    const review = memory.reviewOf(item);
+    if (!review) return null;
+    const conflictsWith = review.conflictsWith.filter(
+      (other) => deps.exclusionPolicy?.isMemoryExcluded(other) !== true,
+    );
+    return conflictsWith.length > 0 ? { ...review, conflictsWith } : null;
+  };
+
   daemon.registerSubsystem("memory", {
     start(ctx) {
       ctxRef = ctx;
@@ -817,7 +831,7 @@ export function registerMemorySubsystem(
         if (!found || deps.exclusionPolicy?.isMemoryExcluded(found)) {
           throw new Error(`Memory "${id}" not found.`);
         }
-        return inspectMemoryItem(found);
+        return inspectMemoryItem(found, reviewVisibleTo(memory, found));
       },
 
       "memory.edit": async (params) => {
@@ -850,7 +864,7 @@ export function registerMemorySubsystem(
           if (!res) throw new Error(`Memory "${id}" not found.`);
           updated = res;
         }
-        return inspectMemoryItem(updated);
+        return inspectMemoryItem(updated, reviewVisibleTo(memory, updated));
       },
 
       "memory.forget": async (params) => {
@@ -869,28 +883,37 @@ export function registerMemorySubsystem(
       },
 
       // Notes a background pass found to disagree; nothing was changed on the owner's behalf.
+      // The question and the other notes' words are read from the notes as they are now, so a
+      // forgotten or excluded note never shows up here.
       "memory.review.list": () => {
         const { memory } = resolveContext();
-        const visible = (m: Memory): boolean => !deps.exclusionPolicy?.isMemoryExcluded(m);
-        return {
-          items: memory
-            .needingReview()
-            .filter((entry) => visible(entry.memory))
-            .map((entry) => ({
-              ...inspectMemoryItem(entry.memory),
-              reason: entry.memory.reviewNeeded?.reason ?? "",
-              flaggedAt: entry.memory.reviewNeeded?.flaggedAt ?? null,
-              conflictsWith: entry.conflictsWith
-                .filter(visible)
-                .map((other) => ({ id: other.id, kind: other.kind, text: other.text })),
+        const items = [];
+        for (const entry of memory.needingReview()) {
+          const review = reviewVisibleTo(memory, entry.memory);
+          if (!review) continue;
+          items.push({
+            ...inspectMemoryItem(entry.memory, review),
+            code: review.code,
+            question: review.question,
+            flaggedAt: review.flaggedAt,
+            conflictsWith: review.conflictsWith.map((other) => ({
+              id: other.id,
+              kind: other.kind,
+              text: other.text,
             })),
-        };
+          });
+        }
+        return { items };
       },
 
       "memory.review.resolve": async (params) => {
         const { memory } = resolveContext();
         const id = typeof params["id"] === "string" ? params["id"].trim() : "";
         if (!id) throw new Error('memory.review.resolve requires a non-empty "id".');
+        const existing = memory.get(id);
+        if (!existing || deps.exclusionPolicy?.isMemoryExcluded(existing)) {
+          return { ok: true, resolved: false, id };
+        }
         const resolved = await memory.resolveReview(id);
         return { ok: true, resolved, id };
       },

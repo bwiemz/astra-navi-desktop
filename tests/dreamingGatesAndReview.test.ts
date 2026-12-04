@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -24,6 +25,21 @@ afterEach(async () => {
     if (d) await rm(d, { recursive: true, force: true });
   }
 });
+
+/** Lists every file under `dir`, relative, without following links. */
+async function filesUnder(dir: string): Promise<string[]> {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = async (rel: string): Promise<void> => {
+    for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
+      const next = rel ? join(rel, entry.name) : entry.name;
+      if (entry.isDirectory()) await walk(next);
+      else if (entry.isFile()) out.push(next);
+    }
+  };
+  await walk("");
+  return out.sort();
+}
 
 /** Every machine gate open except the ones a test closes. */
 const OPEN_WINDOW: Partial<DreamingWindowState> = {
@@ -272,6 +288,125 @@ describe("dreaming never merges a fact with its own denial", () => {
       expect(report.reviewQueued.map((item) => [...item.ids].sort())).toContainEqual(
         [older.memory.id, newer.memory.id].sort(),
       );
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("a review mark keeps no words of a forgotten or excluded note anywhere", async () => {
+    const { daemon, dir, run } = await startDaemon(() => ({ ...OPEN_WINDOW }));
+    const CANARY = "Quillfeather";
+    try {
+      const memory = daemon.getMemoryStore();
+      if (!memory) throw new Error("expected the memory store");
+      const rpc = async (name: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+        const handler = daemon.getRegisteredRpcHandler(name);
+        if (!handler) throw new Error(`${name} is not registered`);
+        return handler(params, { emitEvent: () => undefined });
+      };
+      const kept = await memory.save({
+        kind: "profile",
+        text: "I am allergic to penicillin",
+        source: "explicit",
+        validFrom: "2026-11-20T09:00:00.000Z",
+      });
+      const forgotten = await memory.save({
+        kind: "profile",
+        text: `I am not allergic to penicillin, says Dr ${CANARY}`,
+        source: "explicit",
+        validFrom: "2026-11-10T09:00:00.000Z",
+      });
+      const excludedLater = await memory.save({
+        kind: "profile",
+        text: "I am not allergic to penicillin anymore",
+        source: "explicit",
+        tags: ["app:SecretVaultApp"],
+        validFrom: "2026-11-01T09:00:00.000Z",
+      });
+      const keptId = kept.memory.id;
+      // Both denials sit next to the statement; they are not close enough to each other to merge.
+      storeVector(daemon, keptId, nearVector(0));
+      storeVector(daemon, forgotten.memory.id, nearVector(0.25));
+      storeVector(daemon, excludedLater.memory.id, nearVector(-0.25));
+
+      const report = await run({});
+      expect(report.ran).toBe(true);
+      expect(memory.get(keptId)?.reviewNeeded?.conflictsWith.sort()).toEqual(
+        [forgotten.memory.id, excludedLater.memory.id].sort(),
+      );
+      // The saved mark is ids and a code: no note's words.
+      expect(JSON.stringify(memory.get(keptId))).not.toContain(CANARY);
+      for (const item of report.reviewQueued) expect(item.reason).not.toContain("penicillin");
+
+      await rpc("memory.forget", { id: forgotten.memory.id });
+      // The mark still names the other denial, and nothing of the forgotten one.
+      expect(memory.get(keptId)?.reviewNeeded?.conflictsWith).toEqual([excludedLater.memory.id]);
+      expect(JSON.stringify(memory.get(keptId))).not.toContain(CANARY);
+      const listed = (await rpc("memory.review.list")) as {
+        items: { id: string; question: string; conflictsWith: { id: string }[] }[];
+      };
+      expect(JSON.stringify(listed)).not.toContain(CANARY);
+      expect(listed.items.find((item) => item.id === keptId)?.conflictsWith).toEqual([
+        expect.objectContaining({ id: excludedLater.memory.id }),
+      ]);
+      expect(JSON.stringify(await rpc("memory.inspect", { id: keptId }))).not.toContain(CANARY);
+
+      // Excluding the other denial afterwards hides it from every review view, and with no
+      // visible counterpart left the kept note is not waiting for anything.
+      memory.getExclusionPolicy()?.addRule({ apps: ["SecretVaultApp"] });
+      const afterExclusion = (await rpc("memory.review.list")) as { items: unknown[] };
+      expect(afterExclusion.items).toEqual([]);
+      const inspected = (await rpc("memory.inspect", { id: keptId })) as {
+        needsReview?: unknown;
+      };
+      expect(inspected.needsReview).toBeUndefined();
+      expect(JSON.stringify(inspected)).not.toContain("anymore");
+    } finally {
+      await daemon.stop();
+    }
+
+    // Nothing on disk holds the forgotten note's words: not the memory file, not her.db.
+    for (const file of await filesUnder(dir)) {
+      const bytes = await readFile(join(dir, file));
+      expect(bytes.includes(Buffer.from(CANARY)), file).toBe(false);
+    }
+  });
+
+  it("an excluded note never produces a review item", async () => {
+    const { daemon, run } = await startDaemon(() => ({ ...OPEN_WINDOW }));
+    try {
+      const memory = daemon.getMemoryStore();
+      if (!memory) throw new Error("expected the memory store");
+      const visible = await memory.save({
+        kind: "profile",
+        text: "I am allergic to penicillin",
+        source: "explicit",
+      });
+      const excluded = await memory.save({
+        kind: "profile",
+        text: "I am not allergic to penicillin",
+        source: "explicit",
+        tags: ["app:SecretVaultApp"],
+      });
+      storeVector(daemon, visible.memory.id, nearVector(0));
+      storeVector(daemon, excluded.memory.id, nearVector(0.25));
+      // Saving into an excluded app is refused outright, so the owner excludes it afterwards.
+      memory.getExclusionPolicy()?.addRule({ apps: ["SecretVaultApp"] });
+
+      const report = await run({});
+      expect(report.ran).toBe(true);
+      expect(report.reviewQueued).toEqual([]);
+      expect(memory.get(visible.memory.id)?.reviewNeeded).toBeUndefined();
+      expect(memory.get(excluded.memory.id)?.reviewNeeded).toBeUndefined();
+      // Marking by hand is refused too: an excluded note can neither get nor cause a mark.
+      expect(
+        await memory.flagForReview([visible.memory.id, excluded.memory.id], "opposite_polarity"),
+      ).toEqual([]);
+      const listed = (await daemon.getRegisteredRpcHandler("memory.review.list")?.(
+        {},
+        { emitEvent: () => undefined },
+      )) as { items: unknown[] };
+      expect(listed.items).toEqual([]);
     } finally {
       await daemon.stop();
     }

@@ -88,6 +88,21 @@ export interface OwnerRuleAuthority {
   readOutsideText?: boolean;
 }
 
+/** Why notes were marked "needs your review". Stored as a code: no note text is copied. */
+export const REVIEW_CODES = [
+  "opposite_polarity",
+  "slot_disagreement",
+  "inferred_vs_owner",
+] as const;
+export type ReviewCode = (typeof REVIEW_CODES)[number];
+
+/** The question put to the owner for each review code, built when the mark is shown. */
+export const REVIEW_QUESTIONS: Readonly<Record<ReviewCode, string>> = {
+  opposite_polarity: "These notes say opposite things. Which one is true?",
+  slot_disagreement: "These notes give different answers about the same thing. Which is current?",
+  inferred_vs_owner: "A newer guess disagrees with what you said. Which one is true?",
+};
+
 const MemorySchema = z.object({
   id: z.string(),
   kind: z.enum(MEMORY_KINDS),
@@ -149,14 +164,15 @@ const MemorySchema = z.object({
   /** Source connector URI if originated from a connector. */
   connectorUri: z.string().max(1000).optional(),
   /**
-   * Set when a background pass found other notes that say the opposite of this one. Both
-   * stay exactly as they were until the owner decides which is true; nothing is merged,
-   * superseded or deleted on their behalf.
+   * Set when a background pass found other notes that disagree with this one. Both stay
+   * exactly as they were until the owner decides which is true; nothing is merged,
+   * superseded or deleted on their behalf. Holds only IDs and a reason code, never any
+   * note's words, so forgetting or excluding the other note leaves no copy of it here.
    */
   reviewNeeded: z
     .object({
-      reason: z.string().max(240),
-      conflictsWith: z.array(z.string()).max(16),
+      code: z.enum(REVIEW_CODES),
+      conflictsWith: z.array(z.string().max(120)).max(16),
       flaggedAt: z.string(),
     })
     .optional(),
@@ -2149,13 +2165,17 @@ export class MemoryStore {
    */
   async flagForReview(
     ids: readonly string[],
-    reason: string,
+    code: ReviewCode,
     options: { at?: string } = {},
   ): Promise<string[]> {
     this.assertWritable();
     const at = options.at ?? new Date().toISOString();
-    const group = [...new Set(ids)];
-    const cleanReason = oneLine(reason).slice(0, 240) || "Disagrees with another note.";
+    // Only notes the owner can see take part: an excluded note never gets, or causes, a mark.
+    const group = [...new Set(ids)].filter((id) => {
+      const memory = this.memories.find((m) => m.id === id);
+      return memory !== undefined && this.exclusionPolicy?.isMemoryExcluded(memory) !== true;
+    });
+    if (group.length < 2) return [];
     const flagged: string[] = [];
     for (const id of group) {
       const memory = this.memories.find((m) => m.id === id);
@@ -2163,7 +2183,7 @@ export class MemoryStore {
       const others = group.filter((other) => other !== id);
       const prior = memory.reviewNeeded;
       memory.reviewNeeded = {
-        reason: prior?.reason ?? cleanReason,
+        code: prior?.code ?? code,
         conflictsWith: [...new Set([...(prior?.conflictsWith ?? []), ...others])].slice(0, 16),
         flaggedAt: prior?.flaggedAt ?? at,
       };
@@ -2174,20 +2194,53 @@ export class MemoryStore {
   }
 
   /**
-   * Notes waiting for the owner to settle a disagreement, with the other notes involved
-   * that still exist. A mark whose every counterpart has since been forgotten is not listed.
+   * The live view of a note's review mark: the question to put to the owner and the other
+   * notes involved that still exist, are current and are not excluded. Null when the note
+   * has no mark, is itself excluded, or none of its counterparts is left.
    */
-  needingReview(namespace?: string): { memory: Memory; conflictsWith: Memory[] }[] {
-    const out: { memory: Memory; conflictsWith: Memory[] }[] = [];
+  reviewOf(memory: Memory): {
+    code: ReviewCode;
+    question: string;
+    conflictsWith: Memory[];
+    flaggedAt: string;
+  } | null {
+    const mark = memory.reviewNeeded;
+    if (!mark) return null;
+    if (this.exclusionPolicy?.isMemoryExcluded(memory)) return null;
+    if (memory.validUntil !== undefined && memory.validUntil !== null) return null;
+    const others = mark.conflictsWith
+      .map((id) => this.memories.find((m) => m.id === id))
+      .filter(
+        (m): m is Memory =>
+          m !== undefined &&
+          (m.validUntil ?? null) === null &&
+          this.exclusionPolicy?.isMemoryExcluded(m) !== true,
+      );
+    if (others.length === 0) return null;
+    return {
+      code: mark.code,
+      question: REVIEW_QUESTIONS[mark.code],
+      conflictsWith: others,
+      flaggedAt: mark.flaggedAt,
+    };
+  }
+
+  /**
+   * Notes waiting for the owner to settle a disagreement, with the other notes involved.
+   * A mark whose every counterpart has been forgotten, invalidated or excluded is not listed.
+   */
+  needingReview(namespace?: string): {
+    memory: Memory;
+    code: ReviewCode;
+    question: string;
+    conflictsWith: Memory[];
+    flaggedAt: string;
+  }[] {
+    const out: ReturnType<MemoryStore["needingReview"]> = [];
     for (const memory of this.memories) {
-      if (!memory.reviewNeeded) continue;
       if (namespace !== undefined && memory.namespace !== namespace) continue;
-      if (memory.validUntil !== undefined && memory.validUntil !== null) continue;
-      const others = memory.reviewNeeded.conflictsWith
-        .map((id) => this.memories.find((m) => m.id === id))
-        .filter((m): m is Memory => m !== undefined && (m.validUntil ?? null) === null);
-      if (others.length === 0) continue;
-      out.push({ memory, conflictsWith: others });
+      const review = this.reviewOf(memory);
+      if (review) out.push({ memory, ...review });
     }
     return out;
   }

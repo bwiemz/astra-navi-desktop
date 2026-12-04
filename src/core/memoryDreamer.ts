@@ -7,9 +7,11 @@ import {
   isTrustedProvenance,
   isUntrustedOrLocalOnlyMemory,
   searchableText,
+  REVIEW_QUESTIONS,
   type Memory,
   type MemoryStore,
   type ProvenanceClass,
+  type ReviewCode,
 } from "./memory.ts";
 import { oppositePolarity } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
@@ -100,9 +102,15 @@ export interface DreamingRunDeps {
   now?: () => Date;
 }
 
-/** Notes found to disagree, left untouched and marked for the owner to settle. */
+/**
+ * Notes found to disagree, left untouched and marked for the owner to settle. Only ids and a
+ * fixed code are kept: no words from the notes, so forgetting or excluding one of them leaves
+ * nothing of it behind in the other's mark.
+ */
 export interface DreamReviewItem {
   ids: string[];
+  code: ReviewCode;
+  /** The fixed question for `code`; never note text. */
   reason: string;
 }
 
@@ -125,17 +133,6 @@ export interface DreamingReport {
 
 function normalizeKey(text: string): string {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
-}
-
-/** A short quote of a note for a review prompt. */
-function clip(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > 60 ? `${flat.slice(0, 57)}...` : flat;
-}
-
-/** The `(subject, field)` a structured note is about, for a review prompt. */
-function slotLabel(memory: Memory): string {
-  return `${memory.subject ?? ""} ${memory.field ?? ""}`.trim() || "this";
 }
 
 /** Two notes about one `(subject, field)` hold the same belief: same value, same polarity. */
@@ -356,12 +353,17 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const invalidatedIds: string[] = [];
   const conflictsForOwner: DreamConflict[] = [];
   const reviewQueued: DreamReviewItem[] = [];
-  const queueReview = (ids: readonly string[], reason: string): void => {
-    const unique = [...new Set(ids)];
+  const exclusion = memory.getExclusionPolicy();
+  const queueReview = (ids: readonly string[], code: ReviewCode): void => {
+    // An excluded note never takes part in a review, not even as the other half of one.
+    const unique = [...new Set(ids)].filter((id) => {
+      const item = memory.get(id);
+      return item !== undefined && exclusion?.isMemoryExcluded(item) !== true;
+    });
     if (unique.length < 2) return;
     const key = [...unique].sort().join("|");
     if (reviewQueued.some((item) => [...item.ids].sort().join("|") === key)) return;
-    reviewQueued.push({ ids: unique, reason });
+    reviewQueued.push({ ids: unique, code, reason: REVIEW_QUESTIONS[code] });
   };
   let edgesConsolidated = 0;
 
@@ -466,10 +468,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         // Close in meaning but one says the reverse of the other: a contradiction for the
         // owner, never a duplicate. Neither note is merged or invalidated.
         if (oppositePolarity(canonical.text, other.text)) {
-          queueReview(
-            [canonical.id, other.id],
-            `These notes say opposite things ("${clip(canonical.text)}" / "${clip(other.text)}"); which one is true?`,
-          );
+          queueReview([canonical.id, other.id], "opposite_polarity");
           continue;
         }
         consumed.add(other.id);
@@ -547,10 +546,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       }
     }
     if (disagreeing.length > 0) {
-      queueReview(
-        [latest.id, ...disagreeing],
-        `Notes about ${slotLabel(latest)} disagree; which one is current?`,
-      );
+      queueReview([latest.id, ...disagreeing], "slot_disagreement");
     }
   };
   const bySlot = new Map<string, Memory[]>();
@@ -592,10 +588,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
           reason: `Inferred belief "${topInferred.value ?? topInferred.text}" disagrees with owner_direct "${topOwner.value ?? topOwner.text}"; awaiting owner confirmation.`,
         });
         if (!sameBelief(topOwner, topInferred)) {
-          queueReview(
-            [topOwner.id, topInferred.id],
-            `A newer guess about ${slotLabel(topOwner)} disagrees with what you said; which one is true?`,
-          );
+          queueReview([topOwner.id, topInferred.id], "inferred_vs_owner");
         }
       } else {
         // The owner's own newer or pinned word replaces older guesses about the same thing.
@@ -647,7 +640,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Mark every contradiction on the notes themselves so the owner sees it wherever they look
   // at memory. Nothing about the notes changes besides that mark.
   for (const item of reviewQueued) {
-    await memory.flagForReview(item.ids, item.reason, { at: nowIso });
+    await memory.flagForReview(item.ids, item.code, { at: nowIso });
   }
 
   // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
