@@ -1,5 +1,5 @@
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
-import { guarded, type ToolHost } from "./agentTools.ts";
+import { guarded, noteScreenSeen, type ToolHost } from "./agentTools.ts";
 import { assertAntiCheatBoundary, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
@@ -26,7 +26,6 @@ import { TOOLS } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
-  isWindowAllowlisted,
   sanitizeVisualText,
   type VisualCaptureSource,
 } from "./riskRules.ts";
@@ -287,18 +286,8 @@ export function createDesktopTools(
                   app?: string,
                   title?: string,
                 ): void => {
-                  const allowlisted = isWindowAllowlisted(
-                    { source, ...(app ? { app } : {}), ...(title ? { title } : {}) },
-                    allowlist,
-                  );
-                  if (!allowlisted) {
-                    host.noteOutsideText();
-                    services.onVisualTaint?.({
-                      source,
-                      ...(app ? { app } : {}),
-                      ...(title ? { title } : {}),
-                    });
-                  }
+                  const seen = { source, ...(app ? { app } : {}), ...(title ? { title } : {}) };
+                  if (noteScreenSeen(host, seen, allowlist)) services.onVisualTaint?.(seen);
                 };
 
                 const ownApps = services.ownApps ?? ["ai-chan-desktop"];

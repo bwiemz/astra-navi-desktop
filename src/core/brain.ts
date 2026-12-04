@@ -1606,10 +1606,6 @@ export class Brain {
                       ...(deps.semanticResolver && !deps.desktop.semanticResolver
                         ? { semanticResolver: deps.semanticResolver }
                         : {}),
-                      onVisualTaint: (event) => {
-                        this.visualTaint = { source: event.app ?? event.source };
-                        deps.desktop?.onVisualTaint?.(event);
-                      },
                     })
                   : {}),
                 ...(deps.hands && deps.config.value.hands.inPrograms
@@ -2785,6 +2781,11 @@ export class Brain {
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
         this.readOutsideText = true;
+      },
+      // Every tool that pictures the screen (looking, finding words to click, grounding a
+      // click, a workflow step that does either) latches here, through `noteScreenSeen`.
+      noteVisualTaint: (seen) => {
+        this.visualTaint = { source: seen.app ?? seen.source };
       },
       noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;

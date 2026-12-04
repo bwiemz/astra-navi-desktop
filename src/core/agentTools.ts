@@ -39,12 +39,15 @@ import type { DataClassification } from "./providers/types.ts";
 import {
   canonical,
   classifyApprovalRisk,
+  DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isBroadPath,
   isInside,
   isPrivatePath,
   isSensitivePath,
+  isWindowAllowlisted,
   sanitizeVisualText,
   type PermissionRiskLevel,
+  type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { describeRequest } from "./requestWords.ts";
 import { sanitizeExtractedValue, type QuarantinedReader } from "./quarantinedReader.ts";
@@ -196,6 +199,12 @@ export interface ToolHost {
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
   /**
+   * Records that what she saw on screen, in a window off the safe-window allowlist, is now
+   * part of the conversation (the VPI-Bench visual taint latch). Called through
+   * `noteScreenSeen`, which checks the allowlist first.
+   */
+  noteVisualTaint?(seen: VisualCaptureTarget): void;
+  /**
    * Latches the current turn and session as having read strictly local-only data (F18b).
    * `sources` names where it came from when that is known: `connector:email` for a connector,
    * `connector-item:<id>` for each connector item read.
@@ -288,6 +297,24 @@ export interface ToolHost {
    * as for her research process, whose whole job is searching.
    */
   searchesPerReply?: number;
+}
+
+/**
+ * She has taken a picture of the screen, or of a window on it, and what it showed may
+ * reach her or decide what a tool does. Unless the window is on the safe-window allowlist
+ * (empty by default; a whole-screen picture is never on it), the picture may carry
+ * instructions: the conversation now holds outside text and is visually tainted, so
+ * outbound tools ask first. Returns true when it latched.
+ */
+export function noteScreenSeen(
+  host: Pick<ToolHost, "noteOutsideText" | "noteVisualTaint">,
+  seen: VisualCaptureTarget,
+  allowlist: readonly string[] = DEFAULT_SAFE_WINDOW_ALLOWLIST,
+): boolean {
+  if (isWindowAllowlisted(seen, allowlist)) return false;
+  host.noteOutsideText();
+  host.noteVisualTaint?.(seen);
+  return true;
 }
 
 function formatMemory(memory: Memory): string {
