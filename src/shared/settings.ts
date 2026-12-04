@@ -146,7 +146,11 @@ export interface SettingsView {
   /** Configured external MCP servers (header/env values are redacted; only key names are sent). */
   mcpServers: McpServerView[];
   /** Readiness of the local semantic embedder used for natural-language MCP routing. */
-  semanticRoutingStatus?: "ready" | "downloading" | "unavailable";
+  semanticRoutingStatus?: "ready" | "downloading" | "unavailable" | "not-downloaded";
+  /** Whether the user allowed fetching the recall model (multilingual-e5-small). */
+  recallModelDownloadAllowed?: boolean;
+  /** Why the recall model last failed to load or download, when it did. */
+  recallModelFailure?: string | null;
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
@@ -356,6 +360,8 @@ export interface McpServerView {
   toolCount: number;
   tools: McpToolSummaryView[];
   error: string | null;
+  /** Refused because its tools changed since they were pinned: what changed, to approve or not. */
+  pendingChange?: { fingerprint: string; summary: string };
 }
 
 /** Form payload submitted from Settings to add a new external MCP server. */
@@ -633,6 +639,11 @@ export interface SettingsBridge {
   setMcpAlwaysOffer(id: string, on: boolean): Promise<SettingsView>;
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  /** Pins the changed tools a refused MCP server offers, if they are the ones shown, and connects it. */
+  approveMcpDrift(
+    id: string,
+    fingerprint: string,
+  ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Opens a file picker to import a Character Card (.json or .png) and applies its persona. */
   importPersonaCard(): Promise<
     { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
@@ -690,6 +701,8 @@ export interface SettingsBridge {
   previewVoice(name: string): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
+  /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
+  allowRecallModel(): Promise<SettingsView>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",

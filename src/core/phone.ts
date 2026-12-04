@@ -342,8 +342,8 @@ export async function borrowPhoneCamera(
       purpose: req.purpose,
       unsupported: true,
       capturedAt: new Date().toISOString(),
-      summary: `Phone camera borrow (${req.purpose}) requires an active paired Station or mobile camera bridge.`,
-      error: "No paired phone camera transport is attached.",
+      summary: `Phone camera borrow (${req.purpose}) is not built in this version: nothing can reach a phone's camera yet, so no picture was taken.`,
+      error: "No phone camera transport exists in this version.",
     };
   }
 

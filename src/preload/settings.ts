@@ -100,6 +100,12 @@ const bridge: SettingsBridge = {
       view: SettingsView;
       error?: string;
     }>,
+  approveMcpDrift: (id: string, fingerprint: string) =>
+    ipcRenderer.invoke("mcp:approve-drift", id, fingerprint) as Promise<{
+      ok: boolean;
+      view: SettingsView;
+      error?: string;
+    }>,
   importPersonaCard: () =>
     ipcRenderer.invoke("settings:import-persona-card") as Promise<
       { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
@@ -143,6 +149,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
+  allowRecallModel: () =>
+    ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

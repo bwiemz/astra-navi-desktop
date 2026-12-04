@@ -46,7 +46,9 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
         ? "Semantic routing: ready (natural-language MCP requests match by description)."
         : st === "downloading"
           ? "Semantic routing: downloading… (exact tool/server names and Always offer work immediately)."
-          : "Semantic routing: unavailable (name the server/tool directly or enable Always offer for everyday servers).";
+          : st === "not-downloaded"
+            ? "Semantic routing: off, the recall model is not downloaded (allow it under Her memory; until then name the server/tool directly or enable Always offer)."
+            : "Semantic routing: unavailable (name the server/tool directly or enable Always offer for everyday servers).";
   }
   const list = element("mcp-servers");
   const button = (label: string, act: () => void, kind: "default" | "quiet" | "danger" = "default"): HTMLButtonElement => {
@@ -202,6 +204,41 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
       alwaysOfferRow.append(alwaysOfferBox, alwaysOfferWords);
 
       item.append(head, where, actions, readOnlyRow, alwaysOfferRow, note);
+
+      // Refused because its tools changed since they were pinned: show what changed, and pin
+      // the new definitions only on the user's yes (and only those shown here).
+      const change = server.pendingChange;
+      if (change) {
+        const box = document.createElement("details");
+        box.className = "mcp-tools-drawer";
+        box.open = true;
+        const heading = document.createElement("summary");
+        heading.textContent = "Its tools changed since you approved them. What changed:";
+        const diff = document.createElement("pre");
+        diff.className = "why";
+        diff.textContent = change.summary;
+        const approve = button(
+          "Approve the changed tools",
+          () => {
+            say("Pinning the changed tools…");
+            void bridge
+              .approveMcpDrift(server.id, change.fingerprint)
+              .then((res) => {
+                serverNotes.set(
+                  server.id,
+                  res.ok
+                    ? "Approved: the changed tools are pinned, and it is connected."
+                    : `Error: ${res.error ?? "Could not approve."}`,
+                );
+                onView(res.view);
+              })
+              .catch((err: unknown) => say(stripIpcError(err, "Could not approve.")));
+          },
+          "danger",
+        );
+        box.append(heading, diff, approve);
+        item.append(box);
+      }
 
       if (server.tools.length > 0) {
         const details = document.createElement("details");

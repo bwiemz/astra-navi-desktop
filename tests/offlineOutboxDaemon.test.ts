@@ -310,7 +310,9 @@ describe("astra offline on: cloud-bound turns run locally and recall falls back 
     });
     const question = "When does the tank pool scrub run?";
 
-    // Online, with the recall model unavailable (no download in tests), nothing is recalled.
+    // Online, the user has allowed the recall model, but it cannot be had here (tests download
+    // nothing): recall waits for it and nothing is recalled by words.
+    await daemon.getConfigStore().update({ helperModels: { recall: true } });
     await daemon.sendChat({ taskId: "default", text: question });
     expect(prompts.at(-1)).toContain(question);
     expect(prompts.at(-1)).not.toContain("second Sunday of each month");

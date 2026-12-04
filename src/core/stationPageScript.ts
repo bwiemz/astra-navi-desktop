@@ -1188,6 +1188,13 @@ export const STATION_SCRIPT = String.raw`
       }
     } catch (e) { /* ignore malformed native queue */ }
   }
+  // What the PC's answer means for one queued message: "sent"; "later" (busy, timed out, or a
+  // fault that may pass), so it waits for the next try; or "refused" for good.
+  function outboxAnswer(status) {
+    if (status >= 200 && status < 300) return "sent";
+    if (status === 408 || status === 429 || (status >= 500 && status !== 501)) return "later";
+    return "refused";
+  }
   function drainOutbox() {
     if (drainingOutbox || !token || !session || outboxItems.length === 0) return;
     drainingOutbox = true;
@@ -1199,15 +1206,28 @@ export const STATION_SCRIPT = String.raw`
       var item = outboxItems[0];
       post("/say", { text: item.text }, true)
         .then(function (result) {
-          if (result.status === 202 || result.status === 400) {
-            outboxItems.shift();
-            saveOutbox();
-            renderOutbox();
-            sendNext();
+          // Signed out, no longer paired, or no account: about this device, not the message,
+          // which waits until it is signed in again.
+          if (refused(result.status, result.data)) {
+            drainingOutbox = false;
             return;
           }
-          drainingOutbox = false;
-          refused(result.status, result.data);
+          var answer = outboxAnswer(result.status);
+          if (answer === "later") {
+            drainingOutbox = false;
+            return;
+          }
+          var at = outboxItems.indexOf(item);
+          if (at >= 0) outboxItems.splice(at, 1);
+          saveOutbox();
+          renderOutbox();
+          if (answer === "refused") {
+            // Sending it again would be refused again, and hold up everything behind it.
+            var shown = item.text.length > 80 ? item.text.slice(0, 80) + "…" : item.text;
+            var why = (result.data && result.data.error) || "She refused it (" + result.status + ").";
+            add("caution", "Not sent: “" + shown + "”. " + why, "");
+          }
+          sendNext();
         })
         .catch(function () {
           drainingOutbox = false;

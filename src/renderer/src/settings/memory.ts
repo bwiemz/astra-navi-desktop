@@ -341,6 +341,28 @@ export function showDreamingStatus(view: SettingsView): void {
   }
 }
 
+/** Says whether her notes are found by meaning or by their words, and offers the download. */
+export function showRecallModelStatus(view: SettingsView): void {
+  const statusEl = element("recall-model-status");
+  const button = element<HTMLButtonElement>("recall-model-download");
+  const state = view.semanticRoutingStatus ?? "unavailable";
+  const failure = state === "unavailable" ? (view.recallModelFailure ?? null) : null;
+  statusEl.textContent =
+    state === "ready"
+      ? "Ready · notes are found by meaning (multilingual-e5-small, on this computer)."
+      : state === "downloading"
+        ? "Loading (the first time, downloading) · notes are found by their words meanwhile."
+        : state === "not-downloaded"
+          ? "Not downloaded · notes are found by their words only. Nothing is fetched until you allow it."
+          : view.recallModelDownloadAllowed === true
+            ? "Not loaded yet · it loads (or downloads) the next time she looks something up."
+            : "On this computer · it loads the next time she looks something up.";
+  if (failure !== null) {
+    statusEl.textContent = `Could not load it (${failure}) · notes are found by their words. Try again below.`;
+  }
+  button.hidden = state !== "not-downloaded" && failure === null;
+}
+
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {
   void bridge
     .listMemories()
@@ -354,6 +376,26 @@ export function refreshMemoryManager(onView: (fresh: SettingsView) => void): voi
 }
 
 export function wireMemoryManager(onView: (fresh: SettingsView) => void): void {
+  const recallButton = element<HTMLButtonElement>("recall-model-download");
+  recallButton.addEventListener("click", () => {
+    recallButton.disabled = true;
+    void bridge
+      .allowRecallModel()
+      .then((fresh) => {
+        onView(fresh);
+        stamp("Downloading the recall model");
+      })
+      .catch((err: unknown) => {
+        element("recall-model-status").textContent = stripIpcError(
+          err,
+          "Could not start the recall model download.",
+        );
+      })
+      .finally(() => {
+        recallButton.disabled = false;
+      });
+  });
+
   const dreamToggle = element<HTMLInputElement>("nightlyHygiene");
   dreamToggle.addEventListener("change", () => {
     void bridge

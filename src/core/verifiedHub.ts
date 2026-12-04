@@ -49,6 +49,12 @@ export interface VerifiedHubOptions {
   fetchImpl?: typeof fetch;
   /** The repository pins to use; the built-in ones by default (tests pass their own). */
   pins?: Readonly<Record<string, HubPinnedRepo>>;
+  /**
+   * False when the user has not allowed these repositories to be downloaded: pinned files
+   * already on disk are still read and checked, but a missing or mismatched one is never
+   * fetched (the load fails instead). True by default.
+   */
+  mayDownload?: boolean;
 }
 
 const DEFAULT_REMOTE_HOST = "https://huggingface.co/";
@@ -63,6 +69,8 @@ interface Failure {
 class VerifiedHubCache {
   private readonly dirByRepo = new Map<string, string>();
   private readonly pinsByRepo = new Map<string, HubPinnedRepo>();
+  /** Repositories the user has not allowed to be downloaded, as of their latest load. */
+  private readonly noDownload = new Set<string>();
   private readonly inFlight = new Map<string, Promise<void>>();
   private readonly failures: Failure[] = [];
   private seq = 0;
@@ -75,9 +83,11 @@ class VerifiedHubCache {
     this.env = env;
   }
 
-  register(repo: string, pin: HubPinnedRepo, cacheDir: string): void {
+  register(repo: string, pin: HubPinnedRepo, cacheDir: string, mayDownload = true): void {
     this.dirByRepo.set(repo, resolve(cacheDir));
     this.pinsByRepo.set(repo, pin);
+    if (mayDownload) this.noDownload.delete(repo);
+    else this.noDownload.add(repo);
   }
 
   mark(): number {
@@ -198,6 +208,11 @@ class VerifiedHubCache {
         `${repo}/${file} has not been downloaded, and model downloads are switched off.`,
       );
     }
+    if (this.noDownload.has(repo)) {
+      throw new Error(
+        `${repo}/${file} is not on this computer, and downloading ${repo} has not been allowed.`,
+      );
+    }
     const host = this.env.remoteHost || DEFAULT_REMOTE_HOST;
     const url = `${host}${repo}/resolve/${revision}/${file}`;
     const res = await this.fetchImpl(url, { redirect: "follow" });
@@ -266,7 +281,7 @@ function configureVerifiedHub(
   for (const repo of options.repos) {
     const pin = Object.hasOwn(pins, repo) ? pins[repo] : undefined;
     if (!pin) throw new Error(`${repo} has no pinned revision; it will not be downloaded.`);
-    cache.register(repo, pin, options.cacheDir);
+    cache.register(repo, pin, options.cacheDir, options.mayDownload !== false);
   }
   env.cacheDir = options.cacheDir;
   env.useFSCache = false;

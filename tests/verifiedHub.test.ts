@@ -157,6 +157,37 @@ describe("transformers.js models load only pinned files that match their digest"
     expect(server.requests).toHaveLength(0);
   });
 
+  it("reads a matching copy on disk of a model the user has not allowed, and fetches nothing for it", async () => {
+    const server = await serveFiles(cleanups, { [remotePath]: config });
+    const cacheDir = await tempDir("astra-pin-hub-not-allowed-");
+    useHost(server.base, true);
+    const notAllowed = () =>
+      loadFromVerifiedHub(hfEnv, { repos: [REPO], cacheDir, pins, mayDownload: false }, () =>
+        AutoConfig.from_pretrained(REPO),
+      );
+
+    // Not here: refused, not fetched, though downloads in general are on.
+    await expect(notAllowed()).rejects.toThrow(
+      `${REPO}/config.json is not on this computer, and downloading ${REPO} has not been allowed.`,
+    );
+    // Here but altered: not fetched again either.
+    await mkdir(join(cacheDir, REPO), { recursive: true });
+    await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
+    await expect(notAllowed()).rejects.toThrow("has not been allowed");
+    expect(server.requests).toHaveLength(0);
+
+    // Here and matching its pin: read, still without a request.
+    await writeFile(join(cacheDir, REPO, "config.json"), config);
+    const loaded = await notAllowed();
+    expect((loaded as unknown as { hidden_size: number }).hidden_size).toBe(8);
+    expect(server.requests).toHaveLength(0);
+
+    // Allowed later: the same cache fetches it.
+    await writeFile(join(cacheDir, REPO, "config.json"), '{"model_type":"bert","hidden_size":1}');
+    await loadConfig(cacheDir);
+    expect(server.requests.map((r) => r.path)).toEqual([remotePath]);
+  });
+
   it("routes the embedding, speech, voice and picture model loaders through the pinned files", async () => {
     // Downloads are switched off for tests (tests/setup.ts), and each cache folder is empty, so
     // every loader stops at its first file with the verified cache's own message.
@@ -167,8 +198,11 @@ describe("transformers.js models load only pinned files that match their digest"
           "and model downloads are switched off\\.$",
       );
 
+    // The recall model is asked for only once the user allowed it (recallModelConsent.test.ts);
+    // allowed here, so the load goes on to the verified cache.
     const embedDir = await tempDir("astra-pin-embed-");
-    await expect(new LocalEmbedder(embedDir).embed(["hello"], "query")).rejects.toThrow(
+    const embedder = new LocalEmbedder(embedDir, { mayDownload: () => true });
+    await expect(embedder.embed(["hello"], "query")).rejects.toThrow(
       offline("Xenova/multilingual-e5-small"),
     );
 

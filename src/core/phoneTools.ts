@@ -25,6 +25,14 @@ const PHONE_ACTIONS = ["list", "ring", "send_text", "send_link", "send_file", "p
 type PhoneAction = (typeof PHONE_ACTIONS)[number];
 const CAMERA_PURPOSES = ["document_scan", "two_factor_qr", "snapshot"] as const;
 const CAMERA_FACINGS = ["back", "front"] as const;
+/** What `borrow_phone_camera` answers in a build with no camera transport (every build so far). */
+export function cameraNotBuilt(purpose: unknown): string {
+  const known = (CAMERA_PURPOSES as readonly unknown[]).includes(purpose);
+  return (
+    `Borrowing a phone's camera${known ? ` (${String(purpose)})` : ""} is not built in this ` +
+    "version: nothing can reach the phone's camera yet, so no picture was taken."
+  );
+}
 
 interface PhoneInput {
   action: PhoneAction;
@@ -163,8 +171,9 @@ export function createPhoneTools(
     }),
 
     [TOOLS.borrowPhoneCamera]: defineChatSessionFunction({
-      description:
-        "Borrow the paired phone's camera momentarily to scan a document, capture a two-factor QR code, or take a snapshot.",
+      description: cameraTransport
+        ? "Borrow the paired phone's camera momentarily to scan a document, capture a two-factor QR code, or take a snapshot."
+        : "Not available in this version: there is no way yet to reach a phone's camera, so this captures nothing. Say so rather than offering it.",
       params: {
         type: "object",
         properties: {
@@ -181,26 +190,30 @@ export function createPhoneTools(
         },
         required: ["purpose"],
       },
-      handler: guarded<BorrowCameraInput>(
-        host,
-        TOOLS.borrowPhoneCamera,
-        (input) => `Borrowing phone camera for ${input.purpose}`,
-        async (input) => {
-          const result = await borrowPhoneCamera(
-            {
-              purpose: input.purpose,
-              ...(input.facing ? { facing: input.facing } : {}),
-              ...(input.phone ? { phone: input.phone } : {}),
-              ...(input.timeout_ms !== undefined ? { timeoutMs: input.timeout_ms } : {}),
+      // With nothing to reach a phone's camera through, the user is not asked to allow a
+      // picture that cannot be taken: the answer says so at once.
+      handler: !cameraTransport
+        ? (input: { purpose?: unknown }) => cameraNotBuilt(input.purpose)
+        : guarded<BorrowCameraInput>(
+            host,
+            TOOLS.borrowPhoneCamera,
+            (input) => `Borrowing phone camera for ${input.purpose}`,
+            async (input) => {
+              const result = await borrowPhoneCamera(
+                {
+                  purpose: input.purpose,
+                  ...(input.facing ? { facing: input.facing } : {}),
+                  ...(input.phone ? { phone: input.phone } : {}),
+                  ...(input.timeout_ms !== undefined ? { timeoutMs: input.timeout_ms } : {}),
+                },
+                { ...(cameraTransport ? { transport: cameraTransport } : {}) },
+              );
+              if (result.ok) {
+                return `Phone camera borrow (${result.purpose}) succeeded: ${result.summary}`;
+              }
+              return result.summary;
             },
-            { ...(cameraTransport ? { transport: cameraTransport } : {}) },
-          );
-          if (result.ok) {
-            return `Phone camera borrow (${result.purpose}) succeeded: ${result.summary}`;
-          }
-          return result.summary;
-        },
-      ),
+          ),
     }),
   };
 }

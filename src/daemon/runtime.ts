@@ -28,7 +28,12 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
-import { LocalEmbedder } from "../core/embedder.ts";
+import {
+  LocalEmbedder,
+  RECALL_MODEL_NAME,
+  RECALL_MODEL_SIZE_MB,
+  type EmbedderStatus,
+} from "../core/embedder.ts";
 import {
   EncryptedStore,
   KeyUnavailableError,
@@ -58,7 +63,7 @@ import {
   type EcosystemSubsystemHandle,
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
-import { McpHub } from "../core/mcpClient.ts";
+import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
@@ -301,6 +306,18 @@ interface RegisteredSubsystem {
   hooks: SubsystemLifecycleHooks;
   started: boolean;
   lastError?: string;
+}
+
+/** Whether her notes are found by meaning (the recall model) or by their words only. */
+export interface RecallModelStatus {
+  model: string;
+  sizeMb: number;
+  /** The user's yes to fetching it from Hugging Face. */
+  downloadAllowed: boolean;
+  onDisk: boolean;
+  state: EmbedderStatus;
+  matching: "meaning" | "words";
+  detail: string;
 }
 
 export interface DaemonUiBridge {
@@ -2492,7 +2509,12 @@ export class AstraDaemon {
     const thinker = this.engine;
     this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
     await this.routines.load();
-    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
+    // The recall model is fetched only once the user allows it; until then notes are found
+    // by their words, and a copy already on disk is still used.
+    const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
+      mayDownload: () => this.config.value.helperModels.recall,
+    });
+    this.recall = new Recall(memory, embedder, store);
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
@@ -3469,6 +3491,7 @@ export class AstraDaemon {
     reach: Awaited<ReturnType<Reach["status"]>> | null;
     activeTasks: number;
     memoryCount: number;
+    recall: RecallModelStatus | null;
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
@@ -3489,10 +3512,158 @@ export class AstraDaemon {
         (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
         (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
+      recall: this.recall ? this.recallModelStatus() : null,
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
     };
+  }
+
+  /** Whether her notes are found by meaning or by their words only, and why. */
+  recallModelStatus(): RecallModelStatus {
+    const embedder = this.recall?.embedder;
+    const local = embedder instanceof LocalEmbedder ? embedder : null;
+    const state: EmbedderStatus = embedder?.status?.() ?? "unavailable";
+    const downloadAllowed = this.config.value.helperModels.recall;
+    const usual =
+      state === "ready"
+        ? "Notes are found by meaning."
+        : state === "downloading"
+          ? "The recall model is loading (the first time, downloading); notes are found by their words meanwhile."
+          : state === "not-downloaded"
+            ? `The recall model is not on this computer and has not been allowed to download, so notes are found by their words only. Allow it (about ${RECALL_MODEL_SIZE_MB} MB from Hugging Face) with \`astra models recall download\` or in Settings.`
+            : downloadAllowed
+              ? "The recall model is not loaded yet; it loads (or downloads) the next time she looks something up."
+              : "The recall model is on this computer and loads the next time she looks something up.";
+    // A load that failed (a download that broke off, a file that did not match its pin).
+    const failure = state === "unavailable" ? (embedder?.lastFailure?.() ?? null) : null;
+    const detail =
+      failure === null
+        ? usual
+        : `The recall model could not be loaded (${failure}), so notes are found by their words. Try again with \`astra models recall download\` or in Settings.`;
+    return {
+      model: RECALL_MODEL_NAME,
+      sizeMb: RECALL_MODEL_SIZE_MB,
+      downloadAllowed,
+      onDisk: local?.isOnDisk() ?? false,
+      state,
+      matching: state === "ready" ? "meaning" : "words",
+      detail,
+    };
+  }
+
+  /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
+  private activeMcpServers(): McpServerConfig[] {
+    return this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+  }
+
+  private requireMcpHub(): McpHub {
+    if (!this.mcpHub) throw new Error("MCP is not running in this daemon.");
+    return this.mcpHub;
+  }
+
+  /**
+   * MCP servers refused because their tools changed since they were pinned: what changed,
+   * and the fingerprint to approve. With `refresh`, each saved server is tried again first,
+   * so a change made since the last try shows.
+   */
+  async mcpPendingDrift(options: { refresh?: boolean } = {}): Promise<{
+    pending: McpPendingDriftReview[];
+    errors: Record<string, string>;
+  }> {
+    const hub = this.requireMcpHub();
+    if (options.refresh) await hub.syncServers(this.activeMcpServers());
+    const pending = hub.pendingDriftReviews();
+    const waiting = new Set(pending.map((review) => review.serverId));
+    const errors: Record<string, string> = {};
+    for (const status of hub.statusSnapshot()) {
+      if (status.error && !waiting.has(status.id)) errors[status.id] = status.error;
+    }
+    return { pending, errors };
+  }
+
+  /**
+   * The user's yes to a changed MCP server: pins the definitions it offers, if they are the
+   * ones shown (`fingerprint`), then connects it. Refuses, pinning nothing, otherwise.
+   */
+  async approveMcpDrift(
+    serverId: string,
+    fingerprint: string,
+  ): Promise<{ approved: true; connected: boolean; tools: string[]; error: string | null }> {
+    const hub = this.requireMcpHub();
+    if (!serverId.trim()) throw new Error("Name the MCP server to approve.");
+    if (!fingerprint.trim()) {
+      throw new Error("Give the fingerprint shown with the changes (astra mcp pending).");
+    }
+    // A daemon that has not tried the server since it started has nothing to compare yet.
+    if (!hub.pendingDriftReviews().some((review) => review.serverId === serverId)) {
+      await hub.syncServers(this.activeMcpServers());
+    }
+    const result = await hub.approveReviewedDrift(serverId, fingerprint);
+    if (!result.approved) throw new Error(result.reason);
+    const connected = await hub.connectServer(serverId);
+    return {
+      approved: true,
+      connected: connected.ok,
+      tools: connected.tools.map((tool) => tool.name),
+      error: connected.error ?? null,
+    };
+  }
+
+  /**
+   * Starts the MCP tool pins over, only when the lockfile does not open (the damaged copy is
+   * kept aside); then each saved server is connected and pinned afresh.
+   */
+  async resetMcpPins(): Promise<{ reset: boolean; connected: string[]; detail: string }> {
+    const hub = this.requireMcpHub();
+    const { reset } = await hub.resetUnreadableLockfile();
+    if (!reset) {
+      return {
+        reset: false,
+        connected: [],
+        detail:
+          "The MCP tool pins open; nothing was reset. Approve a changed server on its own (astra mcp pending).",
+      };
+    }
+    const synced = await hub.syncServers(this.activeMcpServers());
+    return {
+      reset: true,
+      connected: synced.connected,
+      detail: "The MCP tool pins were started over; the damaged file is kept beside them.",
+    };
+  }
+
+  /**
+   * The user's yes to fetching the recall model: saved, then the model is fetched (or, when
+   * already here, loaded). With `wait` this returns once that finished or failed.
+   */
+  async allowRecallModelDownload(options: { wait?: boolean } = {}): Promise<RecallModelStatus> {
+    await this.config.update({
+      helperModels: { ...this.config.value.helperModels, recall: true },
+    });
+    const recall = this.recall;
+    const embedder = recall?.embedder;
+    const fetching = (async (): Promise<void> => {
+      if (embedder instanceof LocalEmbedder) await embedder.prepare();
+      await recall?.warm();
+    })();
+    if (options.wait) {
+      try {
+        await fetching;
+      } catch (error) {
+        return {
+          ...this.recallModelStatus(),
+          detail: `Downloading the recall model failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    } else {
+      fetching.catch((error: unknown) => {
+        console.warn("[recall] could not fetch the recall model:", error);
+      });
+    }
+    return this.recallModelStatus();
   }
 
   async sendChat(
@@ -3913,6 +4084,10 @@ export class AstraDaemon {
         this.uiBridge.onRouteChanged?.();
         return { removed };
       },
+      "model.recall.status": () => this.recallModelStatus(),
+      // Returns at once: the download (about 130 MB) goes on in the background, and
+      // `model.recall.status` tells when it is done.
+      "model.recall.allow": () => this.allowRecallModelDownload(),
       "routing.getPolicy": () => ({
         rules: this.dataRoutingPolicy?.getRules() ?? [],
       }),
@@ -3966,6 +4141,13 @@ export class AstraDaemon {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
       },
+      "mcp.drift.list": (params) => this.mcpPendingDrift({ refresh: params["refresh"] === true }),
+      "mcp.drift.approve": (params) =>
+        this.approveMcpDrift(
+          typeof params["serverId"] === "string" ? params["serverId"] : "",
+          typeof params["fingerprint"] === "string" ? params["fingerprint"] : "",
+        ),
+      "mcp.pins.reset": () => this.resetMcpPins(),
       "plugins.list": () => this.listPlugins(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
