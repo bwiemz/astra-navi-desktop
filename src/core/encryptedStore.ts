@@ -2337,7 +2337,14 @@ export class EncryptedStore {
   seal(plaintext: Buffer | string, context = "record", explicitSalt?: Buffer): EncryptedEnvelope {
     const plainBuf = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(plaintext, "utf8");
     const material = this.ensureKeyMaterial();
-    const salt = explicitSalt ?? randomBytes(SALT_LENGTH);
+    // Without a data key every envelope's key is scrypt of the passphrase and its salt: what
+    // this process writes shares one salt (as sealed fields do), so it costs one scrypt, not
+    // one per file. Each envelope still has its own IV, and the context goes into its key.
+    const salt =
+      explicitSalt ??
+      (material.mode === "scrypt"
+        ? (this.fieldSalt ??= randomBytes(SALT_LENGTH))
+        : randomBytes(SALT_LENGTH));
     const iv = randomBytes(IV_LENGTH);
     const key = this.deriveEnvelopeKey(material.mode, salt, context);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
