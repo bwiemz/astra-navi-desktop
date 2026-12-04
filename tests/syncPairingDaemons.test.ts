@@ -142,6 +142,47 @@ function postFrom(
   });
 }
 
+/**
+ * A loopback relay in front of A's listener, standing in for the network between the devices.
+ * `beforeConfirm` runs just before B's confirmation is passed on; `dropConfirmAnswer` passes the
+ * confirmation to A and then cuts B's connection instead of returning A's answer.
+ */
+async function startRelay(
+  target: string,
+  hooks: { beforeConfirm?: () => void; dropConfirmAnswer?: boolean },
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const relay = createServer((req, res) => {
+    void (async () => {
+      let body = "";
+      for await (const chunk of req) body += String(chunk);
+      const confirming = req.url === "/sync/pair/confirm";
+      if (confirming) hooks.beforeConfirm?.();
+      const upstream = await fetch(`${target}${req.url ?? ""}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      const text = await upstream.text();
+      if (confirming && hooks.dropConfirmAnswer) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(upstream.status, { "Content-Type": "application/json" });
+      res.end(text);
+    })();
+  });
+  await new Promise<void>((resolveListen) => relay.listen(0, "127.0.0.1", resolveListen));
+  const { port } = relay.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolveClose) => {
+        relay.closeAllConnections();
+        relay.close(() => resolveClose());
+      }),
+  };
+}
+
 async function twoDevices(): Promise<{ a: Device; b: Device }> {
   const workspace = await mkdtemp(join(tmpdir(), "astra-pair-ws-"));
   tempDirs.push(workspace);
@@ -653,36 +694,70 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
   it("pairs nothing on either side when the code is cancelled before the joiner confirms", async () => {
     const { a, b } = await twoDevices();
     const realUrl = await listen(a);
-    // Relays B's messages to A; the user cancels on A just before B's confirmation lands.
-    const relay = createServer((req, res) => {
-      void (async () => {
-        let body = "";
-        for await (const chunk of req) body += String(chunk);
-        if (req.url === "/sync/pair/confirm") a.daemon.getSyncPairing().cancel();
-        const upstream = await fetch(`${realUrl}${req.url ?? ""}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body,
-        });
-        res.writeHead(upstream.status, { "Content-Type": "application/json" });
-        res.end(await upstream.text());
-      })();
+    // The user cancels on A just before B's confirmation lands.
+    const relay = await startRelay(realUrl, {
+      beforeConfirm: () => a.daemon.getSyncPairing().cancel(),
     });
-    await new Promise<void>((resolveListen) => relay.listen(0, "127.0.0.1", resolveListen));
     try {
-      const { port } = relay.address() as AddressInfo;
       const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
       await expect(
-        rpc(b.daemon, "sync.pairJoin", { endpoint: `http://127.0.0.1:${port}`, code: begun.code }),
+        rpc(b.daemon, "sync.pairJoin", { endpoint: relay.url, code: begun.code }),
       ).rejects.toThrow(/did not accept the confirmation, so nothing was paired/);
     } finally {
-      await new Promise<void>((resolveClose) => relay.close(() => resolveClose()));
+      await relay.close();
     }
     // B undid its own pin and listing of A; A never made any.
     expect(a.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
     expect(b.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
     expect(a.cfg.value.wave2.lanPeers).toEqual([]);
     expect(b.cfg.value.wave2.lanPeers).toEqual([]);
+  }, 60_000);
+
+  it("keeps the joiner's pin when A took the confirmation but its answer was lost", async () => {
+    const { a, b } = await twoDevices();
+    const realUrl = await listen(a);
+    // A receives and accepts B's confirmation, but the connection drops before B hears back.
+    const relay = await startRelay(realUrl, { dropConfirmAnswer: true });
+    try {
+      const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+      await expect(
+        rpc(b.daemon, "sync.pairJoin", { endpoint: relay.url, code: begun.code }),
+      ).rejects.toThrow(/Could not tell whether .* accepted .* This device kept the pairing/);
+    } finally {
+      await relay.close();
+    }
+    // Both sides are paired, not A alone; B is told to check rather than silently undoing.
+    const nodeA = a.daemon.getSyncStatus().nodeId ?? "";
+    const nodeB = b.daemon.getSyncStatus().nodeId ?? "";
+    expect(
+      a.daemon
+        .getSyncBridge()
+        ?.listPinnedPeers()
+        .map((p) => p.nodeId),
+    ).toEqual([nodeB]);
+    expect(
+      b.daemon
+        .getSyncBridge()
+        ?.listPinnedPeers()
+        .map((p) => p.nodeId),
+    ).toEqual([nodeA]);
+    // B's listing points at the relay; point it at A itself, then the pair syncs.
+    await b.cfg.update({
+      wave2: {
+        ...b.cfg.value.wave2,
+        lanPeers: b.cfg.value.wave2.lanPeers.map((p) => ({ ...p, endpoint: realUrl })),
+      },
+    });
+    const saved = await a.daemon.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Wi-Fi password is on the fridge",
+      provenanceClass: "owner_direct",
+    });
+    const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
+    expect(round.errors).toEqual([]);
+    expect(b.daemon.getMemoryStore()?.get(saved?.memory.id ?? "")?.text).toBe(
+      "Wi-Fi password is on the fridge",
+    );
   }, 60_000);
 
   it("refuses a code once it is cancelled or has expired", async () => {
@@ -743,16 +818,12 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
 });
 
 describe("pairingGuessSource", () => {
-  it("counts wrong codes per IPv4 address, and per IPv6 /64 since one host can hold a whole /64", () => {
+  it("counts wrong codes per exact address, so a neighbour in the same IPv6 /64 cannot lock out the user's device", () => {
     expect(pairingGuessSource("192.168.1.20")).toBe("192.168.1.20");
     expect(pairingGuessSource("::ffff:192.168.1.20")).toBe("192.168.1.20");
     expect(pairingGuessSource("192.168.1.21")).not.toBe(pairingGuessSource("192.168.1.20"));
-    expect(pairingGuessSource("2001:db8:1:2::5")).toBe("2001:db8:1:2::/64");
-    expect(pairingGuessSource("2001:0db8:0001:0002:aaaa:bbbb:cccc:7")).toBe("2001:db8:1:2::/64");
-    expect(pairingGuessSource("fe80::1%eth0")).toBe(
-      pairingGuessSource("fe80::abcd:1234:5678:9abc"),
-    );
-    expect(pairingGuessSource("2001:db8:1:3::5")).not.toBe(pairingGuessSource("2001:db8:1:2::5"));
-    expect(pairingGuessSource("64:ff9b::192.0.2.1")).toBe("64:ff9b:0:0::/64");
+    expect(pairingGuessSource("2001:DB8:1:2::5")).toBe("2001:db8:1:2::5");
+    expect(pairingGuessSource("2001:db8:1:2::6")).not.toBe(pairingGuessSource("2001:db8:1:2::5"));
+    expect(pairingGuessSource("")).toBe("unknown");
   });
 });

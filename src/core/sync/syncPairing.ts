@@ -21,9 +21,9 @@ import { nodeIdMatchesKey, SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memo
  *
  * 1. Device A (with its default-off `/sync` listener turned on) calls `begin()` and shows a
  *    12-character code (60 bits) that is valid for 5 minutes and for one use. Wrong codes are
- *    counted per sending address (an IPv4 address, or an IPv6 /64): each is answered after a
- *    growing delay, five shut that address out, and fifty in all close the window. One hostile
- *    host on the network therefore cannot use up the code before the user's own device does.
+ *    counted per sending address: each is answered after a growing delay, five shut that address
+ *    out, and fifty in all close the window. A hostile host on the network therefore cannot use
+ *    up the code before the user's own device does, unless it sends from ten or more addresses.
  * 2. Device B calls `join()` with A's address and the code. Both derive `K = scrypt(code)` and
  *    exchange their Ed25519 (signing) and X25519 (key agreement) public keys over
  *    `POST /sync/pair`, each message carrying `HMAC-SHA256(K, transcript)`. A answers only when
@@ -37,7 +37,8 @@ import { nodeIdMatchesKey, SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memo
  *    keys: the old device must be unpaired first.
  * 4. Once A's answer checks out, B confirms over `POST /sync/pair/confirm` (MAC keyed by the code,
  *    signed with B's key). A pins B only then; without a confirmation within a minute, A pairs
- *    nothing. B undoes its own pin of A if A does not accept the confirmation.
+ *    nothing. B undoes its own pin of A if A refuses the confirmation. If no answer comes back,
+ *    A may have paired B, so B keeps its pin and tells the user to check.
  * 5. Each side pins the other's keys inside its sealed `sync-identity.enc` and lists it in
  *    `wave2.lanPeers`. Sync then uses a pairwise AES-256 key from X25519 + HKDF
  *    (`MemorySyncBridge.derivePeerSyncSecret`); nothing secret crosses the network.
@@ -284,24 +285,15 @@ function confirmParts(
 }
 
 /**
- * The unit wrong pairing codes are counted against: the sender's IPv4 address, or its IPv6 /64,
- * since one host can give itself any number of addresses inside its /64.
+ * The address wrong pairing codes are counted against: the sender's exact address, with an
+ * IPv4-mapped IPv6 address written as IPv4. Deliberately not a wider prefix: the devices on one
+ * LAN usually share an IPv6 /64, so counting by /64 would let a hostile neighbour lock out the
+ * user's own device. A host using many addresses is bounded by the window's overall limit.
  */
 export function pairingGuessSource(remoteAddress: string): string {
-  const address = remoteAddress.replace(/%.*$/, "").toLowerCase();
+  const address = remoteAddress.toLowerCase();
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(address);
-  if (mapped?.[1]) return mapped[1];
-  if (!address.includes(":")) return address || "unknown";
-  // A dotted IPv4 tail fills the last two of the eight 16-bit groups.
-  const groups = (text: string): string[] =>
-    text ? text.split(":").flatMap((g) => (g.includes(".") ? ["0", "0"] : [g])) : [];
-  const gap = address.indexOf("::");
-  const head = groups(gap < 0 ? address : address.slice(0, gap));
-  const tail = gap < 0 ? [] : groups(address.slice(gap + 2));
-  const zeros = Array.from({ length: Math.max(0, 8 - head.length - tail.length) }, () => "0");
-  const full = gap < 0 ? head : [...head, ...zeros, ...tail];
-  const prefix = full.slice(0, 4).map((g) => (Number.parseInt(g, 16) || 0).toString(16));
-  return `${prefix.join(":")}::/64`;
+  return mapped?.[1] ?? (address || "unknown");
 }
 
 function responseParts(
@@ -773,6 +765,8 @@ export class SyncPairing {
     const pairedAt = new Date(this.now()).toISOString();
     const wasListed = this.isListed(responder.nodeId);
     let newPin = false;
+    // Set when the confirmation was sent but no answer came back (say a dropped connection).
+    let confirmUnanswered: unknown = null;
     try {
       // Pinned and listed here first, so a failure on this side is found before A pairs anything;
       // undone below if A does not take the confirmation.
@@ -797,8 +791,15 @@ export class SyncPairing {
         responderNodeId: responder.nodeId,
         sign: (payload) => bridge.signAsThisDevice(payload),
       });
-      const confirmed = await postJson(endpoint, "/sync/pair/confirm", confirmation, timeoutMs);
-      if (confirmed.status !== 200) {
+      let confirmed: { status: number; json: unknown } | null = null;
+      try {
+        confirmed = await postJson(endpoint, "/sync/pair/confirm", confirmation, timeoutMs);
+      } catch (error) {
+        confirmUnanswered = error;
+      }
+      // Undone only on a clear refusal. Without an answer, A may well have paired this device;
+      // undoing here would leave A paired with this device alone.
+      if (confirmed && confirmed.status !== 200) {
         throw new Error(
           `The other device did not accept the confirmation, so nothing was paired: ${reasonOf(confirmed)}`,
         );
@@ -809,6 +810,12 @@ export class SyncPairing {
       throw error;
     }
     engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem);
+    if (confirmUnanswered !== null) {
+      throw new Error(
+        `Could not tell whether "${responder.nodeId}" accepted this device's confirmation (${messageOf(confirmUnanswered)}). This device kept the pairing. If the other device does not list this one, unpair it here and pair again with a new code.`,
+        { cause: confirmUnanswered },
+      );
+    }
     return {
       nodeId: responder.nodeId,
       label: responder.label,
