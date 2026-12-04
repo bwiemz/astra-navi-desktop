@@ -92,6 +92,7 @@ import {
   OfflineCoordinator,
   type DeferredOutboxJob,
   type NetworkInterfacesProvider,
+  type OfflineState,
 } from "../core/offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
@@ -522,6 +523,10 @@ export class AstraDaemon {
   private memoryDreamer: MemoryDreamer | null = null;
   private dreamingTimer: NodeJS.Timeout | null = null;
   private offlineTimer: NodeJS.Timeout | null = null;
+  /** The offline mode last seen, so going offline is acted on once per change. */
+  private offlineMode: OfflineState["mode"] = "normal";
+  /** What going offline set off (remote MCP servers put in the outbox), in order. */
+  private offlineDeferral: Promise<void> = Promise.resolve();
   private dreamingRunning = false;
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
@@ -1742,16 +1747,62 @@ export class AstraDaemon {
     }
   }
 
+  /**
+   * `astra offline on|off`: saved in config. What going offline puts in the outbox (remote MCP
+   * servers) is there before this returns.
+   */
+  async setForcedOffline(forced: boolean): Promise<OfflineState | null> {
+    this.offlineCoordinator?.setForcedOffline(forced);
+    await this.config.update({ offline: { ...this.config.value.offline, forced } });
+    await this.offlineDeferral;
+    return this.offlineCoordinator?.getState() ?? null;
+  }
+
+  /** Acts on going offline (once per change): remote MCP servers go into the outbox. */
+  private noteOfflineState(state: OfflineState): void {
+    const was = this.offlineMode;
+    this.offlineMode = state.mode;
+    if (state.mode !== "offline_reduced" || was === "offline_reduced") return;
+    this.offlineDeferral = this.offlineDeferral
+      .then(() => this.deferRemoteMcpWhileOffline())
+      .catch((error: unknown) => {
+        this.uiBridge.onError?.("offline", error);
+      });
+  }
+
+  /**
+   * Offline, remote (HTTP) MCP servers are disconnected (or, at start, never connected) and
+   * their reconnection waits in the sealed outbox until `offline replay`, or a connectivity
+   * check that finds the network, runs it. Local (stdio) servers are left as they are.
+   */
+  private async deferRemoteMcpWhileOffline(): Promise<void> {
+    const coordinator = this.offlineCoordinator;
+    if (!coordinator?.isOffline()) return;
+    const remote = this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && coordinator.shouldSkipRemoteMcp(s.transport),
+    );
+    if (remote.length === 0) return;
+    for (const server of remote) {
+      if (this.mcpHub?.getClient(server.id)) await this.mcpHub.unregisterServer(server.id);
+    }
+    await coordinator.enqueueDeferredJob({
+      kind: "remote_mcp",
+      payload: { servers: remote.map((s) => s.id) },
+      idempotencyKey: "remote_mcp:reconnect",
+    });
+  }
+
   private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean | "skip"> {
     if (job.kind === "remote_mcp") {
-      const activeMcpServers = this.config.value.mcp.servers.filter(
-        (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
-      );
-      if (this.mcpHub && activeMcpServers.length > 0) {
-        await this.mcpHub.syncServers(activeMcpServers);
-        return true;
-      }
-      return "skip";
+      const enabled = this.config.value.mcp.servers.filter((s) => s.enabled !== false);
+      const remote = enabled.filter((s) => s.transport !== "stdio");
+      // Removed or switched off meanwhile: nothing is left to reconnect.
+      if (remote.length === 0) return true;
+      if (!this.mcpHub) return "skip";
+      // The whole list, as at start: syncServers closes any server it is not given.
+      const { errors } = await this.mcpHub.syncServers(enabled);
+      // Kept (and counted as failed) until every remote server is back.
+      return remote.every((s) => errors[s.id] === undefined);
     }
     if (job.kind === "cloud_sync") {
       if (this.config.value.wave2.lanPeers.length === 0) {
@@ -2244,12 +2295,18 @@ export class AstraDaemon {
         : true,
       probeConnectivity: () => this.probeConnectivityNow(),
       onReplayJob: (job) => this.handleOfflineReplayJob(job),
-      onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
+      onStateChange: (state) => {
+        this.ipcServer?.broadcastEvent("offline:state", state);
+        this.noteOfflineState(state);
+      },
     });
     await this.offlineCoordinator.load();
     if (this.config.value.offline.autoDetect) {
       this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
     }
+    // Started offline: remote MCP servers are not connected below, and wait in the outbox.
+    this.noteOfflineState(this.offlineCoordinator.getState());
+    await this.offlineDeferral;
 
     const exclusionPolicy = new ExclusionPolicy({
       home: this.environment.home,
@@ -3755,14 +3812,7 @@ export class AstraDaemon {
         return { rules: this.dataRoutingPolicy.getRules() };
       },
       "offline.getState": () => this.offlineCoordinator?.getState() ?? null,
-      "offline.setForced": async (params) => {
-        const forced = params["forced"] === true;
-        const state = this.offlineCoordinator?.setForcedOffline(forced) ?? null;
-        await this.config.update({
-          offline: { ...this.config.value.offline, forced },
-        });
-        return state;
-      },
+      "offline.setForced": (params) => this.setForcedOffline(params["forced"] === true),
       "offline.check": async () => {
         if (!this.offlineCoordinator) return null;
         return this.offlineCoordinator.checkConnectivity({ forceProbe: true });

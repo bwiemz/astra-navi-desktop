@@ -661,12 +661,7 @@ export async function runCli(
           deps,
           standalone,
           (c) => c.call("offline.setForced", { forced }),
-          async (d) => {
-            const state = d.getOfflineCoordinator()?.setForcedOffline(forced) ?? null;
-            const cfg = d.getConfigStore();
-            await cfg.update({ offline: { ...cfg.value.offline, forced } });
-            return state;
-          },
+          (d) => d.setForcedOffline(forced),
         );
         out.write(
           asJson
