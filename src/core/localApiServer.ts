@@ -559,7 +559,12 @@ export class LocalApiServer {
     }
     if (typeof value === "object") {
       const obj = value as Record<string, unknown>;
-      if (obj["tainted"] === true || obj["provenanceClass"] === "outside_tainted") {
+      // `readOutsideText` marks a queued job whose run read outside text (AgentJob).
+      if (
+        obj["tainted"] === true ||
+        obj["provenanceClass"] === "outside_tainted" ||
+        obj["readOutsideText"] === true
+      ) {
         return false;
       }
       for (const v of Object.values(obj)) {

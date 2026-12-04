@@ -33,6 +33,12 @@ export interface AgentJob {
   output?: unknown;
   error?: string;
   approvalId?: string;
+  /**
+   * Set once a run of this job read text from outside (a web page, a message, a file she
+   * did not write). Its title, task, output and error may then carry that text, so the
+   * job is kept from listeners. Never cleared.
+   */
+  readOutsideText?: boolean;
 }
 
 /**
@@ -44,6 +50,8 @@ export interface AgentJob {
 export interface AgentJobRunContext {
   job: AgentJob;
   signal: AbortSignal;
+  /** Marks the job as having read outside text (see `AgentJob.readOutsideText`). */
+  noteOutsideText: () => void;
 }
 
 export interface AgentJobSpec {
@@ -329,7 +337,15 @@ export class AgentQueueManager {
     };
 
     void Promise.resolve()
-      .then(() => runner({ job: structuredClone(entry.job), signal: controller.signal }))
+      .then(() =>
+        runner({
+          job: structuredClone(entry.job),
+          signal: controller.signal,
+          noteOutsideText: () => {
+            entry.job.readOutsideText = true;
+          },
+        }),
+      )
       .then(
         (output) => settle({ ok: true, output }),
         (error: unknown) => settle({ ok: false, error }),
@@ -489,6 +505,8 @@ export interface WorkspaceWorkflowRuntimeRef {
         /** First step to run (0-based), for carrying on after a pause without redoing steps. */
         startAtStep?: number;
         onStepComplete?: (stepIndex: number) => void;
+        /** Called when a step reads text from outside. */
+        onOutsideText?: () => void;
         approveStep?: (ctx: {
           stepIndex: number;
           step: { id: string };
@@ -505,7 +523,12 @@ export interface WorkspaceWorkflowRuntimeRef {
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;
   };
-  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
+  runTask?(
+    task: string,
+    signal: AbortSignal,
+    jobId: string,
+    onOutsideText?: () => void,
+  ): Promise<string>;
 }
 
 let activeWorkspaceWorkflowRuntime: WorkspaceWorkflowRuntimeRef | null = null;

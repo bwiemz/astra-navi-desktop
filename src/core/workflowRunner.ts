@@ -3283,6 +3283,7 @@ export function registerWorkspaceWorkflowSubsystem(
               ...(options?.signal ? { signal: options.signal } : {}),
               ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
               ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
+              ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
               approveStep: buildApproveStepForIds(
                 options?.approvedStepIds,
                 options?.approveStep as StepApprovalFn | undefined,
@@ -3294,7 +3295,8 @@ export function registerWorkspaceWorkflowSubsystem(
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
-        runTask: (task, signal, jobId) => daemon.runQueuedTask(task, signal, jobId),
+        runTask: (task, signal, jobId, onOutsideText) =>
+          daemon.runQueuedTask(task, signal, jobId, onOutsideText),
       });
     },
     stop: async () => {
@@ -3384,7 +3386,14 @@ export function registerWorkspaceWorkflowSubsystem(
         // takeover carries on from the next one instead of doing them again.
         let nextStep = 0;
         const run = workflowId
-          ? async ({ signal }: { job: unknown; signal: AbortSignal }) => {
+          ? async ({
+              signal,
+              noteOutsideText,
+            }: {
+              job: unknown;
+              signal: AbortSignal;
+              noteOutsideText: () => void;
+            }) => {
               if (signal.aborted || daemon.getConfigStore().value.handsOff) {
                 throw new Error("Queue job paused/aborted by hands-off or cancellation.");
               }
@@ -3393,6 +3402,7 @@ export function registerWorkspaceWorkflowSubsystem(
                   dryRun,
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,
+                  onOutsideText: noteOutsideText,
                   startAtStep: nextStep,
                   onStepComplete: (index) => {
                     nextStep = index + 1;
@@ -3405,8 +3415,15 @@ export function registerWorkspaceWorkflowSubsystem(
               return res;
             }
           : taskStr
-            ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
-                daemon.runQueuedTask(taskStr, signal, job.id)
+            ? async ({
+                job,
+                signal,
+                noteOutsideText,
+              }: {
+                job: { id: string };
+                signal: AbortSignal;
+                noteOutsideText: () => void;
+              }) => daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText)
             : undefined;
 
         return q.enqueue({
