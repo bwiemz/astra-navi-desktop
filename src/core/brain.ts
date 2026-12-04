@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir } from "node:fs/promises";
 import {
   defineChatSessionFunction,
   type ChatHistoryItem,
@@ -27,6 +26,7 @@ import {
   DataRoutingPolicyViolationError,
 } from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { LocalEngine } from "./engine.ts";
 import {
   collectOffMachinePrivacySignals,
@@ -51,6 +51,7 @@ import {
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
@@ -106,6 +107,11 @@ export interface BrainDeps {
   engine: LocalEngine;
   /** Where the conversation is kept between launches. */
   historyFile: string;
+  /**
+   * Seals the kept conversation (as `conversation.enc` beside the store's other files) instead
+   * of writing it as plain JSON; a plaintext file an older version left is sealed and deleted.
+   */
+  encryptedStore?: EncryptedStore | null;
   /** Finds her notes by meaning, so the related ones come back when a subject returns. */
   recall?: Recall;
   /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
@@ -506,6 +512,7 @@ export class Brain {
   private instructionsDirty = false;
   private disposed = false;
   private saveChain: Promise<void> = Promise.resolve();
+  private historyDocument: SealedDocument | null = null;
   /** Tracks the latest completed user turn for "Forget Last Turn" / "Edit & Resend". */
   private lastTurnRecord: { startedAtIso: string; userText: string; archived: boolean } | null = null;
   private capabilityGrants: CapabilityGrantStore | null;
@@ -2599,15 +2606,20 @@ export class Brain {
     return decision === "allow" || decision === "allow-session";
   }
 
+  private get history(): SealedDocument {
+    this.historyDocument ??= new SealedDocument(this.deps.historyFile, this.deps.encryptedStore);
+    return this.historyDocument;
+  }
+
   private async loadHistory(): Promise<ChatHistoryItem[]> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.deps.historyFile, "utf8"));
+      const text = await this.history.read();
+      if (text === null) return [];
+      const parsed: unknown = JSON.parse(text);
       if (isHistory(parsed)) return parsed;
       console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn("[brain] could not read the saved conversation:", error);
-      }
+      console.warn("[brain] could not read the saved conversation:", error);
     }
     return [];
   }
@@ -2620,15 +2632,10 @@ export class Brain {
     // A conversation must begin with the user speaking, or the model's template rejects it.
     const firstUser = items.findIndex((item) => item.type === "user");
     const payload = JSON.stringify(firstUser === -1 ? [] : items.slice(firstUser));
-    const file = this.deps.historyFile;
+    const history = this.history;
     this.saveChain = this.saveChain
       .catch(() => undefined)
-      .then(async () => {
-        await mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.tmp`;
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
-      })
+      .then(() => history.write(payload))
       .catch((error: unknown) => console.warn("[brain] could not save the conversation:", error));
     return this.saveChain;
   }

@@ -1943,7 +1943,11 @@ export class AstraDaemon {
     encryptedStore.verifyKeyAccess();
     this.encryptedStore = encryptedStore;
 
+    // Settings secrets, reply records and training examples are sealed like the rest of her.
+    this.config.useEncryptedStore(encryptedStore);
     await this.config.load();
+    await this.traceFile.useEncryptedStore(encryptedStore);
+    await this.trainingSink.useEncryptedStore(encryptedStore);
 
     this.startupGuard = new StartupGuard(this.dataPath, 2);
     this.safeModeBoot = await this.startupGuard.recordBootStart();
@@ -2112,6 +2116,7 @@ export class AstraDaemon {
           ? Promise.resolve(null)
           : thinker.sideQuestion(instructions, text, signal),
       journalFile: journalFile(this.dataPath),
+      encryptedStore,
       quietMs: quietTimeFor(this.config.value.idleUnloadMinutes * 60_000),
       userAddress: () => this.config.value.character.userAddress,
       onLearned: (learned) => void this.noticeRoutines(learned),
@@ -2433,6 +2438,7 @@ export class AstraDaemon {
       environment: this.environment,
       engine: this.engine,
       historyFile: historyFile(this.dataPath),
+      encryptedStore,
       compiledSkills: this.compiledSkills ?? undefined,
       workflowRecorder: () => this.workflowRecorder ?? undefined,
       workflowRunner: () => this.workflowRunner ?? undefined,

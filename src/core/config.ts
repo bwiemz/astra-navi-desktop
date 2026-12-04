@@ -3,6 +3,14 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
+import {
+  putSecrets,
+  readSealedSecrets,
+  sealedSecretsText,
+  takeSecrets,
+  writeSealedSecrets,
+} from "./configSecrets.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
@@ -580,6 +588,9 @@ export class ConfigStore {
   private readonly file: string;
   private current: Config = ConfigSchema.parse({});
   private writeChain: Promise<void> = Promise.resolve();
+  private enc: EncryptedStore | null = null;
+  /** What `config-secrets.enc` was last known to hold, so an unchanged one is not sealed again. */
+  private sealedSecrets: string | null = null;
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
 
@@ -587,14 +598,27 @@ export class ConfigStore {
     this.file = file;
   }
 
+  /**
+   * Keeps the secrets among the settings sealed from now on (see `configSecrets.ts`) instead of
+   * in `config.json`. Call before `load`, which then moves any an older version left there.
+   */
+  useEncryptedStore(enc: EncryptedStore): void {
+    this.enc = enc;
+    this.sealedSecrets = null;
+  }
+
   async load(): Promise<Config> {
     try {
       const raw = await readFile(this.file, "utf8");
       // A file written by an older version may be readable by other accounts.
       await chmod(this.file, 0o600).catch(() => undefined);
-      const parsed = ConfigSchema.safeParse(JSON.parse(raw));
+      const given: unknown = JSON.parse(raw);
+      const plaintextSecrets = this.enc ? await this.joinSealedSecrets(this.enc, given) : false;
+      const parsed = ConfigSchema.safeParse(given);
       if (parsed.success) {
         this.current = parsed.data;
+        // Secrets written in the clear by an older version are sealed now, and taken out of the file.
+        if (plaintextSecrets) await this.update({});
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
@@ -641,6 +665,24 @@ export class ConfigStore {
     return this.current;
   }
 
+  /**
+   * Puts the sealed secrets back into the settings read from `config.json` (changed in place).
+   * A secret still written there in the clear wins over the sealed one. Returns whether there was
+   * any such secret, so it can be sealed and taken out of the file.
+   */
+  private async joinSealedSecrets(enc: EncryptedStore, given: unknown): Promise<boolean> {
+    const inTheClear = takeSecrets(given);
+    putSecrets(given, inTheClear);
+    try {
+      const sealed = await readSealedSecrets(enc);
+      this.sealedSecrets = sealedSecretsText(sealed);
+      putSecrets(given, sealed);
+    } catch (error) {
+      console.warn("[config] could not read the sealed secrets among the settings:", error);
+    }
+    return inTheClear.length > 0;
+  }
+
   get value(): Config {
     return this.current;
   }
@@ -648,10 +690,24 @@ export class ConfigStore {
   update(patch: Partial<Config>): Promise<void> {
     this.current = { ...this.current, ...patch };
     this.onChange?.();
-    const snapshot = JSON.stringify(this.current, null, 2);
+    const enc = this.enc;
+    let secretsText: string | null = null;
+    let snapshot: string;
+    if (enc) {
+      const plain: unknown = JSON.parse(JSON.stringify(this.current));
+      secretsText = sealedSecretsText(takeSecrets(plain));
+      snapshot = JSON.stringify(plain, null, 2);
+    } else {
+      snapshot = JSON.stringify(this.current, null, 2);
+    }
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        // The secrets are sealed before the file that no longer holds them is written.
+        if (enc && secretsText !== null && secretsText !== this.sealedSecrets) {
+          await writeSealedSecrets(enc, secretsText);
+          this.sealedSecrets = secretsText;
+        }
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
         try {
