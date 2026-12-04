@@ -205,6 +205,64 @@ describe("astra offline on: the deferred outbox holds remote MCP servers until r
     expect(await cli("offline", "status")).toMatchObject({ mode: "normal", queuedJobs: 0 });
   }, 60_000);
 
+  it("astra offline check that finds the network, back online, reconnects what the outbox holds", async () => {
+    const mcp = await startMcpServer();
+    const dir = await tempDir("astra-offline-outbox-check-");
+    const socketPath = join(dir, "astra.sock");
+    const tokenFile = join(dir, "astra.token");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    await cfg.update({
+      mcp: {
+        ...cfg.value.mcp,
+        servers: [
+          {
+            id: "lan-tools",
+            transport: "http",
+            url: mcp.url,
+            enabled: true,
+            readOnlyAutoAllow: false,
+          },
+        ],
+      },
+    });
+    // Timers live, so the server is connected at start; the check's answer is this one.
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      config: cfg,
+      socketPath,
+      tokenFile,
+      offlineProbe: async () => true,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const tools = (): string[] =>
+      (daemon.getMcpHub()?.listPrefixedTools() ?? []).map((t) => t.fullName);
+    let stdout = "";
+    const cli = async (...args: string[]): Promise<unknown> => {
+      stdout = "";
+      const code = await runCli([...args, "--json"], {
+        stdout: { write: (s: string) => ((stdout += s), true) },
+        stderr: { write: () => true },
+        createClient: () => new DaemonIpcClient({ socketPath, tokenFile }),
+      });
+      expect(code).toBe(0);
+      return JSON.parse(stdout) as unknown;
+    };
+    await until(() => tools().includes("mcp:lan-tools.ping_lights"), "the MCP tool");
+
+    expect(await cli("offline", "on")).toMatchObject({ queuedJobs: 1 });
+    expect(await cli("offline", "off")).toMatchObject({ mode: "normal", queuedJobs: 1 });
+    expect(tools()).toEqual([]);
+
+    expect(await cli("offline", "check")).toMatchObject({
+      reachable: true,
+      mode: "normal",
+      queuedJobs: 0,
+    });
+    expect(tools()).toContain("mcp:lan-tools.ping_lights");
+  }, 60_000);
+
   it("queues nothing when no remote MCP server is configured", async () => {
     const dir = await tempDir("astra-offline-outbox-none-");
     const daemon = new AstraDaemon({
