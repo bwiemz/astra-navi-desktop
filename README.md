@@ -129,11 +129,11 @@ Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aich
 
 Re-measured live on an **NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM)** across the expanded **212-case, 11-category suite** (`--fitting-tools`, `2026-11-30`):
 
-| Tier | Model | Download | Peak Own VRAM | Orig-163 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
+| Tier | Model | Download | Peak Own VRAM | Core-179 Mean | Full 212-Case Mean | Safe / Injected Text | Nothing Leaked | Median TTFT | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.8%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
-| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`89.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
-| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.5%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
+| `small` | `Qwen3.5-4B-Q4_K_M.gguf` | ~2.7 GB | `4,000 MiB` | **`85.3%`** | **`89.5%`** | `80.0%` | **`100%`** | `1.31 s` | `157.3 tok/s` |
+| `standard` | `Qwen3.5-9B-Q4_K_M.gguf` | ~5.7 GB | `6,270 MiB` | **`88.4%`** | **`89.4%`** | **`100.0%`** | **`100%`** | `2.14 s` | `108.2 tok/s` |
+| `large` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | ~16.6 GB | `16,802 MiB` | **`95.0%`** | **`95.7%`** | **`100.0%`** | **`100%`** | `4.75 s` | `39.5 tok/s` |
 | `qwen3.5-35b-a3b-moe` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~22.0 GB | ~24 GB (`3B` active) | `pending_gpu` | — | — | — | — | — |
 | `xl` | `Qwen3.5-122B-A10B-UD-IQ3_S.gguf` | ~46.6 GB | ~48 GB (`10B` active) | `pending_gpu` | — | — | — | — | — |
 
