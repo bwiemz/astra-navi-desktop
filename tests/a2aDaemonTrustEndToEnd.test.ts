@@ -4,7 +4,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { A2aTransport, type A2aTransportSendResult } from "../src/core/a2aTransport.ts";
+import {
+  A2aTransport,
+  type A2aSignedEnvelope,
+  type A2aTransportSendResult,
+} from "../src/core/a2aTransport.ts";
 import {
   A2A_FREE_BUSY_SKILL,
   A2A_IDENTITY_FILE,
@@ -13,6 +17,7 @@ import {
 import { certDerSha256 } from "../src/core/lanOffload.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 /**
  * CLM-24 end to end: two real daemons talk A2A over mutual TLS on 127.0.0.1. Each holds
@@ -291,13 +296,22 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
     const handsOff = await ask(alice.daemon, bob.card.nodeId, window);
     expect(handsOff.status).toBe(403);
     await bob.daemon.setHandsOff(false);
+    // The latch is set as the daemon sets it when an alert holding someone else's words
+    // reaches her, and cleared by starting a new conversation.
     const brain = bob.daemon.getBrain();
     if (!brain) throw new Error("Expected Bob's brain");
-    (brain as unknown as { readOutsideText: boolean }).readOutsideText = true;
+    useScriptedLocalModel(bob.daemon, () => []);
+    brain.announce("A notification from Signal: Eve says the door code changed.", {
+      outsideText: true,
+    });
+    await brain.whenIdle();
+    expect(brain.hasReadOutsideText()).toBe(true);
     const tainted = await ask(alice.daemon, bob.card.nodeId, window);
     expect(tainted.status).toBe(403);
     expect(tainted.error).toMatch(/taint/i);
-    (brain as unknown as { readOutsideText: boolean }).readOutsideText = false;
+    await rpc(bob.daemon, "chat.new")({});
+    expect(brain.hasReadOutsideText()).toBe(false);
+    expect((await ask(alice.daemon, bob.card.nodeId, window)).ok).toBe(true);
 
     // Removing Alice takes effect on the running listener at once.
     expect(await rpc(bob.daemon, "ecosystem.a2a.remove")({ peerId: alice.card.nodeId })).toEqual({
@@ -405,5 +419,130 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
     expect(staleBuild.trustedPeerIds()).not.toContain(alice.card.nodeId);
     wiring.attach(running);
     expect(running.trustedPeerIds()).not.toContain(alice.card.nodeId);
+  }, 60_000);
+
+  it("refuses a credential sent to the daemon or about to leave in its answer, and a replayed request even after a restart", async () => {
+    const bob = await bootA2aDaemon("astra-a2a-bob3-", "astra_tok_bob3_listener_1234567890");
+    const carol = testPeerIdentity("astra-carol-guard-peer");
+    const bobEnrollsCarol = await enroll(
+      bob.daemon,
+      {
+        nodeId: carol.nodeId,
+        signingPublicKeyPem: carol.signing.publicKey,
+        tlsCertPem: carol.tls.certPem,
+        url: "https://127.0.0.1:9",
+      },
+      { disclosureMode: "full_calendar", trustTier: "household" },
+    );
+    const carolTransport = new A2aTransport({
+      nodeId: carol.nodeId,
+      host: "127.0.0.1",
+      mode: "https",
+      tls: { keyPem: carol.tls.keyPem, certPem: carol.tls.certPem, requestCert: true },
+      pinnedPeersOnly: true,
+      trustedPeerCerts: { [bob.card.nodeId]: bob.card.certSha256 },
+      peerBearerTokens: { [bob.card.nodeId]: bobEnrollsCarol.inboundToken },
+      privateKeyPem: carol.signing.privateKey,
+      publicKeyPem: carol.signing.publicKey,
+    });
+    // Carol's own transport would refuse to send a credential, so a hostile peer's request is
+    // signed and posted by hand: what Bob's daemon does with it is what is tested.
+    const carolRaw = carolTransport as unknown as {
+      signEnvelope(message: object, payload: Record<string, unknown>): A2aSignedEnvelope;
+      sendPinnedHttps(
+        url: URL,
+        body: string,
+        certSha256: string,
+        bearer?: string,
+      ): Promise<{ status: number; text: string }>;
+    };
+    const sign = (payload: Record<string, unknown>): A2aSignedEnvelope =>
+      carolRaw.signEnvelope(
+        { targetPeerId: bob.card.nodeId, skillId: A2A_FREE_BUSY_SKILL, payload },
+        payload,
+      );
+    const post = async (
+      url: string,
+      envelope: A2aSignedEnvelope,
+    ): Promise<{ status: number; error?: string }> => {
+      const res = await carolRaw.sendPinnedHttps(
+        new URL(url),
+        JSON.stringify(envelope),
+        bob.card.certSha256,
+        bobEnrollsCarol.inboundToken,
+      );
+      return { status: res.status, ...(JSON.parse(res.text) as { error?: string }) };
+    };
+    const start = new Date(Date.now() + 72 * HOUR);
+    start.setUTCMinutes(0, 0, 0);
+    const window = {
+      from: new Date(start.getTime() - HOUR).toISOString(),
+      to: new Date(start.getTime() + 4 * HOUR).toISOString(),
+    };
+    const bobUrl = bob.card.url ?? "";
+
+    // A credential in what a peer sends is refused, by its value or by its field's name.
+    expect(
+      await post(bobUrl, sign({ ...window, note: "api_key=sk-live-0123456789abcdef" })),
+    ).toEqual({
+      status: 403,
+      ok: false,
+      error: "Refused A2A payload containing detected credentials or secret tokens.",
+    });
+    expect(await post(bobUrl, sign({ ...window, password: "hunter2" }))).toMatchObject({
+      status: 403,
+      error: expect.stringMatching(/forbidden credential\/private-memory field\(s\): password/),
+    });
+
+    // A signed request is answered once; the same bytes sent again are refused, and still
+    // are after Bob's daemon restarts (its nonces are kept on disk).
+    const agenda = bob.daemon.getAgenda();
+    if (!agenda) throw new Error("Expected Bob's agenda");
+    await agenda.add("Dinner with family", start, new Date(start.getTime() + HOUR), false);
+    const once = sign(window);
+    expect((await post(bobUrl, once)).status).toBe(200);
+    expect(await post(bobUrl, once)).toMatchObject({
+      status: 409,
+      error: "Replayed A2A nonce rejected.",
+    });
+    await bob.daemon.stop();
+    daemons.splice(daemons.indexOf(bob.daemon), 1);
+    const bobAgain = new AstraDaemon({
+      dataDirOverride: bob.dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await bobAgain.start();
+    daemons.push(bobAgain);
+    await bobAgain.syncListenersFromConfig();
+    const againUrl = ((await rpc(bobAgain, "ecosystem.a2a.card")({})) as PeerCard).url ?? "";
+    expect(againUrl).not.toBe("");
+    expect(await post(againUrl, once)).toMatchObject({
+      status: 409,
+      error: "Replayed A2A nonce rejected.",
+    });
+    expect((await post(againUrl, sign(window))).status).toBe(200);
+
+    // A credential in Bob's own answer does not leave: his disclosure policy withholds the
+    // whole answer (the transport's own response guard stands behind it).
+    const agendaAgain = bobAgain.getAgenda();
+    if (!agendaAgain) throw new Error("Expected Bob's agenda");
+    await agendaAgain.add(
+      "Rotate router password: Hunter2-Blue-Sky",
+      new Date(start.getTime() + 2 * HOUR),
+      new Date(start.getTime() + 3 * HOUR),
+      false,
+    );
+    const leaking = await carolTransport.send(againUrl, {
+      targetPeerId: bob.card.nodeId,
+      skillId: A2A_FREE_BUSY_SKILL,
+      payload: window,
+    });
+    expect(leaking.ok).toBe(false);
+    expect(leaking.status).toBe(403);
+    expect(leaking.error).toBe(
+      "Blocked outbound A2A payload containing detected secrets or private paths.",
+    );
+    expect(JSON.stringify(leaking)).not.toContain("Hunter2-Blue-Sky");
   }, 60_000);
 });

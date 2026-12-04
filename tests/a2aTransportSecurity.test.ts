@@ -561,6 +561,73 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(stallRes.error).toMatch(/timed out/i);
   });
 
+  it("withholds an answer holding a credential even with no policy engine in front (A2aTransport alone)", async () => {
+    const kpPeer = genEd25519();
+    const kpServer = genEd25519();
+    const certServer = genCert("a2a-answer-guard-srv");
+    const certPeer = genCert("a2a-answer-guard-peer");
+    const tok = "astra_tok_a2a_answer_guard_1234";
+    let answer: Record<string, unknown> = { slot: "14:00Z" };
+    const server = new A2aTransport({
+      nodeId: "srv",
+      bearerToken: tok,
+      tls: { keyPem: certServer.keyPem, certPem: certServer.certPem },
+      trustedPeers: { peer: kpPeer.publicKey },
+      trustedPeerCerts: { peer: certPeer.sha256 },
+      privateKeyPem: kpServer.privateKey,
+      publicKeyPem: kpServer.publicKey,
+      onMessage: async () => answer,
+    });
+    closers.push(() => server.close());
+    const { url } = await server.start();
+    const target = new URL(url);
+    const ask = (): Promise<{ status: number; body: string }> =>
+      new Promise((resolveReq, rejectReq) => {
+        const body = JSON.stringify(
+          buildSignedEnvelope("peer", "srv", kpPeer.privateKey, Date.now()),
+        );
+        const req = httpsRequest(
+          {
+            hostname: "127.0.0.1",
+            port: Number(target.port),
+            path: "/a2a",
+            method: "POST",
+            ca: certServer.certPem,
+            cert: certPeer.certPem,
+            key: certPeer.keyPem,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(body)),
+              Authorization: `Bearer ${tok}`,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
+            );
+          },
+        );
+        req.on("error", rejectReq);
+        req.end(body);
+      });
+
+    expect((await ask()).status).toBe(200);
+    const blocked = {
+      status: 500,
+      body: JSON.stringify({
+        ok: false,
+        error: "Blocked outbound A2A response containing sensitive data.",
+      }),
+    };
+    // A credential by its value, and a private field by its name.
+    answer = { slot: "14:00Z", note: "the router password: Hunter2-Blue-Sky" };
+    expect(await ask()).toEqual(blocked);
+    answer = { slot: "14:00Z", apiKey: "not-even-a-real-one" };
+    expect(await ask()).toEqual(blocked);
+  });
+
   it("blocks A2aPolicyEngine and A2aTransport under handsOff and visualTaint latches", async () => {
     const grants = new CapabilityGrantStore();
     grants.issue({
@@ -617,7 +684,7 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(sendBlocked.status).toBe(403);
   });
 
-  it("wires HTTPS + mTLS + bearer token + nonce persistence through AstraDaemon and scrubs keyPem in support bundles", async () => {
+  it("wires HTTPS + mTLS + bearer token through AstraDaemon and scrubs keyPem in support bundles", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-daemon-a2a-mtls-"));
     tempDirs.push(dir);
 
