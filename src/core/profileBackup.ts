@@ -48,7 +48,13 @@ export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
-const PORTABLE_ENCRYPTED_FILES = new Set(["memory.enc", "conversations.enc", "her.db"]);
+const PORTABLE_ENCRYPTED_FILES = new Set([
+  "memory.enc",
+  "conversations.enc",
+  "her.db",
+  "config-secrets.enc",
+  "content-key.enc",
+]);
 
 export interface ProfileBackupCryptoOptions {
   passphrase?: string;
@@ -75,6 +81,10 @@ export const PROFILE_STATE_FILES = [
   "play-log.json",
   "her.db",
   "key-slots.json",
+  // The settings' secrets, kept out of config.json once sealed (configSecrets.ts).
+  "config-secrets.enc",
+  // The key her.db's keyed digests are made with (sealedColumns.ts); without it they mean nothing.
+  "content-key.enc",
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);

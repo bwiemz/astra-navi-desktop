@@ -7,6 +7,7 @@ import {
   tokenize,
   type ProvenanceClass,
 } from "./memory.ts";
+import { KEYED_DIGEST_PREFIX, keyedDigest, SEALED_CONTEXT } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -272,7 +273,49 @@ export class EpisodicGraph {
     this.now = options.now ?? (() => new Date());
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
+      this.keyLegacyThresholdBuckets();
     }
+  }
+
+  /**
+   * The key a context's thresholds are kept under. A bucket names the app in use
+   * ("morning:coding:kate"), so with an `EncryptedStore` it is kept as a keyed digest: still
+   * the same key for the same bucket, but no app name in the file.
+   */
+  private bucketKey(contextBucket: string): string {
+    const enc = this.store.getEncryptedStore();
+    return enc ? keyedDigest(enc, "episode-bucket", contextBucket) : contextBucket;
+  }
+
+  /** Thresholds an older version kept under the bucket's words are moved to its keyed digest. */
+  private keyLegacyThresholdBuckets(): void {
+    if (!this.store.getEncryptedStore() || !this.store.hasTable("episode_thresholds")) return;
+    const legacy = this.store.all<{ context_bucket: string }>(
+      `SELECT context_bucket FROM episode_thresholds WHERE context_bucket NOT LIKE '${KEYED_DIGEST_PREFIX}%'`,
+    );
+    if (legacy.length === 0) return;
+    this.store.together(() => {
+      for (const row of legacy) {
+        const key = this.bucketKey(row.context_bucket);
+        const taken = this.store.one(
+          "SELECT 1 AS hit FROM episode_thresholds WHERE context_bucket = ?",
+          key,
+        );
+        if (taken) {
+          this.store.run(
+            "DELETE FROM episode_thresholds WHERE context_bucket = ?",
+            row.context_bucket,
+          );
+        } else {
+          this.store.run(
+            "UPDATE episode_thresholds SET context_bucket = ? WHERE context_bucket = ?",
+            key,
+            row.context_bucket,
+          );
+        }
+      }
+    });
+    this.store.vacuum();
   }
 
   /** Strict with encryption on: a plaintext or foreign value is refused, not trusted. */
@@ -286,7 +329,19 @@ export class EpisodicGraph {
     return enc ? enc.sealField(val, context) : val;
   }
 
-  private hydrateContext(episode: EpisodeRecord): EpisodeRecord {
+  private hydrateContext(sealed: EpisodeRecord): EpisodeRecord {
+    const episode: EpisodeRecord = {
+      ...sealed,
+      activeApp: this.decodeField(sealed.activeApp, SEALED_CONTEXT.episodeApp(sealed.id)),
+      contextBucket: this.decodeField(
+        sealed.contextBucket,
+        SEALED_CONTEXT.episodeBucket(sealed.id),
+      ),
+      actionKey:
+        sealed.actionKey === null
+          ? null
+          : this.decodeField(sealed.actionKey, SEALED_CONTEXT.episodeActionKey(sealed.id)),
+    };
     const decodedSummary = this.decodeField(episode.summary, `ep:${episode.id}:summary`);
     if (!this.store.hasTable("episode_contexts")) {
       return { ...episode, summary: decodedSummary };
@@ -426,19 +481,28 @@ export class EpisodicGraph {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         at,
         entry.kind,
-        entry.contextBucket,
-        entry.activeApp,
+        hasEnc ? "" : entry.contextBucket,
+        hasEnc ? "" : entry.activeApp,
         entry.mode,
         hasEnc ? "" : plainSummary,
-        entry.actionKey ?? null,
+        hasEnc ? null : (entry.actionKey ?? null),
         entry.sourceTurnId ?? null,
         provenanceClass,
         validFrom,
         ingestedAt,
       );
       if (hasEnc) {
-        const sealed = this.encodeField(plainSummary, `ep:${id}:summary`);
-        this.store.run("UPDATE episodes SET summary = ? WHERE id = ?", sealed, id);
+        const actionKey = entry.actionKey ?? null;
+        this.store.run(
+          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ?, action_key = ? WHERE id = ?",
+          this.encodeField(plainSummary, `ep:${id}:summary`),
+          this.encodeField(entry.activeApp, SEALED_CONTEXT.episodeApp(id)),
+          this.encodeField(entry.contextBucket, SEALED_CONTEXT.episodeBucket(id)),
+          actionKey === null
+            ? null
+            : this.encodeField(actionKey, SEALED_CONTEXT.episodeActionKey(id)),
+          id,
+        );
       }
       if (entry.context) {
         this.saveContextRow(id, entry.context);
@@ -499,7 +563,7 @@ export class EpisodicGraph {
          SET summary = ?, active_app = ?, mode = ?, provenance_class = 'owner_direct'
          WHERE id = ?`,
         storedSummary,
-        nextApp,
+        this.encodeField(nextApp, SEALED_CONTEXT.episodeApp(id)),
         nextMode,
         id,
       );
@@ -662,10 +726,11 @@ export class EpisodicGraph {
         classified.reward,
         Math.round(reaction.delayMs),
       );
+      const bucketKey = this.bucketKey(episode.contextBucket);
       const existing = this.store.one<ThresholdRow>(
         `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
          FROM episode_thresholds WHERE context_bucket = ?`,
-        episode.contextBucket,
+        bucketKey,
       );
       const prevEma = existing?.ema_reward ?? 0;
       const sampleCount = (existing?.sample_count ?? 0) + 1;
@@ -688,7 +753,7 @@ export class EpisodicGraph {
            tau_speak = excluded.tau_speak,
            sample_count = excluded.sample_count,
            updated_at = excluded.updated_at`,
-        episode.contextBucket,
+        bucketKey,
         emaReward,
         tauAct,
         tauSpeak,
@@ -710,7 +775,7 @@ export class EpisodicGraph {
     const row = this.store.one<ThresholdRow>(
       `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
        FROM episode_thresholds WHERE context_bucket = ?`,
-      contextBucket,
+      this.bucketKey(contextBucket),
     );
     if (!row) {
       return {
@@ -723,7 +788,7 @@ export class EpisodicGraph {
       };
     }
     return {
-      contextBucket: row.context_bucket,
+      contextBucket,
       emaReward: row.ema_reward,
       tauAct: row.tau_act,
       tauSpeak: row.tau_speak,
@@ -759,8 +824,22 @@ export class EpisodicGraph {
       `SELECT context_bucket, ema_reward, tau_act, tau_speak, sample_count, updated_at
        FROM episode_thresholds ORDER BY sample_count DESC, context_bucket ASC`,
     );
+    // Keyed buckets are named again from the (sealed) episodes they were learned from.
+    const names = new Map<string, string>();
+    if (
+      this.store.getEncryptedStore() &&
+      rows.some((row) => row.context_bucket.startsWith(KEYED_DIGEST_PREFIX))
+    ) {
+      const sealed = this.store.all<{ id: number; context_bucket: string }>(
+        "SELECT id, context_bucket FROM episodes",
+      );
+      for (const row of sealed) {
+        const bucket = this.decodeField(row.context_bucket, SEALED_CONTEXT.episodeBucket(row.id));
+        names.set(this.bucketKey(bucket), bucket);
+      }
+    }
     return rows.map((row) => ({
-      contextBucket: row.context_bucket,
+      contextBucket: names.get(row.context_bucket) ?? row.context_bucket,
       emaReward: row.ema_reward,
       tauAct: row.tau_act,
       tauSpeak: row.tau_speak,

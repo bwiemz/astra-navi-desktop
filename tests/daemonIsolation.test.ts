@@ -320,7 +320,9 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     expect(overrideEntries).toContain("agenda.json");
     expect(overrideEntries).toContain("missions.json");
     expect(overrideEntries).toContain("search-count.json");
-    expect(overrideEntries).toContain("traces.jsonl");
+    // Reply records are sealed like memory: the plaintext name must not appear.
+    expect(overrideEntries).toContain("traces.enc");
+    expect(overrideEntries).not.toContain("traces.jsonl");
     expect(overrideEntries).toContain("cost-audit.jsonl");
     expect(overrideEntries).toContain("daemon.token");
     expect(overrideEntries).toContain("scratch");

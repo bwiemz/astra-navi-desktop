@@ -226,7 +226,7 @@ export class ConversationArchive {
   /** Call inside `store.together`: the row id is chosen first so the ciphertext can be bound to it. */
   private insertTurnInStore(store: HerStore, turn: Stored): void {
     const enc = this.encryptedStore;
-    const vector = turn.vector ? packVector(turn.vector) : null;
+    const vector = turn.vector ? packVector(turn.vector, enc) : null;
     let id: number;
     if (enc) {
       id = Number(
@@ -595,7 +595,13 @@ export class ConversationArchive {
         const opened = this.openTurnRow(row);
         if (!opened) continue;
         const turn: ArchivedTurn = { at: row.at, ...opened, outside: row.outside === 1 };
-        const score = scoreTurn(turn, unpackVector(row.vector), vector, words, ftsHits.has(row.id));
+        const score = scoreTurn(
+          turn,
+          unpackVector(row.vector, this.encryptedStore),
+          vector,
+          words,
+          ftsHits.has(row.id),
+        );
         if (score >= MIN_SCORE) scored.push({ turn, score });
       }
       return scored.sort((a, b) => b.score - a.score).slice(0, limit);

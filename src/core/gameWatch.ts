@@ -1,5 +1,5 @@
 import { withoutUnseen } from "./unseen.ts";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import {
@@ -12,6 +12,7 @@ import {
 } from "./antiCheatGuard.ts";
 import { gameOnCard } from "./cardWatch.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import { isWellFormedJson, openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /**
@@ -400,20 +401,33 @@ export class GameWatch {
     if (this.options.store) {
       const store = this.options.store;
       if (!store.isOpen) return;
-      if (!store.wasBroughtOver("play-log.json")) {
-        let imported: PlaySession[] = [];
+      const enc = store.getEncryptedStore();
+      const broughtOver = store.wasBroughtOver("play-log.json");
+      let legacy: string | null = null;
+      let unreadable = false;
+      if (!broughtOver || enc) {
         try {
-          imported = this.recent(this.parseLegacy(await readFile(this.options.file, "utf8")));
+          legacy = await readFile(this.options.file, "utf8");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[games] could not read the play log:", error);
+            unreadable = true;
           }
+        }
+      }
+      // A file that could not be read is tried again next time rather than counted as brought over.
+      if (!broughtOver && !unreadable) {
+        let imported: PlaySession[] = [];
+        try {
+          imported = legacy === null ? [] : this.recent(this.parseLegacy(legacy));
+        } catch (error) {
+          console.warn("[games] could not read the play log:", error);
         }
         store.together(() => {
           for (const session of imported) {
             store.run(
               "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-              session.game,
+              sealText(enc, session.game, SEALED_CONTEXT.playGame),
               session.startedAt,
               session.endedAt,
             );
@@ -421,20 +435,25 @@ export class GameWatch {
           store.noteBroughtOver("play-log.json", this.now());
         });
       }
+      // With her records sealed, the old plain file is not kept once it has been brought over;
+      // one that is damaged is left for the user to recover by hand.
+      if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+        await rm(this.options.file, { force: true }).catch(() => undefined);
+      }
       store.together(() => {
         const openRow = store.one<{ game: string; started_at: string; last_seen_at: string }>(
           "SELECT game, started_at, last_seen_at FROM play_open WHERE singleton = 1",
         );
         if (openRow) {
           const recovered = soundSession({
-            game: openRow.game,
+            game: openText(enc, openRow.game, SEALED_CONTEXT.playGame),
             startedAt: openRow.started_at,
             endedAt: openRow.last_seen_at,
           });
           if (recovered && recovered.endedAt !== recovered.startedAt) {
             store.run(
               "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-              recovered.game,
+              sealText(enc, recovered.game, SEALED_CONTEXT.playGame),
               recovered.startedAt,
               recovered.endedAt,
             );
@@ -450,7 +469,7 @@ export class GameWatch {
       this.sessions = this.recent(
         rows.flatMap((row) => {
           const session = soundSession({
-            game: row.game,
+            game: openText(enc, row.game, SEALED_CONTEXT.playGame),
             startedAt: row.started_at,
             endedAt: row.ended_at,
           });
@@ -481,12 +500,13 @@ export class GameWatch {
     if (this.options.store) {
       const store = this.options.store;
       if (!store.isOpen) return Promise.resolve();
+      const enc = store.getEncryptedStore();
       store.together(() => {
         store.run("DELETE FROM play_sessions");
         for (const session of this.sessions) {
           store.run(
             "INSERT INTO play_sessions (game, started_at, ended_at) VALUES (?, ?, ?)",
-            session.game,
+            sealText(enc, session.game, SEALED_CONTEXT.playGame),
             session.startedAt,
             session.endedAt,
           );
@@ -494,7 +514,7 @@ export class GameWatch {
         if (this.playing) {
           store.run(
             "INSERT OR REPLACE INTO play_open (singleton, game, started_at, last_seen_at) VALUES (1, ?, ?, ?)",
-            this.playing.game,
+            sealText(enc, this.playing.game, SEALED_CONTEXT.playGame),
             this.playing.since.toISOString(),
             this.playing.lastSeen.toISOString(),
           );

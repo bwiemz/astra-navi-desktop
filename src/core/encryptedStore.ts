@@ -43,6 +43,14 @@ import { pathToFileURL } from "node:url";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
+  applyExtraColumns,
+  listUnsealedExtraTables,
+  SEALED_CONTEXT,
+  sealExtraColumnsSync,
+  snapshotExtraColumns,
+  type ExtraColumnsSnapshot,
+} from "./sealedColumns.ts";
+import {
   resolveLocalSecretBackend,
   type LocalSecretBackendProbe,
   type LocalSecretBackendResolution,
@@ -1230,6 +1238,8 @@ interface StoreRotationSnapshot {
     path: string;
   }[];
   actions: { id: number; detail: string }[];
+  /** Columns sealed in `sealedColumns.ts` (episode apps, action tools, orders, games, vectors). */
+  extra?: ExtraColumnsSnapshot;
 }
 
 /**
@@ -2500,6 +2510,7 @@ export class EncryptedStore {
     const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
 
     store.together(() => {
+      if (snap.extra) applyExtraColumns(store, this, snap.extra);
       for (const turn of snap.turns) {
         store.run(
           "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
@@ -2901,7 +2912,7 @@ export class EncryptedStore {
               .map((row) => ({
                 id: row.id,
                 at: row.at,
-                activeApp: row.active_app,
+                activeApp: this.unsealIfSealed(row.active_app, SEALED_CONTEXT.episodeApp(row.id)),
                 summary: this.unsealIfSealed(row.summary, `ep:${row.id}:summary`),
               }))
           : [];
@@ -2996,6 +3007,7 @@ export class EncryptedStore {
           connectorItems,
           screenTimeline,
           actions,
+          extra: snapshotExtraColumns(store, this),
         });
       }
 
@@ -3395,6 +3407,10 @@ export function listUnsealedTablesInDatabase(db: DatabaseSync): string[] {
     found.push("actions");
   }
 
+  // The columns sealed since (sealedColumns.ts): episode apps, action tools, orders, games, vectors.
+  for (const table of listUnsealedExtraTables(db)) {
+    if (!found.includes(table)) found.push(table);
+  }
   return found;
 }
 
@@ -3406,7 +3422,9 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
  * Written once every row of a database is sealed and bound to its row. After that, a value
  * found unsealed was not written by this store and is refused rather than sealed.
  */
-const SEALED_ROWS_MARKER = "sealed-rows:v2";
+// v3: the columns of sealedColumns.ts are sealed too. A database a v2 build marked still holds
+// them in plain text, so it is sealed once more instead of being refused.
+const SEALED_ROWS_MARKER = "sealed-rows:v3";
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
 function acceptUnsealedRowsFromEnv(): boolean {
@@ -4072,7 +4090,9 @@ export function migrateStorePlaintextToSealedSync(
             store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
             const rawText = [
               plainSummary,
-              ep.active_app,
+              enc.isSealedField(ep.active_app)
+                ? enc.unsealField(ep.active_app, SEALED_CONTEXT.episodeApp(ep.id))
+                : ep.active_app,
               weekdayToken(ep.at),
               ctx?.windowTitle ?? "",
               ctx?.fileUri ?? "",
@@ -4195,6 +4215,9 @@ export function migrateStorePlaintextToSealedSync(
         }
       }
     }
+
+    // 9. episode apps, action tools and outcomes, standing orders, games, vectors
+    sealExtraColumnsSync(store, enc);
 
     if (store.hasTable("brought_over")) {
       store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());

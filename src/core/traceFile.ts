@@ -1,5 +1,5 @@
-import { appendFile, chmod, mkdir, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedLog } from "./sealedFile.ts";
 import type { TurnTrace } from "./trace.ts";
 
 /**
@@ -7,42 +7,49 @@ import type { TurnTrace } from "./trace.ts";
  * object to a line, in a file only they can read. Written one after another in the
  * order the replies happened. A record that cannot be written is let go with one
  * warning; keeping records must never be what spoils a reply.
+ *
+ * Once `useEncryptedStore` has been called the records are sealed (see `SealedLog`): the
+ * file is as private as the conversation itself, and is kept like it.
  */
 export class TraceFile {
-  private readonly file: string;
-  private writing: Promise<void> = Promise.resolve();
+  private readonly log: SealedLog;
   private warned = false;
 
   constructor(file: string) {
-    this.file = file;
+    this.log = new SealedLog(file);
+  }
+
+  /** Seals the records from now on, and any an older version left in plain text. */
+  async useEncryptedStore(enc: EncryptedStore): Promise<void> {
+    try {
+      await this.log.useEncryptedStore(enc);
+    } catch (error) {
+      console.warn("[trace] the earlier records of replies could not be sealed:", error);
+    }
   }
 
   /** Adds a record to the end of the file. Returns at once. */
   append(trace: TurnTrace): void {
-    const line = `${JSON.stringify(trace)}\n`;
-    this.writing = this.writing.then(async () => {
-      try {
-        await mkdir(dirname(this.file), { recursive: true });
-        await appendFile(this.file, line, { encoding: "utf8", mode: 0o600 });
-        // The mode above only counts when the file is new; one made earlier is put right.
-        await chmod(this.file, 0o600);
-      } catch (error) {
-        if (!this.warned) {
-          this.warned = true;
-          console.warn("[trace] the record of a reply could not be written down:", error);
-        }
+    void this.log.append(`${JSON.stringify(trace)}\n`).catch((error: unknown) => {
+      if (!this.warned) {
+        this.warned = true;
+        console.warn("[trace] the record of a reply could not be written down:", error);
       }
     });
   }
 
+  /** Every record kept, oldest first. */
+  async readAll(): Promise<TurnTrace[]> {
+    return (await this.log.readAll()) as TurnTrace[];
+  }
+
   /** Deletes the file, once anything still being written to it has been. */
   clear(): Promise<void> {
-    this.writing = this.writing.then(() => rm(this.file, { force: true })).catch(() => undefined);
-    return this.writing;
+    return this.log.clear().catch(() => undefined);
   }
 
   /** Resolves when everything handed over so far has been written. */
   whenWritten(): Promise<void> {
-    return this.writing;
+    return this.log.whenWritten();
   }
 }
