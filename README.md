@@ -83,7 +83,7 @@ npm run setup-voice                # Optional Qwen3-TTS Python voice environment
 npm run install-launcher           # Register desktop app launcher shortcut
 ```
 
-Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aichan://`) to `~/.local/share/astra-navi/` (`astranavi://`). Complete companion profiles export and atomically restore via mandatory passphrase-encrypted (AES-256-GCM) and SHA-256 verified gzipped `*.anprof` backups (including sealed settings secrets, issued listener client tokens, and the A2A identity and peers) with portable OS-keyring re-sealing and user-facing key-loss recovery (`src/core/profileBackup.ts`, `src/core/keyRecovery.ts`).
+Data and bundles migrate seamlessly from legacy `~/.local/share/ai-chan/` (`aichan://`) to `~/.local/share/astra-navi/` (`astranavi://`). Companion profiles export and atomically restore via mandatory passphrase-encrypted (AES-256-GCM) and SHA-256 verified gzipped `*.anprof` backups with portable OS-keyring re-sealing and user-facing key-loss recovery (`src/core/profileBackup.ts`, `src/core/keyRecovery.ts`). A backup holds her settings and their sealed secrets, `her.db`, her memories and past conversations, the conversation in progress, her journal, compiled skills, agenda, reminders, missions, routines, standing orders, exclusions, the offline outbox, the MCP tool pins, issued listener client tokens, and the A2A identity and peers. It does not hold recorded workflows (`workflows/`), missions' step outputs (`mission-artifacts/`), undo snapshots, phone-station and fleet keys, downloaded models, or the sync identity: devices are paired again after a restore.
 
 ---
 
