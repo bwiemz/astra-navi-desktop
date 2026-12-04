@@ -8,6 +8,7 @@ import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { HybridPipeline, type HybridContextItem } from "../src/core/hybridPipeline.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore, type Memory } from "../src/core/memory.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
+import { offMachineConsentKey } from "../src/core/openaiBackend.ts";
 import { AnthropicAdapter, LocalLlamaAdapter } from "../src/core/providers/index.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -2691,6 +2692,11 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
           taskId: "gap6-rpc-benign",
           query: "Summarize clean TypeScript modules",
           cloudConsent: true,
+          cloudConsentTarget: offMachineConsentKey({
+            provider: "openai",
+            scope: "remote-internet",
+            host: "api.openai.com",
+          }),
         })) as { usedCloud: boolean; provider: string; answer: string };
         expect(benignRes.usedCloud).toBe(true);
         expect(benignRes.provider).toBe("openai");

@@ -44,6 +44,7 @@ import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
 import {
   costAuditEntryForHybridOutcome,
   HybridPipeline,
+  type HybridCloudCall,
   type HybridPipelineRequest,
   type HybridPipelineResult,
 } from "../core/hybridPipeline.ts";
@@ -1587,10 +1588,31 @@ export class AstraDaemon {
     return { adapter: bound.adapter, modelId: bound.binding.modelId };
   }
 
-  /** Runs hybrid.run with the chat's rules for leaving the machine: consent, badge, audit. */
+  /**
+   * Where a hybrid run's cloud call really goes: the adapter the pipeline picked for it, at
+   * the address that adapter sends to. Not the task's binding read again: the run keeps the
+   * adapter it started with, so a task rebound meanwhile says nothing about this call.
+   */
+  private hybridCallLocality(call: HybridCloudCall): EffectiveInferenceLocality {
+    const modelId = call.modelId ?? "";
+    const baseUrl = call.adapter.getModelSpec(modelId).baseUrl?.trim();
+    return describeEffectiveInferenceLocality({
+      inference: this.config.value.inference,
+      binding: { provider: call.adapter.id, modelId, ...(baseUrl ? { baseUrl } : {}) },
+      providers: this.config.value.providers,
+    });
+  }
+
+  /**
+   * Runs hybrid.run with the chat's rules for leaving the machine: consent, badge, audit.
+   * Consent sent with the run covers only the model it names (`consent.target`, an
+   * `offMachineConsentKey`), and only if the call really goes there: a bare yes names no
+   * model, so it covers none. Without a match, "Allow for session" for that model is the
+   * only other cover; anything else is refused before the brief leaves, and audited.
+   */
   private async runHybrid(
     request: HybridPipelineRequest,
-    cloudConsent: boolean,
+    consent: { given: boolean; target: string | null },
   ): Promise<HybridPipelineResult> {
     if (!this.hybridPipeline) throw new Error("HybridPipeline is not initialized.");
     const costAudit =
@@ -1599,15 +1621,21 @@ export class AstraDaemon {
     return this.hybridPipeline.run({
       ...request,
       beforeCloudCall: (call) => {
-        const loc = this.boundLocality(call.taskId);
+        const loc = this.hybridCallLocality(call);
         const key = offMachineConsentKey(loc);
-        if (
-          !cloudConsent &&
-          !this.offMachineConsentedTargets.has(key) &&
-          !(this.brain?.hasOffMachineConsent(key) ?? false)
-        ) {
+        const consented =
+          (consent.given && consent.target === key) ||
+          this.offMachineConsentedTargets.has(key) ||
+          (this.brain?.hasOffMachineConsent(key) ?? false);
+        if (!consented) {
+          const where = `${loc.provider} (${loc.host ?? loc.scope})`;
+          const why = !consent.given
+            ? ""
+            : consent.target
+              ? ` The consent sent names ${consent.target}, not this model.`
+              : " The consent sent names no model.";
           throw new Error(
-            `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}). Pass cloudConsent: true (RPC), or allow this model for the session first.`,
+            `Off-machine inference consent required for ${where}.${why} Pass cloudConsent: true with cloudConsentTarget: "${key}" (RPC) once the user has agreed to this model, or allow it for the session first.`,
           );
         }
         out = loc;
@@ -4087,7 +4115,16 @@ export class AstraDaemon {
             ? { maxItemsForBrief: params["maxItemsForBrief"] }
             : {}),
         };
-        return this.runHybrid(request, params["cloudConsent"] === true);
+        // Consent covers the model it names, as in chat.send. Unlike there, a bare yes is not
+        // pinned to the binding as received: the caller must name the model it showed.
+        const consentTarget =
+          typeof params["cloudConsentTarget"] === "string"
+            ? params["cloudConsentTarget"].trim()
+            : "";
+        return this.runHybrid(request, {
+          given: params["cloudConsent"] === true,
+          target: consentTarget || null,
+        });
       },
     };
   }

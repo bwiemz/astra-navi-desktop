@@ -469,6 +469,15 @@ const OPENAI_TARGET = offMachineConsentKey({
   host: "api.openai.com",
 });
 
+const ANTHROPIC_TARGET = offMachineConsentKey({
+  provider: "anthropic",
+  scope: "remote-internet",
+  host: "api.anthropic.com",
+});
+
+const anthropicRequests = (cloud: RecordingCloud): readonly unknown[] =>
+  cloud.modelRequests().filter((r) => r.host === "api.anthropic.com");
+
 describe("cloud routing leaks: a session that recalled saved memories is not escalated off this machine", () => {
   /**
    * A daemon on the local model whose turns escalate to OpenAI, consented for the session.
@@ -682,9 +691,6 @@ describe("cloud routing leaks: consent covers the model it was given for, not an
     return started;
   }
 
-  const anthropicRequests = (cloud: RecordingCloud): readonly unknown[] =>
-    cloud.modelRequests().filter((r) => r.host === "api.anthropic.com");
-
   it("does not let consent for OpenAI carry the turn on to Anthropic", async () => {
     const { daemon, cloud } = await escalatingToAnthropic();
 
@@ -771,42 +777,39 @@ describe("cloud routing leaks: consent covers the model it was given for, not an
   });
 });
 
+/** Bound to OpenAI, with Anthropic enabled too; OpenAI's streamed replies can be held. */
+async function boundToOpenAiWithAnthropic(hold?: Promise<void>): Promise<CloudDaemon> {
+  const started = await startCloudDaemon({
+    responder: async (req) => {
+      if (/\/messages$/.test(req.path)) {
+        return jsonReply({
+          content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+          usage: { input_tokens: 9, output_tokens: 3 },
+        });
+      }
+      if (hold && /\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+        await hold;
+      }
+      return null;
+    },
+  });
+  const store = started.daemon.getConfigStore();
+  await store.update({
+    providers: {
+      ...store.value.providers,
+      anthropic: {
+        enabled: true,
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-4-5",
+        apiKey: "sk-ant-test-0123456789",
+      },
+    },
+  });
+  started.daemon.syncRoutingAndOfflineFromConfig();
+  return started;
+}
+
 describe("cloud routing leaks: consent goes with the model the user saw, not a model bound later", () => {
-  /** Bound to OpenAI, with Anthropic enabled too; OpenAI's streamed replies can be held. */
-  async function boundToOpenAiWithAnthropic(hold?: Promise<void>): Promise<CloudDaemon> {
-    const started = await startCloudDaemon({
-      responder: async (req) => {
-        if (/\/messages$/.test(req.path)) {
-          return jsonReply({
-            content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
-            usage: { input_tokens: 9, output_tokens: 3 },
-          });
-        }
-        if (hold && /\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
-          await hold;
-        }
-        return null;
-      },
-    });
-    const store = started.daemon.getConfigStore();
-    await store.update({
-      providers: {
-        ...store.value.providers,
-        anthropic: {
-          enabled: true,
-          baseUrl: "https://api.anthropic.com",
-          model: "claude-sonnet-4-5",
-          apiKey: "sk-ant-test-0123456789",
-        },
-      },
-    });
-    started.daemon.syncRoutingAndOfflineFromConfig();
-    return started;
-  }
-
-  const anthropicRequests = (cloud: RecordingCloud): readonly unknown[] =>
-    cloud.modelRequests().filter((r) => r.host === "api.anthropic.com");
-
   it("refuses a chat.send whose consent names OpenAI once the task is bound to Anthropic", async () => {
     const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
     await rpc("model.bindTask", {
@@ -1374,6 +1377,7 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
       taskId: "research",
       query: "Compare two public sorting algorithms.",
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     expect(result.usedCloud).toBe(true);
@@ -1391,6 +1395,7 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
       taskId: "default",
       query: "Summarise $HOME/.ssh/id_rsa",
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     expect(result.usedCloud).toBe(false);
@@ -1398,6 +1403,160 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
     expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
       "openai",
     ]);
+  });
+
+  it("refuses a hybrid.run whose consent names OpenAI once the task is bound to Anthropic", async () => {
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+
+    await expect(
+      rpc("hybrid.run", {
+        taskId: "default",
+        query: "Plan the gym trip for me.",
+        cloudConsent: true,
+        cloudConsentTarget: OPENAI_TARGET,
+      }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(bodiesContaining(cloud, "Plan the gym trip")).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "anthropic:claude-sonnet-4-5",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+  });
+
+  it("refuses a hybrid.run rebound while it ran, though its consent names the new model", async () => {
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
+    // The run is aimed at OpenAI when it starts; the task is moved to Anthropic while the
+    // local model is still screening the request, before anything is sent.
+    const policy = daemon.getDataRoutingPolicy();
+    if (!policy) throw new Error("no data routing policy");
+    const evaluate = policy.evaluateAsync.bind(policy);
+    let rebound = false;
+    policy.evaluateAsync = async (input) => {
+      if (!rebound) {
+        rebound = true;
+        await rpc("model.bindTask", {
+          taskId: "default",
+          provider: "anthropic",
+          modelId: "claude-sonnet-4-5",
+        });
+      }
+      return evaluate(input);
+    };
+
+    await expect(
+      rpc("hybrid.run", {
+        taskId: "default",
+        query: "Plan the gym trip for me.",
+        cloudConsent: true,
+        cloudConsentTarget: ANTHROPIC_TARGET,
+      }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(rebound).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
+
+  it("refuses a hybrid.run whose consent names no model, and records the attempt", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    await expect(
+      rpc("hybrid.run", {
+        taskId: "default",
+        query: "Plan my week from my notes.",
+        cloudConsent: true,
+      }),
+    ).rejects.toThrow(/names no model/);
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
+
+  it("still sends a hybrid.run whose consent names the model it is bound to (control)", async () => {
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Plan the gym trip for me.",
+      cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+    expect(anthropicRequests(cloud)).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked")).toEqual([]);
+  });
+
+  it("sends a hybrid.run rebound to Anthropic once its consent names Anthropic (control)", async () => {
+    const { cloud, rpc } = await boundToOpenAiWithAnthropic();
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+    // The target the desktop and the CLI show for the task, as the daemon reports it.
+    const shown = (await rpc("routing.getSessionConsent", { taskId: "default" })) as {
+      activeTarget: { provider: string; scope: string; host: string | null };
+    };
+    expect(offMachineConsentKey(shown.activeTarget)).toBe(ANTHROPIC_TARGET);
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Plan the gym trip for me.",
+      cloudConsent: true,
+      cloudConsentTarget: ANTHROPIC_TARGET,
+    })) as { usedCloud: boolean; provider: string };
+
+    expect(result).toMatchObject({ usedCloud: true, provider: "anthropic" });
+    expect(anthropicRequests(cloud).length).toBeGreaterThan(0);
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+  });
+
+  it("lets Allow for session for the bound model cover a hybrid.run (control)", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Plan my week from my notes.",
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(bodiesContaining(cloud, "Plan my week").length).toBeGreaterThan(0);
+  });
+
+  it("keeps Allow for session for OpenAI off a hybrid.run bound to Anthropic", async () => {
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
+    await rpc("model.bindTask", {
+      taskId: "research",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+
+    await expect(
+      rpc("hybrid.run", { taskId: "research", query: "Plan the gym trip for me." }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "anthropic",
+    ]);
+    // Still allowed for OpenAI: the run was refused for Anthropic, not for a lost consent.
+    expect(daemon.getOffMachineConsentState().consentedTargets).toEqual([OPENAI_TARGET]);
   });
 });
 
@@ -1419,6 +1578,7 @@ describe("cloud routing leaks: hybrid.run scrubs secrets from the query it sends
       taskId: "default",
       query,
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     // Control: the run did go to the cloud model, carrying the task itself.
@@ -1506,6 +1666,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
       taskId: "research",
       query: "Compare two public sorting algorithms.",
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     expect(result.usedCloud).toBe(true);
@@ -1687,6 +1848,7 @@ describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model
       query: "Where did my sister Mara move?",
       useRecall: true,
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     expect(bodiesContaining(cloud, "Lisbon")).toEqual([]);
@@ -1707,6 +1869,7 @@ describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model
       query: "Compare quicksort and mergesort.",
       useRecall: true,
       cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
     })) as { usedCloud: boolean };
 
     expect(result.usedCloud).toBe(true);

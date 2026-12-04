@@ -15,6 +15,7 @@ import {
   importMemoryBundle,
   registerMemorySubsystem,
 } from "../src/core/memoryExport.ts";
+import { offMachineConsentKey } from "../src/core/openaiBackend.ts";
 import {
   generatePeerKeypair,
   PeerStateSyncEngine,
@@ -1100,8 +1101,18 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         await daemonA.getHybridPipeline();
         const hybridHandler = daemonA.getRegisteredRpcHandler("hybrid.run");
         expect(hybridHandler).toBeTypeOf("function");
+        const openAiTarget = offMachineConsentKey({
+          provider: "openai",
+          scope: "remote-internet",
+          host: "api.openai.com",
+        });
         const hybridRes = (await hybridHandler?.(
-          { query: "backup target", useVault: true, cloudConsent: true },
+          {
+            query: "backup target",
+            useVault: true,
+            cloudConsent: true,
+            cloudConsentTarget: openAiTarget,
+          },
           { emitEvent: () => undefined },
         )) as { usedCloud: boolean; answer: string };
         expect(hybridRes.usedCloud).toBe(true);
