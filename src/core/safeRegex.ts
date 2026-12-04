@@ -9,6 +9,18 @@ export const MAX_SAFE_REGEX_BRANCH_FACTOR = 64;
 export const MAX_SAFE_REGEX_VARIABLE_REPEAT_BRANCH_FACTOR = 8;
 export const MAX_SAFE_REGEX_UNANCHORED_UNBOUNDED_BRANCH_FACTOR = 1;
 export const MAX_SAFE_REGEX_LARGE_FIXED_REPEAT = 16;
+/**
+ * Longest text any accepted pattern is run on. Every accepted pattern matches in time that
+ * grows in proportion to the text, but with a constant of up to a few hundred steps per
+ * character (`(?:a|b){256}=`), which is about 40 ms at this length.
+ */
+export const MAX_SAFE_REGEX_INPUT_LENGTH = 65_536;
+/**
+ * Longest text run through a pattern whose time can grow with the square of the text: one
+ * with an unbounded quantifier that can start a match anywhere (`\s+$`, `\d+x`, `.*x`). On
+ * 8,192 characters these take about 20-30 ms; on 256K they would take tens of seconds.
+ */
+export const MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH = 8_192;
 
 type CharInterval = readonly [number, number];
 
@@ -1055,6 +1067,81 @@ function analyzeSequence(
   return { exitUnbounded: activeUnbounded, unboundedCount };
 }
 
+/** Every character set an unbounded quantifier (`*`, `+`, `{n,}`) in the pattern can consume. */
+function unboundedCharSets(branches: readonly RegexAtom[][]): CharInterval[][] {
+  const out: CharInterval[][] = [];
+  for (const branch of branches) {
+    for (const atom of branch) {
+      if (atom.kind === "charset" && atom.max === Infinity) {
+        out.push(atom.intervals);
+      } else if (atom.kind === "group") {
+        if (atom.max === Infinity) out.push(collectGroupCharIntervals(atom.branches));
+        out.push(...unboundedCharSets(atom.branches));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * True when matching takes time in proportion to the text. The engine tries a match at every
+ * position; that is quadratic only when an unbounded quantifier can run on over characters
+ * that could also begin a match (`\d+x` on "1111…"), so that many attempts each scan far. It
+ * cannot when there is no unbounded quantifier, when every branch is pinned to the start of
+ * the text by `^`, or when no unbounded quantifier can consume a character a match can start
+ * with (`Saved \d+ files`): then each scan ends before the next place a match could begin.
+ */
+function matchTimeIsLinear(branches: readonly RegexAtom[][]): boolean {
+  const unbounded = unboundedCharSets(branches);
+  if (unbounded.length === 0) return true;
+  if (branches.length > 0 && branches.every(branchStartsWithCaret)) return true;
+  let starts: CharInterval[] = [];
+  for (const branch of branches) {
+    if (branchCanMatchEmpty(branch)) return false;
+    starts = unionIntervals(starts, branchFirstCharIntervals(branch));
+  }
+  return !unbounded.some((set) => intervalsOverlap(set, starts));
+}
+
+/**
+ * A RegExp that refuses (throws) when asked to match text longer than its limit, instead of
+ * running for seconds. Every way of matching (`test`, `exec`, `String#match`, `replace`,
+ * `split`, `matchAll`) goes through `exec`, so the limit holds for all of them.
+ */
+class SafeRegExp extends RegExp {
+  readonly maxInputLength: number;
+  readonly label: string;
+
+  constructor(
+    pattern: string | RegExp,
+    flags?: string,
+    label = "pattern",
+    maxInputLength = MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH,
+  ) {
+    super(pattern, flags);
+    this.label = label;
+    this.maxInputLength = maxInputLength;
+  }
+
+  override exec(input: string): RegExpExecArray | null {
+    const text = String(input);
+    if (text.length > this.maxInputLength) {
+      throw new Error(
+        `Refused to match ${this.label}: the text is ${text.length} characters, more than the ${this.maxInputLength} this pattern may safely be run on.`,
+      );
+    }
+    return super.exec(text);
+  }
+}
+
+/**
+ * Compiles a pattern that came from a workflow, a skill or a check, after proving it cannot
+ * backtrack catastrophically. The safety analysis runs on its own parse before the engine
+ * sees the pattern, so whether a pattern is judged unsafe does not depend on which regular
+ * expression syntax the running Node supports. The RegExp returned refuses text longer than
+ * `MAX_SAFE_REGEX_INPUT_LENGTH`, or `MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH` for patterns
+ * whose time can grow with the square of the text.
+ */
 export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
   if (typeof pattern !== "string") {
     throw new Error(`Invalid regular expression in ${label}: pattern must be a string.`);
@@ -1062,15 +1149,6 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
   if (pattern.length > MAX_SAFE_REGEX_LENGTH) {
     throw new Error(
       `Unsafe regular expression in ${label}: exceeds maximum length of ${MAX_SAFE_REGEX_LENGTH} characters.`,
-    );
-  }
-  let compiled: RegExp;
-  try {
-    compiled = new RegExp(pattern);
-  } catch (err) {
-    throw new Error(
-      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
     );
   }
 
@@ -1088,5 +1166,16 @@ export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
     computeBranchingFactor(branch, branchState, label, true);
     analyzeSequence(branch, [], label);
   }
-  return compiled;
+
+  const maxInputLength = matchTimeIsLinear(parsed.branches)
+    ? MAX_SAFE_REGEX_INPUT_LENGTH
+    : MAX_SAFE_REGEX_BACKTRACKING_INPUT_LENGTH;
+  try {
+    return new SafeRegExp(pattern, undefined, label, maxInputLength);
+  } catch (err) {
+    throw new Error(
+      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
 }
