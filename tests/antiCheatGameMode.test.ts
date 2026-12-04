@@ -1,12 +1,12 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createLanGameCopilotPlugin } from "../plugins/lan-game-copilot/index.ts";
+import { createLanGameCopilotPlugin, execute as executeLanGameCopilot } from "../plugins/lan-game-copilot/index.ts";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import {
   AntiCheatBoundaryError,
@@ -889,6 +889,83 @@ describe("Phase 3.4 Read-Only Official Game Telemetry Plugin Safety (`plugins/la
         host: "1.1.1.1",
       }),
     ).rejects.toThrow(/non-LAN/i);
+  });
+
+  it("Tier-5 T5-05: blocks sensitive paths (.env, .ssh/id_rsa, *.key, *.pem, credentials*, ProgramData/ssh), symlinks to .env, non-telemetry extensions, and untrusted args.approvedTelemetryDirs in execute()", async () => {
+    const envPath = join(tempDir, ".env");
+    const envLocalPath = join(tempDir, ".env.local");
+    const sshDir = join(tempDir, ".ssh");
+    const idRsaPath = join(sshDir, "id_rsa");
+    const pemPath = join(tempDir, "cert.pem");
+    const keyPath = join(tempDir, "server.key");
+    const credsPath = join(tempDir, "credentials.json");
+    const progSshDir = join(tempDir, "ProgramData", "ssh");
+    const progSshFile = join(progSshDir, "sshd.yaml");
+    const mdPath = join(tempDir, "notes.md");
+    const symlinkToEnv = join(tempDir, "telemetry.json");
+    const validLogPath = join(tempDir, "latest.log");
+
+    await mkdir(sshDir, { recursive: true });
+    await mkdir(progSshDir, { recursive: true });
+    await writeFile(envPath, "API_TOKEN=secret\n", "utf8");
+    await writeFile(envLocalPath, "API_TOKEN=secret\n", "utf8");
+    await writeFile(idRsaPath, "PRIVATE KEY\n", "utf8");
+    await writeFile(pemPath, "PEM\n", "utf8");
+    await writeFile(keyPath, "KEY\n", "utf8");
+    await writeFile(credsPath, JSON.stringify({ secret: "pw" }), "utf8");
+    await writeFile(progSshFile, "AllowUsers root\n", "utf8");
+    await writeFile(mdPath, "# Notes\n", "utf8");
+    await writeFile(validLogPath, "[Server]: OK\n", "utf8");
+    await symlink(envPath, symlinkToEnv);
+
+    const plugin = createLanGameCopilotPlugin({
+      approvedTelemetryDirs: [tempDir],
+    });
+
+    for (const blockedPath of [
+      envPath,
+      envLocalPath,
+      idRsaPath,
+      pemPath,
+      keyPath,
+      credsPath,
+      progSshFile,
+      mdPath,
+      symlinkToEnv,
+    ]) {
+      await expect(
+        plugin.handleTool("plugin:game.official_telemetry", {
+          game: "minecraft",
+          filePath: blockedPath,
+        }),
+        blockedPath,
+      ).rejects.toThrow(/sensitive|unsupported|refused/i);
+    }
+
+    // execute() ignores untrusted caller/LLM args["approvedTelemetryDirs"]
+    await expect(
+      executeLanGameCopilot(
+        {
+          tool: "plugin:game.official_telemetry",
+          args: {
+            game: "minecraft",
+            filePath: validLogPath,
+            approvedTelemetryDirs: [tempDir],
+          },
+        },
+        { action: "plugin:game.official_telemetry" },
+      ),
+    ).rejects.toThrow(/no approved read-only telemetry directories/i);
+
+    // Host-supplied context.approvedTelemetryDirs permits valid telemetry.log while still blocking .env
+    const okRes = await executeLanGameCopilot(
+      {
+        tool: "plugin:game.official_telemetry",
+        args: { game: "minecraft", filePath: validLogPath },
+      },
+      { action: "plugin:game.official_telemetry", approvedTelemetryDirs: [tempDir] },
+    );
+    expect(okRes["summary"]).toContain("[Server]: OK");
   });
 });
 

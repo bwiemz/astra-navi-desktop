@@ -758,4 +758,45 @@ describe("DataRoutingPolicy fail-closed local-only enforcement", () => {
     expect(benignReply).toBe("cloud-escalated");
     expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("Tier-5 T5-01: locks arbitrary <label>:/%2f... and decoded //host path-bucket refs to local-only", async () => {
+    const policy = new DataRoutingPolicy();
+    for (const payload of [
+      "target:/%2fchase.com/login",
+      "link:/%2fchase.com/login",
+      "href:/%2fchase.com/login",
+      "note:/%2fchase.com/login",
+    ]) {
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(payload, buckets);
+      const dec = policy.evaluate({
+        paths: [...buckets.paths],
+        urls: [...buckets.urls],
+        targetLocality: "remote-internet",
+      });
+      expect(dec.allowed, payload).toBe(false);
+      expect(dec.matchedRuleId, payload).toBe("default-banking-sites");
+    }
+
+    // Even direct `paths: ["/%2fchase.com/login"]` cannot bypass URL checks
+    const directSync = policy.evaluate({
+      paths: ["/%2fchase.com/login"],
+      targetLocality: "remote-internet",
+    });
+    expect(directSync.allowed).toBe(false);
+    expect(directSync.matchedRuleId).toBe("default-banking-sites");
+
+    const directAsync = await policy.evaluateAsync({
+      paths: ["/%2fchase.com/login"],
+      targetLocality: "remote-internet",
+    });
+    expect(directAsync.allowed).toBe(false);
+    expect(directAsync.matchedRuleId).toBe("default-banking-sites");
+  });
 });

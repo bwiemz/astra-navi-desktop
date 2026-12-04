@@ -1286,4 +1286,88 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(slowPost.elapsedMs).toBeLessThan(1500);
     expect(slowPost.data).toMatch(/^HTTP\/1\.1 408\b/);
   });
+
+  it("Tier-5 T5-01: filters arbitrary label:/%2f... banking URLs and decoded //host path refs in memory_search and episodic_search", async () => {
+    const dir = await makeTempDir("astra-mcp-t5-01-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+
+    await memory.save({
+      kind: "fact",
+      text: "T5_MCP_ALLOWED",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_MCP_TARGET_BANK target:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_NOTE note:/%2fchase.com/login",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp-raw",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_RAW",
+      context: { fileUri: "/%2fchase.com/login" },
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp-ok",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_OK link:/%2fexample.com/docs",
+    });
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: name,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      return JSON.stringify(await res.json());
+    };
+
+    const memOut = await callTool("memory_search", { query: "T5_MCP_" });
+    expect(memOut).toContain("T5_MCP_ALLOWED");
+    expect(memOut).not.toContain("T5_MCP_TARGET_BANK");
+
+    const epOut = await callTool("episodic_search", { query: "T5_MCP_" });
+    expect(epOut).toContain("T5_MCP_EP_OK");
+    expect(epOut).not.toContain("T5_MCP_EP_NOTE");
+    expect(epOut).not.toContain("T5_MCP_EP_RAW");
+  });
 });

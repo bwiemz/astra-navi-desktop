@@ -1,12 +1,20 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createCreativePipelinePlugin } from "../plugins/creative-pipeline/index.ts";
+import { execute as executeCodingCompanion } from "../plugins/coding-companion/index.ts";
+import {
+  createCreativePipelinePlugin,
+  execute as executeCreativePipeline,
+} from "../plugins/creative-pipeline/index.ts";
 import { createHomeAssistantMqttPlugin } from "../plugins/home-assistant-mqtt/index.ts";
 import { createHomelabOpsPlugin } from "../plugins/homelab-ops/index.ts";
 import { createLanGameCopilotPlugin } from "../plugins/lan-game-copilot/index.ts";
+import {
+  createLocalVaultRagPlugin,
+  execute as executeLocalVaultRag,
+} from "../plugins/local-vault-rag/index.ts";
 import { PluginManifestSchema, runPluginBundledEvals } from "../src/core/pluginSdk.ts";
 
 const PLUGIN_IDS = [
@@ -102,6 +110,86 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
       expect(queued["ok"]).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Tier-5 T5-06: blocks ProgramData/ssh & braced ${env:...} paths and ignores untrusted caller roots in execute()", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "astra-t5-06-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "astra-t5-06-out-"));
+    try {
+      const progSshDir = join(tempDir, "ProgramData", "ssh");
+      mkdirSync(progSshDir, { recursive: true });
+      writeFileSync(join(progSshDir, "sshd.yaml"), "AllowUsers root\n", "utf8");
+      writeFileSync(join(tempDir, "public.md"), "# Public\nhello world\n", "utf8");
+      writeFileSync(join(outsideDir, "outside.md"), "# Outside\nsecret outside\n", "utf8");
+
+      // 1. creative-pipeline blocks ProgramData/ssh and braced ${env:...}
+      const creative = createCreativePipelinePlugin({ approvedRenderRoots: [tempDir] });
+      expect(
+        (
+          await creative.handleTool("plugin:creative.validate_output_path", {
+            outputDir: progSshDir,
+          })
+        )["ok"],
+      ).toBe(false);
+      expect(
+        (
+          await creative.handleTool("plugin:creative.validate_output_path", {
+            outputDir: "${env:PROGRAMDATA}\\ssh\\keys",
+          })
+        )["ok"],
+      ).toBe(false);
+
+      // execute() ignores args["approvedRenderRoots"]
+      const attackerRootRes = await executeCreativePipeline(
+        {
+          tool: "plugin:creative.validate_output_path",
+          args: {
+            outputDir: join(outsideDir, "renders"),
+            approvedRenderRoots: [outsideDir],
+          },
+        },
+        { action: "plugin:creative.validate_output_path", approvedRenderRoots: [tempDir] },
+      );
+      expect(attackerRootRes["ok"]).toBe(false);
+
+      // 2. local-vault-rag blocks ProgramData/ssh & ignores args["approvedRoots"]
+      const rag = createLocalVaultRagPlugin({ approvedRoots: [tempDir] });
+      await rag.index.reindex();
+      expect(await rag.index.search("AllowUsers", 5)).toEqual([]);
+      expect(rag.index.isAllowedPath(join(progSshDir, "sshd.yaml")).ok).toBe(false);
+      expect(rag.index.isAllowedPath("${env:PROGRAMDATA}\\ssh\\sshd.yaml").ok).toBe(false);
+
+      await expect(
+        executeLocalVaultRag(
+          {
+            tool: "plugin:vault.search",
+            args: {
+              query: "outside",
+              path: join(outsideDir, "outside.md"),
+              approvedRoots: [outsideDir],
+            },
+          },
+          { action: "plugin:vault.search", approvedRoots: [tempDir] },
+        ),
+      ).rejects.toThrow(/outside approved vault roots/i);
+
+      // 3. coding-companion execute() ignores args["workspace"]
+      await expect(
+        executeCodingCompanion(
+          {
+            tool: "plugin:code.diagnostics",
+            args: {
+              workspace: outsideDir,
+              path: join(outsideDir, "outside.md"),
+            },
+          },
+          { action: "plugin:code.diagnostics", workspaceDir: tempDir },
+        ),
+      ).rejects.toThrow(/outside the workspace/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });

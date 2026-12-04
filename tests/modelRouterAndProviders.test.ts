@@ -459,4 +459,62 @@ describe("ModelRouter & multi-provider adapters", () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("Tier-5 T5-01: CascadeAwareSession blocks cloud escalation when prompts/tool results contain arbitrary label:/%2f... banking URLs", async () => {
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ content: [{ type: "text", text: "cloud-escalated" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-t5-cascade",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: new DataRoutingPolicy(),
+      initialBindings: [
+        {
+          taskId: "default",
+          provider: "local-llama",
+          modelId: "local-9b",
+          pinnedAt: new Date().toISOString(),
+        },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    for (const label of ["target", "link", "href", "note"]) {
+      const { session } = router.createSessionForTask({
+        taskId: `t5-cascade-${label}`,
+        systemPrompt: "sys",
+      });
+      await session.prompt(`First inspect ${label}:/%2fchase.com/login and then summarize step by step`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Non-excluded benign label:/%2fexample.com/docs still escalates normally
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "t5-cascade-benign",
+      systemPrompt: "sys",
+    });
+    const okReply = await benignSession.prompt("First inspect target:/%2fexample.com/docs and then summarize step by step");
+    expect(okReply).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
 });

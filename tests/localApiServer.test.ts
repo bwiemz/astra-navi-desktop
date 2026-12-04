@@ -1403,4 +1403,76 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     expect(sseBuf).toContain("system.keepalive");
     sseController.abort();
   });
+
+  it("Tier-5 T5-01: blocks arbitrary label:/%2f... excluded banking URLs in memories and episodes", async () => {
+    const dir = await makeTempDir("astra-local-api-t5-01-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+
+    await memory.save({
+      kind: "fact",
+      text: "T5_ALLOWED_FACT",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_TARGET_BYPASS target:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_LINK_BYPASS link:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_EP_HREF href:/%2fchase.com/login",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-ok",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_EP_ALLOWED target:/%2fexample.com/docs",
+    });
+
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const searchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ query: "T5_", limit: 20 }),
+    });
+    expect(searchRes.status).toBe(200);
+    const bodyText = await searchRes.text();
+    expect(bodyText).toContain("T5_ALLOWED_FACT");
+    expect(bodyText).toContain("T5_EP_ALLOWED");
+    expect(bodyText).not.toContain("T5_TARGET_BYPASS");
+    expect(bodyText).not.toContain("T5_LINK_BYPASS");
+    expect(bodyText).not.toContain("T5_EP_HREF");
+  });
 });

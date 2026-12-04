@@ -1090,4 +1090,90 @@ describe("F2.3 Unified ExclusionPolicy", () => {
     }
     expect(performance.now() - t6Start).toBeLessThan(250);
   });
+
+  it("Tier-5 T5-01..T5-04: normalizes arbitrary label:/%2f prefixes, avoids O(n^3) delimiter DoS, scopes urlGlobToRegExp authority wildcards, and avoids hyphen-split domain false positives", async () => {
+    const root = await makeTempDir("astra-excl-t5-");
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const defaultPolicy = new ExclusionPolicy({ home, workspace: home });
+
+    // T5-01: Arbitrary <label>:/%2f... emits isUrlField: true (`//...`) and triggers URL exclusions
+    for (const label of ["target", "link", "href", "note", "custom-x", "a1"]) {
+      const payload = `${label}:/%2fchase.com/login`;
+      const refs = extractMemoryPathRefs({ sourceExcerpt: payload });
+      expect(
+        refs.some((r) => r.isUrlField && r.ref === "//chase.com/login"),
+        `refs:${payload}`,
+      ).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ sourceExcerpt: payload }), `exc:${payload}`).toBe(true);
+      expect(defaultPolicy.isMemoryExcluded({ tags: [payload] }), `tag:${payload}`).toBe(true);
+
+      const buckets = {
+        paths: new Set<string>(),
+        urls: new Set<string>(),
+        apps: new Set<string>(),
+        titles: new Set<string>(),
+        dataKinds: new Set<string>(),
+      };
+      collectPrivacySignalsFromValue(payload, buckets);
+      expect([...buckets.urls]).toContain("//chase.com/login");
+    }
+    // Encoded colon label (`target%3a/%2f...`) also normalizes to URL ref
+    expect(
+      extractMemoryPathRefs({ sourceExcerpt: "target%3a/%2fchase.com/login" }).some(
+        (r) => r.isUrlField && r.ref.includes("chase.com"),
+      ),
+    ).toBe(true);
+    // `file:/%2f...` remains a path (never misclassified as an HTTP/protocol-relative URL)
+    expect(
+      extractMemoryPathRefs({ sourceExcerpt: "file:/%2fetc/passwd" }).filter((r) => r.isUrlField),
+    ).toEqual([]);
+
+    // T5-02: O(n^3) CPU DoS fixed — `:/a`.repeat(1000) finishes well under 100ms while preserving embedded secret extraction
+    const dosStart = performance.now();
+    const dosRefs = extractMemoryPathRefs({ sourceExcerpt: ":/a".repeat(1000) });
+    const dosElapsed = performance.now() - dosStart;
+    expect(dosElapsed).toBeLessThan(100);
+    expect(dosRefs.length).toBeGreaterThan(0);
+
+    const hiddenSshStart = performance.now();
+    const hiddenSshRefs = extractMemoryPathRefs({
+      sourceExcerpt: `${":/a".repeat(1000)}:~/.ssh/id_rsa${":/b".repeat(1000)}`,
+    });
+    expect(performance.now() - hiddenSshStart).toBeLessThan(150);
+    expect(hiddenSshRefs.some((r) => !r.isUrlField && r.ref === "~/.ssh/id_rsa")).toBe(true);
+    expect(
+      defaultPolicy.isMemoryExcluded({
+        sourceExcerpt: `${":/a".repeat(500)}:target:/%2fchase.com/login${":/b".repeat(500)}`,
+      }),
+    ).toBe(true);
+
+    // T5-03: urlGlobToRegExp authority wildcard `*` stops at `/`, `?`, and `#`
+    const globPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      urls: ["*.example.com?secret=1", "*.example.com#frag", "https://*.example.com"],
+    });
+    expect(globPolicy.isExcluded({ url: "https://evil.com/x?a=b.example.com?secret=1" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://evil.com/foo.example.com?secret=1" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://evil.com/x#a.example.com#frag" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://evil.com/foo.example.com#frag" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://evil.com/redirect?to=https://a.example.com" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://evil.com/a.example.com" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://sub.example.com/secret=1" })).toBe(false);
+    expect(globPolicy.isExcluded({ url: "https://sub.example.com?secret=1" })).toBe(true);
+    expect(globPolicy.isExcluded({ url: "https://sub.example.com#frag" })).toBe(true);
+    expect(globPolicy.isExcluded({ url: "https://sub.example.com" })).toBe(true);
+
+    // T5-04: DOMAIN_CANDIDATE_RE does not split hyphenated lookalike hosts; collectUrlForms handles :443\login
+    expect(extractDomainCandidates("foo/evil-chase.com")).toEqual([]);
+    expect(extractDomainCandidates("https://evil-chase.com/a")).toEqual([]);
+    expect(extractDomainCandidates("evil-chase.com")).toEqual(["evil-chase.com"]);
+    expect(defaultPolicy.isMemoryExcluded({ text: "visit foo/evil-chase.com" })).toBe(false);
+    expect(defaultPolicy.isMemoryExcluded({ text: "visit https://evil-chase.com/a" })).toBe(false);
+
+    const port443Policy = new ExclusionPolicy({ home, workspace: home, urls: ["example.com:443"] });
+    expect(port443Policy.isExcluded({ url: "https://example.com:443\\login" })).toBe(true);
+    expect(port443Policy.isExcluded({ url: "https://example.com:8443\\login" })).toBe(false);
+  });
 });

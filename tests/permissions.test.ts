@@ -712,4 +712,39 @@ describe("F06 dangerous command reclassification & read-only fixes", () => {
       });
     }
   });
+
+  it("Tier-5 T5-05: inspects plugin:* inputs for sensitive/private paths even when readOnly pluginPolicy returns allow", async () => {
+    const readOnlyPluginCtx = {
+      workspace,
+      home,
+      readOutsideText: false,
+      pluginPolicy: () => ({ decision: "allow" as const }),
+    };
+
+    for (const sensitiveInput of [
+      { game: "minecraft", filePath: join(workspace, ".env") },
+      { game: "minecraft", filePath: join(home, ".ssh", "id_rsa") },
+      { game: "factorio", filePath: "C:\\ProgramData\\ssh\\sshd.yaml" },
+      { outputDir: join(home, ".ssh", "renders") },
+      { path: join(workspace, "credentials.json") },
+    ]) {
+      const res = await toolVerdict(
+        "plugin:game.official_telemetry",
+        sensitiveInput,
+        readOnlyPluginCtx,
+      );
+      expect(res.decision, JSON.stringify(sensitiveInput)).toBe("ask");
+      if (res.decision === "ask") {
+        expect(res.sensitive).toBe(true);
+        expect(res.rememberable).toBe(false);
+      }
+    }
+
+    const benignRes = await toolVerdict(
+      "plugin:game.official_telemetry",
+      { game: "factorio", filePath: join(workspace, "telemetry.json") },
+      readOnlyPluginCtx,
+    );
+    expect(benignRes).toEqual({ decision: "allow" });
+  });
 });
