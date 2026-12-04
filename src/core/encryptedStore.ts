@@ -35,6 +35,7 @@ import {
   readdir,
   rename,
   rm,
+  utimes,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -124,6 +125,33 @@ function newStoreId(): string {
   return randomBytes(16).toString("hex");
 }
 
+/** Where "Start fresh" moves locked data, each time into a new folder with a copy of its key slots. */
+export const QUARANTINE_DIR_NAME = "quarantined-locked";
+
+/**
+ * True when "Start fresh" moved the data these key slots open aside, together with a copy of
+ * exactly these slots (so they keep opening it there, and are stale here).
+ */
+function keySlotsWereQuarantined(dataDir: string): boolean {
+  try {
+    const current = readFileNoFollowSync(join(dataDir, KEY_SLOTS_FILE));
+    const quarantineRoot = join(dataDir, QUARANTINE_DIR_NAME);
+    if (!lstatSync(quarantineRoot).isDirectory()) return false;
+    for (const entry of readdirSync(quarantineRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const copy = readFileNoFollowSync(join(quarantineRoot, entry.name, KEY_SLOTS_FILE));
+        if (copy.equals(current)) return true;
+      } catch {
+        // No copy in this one.
+      }
+    }
+  } catch {
+    // No quarantine folder, or no slots.
+  }
+  return false;
+}
+
 /**
  * Held (created exclusively) while the one-time passphrase upgrade re-seals the data dir, so
  * two processes starting on it at once (the app and the CLI, on the first launch after an
@@ -132,8 +160,14 @@ function newStoreId(): string {
 export const KEY_UPGRADE_LOCK_FILE = "key-upgrade.lock";
 /** How long to wait for another live process's upgrade before giving up. */
 const KEY_UPGRADE_LOCK_WAIT_MS = 10 * 60 * 1000;
-/** A lock file nobody has finished writing its owner into for this long is abandoned. */
-const UNREADABLE_LOCK_STALE_MS = 30 * 1000;
+/** The holder touches its lock this often, so a live holder is told from an abandoned lock. */
+const LOCK_HEARTBEAT_MS = 5 * 1000;
+/**
+ * A lock untouched for this long whose holder is gone (or never wrote itself in) is
+ * abandoned. Both are required: a holder in another PID namespace (a sandboxed app next to a
+ * host CLI) looks gone, but keeps touching its lock.
+ */
+const LOCK_STALE_MS = 60 * 1000;
 
 function processIsAlive(pid: number): boolean {
   try {
@@ -171,30 +205,39 @@ async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>):
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     let held: Awaited<ReturnType<typeof lstat>>;
+    let heldBody: Buffer;
     try {
       held = await lstat(lockPath);
+      if (!held.isFile()) {
+        throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
+      }
+      heldBody = await readFileNoFollow(lockPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    if (!held.isFile()) {
-      throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
-    }
     let holderPid: number | null = null;
     try {
-      const parsed: unknown = JSON.parse((await readFileNoFollow(lockPath)).toString("utf8"));
+      const parsed: unknown = JSON.parse(heldBody.toString("utf8"));
       if (isRecord(parsed) && typeof parsed["pid"] === "number") holderPid = parsed["pid"];
     } catch {
-      // Being written right now, or abandoned half-written: judged by its age below.
+      // Being written right now, or abandoned half-written: judged by its age alone.
     }
     const abandoned =
-      holderPid !== null
-        ? !processIsAlive(holderPid)
-        : Date.now() - held.mtimeMs > UNREADABLE_LOCK_STALE_MS;
+      Date.now() - held.mtimeMs > LOCK_STALE_MS &&
+      (holderPid === null || !processIsAlive(holderPid));
     if (abandoned) {
-      // Only remove the very file that was judged abandoned, not a newer lock in its place.
+      // Only remove the very lock that was judged abandoned: another waiter may have taken it
+      // over already, and its lock (a new token) must stay.
       const now = await lstat(lockPath).catch(() => null);
-      if (now !== null && now.ino === held.ino && now.dev === held.dev) {
+      const nowBody = now !== null ? await readFileNoFollow(lockPath).catch(() => null) : null;
+      if (
+        now !== null &&
+        nowBody !== null &&
+        now.ino === held.ino &&
+        now.mtimeMs === held.mtimeMs &&
+        nowBody.equals(heldBody)
+      ) {
         await rm(lockPath, { force: true });
       }
       continue;
@@ -206,9 +249,15 @@ async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>):
     }
     await new Promise((resolveWait) => setTimeout(resolveWait, 50));
   }
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    void utimes(lockPath, now, now).catch(() => undefined);
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
   try {
     return await fn();
   } finally {
+    clearInterval(heartbeat);
     try {
       const parsed: unknown = JSON.parse((await readFileNoFollow(lockPath)).toString("utf8"));
       if (isRecord(parsed) && parsed["token"] === token) await rm(lockPath, { force: true });
@@ -1560,7 +1609,9 @@ export class EncryptedStore {
         master = unwrapKeySlot(slots.passphrase, "passphrase", slots.storeId, passphrase);
       } catch (error) {
         const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
-        if (existingCiphertextFiles.length > 0) {
+        // Stale only when "Start fresh" moved the data they open aside with a copy of them,
+        // and nothing is encrypted here since: a mistyped passphrase never replaces them.
+        if (existingCiphertextFiles.length > 0 || !keySlotsWereQuarantined(this.dataDir)) {
           throw new KeyUnavailableError({
             reason: "passphrase_required",
             dataDir: this.dataDir,
@@ -1569,11 +1620,8 @@ export class EncryptedStore {
             cause: error,
           });
         }
-        // Nothing is sealed under these slots any more (the data was moved aside by "Start
-        // fresh", which keeps a copy of the slots with it): they are stale, as the keyring
-        // path treats them, and this passphrase sets up a new key below.
         console.warn(
-          `[encrypted-store] the passphrase does not open the key slots in "${this.dataDir}", but nothing is encrypted there: setting up a new key for this passphrase.`,
+          `[encrypted-store] the data in "${this.dataDir}" was moved aside by "Start fresh" (its key slots went with it): setting up a new key for this passphrase.`,
         );
       }
     }

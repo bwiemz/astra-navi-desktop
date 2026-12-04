@@ -410,8 +410,10 @@ export class ConversationArchive {
       try {
         this.encryptedStore.verifyKeyAccess();
         const encName = this.encryptedEntryName();
+        let encryptedFileRead = false;
         try {
           const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
+          encryptedFileRead = true;
           const turns = this.parseLegacy(rawEnc);
           this.turns = turns.slice(-this.limit);
           this.loaded = true;
@@ -450,7 +452,9 @@ export class ConversationArchive {
           }
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Only a missing encrypted file means "not migrated yet"; any other ENOENT must not
+          // reach the ungated migration below.
+          if (encryptedFileRead || (error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
           }
         }

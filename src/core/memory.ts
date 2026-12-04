@@ -986,8 +986,10 @@ export class MemoryStore {
       try {
         this.encryptedStore.verifyKeyAccess();
         const encName = this.encryptedEntryName();
+        let encryptedFileRead = false;
         try {
           const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          encryptedFileRead = true;
           const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
           if (!parsed.success) {
             throw new Error(
@@ -1007,8 +1009,10 @@ export class MemoryStore {
             const leftover = await this.readLeftoverPlainFile();
             const plan = leftover ? this.planLeftoverImport(leftover) : null;
             if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
-              const adoptRules = this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv();
-              if (!(this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) {
+              const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
+              const adoptRules =
+                accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
+              if (!accepted && plan.notes.length + plan.edges.length > 0) {
                 throw new UnsealedFileRefusedError(
                   basename(this.file),
                   describeLeftover(plan),
@@ -1017,8 +1021,14 @@ export class MemoryStore {
                     : undefined,
                 );
               }
-              this.applyLeftoverImport(plan, adoptRules);
-              imported = plan;
+              if (accepted) {
+                this.applyLeftoverImport(plan, adoptRules);
+                imported = plan;
+              } else {
+                console.warn(
+                  `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
+                );
+              }
               // Owner rules not adopted stay in the file, for the user to decide on.
               keepLeftover = plan.rules.length > 0 && !adoptRules;
             }
@@ -1041,7 +1051,9 @@ export class MemoryStore {
           }
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Only a missing encrypted file means "not migrated yet"; any other ENOENT (the
+          // folder vanishing mid-write) must not reach the ungated migration below.
+          if (encryptedFileRead || (error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
           }
         }
@@ -1153,8 +1165,9 @@ export class MemoryStore {
 
   /**
    * What a leftover plain memory file holds that the encrypted memory does not. Nothing in it
-   * may replace an existing note: a note whose id is taken is added under a new id, and
-   * every note is marked as imported (it is unauthenticated, whatever it claims to be).
+   * may replace or attach to an existing note: a note whose id is taken is added under a new
+   * id, and every note and graph edge is marked as imported and untrusted (the file is
+   * unauthenticated, whatever it claims about itself).
    */
   private planLeftoverImport(leftover: z.infer<typeof FileSchema>): LeftoverImport {
     const usedIds = new Set(this.memories.map((m) => m.id));
@@ -1163,6 +1176,8 @@ export class MemoryStore {
     const said = (m: Pick<Memory, "kind" | "text">): string => `${m.kind}\u0000${m.text}`;
     const known = new Set(this.memories.map(said));
     const notes: Memory[] = [];
+    /** Leftover note id to the id it is imported under. */
+    const importedIds = new Map<string, string>();
     let conflicting = 0;
     for (const memory of leftover.memories) {
       if (known.has(said(memory))) continue;
@@ -1174,23 +1189,39 @@ export class MemoryStore {
         while (usedIds.has(id));
       }
       usedIds.add(id);
+      importedIds.set(memory.id, id);
+      // Marked the way other imports are (untrusted, tainted, kept on this machine), whatever
+      // the file claims: an older version's notes and planted ones look the same.
       const note: Memory = {
         ...memory,
         id,
         tags: [...new Set([...memory.tags, LEFTOVER_IMPORT_TAG])],
         source: "imported",
         provenanceClass: "imported",
+        trust: "untrusted",
+        tainted: true,
+        classification: "local-only",
+        visibility: "private",
       };
-      // Unauthenticated: it may not pin itself into every prompt or claim another device.
+      // It may not pin itself into every prompt, or claim another device or a connector.
       delete note.pinned;
       delete note.syncOriginNodeId;
+      delete note.connectorKind;
+      delete note.connectorUri;
       notes.push(note);
     }
     // A rule whose id is taken is never a replacement; only new rules count.
     const ruleIds = new Set(this.rules.map((r) => r.id));
     const rules = (leftover.ownerRules ?? []).filter((rule) => !ruleIds.has(rule.id));
+    // Edges come along only with their own imported note (or none), never onto existing ones.
     const edgeIds = new Set(this.edges.map((e) => e.id));
-    const edges = (leftover.edges ?? []).filter((edge) => !edgeIds.has(edge.id));
+    const edges: BiTemporalEdge[] = [];
+    for (const edge of leftover.edges ?? []) {
+      if (edgeIds.has(edge.id)) continue;
+      const factId = edge.factId === null ? null : (importedIds.get(edge.factId) ?? undefined);
+      if (factId === undefined) continue;
+      edges.push({ ...edge, factId, provenanceClass: "imported" });
+    }
     return { notes, conflicting, rules, edges };
   }
 
