@@ -108,6 +108,7 @@ async function daemonStation(): Promise<Rig> {
     dataDirOverride: dir,
     startIpcServer: false,
     skipBackgroundTimers: true,
+    encryptionPassphrase: "station-daemon-phone-test",
   });
   daemons.push(daemon);
   await daemon.start();
