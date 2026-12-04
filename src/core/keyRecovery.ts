@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, realpath, rename } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, readdir, realpath, rename } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
+  detectExistingCiphertextSync,
   EncryptedStore,
   formatRecoveryKey,
+  KEY_SLOTS_FILE,
+  keySlotsStateFor,
+  openRecoveryKeySlot,
   parseRecoveryKey,
   readFileNoFollow,
   RECOVERY_ENVELOPE_FILE,
@@ -71,8 +75,9 @@ export function hasRecoveryEnvelope(dataDir: string): boolean {
 }
 
 /**
- * Recovers access to an encrypted `dataDir` using an `ANRK1-...` recovery key,
- * a `recovery-envelope.json` recovery passphrase, or direct `scrypt` passphrase fallback.
+ * Recovers access to an encrypted `dataDir` using an `ANRK1-...` recovery key (the one shown
+ * on first run opens the recovery slot in `key-slots.json`; one exported from Settings is the
+ * data key itself), a `recovery-envelope.json` recovery passphrase, or the store passphrase.
  *
  * Verifies all existing `.enc` and sealed `her.db` ciphertext BEFORE touching `keyring`
  * or `dataDir`. When `rebindKeyring !== false` and `keyring` + `os-keyring` backend is
@@ -104,14 +109,22 @@ export async function recoverEncryptedStoreAccess(
 
   if (cleanKey) {
     const parsedKey = parseRecoveryKey(cleanKey);
+    const dataKey = openRecoveryKeySlot(resolvedDir, parsedKey) ?? parsedKey;
+    // With no ciphertext to authenticate against, the key check is the only proof of the key.
+    if (
+      detectExistingCiphertextSync(resolvedDir).length === 0 &&
+      keySlotsStateFor(resolvedDir, dataKey) === "stale"
+    ) {
+      throw new Error("This recovery key does not belong to the encrypted data in this folder.");
+    }
     const candidate = new EncryptedStore({
       dataDir: resolvedDir,
-      key: parsedKey,
+      key: dataKey,
       keyFileName: options.keyFileName,
       secretBackend: options.secretBackend,
     });
     candidate.verifyKeyAccess();
-    recoveredMasterKey = parsedKey;
+    recoveredMasterKey = dataKey;
     verifiedStore = candidate;
     method = "recovery-key";
   } else {
@@ -172,6 +185,11 @@ export async function recoverEncryptedStoreAccess(
         secretBackend: options.secretBackend,
         keyFileName: options.keyFileName,
       });
+      // A data dir without key slots gets a store id (so the keyring entry no longer depends
+      // on its path) and a new recovery key, pending until the user has seen it.
+      if (keySlotsStateFor(resolvedDir, recoveredMasterKey) !== "match") {
+        boundStore.createNewRecoveryKey();
+      }
       options.keyring.setSecret(boundStore.getKeyringId(), Buffer.from(recoveredMasterKey));
       return {
         store: boundStore,
@@ -181,7 +199,8 @@ export async function recoverEncryptedStoreAccess(
       };
     }
 
-    // Recovered via `scrypt` passphrase mode: rotate onto a fresh OS-keyring master key.
+    // Recovered via the store passphrase: rotate onto a fresh OS-keyring master key, so the
+    // old passphrase (and its key slot) no longer opens the data.
     const passStore = new EncryptedStore({
       dataDir: resolvedDir,
       passphrase: cleanPassphrase as string,
@@ -285,6 +304,14 @@ export async function quarantineLockedDataDir(
     await rename(src, dst);
     await chmod(dst, 0o600).catch(() => undefined);
     movedFiles.push(name);
+  }
+  // The quarantined files keep a copy of the key slots that open them (the recovery key
+  // still works there); the original stays so the data dir keeps its store id.
+  const slotsPath = join(realDir, KEY_SLOTS_FILE);
+  const slotsSt = await lstat(slotsPath).catch(() => null);
+  if (slotsSt?.isFile()) {
+    await copyFile(slotsPath, join(quarantineDir, KEY_SLOTS_FILE));
+    await chmod(join(quarantineDir, KEY_SLOTS_FILE), 0o600).catch(() => undefined);
   }
 
   return { quarantineDir, movedFiles };

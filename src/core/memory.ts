@@ -6,6 +6,7 @@ import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   createEncryptedPreMigrationBackup,
+  purgePreMigrationBackups,
   EncryptedStore,
   readFileNoFollow,
 } from "./encryptedStore.ts";
@@ -797,8 +798,8 @@ interface SqlEdgeRow {
 }
 
 function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTemporalEdge {
-  const unseal = (val: string, ctx: string): string =>
-    enc && enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
+  // Strict: with encryption on, a plaintext or foreign value is refused, not trusted.
+  const unseal = (val: string, ctx: string): string => (enc ? enc.openSealedField(val, ctx) : val);
   return {
     id: row.id,
     sourceEntity: unseal(row.source_entity, `edge:${row.id}:source`),
@@ -950,7 +951,19 @@ export class MemoryStore {
           this.memories = parsed.data.memories;
           this.rules = parsed.data.ownerRules ?? [];
           this.edges = parsed.data.edges ?? [];
+          let mergedLeftover = 0;
+          if (encName !== basename(this.file)) {
+            // A plain memory file next to the encrypted one was written by an older version
+            // after a downgrade (or is a crash leftover). Its notes are merged, never dropped.
+            const leftover = await this.readLeftoverPlainFile();
+            if (leftover) mergedLeftover = this.mergeLeftover(leftover);
+          }
           this.syncToStore();
+          this.loaded = true;
+          this.loadError = null;
+          if (mergedLeftover > 0) {
+            await this.persist();
+          }
           if (encName !== basename(this.file)) {
             try {
               await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
@@ -961,8 +974,6 @@ export class MemoryStore {
               }
             }
           }
-          this.loaded = true;
-          this.loadError = null;
           return;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -1048,6 +1059,75 @@ export class MemoryStore {
       this.loadError = error;
       throw error;
     }
+  }
+
+  /** The plain memory file left next to the encrypted one, or null when there is none. */
+  private async readLeftoverPlainFile(): Promise<z.infer<typeof FileSchema> | null> {
+    let raw: string;
+    try {
+      raw = (await readFileNoFollow(this.file)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      json = undefined;
+    }
+    const parsed = FileSchema.safeParse(json);
+    if (!parsed.success) {
+      // Refuse loudly rather than back it up and delete it: it may hold notes made meanwhile.
+      throw new Error(
+        `Memory file ${this.file} exists next to the encrypted memory but is not in the expected format; it was left untouched. Move it aside to continue.`,
+      );
+    }
+    return parsed.data;
+  }
+
+  /**
+   * Adds the notes, rules and graph edges of a leftover plain memory file that the encrypted
+   * one lacks; for a note present in both, the more recently updated one is kept.
+   */
+  private mergeLeftover(leftover: z.infer<typeof FileSchema>): number {
+    let changed = 0;
+    const byId = new Map(this.memories.map((m, index) => [m.id, index]));
+    for (const memory of leftover.memories) {
+      const index = byId.get(memory.id);
+      if (index === undefined) {
+        byId.set(memory.id, this.memories.length);
+        this.memories.push(memory);
+        changed += 1;
+        continue;
+      }
+      const current = this.memories[index];
+      if (current && Date.parse(memory.updatedAt) > Date.parse(current.updatedAt)) {
+        this.memories[index] = memory;
+        changed += 1;
+      }
+    }
+    const ruleIds = new Set(this.rules.map((r) => r.id));
+    for (const rule of leftover.ownerRules ?? []) {
+      if (ruleIds.has(rule.id)) continue;
+      ruleIds.add(rule.id);
+      this.rules.push(rule);
+      changed += 1;
+    }
+    const edgeIds = new Set(this.edges.map((e) => e.id));
+    for (const edge of leftover.edges ?? []) {
+      if (edgeIds.has(edge.id)) continue;
+      edgeIds.add(edge.id);
+      this.edges.push(edge);
+      changed += 1;
+    }
+    return changed;
+  }
+
+  /** Forgetting has to reach the whole copies of older data kept from migrations as well. */
+  private async purgeBackups(): Promise<void> {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    await purgePreMigrationBackups(dir);
   }
 
   /** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
@@ -2594,6 +2674,7 @@ export class MemoryStore {
     if (this.memories.length === before) return false;
     this.deleteFactFromStore([id]);
     await this.persist();
+    await this.purgeBackups();
     return true;
   }
 
@@ -2616,6 +2697,7 @@ export class MemoryStore {
     if (removed > 0) {
       this.deleteFactFromStore(ids);
       await this.persist();
+      await this.purgeBackups();
     }
     return removed;
   }
@@ -2641,6 +2723,7 @@ export class MemoryStore {
     this.edges = this.edges.filter((e) => e.factId === null || !drop.has(e.factId));
     this.deleteFactFromStore(removedIds);
     await this.persist();
+    await this.purgeBackups();
     return removedIds;
   }
 

@@ -12,6 +12,7 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
+  type Dirent,
   existsSync,
   fstatSync,
   lstatSync,
@@ -60,6 +61,261 @@ const RECOVERY_KEY_CHECKSUM_DOMAIN = "astranavi-recovery-key:v1:";
 export const RECOVERY_ENVELOPE_FILE = "recovery-envelope.json";
 export const RECOVERY_ENVELOPE_MAGIC = "ASTRANAVI_RECOVERY_ENVELOPE_V1";
 const RECOVERY_ENVELOPE_AAD = "astranavi-recovery-envelope:v1";
+
+/**
+ * The data dir's key slots: a random store id (so the OS-keyring entry does not depend on
+ * the absolute path of the data dir), the data key wrapped by the passphrase (one scrypt per
+ * process instead of one per write), and the data key wrapped by the recovery key that is
+ * shown to the user once. Never holds a key in plaintext.
+ */
+export const KEY_SLOTS_FILE = "key-slots.json";
+const KEY_SLOTS_MAGIC = "ASTRANAVI_KEY_SLOTS_V1";
+const KEY_SLOT_AAD_PREFIX = "astranavi-key-slot:v1:";
+const RECOVERY_SLOT_HKDF_INFO = "astranavi-recovery-slot:v1";
+const KEY_CHECK_DOMAIN = "astranavi-key-check:v1:";
+
+let scryptInvocations = 0;
+
+/** Every scrypt in this module goes through here, so the cost of passphrase mode can be measured. */
+function scryptCounted(secret: string, salt: Buffer): Buffer {
+  scryptInvocations += 1;
+  return scryptSync(secret, salt, KEY_LENGTH, SCRYPT_PARAMS);
+}
+
+/** How many scrypt derivations (about 100-200 ms of blocked event loop each) this process has run. */
+export function getScryptInvocationCount(): number {
+  return scryptInvocations;
+}
+
+type KeySlotKind = "passphrase" | "recovery";
+
+interface WrappedKeySlot {
+  kdf: "scrypt" | "hkdf";
+  salt: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  createdAt: string;
+}
+
+interface RecoveryKeySlot extends WrappedKeySlot {
+  /** False until the user has confirmed they wrote the recovery key down. */
+  acknowledged: boolean;
+}
+
+interface KeySlotsFile {
+  magic: typeof KEY_SLOTS_MAGIC;
+  version: 1;
+  storeId: string;
+  /** HMAC of the data key, so stale slots (from before a key change) are recognised. */
+  keyCheck?: string;
+  passphrase?: WrappedKeySlot;
+  recovery?: RecoveryKeySlot;
+}
+
+function newStoreId(): string {
+  return randomBytes(16).toString("hex");
+}
+
+function keyCheckFor(master: Buffer, storeId: string): string {
+  return createHmac("sha256", master)
+    .update(`${KEY_CHECK_DOMAIN}${storeId}`, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function keyMatchesCheck(master: Buffer, slots: KeySlotsFile): boolean {
+  if (slots.keyCheck === undefined) return true;
+  const expected = Buffer.from(slots.keyCheck, "hex");
+  const actual = Buffer.from(keyCheckFor(master, slots.storeId), "hex");
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+function slotWrappingKey(kind: KeySlotKind, salt: Buffer, secret: string | Buffer): Buffer {
+  if (kind === "passphrase") {
+    if (typeof secret !== "string") throw new Error("A passphrase slot needs a passphrase.");
+    return scryptCounted(secret, salt);
+  }
+  const raw = typeof secret === "string" ? Buffer.from(secret, "utf8") : secret;
+  return Buffer.from(hkdfSync("sha256", raw, salt, RECOVERY_SLOT_HKDF_INFO, KEY_LENGTH));
+}
+
+function wrapKeySlot(
+  master: Buffer,
+  kind: KeySlotKind,
+  storeId: string,
+  secret: string | Buffer,
+): WrappedKeySlot {
+  const salt = randomBytes(SALT_LENGTH);
+  const iv = randomBytes(IV_LENGTH);
+  const cipher = createCipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  cipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(master), cipher.final()]);
+  return {
+    kdf: kind === "passphrase" ? "scrypt" : "hkdf",
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function unwrapKeySlot(
+  slot: WrappedKeySlot,
+  kind: KeySlotKind,
+  storeId: string,
+  secret: string | Buffer,
+): Buffer {
+  const salt = Buffer.from(slot.salt, "base64");
+  const iv = Buffer.from(slot.iv, "base64");
+  const tag = Buffer.from(slot.tag, "base64");
+  if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
+    throw new Error(`Invalid ${kind} key slot parameters.`);
+  }
+  const decipher = createDecipheriv("aes-256-gcm", slotWrappingKey(kind, salt, secret), iv);
+  decipher.setAAD(Buffer.from(`${KEY_SLOT_AAD_PREFIX}${kind}:${storeId}`, "utf8"));
+  decipher.setAuthTag(tag);
+  const master = Buffer.concat([
+    decipher.update(Buffer.from(slot.ciphertext, "base64")),
+    decipher.final(),
+  ]);
+  if (master.length !== KEY_LENGTH) throw new Error(`Invalid ${kind} key slot length.`);
+  return master;
+}
+
+function parseWrappedKeySlot(value: unknown, kind: KeySlotKind): WrappedKeySlot {
+  if (!isRecord(value)) throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is not an object.`);
+  const kdf: WrappedKeySlot["kdf"] = kind === "passphrase" ? "scrypt" : "hkdf";
+  if (value["kdf"] !== kdf) {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: unsupported "${kind}" KDF.`);
+  }
+  for (const field of ["salt", "iv", "tag", "ciphertext", "createdAt"] as const) {
+    if (typeof value[field] !== "string" || value[field].length === 0) {
+      throw new Error(`Invalid ${KEY_SLOTS_FILE}: "${kind}" is missing "${field}".`);
+    }
+  }
+  return {
+    kdf,
+    salt: value["salt"] as string,
+    iv: value["iv"] as string,
+    tag: value["tag"] as string,
+    ciphertext: value["ciphertext"] as string,
+    createdAt: value["createdAt"] as string,
+  };
+}
+
+function parseKeySlotsFile(raw: string): KeySlotsFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: malformed JSON.`);
+  }
+  if (!isRecord(parsed) || parsed["magic"] !== KEY_SLOTS_MAGIC || parsed["version"] !== 1) {
+    throw new Error(`Invalid or unsupported ${KEY_SLOTS_FILE}.`);
+  }
+  const storeId = parsed["storeId"];
+  if (typeof storeId !== "string" || !/^[0-9a-f]{32}$/.test(storeId)) {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: bad store id.`);
+  }
+  const keyCheck = parsed["keyCheck"];
+  if (
+    keyCheck !== undefined &&
+    (typeof keyCheck !== "string" || !/^[0-9a-f]{32}$/.test(keyCheck))
+  ) {
+    throw new Error(`Invalid ${KEY_SLOTS_FILE}: bad key check.`);
+  }
+  const out: KeySlotsFile = { magic: KEY_SLOTS_MAGIC, version: 1, storeId };
+  if (typeof keyCheck === "string") out.keyCheck = keyCheck;
+  if (parsed["passphrase"] !== undefined) {
+    out.passphrase = parseWrappedKeySlot(parsed["passphrase"], "passphrase");
+  }
+  if (parsed["recovery"] !== undefined) {
+    const recovery = parseWrappedKeySlot(parsed["recovery"], "recovery");
+    const rec = parsed["recovery"] as Record<string, unknown>;
+    out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
+  }
+  return out;
+}
+
+function readKeySlotsSync(dataDir: string): KeySlotsFile | null {
+  let raw: string;
+  try {
+    raw = readFileNoFollowSync(join(dataDir, KEY_SLOTS_FILE)).toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  return parseKeySlotsFile(raw);
+}
+
+function encodeKeySlots(slots: KeySlotsFile): Buffer {
+  return Buffer.from(`${JSON.stringify(slots, null, 2)}\n`, "utf8");
+}
+
+/** True when `dataDir` holds a passphrase key slot, i.e. it was set up in passphrase mode. */
+export function hasPassphraseKeySlot(dataDir: string): boolean {
+  if (!dataDir || typeof dataDir !== "string" || dataDir.trim() === "") return false;
+  try {
+    return readKeySlotsSync(resolve(dataDir))?.passphrase !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens the data key from `dataDir`'s recovery slot with a recovery key (`ANRK1-…`, as shown
+ * on first run). Returns null when there is no recovery slot or the key does not open it.
+ */
+export function openRecoveryKeySlot(dataDir: string, recoveryKey: string | Buffer): Buffer | null {
+  const slots = readKeySlotsSync(resolve(dataDir));
+  if (!slots?.recovery) return null;
+  const secret = typeof recoveryKey === "string" ? parseRecoveryKey(recoveryKey) : recoveryKey;
+  try {
+    const master = unwrapKeySlot(slots.recovery, "recovery", slots.storeId, secret);
+    return keyMatchesCheck(master, slots) ? master : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `key` is the data key the key slots of `dataDir` were made for: "absent" when the
+ * data dir has no key slots (or no key check), "stale" when they belong to another key.
+ */
+export function keySlotsStateFor(dataDir: string, key: Uint8Array): "absent" | "match" | "stale" {
+  const slots = readKeySlotsSync(resolve(dataDir));
+  if (!slots || slots.keyCheck === undefined) return "absent";
+  return keyMatchesCheck(Buffer.from(key), slots) ? "match" : "stale";
+}
+
+/** Thrown when a sealed column holds plaintext or a ciphertext that belongs to another row. */
+export class SealedFieldRejectedError extends Error {
+  readonly code = "SEALED_FIELD_REJECTED" as const;
+  readonly context: string;
+  constructor(context: string, why: "plaintext" | "foreign", cause?: unknown) {
+    super(
+      why === "plaintext"
+        ? `Rejected an unencrypted value in encrypted column "${context}": it was not written by this store (an older version or tampering).`
+        : `Rejected an encrypted value in "${context}" that does not belong to that row or column.`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = "SealedFieldRejectedError";
+    this.context = context;
+  }
+}
+
+/** The AAD context of a turn column, bound to its row so ciphertexts cannot be swapped. */
+export function turnFieldContext(id: number, column: "said" | "reply"): string {
+  return `turn:${id}:${column}`;
+}
+
+/** Contexts turns were sealed with before they were bound to their row. */
+const LEGACY_TURN_CONTEXTS: Readonly<Record<"said" | "reply", string>> = {
+  said: "turn:said",
+  reply: "turn:reply",
+};
 
 export function formatRecoveryKey(key: Uint8Array): string {
   if (key.length !== KEY_LENGTH) {
@@ -118,7 +374,7 @@ export function sealRecoveryEnvelopePayload(
   }
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
-  const wrappingKey = scryptSync(recoveryPassphrase, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
   const cipher = createCipheriv("aes-256-gcm", wrappingKey, iv);
   cipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(masterKey), cipher.final()]);
@@ -179,7 +435,7 @@ export function unsealRecoveryEnvelopePayload(
   if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH || tag.length !== TAG_LENGTH) {
     throw new Error("Invalid recovery envelope cryptographic parameters.");
   }
-  const wrappingKey = scryptSync(recoveryPassphrase, salt, KEY_LENGTH, SCRYPT_PARAMS);
+  const wrappingKey = scryptCounted(recoveryPassphrase, salt);
   const decipher = createDecipheriv("aes-256-gcm", wrappingKey, iv);
   decipher.setAAD(Buffer.from(RECOVERY_ENVELOPE_AAD, "utf8"));
   decipher.setAuthTag(tag);
@@ -220,7 +476,7 @@ function buildKeyUnavailableMessage(
     case "keyring_locked":
       return `OS keyring is locked or failed to decrypt the master key for "${dataDir}".${existing}`;
     case "keyring_unavailable":
-      return `No OS keyring or Electron safeStorage backend is available for "${dataDir}".${existing}`;
+      return `No usable OS keyring is available to protect "${dataDir}" (on Linux, Electron found no Secret Service and only offers its insecure "basic_text" store). Either set the ASTRA_NAVI_PASSPHRASE environment variable to a passphrase of your choice and start again, or install and unlock a Secret Service provider (gnome-keyring or KWallet).${existing}`;
     case "passphrase_required":
       return `An explicit passphrase, key, or OS keyring is required to access encrypted storage in "${dataDir}".${existing}`;
   }
@@ -970,8 +1226,10 @@ interface StoreRotationSnapshot {
 
 /**
  * Authenticated AES-256-GCM at-rest store for Astra Navi memory, conversations,
- * and backups. Requires explicit passphrases (`scryptSync`), raw keys, or an active
- * OS keyring (`hkdfSync`) and fails closed without creating sibling plaintext key files.
+ * and backups. Every record is sealed under one random data key (`hkdfSync` per record).
+ * The data key lives in the OS keyring, or is wrapped by the user's passphrase in
+ * `key-slots.json` (one `scryptSync` per process), and is also wrapped by a recovery key
+ * that is shown to the user once. Fails closed without creating sibling plaintext key files.
  */
 export class EncryptedStore {
   readonly dataDir: string;
@@ -986,6 +1244,15 @@ export class EncryptedStore {
   private readonly attachedStores = new Set<HerStore>();
   private blindKeyCache: Buffer | null = null;
   private fieldSalt: Buffer | null = null;
+  /**
+   * Passphrase stores from before key slots (and portable `.anprof` staging) seal every
+   * envelope with its own scrypt salt. Set once that has been established for this dataDir.
+   */
+  private legacyPassphrase = false;
+  /** `undefined` until read; `null` when the data dir has no key slots. */
+  private keySlotsCache: KeySlotsFile | null | undefined = undefined;
+  /** The recovery key this process created and has not yet seen acknowledged. Memory only. */
+  private pendingRecoverySecret: Buffer | null = null;
 
   constructor(options: EncryptedStoreOptions) {
     if (!options.dataDir || typeof options.dataDir !== "string" || options.dataDir.trim() === "") {
@@ -1024,12 +1291,177 @@ export class EncryptedStore {
     );
   }
 
-  private keyringId(): string {
+  /** Path-bound keyring id used before key slots existed; still looked up for old stores. */
+  private legacyKeyringId(): string {
     return `astranavi:${this.dataDir}:${this.keyFileName}`;
+  }
+
+  private storeKeyringId(storeId: string): string {
+    return `astranavi:store:${storeId}:${this.keyFileName}`;
+  }
+
+  /**
+   * The keyring id follows the data dir's random store id, so a data dir that is moved or
+   * restored to another path on the same machine still finds its key.
+   */
+  private keyringId(): string {
+    const slots = this.peekKeySlots();
+    return slots ? this.storeKeyringId(slots.storeId) : this.legacyKeyringId();
   }
 
   getKeyringId(): string {
     return this.keyringId();
+  }
+
+  private peekKeySlots(fresh = false): KeySlotsFile | null {
+    if (fresh || this.keySlotsCache === undefined) {
+      this.keySlotsCache = readKeySlotsSync(this.dataDir);
+    }
+    return this.keySlotsCache;
+  }
+
+  private writeKeySlots(slots: KeySlotsFile): void {
+    assertNoSymlinkFilesInDataDir(this.dataDir);
+    writeAtomicPrivateFileSync(
+      this.dataDir,
+      join(this.dataDir, KEY_SLOTS_FILE),
+      encodeKeySlots(slots),
+    );
+    this.keySlotsCache = slots;
+  }
+
+  private lookupKeyringSecret(keyring: KeyringSecretBackend): {
+    secret: Buffer | null;
+    viaLegacyId: boolean;
+  } {
+    const slots = this.peekKeySlots();
+    if (slots) {
+      const byStore = keyring.getSecret(this.storeKeyringId(slots.storeId));
+      if (byStore && byStore.length === KEY_LENGTH) return { secret: byStore, viaLegacyId: false };
+    }
+    const legacy = keyring.getSecret(this.legacyKeyringId());
+    if (legacy && legacy.length === KEY_LENGTH) return { secret: legacy, viaLegacyId: true };
+    return { secret: null, viaLegacyId: false };
+  }
+
+  /** Fresh key slots for `master`, keeping the store id, with a new unacknowledged recovery slot. */
+  private freshKeySlots(
+    master: Buffer,
+    storeId: string,
+    passphrase: string | null,
+  ): { slots: KeySlotsFile; recoverySecret: Buffer } {
+    const recoverySecret = randomBytes(KEY_LENGTH);
+    const slots: KeySlotsFile = {
+      magic: KEY_SLOTS_MAGIC,
+      version: 1,
+      storeId,
+      keyCheck: keyCheckFor(master, storeId),
+      ...(passphrase !== null
+        ? { passphrase: wrapKeySlot(master, "passphrase", storeId, passphrase) }
+        : {}),
+      recovery: {
+        ...wrapKeySlot(master, "recovery", storeId, recoverySecret),
+        acknowledged: false,
+      },
+    };
+    return { slots, recoverySecret };
+  }
+
+  /**
+   * After the data key was obtained from the OS keyring: gives an old store a location-free
+   * store id, and replaces key slots that belong to an earlier key. Best effort: the store is
+   * already unlocked, and the old keyring id keeps working if this cannot be written.
+   */
+  private reconcileKeySlotsForKeyring(master: Buffer, viaLegacyId: boolean): void {
+    try {
+      const slots = this.peekKeySlots();
+      if (slots && keyMatchesCheck(master, slots) && slots.keyCheck !== undefined) {
+        if (!slots.recovery) {
+          const recoverySecret = randomBytes(KEY_LENGTH);
+          this.writeKeySlots({
+            ...slots,
+            recovery: {
+              ...wrapKeySlot(master, "recovery", slots.storeId, recoverySecret),
+              acknowledged: false,
+            },
+          });
+          this.pendingRecoverySecret = recoverySecret;
+        }
+      } else {
+        const { slots: next, recoverySecret } = this.freshKeySlots(
+          master,
+          slots?.storeId ?? newStoreId(),
+          null,
+        );
+        this.writeKeySlots(next);
+        this.pendingRecoverySecret = recoverySecret;
+      }
+      if (viaLegacyId && this.keyring) {
+        const current = this.peekKeySlots();
+        if (current)
+          this.keyring.setSecret(this.storeKeyringId(current.storeId), Buffer.from(master));
+      }
+    } catch (error) {
+      console.warn("[encrypted-store] could not update key slots:", error);
+    }
+  }
+
+  private unlockWithPassphrase(passphrase: string): {
+    mode: "scrypt" | "hkdf";
+    secret: string | Buffer;
+  } {
+    if (this.legacyPassphrase) return { mode: "scrypt", secret: passphrase };
+    const slots = this.peekKeySlots();
+    if (slots?.passphrase) {
+      let master: Buffer;
+      try {
+        master = unwrapKeySlot(slots.passphrase, "passphrase", slots.storeId, passphrase);
+      } catch (error) {
+        throw new KeyUnavailableError({
+          reason: "passphrase_required",
+          dataDir: this.dataDir,
+          existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
+          message: `The passphrase does not unlock the encrypted data in "${this.dataDir}". Check ASTRA_NAVI_PASSPHRASE, or recover with your ANRK1 recovery key.`,
+          cause: error,
+        });
+      }
+      this.rawMasterKey = master;
+      if (!slots.recovery) {
+        try {
+          const recoverySecret = randomBytes(KEY_LENGTH);
+          this.writeKeySlots({
+            ...slots,
+            recovery: {
+              ...wrapKeySlot(master, "recovery", slots.storeId, recoverySecret),
+              acknowledged: false,
+            },
+          });
+          this.pendingRecoverySecret = recoverySecret;
+        } catch (error) {
+          console.warn("[encrypted-store] could not create a recovery key slot:", error);
+        }
+      }
+      return { mode: "hkdf", secret: master };
+    }
+
+    if (detectExistingCiphertextSync(this.dataDir).length > 0) {
+      // Sealed before key slots existed: readable with per-envelope scrypt until
+      // `upgradeLegacyKeyMaterial()` re-seals it under a wrapped data key.
+      this.legacyPassphrase = true;
+      return { mode: "scrypt", secret: passphrase };
+    }
+
+    assertNoSymlinkFilesInDataDir(this.dataDir);
+    const master = randomBytes(KEY_LENGTH);
+    const { slots: next, recoverySecret } = this.freshKeySlots(
+      master,
+      slots?.storeId ?? newStoreId(),
+      passphrase,
+    );
+    this.writeKeySlots(next);
+    this.pendingRecoverySecret = recoverySecret;
+    this.rawMasterKey = master;
+    return { mode: "hkdf", secret: master };
   }
 
   private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
@@ -1052,29 +1484,37 @@ export class EncryptedStore {
   }
 
   private ensureKeyMaterial(): { mode: "scrypt" | "hkdf"; secret: string | Buffer } {
-    if (this.passphrase !== null) {
-      return { mode: "scrypt", secret: this.passphrase };
-    }
     if (this.rawMasterKey !== null) {
       return { mode: "hkdf", secret: this.rawMasterKey };
+    }
+    if (this.passphrase !== null) {
+      return this.unlockWithPassphrase(this.passphrase);
     }
 
     const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
     if (this.secretBackendResolution.backend === "os-keyring" && this.keyring) {
-      const id = this.keyringId();
-      let existing: Buffer | null;
+      let found: { secret: Buffer | null; viaLegacyId: boolean };
       try {
-        existing = this.keyring.getSecret(id);
+        found = this.lookupKeyringSecret(this.keyring);
       } catch (error) {
         throw this.wrapKeyringError(error, existingCiphertextFiles);
       }
 
-      if (existing && existing.length === KEY_LENGTH) {
-        this.rawMasterKey = Buffer.from(existing);
+      if (found.secret) {
+        this.rawMasterKey = Buffer.from(found.secret);
+        this.reconcileKeySlotsForKeyring(this.rawMasterKey, found.viaLegacyId);
         return { mode: "hkdf", secret: this.rawMasterKey };
       }
 
       if (existingCiphertextFiles.length > 0) {
+        if (this.peekKeySlots()?.passphrase !== undefined) {
+          throw new KeyUnavailableError({
+            reason: "key_missing_for_existing_ciphertext",
+            dataDir: this.dataDir,
+            existingCiphertextFiles,
+            message: `The encrypted data in "${this.dataDir}" is protected by a passphrase. Set ASTRA_NAVI_PASSPHRASE to that passphrase and start again, or recover with your ANRK1 recovery key.`,
+          });
+        }
         throw new KeyUnavailableError({
           reason: "key_missing_for_existing_ciphertext",
           dataDir: this.dataDir,
@@ -1084,11 +1524,18 @@ export class EncryptedStore {
 
       assertNoSymlinkFilesInDataDir(this.dataDir);
       const generated = randomBytes(KEY_LENGTH);
+      const { slots, recoverySecret } = this.freshKeySlots(
+        generated,
+        this.peekKeySlots()?.storeId ?? newStoreId(),
+        null,
+      );
       try {
-        this.keyring.setSecret(id, generated);
+        this.keyring.setSecret(this.storeKeyringId(slots.storeId), generated);
       } catch (error) {
         throw this.wrapKeyringError(error, existingCiphertextFiles);
       }
+      this.writeKeySlots(slots);
+      this.pendingRecoverySecret = recoverySecret;
       this.rawMasterKey = generated;
       return { mode: "hkdf", secret: this.rawMasterKey };
     }
@@ -1144,10 +1591,10 @@ export class EncryptedStore {
         if (row) {
           decrypting = true;
           if (typeof row.said === "string" && this.isSealedField(row.said)) {
-            this.unsealField(row.said, "turn:said");
+            this.unsealTurnFieldForMigration(row.said, row.id, "said");
           }
           if (typeof row.reply === "string" && this.isSealedField(row.reply)) {
-            this.unsealField(row.reply, "turn:reply");
+            this.unsealTurnFieldForMigration(row.reply, row.id, "reply");
           }
           decrypting = false;
           verifiedPrefixes.add("turn");
@@ -1474,6 +1921,157 @@ export class EncryptedStore {
     await this.writeAtomicPrivate(targetPath, envelopeBytes);
   }
 
+  /**
+   * Re-seals a passphrase store that predates key slots (one scrypt per envelope and per
+   * process salt, so it slowed down with every session) under a random data key wrapped by
+   * the same passphrase. Returns true when an upgrade ran. Safe to call on any store.
+   */
+  async upgradeLegacyKeyMaterial(): Promise<boolean> {
+    if (this.passphrase === null || this.rawMasterKey !== null) return false;
+    this.ensureKeyMaterial();
+    if (!this.legacyPassphrase) return false;
+    await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
+    return true;
+  }
+
+  /** True when a recovery key was created for this data dir and the user has not confirmed saving it. */
+  isRecoveryKeyPending(): boolean {
+    try {
+      const slots = this.peekKeySlots(true);
+      return Boolean(slots?.recovery && !slots.recovery.acknowledged);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The recovery key to show the user, while it is pending. If this process did not create
+   * the current one (it is never stored in plaintext), a new one replaces it.
+   */
+  takePendingRecoveryKey(): string | null {
+    this.ensureKeyMaterial();
+    const master = this.rawMasterKey;
+    if (master === null) return null;
+    const slots = this.peekKeySlots(true);
+    if (!slots?.recovery || slots.recovery.acknowledged) return null;
+    if (this.pendingRecoverySecret !== null) {
+      try {
+        const opened = unwrapKeySlot(
+          slots.recovery,
+          "recovery",
+          slots.storeId,
+          this.pendingRecoverySecret,
+        );
+        if (opened.equals(master)) return formatRecoveryKey(this.pendingRecoverySecret);
+      } catch {
+        // Replaced by another process; make a new one below.
+      }
+    }
+    return this.createNewRecoveryKey();
+  }
+
+  /**
+   * Makes a new recovery key (the old one stops working), stores only the data key wrapped
+   * by it, and returns it for showing once. It stays pending until acknowledged.
+   */
+  createNewRecoveryKey(): string {
+    this.ensureKeyMaterial();
+    const master = this.rawMasterKey;
+    if (master === null) {
+      throw new Error(
+        "A recovery key can only be made once the data key is unlocked (start Astra Navi once so a passphrase store is upgraded).",
+      );
+    }
+    const current = this.peekKeySlots(true);
+    const secret = randomBytes(KEY_LENGTH);
+    const storeId = current?.storeId ?? newStoreId();
+    const recovery: RecoveryKeySlot = {
+      ...wrapKeySlot(master, "recovery", storeId, secret),
+      acknowledged: false,
+    };
+    const next: KeySlotsFile =
+      current && current.keyCheck !== undefined && keyMatchesCheck(master, current)
+        ? { ...current, recovery }
+        : {
+            magic: KEY_SLOTS_MAGIC,
+            version: 1,
+            storeId,
+            keyCheck: keyCheckFor(master, storeId),
+            recovery,
+          };
+    this.writeKeySlots(next);
+    this.pendingRecoverySecret?.fill(0);
+    this.pendingRecoverySecret = secret;
+    return formatRecoveryKey(secret);
+  }
+
+  /**
+   * Records that the user saved the recovery key. Checks that `recoveryKey` (or the one this
+   * process created) really opens the data key before marking it, and forgets it from memory.
+   */
+  acknowledgeRecoveryKey(recoveryKey?: string): boolean {
+    const slots = this.peekKeySlots(true);
+    if (!slots?.recovery) return false;
+    const secret =
+      recoveryKey !== undefined ? parseRecoveryKey(recoveryKey) : this.pendingRecoverySecret;
+    if (secret === null) return false;
+    let opened: Buffer;
+    try {
+      opened = unwrapKeySlot(slots.recovery, "recovery", slots.storeId, secret);
+    } catch {
+      return false;
+    }
+    if (this.rawMasterKey !== null && !opened.equals(this.rawMasterKey)) return false;
+    this.writeKeySlots({ ...slots, recovery: { ...slots.recovery, acknowledged: true } });
+    this.pendingRecoverySecret?.fill(0);
+    this.pendingRecoverySecret = null;
+    return true;
+  }
+
+  /**
+   * Opens a sealed column value strictly: an empty value stays empty, but plaintext and
+   * ciphertexts sealed for another row or column are rejected instead of being trusted.
+   */
+  openSealedField(value: string, context: string): string {
+    if (value === "") return "";
+    if (!this.isSealedField(value)) throw new SealedFieldRejectedError(context, "plaintext");
+    try {
+      return this.unsealField(value, context);
+    } catch (error) {
+      if (error instanceof KeyUnavailableError) throw error;
+      throw new SealedFieldRejectedError(context, "foreign", error);
+    }
+  }
+
+  /** Opens a turn column bound to its row (see `turnFieldContext`). */
+  openTurnField(value: string, id: number, column: "said" | "reply"): string {
+    return this.openSealedField(value, turnFieldContext(id, column));
+  }
+
+  /** The context a sealed field was sealed with, as recorded (authenticated) in its envelope. */
+  sealedFieldContext(sealed: string): string | undefined {
+    if (!this.isSealedField(sealed)) return undefined;
+    try {
+      const json = Buffer.from(sealed.slice(SEALED_FIELD_PREFIX.length), "base64").toString("utf8");
+      return parseEnvelope(json).context;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Migration only: also accepts the contexts turns had before they were bound to their row. */
+  unsealTurnFieldForMigration(sealed: string, id: number, column: "said" | "reply"): string {
+    const recorded = this.sealedFieldContext(sealed);
+    const context =
+      recorded === LEGACY_TURN_CONTEXTS[column] ? recorded : turnFieldContext(id, column);
+    return this.unsealField(sealed, context);
+  }
+
+  /** True when a sealed turn column still carries a context not bound to its row. */
+  isLegacyTurnField(sealed: string, column: "said" | "reply"): boolean {
+    return this.sealedFieldContext(sealed) === LEGACY_TURN_CONTEXTS[column];
+  }
+
   /** Non-throwing inspection of key material availability and existing ciphertext. */
   getKeyStatus(): KeyAvailabilityStatus {
     const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
@@ -1510,7 +2108,7 @@ export class EncryptedStore {
 
     if (this.secretBackendResolution.backend === "os-keyring" && this.keyring) {
       try {
-        const existing = this.keyring.getSecret(this.keyringId());
+        const existing = this.lookupKeyringSecret(this.keyring).secret;
         if (existing && existing.length === KEY_LENGTH) {
           return {
             available: true,
@@ -1579,33 +2177,37 @@ export class EncryptedStore {
     };
   }
 
-  private deriveEnvelopeKey(
-    kdf: "scrypt" | "hkdf",
-    salt: Buffer,
-    context: string,
-  ): Buffer {
-    const material = this.ensureKeyMaterial();
+  private deriveEnvelopeKey(kdf: "scrypt" | "hkdf", salt: Buffer, context: string): Buffer {
     if (kdf === "scrypt") {
-      if (material.mode !== "scrypt" || typeof material.secret !== "string") {
+      // Per-envelope scrypt: passphrase stores from before key slots, and portable backups.
+      if (this.passphrase === null) {
+        this.ensureKeyMaterial();
         throw new Error(
           "Encrypted payload requires a passphrase, but store is using keyring/raw-key mode.",
         );
       }
-      const cacheKey = `${salt.toString("hex")}:${material.secret}`;
+      const cacheKey = `${salt.toString("hex")}:${this.passphrase}`;
       let master = this.scryptCache.get(cacheKey);
       if (!master) {
-        master = scryptSync(material.secret, salt, KEY_LENGTH, SCRYPT_PARAMS);
+        master = scryptCounted(this.passphrase, salt);
         if (this.scryptCache.size > 16) this.scryptCache.clear();
         this.scryptCache.set(cacheKey, master);
       }
       return Buffer.from(hkdfSync("sha256", master, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH));
     }
 
-    const rawSecret =
-      typeof material.secret === "string"
-        ? Buffer.from(material.secret, "utf8")
-        : material.secret;
-    return Buffer.from(hkdfSync("sha256", rawSecret, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH));
+    const material = this.ensureKeyMaterial();
+    if (material.mode !== "hkdf" || typeof material.secret === "string") {
+      throw new KeyUnavailableError({
+        reason: "passphrase_required",
+        dataDir: this.dataDir,
+        existingCiphertextFiles: [],
+        message: `Data in "${this.dataDir}" is sealed with a data key held by the OS keyring or a recovery key; a passphrase alone cannot open it. Unlock the OS keyring, or recover with your ANRK1 recovery key.`,
+      });
+    }
+    return Buffer.from(
+      hkdfSync("sha256", material.secret, salt, `${MAGIC_AAD_PREFIX}${context}`, KEY_LENGTH),
+    );
   }
 
   private getBlindKey(): Buffer {
@@ -1614,7 +2216,7 @@ export class EncryptedStore {
     const fixedSalt = Buffer.from("astranavi-fts-blind-salt-v1", "utf8");
     const master =
       material.mode === "scrypt" && typeof material.secret === "string"
-        ? scryptSync(material.secret, fixedSalt, KEY_LENGTH, SCRYPT_PARAMS)
+        ? scryptCounted(material.secret, fixedSalt)
         : typeof material.secret === "string"
           ? Buffer.from(material.secret, "utf8")
           : material.secret;
@@ -1815,8 +2417,8 @@ export class EncryptedStore {
       for (const turn of snap.turns) {
         store.run(
           "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
-          this.sealField(turn.said, "turn:said"),
-          this.sealField(turn.reply, "turn:reply"),
+          this.sealField(turn.said, turnFieldContext(turn.id, "said")),
+          this.sealField(turn.reply, turnFieldContext(turn.id, "reply")),
           turn.id,
         );
         if (hasTurnWords) {
@@ -1989,10 +2591,15 @@ export class EncryptedStore {
    * all sealed SQLite columns + FTS5 `blindToken` indexes in attached / local `HerStore`
    * databases. Reads and verifies all files and rows with the current key before mutating,
    * stages `.enc` writes, runs strict `vacuum()`, and rolls back cleanly on any failure.
+   *
+   * A string seals everything in the portable per-envelope scrypt format (used for `.anprof`
+   * backups). A key becomes the new data key; with `keepPassphrase` the store stays unlocked
+   * by its passphrase, which then wraps the new key in `key-slots.json`. Key slots that
+   * wrapped the old key are replaced, and a new recovery key is made pending.
    */
   async rotateKey(
     newKeyOrPassphrase: string | Uint8Array,
-    options: { store?: HerStore } = {},
+    options: { store?: HerStore; keepPassphrase?: boolean } = {},
   ): Promise<{ rotatedFiles: number; rotatedStores: number }> {
     if (typeof newKeyOrPassphrase === "string") {
       if (newKeyOrPassphrase.trim().length === 0) {
@@ -2013,6 +2620,8 @@ export class EncryptedStore {
 
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp")) continue;
+      // Key slots wrap the key itself and are rewritten below, not re-sealed.
+      if (entry.name === KEY_SLOTS_FILE) continue;
       const targetPath = join(this.dataDir, entry.name);
       const st = await lstat(targetPath);
       if (entry.name === RECOVERY_ENVELOPE_FILE) {
@@ -2130,8 +2739,8 @@ export class EncryptedStore {
               )
               .map((row) => ({
                 id: row.id,
-                said: this.unsealIfSealed(row.said, "turn:said"),
-                reply: this.unsealIfSealed(row.reply, "turn:reply"),
+                said: this.openTurnField(row.said, row.id, "said"),
+                reply: this.openTurnField(row.reply, row.id, "reply"),
               }))
           : [];
 
@@ -2322,12 +2931,41 @@ export class EncryptedStore {
         }
       }
 
+      const prevLegacyPassphrase = this.legacyPassphrase;
+      const keepPassphrase =
+        options.keepPassphrase === true &&
+        typeof newKeyOrPassphrase !== "string" &&
+        prevPassphrase !== null;
+      // Key slots that wrapped the old key are replaced: for a new data key, by slots for it
+      // (with a new pending recovery key); for the portable passphrase format, by the store id alone.
+      const keySlotsPath = join(this.dataDir, KEY_SLOTS_FILE);
+      const origKeySlots = this.peekKeySlots(true);
+      const origKeySlotsBytes = origKeySlots ? readFileNoFollowSync(keySlotsPath) : null;
+      let nextKeySlots: KeySlotsFile | null = null;
+      let nextRecoverySecret: Buffer | null = null;
+      if (typeof newKeyOrPassphrase === "string") {
+        if (origKeySlots) {
+          nextKeySlots = { magic: KEY_SLOTS_MAGIC, version: 1, storeId: origKeySlots.storeId };
+        }
+      } else if (origKeySlots || keepPassphrase) {
+        const fresh = this.freshKeySlots(
+          Buffer.from(newKeyOrPassphrase),
+          origKeySlots?.storeId ?? newStoreId(),
+          keepPassphrase ? prevPassphrase : null,
+        );
+        nextKeySlots = fresh.slots;
+        nextRecoverySecret = fresh.recoverySecret;
+      }
+      let keySlotsReplaced = false;
+
       const restoreInMemoryKeyState = (): void => {
         this.scryptCache.clear();
         this.passphrase = prevPassphrase;
         this.rawMasterKey = prevRawMasterKey ? Buffer.from(prevRawMasterKey) : null;
         this.fieldSalt = prevFieldSalt ? Buffer.from(prevFieldSalt) : null;
         this.blindKeyCache = prevBlindKeyCache ? Buffer.from(prevBlindKeyCache) : null;
+        this.legacyPassphrase = prevLegacyPassphrase;
+        this.keySlotsCache = origKeySlots;
       };
 
       const stagedFiles: {
@@ -2345,11 +2983,13 @@ export class EncryptedStore {
         this.blindKeyCache = null;
         this.fieldSalt = null;
         if (typeof newKeyOrPassphrase !== "string") {
-          this.passphrase = null;
+          this.passphrase = keepPassphrase ? prevPassphrase : null;
           this.rawMasterKey = Buffer.from(newKeyOrPassphrase);
+          this.legacyPassphrase = false;
         } else {
           this.passphrase = newKeyOrPassphrase;
           this.rawMasterKey = null;
+          this.legacyPassphrase = true;
         }
 
         // 2. Stage all new `.enc` temp files in `dataDir` before mutating keyring or SQLite.
@@ -2412,6 +3052,15 @@ export class EncryptedStore {
           await rm(envelopePath, { force: true });
           recoveryEnvelopeRemoved = true;
         }
+        if (nextKeySlots !== null) {
+          await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(nextKeySlots));
+          keySlotsReplaced = true;
+          this.keySlotsCache = nextKeySlots;
+          if (nextRecoverySecret !== null) {
+            this.pendingRecoverySecret?.fill(0);
+            this.pendingRecoverySecret = nextRecoverySecret;
+          }
+        }
       } catch (error) {
         // Clean up any unrenamed staged temp files.
         for (const staged of stagedFiles) {
@@ -2427,6 +3076,13 @@ export class EncryptedStore {
           await this.writeAtomicPrivate(
             join(this.dataDir, RECOVERY_ENVELOPE_FILE),
             origRecoveryEnvelope,
+          ).catch(() => undefined);
+        }
+        if (keySlotsReplaced) {
+          await (
+            origKeySlotsBytes !== null
+              ? this.writeAtomicPrivate(keySlotsPath, origKeySlotsBytes)
+              : rm(keySlotsPath, { force: true })
           ).catch(() => undefined);
         }
         // Restore in-memory key state back to the previous key.
@@ -2497,8 +3153,10 @@ function listDatabaseTables(db: DatabaseSync): Set<string> {
   );
 }
 
-export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
+/** The tables of `db` that hold values (or search words) that are not sealed. */
+export function listUnsealedTablesInDatabase(db: DatabaseSync): string[] {
   const tables = listDatabaseTables(db);
+  const found: string[] = [];
 
   if (
     tables.has("turns") &&
@@ -2506,10 +3164,10 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       .prepare("SELECT 1 AS hit FROM turns WHERE said NOT LIKE 'enc:v1:%' OR reply NOT LIKE 'enc:v1:%' LIMIT 1")
       .get() !== undefined
   ) {
-    return true;
+    found.push("turns");
   }
   if (tables.has("turn_words") && hasUnblindedFtsRows(db, "turn_words", "words")) {
-    return true;
+    found.push("turn_words");
   }
 
   if (
@@ -2526,16 +3184,16 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       )
       .get() !== undefined
   ) {
-    return true;
+    found.push("memory_facts");
   }
   if (tables.has("memory_words") && hasUnblindedFtsRows(db, "memory_words", "words")) {
-    return true;
+    found.push("memory_words");
   }
   if (
     tables.has("memory_trigrams") &&
     db.prepare("SELECT 1 AS hit FROM memory_trigrams LIMIT 1").get() !== undefined
   ) {
-    return true;
+    found.push("memory_trigrams");
   }
 
   if (
@@ -2551,7 +3209,7 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       )
       .get() !== undefined
   ) {
-    return true;
+    found.push("memory_edges");
   }
 
   if (
@@ -2559,7 +3217,7 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
     db.prepare("SELECT 1 AS hit FROM owner_rules WHERE text NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
       undefined
   ) {
-    return true;
+    found.push("owner_rules");
   }
 
   if (
@@ -2567,7 +3225,7 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
     db.prepare("SELECT 1 AS hit FROM episodes WHERE summary NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
       undefined
   ) {
-    return true;
+    found.push("episodes");
   }
   if (
     tables.has("episode_contexts") &&
@@ -2584,10 +3242,10 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       )
       .get() !== undefined
   ) {
-    return true;
+    found.push("episode_contexts");
   }
   if (tables.has("episode_words") && hasUnblindedFtsRows(db, "episode_words", "words")) {
-    return true;
+    found.push("episode_words");
   }
 
   if (
@@ -2604,10 +3262,10 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       )
       .get() !== undefined
   ) {
-    return true;
+    found.push("connector_items");
   }
   if (tables.has("connector_words") && hasUnblindedFtsRows(db, "connector_words", "words")) {
-    return true;
+    found.push("connector_words");
   }
 
   if (
@@ -2623,7 +3281,7 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
       )
       .get() !== undefined
   ) {
-    return true;
+    found.push("screen_timeline");
   }
 
   if (
@@ -2631,10 +3289,71 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
     db.prepare("SELECT 1 AS hit FROM actions WHERE detail NOT LIKE 'enc:v1:%' LIMIT 1").get() !==
       undefined
   ) {
-    return true;
+    found.push("actions");
   }
 
-  return false;
+  return found;
+}
+
+export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
+  return listUnsealedTablesInDatabase(db).length > 0;
+}
+
+/**
+ * Written once every row of a database is sealed and bound to its row. After that, a value
+ * found unsealed was not written by this store and is refused rather than sealed.
+ */
+const SEALED_ROWS_MARKER = "sealed-rows:v2";
+export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
+
+function acceptUnsealedRowsFromEnv(): boolean {
+  return process.env[ACCEPT_UNSEALED_ROWS_ENV] === "1";
+}
+
+function hasSealedRowsMarker(db: DatabaseSync): boolean {
+  if (!listDatabaseTables(db).has("brought_over")) return false;
+  return (
+    db.prepare("SELECT 1 AS hit FROM brought_over WHERE what = ?").get(SEALED_ROWS_MARKER) !==
+    undefined
+  );
+}
+
+function sealedTokenContext(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.startsWith(SEALED_FIELD_PREFIX)) return undefined;
+  try {
+    const obj: unknown = JSON.parse(
+      Buffer.from(value.slice(SEALED_FIELD_PREFIX.length), "base64").toString("utf8"),
+    );
+    return isRecord(obj) && typeof obj["context"] === "string" ? obj["context"] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when some turn is still sealed with a context that is not bound to its row. */
+function hasLegacyTurnContexts(db: DatabaseSync): boolean {
+  if (!listDatabaseTables(db).has("turns")) return false;
+  const rows = db
+    .prepare("SELECT said, reply FROM turns WHERE said LIKE 'enc:v1:%' OR reply LIKE 'enc:v1:%'")
+    .all() as { said?: unknown; reply?: unknown }[];
+  return rows.some(
+    (row) =>
+      sealedTokenContext(row.said) === LEGACY_TURN_CONTEXTS.said ||
+      sealedTokenContext(row.reply) === LEGACY_TURN_CONTEXTS.reply,
+  );
+}
+
+/** Unsealed rows turned up in a database whose rows had all been sealed. Nothing was changed. */
+export class UnsealedRowsRefusedError extends Error {
+  readonly code = "UNSEALED_ROWS_REFUSED" as const;
+  readonly tables: string[];
+  constructor(tables: readonly string[]) {
+    super(
+      `her.db contains rows that are not encrypted (${tables.join(", ")}), although every row had been encrypted before. They were written by an older version of Astra Navi or by someone changing the file, so they were not loaded, and nothing was changed. To keep them, start Astra Navi once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and they will be encrypted.`,
+    );
+    this.name = "UnsealedRowsRefusedError";
+    this.tables = [...tables];
+  }
 }
 
 export function probeSqliteMigrationNeedSync(
@@ -2645,7 +3364,13 @@ export function probeSqliteMigrationNeedSync(
   const probe = withSqliteProbeHandle(dbPath, (db) => {
     const foundVersion = Number(db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
     const needsSchemaUpgrade = foundVersion > 0 && foundVersion < layoutVersion;
-    const needsSealMigration = enc !== null && hasUnsealedDataInDatabase(db);
+    let needsSealMigration = false;
+    if (enc !== null) {
+      const markerPresent = hasSealedRowsMarker(db);
+      const needsSealing = hasUnsealedDataInDatabase(db) || hasLegacyTurnContexts(db);
+      // After the marker, unsealed rows are refused (no backup) unless explicitly accepted.
+      needsSealMigration = needsSealing && (!markerPresent || acceptUnsealedRowsFromEnv());
+    }
     return { foundVersion, needsSchemaUpgrade, needsSealMigration };
   });
 
@@ -2659,6 +3384,43 @@ export function probeSqliteMigrationNeedSync(
     return { foundVersion: 0, needsSchemaUpgrade: false, needsSealMigration: false };
   }
   return probe.value;
+}
+
+const PRE_MIGRATION_BACKUP_RE = /^pre-migration\.[^/\\]+\.enc$/;
+const PLAINTEXT_DB_BACKUP_RE = /^her\.db\.pre-v\d+\.[^/\\]+\.bak$/;
+
+/** The pre-migration backups in `dataDir`: whole copies of earlier data, made before a migration. */
+export function listPreMigrationBackups(dataDir: string): string[] {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(resolve(dataDir), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        (PRE_MIGRATION_BACKUP_RE.test(entry.name) || PLAINTEXT_DB_BACKUP_RE.test(entry.name)),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/**
+ * Deletes the pre-migration backups in `dataDir`. They hold everything as it was before a
+ * migration, so once something has been forgotten they would be the only place it survived.
+ */
+export async function purgePreMigrationBackups(dataDir: string): Promise<string[]> {
+  const removed: string[] = [];
+  for (const name of listPreMigrationBackups(dataDir)) {
+    const full = join(resolve(dataDir), name);
+    const st = await lstat(full).catch(() => null);
+    if (!st || !st.isFile()) continue;
+    await rm(full, { force: true });
+    removed.push(name);
+  }
+  return removed;
 }
 
 export async function createEncryptedPreMigrationBackup(
@@ -2770,8 +3532,8 @@ function verifyAllSealedRowsInStore(store: HerStore, enc: EncryptedStore): void 
 
   if (store.hasTable("turns")) {
     for (const row of store.all<{ id: number; said: string; reply: string }>("SELECT id, said, reply FROM turns")) {
-      unsealOrThrow(row.said, "turn:said");
-      unsealOrThrow(row.reply, "turn:reply");
+      unsealOrThrow(row.said, turnFieldContext(row.id, "said"));
+      unsealOrThrow(row.reply, turnFieldContext(row.id, "reply"));
     }
   }
 
@@ -2875,12 +3637,32 @@ function verifyAllSealedRowsInStore(store: HerStore, enc: EncryptedStore): void 
   }
 }
 
+/**
+ * Seals plaintext rows and binds turn ciphertexts to their rows, once. After that has been
+ * recorded, rows found unsealed are refused (`UnsealedRowsRefusedError`) instead of being
+ * sealed and trusted, unless `acceptUnsealedRows` (or ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1).
+ */
 export function migrateStorePlaintextToSealedSync(
   store: HerStore,
   db: DatabaseSync,
   enc: EncryptedStore,
+  options: { acceptUnsealedRows?: boolean } = {},
 ): boolean {
-  if (!hasUnsealedDataInDatabase(db)) {
+  const markerPresent = hasSealedRowsMarker(db);
+  const unsealedTables = listUnsealedTablesInDatabase(db);
+  const legacyTurns = hasLegacyTurnContexts(db);
+  if (markerPresent && (unsealedTables.length > 0 || legacyTurns)) {
+    if (!(options.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) {
+      throw new UnsealedRowsRefusedError([
+        ...unsealedTables,
+        ...(legacyTurns && !unsealedTables.includes("turns") ? ["turns"] : []),
+      ]);
+    }
+  }
+  if (unsealedTables.length === 0 && !legacyTurns) {
+    if (!markerPresent && store.hasTable("brought_over")) {
+      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
+    }
     return false;
   }
 
@@ -2902,13 +3684,19 @@ export function migrateStorePlaintextToSealedSync(
       )) {
         const saidSealed = enc.isSealedField(row.said);
         const replySealed = enc.isSealedField(row.reply);
-        const plainSaid = saidSealed ? enc.unsealField(row.said, "turn:said") : row.said;
-        const plainReply = replySealed ? enc.unsealField(row.reply, "turn:reply") : row.reply;
-        if (!saidSealed || !replySealed) {
+        const saidBound = saidSealed && !enc.isLegacyTurnField(row.said, "said");
+        const replyBound = replySealed && !enc.isLegacyTurnField(row.reply, "reply");
+        const plainSaid = saidSealed
+          ? enc.unsealTurnFieldForMigration(row.said, row.id, "said")
+          : row.said;
+        const plainReply = replySealed
+          ? enc.unsealTurnFieldForMigration(row.reply, row.id, "reply")
+          : row.reply;
+        if (!saidBound || !replyBound) {
           store.run(
             "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
-            saidSealed ? row.said : enc.sealField(plainSaid, "turn:said"),
-            replySealed ? row.reply : enc.sealField(plainReply, "turn:reply"),
+            saidBound ? row.said : enc.sealField(plainSaid, turnFieldContext(row.id, "said")),
+            replyBound ? row.reply : enc.sealField(plainReply, turnFieldContext(row.id, "reply")),
             row.id,
           );
         }
@@ -3303,6 +4091,10 @@ export function migrateStorePlaintextToSealedSync(
           );
         }
       }
+    }
+
+    if (store.hasTable("brought_over")) {
+      store.noteBroughtOver(SEALED_ROWS_MARKER, new Date());
     }
   });
 

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ActionLog } from "../src/core/actionLog.ts";
 import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
-import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { EncryptedStore, turnFieldContext } from "../src/core/encryptedStore.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -687,10 +687,11 @@ describe("records backed by HerStore", () => {
 
         // 3. Busy reader blocking WAL truncation on HerStore open fails closed
         reopened.run(
-          "INSERT INTO turns (at, said, reply) VALUES (?, ?, ?)",
+          "INSERT INTO turns (id, at, said, reply) VALUES (?, ?, ?, ?)",
+          1,
           "2026-12-03T07:02:00Z",
-          enc.sealField("hi", "turn:said"),
-          enc.sealField("ok", "turn:reply"),
+          enc.sealField("hi", turnFieldContext(1, "said")),
+          enc.sealField("ok", turnFieldContext(1, "reply")),
         );
         const busyReader = new DatabaseSync(p1cDbPath, { readOnly: true });
         busyReader.exec("BEGIN; SELECT COUNT(*) FROM turns;");
