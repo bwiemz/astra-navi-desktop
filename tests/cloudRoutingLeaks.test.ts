@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
@@ -652,5 +653,140 @@ describe("cloud routing leaks: personal numbers and secrets are scrubbed before 
     expect(bodiesContaining(cloud, "1234567812345678")).not.toEqual([]);
     expect(bodiesContaining(cloud, "GB00 WEST 1234 5698 7654 32")).not.toEqual([]);
     expect(bodiesContaining(cloud, "pin the tab")).not.toEqual([]);
+  });
+});
+
+function auditEntries(daemon: AstraDaemon, kind: CostAuditKind): CostAuditEntry[] {
+  return daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind }) ?? [];
+}
+
+describe("cloud routing leaks: hybrid.run follows the task's binding, consent, badge and audit", () => {
+  it("stays local for a task bound to the local model, though a cloud provider is enabled", async () => {
+    const { cloud, rpc } = await startCloudDaemon({ bindDefaultToOpenAi: false });
+
+    await rpc("hybrid.run", { taskId: "default", query: "Plan my week from my notes." });
+
+    expect(cloud.modelRequests()).toEqual([]);
+  });
+
+  it("asks for consent before a bound cloud model, and records the blocked attempt", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    await expect(
+      rpc("hybrid.run", { taskId: "default", query: "Plan my week from my notes." }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(cloud.modelRequests()).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+    // A call not made is counted as blocked, not as a call to the provider.
+    const summary = daemon.getBrain()?.getSafetyServices().costAudit?.summarize();
+    expect(summary?.blockedCount).toBe(1);
+    expect(summary?.byProvider["openai"]).toBeUndefined();
+  });
+
+  it("shows the off-machine badge while the call is out and records it in the audit", async () => {
+    const seenDuringCall: boolean[] = [];
+    let daemonRef: AstraDaemon | null = null;
+    const { daemon, cloud, rpc } = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      responder: (req) => {
+        if (/\/chat\/completions$/.test(req.path) && daemonRef) {
+          seenDuringCall.push(daemonRef.getEffectiveInferenceLocality().leavesMachine);
+        }
+        return null;
+      },
+    });
+    daemonRef = daemon;
+    await rpc("model.bindTask", { taskId: "research", provider: "openai", modelId: "gpt-4.1" });
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "research",
+      query: "Compare two public sorting algorithms.",
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(cloud.modelRequests().length).toBeGreaterThan(0);
+    expect(seenDuringCall).toEqual([true]);
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+    const calls = auditEntries(daemon, "model_call").filter((entry) => entry.provider === "openai");
+    expect(calls.map((entry) => entry.taskId)).toEqual(["research"]);
+  });
+
+  it("records a hybrid run that policy kept local as a blocked attempt", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Summarise $HOME/.ssh/id_rsa",
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(false);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
+});
+
+describe("cloud routing leaks: the cost audit records off-machine attempts that did not finish", () => {
+  it("records a chat turn that policy kept off the bound cloud model", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Please summarise $HOME/.ssh/id_rsa for me.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+    expect(blocked[0]?.seenSummary).toMatch(/blocked/i);
+  });
+
+  it("records a chat turn stopped while its prompt was out at the cloud model", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolveHeld) => {
+      release = resolveHeld;
+    });
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: async (req) => {
+        if (/\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+          await held;
+        }
+        return null;
+      },
+    });
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+
+    const turn = daemon.sendChat({
+      taskId: "default",
+      text: "Write me a long story.",
+      cloudConsent: true,
+    });
+    await waitFor(() => cloud.modelRequests().length > 0, "the turn to reach the cloud");
+    brain.interrupt();
+    release();
+    await turn.catch(() => undefined);
+    await brain.whenIdle();
+
+    expect(auditEntries(daemon, "model_call")).toEqual([]);
+    const aborted = auditEntries(daemon, "model_call_aborted");
+    expect(aborted.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(aborted[0]?.disclosedDataKinds).toContain("prompt");
+    expect(daemon.getBrain()?.getSafetyServices().costAudit?.summarize().abortedCount).toBe(1);
   });
 });

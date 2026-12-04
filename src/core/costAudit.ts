@@ -16,7 +16,19 @@ import { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { HerStore } from "./store.ts";
 import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
 
-export type CostAuditKind = "model_call" | "content_seen" | "tool_disclosure" | "dry_run";
+/**
+ * `model_call_blocked`: a call to an off-machine model that was not made (consent was
+ * missing, or policy kept the content local), so nothing was sent.
+ * `model_call_aborted`: a call whose prompt was sent but which was stopped or failed before
+ * it finished, so no `model_call` entry with its usage follows.
+ */
+export type CostAuditKind =
+  | "model_call"
+  | "model_call_blocked"
+  | "model_call_aborted"
+  | "content_seen"
+  | "tool_disclosure"
+  | "dry_run";
 
 export const DISCLOSED_DATA_KINDS = [
   "prompt",
@@ -174,6 +186,10 @@ export interface CostAuditSummary {
   byProvider: Record<string, { calls: number; costUsd: number; inputTokens: number; outputTokens: number }>;
   byModel: Record<string, { calls: number; costUsd: number; inputTokens: number; outputTokens: number }>;
   dryRunCount: number;
+  /** Off-machine calls that were not made; they are not counted as calls above. */
+  blockedCount: number;
+  /** Off-machine calls sent but stopped or failed before they finished. */
+  abortedCount: number;
   verified: boolean;
 }
 
@@ -631,12 +647,19 @@ export class CostAuditLog {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let dryRunCount = 0;
+    let blockedCount = 0;
+    let abortedCount = 0;
 
     for (const e of allMatched) {
       totalCostUsd += e.costUsd;
       totalInputTokens += e.inputTokens;
       totalOutputTokens += e.outputTokens;
       if (e.dryRun) dryRunCount += 1;
+      if (e.kind === "model_call_aborted") abortedCount += 1;
+      if (e.kind === "model_call_blocked") {
+        blockedCount += 1;
+        continue;
+      }
       if (e.provider) {
         const p = (byProvider[e.provider] ??= {
           calls: 0,
@@ -672,6 +695,8 @@ export class CostAuditLog {
       byProvider,
       byModel,
       dryRunCount,
+      blockedCount,
+      abortedCount,
       verified: this.verifyChain().ok,
     };
   }

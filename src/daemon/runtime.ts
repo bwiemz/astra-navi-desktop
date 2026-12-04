@@ -36,7 +36,12 @@ import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
-import { HybridPipeline } from "../core/hybridPipeline.ts";
+import {
+  costAuditEntryForHybridOutcome,
+  HybridPipeline,
+  type HybridPipelineRequest,
+  type HybridPipelineResult,
+} from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
@@ -147,7 +152,9 @@ import {
   LocalLlamaAdapter,
   MlxAdapter,
   OpenAiAdapter,
+  isLocalOnlyLocality,
   validateProviderEndpointUrl,
+  type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
 import { Reach } from "../core/reach.ts";
@@ -471,6 +478,8 @@ export class AstraDaemon {
   private lastTurnEndedAtMs = 0;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
+  /** Where each hybrid.run brief now out at a model off this machine is going. */
+  private readonly hybridCallsOut: EffectiveInferenceLocality[] = [];
 
   readonly traces = new TraceKeeper(40);
   readonly awayTraces = new TraceKeeper(20);
@@ -1308,11 +1317,22 @@ export class AstraDaemon {
   }
 
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality {
+    // While a hybrid.run brief is out at a model off this machine, that is where inference is.
+    const hybridOut = taskId === undefined ? this.hybridCallsOut.at(-1) : undefined;
+    return hybridOut ?? this.routeLocality(taskId);
+  }
+
+  /** Where the task's chat turns go: its binding, as the router resolves it for the turn. */
+  private routeLocality(taskId?: string): EffectiveInferenceLocality {
     if (this.engine) {
       return this.engine.effectiveLocality(taskId);
     }
+    return this.boundLocality(taskId ?? "default");
+  }
+
+  /** Where the model a task is bound to runs, from the binding alone. */
+  private boundLocality(activeTask: string): EffectiveInferenceLocality {
     const cfg = this.config.value;
-    const activeTask = taskId ?? "default";
     const binding =
       this.modelRouter?.getExplicitBinding(activeTask) ??
       cfg.routing.bindings[activeTask] ??
@@ -1331,7 +1351,7 @@ export class AstraDaemon {
   }
 
   grantOffMachineSessionConsent(targetKey?: string): string {
-    const loc = this.getEffectiveInferenceLocality();
+    const loc = this.routeLocality();
     const key = targetKey?.trim() || offMachineConsentKey(loc);
     this.offMachineConsentedTargets.add(key);
     this.brain?.grantOffMachineConsent(key);
@@ -1358,10 +1378,10 @@ export class AstraDaemon {
       if (isValidProviderKind(providerRaw) && modelId) {
         activeTarget = this.describeModelOverrideLocality({ provider: providerRaw, modelId });
       } else {
-        activeTarget = this.getEffectiveInferenceLocality(taskId);
+        activeTarget = this.routeLocality(taskId);
       }
     } else {
-      activeTarget = this.getEffectiveInferenceLocality(taskId);
+      activeTarget = this.routeLocality(taskId);
     }
     const key = offMachineConsentKey(activeTarget);
     const consented =
@@ -1411,36 +1431,68 @@ export class AstraDaemon {
         enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
       });
     }
-    const nextLoc = this.getEffectiveInferenceLocality();
+    const nextLoc = this.routeLocality();
     const nextKey = nextLoc.leavesMachine ? offMachineConsentKey(nextLoc) : "";
     if (this.lastEffectiveConsentTarget && this.lastEffectiveConsentTarget !== nextKey) {
       this.clearOffMachineSessionConsent();
     }
     this.lastEffectiveConsentTarget = nextKey;
     this.syncVaultRagFromConfig();
-    this.hybridPipeline?.setCloudAdapter(this.resolvePreferredCloudAdapter());
     this.syncDreamingTimer();
     this.syncOfflineTimer();
     this.uiBridge.onRouteChanged?.();
   }
 
-  private resolvePreferredCloudAdapter() {
-    if (!this.modelRouter) return undefined;
-    const cfg = this.config.value;
-    const bound = cfg.routing.bindings["reasoning"]?.provider ?? cfg.routing.bindings["default"]?.provider;
-    if (
-      (bound === "anthropic" || bound === "openai" || bound === "gemini") &&
-      cfg.providers[bound].enabled
-    ) {
-      const adapter = this.modelRouter.getProvider(bound);
-      if (adapter) return adapter;
-    }
-    for (const kind of ["anthropic", "openai", "gemini"] as const) {
-      if (!cfg.providers[kind].enabled) continue;
-      const adapter = this.modelRouter.getProvider(kind);
-      if (adapter) return adapter;
-    }
-    return undefined;
+  /**
+   * The model off this machine a hybrid.run task is bound to (its own binding, else the
+   * default one), or undefined: then the run is answered locally, whatever cloud providers
+   * are enabled. An enabled provider is not a binding.
+   */
+  private hybridCloudTarget(
+    taskId: string,
+  ): { adapter: ProviderAdapter; modelId: string } | undefined {
+    const bound = this.modelRouter?.boundAdapterForTask(taskId);
+    if (!bound || isLocalOnlyLocality(bound.adapter.locality)) return undefined;
+    return { adapter: bound.adapter, modelId: bound.binding.modelId };
+  }
+
+  /** Runs hybrid.run with the chat's rules for leaving the machine: consent, badge, audit. */
+  private async runHybrid(
+    request: HybridPipelineRequest,
+    cloudConsent: boolean,
+  ): Promise<HybridPipelineResult> {
+    if (!this.hybridPipeline) throw new Error("HybridPipeline is not initialized.");
+    const costAudit =
+      this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null;
+    let out: EffectiveInferenceLocality | null = null;
+    return this.hybridPipeline.run({
+      ...request,
+      beforeCloudCall: (call) => {
+        const loc = this.boundLocality(call.taskId);
+        const key = offMachineConsentKey(loc);
+        if (
+          !cloudConsent &&
+          !this.offMachineConsentedTargets.has(key) &&
+          !(this.brain?.hasOffMachineConsent(key) ?? false)
+        ) {
+          throw new Error(
+            `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}). Pass cloudConsent: true (RPC), or allow this model for the session first.`,
+          );
+        }
+        out = loc;
+        this.hybridCallsOut.push(loc);
+        this.uiBridge.onRouteChanged?.();
+      },
+      onCloudOutcome: (outcome) => {
+        if (out) {
+          const at = this.hybridCallsOut.indexOf(out);
+          if (at >= 0) this.hybridCallsOut.splice(at, 1);
+          out = null;
+          this.uiBridge.onRouteChanged?.();
+        }
+        costAudit?.record(costAuditEntryForHybridOutcome(outcome));
+      },
+    });
   }
 
   private syncVaultRagFromConfig(): VaultRagIndex | undefined {
@@ -2502,8 +2554,7 @@ export class AstraDaemon {
     if (localAdapter) {
       this.hybridPipeline = new HybridPipeline({
         localAdapter,
-        cloudAdapter: this.resolvePreferredCloudAdapter(),
-        getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
+        resolveCloudTarget: (taskId) => this.hybridCloudTarget(taskId),
         dataRoutingPolicy: this.dataRoutingPolicy,
         exclusionPolicy,
         offlineCoordinator: this.offlineCoordinator,
@@ -3212,7 +3263,7 @@ export class AstraDaemon {
 
       const effectiveLoc = parsedOverride
         ? this.describeModelOverrideLocality(parsedOverride)
-        : this.getEffectiveInferenceLocality(taskId);
+        : this.routeLocality(taskId);
       if (effectiveLoc.leavesMachine && !dryRun) {
         const consentKey = offMachineConsentKey(effectiveLoc);
         // `cloudConsent` covers this message's turn only and is handed to the brain with it.
@@ -3773,7 +3824,7 @@ export class AstraDaemon {
           typeof params["taskId"] === "string" && params["taskId"].trim()
             ? params["taskId"].trim()
             : "default";
-        return this.hybridPipeline.run({
+        const request: HybridPipelineRequest = {
           query,
           taskId,
           ...(Array.isArray(params["taskPaths"])
@@ -3797,7 +3848,8 @@ export class AstraDaemon {
           ...(typeof params["maxItemsForBrief"] === "number"
             ? { maxItemsForBrief: params["maxItemsForBrief"] }
             : {}),
-        });
+        };
+        return this.runHybrid(request, params["cloudConsent"] === true);
       },
     };
   }

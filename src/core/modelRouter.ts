@@ -39,6 +39,7 @@ import {
   type ProviderAdapter,
   type ProviderCompletionRequest,
   type ProviderKind,
+  type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
 
@@ -72,6 +73,11 @@ export interface ResolvedTaskRoute {
     provider: ProviderKind;
     modelId: string;
     reason: string;
+    /**
+     * Where the bound model runs, when its provider is registered. Absent when the bound
+     * provider is not available at all: then nothing was held back, there was nowhere to send.
+     */
+    locality?: ProviderLocality;
   };
 }
 
@@ -395,6 +401,11 @@ export class ModelRouter {
     if (target) this.escalationTarget = target;
   }
 
+  /** The model a cascade escalates to, when one is set. */
+  getEscalationTarget(): { provider: ProviderKind; modelId: string } | undefined {
+    return this.escalationTarget ? { ...this.escalationTarget } : undefined;
+  }
+
   getCascadeConfig(): CascadeConfig {
     return { ...this.cascadeConfig };
   }
@@ -467,6 +478,22 @@ export class ModelRouter {
 
   listBindings(): ModelBinding[] {
     return [...this.bindings.values()].map((b) => ({ ...b }));
+  }
+
+  /**
+   * The adapter the task's binding (or the default binding) points at, with the binding's
+   * address and preset applied; undefined when that provider is not registered. No data
+   * routing policy is applied: callers that send content still check it themselves.
+   */
+  boundAdapterForTask(
+    taskId = "default",
+  ): { adapter: ProviderAdapter; binding: ModelBinding } | undefined {
+    const binding = this.getBinding(taskId.trim() || "default");
+    const registered = this.providers.get(binding.provider);
+    const adapter = registered
+      ? this.resolveScopedAdapter(registered, binding)
+      : this.resolveExplicitLoopbackOpenAi(binding);
+    return adapter ? { adapter, binding } : undefined;
   }
 
   listCatalog(provider?: ProviderKind): {
@@ -639,6 +666,7 @@ export class ModelRouter {
           provider: preferred.id,
           modelId: binding.modelId,
           reason: downgradeReason,
+          locality: preferred.locality,
         },
       };
     }

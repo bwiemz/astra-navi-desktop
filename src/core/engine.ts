@@ -1292,6 +1292,34 @@ export class LocalEngine {
     });
   }
 
+  /**
+   * The model off this machine a task is bound to, when the router has set it aside for the
+   * current turn's data (local-only data, offline) so the turn runs locally: an attempt that
+   * sent nothing. Null when the turn goes where it is bound, or the binding was local.
+   */
+  heldBackOffMachineRoute(taskId = this.activeTaskId): {
+    provider: ProviderKind;
+    modelId: string;
+    locality: ProviderLocality;
+    reason: string;
+  } | null {
+    if (!this.modelRouter) return null;
+    try {
+      const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+      const from = resolved.downgradedFrom;
+      if (!from?.locality || isLocalOnlyLocality(from.locality)) return null;
+      if (!isLocalOnlyLocality(resolved.adapter.locality)) return null;
+      return {
+        provider: from.provider,
+        modelId: from.modelId,
+        locality: from.locality,
+        reason: from.reason,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /** Aborts and awaits all active background workers / side questions (e.g. research jobs). */
   private async stopSideWorks(): Promise<void> {
     const works = [...this.sideWorks];
