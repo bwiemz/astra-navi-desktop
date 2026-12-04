@@ -167,6 +167,10 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     let fetchCalls = 0;
     let nicUp = false;
     let probeReachable = false;
+    // Auto-detection is off unless the user turns it on.
+    const optIn = new ConfigStore(join(dir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
 
     const daemon = new AstraDaemon({
       dataDirOverride: dir,

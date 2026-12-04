@@ -761,7 +761,7 @@ export class LocalApiServer {
         mode: "normal" as const,
         reason: null,
         forcedOffline: false,
-        autoDetect: true,
+        autoDetect: false,
         lastCheckedAt: null,
         queuedJobs: 0,
       };

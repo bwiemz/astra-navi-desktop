@@ -2861,6 +2861,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     expect(replayed).toEqual([{ task: "s10-deferred" }]);
 
     // 2. Daemon offline.getState autoDetect lastCheckedAt & CLI offline replay
+    // (auto-detection is off unless the user turns it on).
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     try {
       const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");

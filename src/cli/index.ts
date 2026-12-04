@@ -496,7 +496,7 @@ export async function runCli(
         out.write(
           asJson
             ? `${JSON.stringify(result, null, 2)}\n`
-            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? true}\n`,
+            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? false}\n`,
         );
         return 0;
       }
