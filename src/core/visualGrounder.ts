@@ -1,5 +1,6 @@
 import { validateLoopbackVisionUrl, sanitizeVisionOutput } from "./visionSidecar.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Hybrid GUI Coordinate Grounder Adapter (`UI-TARS-1.5-7B` primary + `Qwen3.5-9B` fallback).
@@ -409,7 +410,7 @@ export class HybridVisualGrounder {
         }
       : null;
     this.requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 20_000);
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   private async queryEndpoint(

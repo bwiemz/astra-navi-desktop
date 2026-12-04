@@ -7,6 +7,7 @@ import { dirname, extname, join } from "node:path";
 import * as ort from "onnxruntime-node";
 import sharp from "sharp";
 import { isPrivateLanHost } from "./workerMesh.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Fast local OCR for desktop windows and menus.
@@ -1037,7 +1038,7 @@ export class DocumentOcrAdapter {
       options.model ?? (options.backend === "glm-ocr" ? "glm-ocr" : "paddleocr-vl-0.9b");
     this.authToken = options.authToken;
     this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 60_000);
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.execCli =
       options.execCli ??
       ((program, args, signal) => runCommand(program, args, this.timeoutMs, signal));

@@ -11,6 +11,7 @@ import {
   type BrainChoice,
   type BrainMmprojAsset,
 } from "./models.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Local `llama-server` + `mmproj` Native Vision Sidecar.
@@ -406,7 +407,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
 
   constructor(options: LlamaVisionSidecarOptions) {
     this.opts = options;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   /** Clears failure backoff (e.g. after downloading weights or updating Settings). */

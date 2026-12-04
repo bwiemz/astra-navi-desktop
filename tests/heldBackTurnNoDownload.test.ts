@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DataRoutingPolicyViolationError } from "../src/core/dataRoutingPolicy.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
 import { resolveBrain, type BrainChoice } from "../src/core/models.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -233,5 +234,27 @@ describe("a turn kept on this machine never downloads a model", () => {
     expect(cloud.modelRequests()).toEqual([]);
     expect(hits.download).toBe(0);
     expect(blockedAttempts(daemon)).toEqual(["openai:gpt-4.1"]);
+  });
+
+  it("refuses work held back only by offline mode as a routing violation", async () => {
+    const { daemon, cloud } = await startCloudBoundDaemon();
+    const store = daemon.getConfigStore();
+    await store.update({ offline: { ...store.value.offline, forced: true } });
+    daemon.syncRoutingAndOfflineFromConfig();
+    const router = daemon.getModelRouter();
+    if (!router) throw new Error("no router");
+
+    const sent = router.dispatch({
+      taskId: "default",
+      systemPrompt: "Plan.",
+      messages: [{ role: "user", content: "Plan a picnic by the river." }],
+      dataClassification: "workspace",
+    });
+
+    await expect(sent).rejects.toBeInstanceOf(DataRoutingPolicyViolationError);
+    await expect(sent).rejects.toThrow(/Data routing policy blocked openai.*offline/i);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(hits.download).toBe(0);
+    expect(hits.getLlama).toBe(0);
   });
 });

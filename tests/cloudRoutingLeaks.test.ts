@@ -1134,3 +1134,86 @@ describe("cloud routing leaks: the cost audit records off-machine attempts that 
     expect(daemon.getBrain()?.getSafetyServices().costAudit?.summarize().abortedCount).toBe(1);
   });
 });
+
+describe("cloud routing leaks: a follow-through correction keeps the message's consent", () => {
+  const FALSE_CLAIM = "[[happy]] Let me calculate that for you. 18% of 240 is 44.";
+  const CORRECTION_MARK = "you called no tool";
+  const QUESTION = "What is 18 percent of 240?";
+
+  /** OpenAI answers the question with a sum it did not work out, then answers the correction. */
+  function falseClaimThenFixed(onFirstReply?: () => void): CloudResponder {
+    let answered = false;
+    return (req) => {
+      if (/\/messages$/.test(req.path)) {
+        return jsonReply({
+          content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+          usage: { input_tokens: 9, output_tokens: 3 },
+        });
+      }
+      if (!/\/chat\/completions$/.test(req.path) || req.body.includes('"stream":false')) {
+        return null;
+      }
+      if (req.body.includes(CORRECTION_MARK)) return openAiChatReply("[[neutral]] It is 43.2.");
+      if (!answered) {
+        answered = true;
+        onFirstReply?.();
+      }
+      return openAiChatReply(FALSE_CLAIM);
+    };
+  }
+
+  const correctionsTo = (cloud: RecordingCloud, host: string): readonly unknown[] =>
+    cloud.modelRequests().filter((r) => r.host === host && r.body.includes(CORRECTION_MARK));
+
+  it("sends the correction to the consented model without asking again", async () => {
+    const { daemon, cloud } = await startCloudDaemon({ responder: falseClaimThenFixed() });
+
+    await daemon.sendChat({ taskId: "default", text: QUESTION, cloudConsent: true });
+
+    expect(correctionsTo(cloud, "api.openai.com")).toHaveLength(1);
+    const calls = auditEntries(daemon, "model_call").sort((a, b) => a.seq - b.seq);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of calls) {
+      expect(call.provider).toBe("openai");
+      expect(call.seenSummary).toContain(`consent ${OPENAI_TARGET} (this message)`);
+    }
+    expect(auditEntries(daemon, "model_call_blocked")).toEqual([]);
+  });
+
+  it("does not let the message's consent cover a model the task was moved to meanwhile", async () => {
+    let daemonRef: AstraDaemon | null = null;
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: falseClaimThenFixed(() => {
+        // While the reply is being written, the task is bound to Anthropic instead.
+        daemonRef?.getModelRouter()?.bindTask({
+          taskId: "default",
+          provider: "anthropic",
+          modelId: "claude-sonnet-4-5",
+        });
+      }),
+    });
+    daemonRef = daemon;
+    const store = daemon.getConfigStore();
+    await store.update({
+      providers: {
+        ...store.value.providers,
+        anthropic: {
+          enabled: true,
+          baseUrl: "https://api.anthropic.com",
+          model: "claude-sonnet-4-5",
+          apiKey: "sk-ant-test-0123456789",
+        },
+      },
+    });
+    daemon.syncRoutingAndOfflineFromConfig();
+
+    await expect(
+      daemon.sendChat({ taskId: "default", text: QUESTION, cloudConsent: true }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(cloud.modelRequests().filter((r) => r.host === "api.anthropic.com")).toEqual([]);
+    expect(correctionsTo(cloud, "api.openai.com")).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => entry.provider)).toEqual(["anthropic"]);
+  });
+});
