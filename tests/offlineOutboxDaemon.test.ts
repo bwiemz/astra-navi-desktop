@@ -353,5 +353,11 @@ describe("astra offline on: cloud-bound turns run locally and recall falls back 
     // Recall found the note by its words: its text, not in the question, reached the model.
     expect(prompts.at(-1)).toContain(question);
     expect(prompts.at(-1)).toContain("second Sunday of each month");
+
+    // The turn is not queued: back online, a replay sends nothing.
+    expect(await daemon.getOfflineCoordinator()?.listOutbox()).toEqual([]);
+    expect(await runCli(["offline", "off"], io)).toBe(0);
+    expect(await runCli(["offline", "replay"], io)).toBe(0);
+    expect(cloud.requests()).toEqual([]);
   }, 30_000);
 });
