@@ -99,6 +99,102 @@ describe("plugin network broker (host side)", () => {
     }
   });
 
+  // Every spelling of a forbidden address is caught, not only the dotted-quad one: the address
+  // is parsed into its 8 groups and any IPv4 it carries is checked as IPv4.
+  const forbiddenSpellings: ReadonlyArray<readonly [string, string]> = [
+    ["IPv4-mapped, hex", "::ffff:a9fe:a9fe"],
+    ["IPv4-mapped, dotted", "::ffff:169.254.169.254"],
+    ["IPv4-mapped, expanded + dotted", "0:0:0:0:0:ffff:169.254.169.254"],
+    ["IPv4-mapped, expanded + hex", "0:0:0:0:0:ffff:a9fe:a9fe"],
+    ["IPv4-mapped, zero-padded", "0000:0000:0000:0000:0000:ffff:a9fe:a9fe"],
+    ["IPv4-mapped, upper case", "::FFFF:A9FE:A9FE"],
+    ["IPv4-mapped, bracketed", "[::ffff:a9fe:a9fe]"],
+    ["IPv4-compatible, hex", "::a9fe:a9fe"],
+    ["IPv4-compatible, dotted", "::169.254.169.254"],
+    ["IPv4-translated (SIIT)", "::ffff:0:a9fe:a9fe"],
+    ["NAT64 well-known prefix", "64:ff9b::a9fe:a9fe"],
+    ["NAT64, dotted", "64:ff9b::169.254.169.254"],
+    ["link-local with zone id", "fe80::1%eth0"],
+    ["link-local, upper case", "FE80::1"],
+    ["link-local, top of /10", "febf:ffff::1"],
+    ["unspecified, expanded", "0:0:0:0:0:0:0:0"],
+    ["unspecified, IPv4 inside IPv6", "::0.0.0.0"],
+    ["IPv4 'this network'", "0.1.2.3"],
+    ["IPv4 multicast inside IPv6", "::ffff:e000:1"],
+    ["IPv4 reserved 240/4", "240.0.0.1"],
+    ["IPv4 broadcast", "255.255.255.255"],
+    ["IPv6 multicast, upper case", "FF02::1"],
+    ["not an IP address at all", "metadata.google.internal"],
+  ];
+  it.each(forbiddenSpellings)("refuses %s (%s) in any spelling", (_label, address) => {
+    expect(isForbiddenPluginAddress(address)).toBe(true);
+  });
+
+  it.each(forbiddenSpellings)(
+    "never connects a declared name whose resolved address is %s (%s)",
+    async (_label, address) => {
+      const { broker, socketPath } = await startBroker({
+        destinations: [{ host: "svc.example.test", port: 8123 }],
+        resolveHost: async () => [address],
+      });
+      await rawRequest(socketPath, "CONNECT svc.example.test 8123");
+      expect(broker.events.at(-1)).toMatchObject({ allowed: false });
+      expect(broker.events.at(-1)?.reason).toMatch(/link-local, unspecified or multicast/);
+    },
+  );
+
+  it("checks every resolved address and connects to the address it checked (no rebinding)", async () => {
+    const srv = await echoServer("RESOLVED");
+    const { broker, socketPath } = await startBroker({
+      destinations: [{ host: "svc.example.test", port: srv.port }],
+      // A name that answers with a good and a metadata address is refused outright.
+      resolveHost: async (host) =>
+        host === "svc.example.test" ? ["127.0.0.1", "::ffff:a9fe:a9fe"] : [],
+    });
+    await rawRequest(socketPath, `CONNECT svc.example.test ${srv.port}`);
+    expect(broker.events.at(-1)).toMatchObject({ allowed: false });
+    expect(srv.hits()).toBe(0);
+
+    let calls = 0;
+    const second = await startBroker({
+      destinations: [{ host: "svc.example.test", port: srv.port }],
+      // Resolved once per connection; the socket goes to that literal address, so a resolver
+      // that answers differently a moment later cannot redirect it.
+      resolveHost: async () => {
+        calls += 1;
+        return calls === 1 ? ["127.0.0.1"] : ["169.254.169.254"];
+      },
+    });
+    expect(await rawRequest(second.socketPath, `CONNECT svc.example.test ${srv.port}`)).toBe(
+      "RESOLVED",
+    );
+    expect(calls).toBe(1);
+    expect(srv.hits()).toBe(1);
+  });
+
+  it("refuses loopback and LAN in other spellings: the allowlist matches the declared host only", async () => {
+    const srv = await echoServer("LOOPBACK");
+    const { broker, socketPath } = await startBroker({
+      destinations: [{ host: "127.0.0.1", port: srv.port }],
+      allowPublicWeb: true,
+    });
+    for (const spelling of [
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "127.1",
+    ]) {
+      await rawRequest(socketPath, `CONNECT ${spelling} ${srv.port}`);
+      expect(broker.events.at(-1), spelling).toMatchObject({ allowed: false });
+    }
+    // read_web: public 80/443 only, judged on the IPv4 an IPv6 literal carries.
+    for (const spelling of ["::ffff:7f00:1", "::ffff:c0a8:105", "::ffff:10.0.0.1", "::a00:1"]) {
+      await rawRequest(socketPath, `CONNECT ${spelling} 80`);
+      expect(broker.events.at(-1), spelling).toMatchObject({ allowed: false });
+    }
+    expect(srv.hits()).toBe(0);
+  });
+
   it("connects a declared host:port and copies bytes both ways", async () => {
     const srv = await echoServer();
     const { broker, socketPath } = await startBroker({

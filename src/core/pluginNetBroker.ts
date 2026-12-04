@@ -1,6 +1,13 @@
 import { lookup } from "node:dns/promises";
 import { rm } from "node:fs/promises";
-import { createConnection, createServer, isIP, type Server, type Socket } from "node:net";
+import {
+  BlockList,
+  createConnection,
+  createServer,
+  isIP,
+  type Server,
+  type Socket,
+} from "node:net";
 import { isPublicIp } from "./riskRules.ts";
 
 /**
@@ -119,30 +126,97 @@ export function isDeclaredPluginDestination(
   return destinations.some((d) => d.port === port && sameHost(d.host, clean));
 }
 
-function ipv4Octets(address: string): number[] | null {
-  if (isIP(address) !== 4) return null;
-  return address.split(".").map((o) => Number(o));
+/**
+ * Addresses a plugin may never reach, declared or not. This is defence in depth: the primary
+ * control is that only declared host:port destinations (or, for read_web, public addresses on
+ * 80/443) are connected at all.
+ */
+const FORBIDDEN_ADDRESSES = new BlockList();
+FORBIDDEN_ADDRESSES.addSubnet("0.0.0.0", 8, "ipv4"); // "this network", incl. 0.0.0.0
+FORBIDDEN_ADDRESSES.addSubnet("169.254.0.0", 16, "ipv4"); // link-local: cloud metadata lives here
+FORBIDDEN_ADDRESSES.addSubnet("224.0.0.0", 3, "ipv4"); // multicast and reserved
+FORBIDDEN_ADDRESSES.addAddress("255.255.255.255", "ipv4"); // broadcast (inside 224/3; explicit)
+FORBIDDEN_ADDRESSES.addAddress("::", "ipv6"); // unspecified
+FORBIDDEN_ADDRESSES.addSubnet("fe80::", 10, "ipv6"); // link-local
+FORBIDDEN_ADDRESSES.addSubnet("ff00::", 8, "ipv6"); // multicast
+FORBIDDEN_ADDRESSES.addSubnet("64:ff9b::", 96, "ipv6"); // NAT64: IPv4 reached through a translator
+
+/**
+ * Expands a valid IPv6 address (zone id already stripped) to its eight 16-bit groups. Parses the
+ * groups rather than matching text, so every spelling of one address expands the same way.
+ */
+export function expandIpv6Groups(address: string): number[] | null {
+  if (isIP(address) !== 6) return null;
+  let text = address.toLowerCase();
+  const lastColon = text.lastIndexOf(":");
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (isIP(tail) !== 4) return null;
+    const o = tail.split(".").map((part) => Number(part));
+    const hi = ((o[0] ?? 0) << 8) | (o[1] ?? 0);
+    const lo = ((o[2] ?? 0) << 8) | (o[3] ?? 0);
+    text = `${text.slice(0, lastColon + 1)}${hi.toString(16)}:${lo.toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+  const groups: number[] = [];
+  for (const part of [...head, ...Array<string>(missing).fill("0"), ...rest]) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(Number.parseInt(part, 16));
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+/**
+ * The IPv4 address carried in an IPv6 address that the kernel will deliver to IPv4: mapped
+ * (::ffff:0:0/96), translated (::ffff:0:0:0/96) and the old compatible form (::/96, apart from
+ * :: and ::1). NAT64 is refused outright by the block list.
+ */
+function embeddedIpv4(groups: readonly number[]): string | null {
+  const [g0, g1, g2, g3, g4, g5, g6 = 0, g7 = 0] = groups;
+  const zeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  if (!zeroPrefix) return null;
+  const mapped = g4 === 0 && g5 === 0xffff;
+  const translated = g4 === 0xffff && g5 === 0;
+  const compatible = g4 === 0 && g5 === 0 && !(g6 === 0 && g7 <= 1);
+  if (!mapped && !translated && !compatible) return null;
+  return [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff].join(".");
+}
+
+/** One canonical spelling per address, plus the IPv4 it reaches if it carries one. */
+function canonicalAddress(address: string): { v4?: string; v6?: string } | null {
+  const clean = normalizeNetHost(address);
+  const kind = isIP(clean);
+  if (kind === 4) return { v4: clean };
+  if (kind !== 6) return null;
+  const groups = expandIpv6Groups(clean);
+  if (!groups) return null;
+  const v4 = embeddedIpv4(groups);
+  return { v6: groups.map((g) => g.toString(16)).join(":"), ...(v4 ? { v4 } : {}) };
 }
 
 /**
  * Addresses a plugin may never reach, declared or not: unspecified, link-local (where cloud
- * metadata lives), multicast and broadcast, including IPv4 written inside IPv6.
+ * metadata lives), multicast, broadcast and NAT64, in any spelling (IPv4 inside IPv6, expanded
+ * or compressed, upper case, with a zone id). Anything that is not an IP address is refused.
  */
 export function isForbiddenPluginAddress(address: string): boolean {
-  const clean = normalizeNetHost(address);
-  const kind = isIP(clean);
-  if (kind === 0) return true;
-  if (kind === 4) {
-    const o = ipv4Octets(clean);
-    if (!o) return true;
-    const [a = 0, b = 0] = o;
-    return a === 0 || (a === 169 && b === 254) || a >= 224;
-  }
-  const mapped = /^(?:::ffff:|::)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(clean);
-  if (mapped?.[1]) return isForbiddenPluginAddress(mapped[1]);
-  if (clean === "::" || /^0*(?::0*){7}$/.test(clean)) return true;
-  const first = Number.parseInt(clean.split(":")[0] || "0", 16);
-  return (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+  const canon = canonicalAddress(address);
+  if (!canon) return true;
+  if (canon.v6 !== undefined && FORBIDDEN_ADDRESSES.check(canon.v6, "ipv6")) return true;
+  return canon.v4 !== undefined && FORBIDDEN_ADDRESSES.check(canon.v4, "ipv4");
+}
+
+/** read_web may reach an address only if it is public, judged on the IPv4 it carries if any. */
+function isPublicWebAddress(address: string): boolean {
+  const canon = canonicalAddress(address);
+  if (!canon) return false;
+  if (canon.v4 !== undefined) return isPublicIp(canon.v4);
+  return canon.v6 !== undefined && isPublicIp(canon.v6);
 }
 
 async function defaultResolveHost(host: string): Promise<string[]> {
@@ -288,7 +362,7 @@ export class PluginNetBroker {
         reason: `${host} resolves to a link-local, unspecified or multicast address.`,
       };
     }
-    if (web && !addresses.every((a) => isPublicIp(normalizeNetHost(a)))) {
+    if (web && !addresses.every((a) => isPublicWebAddress(a))) {
       return { ok: false, reason: `${host} is not a public internet address.` };
     }
     const first = addresses[0];
