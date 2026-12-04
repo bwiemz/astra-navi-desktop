@@ -895,6 +895,10 @@ const settings = createSettingsController({
   },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
+  allowRecallModel: async () => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    await daemon.allowRecallModelDownload();
+  },
   sendToWindow,
   rebuildTrayMenu: () => rebuildTrayMenu(),
 });

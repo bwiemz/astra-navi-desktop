@@ -143,6 +143,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
+  allowRecallModel: () =>
+    ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

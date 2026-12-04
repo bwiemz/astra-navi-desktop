@@ -46,7 +46,9 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
         ? "Semantic routing: ready (natural-language MCP requests match by description)."
         : st === "downloading"
           ? "Semantic routing: downloading… (exact tool/server names and Always offer work immediately)."
-          : "Semantic routing: unavailable (name the server/tool directly or enable Always offer for everyday servers).";
+          : st === "not-downloaded"
+            ? "Semantic routing: off, the recall model is not downloaded (allow it under Her memory; until then name the server/tool directly or enable Always offer)."
+            : "Semantic routing: unavailable (name the server/tool directly or enable Always offer for everyday servers).";
   }
   const list = element("mcp-servers");
   const button = (label: string, act: () => void, kind: "default" | "quiet" | "danger" = "default"): HTMLButtonElement => {

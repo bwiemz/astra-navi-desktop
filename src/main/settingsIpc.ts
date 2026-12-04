@@ -160,6 +160,8 @@ export interface SettingsIpcDeps {
   initiative(): Initiative | null;
   reach(): Reach | null;
   recall?(): Recall | null;
+  /** The user's yes to fetching the recall model; starts the download. */
+  allowRecallModel?(): Promise<void>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
@@ -605,6 +607,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       machines: config.value.fleet.machines.map((machine) => ({ ...machine })),
       mcpServers: buildMcpServerViews(config.value.mcp.servers, deps.mcpHub?.() ?? null),
       semanticRoutingStatus: deps.recall?.()?.embedder?.status?.() ?? "unavailable",
+      recallModelDownloadAllowed: config.value.helperModels.recall,
       wakeAliasWarnings: wakeAliasWarnings(
         config.value.voice.otherNames,
         config.value.character.displayName,
@@ -1596,6 +1599,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return settingsView();
       },
     );
+    ipcMain.handle("settings:allow-recall-model", async (event): Promise<SettingsView> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      if (!deps.allowRecallModel) throw new Error("The recall model cannot be fetched from here.");
+      await deps.allowRecallModel();
+      return settingsView();
+    });
     ipcMain.handle(
       "settings:disk-space",
       async (event, tier: unknown): Promise<DiskSpaceCheckView> => {

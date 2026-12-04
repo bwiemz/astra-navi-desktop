@@ -255,6 +255,19 @@ export const ConfigSchema = z.object({
       braveMonthlyLimit: z.number().int().min(0).max(1_000_000).default(1000),
     })
     .prefault({}),
+  /**
+   * Helper models fetched from Hugging Face the first time they are needed. Each stays off
+   * until the user says yes, so none is downloaded unasked; one already on disk is used.
+   */
+  helperModels: z
+    .object({
+      /**
+       * The recall model (multilingual-e5-small), which finds her notes by meaning. Without
+       * it she finds them by their words. Allowed in setup, Settings or the CLI.
+       */
+      recall: z.boolean().default(false),
+    })
+    .prefault({}),
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */
   doNotDisturb: z.boolean().default(false),
   /** A short status briefing the first time she is started each day. */

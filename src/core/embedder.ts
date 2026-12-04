@@ -1,9 +1,15 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { env, pipeline } from "@huggingface/transformers";
 import { z } from "zod";
 import { cosineSimilarity } from "./hygiene.ts";
 
-export type EmbedderStatus = "ready" | "downloading" | "unavailable";
+/**
+ * `not-downloaded`: the recall model is not on this computer and the user has not allowed
+ * fetching it, so notes are found by their words only.
+ */
+export type EmbedderStatus = "ready" | "downloading" | "unavailable" | "not-downloaded";
 
 /** Turns text into a list of numbers such that texts with similar meaning get similar lists. */
 export interface Embedder {
@@ -62,6 +68,35 @@ export function buildDistilledEmbedderAdapter(
 }
 
 const MODEL = "Xenova/multilingual-e5-small";
+export const RECALL_MODEL_NAME = "multilingual-e5-small";
+/** Roughly what fetching the recall model costs, for the words that ask to fetch it. */
+export const RECALL_MODEL_SIZE_MB = 130;
+/** The files `pipeline` reads for this model at `dtype: "q8"`, relative to the cache folder. */
+const MODEL_FILES = [
+  "config.json",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  join("onnx", "model_quantized.onnx"),
+] as const;
+
+/** Thrown instead of fetching the recall model when the user has not allowed it. */
+export class RecallModelNotDownloadedError extends Error {
+  constructor() {
+    super(
+      `The recall model (${RECALL_MODEL_NAME}) is not on this computer, and downloading it ` +
+        "has not been allowed. Notes are found by their words until it is.",
+    );
+    this.name = "RecallModelNotDownloadedError";
+  }
+}
+
+export interface LocalEmbedderOptions {
+  /**
+   * Whether the model may be fetched from Hugging Face when it is not on disk: the user's
+   * own yes. Without it (the default) only files already here are read, and nothing is sent.
+   */
+  mayDownload?: () => boolean;
+}
 
 type Extractor = (
   texts: string[],
@@ -75,16 +110,33 @@ type Extractor = (
  */
 export class LocalEmbedder implements Embedder {
   private readonly cacheDir: string;
+  private readonly mayDownload: () => boolean;
   private extractor: Promise<Extractor> | null = null;
   private adapter: DistilledEmbedderAdapter | null = null;
   private loadState: EmbedderStatus = "unavailable";
 
-  constructor(cacheDir: string) {
+  constructor(cacheDir: string, options: LocalEmbedderOptions = {}) {
     this.cacheDir = cacheDir;
+    this.mayDownload = options.mayDownload ?? (() => false);
   }
 
   status(): EmbedderStatus {
+    if (this.loadState === "ready" || this.loadState === "downloading") return this.loadState;
+    if (!this.mayDownload() && !this.isOnDisk()) return "not-downloaded";
     return this.loadState;
+  }
+
+  /** Whether every file the model needs is already in the cache folder on this computer. */
+  isOnDisk(): boolean {
+    return MODEL_FILES.every((file) => existsSync(join(this.cacheDir, MODEL, file)));
+  }
+
+  /**
+   * Loads the model, so the first question is quick. With downloading allowed and the model
+   * not here yet, this is what fetches it.
+   */
+  async prepare(): Promise<void> {
+    await this.load();
   }
 
   /** Loads an optional overnight-distilled `router_adapter.json` into memory. */
@@ -149,11 +201,20 @@ export class LocalEmbedder implements Embedder {
 
   private load(): Promise<Extractor> {
     if (!this.extractor) {
+      const mayDownload = this.mayDownload();
+      // Not here and not allowed: refused before the library is asked, so nothing is fetched.
+      if (!mayDownload && !this.isOnDisk()) {
+        return Promise.reject(new RecallModelNotDownloadedError());
+      }
       env.cacheDir = this.cacheDir;
       this.loadState = "downloading";
       const loading = pipeline("feature-extraction", MODEL, {
         device: "cpu",
         dtype: "q8",
+        cache_dir: this.cacheDir,
+        // Files already here are read without asking anyone; one that is missing is fetched
+        // only once the user has allowed it.
+        local_files_only: !mayDownload,
       }) as unknown as Promise<Extractor>;
       this.extractor = loading;
       loading.then(

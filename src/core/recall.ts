@@ -244,6 +244,11 @@ interface Stored {
   vector: Float32Array;
 }
 
+/** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
+function isRecallModelNotDownloaded(error: unknown): boolean {
+  return error instanceof Error && error.name === "RecallModelNotDownloadedError";
+}
+
 /**
  * 4-Channel Local Hybrid Retrieval + Abstention Gate:
  * 1. `multilingual-e5-small` dense semantic embeddings (`memory_vectors`)
@@ -479,9 +484,20 @@ export class Recall {
       });
       return await Promise.race([work, tooSlow]).finally(() => clearTimeout(timer));
     } catch (error) {
-      console.warn("[recall] matching by meaning is unavailable:", error);
+      // Without the recall model (not allowed to fetch it) this is every question: no warning.
+      if (!isRecallModelNotDownloaded(error)) {
+        console.warn("[recall] matching by meaning is unavailable:", error);
+      }
       return undefined;
     }
+  }
+
+  /**
+   * True while the recall model is not on this computer and fetching it is not allowed.
+   * Notes are then found by their words (lexical, trigram and entity-graph channels).
+   */
+  wordsOnly(): boolean {
+    return this.embedder.status?.() === "not-downloaded";
   }
 
   private collectSeedEntities(
@@ -579,7 +595,10 @@ export class Recall {
     const semanticAvailable = queryVector !== undefined;
     if (semanticAvailable) channelsUsed.push("embeddings");
 
-    if (!semanticAvailable && options.allowLexicalFallback !== true) {
+    // A model that is slow to load is waited out by abstaining (a wrong note is worse than
+    // none); one that is not here at all, and may not be fetched, is not coming: recall then
+    // works by words, as it does offline.
+    if (!semanticAvailable && options.allowLexicalFallback !== true && !this.wordsOnly()) {
       return {
         results: [],
         abstained: true,
@@ -859,7 +878,9 @@ export class Recall {
       }
       return best;
     } catch (error) {
-      console.warn("[recall] could not compare notes by meaning:", error);
+      if (!isRecallModelNotDownloaded(error)) {
+        console.warn("[recall] could not compare notes by meaning:", error);
+      }
       return null;
     }
   }

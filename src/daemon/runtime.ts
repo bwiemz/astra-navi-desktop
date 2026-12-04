@@ -28,7 +28,12 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
-import { LocalEmbedder } from "../core/embedder.ts";
+import {
+  LocalEmbedder,
+  RECALL_MODEL_NAME,
+  RECALL_MODEL_SIZE_MB,
+  type EmbedderStatus,
+} from "../core/embedder.ts";
 import {
   EncryptedStore,
   KeyUnavailableError,
@@ -300,6 +305,18 @@ interface RegisteredSubsystem {
   hooks: SubsystemLifecycleHooks;
   started: boolean;
   lastError?: string;
+}
+
+/** Whether her notes are found by meaning (the recall model) or by their words only. */
+export interface RecallModelStatus {
+  model: string;
+  sizeMb: number;
+  /** The user's yes to fetching it from Hugging Face. */
+  downloadAllowed: boolean;
+  onDisk: boolean;
+  state: EmbedderStatus;
+  matching: "meaning" | "words";
+  detail: string;
 }
 
 export interface DaemonUiBridge {
@@ -2400,7 +2417,12 @@ export class AstraDaemon {
     const thinker = this.engine;
     this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
     await this.routines.load();
-    this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
+    // The recall model is fetched only once the user allows it; until then notes are found
+    // by their words, and a copy already on disk is still used.
+    const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {
+      mayDownload: () => this.config.value.helperModels.recall,
+    });
+    this.recall = new Recall(memory, embedder, store);
     this.memoryDreamer = new MemoryDreamer({
       memory,
       db: store,
@@ -3373,6 +3395,7 @@ export class AstraDaemon {
     reach: Awaited<ReturnType<Reach["status"]>> | null;
     activeTasks: number;
     memoryCount: number;
+    recall: RecallModelStatus | null;
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
@@ -3393,10 +3416,69 @@ export class AstraDaemon {
         (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
         (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
+      recall: this.recall ? this.recallModelStatus() : null,
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
     };
+  }
+
+  /** Whether her notes are found by meaning or by their words only, and why. */
+  recallModelStatus(): RecallModelStatus {
+    const embedder = this.recall?.embedder;
+    const local = embedder instanceof LocalEmbedder ? embedder : null;
+    const state: EmbedderStatus = embedder?.status?.() ?? "unavailable";
+    const downloadAllowed = this.config.value.helperModels.recall;
+    const detail =
+      state === "ready"
+        ? "Notes are found by meaning."
+        : state === "downloading"
+          ? "The recall model is loading (the first time, downloading); notes are found by their words meanwhile."
+          : state === "not-downloaded"
+            ? `The recall model is not on this computer and has not been allowed to download, so notes are found by their words only. Allow it (about ${RECALL_MODEL_SIZE_MB} MB from Hugging Face) with \`astra models recall download\` or in Settings.`
+            : downloadAllowed
+              ? "The recall model is not loaded yet; it loads (or downloads) the next time she looks something up."
+              : "The recall model is on this computer and loads the next time she looks something up.";
+    return {
+      model: RECALL_MODEL_NAME,
+      sizeMb: RECALL_MODEL_SIZE_MB,
+      downloadAllowed,
+      onDisk: local?.isOnDisk() ?? false,
+      state,
+      matching: state === "ready" ? "meaning" : "words",
+      detail,
+    };
+  }
+
+  /**
+   * The user's yes to fetching the recall model: saved, then the model is fetched (or, when
+   * already here, loaded). With `wait` this returns once that finished or failed.
+   */
+  async allowRecallModelDownload(options: { wait?: boolean } = {}): Promise<RecallModelStatus> {
+    await this.config.update({
+      helperModels: { ...this.config.value.helperModels, recall: true },
+    });
+    const recall = this.recall;
+    const embedder = recall?.embedder;
+    const fetching = (async (): Promise<void> => {
+      if (embedder instanceof LocalEmbedder) await embedder.prepare();
+      await recall?.warm();
+    })();
+    if (options.wait) {
+      try {
+        await fetching;
+      } catch (error) {
+        return {
+          ...this.recallModelStatus(),
+          detail: `Downloading the recall model failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    } else {
+      fetching.catch((error: unknown) => {
+        console.warn("[recall] could not fetch the recall model:", error);
+      });
+    }
+    return this.recallModelStatus();
   }
 
   async sendChat(
@@ -3817,6 +3899,10 @@ export class AstraDaemon {
         this.uiBridge.onRouteChanged?.();
         return { removed };
       },
+      "model.recall.status": () => this.recallModelStatus(),
+      // Returns at once: the download (about 130 MB) goes on in the background, and
+      // `model.recall.status` tells when it is done.
+      "model.recall.allow": () => this.allowRecallModelDownload(),
       "routing.getPolicy": () => ({
         rules: this.dataRoutingPolicy?.getRules() ?? [],
       }),

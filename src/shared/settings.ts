@@ -146,7 +146,9 @@ export interface SettingsView {
   /** Configured external MCP servers (header/env values are redacted; only key names are sent). */
   mcpServers: McpServerView[];
   /** Readiness of the local semantic embedder used for natural-language MCP routing. */
-  semanticRoutingStatus?: "ready" | "downloading" | "unavailable";
+  semanticRoutingStatus?: "ready" | "downloading" | "unavailable" | "not-downloaded";
+  /** Whether the user allowed fetching the recall model (multilingual-e5-small). */
+  recallModelDownloadAllowed?: boolean;
   /** Optional non-blocking warnings for wake aliases that are common standalone words (e.g. "天天", "あの"). */
   wakeAliasWarnings?: string[];
   /** Active companion identity, user address, traits, and persona/bundle source. */
@@ -690,6 +692,8 @@ export interface SettingsBridge {
   previewVoice(name: string): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
+  /** The user's yes to fetching the recall model from Hugging Face; starts the download. */
+  allowRecallModel(): Promise<SettingsView>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",

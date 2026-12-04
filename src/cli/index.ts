@@ -25,7 +25,7 @@ import {
   type MigrationSourceKind,
 } from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
-import { AstraDaemon } from "../daemon/runtime.ts";
+import { AstraDaemon, type RecallModelStatus } from "../daemon/runtime.ts";
 import {
   generateServiceUnit,
   installServiceUnit,
@@ -119,6 +119,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
+      "  astra models recall [status | download] [--json]   (download: about 130 MB from Hugging Face)",
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
@@ -448,11 +449,15 @@ export async function runCli(
           brain?: { label?: string } | null;
           activeTasks?: number;
           memoryCount?: number;
+          recall?: RecallModelStatus | null;
           workspaceDir?: string;
         };
         out.write(
           `via=${via} brain="${s.brain?.label ?? "unknown"}" activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
         );
+        if (s.recall) {
+          out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
+        }
       }
       return 0;
     }
@@ -541,6 +546,35 @@ export async function runCli(
             ? `${JSON.stringify(result, null, 2)}\n`
             : `Unbound "${taskId}": ${(result as { removed: boolean }).removed}\n`,
         );
+        return 0;
+      }
+
+      if (sub === "recall") {
+        const action = positional[2] ?? "status";
+        if (action !== "status" && action !== "download") {
+          throw new Error("Usage: astra models recall [status | download] [--json]");
+        }
+        const { via, result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(action === "download" ? "model.recall.allow" : "model.recall.status"),
+          // Run here, the download is waited for: this process ends when the command does.
+          (d) =>
+            Promise.resolve(
+              action === "download"
+                ? d.allowRecallModelDownload({ wait: true })
+                : d.recallModelStatus(),
+            ),
+        );
+        const status = result as RecallModelStatus;
+        if (asJson) {
+          out.write(`${JSON.stringify({ via, ...status }, null, 2)}\n`);
+        } else {
+          out.write(
+            `Recall model ${status.model}: ${status.state}, notes found by ${status.matching}` +
+              ` (download ${status.downloadAllowed ? "allowed" : "not allowed"})\n${status.detail}\n`,
+          );
+        }
         return 0;
       }
 
