@@ -1533,4 +1533,88 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(epOut).not.toContain("GAP5_MCP_EP_TAB");
     expect(epOut).not.toContain("GAP5_MCP_EP_BS");
   });
+
+  it("Tier-5 Mixed-Case Tags: filters tag-only backslash/obfuscated file: URI records under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const dir = await makeTempDir("astra-mcp-mixed-");
+    const home = join(dir, "HomeMixed");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    const mixedVectors = [
+      `file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlash}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlash}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlash}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlash}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    for (const [idx, tag] of benignControls.entries()) {
+      await memory.save({
+        kind: "fact",
+        text: `MIXED_MCP_SAFE_${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+    for (const [idx, tag] of mixedVectors.entries()) {
+      await memory.save({
+        kind: "fact",
+        text: `MIXED_MCP_BLOCK_${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const res = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "MIXED_MCP_" } },
+      }),
+    });
+    const memOut = JSON.stringify(await res.json());
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(memOut).toContain(`MIXED_MCP_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(memOut).not.toContain(`MIXED_MCP_BLOCK_${idx}`);
+    }
+  });
 });

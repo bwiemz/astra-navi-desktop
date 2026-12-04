@@ -10,6 +10,10 @@ import {
   readFileNoFollow,
 } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  normalizeFileUriCandidate,
+  normalizeLeadingEncodedUrlPrefix,
+} from "./privacyDefaults.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
@@ -554,7 +558,10 @@ function isPathOrUrlTag(trimmed: string): boolean {
     trimmed.startsWith("/") ||
     /^[a-zA-Z]:[\\/]/.test(trimmed) ||
     /^https?:\/\//i.test(trimmed) ||
-    /^file:(?:\/\/|\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(trimmed)
+    /^file:(?:\/\/|[\\/]|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(trimmed) ||
+    /^(?:\\\\|\/\/[^/\s])/.test(trimmed) ||
+    normalizeFileUriCandidate(trimmed) !== null ||
+    normalizeLeadingEncodedUrlPrefix(trimmed) !== trimmed
   );
 }
 
@@ -1403,7 +1410,7 @@ export class MemoryStore {
     if (
       this.exclusionPolicy?.isMemoryExcluded({
         sourceExcerpt: input.sourceExcerpt,
-        tags,
+        tags: input.tags,
         text: input.text,
         points: input.points,
         reason: input.reason,

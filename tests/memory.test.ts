@@ -113,6 +113,46 @@ describe("MemoryStore", () => {
     expect(snapshot).toContain("recall");
   });
 
+  it("preserves case for file:/UNC/device path tags while lowercasing normal tags", async () => {
+    const store = new MemoryStore(file);
+    const { memory } = await store.save({
+      kind: "fact",
+      text: "Tag normalization case check.",
+      tags: [
+        "Project",
+        "Work",
+        "API-Key",
+        "file:\\\\\\HomeMixed\\finance\\q4.csv",
+        "f\tile:///HomeMixed/finance/q4.csv",
+        "f\tile:\\\\\\HomeMixed\\finance\\q4.csv",
+        "target:file:///HomeMixed/finance/q4.csv",
+        "target:file:\\\\\\HomeMixed\\finance\\q4.csv",
+        "file%3a///HomeMixed/finance/q4.csv",
+        "file:%5c%5c%5cHomeMixed/finance/q4.csv",
+        "file:///tmp/pub/readme.md",
+        "file:\\\\\\tmp\\pub\\readme.md",
+        "\\\\server\\share\\Public.txt",
+        "\\\\?\\C:\\Users\\Public\\readme.txt",
+      ],
+    });
+    expect(memory.tags).toEqual([
+      "project",
+      "work",
+      "api-key",
+      "file:\\\\\\HomeMixed\\finance\\q4.csv",
+      "f\tile:///HomeMixed/finance/q4.csv",
+      "f\tile:\\\\\\HomeMixed\\finance\\q4.csv",
+      "target:file:///HomeMixed/finance/q4.csv",
+      "target:file:\\\\\\HomeMixed\\finance\\q4.csv",
+      "file%3a///HomeMixed/finance/q4.csv",
+      "file:%5c%5c%5cHomeMixed/finance/q4.csv",
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\Public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ]);
+  });
+
   it("refuses to load a file it does not understand, so it cannot overwrite it", async () => {
     await writeFile(file, JSON.stringify({ version: 99, things: [] }), "utf8");
     const store = new MemoryStore(file);

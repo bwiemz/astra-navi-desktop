@@ -1630,4 +1630,99 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     expect(bodyText).not.toContain("GAP5_API_EP_TAB");
     expect(bodyText).not.toContain("GAP5_API_EP_BS");
   });
+
+  it("Tier-5 Mixed-Case Tags: blocks MemoryStore.save and filters tag-only backslash/obfuscated file: URI records under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const dir = await makeTempDir("astra-local-api-mixed-");
+    const home = join(dir, "HomeMixed");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    const mixedVectors = [
+      `file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlash}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlash}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlash}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlash}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    const policiedMemory = new MemoryStore(join(dir, "policied-memory.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMemory.load();
+    for (const tag of mixedVectors) {
+      await expect(
+        policiedMemory.save({
+          kind: "fact",
+          text: "Saved bookmark",
+          tags: [tag],
+          provenanceClass: "owner_direct",
+        }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    const rawMemory = new MemoryStore(join(dir, "memory.json"), store);
+    await rawMemory.load();
+    for (const [idx, tag] of benignControls.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_API_SAFE_${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+    for (const [idx, tag] of mixedVectors.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_API_BLOCK_${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      memory: rawMemory,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const searchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ query: "MIXED_API_", limit: 50 }),
+    });
+    expect(searchRes.status).toBe(200);
+    const bodyText = await searchRes.text();
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(bodyText).toContain(`MIXED_API_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(bodyText).not.toContain(`MIXED_API_BLOCK_${idx}`);
+    }
+  });
 });

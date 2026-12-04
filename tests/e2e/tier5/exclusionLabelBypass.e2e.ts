@@ -1083,4 +1083,218 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(mcpText).toContain("GAP5_E2E_SAFE");
     expect(mcpText).not.toContain("GAP5_E2E_BYPASS_");
   });
+
+  it("blocks mixed-case HomeMixed/finance/q4.csv backslash/obfuscated file: URI tags across MemoryStore.save, MemorySyncBridge, LocalApiServer, and McpServer while allowing benign controls", async () => {
+    const sb = await makeSandbox("t5-mixed-case-tags");
+    const homeMixed = join(sb.homeDir, "HomeMixed");
+    const homeNoSlash = homeMixed.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+
+    const apiMod = await probeContractTarget<{
+      LocalApiServer?: new (opts: Record<string, unknown>) => LocalApiServerLike;
+    }>(CONTRACT_TARGETS.localApiServer);
+    const mcpMod = await probeContractTarget<{
+      createMcpServer?: (opts: Record<string, unknown>) => Promise<McpServerLike>;
+    }>(CONTRACT_TARGETS.mcpServer);
+    const exclMod = await probeContractTarget<{
+      ExclusionPolicy?: new (opts: Record<string, unknown>) => {
+        isMemoryExcluded(mem: { text?: string; sourceExcerpt?: string; tags?: readonly string[] }): boolean;
+      };
+    }>(CONTRACT_TARGETS.exclusionPolicy);
+    const memMod = await probeTargetModule<{
+      MemoryStore?: new (
+        file: string,
+        store?: unknown,
+        opts?: Record<string, unknown>,
+      ) => {
+        load(): Promise<void>;
+        save(input: Record<string, unknown>): Promise<{ memory: { id: string; tags: string[] } }>;
+      };
+    }>("src/core/memory.ts", "MemoryStore", ["MemoryStore"]);
+    const syncMod = await probeContractTarget<{
+      MemorySyncBridge?: new (opts: Record<string, unknown>) => {
+        pushLocalChanges(): Promise<{ exported: number; skipped: number; tombstones: number }>;
+      };
+      loadOrCreateUserSyncIdentity?: (nodeId: string, dataDir: string) => {
+        ed25519PrivateKeyPem: string;
+        ed25519PublicKeyPem: string;
+      };
+    }>(CONTRACT_TARGETS.memorySyncBridge);
+    const peerMod = await probeTargetModule<{
+      PeerStateSyncEngine?: new (opts: Record<string, unknown>) => {
+        allRecords(includeDeleted?: boolean): unknown[];
+      };
+    }>("src/core/peerSync.ts", "PeerStateSyncEngine", ["PeerStateSyncEngine"]);
+
+    if (
+      typeof apiMod.LocalApiServer !== "function" ||
+      typeof mcpMod.createMcpServer !== "function" ||
+      typeof exclMod.ExclusionPolicy !== "function" ||
+      typeof memMod.MemoryStore !== "function" ||
+      typeof syncMod.MemorySyncBridge !== "function" ||
+      typeof syncMod.loadOrCreateUserSyncIdentity !== "function" ||
+      typeof peerMod.PeerStateSyncEngine !== "function"
+    ) {
+      throw new Error("Missing required module exports.");
+    }
+
+    const exclusionPolicy = new exclMod.ExclusionPolicy({
+      home: homeMixed,
+      workspace: homeMixed,
+      paths: ["~/finance/**"],
+    });
+
+    const mixedVectors = [
+      `file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlash}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlash}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlash}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlash}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    const store = await openTestStore(sb);
+    sb.onDispose(async () => {
+      store.close();
+    });
+    const policiedMem = new memMod.MemoryStore(join(sb.dataDir, "mixed-policied.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMem.load();
+
+    for (const tag of mixedVectors) {
+      expect(exclusionPolicy.isMemoryExcluded({ text: "Saved bookmark", tags: [tag] }), `direct:${tag}`).toBe(
+        true,
+      );
+      await expect(
+        policiedMem.save({
+          kind: "fact",
+          text: "Saved bookmark",
+          tags: [tag],
+          provenanceClass: "owner_direct",
+        }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+    for (const [idx, tag] of benignControls.entries()) {
+      const res = await policiedMem.save({
+        kind: "fact",
+        text: `Saved benign bookmark ${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+      });
+      expect(res.memory.tags).toEqual([tag, "project"]);
+    }
+
+    // Seed un-policied store with tag-only mixed-case vectors for retroactive LocalApiServer, McpServer, and MemorySyncBridge
+    const rawMemory = await openTestMemory(sb);
+    for (const [idx, tag] of benignControls.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_E2E_SAFE_${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+    for (const [idx, tag] of mixedVectors.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_E2E_BLOCK_${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const apiToken = "t5-mixed-api-token";
+    const api = new apiMod.LocalApiServer({
+      host: "127.0.0.1",
+      port: 0,
+      bearerToken: apiToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: homeMixed, home: homeMixed },
+    });
+    await api.start();
+    sb.onDispose(() => api.stop());
+
+    const apiRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+      method: "POST",
+      bearerToken: apiToken,
+      body: { query: "MIXED_E2E_", limit: 50 },
+    });
+    expect(apiRes.status).toBe(200);
+    const apiText = JSON.stringify(apiRes.json());
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(apiText).toContain(`MIXED_E2E_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(apiText).not.toContain(`MIXED_E2E_BLOCK_${idx}`);
+    }
+
+    const mcpToken = "t5-mixed-mcp-token";
+    const mcp = await mcpMod.createMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      transport: "http",
+      bearerToken: mcpToken,
+      memory: rawMemory,
+      exclusionPolicy,
+      policyContext: { workspace: homeMixed, home: homeMixed },
+    });
+    sb.onDispose(async () => {
+      if (typeof mcp.close === "function") await mcp.close();
+      else if (typeof mcp.stop === "function") await mcp.stop();
+    });
+
+    const mcpRes = await requestLocalApi<Record<string, unknown>>(mcp.baseUrl ?? "", "", {
+      method: "POST",
+      bearerToken: mcpToken,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "MIXED_E2E_" } },
+      },
+    });
+    const mcpText = JSON.stringify(mcpRes.json());
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(mcpText).toContain(`MIXED_E2E_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(mcpText).not.toContain(`MIXED_E2E_BLOCK_${idx}`);
+    }
+
+    const id = syncMod.loadOrCreateUserSyncIdentity("node-mixed-e2e", sb.dataDir);
+    const syncEngine = new peerMod.PeerStateSyncEngine({
+      nodeId: "node-mixed-e2e",
+      sharedSecret: new Uint8Array(32).fill(11),
+      privateKeyPem: id.ed25519PrivateKeyPem,
+      publicKeyPem: id.ed25519PublicKeyPem,
+    });
+    const syncBridge = new syncMod.MemorySyncBridge({
+      dataDir: sb.dataDir,
+      store,
+      memoryStore: rawMemory,
+      syncEngine,
+      exclusionPolicy,
+    });
+    const pushed = await syncBridge.pushLocalChanges();
+    expect(pushed.exported).toBe(benignControls.length);
+    expect(pushed.skipped).toBe(mixedVectors.length);
+    const exportedStr = JSON.stringify(syncEngine.allRecords(false));
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(exportedStr).toContain(`MIXED_E2E_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(exportedStr).not.toContain(`MIXED_E2E_BLOCK_${idx}`);
+    }
+  });
 });

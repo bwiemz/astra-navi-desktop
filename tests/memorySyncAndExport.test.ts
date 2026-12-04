@@ -1602,4 +1602,138 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     storeA.close();
     storeB.close();
   });
+
+  it("Tier-5 Mixed-Case Tags: MemoryStore.save and MemorySyncBridge block backslash/obfuscated file: URI tags under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const rootA = await makeTempDir("astra-sync-mixed-a-");
+    const rootB = await makeTempDir("astra-sync-mixed-b-");
+    const homeA = join(rootA, "HomeMixed");
+    const homeB = join(rootB, "HomeMixed");
+    await mkdir(join(homeA, "finance"), { recursive: true });
+    await mkdir(join(homeB, "finance"), { recursive: true });
+
+    const homeNoSlashA = homeA.replace(/^\/+/, "");
+    const homeBsA = homeNoSlashA.replace(/\//g, "\\");
+    const homeNoSlashB = homeB.replace(/^\/+/, "");
+    const homeBsB = homeNoSlashB.replace(/\//g, "\\");
+
+    const exclA = new ExclusionPolicy({ home: homeA, workspace: homeA, paths: ["~/finance/**"] });
+    const exclB = new ExclusionPolicy({ home: homeB, workspace: homeB, paths: ["~/finance/**"] });
+
+    const storeA = new HerStore(join(rootA, "her.db"));
+    const storeB = new HerStore(join(rootB, "her.db"));
+    const memA = new MemoryStore(join(rootA, "memory.json"), storeA, { exclusionPolicy: exclA });
+    const memB = new MemoryStore(join(rootB, "memory.json"), storeB, { exclusionPolicy: exclB });
+    await memA.load();
+    await memB.load();
+
+    const mixedVectorsA = [
+      `file:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlashA}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlashA}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlashA}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlashA}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    for (const tag of mixedVectorsA) {
+      await expect(
+        memA.save({ kind: "fact", text: "Saved bookmark", tags: [tag], provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+    for (const [idx, tag] of benignControls.entries()) {
+      const saved = await memA.save({
+        kind: "fact",
+        text: `Saved benign bookmark ${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+      });
+      expect(saved.memory.tags).toEqual([tag, "project"]);
+    }
+
+    // Seed raw un-policied store on A with tag-only mixedVectorsA to verify retroactive MemorySyncBridge push filtering
+    const rawMemA = new MemoryStore(join(rootA, "memory.json"), storeA);
+    await rawMemA.load();
+    for (const [idx, tag] of mixedVectorsA.entries()) {
+      await rawMemA.save({
+        kind: "fact",
+        text: `Saved bookmark seeded ${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+      });
+    }
+    await memA.load();
+
+    const kpA = generatePeerKeypair("node-mixed-a");
+    const kpB = generatePeerKeypair("node-mixed-b");
+    const shared = new Uint8Array(32).fill(0x57);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-mixed-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-mixed-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-mixed-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-mixed-a": kpA.publicKeyPem },
+    });
+    const bridgeA = new MemorySyncBridge({
+      dataDir: rootA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: exclA,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: rootB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: exclB,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(benignControls.length);
+    expect(pushed.skipped).toBe(mixedVectorsA.length);
+
+    const mixedVectorsB = [
+      `file:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlashB}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlashB}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlashB}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlashB}/finance/q4.csv`,
+    ];
+    const now = Date.now();
+    for (const [idx, tag] of mixedVectorsB.entries()) {
+      engineA.put(
+        `remote-mixed-block-${idx}`,
+        "memory",
+        { id: `remote-mixed-block-${idx}`, kind: "fact", text: "Saved bookmark", tags: [tag] },
+        now + idx + 1,
+      );
+    }
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(benignControls.length);
+    expect(applied.rejected).toBe(mixedVectorsB.length);
+    for (let idx = 0; idx < mixedVectorsB.length; idx += 1) {
+      expect(memB.get(`remote-mixed-block-${idx}`)).toBeUndefined();
+    }
+
+    storeA.close();
+    storeB.close();
+  });
 });
