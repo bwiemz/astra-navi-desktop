@@ -13,7 +13,7 @@ import {
 } from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
-import { MAX_MCP_SERVERS, McpServerConfigSchema } from "./mcpClient.ts";
+import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
 const CalendarSchema = z.object({
@@ -699,6 +699,38 @@ export function holdLegacyAppliedPersona(
   };
 }
 
+/**
+ * MCP server entries as the hub takes them (`McpServerConfigSchema`, at most
+ * `MAX_MCP_SERVERS`, ids unique), or why they will not do.
+ */
+function checkMcpServers(
+  given: unknown,
+): { ok: true; servers: McpServerConfig[] } | { ok: false; why: string } {
+  if (!Array.isArray(given)) return { ok: false, why: "MCP servers must be a list." };
+  if (given.length > MAX_MCP_SERVERS) {
+    return { ok: false, why: `At most ${MAX_MCP_SERVERS} MCP servers may be configured.` };
+  }
+  const servers: McpServerConfig[] = [];
+  const ids = new Set<string>();
+  for (const [index, entry] of given.entries()) {
+    const parsed = McpServerConfigSchema.safeParse(entry);
+    if (!parsed.success) {
+      const given = (entry as { id?: unknown } | null)?.id;
+      const id = typeof given === "string" ? `"${given}"` : `#${index + 1}`;
+      return {
+        ok: false,
+        why: `MCP server ${id} is not valid: ${parsed.error.issues[0]?.message ?? "unknown problem"}`,
+      };
+    }
+    if (ids.has(parsed.data.id)) {
+      return { ok: false, why: `Two MCP servers share the id "${parsed.data.id}".` };
+    }
+    ids.add(parsed.data.id);
+    servers.push(parsed.data);
+  }
+  return { ok: true, servers };
+}
+
 export class ConfigStore {
   private readonly file: string;
   private current: Config = newConfig();
@@ -826,6 +858,13 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Promise<void> {
+    if (patch.mcp !== undefined) {
+      // The hub drops an entry it cannot use (on load too): one that would be dropped is
+      // refused here instead, so Settings or the CLI can say so rather than lose it silently.
+      const checked = checkMcpServers(patch.mcp.servers as unknown);
+      if (!checked.ok) return Promise.reject(new Error(checked.why));
+      patch = { ...patch, mcp: { ...patch.mcp, servers: checked.servers } };
+    }
     const vault = this.vault;
     const next = { ...this.current, ...patch };
     // A token changed while the vault is unreadable could be kept nowhere: it is not
