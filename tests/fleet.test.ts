@@ -45,6 +45,7 @@ import {
   type Verdict,
 } from "../src/core/permissions.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
+import { findSshTools, requireSshd, shouldRunRealSsh, sshdRequired } from "./helpers/sshd.ts";
 
 const proxmox: Machine = {
   id: "aaaaaaaaaaaaaaaa",
@@ -706,8 +707,58 @@ describe("letting her key in and taking it out again, as the far side runs it", 
 
 // ---------------------------------------------------------------- against a real SSH server
 
-const SSHD = "/usr/bin/sshd";
-const haveSshd = existsSync(SSHD) && existsSync("/usr/bin/ssh-keygen");
+describe("finding an SSH server to test against", () => {
+  // The client tools, where every distribution puts them.
+  const clients = ["/usr/bin/ssh", "/usr/bin/ssh-keygen", "/usr/bin/ssh-keyscan"];
+  const ubuntu = new Set([...clients, "/usr/sbin/sshd"]);
+  const arch = new Set([...clients, "/usr/bin/sshd"]);
+
+  it("finds sshd where Ubuntu installs it, even when /usr/sbin is not on PATH", () => {
+    const found = findSshTools({ exists: (path) => ubuntu.has(path), pathEnv: "/usr/bin:/bin" });
+    expect(found).toMatchObject({ usable: true, sshd: "/usr/sbin/sshd" });
+    // The check these tests used before looked only at /usr/bin/sshd, and so skipped the
+    // whole real-SSH suite on Ubuntu, which is what CI runs on.
+    expect(ubuntu.has("/usr/bin/sshd")).toBe(false);
+  });
+
+  it("finds sshd where Arch installs it, and prefers the one on PATH", () => {
+    expect(findSshTools({ exists: (path) => arch.has(path), pathEnv: "/usr/bin" }).sshd).toBe(
+      "/usr/bin/sshd",
+    );
+    const both = new Set([...ubuntu, "/opt/ssh/sshd"]);
+    expect(
+      findSshTools({ exists: (path) => both.has(path), pathEnv: "/opt/ssh:/usr/bin" }).sshd,
+    ).toBe("/opt/ssh/sshd");
+  });
+
+  it("says what is missing: the server, or a client tool the app runs from PATH", () => {
+    const none = findSshTools({ exists: (path) => clients.includes(path), pathEnv: "/usr/bin" });
+    expect(none).toMatchObject({ usable: false, sshd: null });
+    expect(none.reason).toContain("sshd is not installed");
+    const noScan = findSshTools({
+      exists: (path) => path !== "/usr/bin/ssh-keyscan" && ubuntu.has(path),
+      pathEnv: "/usr/bin",
+    });
+    expect(noScan).toMatchObject({ usable: false, sshd: "/usr/sbin/sshd" });
+    expect(noScan.reason).toContain("ssh-keyscan");
+  });
+
+  it("fails in CI on Linux instead of skipping, and skips elsewhere", () => {
+    expect(sshdRequired({ CI: "true" }, "linux")).toBe(true);
+    expect(sshdRequired({ CI: "1" }, "linux")).toBe(true);
+    expect(sshdRequired({}, "linux")).toBe(false);
+    expect(sshdRequired({ CI: "false" }, "linux")).toBe(false);
+    expect(sshdRequired({ CI: "true" }, "darwin")).toBe(false);
+    const missing = { usable: false, reason: "sshd is not installed", sshd: null };
+    expect(() => requireSshd(missing)).toThrow(/CI must provide one.*openssh-server/);
+    expect(requireSshd({ usable: true, reason: "", sshd: "/usr/sbin/sshd" })).toBe(
+      "/usr/sbin/sshd",
+    );
+  });
+});
+
+const sshTools = findSshTools();
+const runRealSsh = shouldRunRealSsh(sshTools);
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -721,7 +772,7 @@ function freePort(): Promise<number> {
   });
 }
 
-describe.skipIf(!haveSshd)("reaching a real machine over SSH", () => {
+describe.skipIf(!runRealSsh)("reaching a real machine over SSH", () => {
   let base = "";
   let server: ChildProcess | null = null;
   let machine: Machine;
@@ -729,6 +780,8 @@ describe.skipIf(!haveSshd)("reaching a real machine over SSH", () => {
   let keysFile = "";
 
   beforeAll(async () => {
+    // Here, not at the top: in CI a missing server fails these tests instead of skipping them.
+    const sshd = requireSshd(sshTools);
     base = await mkdtemp(join(tmpdir(), "aichan-fleet-"));
     const home = join(base, "home");
     await mkdir(join(home, ".ssh"), { recursive: true, mode: 0o700 });
@@ -762,7 +815,17 @@ describe.skipIf(!haveSshd)("reaching a real machine over SSH", () => {
         "",
       ].join("\n"),
     );
-    server = spawn(SSHD, ["-D", "-e", "-f", join(base, "sshd_config")], { stdio: "ignore" });
+    // Run as this user, not root: the server can sign in only this user, which is the point.
+    server = spawn(sshd, ["-D", "-e", "-f", join(base, "sshd_config")], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const said: { text: string; ended: string | null } = { text: "", ended: null };
+    server.stderr?.on("data", (chunk: Buffer) => {
+      said.text = `${said.text}${chunk.toString("utf8")}`.slice(-4000);
+    });
+    server.on("exit", (code, signal) => {
+      said.ended = `exited (${signal ?? `code ${String(code)}`})`;
+    });
     machine = {
       id: Fleet.newId(),
       name: "testbox",
@@ -772,14 +835,21 @@ describe.skipIf(!haveSshd)("reaching a real machine over SSH", () => {
       lookWithoutAsking: true,
     };
     fleet = new Fleet({ dir: join(base, "fleet"), machines: () => [machine] });
-    // Wait for it to answer.
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const up = await fleet.hostKeys(machine).then(
+    // Wait for it to answer; a server that never does fails here with its own words.
+    let up = false;
+    for (let attempt = 0; attempt < 100 && !up && said.ended === null; attempt++) {
+      up = await fleet.hostKeys(machine).then(
         () => true,
         () => false,
       );
-      if (up) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!up) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!up) {
+      throw new Error(
+        `The test SSH server (${sshd}) did not answer${said.ended ? `; it ${said.ended}` : ""}: ${
+          said.text.trim() || "(it printed nothing)"
+        }`,
+      );
     }
   }, 30_000);
 
@@ -1028,6 +1098,76 @@ describe.skipIf(!haveSshd)("reaching a real machine over SSH", () => {
     expect(await tool.handler({ action: "run", machine: "router", command: "uptime" })).toContain(
       "No machine is called",
     );
+  });
+
+  it("asks with a line diff before a write through the tool, keeps a copy first, and writes nothing on a no", async () => {
+    // The retention test above leaves copies stamped 2031; a copy made now would be the oldest
+    // and let go at once, so they are cleared first.
+    await rm(join(base, "home", ".ai-chan-backups"), { recursive: true, force: true });
+    const file = join(base, "files", "through-the-tool.conf");
+    await writeFile(file, "port 80\nmode safe\n");
+    const questions: RequestSummary[] = [];
+    // A fresh host per answer: a no stands for the rest of a reply, so it is not asked again.
+    const toolAnswering = (answer: boolean): { handler(input: unknown): Promise<string> } => {
+      const host: ToolHost = {
+        // As the brain builds it: what a write would replace is looked at over the same SSH.
+        policy: () => ({
+          workspace: join(base, "ws"),
+          home: base,
+          findMachine: (name) => fleet.find(name),
+          remoteLook: {
+            text: (where, path) => fleet.readFile(where, path).catch(() => null),
+            backups: (where) => fleet.backups(where),
+            backupText: (where, id) => fleet.backupText(where, id),
+          },
+        }),
+        memory: undefined as never,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        ask: (request) => {
+          questions.push(request);
+          return Promise.resolve(answer);
+        },
+        step: () => 0,
+      };
+      return createFleetTools(host, fleet)[TOOLS.remote] as unknown as {
+        handler(input: unknown): Promise<string>;
+      };
+    };
+    const input = {
+      action: "write_file",
+      machine: "testbox",
+      path: file,
+      content: "port 443\nmode safe\n",
+    };
+    const copiesBefore = (await fleet.backups(machine)).map((copy) => copy.id);
+
+    const declined = await toolAnswering(false).handler({ ...input });
+    expect(declined).not.toContain("Wrote");
+    expect(await readFile(file, "utf8")).toBe("port 80\nmode safe\n");
+    expect((await fleet.backups(machine)).map((copy) => copy.id)).toEqual(copiesBefore);
+    // What the user was asked: the line diff of the change on that machine, read there first,
+    // and the action preview naming the remote file as the target.
+    const question = questions[0];
+    expect(question?.title).toBe("Let her write this on testbox?");
+    expect(question?.detail).toContain("-port 80\n+port 443");
+    expect(question?.detail).toContain("kept as a copy first");
+    expect(question?.actionPreview).toMatchObject({
+      actionType: "remote_action",
+      irreversible: true,
+      targets: [file],
+    });
+
+    const done = await toolAnswering(true).handler({ ...input });
+    expect(questions).toHaveLength(2);
+    const kept = /kept there as copy (\S+);/.exec(done)?.[1] ?? "";
+    expect(kept).toMatch(BACKUP_ID);
+    expect(await readFile(file, "utf8")).toBe("port 443\nmode safe\n");
+    expect(await fleet.backupText(machine, kept)).toBe("port 80\nmode safe\n");
   });
 
   it("refuses to talk to a different machine answering at the same address", async () => {
