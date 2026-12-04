@@ -130,6 +130,7 @@ async function startCloudDaemon(
     nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
     sideQuestion: (instructions: string, text: string) => Promise<string | null>;
     isDownloaded: () => Promise<boolean>;
+    hasLocalModelSync: () => boolean;
   };
   engine.nativeLocalSession = (systemPrompt: string) =>
     Promise.resolve(new FakeLocalSession(localPrompts, systemPrompt));
@@ -143,7 +144,9 @@ async function startCloudDaemon(
       }),
     );
   };
+  // The stand-in is the local model, so it is "here": the router may keep a turn on it.
   engine.isDownloaded = () => Promise.resolve(true);
+  engine.hasLocalModelSync = () => true;
 
   const ctx: DaemonRpcContext = { emitEvent: () => undefined, principal: "test" };
   const rpc = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {

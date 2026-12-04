@@ -588,13 +588,22 @@ export class ModelRouter {
     };
   }
 
+  /**
+   * The local adapter work is moved to when it may not go where it is bound. Only one that
+   * can answer as it is: a local model not yet on disk is never fetched for work the user
+   * did not route to it, so with none ready the work is refused instead.
+   */
   private pickLocalFallbackAdapter(): ProviderAdapter | undefined {
+    const ready = (adapter: ProviderAdapter | undefined): adapter is ProviderAdapter =>
+      adapter !== undefined && adapter.readyWithoutDownload?.() !== false;
     const localLlama = this.providers.get("local-llama");
-    if (localLlama) return localLlama;
+    // Her own model is where such work goes. Not here yet, the work is refused: it is not
+    // handed instead to whatever may be listening on a default local port (MLX's, say).
+    if (localLlama) return ready(localLlama) ? localLlama : undefined;
     const mlx = this.providers.get("mlx");
-    if (mlx) return mlx;
+    if (ready(mlx)) return mlx;
     for (const adapter of this.providers.values()) {
-      if (isLocalOnlyLocality(adapter.locality)) return adapter;
+      if (isLocalOnlyLocality(adapter.locality) && ready(adapter)) return adapter;
     }
     return undefined;
   }
@@ -710,7 +719,7 @@ export class ModelRouter {
         if (!decision.allowed) {
           throw new DataRoutingPolicyViolationError(decision, preferred.locality, preferred.id);
         }
-        throw new Error("Offline reduced mode active and no local provider adapter is registered.");
+        throw new Error("Offline reduced mode active and no local model is ready on this machine.");
       }
 
       const fallbackDecision = this.dataRoutingPolicy.evaluate({

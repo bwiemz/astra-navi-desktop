@@ -2655,6 +2655,7 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
       const engine = daemon.getEngine();
       if (!engine) throw new Error("Expected daemon engine.");
       vi.spyOn(engine, "isDownloaded").mockResolvedValue(true);
+      vi.spyOn(engine, "hasLocalModelSync").mockReturnValue(true);
       vi.spyOn(engine, "sideQuestion").mockResolvedValue("local-rpc-fallback");
 
       daemon.getMemoryStore()?.getExclusionPolicy()?.addRule({

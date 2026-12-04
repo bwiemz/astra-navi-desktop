@@ -356,6 +356,12 @@ export class HybridPipeline {
     localSortedCount: number,
     excludedPaths: string[],
   ): Promise<HybridPipelineResult> {
+    // A run kept here is answered by a model already here, never by one fetched for it.
+    if (this.localAdapter.readyWithoutDownload?.() === false) {
+      throw new Error(
+        "Local model unavailable: none is on this machine yet, and this run does not download one.",
+      );
+    }
     if (this.localAdapter.isAvailable) {
       const avail = await this.localAdapter.isAvailable();
       if (!avail.ok) {
@@ -918,7 +924,8 @@ export class HybridPipeline {
 
     // Summarize locally if localAdapter is available and brief is large; keep scrubbed brief compact.
     let scrubbedBrief = scrubbedLines.join("\n");
-    if (scrubbedBrief.length > 3500) {
+    // Only with a local model already here: shortening the brief is no reason to fetch one.
+    if (scrubbedBrief.length > 3500 && this.localAdapter.readyWithoutDownload?.() !== false) {
       const summary = await this.localAdapter
         .complete({
           taskId: `${req.taskId}:local-prep`,

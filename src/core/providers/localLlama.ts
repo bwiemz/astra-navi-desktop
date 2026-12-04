@@ -9,29 +9,39 @@ import {
 } from "./types.ts";
 
 export interface LocalLlamaBridge {
-  createNativeSession(systemPrompt: string): Promise<ChatSessionLike>;
+  /** `taskId` is the task the session is for: the model is only fetched for work bound to it. */
+  createNativeSession(
+    systemPrompt: string,
+    options?: { taskId?: string },
+  ): Promise<ChatSessionLike>;
   sideQuestion(instructions: string, text: string, signal?: AbortSignal): Promise<string | null>;
   isAvailable(): Promise<{ ok: boolean; reason?: string }>;
+  /** Whether the model is in memory or on disk now, so using it starts no download. */
+  hasModelReady?(): boolean;
   getModelLabel(): string;
   getContextWindow(): number;
 }
 
 class DeferredLocalLlamaSession implements ChatSessionLike {
   private readonly bridge: LocalLlamaBridge;
+  private readonly taskId: string;
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
   private inner: ChatSessionLike | null = null;
   private disposed = false;
 
-  constructor(bridge: LocalLlamaBridge, systemPrompt: string) {
+  constructor(bridge: LocalLlamaBridge, systemPrompt: string, taskId: string) {
     this.bridge = bridge;
     this.systemPrompt = systemPrompt;
+    this.taskId = taskId;
   }
 
   private async ensureInner(): Promise<ChatSessionLike> {
     if (this.disposed) throw new Error("LocalLlama session has been disposed.");
     if (!this.inner) {
-      this.inner = await this.bridge.createNativeSession(this.systemPrompt);
+      this.inner = await this.bridge.createNativeSession(this.systemPrompt, {
+        taskId: this.taskId,
+      });
       if (this.history.length > 0) {
         const sys = this.inner.getChatHistory().filter((i) => i.type === "system");
         this.inner.setChatHistory([...sys, ...this.history]);
@@ -106,6 +116,10 @@ export class LocalLlamaAdapter implements ProviderAdapter {
     return this.bridge.isAvailable();
   }
 
+  readyWithoutDownload(): boolean {
+    return this.bridge.hasModelReady?.() ?? true;
+  }
+
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
     const modelId = req.modelId ?? this.defaultModelId;
     const { system, turns } = normalizeMessagesToSimple(req.messages, req.systemPrompt);
@@ -123,7 +137,7 @@ export class LocalLlamaAdapter implements ProviderAdapter {
       }
     }
 
-    const session = await this.bridge.createNativeSession(system);
+    const session = await this.bridge.createNativeSession(system, { taskId: req.taskId });
     const prior = turns.slice(0, -1).map(
       (t): ChatHistoryItem =>
         t.role === "user"
@@ -153,6 +167,6 @@ export class LocalLlamaAdapter implements ProviderAdapter {
     modelId: string;
     systemPrompt: string;
   }): ChatSessionLike {
-    return new DeferredLocalLlamaSession(this.bridge, options.systemPrompt);
+    return new DeferredLocalLlamaSession(this.bridge, options.systemPrompt, options.taskId);
   }
 }

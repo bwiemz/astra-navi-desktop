@@ -53,6 +53,11 @@ export interface ProviderAdapter {
   readonly locality: ProviderLocality;
   getModelSpec(modelId: string): ModelSpec;
   isAvailable(): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * False when answering would first have to fetch the model (a local model not yet on disk).
+   * Work the router moves here from where it was bound is never given to such an adapter.
+   */
+  readyWithoutDownload?(): boolean;
   complete(req: ProviderCompletionRequest): Promise<ProviderResponse>;
   createSession(options: {
     taskId: string;

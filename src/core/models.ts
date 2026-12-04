@@ -1,5 +1,5 @@
 import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
-import { createReadStream, existsSync, readdirSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
@@ -774,6 +774,16 @@ export async function isDownloaded(model: ResolvedModel): Promise<boolean> {
   try {
     const info = await stat(model.path);
     // A file much smaller than expected is a download that was cut off.
+    return info.isFile() && (!model.download || info.size >= model.download.sizeBytes * 0.98);
+  } catch {
+    return false;
+  }
+}
+
+/** `isDownloaded`, answered at once: for a check that must not wait, such as routing a turn. */
+export function isDownloadedSync(model: ResolvedModel): boolean {
+  try {
+    const info = statSync(model.path);
     return info.isFile() && (!model.download || info.size >= model.download.sizeBytes * 0.98);
   } catch {
     return false;

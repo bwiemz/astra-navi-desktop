@@ -62,6 +62,7 @@ import {
   buildLlamaCpp10Args,
   findCatalogEntry,
   isDownloaded,
+  isDownloadedSync,
   resolveBrain,
   resolveMtpLaunchConfig,
   resolveReasoningHistoryRule,
@@ -70,6 +71,10 @@ import {
   type ReasoningHistoryRule,
   type ResolvedModel,
 } from "./models.ts";
+
+/** Why a turn kept on this machine could not run there. */
+const LOCAL_MODEL_NOT_HERE =
+  "No local model is on this machine, and a turn kept here instead of where it is bound does not download one.";
 
 export type EngineStatus =
   | {
@@ -843,14 +848,17 @@ export class LocalEngine {
 
   createLocalLlamaBridge(): LocalLlamaBridge {
     return {
-      createNativeSession: (systemPrompt: string) =>
-        this.nativeLocalSession(systemPrompt) as unknown as Promise<ChatSessionLike>,
+      createNativeSession: (systemPrompt: string, sessionOptions?: { taskId?: string }) =>
+        this.nativeLocalSession(systemPrompt, {
+          download: this.boundToLocalModel(sessionOptions?.taskId),
+        }) as unknown as Promise<ChatSessionLike>,
       sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
         this.sideQuestion(instructions, text, signal),
       isAvailable: async () => ({
         ok: await this.isDownloaded(),
         ...(await this.isDownloaded() ? {} : { reason: "Local GGUF model not yet downloaded." }),
       }),
+      hasModelReady: () => this.hasLocalModelSync(),
       getModelLabel: () => this.loaded?.label ?? String(this.options.choice),
       getContextWindow: () => this.options.contextSize,
     };
@@ -1381,6 +1389,37 @@ export class LocalEngine {
     return this.hasLocalModel();
   }
 
+  /**
+   * `hasLocalModel`, answered at once, for routing: a turn the router keeps on this machine
+   * instead of where it is bound may only go to a model that is already here.
+   */
+  hasLocalModelSync(): boolean {
+    if (this.loaded) return true;
+    try {
+      return this.onDiskBrainCandidates().some((model) => isDownloadedSync(model));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether `taskId` is bound to her own local model, so using it may fetch the model. Work
+   * bound elsewhere and moved here by the router is only run if the model is already here.
+   */
+  private boundToLocalModel(taskId?: string): boolean {
+    if (!this.modelRouter) return true;
+    const id = taskId?.trim() || this.activeTaskId;
+    return this.modelRouter.getBinding(id).provider === "local-llama";
+  }
+
+  /** The files `choice` may name, with and without a graphics card ("auto" differs). */
+  private onDiskBrainCandidates(): ResolvedModel[] {
+    return [
+      resolveBrain(this.options.choice, this.options.modelsDir, Number.MAX_SAFE_INTEGER),
+      resolveBrain(this.options.choice, this.options.modelsDir, null),
+    ];
+  }
+
   /** Whether her own local model is in memory or on disk, whatever the task is routed to. */
   async hasLocalModel(): Promise<boolean> {
     if (this.loaded) return true;
@@ -1780,11 +1819,15 @@ export class LocalEngine {
     if (this.disposed) throw new Error("The engine has been shut down.");
     const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
     const explicitBinding = this.modelRouter?.getExplicitBinding(this.activeTaskId);
+    // A turn the router set aside from where it is bound (local-only data, offline) runs on
+    // the local model only if it is already here: it never starts a download.
+    let heldBackHere = false;
     if (
       this.modelRouter &&
       (this.options.inference?.provider !== "openai-compatible" || Boolean(explicitBinding))
     ) {
       const route = this.modelRouter.resolveForTask(this.activeTaskId, this.activeTaskContext);
+      heldBackHere = route.downgradedFrom !== undefined;
       if (route.adapter.id !== "local-llama" || this.modelRouter.getCascadeConfig().enabled) {
         this.cancelIdleUnload();
         this.resting = false;
@@ -1886,7 +1929,7 @@ export class LocalEngine {
           this.loaded.stale = true;
         }
       }
-      return this.nativeLocalSession(systemPrompt);
+      return this.nativeLocalSession(systemPrompt, { download: !heldBackHere });
     }
     const remote = this.requireRemoteConfigIfSelected();
     if (remote) {
@@ -1988,11 +2031,23 @@ export class LocalEngine {
       }
       return this.remoteSession;
     }
-    return this.nativeLocalSession(systemPrompt);
+    return this.nativeLocalSession(systemPrompt, { download: !heldBackHere });
   }
 
-  private async nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession> {
+  /**
+   * The local model's session, loading the model if need be. With `download: false` (a turn
+   * kept here rather than sent where it is bound) a model not on disk is an error, before
+   * the graphics card is asked for anything, instead of a download of several gigabytes.
+   */
+  private async nativeLocalSession(
+    systemPrompt: string,
+    sessionOptions: { download?: boolean } = {},
+  ): Promise<LlamaChatSession> {
     if (this.disposed) throw new Error("The engine has been shut down.");
+    const mayDownload = sessionOptions.download !== false;
+    if (!mayDownload && !this.loaded && !this.loading && !this.hasLocalModelSync()) {
+      throw new Error(LOCAL_MODEL_NOT_HERE);
+    }
     this.cancelIdleUnload();
     this.resting = false;
     // Being put away right now: wait, then load afresh, instead of taking a session
@@ -2016,7 +2071,7 @@ export class LocalEngine {
       }
       return this.loaded.session;
     }
-    this.loading ??= this.load(systemPrompt).finally(() => {
+    this.loading ??= this.load(systemPrompt, mayDownload).finally(() => {
       this.loading = null;
     });
     return (await this.loading).session;
@@ -2658,7 +2713,7 @@ export class LocalEngine {
     this.gameWatches += 1;
   }
 
-  private async load(systemPrompt: string): Promise<Loaded> {
+  private async load(systemPrompt: string, mayDownload = true): Promise<Loaded> {
     const { options } = this;
     this.llama ??= options.processorOnly
       ? await getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
@@ -2732,6 +2787,19 @@ export class LocalEngine {
 
     if (this.bgDownloadPromise) {
       await this.bgDownloadPromise.catch(() => undefined);
+    }
+
+    if (!mayDownload && !(await isDownloaded(chosen))) {
+      // The card picked a model that is not here; one that is will do for a turn kept here.
+      let onDisk: ResolvedModel | null = null;
+      for (const candidate of this.onDiskBrainCandidates()) {
+        if (await isDownloaded(candidate)) {
+          onDisk = candidate;
+          break;
+        }
+      }
+      if (!onDisk) throw new Error(LOCAL_MODEL_NOT_HERE);
+      chosen = onDisk;
     }
 
     if (!(await isDownloaded(chosen))) {
