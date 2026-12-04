@@ -303,6 +303,12 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       await b.bridge.applyRemoteChanges();
       expect(b.mem.get(x.memory.id)?.text).toBe("Gym on Mondays, Thursdays and Saturdays");
 
+      // Taken back before its owner sends anything newer: the copy returns as it was.
+      await b.mem.forget(x.memory.id);
+      expect(b.bridge.unforgetPeerRecord("node-a", x.memory.id)).toBe(true);
+      await b.bridge.applyRemoteChanges();
+      expect(b.mem.get(x.memory.id)?.text).toBe("Gym on Mondays, Thursdays and Saturdays");
+
       // Forgotten again, then the owner forgets it too: the suppression is no longer needed.
       await b.mem.forget(x.memory.id);
       await sendTo(a, b);
@@ -437,6 +443,43 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
         "peer-copy-1",
         Date.now() - 1000,
       );
+      // A copy the user pinned here: pinned copies refuse ordinary external writes.
+      await mem.applyExternalRecord({
+        id: "peer-copy-pinned",
+        kind: "fact",
+        text: "Spare fuses are in the garage",
+        points: [],
+        tags: [],
+        source: "imported",
+        provenanceClass: "peer_synced",
+        syncOriginNodeId: "desktop-oldpeer9",
+        createdAt: now,
+        updatedAt: now,
+        hits: 0,
+      });
+      await mem.pin("peer-copy-pinned", true);
+      // Rows already under both ids (say a carry-over cut short): merged, never replaced.
+      const t0 = Date.now() - 5000;
+      for (const [origin, ts] of [
+        ["desktop-oldpeer9", t0],
+        [peerNewId, t0 + 2000],
+      ] as const) {
+        store.run(
+          `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms) VALUES ('memory', ?, 'both-ids', ?)`,
+          origin,
+          ts,
+        );
+      }
+      for (const [origin, state] of [
+        ["desktop-oldpeer9", "held"],
+        [peerNewId, "suppressed"],
+      ] as const) {
+        store.run(
+          `INSERT INTO sync_peer_copies (origin_node_id, record_key, state) VALUES (?, 'both-ids', ?)`,
+          origin,
+          state,
+        );
+      }
 
       const migrated = ensureKeyBoundSyncNodeId(loadOrCreateUserSyncIdentity(undefined, dir), dir);
       expect(migrated.nodeId).toBe(syncNodeIdForKey(migrated.ed25519PublicKeyPem));
@@ -466,10 +509,25 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       expect(mem.get("peer-copy-1")?.syncOriginNodeId).toBe(peerNewId);
       expect(
         store.one<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM sync_applied WHERE origin_node_id = ?`,
+          `SELECT COUNT(*) AS n FROM sync_applied WHERE origin_node_id = ? AND record_key = 'peer-copy-1'`,
           peerNewId,
         )?.n,
       ).toBe(1);
+      // Rows under both ids: the newer applied version and the suppression survive.
+      expect(
+        store.all<{ origin_node_id: string; updated_at_ms: number }>(
+          `SELECT origin_node_id, updated_at_ms FROM sync_applied WHERE record_key = 'both-ids'`,
+        ),
+      ).toEqual([{ origin_node_id: peerNewId, updated_at_ms: t0 + 2000 }]);
+      expect(
+        store.all<{ origin_node_id: string; state: string }>(
+          `SELECT origin_node_id, state FROM sync_peer_copies WHERE record_key = 'both-ids'`,
+        ),
+      ).toEqual([{ origin_node_id: peerNewId, state: "suppressed" }]);
+      // A pinned copy is moved too, and stays pinned.
+      expect(mem.get("peer-copy-pinned")?.syncOriginNodeId).toBe(peerNewId);
+      expect(mem.get("peer-copy-pinned")?.pinned).toBe(true);
+      expect(bridge.recentRejections()).toEqual([]);
     } finally {
       store.close();
     }

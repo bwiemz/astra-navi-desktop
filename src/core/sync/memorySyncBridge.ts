@@ -440,38 +440,65 @@ export class MemorySyncBridge {
    */
   private carryOverAliasedRows(): void {
     for (const [from, to] of Object.entries(this.identity.nodeIdAliases ?? {})) {
+      if (from === to) continue;
+      // Tombstones are keyed by (id, namespace), so moving their owner cannot collide.
       this.store.run(
         `UPDATE sync_tombstones SET origin_node_id = ? WHERE origin_node_id = ?`,
         to,
         from,
       );
+      // Should rows exist under both ids, they are merged, never replaced: the newer applied
+      // version wins, and a suppressed copy stays suppressed.
       this.store.run(
-        `UPDATE OR REPLACE sync_applied SET origin_node_id = ? WHERE origin_node_id = ?`,
+        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms)
+         SELECT namespace, ?, record_key, updated_at_ms FROM sync_applied WHERE origin_node_id = ?
+         ON CONFLICT (namespace, origin_node_id, record_key)
+         DO UPDATE SET updated_at_ms = max(updated_at_ms, excluded.updated_at_ms)`,
         to,
         from,
       );
+      this.store.run(`DELETE FROM sync_applied WHERE origin_node_id = ?`, from);
       this.store.run(
-        `UPDATE OR REPLACE sync_peer_copies SET origin_node_id = ? WHERE origin_node_id = ?`,
+        `INSERT INTO sync_peer_copies (origin_node_id, record_key, state)
+         SELECT ?, record_key, state FROM sync_peer_copies WHERE origin_node_id = ?
+         ON CONFLICT (origin_node_id, record_key)
+         DO UPDATE SET state = CASE WHEN excluded.state = 'suppressed' THEN 'suppressed' ELSE state END`,
         to,
         from,
       );
+      this.store.run(`DELETE FROM sync_peer_copies WHERE origin_node_id = ?`, from);
     }
   }
 
-  /** Re-owns peer copies still stamped with a former node id, once per run. */
+  /**
+   * Re-owns peer copies still stamped with a former node id. Done once per run when it works; a
+   * copy that could not be moved is reported in `recentRejections` and tried again next round.
+   */
   private carryOverAliasedCopies(): Promise<void> {
     this.aliasedCopiesCarried ??= (async () => {
       const aliases = this.identity.nodeIdAliases ?? {};
       if (Object.keys(aliases).length === 0) return;
+      let failed = false;
       for (const memory of [...this.memoryStore.allHistory()]) {
         const to = memory.syncOriginNodeId ? aliases[memory.syncOriginNodeId] : undefined;
         if (!to) continue;
         try {
-          await this.memoryStore.applyExternalRecord({ ...memory, syncOriginNodeId: to });
-        } catch {
-          // Left as it was; that copy simply stays frozen, as before the migration.
+          // The same memory with only its owner's id moved to that owner's new id, so a pinned
+          // copy may be rewritten: nothing else about it changes, and it stays pinned.
+          await this.memoryStore.applyExternalRecord(
+            { ...memory, syncOriginNodeId: to },
+            { allowOverwriteProtected: true },
+          );
+        } catch (error) {
+          failed = true;
+          this.logRejection({
+            key: memory.id,
+            originNodeId: to,
+            reason: `Could not move this copy to its owner's new device id, so its owner's changes are refused: ${errorMessage(error)}`,
+          });
         }
       }
+      if (failed) this.aliasedCopiesCarried = null;
     })();
     return this.aliasedCopiesCarried;
   }
@@ -919,13 +946,7 @@ export class MemorySyncBridge {
         rejected += 1;
         const issue = { key: rec.key, originNodeId: rec.originNodeId, reason: outcome.reason };
         pushIssue(rejections, issue);
-        // A record refused again (say one dated ahead, waiting each round) keeps one log entry.
-        const seen = this.recentRejectionsLog.findIndex(
-          (r) => r.key === issue.key && r.originNodeId === issue.originNodeId,
-        );
-        if (seen >= 0) this.recentRejectionsLog.splice(seen, 1);
-        this.recentRejectionsLog.push(issue);
-        if (this.recentRejectionsLog.length > MAX_REPORTED_ISSUES) this.recentRejectionsLog.shift();
+        this.logRejection(issue);
       } else if (outcome.kind === "applied") {
         applied += 1;
       }
@@ -957,7 +978,12 @@ export class MemorySyncBridge {
    * applies again on the next sync. Returns false when that record was not forgotten here.
    */
   unforgetPeerRecord(originNodeId: string, key: string): boolean {
-    if (this.peerCopyState(originNodeId, key) !== "suppressed") return false;
+    const state = this.peerCopyState(originNodeId, key);
+    // A copy forgotten since its owner last sent a version is still "held"; only the next
+    // version would mark it suppressed.
+    const forgotten =
+      state === "suppressed" || (state === "held" && this.memoryStore.get(key) === undefined);
+    if (!forgotten) return false;
     this.setPeerCopyState(originNodeId, key, null);
     if (this.store.isOpen && this.store.hasTable("sync_applied")) {
       this.store.run(
@@ -1004,6 +1030,16 @@ export class MemorySyncBridge {
     const mapKey = `${originNodeId}\u0000${key}`;
     if (state === null) this.peerCopiesInMemory.delete(mapKey);
     else this.peerCopiesInMemory.set(mapKey, state);
+  }
+
+  /** Adds to `recentRejections`; a record refused again (say each round) keeps one entry. */
+  private logRejection(issue: SyncRecordIssue): void {
+    const seen = this.recentRejectionsLog.findIndex(
+      (r) => r.key === issue.key && r.originNodeId === issue.originNodeId,
+    );
+    if (seen >= 0) this.recentRejectionsLog.splice(seen, 1);
+    this.recentRejectionsLog.push(issue);
+    if (this.recentRejectionsLog.length > MAX_REPORTED_ISSUES) this.recentRejectionsLog.shift();
   }
 
   /** Peer records refused in recent rounds (up to 50), including ones applied by the listener. */
