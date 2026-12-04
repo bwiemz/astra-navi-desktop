@@ -828,11 +828,20 @@ export class AstraDaemon {
     ) {
       throw new Error("No model provider available to execute queued task.");
     }
-    const res = await this.sendChat({
-      taskId,
-      text: cleanTask,
-    });
-    return res.reply;
+    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is.
+    const stop = (): void => this.brain?.cancelTask(taskId);
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      const res = await this.sendChat({
+        taskId,
+        text: cleanTask,
+        ...(signal ? { signal } : {}),
+      });
+      if (signal?.aborted) throw new Error("Queued task stopped.");
+      return res.reply;
+    } finally {
+      signal?.removeEventListener("abort", stop);
+    }
   }
   getPluginRegistry(): PluginRegistry | null {
     return this.pluginRegistry;
@@ -3061,6 +3070,8 @@ export class AstraDaemon {
       cloudConsent?: boolean;
       allowHistoryTransfer?: boolean;
       pointerContext?: SpatialContext | string;
+      /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
+      signal?: AbortSignal;
     },
     onEvent?: (event: string, params: unknown) => void,
   ): Promise<{ ok: true; taskId: string; reply: string; dryRun?: boolean }> {
@@ -3271,6 +3282,9 @@ export class AstraDaemon {
             turnError = ev.message;
           }
         };
+        // Checked right before the send, with nothing awaited in between: an abort after
+        // this point finds the turn begun (or waiting in line) and stops it there.
+        if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
         this.brainEventListeners.add(listener);
         try {
           brain.send(effectiveText, {

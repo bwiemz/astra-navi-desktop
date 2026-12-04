@@ -120,7 +120,14 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     const runner = new WorkflowRunner({ dataDir: dir, workspaceDir: dir, recorder });
 
     await recorder.startRecording({ name: "MC Workflow" });
-    await recorder.recordStep({ tier: "os_api", selector: "btn:Go", preCheck: { kind: "always_pass" } });
+    // A step with something to run: a step with no tool, command or known action is refused.
+    await recorder.recordStep({
+      tier: "os_api",
+      tool: "calculate",
+      args: { expression: "2+2" },
+      selector: "btn:Go",
+      preCheck: { kind: "always_pass" },
+    });
     const spec = await recorder.stopRecording();
     await recorder.save(spec);
 
