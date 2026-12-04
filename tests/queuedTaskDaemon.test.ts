@@ -93,6 +93,14 @@ async function startDaemon(): Promise<{
         });
         return sse("[[neutral]] USER-WORDS for the user only.");
       }
+      // A task whose first answer claims a sum it never worked out, then works it out
+      // when the follow-through check sends it back.
+      if (lastUserText(body).includes("called no tool")) {
+        return sse("[[neutral]] CORRECTED: worked out properly this time.");
+      }
+      if (lastUserText(body).includes("18 percent")) {
+        return sse("[[happy]] Let me calculate that for you. 18% of 240 is 44.");
+      }
       return sse("[[neutral]] Task reply.");
     },
   });
@@ -191,5 +199,23 @@ describe("queued task jobs through the daemon", () => {
       },
       { timeout: 4_000 },
     );
+  });
+
+  it("wait for the turn that corrects a false claim, and report what it says", async () => {
+    const { rpc } = await startDaemon();
+    await rpc("queue.enqueue")(
+      { id: "job-sum", title: "sum", task: "What is 18 percent of 240?" },
+      RPC_CTX,
+    );
+    const list = rpc("queue.list");
+    await vi.waitFor(
+      async () => {
+        const job = ((await list({}, RPC_CTX)) as Listed).jobs.find((j) => j.id === "job-sum");
+        expect(job?.state).toBe("done");
+      },
+      { timeout: 4_000 },
+    );
+    const job = ((await list({}, RPC_CTX)) as Listed).jobs.find((j) => j.id === "job-sum");
+    expect(String(job?.output)).toContain("CORRECTED");
   });
 });

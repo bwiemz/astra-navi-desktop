@@ -1786,12 +1786,16 @@ export class Brain {
           deps.emit({ type: "caution", message: followUp.notice });
         }
         if (followUp.correction) {
+          // Part of the same message: it runs under the message's task (so stopping the task
+          // drops it), and the message's ticket settles only once the correction is done.
           this.backlog.unshift({
             text: followUp.correction.text,
             spoken: message.spoken,
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
+            ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+            ...(message.ticket ? { ticket: message.ticket } : {}),
           });
         }
       }
