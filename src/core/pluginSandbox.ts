@@ -2,6 +2,7 @@ import { execFile, type ExecException } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { isIP } from "node:net";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
 import {
@@ -13,6 +14,7 @@ import {
 } from "./microSandbox.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
+  expandIpv6Groups,
   parsePluginNetDestination,
   PLUGIN_NET_WEB_PORTS,
   PluginNetBroker,
@@ -54,8 +56,18 @@ export interface PluginSandboxOptions {
   maxFileBytes?: number;
   /** Most open file descriptors (RLIMIT_NOFILE). */
   maxOpenFiles?: number;
+  /**
+   * Most bytes a run may store in its `/work` and its `/tmp` (each a size-capped tmpfs, so
+   * many small files cannot fill the host's disk either).
+   */
+  maxScratchBytes?: number;
   /** Name resolution used by the network broker; replaceable in tests. */
   resolveHost?: (host: string) => Promise<string[]>;
+  /**
+   * Astra's own listener ports (read at each run). A plugin's manifest may not name one of
+   * them on loopback; only a destination the user configured can.
+   */
+  reservedLoopbackPorts?: () => readonly number[];
 }
 
 export interface PluginSandboxExecuteRequest {
@@ -115,6 +127,26 @@ const DEFAULT_MAX_PROCESSES = 48;
 const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_OPEN_FILES = 256;
 const NET_BROKER_SOCKET = ".net.sock";
+const DEFAULT_MAX_SCRATCH_BYTES = 128 * 1024 * 1024;
+/** Unix socket paths are limited to 107 bytes on Linux; stay well inside that. */
+const MAX_SOCKET_PATH_LENGTH = 100;
+
+/** A folder for the broker's socket whose path is short enough to listen on. */
+async function makeBrokerSocketDir(): Promise<string> {
+  const probe = (base: string): string => join(base, "astra-nb-XXXXXX", NET_BROKER_SOCKET);
+  const base = probe(tmpdir()).length <= MAX_SOCKET_PATH_LENGTH ? tmpdir() : "/tmp";
+  return mkdtemp(join(base, "astra-nb-"));
+}
+
+/** Certificate bundles only (never e.g. /etc/ssl/private), for TLS through the broker. */
+export const CA_CERTIFICATE_PATHS: readonly string[] = [
+  "/etc/ssl/certs",
+  "/etc/ssl/cert.pem",
+  "/etc/ca-certificates",
+  "/etc/pki/tls/certs",
+  "/etc/pki/tls/cert.pem",
+  "/etc/pki/ca-trust",
+];
 
 export type ProbeExecFileFn = (
   file: string,
@@ -206,20 +238,105 @@ export function probeBwrapNodeAllowsNet(runExecFile: ProbeExecFileFn = execFile)
  * A tool's `endpointHost` names a host but no port, so it grants nothing on its own.
  * Fails closed on a configured destination that cannot be parsed.
  */
-export function collectPluginNetDestinations(
+/** One network destination a plugin will be able to reach, and who asked for it. */
+export interface PluginNetDestinationView {
+  /** `host:port` (IPv6 hosts in brackets). */
+  destination: string;
+  /** `plugin`: declared in its signed manifest; `user`: configured by the user for it. */
+  origin: "plugin" | "user";
+  /** Set when the destination will be refused, with the reason. */
+  refused?: string;
+}
+
+/** The listener ports Astra itself serves; a plugin must not be handed these on loopback. */
+export function astraListenerPorts(cfg: {
+  listeners: {
+    localApi: { port: number };
+    mcpServer: { port: number };
+    a2a: { port: number };
+    wyoming: { port: number };
+    sync: { port: number };
+  };
+  devices: { stationPort: number };
+}): number[] {
+  const { listeners, devices } = cfg;
+  return [
+    listeners.localApi.port,
+    listeners.mcpServer.port,
+    listeners.a2a.port,
+    listeners.wyoming.port,
+    listeners.sync.port,
+    devices.stationPort,
+  ].filter((port) => Number.isInteger(port) && port > 0);
+}
+
+function isLoopbackHost(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (clean === "localhost" || clean.endsWith(".localhost")) return true;
+  if (isIP(clean) === 4) return clean.startsWith("127.");
+  if (isIP(clean) !== 6) return false;
+  const groups = expandIpv6Groups(clean);
+  if (!groups) return false;
+  const zero5 = groups.slice(0, 5).every((g) => g === 0);
+  if (zero5 && groups[5] === 0 && groups[6] === 0 && groups[7] === 1) return true; // ::1
+  return zero5 && groups[5] === 0xffff && (groups[6] ?? 0) >> 8 === 127; // ::ffff:127.x.y.z
+}
+
+function formatDestination(d: PluginNetDestination): string {
+  return `${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`;
+}
+
+/**
+ * Every destination a plugin will be able to reach, for the approval screen and for the
+ * sandbox: its manifest's mcpServer (when it declares connect_mcp) and what the user
+ * configured for it. A manifest-declared loopback destination on one of Astra's own listener
+ * ports is refused: a plugin may talk to this computer's services only where the user said so.
+ */
+export function describePluginNetDestinations(
   manifest: PluginManifest,
-  options: { allowMcp: boolean; allowWeb: boolean; configured?: readonly string[] },
-): { ok: true; destinations: PluginNetDestination[] } | { ok: false; reason: string } {
-  const out: PluginNetDestination[] = [];
-  const add = (d: PluginNetDestination): void => {
-    if (!out.some((e) => e.host === d.host && e.port === d.port)) out.push(d);
+  options: {
+    allowMcp: boolean;
+    allowWeb: boolean;
+    configured?: readonly string[];
+    reservedLoopbackPorts?: readonly number[];
+  },
+):
+  | { ok: true; views: PluginNetDestinationView[]; destinations: PluginNetDestination[] }
+  | { ok: false; reason: string } {
+  const views: PluginNetDestinationView[] = [];
+  const destinations: PluginNetDestination[] = [];
+  const reserved = new Set(options.reservedLoopbackPorts ?? []);
+  const add = (d: PluginNetDestination, origin: "plugin" | "user"): void => {
+    const existing = views.find((v) => v.destination === formatDestination(d));
+    if (existing) {
+      // The user configuring it as well lifts a refusal on the plugin's own declaration.
+      if (origin === "user") {
+        existing.origin = "user";
+        if (existing.refused) {
+          delete existing.refused;
+          destinations.push({ ...d, origin: "user" });
+        } else {
+          const kept = destinations.find((e) => e.host === d.host && e.port === d.port);
+          if (kept) kept.origin = "user";
+        }
+      }
+      return;
+    }
+    const view: PluginNetDestinationView = { destination: formatDestination(d), origin };
+    if (origin === "plugin" && reserved.has(d.port) && isLoopbackHost(d.host)) {
+      view.refused = `${view.destination} is one of Astra's own services; a plugin reaches it only if you configure it for that plugin.`;
+    } else {
+      // A name that only resolves to loopback is caught by the broker at connect time.
+      destinations.push({ ...d, origin });
+    }
+    views.push(view);
   };
   if (options.allowMcp && manifest.mcpServer?.transport === "http" && manifest.mcpServer.url) {
     const declared = parsePluginNetDestination(manifest.mcpServer.url);
     if (!declared) {
       return { ok: false, reason: `Plugin "${manifest.id}" declares an unusable mcpServer.url.` };
     }
-    add(declared);
+    add(declared, "plugin");
   }
   if (options.allowMcp || options.allowWeb) {
     for (const raw of options.configured ?? []) {
@@ -230,10 +347,26 @@ export function collectPluginNetDestinations(
           reason: `Configured network destination "${raw.slice(0, 120)}" for plugin "${manifest.id}" is not host:port or an http(s)/ws(s) URL.`,
         };
       }
-      add(parsed);
+      add(parsed, "user");
     }
   }
-  return { ok: true, destinations: out };
+  return { ok: true, views, destinations };
+}
+
+export function collectPluginNetDestinations(
+  manifest: PluginManifest,
+  options: {
+    allowMcp: boolean;
+    allowWeb: boolean;
+    configured?: readonly string[];
+    reservedLoopbackPorts?: readonly number[];
+  },
+): { ok: true; destinations: PluginNetDestination[] } | { ok: false; reason: string } {
+  const described = describePluginNetDestinations(manifest, options);
+  if (!described.ok) return described;
+  const refused = described.views.find((v) => v.refused);
+  if (refused?.refused) return { ok: false, reason: `Refused: ${refused.refused}` };
+  return { ok: true, destinations: described.destinations };
 }
 
 let setuidBwrapCache: boolean | null = null;
@@ -534,8 +667,10 @@ export class PluginSandbox {
   private readonly policyContext?: PolicyContext;
   private readonly maxProcesses: number;
   private readonly maxFileBytes: number;
+  private readonly maxScratchBytes: number;
   private readonly maxOpenFiles: number;
   private readonly resolveHost?: (host: string) => Promise<string[]>;
+  private readonly reservedLoopbackPorts?: () => readonly number[];
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
@@ -575,6 +710,13 @@ export class PluginSandbox {
       16,
       Math.min(256, Math.trunc(options.maxProcesses ?? DEFAULT_MAX_PROCESSES)),
     );
+    this.maxScratchBytes = Math.max(
+      4 * 1024 * 1024,
+      Math.min(
+        1024 * 1024 * 1024,
+        Math.trunc(options.maxScratchBytes ?? DEFAULT_MAX_SCRATCH_BYTES),
+      ),
+    );
     this.maxFileBytes = Math.max(
       64 * 1024,
       Math.min(1024 * 1024 * 1024, Math.trunc(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES)),
@@ -584,6 +726,7 @@ export class PluginSandbox {
       Math.min(4096, Math.trunc(options.maxOpenFiles ?? DEFAULT_MAX_OPEN_FILES)),
     );
     this.resolveHost = options.resolveHost;
+    this.reservedLoopbackPorts = options.reservedLoopbackPorts;
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -715,10 +858,12 @@ export class PluginSandbox {
     const allowWriteWs = perms.has("write_workspace");
     const allowWeb = perms.has("read_web");
     const allowMcp = perms.has("connect_mcp");
+    const reservedPorts = this.reservedLoopbackPorts?.() ?? [];
     const destinationsRes = collectPluginNetDestinations(verifiedManifest, {
       allowMcp,
       allowWeb,
       configured: request.networkDestinations,
+      reservedLoopbackPorts: reservedPorts,
     });
     if (!destinationsRes.ok) {
       return this.blockedResult(destinationsRes.reason);
@@ -752,6 +897,7 @@ export class PluginSandbox {
     });
     this.activeExecutions.add(execTracker);
     let broker: PluginNetBroker | null = null;
+    let brokerDir: string | null = null;
 
     try {
       if (this.disposed) {
@@ -764,12 +910,23 @@ export class PluginSandbox {
       await writeFile(join(scratchDir, entryFilename), request.entryBytes, { mode: 0o600 });
 
       if (useBroker) {
-        broker = await PluginNetBroker.listen({
-          socketPath: join(scratchDir, NET_BROKER_SOCKET),
-          destinations,
-          allowPublicWeb: allowWeb,
-          ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
-        });
+        try {
+          brokerDir = await makeBrokerSocketDir();
+          const socketPath = join(brokerDir, NET_BROKER_SOCKET);
+          if (socketPath.length > MAX_SOCKET_PATH_LENGTH) {
+            throw new Error(`socket path "${socketPath}" is too long`);
+          }
+          broker = await PluginNetBroker.listen({
+            socketPath,
+            destinations,
+            allowPublicWeb: allowWeb,
+            reservedLoopbackPorts: reservedPorts,
+            ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
+          });
+        } catch (err) {
+          const why = err instanceof Error ? err.message : String(err);
+          return this.blockedResult(`Plugin network broker could not start: ${why}`);
+        }
       }
 
       const guardSrc = buildNetworkGuardSource({
@@ -869,13 +1026,9 @@ export class PluginSandbox {
       if (broker) {
         // Names are resolved by the broker outside the sandbox, so no resolver files are
         // mounted; certificate stores are, for TLS that stays end to end through the broker.
-        for (const etcDir of ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"]) {
-          if (existsSync(etcDir)) {
-            extraBinds.push({
-              hostPath: etcDir,
-              containerPath: etcDir,
-              readOnly: true,
-            });
+        for (const certPath of CA_CERTIFICATE_PATHS) {
+          if (existsSync(certPath)) {
+            extraBinds.push({ hostPath: certPath, containerPath: certPath, readOnly: true });
           }
         }
       }
@@ -954,10 +1107,30 @@ export class PluginSandbox {
         ...allowFsWrite.map((p) => `--allow-fs-write=${p}`),
       ];
 
+      // The result file is the one host file the run writes (RLIMIT_FSIZE bounds it).
+      await writeFile(join(scratchDir, resultFilename), "", { mode: 0o600 });
       const args = buildBwrapArgs({
         runtime: "node",
         scratchDir,
         scriptFilename: runnerFilename,
+        tmpSizeBytes: this.maxScratchBytes,
+        workTmpfs: {
+          sizeBytes: this.maxScratchBytes,
+          files: [
+            { hostPath: join(scratchDir, entryFilename), name: entryFilename },
+            { hostPath: join(scratchDir, runnerFilename), name: runnerFilename },
+            { hostPath: join(scratchDir, resultFilename), name: resultFilename, writable: true },
+            ...(broker && brokerDir
+              ? [
+                  {
+                    hostPath: join(brokerDir, NET_BROKER_SOCKET),
+                    name: NET_BROKER_SOCKET,
+                    writable: true,
+                  },
+                ]
+              : []),
+          ],
+        },
         inputMounts: [],
         extraBinds,
         // Always an empty network namespace; declared destinations go through the broker.
@@ -1005,7 +1178,7 @@ export class PluginSandbox {
       }
 
       const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(() => null);
-      if (rawResult !== null) {
+      if (rawResult !== null && rawResult !== "") {
         try {
           const parsed = JSON.parse(rawResult) as {
             ok?: boolean;
@@ -1066,6 +1239,7 @@ export class PluginSandbox {
       };
     } finally {
       await broker?.close().catch(() => undefined);
+      if (brokerDir) await rm(brokerDir, { recursive: true, force: true }).catch(() => undefined);
       this.tempDirs.delete(scratchDir);
       await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
       this.activeExecutions.delete(execTracker);

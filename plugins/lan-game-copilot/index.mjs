@@ -384,6 +384,8 @@ function isPrivateLanHost(host) {
 	if ((g0 & 65472) === 65152 || (g0 & 65280) === 65280) return false;
 	return (g0 & 65024) === 64512;
 }
+/** Why game.official_telemetry cannot use a game's local HTTP status endpoint here. */
+const OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE = "Needs a configured endpoint: this plugin has no network access, so it cannot read a game's local HTTP status endpoint. Point it at a telemetry file inside an approved telemetry folder instead (filePath).";
 const MAX_TELEMETRY_BYTES = 524288;
 const DEFAULT_HTTP_TIMEOUT_MS = 2e3;
 function asRecord(val) {
@@ -675,6 +677,11 @@ function createLanGameCopilotPlugin(deps = {}) {
 				}
 			};
 		}
+		if (deps.httpAvailable === false) return {
+			ok: false,
+			game,
+			reason: OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE
+		};
 		const host = assertLanHost(typeof args["host"] === "string" ? args["host"] : "127.0.0.1", game === "war-thunder");
 		const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 		if (game === "war-thunder") {
@@ -807,6 +814,9 @@ function createLanGameCopilotPlugin(deps = {}) {
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:game.telemetry_snapshot";
-	return createLanGameCopilotPlugin({ approvedTelemetryDirs: Array.isArray(context.approvedTelemetryDirs) ? context.approvedTelemetryDirs.filter((v) => typeof v === "string" && v.trim().length > 0) : [] }).handleTool(rawAction, args);
+	return createLanGameCopilotPlugin({
+		approvedTelemetryDirs: Array.isArray(context.approvedTelemetryDirs) ? context.approvedTelemetryDirs.filter((v) => typeof v === "string" && v.trim().length > 0) : [],
+		httpAvailable: false
+	}).handleTool(rawAction, args);
 }
-export { createLanGameCopilotPlugin, execute as default, execute, parseFactorioTelemetry, parseMinecraftTelemetry, parseRimWorldTelemetry, parseWarThunderTelemetry, validateReadOnlyTelemetryPath };
+export { OFFICIAL_TELEMETRY_HTTP_UNAVAILABLE, createLanGameCopilotPlugin, execute as default, execute, parseFactorioTelemetry, parseMinecraftTelemetry, parseRimWorldTelemetry, parseWarThunderTelemetry, validateReadOnlyTelemetryPath };

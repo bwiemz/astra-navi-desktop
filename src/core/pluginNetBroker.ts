@@ -34,6 +34,8 @@ import { isPublicIp } from "./riskRules.ts";
 export interface PluginNetDestination {
   host: string;
   port: number;
+  /** `plugin`: from its signed manifest; `user`: configured by the user. Default: `plugin`. */
+  origin?: "plugin" | "user";
 }
 
 export interface PluginNetBrokerEvent {
@@ -58,6 +60,11 @@ export interface PluginNetBrokerOptions {
   connectTimeoutMs?: number;
   /** Name resolution, replaceable in tests. Defaults to the system resolver (all addresses). */
   resolveHost?: (host: string) => Promise<string[]>;
+  /**
+   * Astra's own listener ports. A plugin-declared destination that resolves to this
+   * computer's loopback on one of them is refused; one the user configured is not.
+   */
+  reservedLoopbackPorts?: readonly number[];
 }
 
 export const PLUGIN_NET_WEB_PORTS: readonly number[] = [80, 443];
@@ -211,6 +218,14 @@ export function isForbiddenPluginAddress(address: string): boolean {
   return canon.v4 !== undefined && FORBIDDEN_ADDRESSES.check(canon.v4, "ipv4");
 }
 
+/** This computer's loopback, in any spelling (127/8, ::1, IPv4-mapped 127/8). */
+export function isLoopbackAddress(address: string): boolean {
+  const canon = canonicalAddress(address);
+  if (!canon) return false;
+  if (canon.v4 !== undefined) return canon.v4.startsWith("127.");
+  return canon.v6 === "0:0:0:0:0:0:0:1";
+}
+
 /** read_web may reach an address only if it is public, judged on the IPv4 it carries if any. */
 function isPublicWebAddress(address: string): boolean {
   const canon = canonicalAddress(address);
@@ -245,7 +260,9 @@ export class PluginNetBroker {
       destinations: options.destinations.map((d) => ({
         host: normalizeNetHost(d.host),
         port: d.port,
+        origin: d.origin ?? "plugin",
       })),
+      reservedLoopbackPorts: [...(options.reservedLoopbackPorts ?? [])],
       allowPublicWeb: options.allowPublicWeb ?? false,
       maxConcurrent: options.maxConcurrent ?? 8,
       maxConnections: options.maxConnections ?? 64,
@@ -370,6 +387,17 @@ export class PluginNetBroker {
       clearTimeout(lookupTimer);
     }
     if (addresses.length === 0) return { ok: false, reason: `Could not resolve ${host}.` };
+    if (
+      declared?.origin !== "user" &&
+      this.options.reservedLoopbackPorts.includes(port) &&
+      addresses.some((a) => isLoopbackAddress(a))
+    ) {
+      // Judged on the resolved address, so a name that points at 127.0.0.1 is caught too.
+      return {
+        ok: false,
+        reason: `${host}:${port} is one of Astra's own services on this computer; a plugin reaches it only if you configure it for that plugin.`,
+      };
+    }
     if (addresses.some((a) => isForbiddenPluginAddress(a))) {
       return {
         ok: false,

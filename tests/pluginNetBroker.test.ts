@@ -259,6 +259,26 @@ describe("plugin network broker (host side)", () => {
     expect(broker.events.at(-1)?.reason).toMatch(/Could not resolve/);
   });
 
+  it("refuses a plugin-declared name that resolves to loopback on one of Astra's own ports", async () => {
+    const astra = await echoServer("ASTRA_LOCAL_API");
+    const { broker, socketPath } = await startBroker({
+      destinations: [
+        { host: "127.0.0.1.nip.example", port: astra.port, origin: "plugin" },
+        { host: "my-astra.example", port: astra.port, origin: "user" },
+      ],
+      reservedLoopbackPorts: [astra.port],
+      resolveHost: async () => ["127.0.0.1"],
+    });
+    expect(await rawRequest(socketPath, `CONNECT 127.0.0.1.nip.example ${astra.port}`)).toBe("");
+    expect(broker.events.at(-1)?.reason).toMatch(/one of Astra's own services/);
+    expect(astra.hits()).toBe(0);
+    // The same address, configured by the user, is theirs to allow.
+    expect(await rawRequest(socketPath, `CONNECT my-astra.example ${astra.port}`)).toBe(
+      "ASTRA_LOCAL_API",
+    );
+    expect(astra.hits()).toBe(1);
+  });
+
   it("refuses malformed destination lines", async () => {
     const srv = await echoServer();
     const { broker, socketPath } = await startBroker({

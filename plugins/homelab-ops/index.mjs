@@ -156,6 +156,10 @@ function isPrivateLanHost(host) {
 	if ((g0 & 65472) === 65152 || (g0 & 65280) === 65280) return false;
 	return (g0 & 65024) === 64512;
 }
+/** Command output the caller actually gave: empty or whitespace-only counts as not given. */
+function givenText(value) {
+	return typeof value === "string" && value.trim() ? value : null;
+}
 const SAFE_UNIT_RE = /^[a-zA-Z0-9_.@-]{1,64}$/;
 function createHomelabOpsPlugin(deps = {}) {
 	function assertLanTarget(rawHost) {
@@ -181,9 +185,9 @@ function createHomelabOpsPlugin(deps = {}) {
 							outsideText: true
 						};
 					}
-					const smartText = typeof args["smartOutput"] === "string" ? args["smartOutput"] : null;
-					const zpoolText = typeof args["zpoolOutput"] === "string" ? args["zpoolOutput"] : null;
-					const upscText = typeof args["upscOutput"] === "string" ? args["upscOutput"] : null;
+					const smartText = givenText(args["smartOutput"]);
+					const zpoolText = givenText(args["zpoolOutput"]);
+					const upscText = givenText(args["upscOutput"]);
 					const hostArg = typeof args["host"] === "string" && args["host"].trim() ? host : null;
 					const probes = deps.probe ? await deps.probe(hostArg) : [];
 					if (probes.length === 0 && smartText === null && zpoolText === null && upscText === null) return {
@@ -215,13 +219,13 @@ function createHomelabOpsPlugin(deps = {}) {
 					};
 				}
 				case "homelab.smart_parse": {
-					const smartOut = typeof args["smartOutput"] === "string" ? args["smartOutput"] : "";
-					const zpoolOut = typeof args["zpoolOutput"] === "string" ? args["zpoolOutput"] : "";
-					const upscOut = typeof args["upscOutput"] === "string" ? args["upscOutput"] : "";
+					const smartOut = givenText(args["smartOutput"]);
+					const zpoolOut = givenText(args["zpoolOutput"]);
+					const upscOut = givenText(args["upscOutput"]);
 					return {
-						smart: parseSmartHealth(smartOut),
-						poolHealth: parsePoolHealth(zpoolOut),
-						ups: parseUpscOutput(upscOut),
+						smart: smartOut !== null ? parseSmartHealth(smartOut) : null,
+						poolHealth: zpoolOut !== null ? parsePoolHealth(zpoolOut) : "unknown",
+						ups: upscOut !== null ? parseUpscOutput(upscOut) : null,
 						outsideText: true
 					};
 				}
@@ -275,7 +279,7 @@ async function probeHealthUrls(urls, host) {
 			return {
 				url,
 				reachable: true,
-				healthy: res.status < 500,
+				healthy: res.status >= 200 && res.status < 300,
 				httpStatus: res.status,
 				latencyMs: Date.now() - started
 			};

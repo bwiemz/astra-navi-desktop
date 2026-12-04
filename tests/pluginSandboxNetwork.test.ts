@@ -2,10 +2,14 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttp2Server } from "node:http2";
 import { createServer as createHttpsServer } from "node:https";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
-import { PluginSandbox } from "../src/core/pluginSandbox.ts";
+import { buildBwrapArgs, probeBwrapAvailable, runBwrapCommand } from "../src/core/microSandbox.ts";
+import { PluginNetBroker } from "../src/core/pluginNetBroker.ts";
+import { CA_CERTIFICATE_PATHS, PluginSandbox } from "../src/core/pluginSandbox.ts";
 import { signPluginManifest, type PluginPermissionScope } from "../src/core/pluginSdk.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 
@@ -275,5 +279,120 @@ describe.skipIf(!bwrapReady)(
       const none = await sandbox().execute(plugin);
       expect((none.result as { settings: unknown }).settings).toEqual({});
     });
+
+    it("still reaches the network when TMPDIR is too long for a unix socket path", async () => {
+      const srv = await countingHttpServer("LONG_TMPDIR_OK");
+      const base = await mkdtemp(join(tmpdir(), "astra-longtmp-"));
+      cleanups.push(() => rm(base, { recursive: true, force: true }));
+      const longDir = join(base, "x".repeat(60), "y".repeat(60));
+      await mkdir(longDir, { recursive: true });
+      const saved = process.env["TMPDIR"];
+      process.env["TMPDIR"] = longDir;
+      try {
+        const plugin = signed(
+          "com.astra.net.long-tmpdir",
+          ["connect_mcp"],
+          `export default async (p) => await (await fetch("http://127.0.0.1:" + p.port + "/")).text();`,
+        );
+        const res = await sandbox().execute({
+          ...plugin,
+          input: { port: srv.port },
+          networkDestinations: [`127.0.0.1:${srv.port}`],
+        });
+        expect(res.reason ?? "").toBe("");
+        expect(res.result).toBe("LONG_TMPDIR_OK");
+      } finally {
+        if (saved === undefined) delete process.env["TMPDIR"];
+        else process.env["TMPDIR"] = saved;
+      }
+    });
+
+    it("binds certificate bundles for TLS, never the whole of /etc/ssl or /etc/pki", () => {
+      // /etc/ssl/private (and /etc/pki/tls/private) hold private keys; only bundles are bound.
+      expect(CA_CERTIFICATE_PATHS).toContain("/etc/ssl/certs");
+      for (const path of CA_CERTIFICATE_PATHS) {
+        expect(["/etc/ssl", "/etc/pki", "/etc/pki/tls"]).not.toContain(path);
+        expect("/etc/ssl/private".startsWith(`${path}/`), path).toBe(false);
+        expect("/etc/pki/tls/private".startsWith(`${path}/`), path).toBe(false);
+      }
+    });
+  },
+);
+
+describe.skipIf(!bwrapReady)(
+  "the broker refuses raw requests from inside a real bwrap sandbox",
+  () => {
+    it("refuses metadata and undeclared destinations written straight to the socket, past any shim", async () => {
+      const declared = await countingHttpServer("DECLARED");
+      const other = await countingHttpServer("OTHER");
+      const scratch = await mkdtemp(join("/tmp", "astra-rawbroker-"));
+      cleanups.push(() => rm(scratch, { recursive: true, force: true }));
+      const broker = await PluginNetBroker.listen({
+        socketPath: join(scratch, ".net.sock"),
+        destinations: [{ host: "127.0.0.1", port: declared.port }],
+      });
+      cleanups.push(() => broker.close());
+      // No guard, no --permission: a plugin that got past both still has only this socket.
+      await writeFile(
+        join(scratch, "probe.mjs"),
+        `import net from "node:net";
+       const raw = (line) => new Promise((resolve) => {
+         const s = net.connect({ path: "/work/.net.sock" });
+         let data = "";
+         s.on("data", (c) => (data += c));
+         s.on("error", (e) => resolve("ERROR:" + e.code));
+         s.on("close", () => resolve(data));
+         s.write(line + "\\nGET / HTTP/1.0\\r\\n\\r\\n");
+       });
+       const direct = () => new Promise((resolve) => {
+         const s = net.connect(${other.port}, "127.0.0.1");
+         s.on("connect", () => { s.destroy(); resolve("connected"); });
+         s.on("error", (e) => resolve(e.code));
+       });
+       const out = {
+         metadata: await raw("CONNECT 169.254.169.254 80"),
+         metadataMapped: await raw("CONNECT ::ffff:a9fe:a9fe 80"),
+         undeclared: await raw("CONNECT 127.0.0.1 ${other.port}"),
+         declared: await raw("CONNECT 127.0.0.1 ${declared.port}"),
+         directTcp: await direct(),
+       };
+       console.log(JSON.stringify(out));`,
+      );
+      const args = buildBwrapArgs({
+        runtime: "node",
+        scratchDir: scratch,
+        scriptFilename: "probe.mjs",
+        inputMounts: [],
+        cpuSeconds: 10,
+        memoryMb: 256,
+        extraLimits: { nodeDataBytes: 1024 * 1024 * 1024 },
+        workTmpfs: {
+          sizeBytes: 8 * 1024 * 1024,
+          files: [
+            { hostPath: join(scratch, "probe.mjs"), name: "probe.mjs" },
+            { hostPath: join(scratch, ".net.sock"), name: ".net.sock", writable: true },
+          ],
+        },
+      });
+      expect(args).toContain("--unshare-net");
+      const run = await runBwrapCommand(args, { scratchDir: scratch, wallMs: 30_000 });
+      expect(run.stdout, `bwrap probe failed: ${run.stderr}`).toContain("{");
+      const out = JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "{}") as Record<
+        string,
+        string
+      >;
+      expect(out["metadata"]).toBe("");
+      expect(out["metadataMapped"]).toBe("");
+      expect(out["undeclared"]).toBe("");
+      expect(out["declared"]).toContain("DECLARED");
+      // The sandbox's own network namespace has no route to the host's loopback services.
+      expect(out["directTcp"]).toBe("ECONNREFUSED");
+      expect(other.hits()).toBe(0);
+      expect(declared.hits()).toBe(1);
+      const refusals = broker.events.filter((e) => !e.allowed).map((e) => e.reason ?? "");
+      expect(refusals).toHaveLength(3);
+      expect(refusals[0]).toMatch(/not a destination this plugin declared/);
+      expect(refusals[2]).toMatch(/not a destination this plugin declared/);
+    }, 60_000);
   },
 );

@@ -11,6 +11,7 @@ import { inspectMemoryItem } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import { PeerStateSyncEngine, syncWithLanPeer } from "../core/peerSync.ts";
 import { PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
+import { astraListenerPorts, describePluginNetDestinations } from "../core/pluginSandbox.ts";
 import {
   checkPluginPlatformSupport,
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
@@ -328,6 +329,14 @@ export async function buildWave2Snapshot(
           ? "Global signedPlugins flag (tier10.signedPlugins) is disabled."
           : undefined;
     const isEnabled = isApproved && verifiedSignature && platformCheck.ok;
+    const allowMcp = manifest.permissions.includes("connect_mcp");
+    const allowWeb = manifest.permissions.includes("read_web");
+    const network = describePluginNetDestinations(manifest, {
+      allowMcp,
+      allowWeb,
+      configured: wave2.pluginConnections[manifest.id]?.destinations ?? [],
+      reservedLoopbackPorts: astraListenerPorts(cfg),
+    });
     plugins.push({
       id: manifest.id,
       name: manifest.name,
@@ -350,6 +359,9 @@ export async function buildWave2Snapshot(
         readOnly: t.readOnly,
         ...(t.endpointHost ? { endpointHost: t.endpointHost } : {}),
       })),
+      networkDestinations: network.ok ? network.views : [],
+      ...(allowWeb ? { publicWeb: true } : {}),
+      ...(network.ok ? {} : { networkError: network.reason }),
     });
   }
 

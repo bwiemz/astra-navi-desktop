@@ -97,7 +97,11 @@ import {
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
 } from "../core/peerSync.ts";
-import { PluginSandbox, type PluginSandboxResult } from "../core/pluginSandbox.ts";
+import {
+  astraListenerPorts,
+  PluginSandbox,
+  type PluginSandboxResult,
+} from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
   type PluginPermissionScope,
@@ -930,6 +934,7 @@ export class AstraDaemon {
         pluginsDir,
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
+        reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
         ...(this.options.pluginSandboxOptions?.platform !== undefined
           ? { platform: this.options.pluginSandboxOptions.platform }
           : {}),

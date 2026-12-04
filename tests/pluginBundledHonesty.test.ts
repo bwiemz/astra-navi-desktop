@@ -7,6 +7,8 @@
  */
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { join } from "node:path";
@@ -390,7 +392,7 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     let hits = 0;
     const server = createHttpServer((req, res) => {
       hits += 1;
-      res.statusCode = req.url === "/failing" ? 503 : 200;
+      res.statusCode = req.url === "/failing" ? 503 : req.url === "/missing" ? 404 : 200;
       res.end("ok");
     });
     const live = await listen(server);
@@ -404,19 +406,22 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
           `http://127.0.0.1:${live}/health`,
           `http://127.0.0.1:${dead}/`,
           `http://127.0.0.1:${live}/failing`,
+          `http://127.0.0.1:${live}/missing`,
         ],
       },
       [`127.0.0.1:${live}`, `127.0.0.1:${dead}`],
     );
     expect(res["ok"]).toBe(true);
-    expect(hits).toBe(2);
+    expect(hits).toBe(3);
     const probes = res["probes"] as Array<{ url: string; reachable: boolean; httpStatus?: number }>;
-    expect(probes).toHaveLength(3);
+    expect(probes).toHaveLength(4);
     expect(probes[0]).toMatchObject({ reachable: true, healthy: true, httpStatus: 200 });
     expect(probes[1]).toMatchObject({ reachable: false, healthy: false });
     // A 503 answered, but it is not healthy.
     expect(probes[2]).toMatchObject({ reachable: true, healthy: false, httpStatus: 503 });
-    expect(res).toMatchObject({ endpointsAnswering: 2, endpointsHealthy: 1 });
+    // A 404 answered too, but only a 2xx counts as healthy.
+    expect(probes[3]).toMatchObject({ reachable: true, healthy: false, httpStatus: 404 });
+    expect(res).toMatchObject({ endpointsAnswering: 3, endpointsHealthy: 1 });
     // Nothing that was not measured is reported as healthy, and with GPU/CPU/power unmeasured
     // there is no "safe to run heavy jobs" verdict.
     expect(res).toMatchObject({
@@ -427,6 +432,22 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     });
     expect(res["unmeasured"]).toEqual(["gpu", "cpu", "power", "smart", "pool"]);
     expect(res).not.toHaveProperty("snapshot");
+
+    // Empty command output is not output: nothing is parsed from it or marked measured.
+    const blank = await run(
+      "homelab-ops",
+      "plugin:homelab.health_summary",
+      { smartOutput: "", upscOutput: "  \n", zpoolOutput: "" },
+      { homelabHealthUrls: [`http://127.0.0.1:${live}/health`] },
+      [`127.0.0.1:${live}`],
+    );
+    expect(blank).toMatchObject({ ok: true, smart: null, ups: null, poolHealth: "unknown" });
+    expect(blank["unmeasured"]).toEqual(["gpu", "cpu", "power", "smart", "pool"]);
+    const parsedBlank = await run("homelab-ops", "plugin:homelab.smart_parse", {
+      smartOutput: "",
+      upscOutput: "",
+    });
+    expect(parsedBlank).toMatchObject({ smart: null, ups: null, poolHealth: "unknown" });
 
     const unconfigured = await run("homelab-ops", "plugin:homelab.health_summary", {});
     expect(unconfigured["ok"]).toBe(false);
@@ -464,5 +485,45 @@ describe.skipIf(!bwrapReady)("bundled plugin tools report what really happened",
     expect(timer["ok"]).toBe(false);
     const note = await run("lan-game-copilot", "plugin:game.overlay_note", { text: "push mid" });
     expect(note["ok"]).toBe(false);
+  }, 90_000);
+
+  it("local-vault-rag: index_status reports the vault, not an empty per-call index", async () => {
+    const ws = await mkdtemp(join(tmpdir(), "astra-vault-status-"));
+    cleanups.push(() => rm(ws, { recursive: true, force: true }));
+    await writeFile(join(ws, "a.md"), "# Backups\nZFS snapshots run nightly.\n");
+    await writeFile(join(ws, "b.md"), "# Network\nThe NAS lives on the LAN.\n");
+    const sb = new PluginSandbox({
+      trustedPublicKeysPem: [publicKey],
+      timeoutMs: 15_000,
+      workspaceDir: ws,
+    });
+    cleanups.push(() => sb.dispose());
+    const res = await sb.execute({
+      ...bundled("local-vault-rag"),
+      action: "plugin:vault.index_status",
+      input: {},
+      trustMode: "bundled",
+    });
+    expect(res.reason ?? "").toBe("");
+    // This used to answer { files: 0, chunks: 0 } on every call.
+    expect(res.result).toMatchObject({ files: 2, indexedThisCall: true });
+    expect((res.result as { chunks: number }).chunks).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("lan-game-copilot: the HTTP form of official_telemetry says it needs an endpoint, and connects nowhere", async () => {
+    let hits = 0;
+    const server = createHttpServer((_req, res) => {
+      hits += 1;
+      res.end("{}");
+    });
+    const port = await listen(server);
+    const res = await run("lan-game-copilot", "plugin:game.official_telemetry", {
+      game: "factorio",
+      host: "127.0.0.1",
+      port,
+    });
+    expect(res["ok"]).toBe(false);
+    expect(String(res["reason"])).toMatch(/Needs a configured endpoint/);
+    expect(hits).toBe(0);
   }, 90_000);
 });
