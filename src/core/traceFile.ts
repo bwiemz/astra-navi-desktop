@@ -19,10 +19,16 @@ export class TraceFile {
     this.log = new SealedLog(file);
   }
 
-  /** Seals the records from now on, and any an older version left in plain text. */
-  async useEncryptedStore(enc: EncryptedStore): Promise<void> {
+  /**
+   * Seals the records from now on, and any an older version left in plain text. With
+   * `readOnly`, only reads them: nothing on disk is changed (see `SealedLog`).
+   */
+  async useEncryptedStore(
+    enc: EncryptedStore,
+    options: { readOnly?: boolean } = {},
+  ): Promise<void> {
     try {
-      await this.log.useEncryptedStore(enc);
+      await this.log.useEncryptedStore(enc, options);
     } catch (error) {
       console.warn("[trace] the earlier records of replies could not be sealed:", error);
     }

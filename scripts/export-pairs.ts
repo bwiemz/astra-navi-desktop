@@ -10,8 +10,8 @@
  * In her data folder the records are sealed (`traces.enc` and its closed segments), so it is
  * opened with her key the way the daemon opens it: ASTRA_NAVI_PASSPHRASE when that is set,
  * otherwise the OS keyring. `--live` adds the examples she set aside herself while records were
- * kept (`TrainingSink`), sealed the same way. A plain copy an older version left there is
- * sealed first, as her next start would do; nothing else in the folder is changed.
+ * kept (`TrainingSink`), sealed the same way. Both are only read: nothing in the folder is
+ * changed, so it is safe while she runs (a plain copy an older version left is read as it is).
  *
  * Formats:
  * - "raw" (default): corrected and clean trajectory summaries (backward compatible).
@@ -221,7 +221,9 @@ async function readTraces(path: string): Promise<TurnTrace[]> {
   const kept = tracesFile(folder);
   if (isFolder || resolve(path) === resolve(kept)) {
     const traceFile = new TraceFile(kept);
-    if (await holdsSealed(folder, kept)) await traceFile.useEncryptedStore(storeFor(folder));
+    if (await holdsSealed(folder, kept)) {
+      await traceFile.useEncryptedStore(storeFor(folder), { readOnly: true });
+    }
     return traceFile.readAll();
   }
   return parseLines(await readFile(path, "utf8")) as TurnTrace[];
@@ -236,7 +238,7 @@ async function readLive(folder: string): Promise<{ pairs: PreferencePair[]; sft:
   const sealed =
     (await holdsSealed(folder, trainingPairsFile(folder))) ||
     (await holdsSealed(folder, distilledSftFile(folder)));
-  if (sealed) await sink.useEncryptedStore(storeFor(folder));
+  if (sealed) await sink.useEncryptedStore(storeFor(folder), { readOnly: true });
   return { pairs: await sink.readPairs(), sft: await sink.readSft() };
 }
 

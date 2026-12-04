@@ -208,6 +208,24 @@ describe("export-pairs --traces with her sealed records", () => {
     expect(await snapshot(dataDir)).toEqual(before);
   }, 60_000);
 
+  it("only reads: a plain copy an older version left beside the sealed records is read where it is", async () => {
+    const dataDir = await folderWithSealedRecords();
+    // Left by an older version (or written by one since), and not yet sealed by her next start.
+    const older = trace({ said: "CanaryExportOlderPlainOtter", reply: ANSWERED });
+    await writeFile(join(dataDir, "traces.jsonl"), `${JSON.stringify(older)}\n`, { mode: 0o600 });
+    const before = await snapshot(dataDir);
+    const out = await makeTempDir("astra-export-out-");
+
+    const rawOut = join(out, "raw.jsonl");
+    const result = await exportPairs(["--traces", dataDir, "--out", rawOut], PASSPHRASE);
+    expect(result.code).toBe(0);
+    const raw = await readFile(rawOut, "utf8");
+    expect(raw).toContain("CanaryExportOlderPlainOtter");
+    expect(raw).toContain(ASKED);
+    // Nothing sealed, numbered or deleted: a daemon running beside it numbers its own segments.
+    expect(await snapshot(dataDir)).toEqual(before);
+  }, 60_000);
+
   it("refuses with a plain message when the passphrase is wrong, and writes nothing", async () => {
     const dataDir = await folderWithSealedRecords();
     const out = await makeTempDir("astra-export-out-");
