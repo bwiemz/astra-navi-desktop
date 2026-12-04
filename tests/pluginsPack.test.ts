@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { execute as executeCodingCompanion } from "../plugins/coding-companion/index.ts";
 import {
@@ -10,7 +10,10 @@ import {
 } from "../plugins/creative-pipeline/index.ts";
 import { createHomeAssistantMqttPlugin } from "../plugins/home-assistant-mqtt/index.ts";
 import { createHomelabOpsPlugin } from "../plugins/homelab-ops/index.ts";
-import { createLanGameCopilotPlugin } from "../plugins/lan-game-copilot/index.ts";
+import {
+  createLanGameCopilotPlugin,
+  execute as executeLanGameCopilot,
+} from "../plugins/lan-game-copilot/index.ts";
 import {
   createLocalVaultRagPlugin,
   execute as executeLocalVaultRag,
@@ -190,6 +193,110 @@ describe("Post-v1 Signed Opt-In Plugin Ecosystem Pack (Track 4)", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Tier-5 Finding 1: resolves dangling symlinks & rejects symlink loops across creative-pipeline, coding-companion, local-vault-rag, and lan-game-copilot", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "astra-dangling-sym-"));
+    try {
+      const wsDir = join(baseDir, "ws");
+      const missingHomeSsh = join(baseDir, "missing-home", ".ssh");
+      const missingOutside = join(baseDir, "missing-outside");
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(join(wsDir, "public.md"), "# Public\nSafe workspace doc.\n", "utf8");
+
+      const sshLink = join(wsDir, "ssh-link");
+      const relSshLink = join(wsDir, "rel-ssh-link");
+      const outsideLink = join(wsDir, "outside-link");
+      const loopA = join(wsDir, "loop-a");
+      const loopB = join(wsDir, "loop-b");
+      symlinkSync(missingHomeSsh, sshLink);
+      symlinkSync(relative(wsDir, missingHomeSsh), relSshLink);
+      symlinkSync(missingOutside, outsideLink);
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+
+      // 1. creative-pipeline
+      const creative = createCreativePipelinePlugin({ approvedRenderRoots: [wsDir] });
+      const cSsh = await creative.handleTool("plugin:creative.validate_output_path", {
+        outputDir: join(sshLink, "renders"),
+      });
+      expect(cSsh["ok"]).toBe(false);
+      expect(String(cSsh["reason"] ?? "")).toMatch(/sensitive/i);
+
+      const cRelSsh = await creative.handleTool("plugin:creative.validate_output_path", {
+        outputDir: join(relSshLink, "renders"),
+      });
+      expect(cRelSsh["ok"]).toBe(false);
+      expect(String(cRelSsh["reason"] ?? "")).toMatch(/sensitive/i);
+
+      const cOut = await creative.handleTool("plugin:creative.validate_output_path", {
+        outputDir: join(outsideLink, "renders"),
+      });
+      expect(cOut["ok"]).toBe(false);
+      expect(String(cOut["reason"] ?? "")).toMatch(/outside approved render roots/i);
+
+      const cLoop = await creative.handleTool("plugin:creative.validate_output_path", {
+        outputDir: join(loopA, "renders"),
+      });
+      expect(cLoop["ok"]).toBe(false);
+
+      const cValidNewSub = await creative.handleTool("plugin:creative.validate_output_path", {
+        outputDir: join(wsDir, "renders", "new-sub"),
+      });
+      expect(cValidNewSub["ok"]).toBe(true);
+
+      // 2. coding-companion
+      for (const badTarget of [
+        join(sshLink, "config"),
+        join(relSshLink, "config"),
+        join(outsideLink, "file.ts"),
+        join(loopA, "file.ts"),
+      ]) {
+        await expect(
+          executeCodingCompanion(
+            { tool: "plugin:code.diagnostics", args: { path: badTarget } },
+            { action: "plugin:code.diagnostics", workspaceDir: wsDir },
+          ),
+        ).rejects.toThrow(/outside the workspace/i);
+      }
+      const okDiag = await executeCodingCompanion(
+        { tool: "plugin:code.diagnostics", args: { path: join(wsDir, "src", "new-file.ts") } },
+        { action: "plugin:code.diagnostics", workspaceDir: wsDir },
+      );
+      expect(okDiag["total"]).toBe(0);
+
+      // 3. local-vault-rag
+      const rag = createLocalVaultRagPlugin({ approvedRoots: [wsDir] });
+      const vSsh = rag.index.isAllowedPath(join(sshLink, "id_rsa"));
+      expect(vSsh.ok).toBe(false);
+      if (!vSsh.ok) expect(vSsh.reason).toMatch(/sensitive|private/i);
+
+      const vOut = rag.index.isAllowedPath(join(outsideLink, "note.md"));
+      expect(vOut.ok).toBe(false);
+      if (!vOut.ok) expect(vOut.reason).toMatch(/outside approved vault roots|escapes/i);
+
+      const vLoop = rag.index.isAllowedPath(join(loopA, "note.md"));
+      expect(vLoop.ok).toBe(false);
+
+      expect(rag.index.isAllowedPath(join(wsDir, "public.md")).ok).toBe(true);
+
+      // 4. lan-game-copilot
+      for (const badTelemetry of [
+        join(sshLink, "telemetry.json"),
+        join(relSshLink, "telemetry.json"),
+        join(outsideLink, "telemetry.json"),
+        join(loopA, "telemetry.json"),
+      ]) {
+        await expect(
+          executeLanGameCopilot(
+            { tool: "plugin:game.official_telemetry", args: { game: "factorio", filePath: badTelemetry } },
+            { action: "plugin:game.official_telemetry", approvedTelemetryDirs: [wsDir] },
+          ),
+        ).rejects.toThrow(/outside approved|sensitive|symlink loop/i);
+      }
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
     }
   });
 });

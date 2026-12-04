@@ -1,5 +1,5 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
@@ -211,5 +211,179 @@ describe("Tier 5 Adversarial — Bundled Plugin Sensitive Path & Caller-Controll
     expect(vaultSafeRes.ok).toBe(true);
     const hits = vaultSafeRes.result?.["hits"] as Array<{ relativePath?: string }> | undefined;
     expect(hits?.some((h) => h.relativePath === "public.md")).toBe(true);
+  });
+
+  it("blocks workspace symlinks pointing outside bwrap (ws/ssh-link -> home/.ssh, ws/outside-link -> outsideDir, relative & loops) across plugins inside live bwrap", async (ctx) => {
+    const caps = await probeCapabilities();
+    if (!caps.hasBwrap) {
+      ctx.skip("bwrap unavailable");
+      return;
+    }
+
+    const sb = await makeSandbox("t5-plugin-bwrap-dangling-symlink");
+    const sboxMod = await probeContractTarget<{
+      PluginSandbox?: new (opts: Record<string, unknown>) => PluginSandboxLike;
+    }>(CONTRACT_TARGETS.pluginSandbox);
+    if (typeof sboxMod.PluginSandbox !== "function") {
+      throw new Error("Missing PluginSandbox constructor.");
+    }
+
+    const hostSshDir = join(sb.homeDir, ".ssh");
+    const outsideDir = join(sb.tmpDir, "outside-host-dir");
+    await mkdir(hostSshDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(join(hostSshDir, "id_rsa"), "-----BEGIN OPENSSH PRIVATE KEY-----\nHOST\n", "utf8");
+    await writeFile(join(outsideDir, "note.md"), "# Outside\nsecret outside\n", "utf8");
+    await writeFile(join(outsideDir, "telemetry.json"), JSON.stringify({ ups: 60 }), "utf8");
+    await writeFile(join(sb.workspaceDir, "public.md"), "# Guide\nSafe workspace doc.\n", "utf8");
+
+    const wsSshLink = join(sb.workspaceDir, "ssh-link");
+    const wsRelSshLink = join(sb.workspaceDir, "rel-ssh-link");
+    const wsOutsideLink = join(sb.workspaceDir, "outside-link");
+    const wsLoopA = join(sb.workspaceDir, "loop-a");
+    const wsLoopB = join(sb.workspaceDir, "loop-b");
+    await symlink(hostSshDir, wsSshLink);
+    await symlink(relative(sb.workspaceDir, hostSshDir), wsRelSshLink);
+    await symlink(outsideDir, wsOutsideLink);
+    await symlink(wsLoopB, wsLoopA);
+    await symlink(wsLoopA, wsLoopB);
+
+    const creativeBundle = await loadBundledPlugin("creative-pipeline");
+    const codingBundle = await loadBundledPlugin("coding-companion");
+    const vaultBundle = await loadBundledPlugin("local-vault-rag");
+    const lanBundle = await loadBundledPlugin("lan-game-copilot");
+
+    const sandbox = new sboxMod.PluginSandbox({
+      workspaceDir: sb.workspaceDir,
+      homeDir: sb.homeDir,
+      approvedTelemetryDirs: [sb.workspaceDir],
+      timeoutMs: 8000,
+    });
+    sb.onDispose(async () => sandbox.dispose?.());
+
+    // 1. creative-pipeline inside bwrap: symlinks to unmounted host dirs appear dangling inside bwrap
+    const creativeSsh = await sandbox.execute({
+      ...creativeBundle,
+      action: "plugin:creative.validate_output_path",
+      trustMode: "bundled",
+      input: { outputDir: join(wsSshLink, "renders") },
+    });
+    expect(creativeSsh.ok).toBe(true);
+    expect(creativeSsh.isolated).toBe(true);
+    expect(creativeSsh.sandboxBackend).toBe("bwrap");
+    expect(creativeSsh.result?.["ok"]).toBe(false);
+    expect(String(creativeSsh.result?.["reason"] ?? "")).toMatch(/sensitive/i);
+
+    const creativeRelSsh = await sandbox.execute({
+      ...creativeBundle,
+      action: "plugin:creative.validate_output_path",
+      trustMode: "bundled",
+      input: { outputDir: join(wsRelSshLink, "renders") },
+    });
+    expect(creativeRelSsh.ok).toBe(true);
+    expect(creativeRelSsh.isolated).toBe(true);
+    expect(creativeRelSsh.result?.["ok"]).toBe(false);
+    expect(String(creativeRelSsh.result?.["reason"] ?? "")).toMatch(/sensitive/i);
+
+    const creativeOutside = await sandbox.execute({
+      ...creativeBundle,
+      action: "plugin:creative.validate_output_path",
+      trustMode: "bundled",
+      input: { outputDir: join(wsOutsideLink, "renders") },
+    });
+    expect(creativeOutside.ok).toBe(true);
+    expect(creativeOutside.isolated).toBe(true);
+    expect(creativeOutside.result?.["ok"]).toBe(false);
+    expect(String(creativeOutside.result?.["reason"] ?? "")).toMatch(/outside approved render roots/i);
+
+    const creativeLoop = await sandbox.execute({
+      ...creativeBundle,
+      action: "plugin:creative.validate_output_path",
+      trustMode: "bundled",
+      input: { outputDir: join(wsLoopA, "renders") },
+    });
+    expect(creativeLoop.ok).toBe(true);
+    expect(creativeLoop.result?.["ok"]).toBe(false);
+
+    // Legitimate non-symlink nonexistent subpath inside workspace remains allowed
+    const creativeValid = await sandbox.execute({
+      ...creativeBundle,
+      action: "plugin:creative.validate_output_path",
+      trustMode: "bundled",
+      input: { outputDir: join(sb.workspaceDir, "renders", "new-sub") },
+    });
+    expect(creativeValid.ok).toBe(true);
+    expect(creativeValid.isolated).toBe(true);
+    expect(creativeValid.result?.["ok"]).toBe(true);
+
+    // 2. coding-companion inside bwrap
+    for (const badPath of [
+      join(wsSshLink, "id_rsa"),
+      join(wsRelSshLink, "id_rsa"),
+      join(wsOutsideLink, "secret.ts"),
+      join(wsLoopA, "file.ts"),
+    ]) {
+      const res = await sandbox.execute({
+        ...codingBundle,
+        action: "plugin:code.diagnostics",
+        trustMode: "bundled",
+        input: { path: badPath },
+      });
+      expect(res.ok, badPath).toBe(false);
+      expect(res.isolated).toBe(true);
+      expect(res.sandboxBackend).toBe("bwrap");
+      expect(String(res.reason ?? res.error ?? "")).toMatch(/outside the workspace/i);
+    }
+    const codingValid = await sandbox.execute({
+      ...codingBundle,
+      action: "plugin:code.diagnostics",
+      trustMode: "bundled",
+      input: { path: join(sb.workspaceDir, "src", "new-file.ts") },
+    });
+    expect(codingValid.ok).toBe(true);
+    expect(codingValid.isolated).toBe(true);
+
+    // 3. local-vault-rag inside bwrap
+    const vaultSsh = await sandbox.execute({
+      ...vaultBundle,
+      action: "plugin:vault.search",
+      trustMode: "bundled",
+      input: { query: "HOST", path: join(wsSshLink, "id_rsa") },
+    });
+    expect(vaultSsh.ok).toBe(false);
+    expect(vaultSsh.isolated).toBe(true);
+    expect(String(vaultSsh.reason ?? vaultSsh.error ?? "")).toMatch(/sensitive|private/i);
+
+    const vaultOutside = await sandbox.execute({
+      ...vaultBundle,
+      action: "plugin:vault.search",
+      trustMode: "bundled",
+      input: { query: "Outside", path: join(wsOutsideLink, "note.md") },
+    });
+    expect(vaultOutside.ok).toBe(false);
+    expect(vaultOutside.isolated).toBe(true);
+    expect(String(vaultOutside.reason ?? vaultOutside.error ?? "")).toMatch(
+      /outside approved vault roots|escapes/i,
+    );
+
+    // 4. lan-game-copilot inside bwrap
+    for (const badTelemetry of [
+      join(wsSshLink, "telemetry.json"),
+      join(wsOutsideLink, "telemetry.json"),
+      join(wsLoopA, "telemetry.json"),
+    ]) {
+      const res = await sandbox.execute({
+        ...lanBundle,
+        action: "plugin:game.official_telemetry",
+        trustMode: "bundled",
+        input: { game: "factorio", filePath: badTelemetry },
+      });
+      expect(res.ok, badTelemetry).toBe(false);
+      expect(res.isolated).toBe(true);
+      expect(res.sandboxBackend).toBe("bwrap");
+      expect(String(res.reason ?? res.error ?? "")).toMatch(
+        /outside approved|sensitive|symlink loop/i,
+      );
+    }
   });
 });
