@@ -135,9 +135,10 @@ async function brainWithScript(
     memory,
     manager,
     dispose: async () => {
-      brain.interrupt();
-      await brain.whenIdle();
-      engine.dispose();
+      // dispose() also waits for the conversation save each turn queues, which would
+      // otherwise still be writing into the temp folder while afterEach removes it
+      // (ENOTEMPTY); it disposes the engine too.
+      await brain.dispose();
       store.close();
     },
   };
