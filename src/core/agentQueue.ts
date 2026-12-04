@@ -33,13 +33,18 @@ export interface AgentJob {
   output?: unknown;
   error?: string;
   approvalId?: string;
+  /** Why the job is waiting for a yes, when it is not a plain approval: shown with the job. */
+  note?: string;
 }
 
 /**
  * What a job's `run` is given. `signal` aborts when the job is paused, cancelled, taken over,
  * completed or failed from outside, or runs past its time limit: a run must stop at the next
- * safe point once it fires. The queue keeps the job's slot until `run` has really returned, so
- * a run that ignores the signal still counts against the concurrency limit.
+ * safe point once it fires, and a run that stops before its work is done must throw. Returning
+ * means the work is done: if a pause or a takeover came in the meantime, the queue still keeps
+ * what the run returned and marks the job done, so resuming it does not do the work twice. The
+ * queue keeps the job's slot until `run` has really returned, so a run that ignores the signal
+ * still counts against the concurrency limit.
  */
 export interface AgentJobRunContext {
   job: AgentJob;
@@ -57,6 +62,14 @@ export interface AgentJobSpec {
   approvalId?: string;
   /** Longest one run may take before it is stopped and the job failed. Defaults to the queue's. */
   timeoutMs?: number;
+  /**
+   * Whether running the job again from the start is harmless. Defaults to true. Set it false
+   * for a job whose run acts on the world as it goes and cannot carry on from where it was
+   * stopped, such as a chat task: its turn may already have done part of its work. When a
+   * pause or a takeover stops such a run partway, resuming the job (or handing the workspace
+   * back) does not start it again; it waits for approval first, with a `note` saying why.
+   */
+  idempotent?: boolean;
   run?: (ctx: AgentJobRunContext) => Promise<unknown>;
 }
 
@@ -90,10 +103,13 @@ interface InternalJobEntry {
   seq: number;
   requiresApproval: boolean;
   timeoutMs: number;
+  idempotent: boolean;
   run?: (ctx: AgentJobRunContext) => Promise<unknown>;
   controller?: AbortController;
   /** True from the moment `run` is called until it has settled, whatever the job's state says. */
   inFlight: boolean;
+  /** A run of this job was stopped before it returned, and nobody has said to run it again. */
+  stoppedPartway: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -189,8 +205,28 @@ export class AgentQueueManager {
       clearTimeout(entry.timer);
       entry.timer = undefined;
     }
+    if (entry.inFlight) entry.stoppedPartway = true;
     entry.controller?.abort(new Error(why));
     entry.controller = undefined;
+  }
+
+  /**
+   * Where a stopped job goes when it may run again: back in the queue, or, for a job that is
+   * not safe to run twice and was stopped partway, to wait for a yes first.
+   */
+  private requeueOrAsk(entry: InternalJobEntry): "queued" | "waiting_approval" {
+    if (!entry.idempotent && entry.stoppedPartway) {
+      entry.job.note =
+        "This job was stopped partway and may already have done some of its work. Running " +
+        "it again starts it from the beginning and may repeat that work; resume it again to " +
+        "go ahead.";
+      this.setState(entry, "waiting_approval");
+      this.emit("waiting_approval", entry.job);
+      return "waiting_approval";
+    }
+    this.setState(entry, "queued");
+    this.emit("resumed", entry.job);
+    return "queued";
   }
 
   async enqueue(spec: AgentJobSpec): Promise<AgentJob> {
@@ -240,7 +276,9 @@ export class AgentQueueManager {
       seq: this.nextSeq++,
       requiresApproval: Boolean(spec.requiresApproval),
       timeoutMs: clampTimeout(spec.timeoutMs, this.jobTimeoutMs),
+      idempotent: spec.idempotent !== false,
       inFlight: false,
+      stoppedPartway: false,
       ...(spec.run ? { run: spec.run } : {}),
     };
     this.jobs.set(id, entry);
@@ -311,11 +349,19 @@ export class AgentQueueManager {
         entry.timer = undefined;
         entry.controller = undefined;
       }
-      if (current && entry.job.state === "running" && !controller.signal.aborted) {
+      // A run stopped by a pause or a takeover that still finished has done its work: keep
+      // what it returned and finish the job, rather than run it again on resume.
+      const finishedAnyway =
+        outcome.ok && controller.signal.aborted && !TERMINAL_AGENT_STATES.has(entry.job.state);
+      if (
+        (current && entry.job.state === "running" && !controller.signal.aborted) ||
+        finishedAnyway
+      ) {
         entry.job.finishedAt = this.now().toISOString();
         if (outcome.ok) {
           this.setState(entry, "done");
           entry.job.output = outcome.output;
+          delete entry.job.note;
           this.emit("done", entry.job);
         } else {
           this.setState(entry, "failed");
@@ -367,8 +413,15 @@ export class AgentQueueManager {
     }
     entry.requiresApproval = false;
     delete entry.job.approvalId;
-    this.setState(entry, "queued");
-    this.emit("resumed", entry.job);
+    if (entry.job.state === "waiting_approval") {
+      // The yes: to a job that needed approval, or to running a stopped job again.
+      entry.stoppedPartway = false;
+      delete entry.job.note;
+      this.setState(entry, "queued");
+      this.emit("resumed", entry.job);
+    } else {
+      this.requeueOrAsk(entry);
+    }
     this.pump();
     return structuredClone(entry.job);
   }
@@ -431,8 +484,7 @@ export class AgentQueueManager {
         this.emit("takeover", entry.job);
         changed = true;
       } else if (control === "agent_control" && entry.job.state === "takeover") {
-        this.setState(entry, "queued");
-        this.emit("resumed", entry.job);
+        this.requeueOrAsk(entry);
         changed = true;
       }
     }
@@ -481,7 +533,9 @@ export interface WorkspaceWorkflowRuntimeRef {
         dryRun?: boolean;
         /**
          * Step approvals: a key from `workflow.preview` (bound to that step and its exact
-         * content), or a bare step id that names exactly one step of the workflow.
+         * content), or a bare step id that names exactly one step of the workflow. A bare id
+         * is bound to the step's content when `run` is called; for a run that happens later
+         * (a queued job), bind it when the approval is given, with `bindStepApprovals`.
          */
         approvedStepIds?: readonly string[];
         /** Stops the run between and within steps. */
@@ -504,6 +558,15 @@ export interface WorkspaceWorkflowRuntimeRef {
     diff(workflowId: string, fromVersion: number, toVersion: number): Promise<unknown>;
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;
+    /**
+     * Binds bare step ids to the steps' current content (keys pass unchanged), so an approval
+     * given now does not cover a step edited before the run.
+     */
+    bindStepApprovals?(
+      workflowId: string,
+      params: Record<string, unknown> | undefined,
+      approvals: readonly string[],
+    ): Promise<string[]>;
   };
   runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
 }

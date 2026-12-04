@@ -10,7 +10,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentQueueManager, type AgentJobRunContext } from "../src/core/agentQueue.ts";
 import { NoSuchControl } from "../src/core/hands.ts";
+import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { WorkflowRecorder, type WorkflowSpec } from "../src/core/workflowRecorder.ts";
 import {
@@ -413,6 +415,79 @@ describe("review: import never replaces a ratified workflow", () => {
     expect(after.steps).toEqual(ratified.steps);
     expect((await recorder.list()).filter((w) => w.slug === original.slug)).toHaveLength(1);
   });
+
+  it("gives imports made at the same moment a slug each, even when they share one", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
+    const recorder = must(daemon.getWorkflowRecorder(), "recorder");
+    // Bundles from elsewhere: one twice over, and another with its own id but the same slug.
+    const srcDir = join(dataDir, "elsewhere");
+    const srcRecorder = new WorkflowRecorder({ dataDir: srcDir });
+    const keys = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const srcRunner = new WorkflowRunner({
+      dataDir: srcDir,
+      workspaceDir,
+      recorder: srcRecorder,
+      signingKeyPair: { publicKeyPem: keys.publicKey, privateKeyPem: keys.privateKey },
+    });
+    const first = await saveWorkflow(srcRecorder, "Weekly Digest", [
+      { id: "read", tier: "os_api", tool: "read_file", args: { path: join(workspaceDir, "a") } },
+    ]);
+    await srcRecorder.save({ ...first, id: `${first.id}-other` });
+    const bundle = await srcRunner.exportWorkflow(first.id);
+    const otherBundle = await srcRunner.exportWorkflow(`${first.id}-other`);
+
+    const importRpc = rpc("workflow.import");
+    const imported = (await Promise.all(
+      [bundle, bundle, otherBundle].map((b) => importRpc({ rawOrPath: b }, RPC_CTX)),
+    )) as WorkflowSpec[];
+
+    const slugs = imported.map((w) => w.slug);
+    expect(new Set(slugs).size).toBe(3);
+    expect(new Set(imported.map((w) => w.id)).size).toBe(3);
+    const stored = await recorder.list();
+    expect(stored.filter((w) => w.slug === first.slug)).toHaveLength(1);
+    expect(new Set(stored.map((w) => w.slug)).size).toBe(stored.length);
+  });
+
+  it("looks at the slugs again when another writer takes the id first", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const recorder = new WorkflowRecorder({ dataDir: join(dataDir, "here") });
+    const runner = new WorkflowRunner({ dataDir: join(dataDir, "here"), workspaceDir, recorder });
+    const srcRecorder = new WorkflowRecorder({ dataDir: join(dataDir, "elsewhere") });
+    const keys = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const srcRunner = new WorkflowRunner({
+      dataDir: join(dataDir, "elsewhere"),
+      workspaceDir,
+      recorder: srcRecorder,
+      signingKeyPair: { publicKeyPem: keys.publicKey, privateKeyPem: keys.privateKey },
+    });
+    const spec = await saveWorkflow(srcRecorder, "Monthly Close", [
+      { id: "read", tier: "os_api", tool: "read_file", args: { path: join(workspaceDir, "a") } },
+    ]);
+    const bundle = await srcRunner.exportWorkflow(spec.id);
+    // Something outside the import (a recording, another process) saves a workflow with the
+    // same id and slug just before the import writes.
+    const saveNew = recorder.saveNew.bind(recorder);
+    vi.spyOn(recorder, "saveNew").mockImplementationOnce(async (wf) => {
+      await recorder.save({ ...wf, name: "Got there first" });
+      return saveNew(wf);
+    });
+
+    const imported = await runner.importWorkflow(bundle);
+
+    expect(imported.id).not.toBe(spec.id);
+    expect(imported.slug).not.toBe(spec.slug);
+    const stored = await recorder.list();
+    expect(stored).toHaveLength(2);
+    expect(new Set(stored.map((w) => w.slug)).size).toBe(2);
+  });
 });
 
 describe("review: pre-checks go through the sensitive-path and secret gates", () => {
@@ -632,6 +707,57 @@ describe("review: the agent queue can stop work", () => {
     expect(existsSync(late)).toBe(false);
   });
 
+  it("binds a bare step id given to a queued job to the step as it was when queued", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const cards: StepCard[] = [];
+    const { daemon, rpc } = await startDaemon(dataDir, workspaceDir, {
+      onAskUserStep: async (card) => {
+        cards.push(card);
+        return false;
+      },
+    });
+    const recorder = must(daemon.getWorkflowRecorder(), "recorder");
+    const out = join(workspaceDir, "out.txt");
+    const wf = await saveWorkflow(recorder, "Write Out", [
+      {
+        id: "write",
+        tier: "os_api",
+        tool: "run_command",
+        args: { command: `printf approved > ${JSON.stringify(out)}` },
+      },
+    ]);
+    const list = rpc("queue.list");
+    const queueHeld = async (id: string) =>
+      rpc("queue.enqueue")(
+        { id, title: id, workflowId: wf.id, approvedStepIds: ["write"], requiresApproval: true },
+        RPC_CTX,
+      );
+
+    // Unchanged between queueing and running: the approval covers the step.
+    await queueHeld("job-same");
+    await rpc("queue.resume")({ id: "job-same" }, RPC_CTX);
+    await vi.waitFor(async () => expect((await jobState(list, "job-same"))?.state).toBe("done"));
+    expect(cards).toHaveLength(0);
+    expect(await readFile(out, "utf8")).toBe("approved");
+    await rm(out);
+
+    // Edited (same id, same place) after queueing: not covered; the user is asked, says no.
+    await queueHeld("job-edited");
+    const current = must(await recorder.load(wf.id), "workflow");
+    const step = must(current.steps[0], "step");
+    await recorder.save({
+      ...current,
+      steps: [{ ...step, args: { command: `printf swapped > ${JSON.stringify(out)}` } }],
+    });
+    await rpc("queue.resume")({ id: "job-edited" }, RPC_CTX);
+    await vi.waitFor(async () =>
+      expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.command).toContain("swapped");
+    expect(existsSync(out)).toBe(false);
+  });
+
   it("frees the slots of stopped jobs whose approval question nobody answered", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
     const cards: StepCard[] = [];
@@ -708,5 +834,114 @@ describe("review: the agent queue can stop work", () => {
     });
     expect(maxLive).toBeLessThanOrEqual(queue.maxConcurrency);
     expect(maxPerJob).toBe(1);
+  });
+});
+
+describe("review: work a stopped job already did is not done again", () => {
+  /** A run that counts itself and stops (throwing) only when told to. */
+  const stoppable =
+    (runs: Map<string, number>, id: string) =>
+    async ({ signal }: AgentJobRunContext): Promise<never> => {
+      runs.set(id, (runs.get(id) ?? 0) + 1);
+      return new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true });
+      });
+    };
+
+  it("keeps what a run returned just as it was paused, instead of running it again", async () => {
+    const queue = new AgentQueueManager({ maxConcurrency: 2 });
+    cleanups.push(() => queue.dispose());
+    const runs = new Map<string, number>();
+    const finish = new Map<string, () => void>();
+    // A run whose work ends just after the pause reaches it, as a turn that was already
+    // writing its last words does.
+    const lateFinisher = (id: string) => async (): Promise<string> => {
+      runs.set(id, (runs.get(id) ?? 0) + 1);
+      await new Promise<void>((resolve) => finish.set(id, resolve));
+      return `${id} sent the email`;
+    };
+    await queue.enqueue({
+      id: "paused",
+      title: "paused",
+      idempotent: false,
+      run: lateFinisher("paused"),
+    });
+    await queue.enqueue({ id: "resumed", title: "resumed", run: lateFinisher("resumed") });
+
+    await queue.pause("paused");
+    await queue.pause("resumed");
+    await queue.resume("resumed");
+    finish.get("paused")?.();
+    finish.get("resumed")?.();
+
+    for (const id of ["paused", "resumed"]) {
+      await vi.waitFor(async () => expect((await queue.get(id))?.state).toBe("done"));
+      expect((await queue.get(id))?.output).toBe(`${id} sent the email`);
+    }
+    await expect(queue.resume("paused")).rejects.toThrow(/terminal state "done"/);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(runs.get("paused")).toBe(1);
+    expect(runs.get("resumed")).toBe(1);
+  });
+
+  it("asks before running a stopped task again, after a pause or a takeover", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-rerun-ask-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaces = new IsolatedWorkspaceManager({ runtimeDir: dir, workspaceDir: dir });
+    const queue = new AgentQueueManager({ maxConcurrency: 3, workspaceManager: workspaces });
+    cleanups.push(async () => {
+      await queue.dispose();
+      await workspaces.dispose();
+    });
+    const ws = await workspaces.create({ name: "ws-rerun" });
+    const runs = new Map<string, number>();
+    await queue.enqueue({
+      id: "task",
+      title: "task",
+      idempotent: false,
+      run: stoppable(runs, "task"),
+    });
+    await queue.enqueue({
+      id: "ws-task",
+      title: "ws-task",
+      workspaceId: ws.id,
+      idempotent: false,
+      run: stoppable(runs, "ws-task"),
+    });
+    await queue.enqueue({ id: "safe", title: "safe", run: stoppable(runs, "safe") });
+    // Never started (no free slot): nothing to repeat, so no question.
+    await queue.enqueue({
+      id: "later",
+      title: "later",
+      idempotent: false,
+      run: stoppable(runs, "later"),
+    });
+    expect((await queue.get("later"))?.state).toBe("queued");
+
+    await queue.pause("task");
+    await queue.pause("safe");
+    await queue.pause("later");
+    await workspaces.takeover(ws.id);
+    await workspaces.handback(ws.id);
+
+    const asked = await queue.resume("task");
+    expect(asked.state).toBe("waiting_approval");
+    expect(asked.note).toMatch(/may already have done some of its work/);
+    expect((await queue.get("ws-task"))?.state).toBe("waiting_approval");
+    expect((await queue.resume("safe")).state).not.toBe("waiting_approval");
+    expect((await queue.resume("later")).state).not.toBe("waiting_approval");
+    await vi.waitFor(() => expect(runs.get("safe")).toBe(2));
+    await vi.waitFor(() => expect(runs.get("later")).toBe(1));
+    expect(runs.get("task")).toBe(1);
+    expect(runs.get("ws-task")).toBe(1);
+
+    // The yes runs it again, from the start.
+    await queue.cancel("safe");
+    await queue.cancel("later");
+    const yes = await queue.resume("task");
+    expect(yes.note).toBeUndefined();
+    await vi.waitFor(() => expect(runs.get("task")).toBe(2));
+    await queue.resume("ws-task");
+    await vi.waitFor(() => expect(runs.get("ws-task")).toBe(2));
   });
 });

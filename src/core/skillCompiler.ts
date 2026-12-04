@@ -11,7 +11,7 @@ import {
 } from "./memory.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { compileSafeRegex } from "./safeRegex.ts";
+import { compileSafeRegex, testSafeRegexSync } from "./safeRegex.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -553,7 +553,7 @@ export function renderSkillSteps(
       }
       if (
         param.pattern &&
-        !compileSafeRegex(param.pattern, `parameter "${param.name}"`).test(raw)
+        !testSafeRegexSync(compileSafeRegex(param.pattern, `parameter "${param.name}"`), raw)
       ) {
         throw new Error(`Parameter "${param.name}" failed format validation.`);
       }
