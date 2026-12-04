@@ -12,6 +12,7 @@ import {
 } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { scrubPersonalDataForCloud } from "./personalData.ts";
 import { isBankingUrl } from "./privacyDefaults.ts";
 import {
   isLocalOnlyLocality,
@@ -127,6 +128,8 @@ export function scrubTextForCloud(
   let out = raw.replace(PRIVATE_KEY_BLOCK_RE, "[hidden-private-key]");
   out = scrubCredentialTokens(out);
   out = withoutSecrets(out);
+  // Card numbers, SSNs, IBANs, and the value in "my password is …" / "my PIN is …".
+  out = scrubPersonalDataForCloud(out);
   // Mask AWS access keys, Bearer/API/Gemini/Anthropic tokens, and emails.
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[hidden]");
   out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[hidden]");
