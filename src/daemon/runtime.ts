@@ -53,7 +53,9 @@ import {
   ScreenTimelineConnector,
   requireSingleConnectorKind,
   type ConnectorKind,
+  type ActiveWindowInfo,
   type ConnectorOptInState,
+  type ConnectorPurgeResult,
 } from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
 import {
@@ -164,6 +166,8 @@ import {
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
+  holdImportedPersona,
+  removeLegacyImportStaging,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -339,6 +343,8 @@ export interface AstraDaemonOptions {
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
+  /** Replaces the desktop's window list for the screen timeline observer (tests). */
+  activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   engineOverrides?: {
     lean: boolean;
     gameOnCard?: () => Promise<string | null>;
@@ -541,6 +547,23 @@ export class AstraDaemon {
   }
   getScreenTimeline(): ScreenTimelineConnector | null {
     return this.screenTimeline;
+  }
+
+  /**
+   * Deletes everything one connector brought in (or one item of it, with `item`) from every
+   * store and index, including notes that came from it and Recall's copies of them.
+   */
+  async purgeConnectorData(
+    target: { kind: unknown } | { item: unknown },
+  ): Promise<ConnectorPurgeResult> {
+    if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+    const result =
+      "kind" in target
+        ? await this.connectorManager.purgeConnector(target.kind)
+        : await this.connectorManager.purgeItem(target.item);
+    this.recall?.drop(result.memoryIds);
+    if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
+    return result;
   }
   getMemoryDreamer(): MemoryDreamer | null {
     return this.memoryDreamer;
@@ -1673,7 +1696,10 @@ export class AstraDaemon {
     applyMcpServers?: boolean;
   }): Promise<
     MigrationImportReport & {
-      appliedSoul: boolean;
+      /** Always false: an imported SOUL.md never becomes her character. */
+      appliedSoul: false;
+      /** True when the SOUL.md persona was kept in `importedPersona` for the owner to read. */
+      soulHeldForReview: boolean;
       appliedMemories: number;
       appliedMcpServers: number;
     }
@@ -1686,27 +1712,12 @@ export class AstraDaemon {
     });
     await this.skillLoader?.discoverIndex();
 
-    let appliedSoul = false;
+    // An imported SOUL.md is another program's text: it is held for the owner to read and
+    // never becomes her character or reaches her instructions.
+    let soulHeldForReview = false;
     if (opts.applySoul && report.soul) {
-      await this.config.update({
-        character: {
-          ...this.config.value.character,
-          displayName: report.soul.displayName,
-          ...(report.soul.userAddress !== undefined
-            ? { userAddress: report.soul.userAddress }
-            : {}),
-          greetingStyle: report.soul.greetingStyle,
-          traits: [...report.soul.traits],
-          speakInThirdPerson: report.soul.speakInThirdPerson,
-          bio: report.soul.bio,
-          source: "custom",
-          sourceName: report.soul.sourceName,
-          untrusted: true,
-          wakeAliasMigrated: true,
-        },
-      });
-      this.brain?.markInstructionsDirty();
-      appliedSoul = true;
+      await this.config.update({ importedPersona: holdImportedPersona(report.soul, opts.from) });
+      soulHeldForReview = true;
     }
 
     let appliedMemories = 0;
@@ -1751,13 +1762,19 @@ export class AstraDaemon {
 
     return {
       ...report,
-      appliedSoul,
+      appliedSoul: false,
+      soulHeldForReview,
       appliedMemories,
       appliedMcpServers,
     };
   }
 
-  async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
+  /**
+   * Runs one dreaming pass if, and only if, the probed machine state allows it. A manual run
+   * (CLI, settings, RPC) gets no way around the gates: the user being present, a game, the
+   * graphics card, battery and heat are read from the machine, never taken from the caller.
+   */
+  async runDreamingNow(): Promise<DreamingReport> {
     if (!this.memoryDreamer) {
       return {
         ran: false,
@@ -1770,6 +1787,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };
@@ -1786,6 +1804,7 @@ export class AstraDaemon {
         skippedOutsideTaintedIds: [],
         quarantinedIds: [],
         conflictsForOwner: [],
+        reviewQueued: [],
         edgesConsolidated: 0,
         vacuumed: false,
       };
@@ -1821,7 +1840,6 @@ export class AstraDaemon {
       };
       const windowState: DreamingWindowState = {
         ...authoritativeProbe,
-        ...(overrideWindow ?? {}),
         enabled,
         localOnly: customProbe.localOnly ?? true,
         inferenceLocalityLeavesMachine:
@@ -2021,6 +2039,9 @@ export class AstraDaemon {
       db: store,
       episodic: this.episodicGraph,
     });
+
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    await removeLegacyImportStaging(this.dataPath).catch(() => false);
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
@@ -2413,6 +2434,17 @@ export class AstraDaemon {
       encryptedStore: encryptedStore ?? undefined,
       exclusionPolicy,
       enabled: screenTimelineEnabled,
+      // Only consulted while the user has turned the connector on; never during a game.
+      observer: {
+        readActiveWindow: async () => {
+          if (this.options.activeWindowProbe) return this.options.activeWindowProbe();
+          const layout = await this.platformAdapter?.windowManager.layout();
+          const focused = layout?.windows.find((w) => w.active && !w.minimized);
+          return focused ? { app: focused.app, title: focused.title } : null;
+        },
+        isGameActive: () => (this.gameWatch?.current()?.game ?? null) !== null,
+        autoPoll: this.options.skipBackgroundTimers !== true,
+      },
     });
     if (screenTimelineEnabled) {
       await this.screenTimeline.start();
@@ -3675,6 +3707,8 @@ export class AstraDaemon {
           results: this.connectorManager.search(query, limit),
         };
       },
+      "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
+      "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(
@@ -3726,36 +3760,8 @@ export class AstraDaemon {
         }
         return this.setDreamingEnabled(params["enabled"]);
       },
-      "dreaming.run": async (params) => {
-        const rawWindow = params["window"];
-        let windowOverride: Partial<DreamingWindowState> | undefined;
-        if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
-          const blockedKeys = new Set([
-            "enabled",
-            "localOnly",
-            "inferenceLocalityLeavesMachine",
-            "gameActive",
-            "vramYielded",
-            "vramFreeBytes",
-            "vramTotalBytes",
-            "minFreeVramRatio",
-            "freeVramRatio",
-            "gpuBusyPercent",
-            "gpuBusyPct",
-            "maxGpuBusyPercent",
-            "gpuTempC",
-            "cpuThrottled",
-            "onAcPower",
-            "conversationActive",
-          ]);
-          windowOverride = Object.fromEntries(
-            Object.entries(rawWindow as Record<string, unknown>).filter(
-              ([key]) => !blockedKeys.has(key),
-            ),
-          ) as Partial<DreamingWindowState>;
-        }
-        return this.runDreamingNow(windowOverride);
-      },
+      // Any "window" the caller sends is ignored: the gates are probed, never supplied.
+      "dreaming.run": () => this.runDreamingNow(),
       "skills.list": () => this.listSkills(),
       "migration.preview": (params) => {
         const from = params["from"];

@@ -18,6 +18,7 @@ import {
 import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
 import {
   frameUntrustedConnectorRecords,
+  normalizeConnectorKind,
   normalizeConnectorRecord,
   type MemoryConnectorManager,
   type MemoryConnectorRecord,
@@ -188,8 +189,16 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
-  /** Latches the current turn and session as having read strictly local-only data (F18b). */
-  noteLocalOnly?(): void;
+  /**
+   * Latches the current turn and session as having read strictly local-only data (F18b).
+   * `sources` names where it came from (`connector:email`, ...) when that is known.
+   */
+  noteLocalOnly?(sources?: readonly string[]): void;
+  /**
+   * The local-only sources read so far this session, or null when none has been. A note
+   * saved after such a read may hold that data, so it is saved untrusted and local-only too.
+   */
+  localOnlyRead?(): readonly string[] | null;
   /** True when the current turn route leaves this machine (off-machine / cloud). */
   isOffMachineRoute?(): boolean;
   /**
@@ -1184,13 +1193,36 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.remember,
         () => "Making a note",
         async (input) => {
+          // After reading local-only data (a connector, an imported skill) the note may hold
+          // some of it: it keeps that data's marks, so it stays on this machine, out of her
+          // standing instructions, and goes when that connector's data is purged.
+          const localOnly = host.localOnlyRead?.() ?? null;
+          const connectorKinds = [
+            ...new Set(
+              (localOnly ?? [])
+                .map((source) => normalizeConnectorKind(/^connector:(.+)$/.exec(source)?.[1] ?? ""))
+                .filter((kind) => kind !== null),
+            ),
+          ];
           const { memory, merged } = await host.memory.save({
             kind: input.kind,
             text: input.text,
             source: "explicit",
-            reason: "Saved during conversation when you asked her to remember this.",
+            ...(localOnly
+              ? {
+                  provenanceClass: "imported" as const,
+                  trust: "untrusted" as const,
+                  tainted: true,
+                  classification: "local-only" as const,
+                  tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
+                  ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+                  reason:
+                    "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
+                }
+              : { reason: "Saved during conversation when you asked her to remember this." }),
           });
-          return `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          const kept = localOnly && !merged ? " (kept untrusted and local-only)" : "";
+          return `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
         },
       ),
     }),
@@ -1309,7 +1341,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           }
 
           host.noteOutsideText();
-          host.noteLocalOnly?.();
+          host.noteLocalOnly?.([...new Set(hits.map((hit) => `connector:${hit.sourceKind}`))]);
           const framed = frameUntrustedConnectorRecords(hits, { maxRecords: limit });
           host.recordAuditEvent?.({
             taskId: host.policy().taskId ?? "default",

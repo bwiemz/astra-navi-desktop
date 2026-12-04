@@ -17,6 +17,7 @@ import {
   type ConnectorScopePrompt,
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
+import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -123,8 +124,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
-      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
+      "  astra memory review [resolve <id>] [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
@@ -832,6 +834,42 @@ export async function runCli(
         return 0;
       }
 
+      // Deletes data from every store and index; one connector, or one item, at a time.
+      if (sub === "purge" || sub === "forget") {
+        const target =
+          sub === "purge"
+            ? { kind: requireSingleConnectorKind(positional[2]) }
+            : { item: (positional[2] ?? "").trim() };
+        if ("item" in target && !target.item) {
+          throw new Error("Usage: astra connectors forget <item-id>");
+        }
+        if ("kind" in target && flags["yes"] !== true) {
+          throw new Error(
+            `This deletes everything the "${target.kind}" connector brought in, and notes saved from it. Run again with --yes to go ahead.`,
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            "kind" in target
+              ? c.call("connectors.purge", { kind: target.kind })
+              : c.call("connectors.purgeItem", { id: target.item }),
+          (d) => d.purgeConnectorData(target),
+        );
+        const r = result as ConnectorPurgeResult;
+        if (asJson) {
+          out.write(`${JSON.stringify(r, null, 2)}\n`);
+        } else if ("item" in target && r.itemIds.length === 0) {
+          out.write(`No connector item has the id ${target.item}.\n`);
+        } else {
+          out.write(
+            `Deleted ${r.itemIds.length} connector item(s), ${r.memoryIds.length} note(s) and ${r.ramEntries} screen timeline entr${r.ramEntries === 1 ? "y" : "ies"}.\n`,
+          );
+        }
+        return 0;
+      }
+
       throw new Error(`Unknown connectors subcommand: ${sub}`);
     }
 
@@ -949,6 +987,68 @@ export async function runCli(
         return 1;
       }
       return 0;
+    }
+
+    if (cmd === "memory") {
+      const callMemoryRpc = async (
+        method: string,
+        rpcParams: Record<string, unknown> = {},
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Memory handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (sub === "review") {
+        const action = positional[2];
+        if (action === "resolve") {
+          const id = positional[3]?.trim() ?? "";
+          if (!id) throw new Error("Usage: astra memory review resolve <id>");
+          const result = (await callMemoryRpc("memory.review.resolve", { id })) as {
+            resolved: boolean;
+          };
+          out.write(
+            asJson
+              ? `${JSON.stringify(result, null, 2)}\n`
+              : result.resolved
+                ? `Cleared the review mark on ${id}.\n`
+                : `${id} was not waiting for review.\n`,
+          );
+          return 0;
+        }
+        if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
+        const result = (await callMemoryRpc("memory.review.list")) as {
+          items: {
+            id: string;
+            text: string;
+            question: string;
+            conflictsWith: { id: string; text: string }[];
+          }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else if (result.items.length === 0) {
+          out.write("Nothing is waiting for your review.\n");
+        } else {
+          for (const item of result.items) {
+            out.write(`- [${item.id}] ${item.text}\n    ${item.question}\n`);
+            for (const other of item.conflictsWith) {
+              out.write(`    disagrees with [${other.id}] ${other.text}\n`);
+            }
+          }
+        }
+        return 0;
+      }
+
+      throw new Error(`Unknown memory subcommand: ${sub ?? ""}`);
     }
 
     if (cmd === "sync") {

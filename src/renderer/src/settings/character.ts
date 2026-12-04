@@ -62,6 +62,20 @@ export function showCharacterAndVision(view: SettingsView): void {
   const bio = element<HTMLTextAreaElement>("char-bio");
   if (document.activeElement !== bio) bio.value = char.bio;
 
+  // A SOUL.md persona held from an import: shown as plain text, never put into the fields.
+  const held = char.importedPersona;
+  element("char-imported").hidden = held === null;
+  element("char-imported-text").textContent = held
+    ? [
+        `From ${held.from}, ${held.importedAt.slice(0, 10)}`,
+        `Name: ${held.displayName}`,
+        ...(held.userAddress !== undefined ? [`Calls you: ${held.userAddress}`] : []),
+        ...(held.greetingStyle ? [`Greeting: ${held.greetingStyle}`] : []),
+        ...held.traits.map((trait) => `- ${trait}`),
+        ...(held.bio ? [`Background: ${held.bio}`] : []),
+      ].join("\n")
+    : "";
+
   // Native vision sidecar section (inside #sec-senses)
   const vision = view.vision;
   element<HTMLInputElement>("nativeVision").checked = vision.nativeVision;
@@ -203,6 +217,11 @@ export function wireCharacterAndVision(
       .finally(() => {
         bundleBtn.disabled = false;
       });
+  });
+
+  element<HTMLButtonElement>("char-imported-discard").addEventListener("click", () => {
+    charStatus.textContent = "";
+    void save({ discardImportedPersona: true });
   });
 
   const resetBtn = element<HTMLButtonElement>("char-reset");

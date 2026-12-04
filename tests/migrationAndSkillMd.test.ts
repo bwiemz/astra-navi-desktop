@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -301,18 +301,18 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
       targetDir,
       dryRun: false,
     });
-    expect(liveReport.writtenFiles.length).toBeGreaterThanOrEqual(4);
+    // Only the skill and its untrusted marker are written; nothing is staged in plaintext.
+    expect(liveReport.writtenFiles.length).toBeGreaterThanOrEqual(2);
+    expect(existsSync(join(targetDir, "import-staging"))).toBe(false);
     expect(existsSync(join(targetDir, ".agents", "skills", "safe-docs", "SKILL.md"))).toBe(true);
     expect(existsSync(join(targetDir, ".agents", "skills", "safe-docs", ".astra-import-meta.json"))).toBe(true);
     expect(existsSync(join(targetDir, ".agents", "skills", "evil-skill", "SKILL.md"))).toBe(false);
     expect(dryReport.soul?.untrusted).toBe(true);
     expect(dryReport.importedMemories.every((m) => m.trust === "untrusted" && m.tainted && m.classification === "local-only")).toBe(true);
 
-    const stagedMcp = JSON.parse(
-      await readFile(join(targetDir, "import-staging", "mcp-servers.json"), "utf8"),
-    ) as { servers: { id: string; enabled: boolean; readOnlyAutoAllow: boolean }[] };
-    expect(stagedMcp.servers.map((s) => s.id)).toEqual(["pinned-fs"]);
-    expect(stagedMcp.servers[0]?.enabled).toBe(false);
+    // MCP servers travel to the caller in the report only (staged disabled), never on disk.
+    expect(liveReport.importedMcpServers.map((s) => s.id)).toEqual(["pinned-fs"]);
+    expect(liveReport.importedMcpServers[0]?.enabled).toBe(false);
 
     // Imported skills load cleanly via SkillMdLoader from dataDir (NOT workspaceDir!) and carry untrusted/tainted markers!
     const emptyWorkspace = join(root, "empty-workspace");

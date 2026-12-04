@@ -344,6 +344,17 @@
           </div>
           <span id="char-status" class="why" role="status" aria-live="polite"></span>
         </div>
+        <div id="char-imported" class="row" hidden>
+          <span class="what">Imported persona (not in use)</span>
+          <div>
+            <span class="why"
+              >Read from another agent's SOUL.md. None of it is in use. To use any of it, type it
+              into the fields above yourself.</span
+            >
+            <pre id="char-imported-text" class="why"></pre>
+            <button id="char-imported-discard" type="button" class="quiet">Discard</button>
+          </div>
+        </div>
         <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
         <p class="note">
           Astra Navi never scans third-party agent folders automatically. Run an explicit preview or
@@ -970,6 +981,7 @@
             <select id="memory-filter-kind" aria-label="Filter memories by kind">
               <option value="all">All kinds</option>
               <option value="pinned">Pinned only</option>
+              <option value="review">Needs your review</option>
               <option value="profile">Profile</option>
               <option value="preference">Preference</option>
               <option value="project">Project</option>

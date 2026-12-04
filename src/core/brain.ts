@@ -494,6 +494,8 @@ export class Brain {
   /** Strictly local-only data (e.g. memory connectors) was read in this turn or session (F18b). */
   private turnReadLocalOnly = false;
   private sessionReadLocalOnly = false;
+  /** Where the local-only data read this session came from (`connector:email`, ...). */
+  private readonly sessionLocalOnlySources = new Set<string>();
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
   private tracedChecks: TracedCheck[] = [];
@@ -830,6 +832,7 @@ export class Brain {
     this.readOutsideText = false;
     this.turnReadLocalOnly = false;
     this.sessionReadLocalOnly = false;
+    this.sessionLocalOnlySources.clear();
     this.deps.engine.clearSessionLocalOnly?.();
     this.instructionsDirty = false;
     this.deps.engine.setHistory([]);
@@ -2446,11 +2449,13 @@ export class Brain {
       noteOutsideText: () => {
         this.readOutsideText = true;
       },
-      noteLocalOnly: () => {
+      noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
         this.sessionReadLocalOnly = true;
+        for (const source of sources ?? []) this.sessionLocalOnlySources.add(source);
         deps.engine.markSessionLocalOnly?.();
       },
+      localOnlyRead: () => (this.sessionReadLocalOnly ? [...this.sessionLocalOnlySources] : null),
       isOffMachineRoute: () => {
         const loc =
           deps.engine.effectiveLocality?.(this.activeTaskId) ?? deps.engine.inferenceLocality?.();

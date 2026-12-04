@@ -1,5 +1,6 @@
 import type { ConversationArchive } from "./archive.ts";
 import { isUntrustedOrLocalOnlyMemory, type Memory } from "./memory.ts";
+import { oppositePolarity } from "./polarity.ts";
 import type { DurableMission } from "./missionPlan.ts";
 import { gigabytes, spareStorage, type StorageItem } from "./selfCheck.ts";
 import type { HerStore } from "./store.ts";
@@ -48,7 +49,7 @@ export interface MergedMemoryGroup {
 
 export interface ContradictionPrompt {
   subject: string;
-  kind: "ip" | "port" | "setting";
+  kind: "ip" | "port" | "setting" | "polarity";
   values: string[];
   memoryIds: string[];
   prompt: string;
@@ -90,6 +91,8 @@ export interface HygieneReport {
     kept: Memory[];
     mergedGroups: MergedMemoryGroup[];
     dropIds: string[];
+    /** Pairs close in meaning where one says the reverse of the other: never merged. */
+    oppositePairs?: [string, string][];
   };
   contradictions: ContradictionPrompt[];
   archivedMissions: MissionArchiveSummary[];
@@ -200,7 +203,12 @@ export function deduplicateMemories(
   memories: readonly Memory[],
   vectors: ReadonlyMap<string, Float32Array>,
   threshold = DEDUPE_COSINE_THRESHOLD,
-): { kept: Memory[]; mergedGroups: MergedMemoryGroup[]; dropIds: string[] } {
+): {
+  kept: Memory[];
+  mergedGroups: MergedMemoryGroup[];
+  dropIds: string[];
+  oppositePairs: [string, string][];
+} {
   const ordered = [...memories].sort(
     (a, b) => b.hits - a.hits || a.createdAt.localeCompare(b.createdAt),
   );
@@ -208,6 +216,7 @@ export function deduplicateMemories(
   const kept: Memory[] = [];
   const mergedGroups: MergedMemoryGroup[] = [];
   const dropIds: string[] = [];
+  const oppositePairs: [string, string][] = [];
 
   for (const primary of ordered) {
     if (consumed.has(primary.id)) continue;
@@ -223,6 +232,12 @@ export function deduplicateMemories(
         if (!vecB) continue;
         const sim = cosineSimilarity(vecA, vecB);
         if (sim >= threshold) {
+          // "allergic" and "not allergic" embed almost alike; that is a contradiction to
+          // ask about, not a duplicate to drop.
+          if (oppositePolarity(primary.text, other.text)) {
+            oppositePairs.push([primary.id, other.id]);
+            continue;
+          }
           consumed.add(other.id);
           clones.push(other);
           if (sim > maxSim) maxSim = sim;
@@ -265,7 +280,7 @@ export function deduplicateMemories(
     });
   }
 
-  return { kept, mergedGroups, dropIds };
+  return { kept, mergedGroups, dropIds, oppositePairs };
 }
 
 interface ExtractedAssertion {
@@ -396,7 +411,22 @@ export async function runNightlyHygiene(deps: HygieneRunDeps): Promise<HygieneRe
     deps.vectors ?? new Map<string, Float32Array>(),
     deps.dedupeThreshold ?? DEDUPE_COSINE_THRESHOLD,
   );
-  const contradictions = detectFactContradictions(deduped.kept);
+  const byId = new Map(safeMemories.map((m) => [m.id, m]));
+  const contradictions = [
+    ...detectFactContradictions(deduped.kept),
+    ...deduped.oppositePairs.map(([a, b]): ContradictionPrompt => {
+      const first = byId.get(a);
+      const second = byId.get(b);
+      const texts = [first?.text ?? a, second?.text ?? b];
+      return {
+        subject: first?.subject ?? second?.subject ?? "note",
+        kind: "polarity",
+        values: texts,
+        memoryIds: [a, b],
+        prompt: `Two saved notes say opposite things: "${texts[0]}" vs "${texts[1]}". Which one is true?`,
+      };
+    }),
+  ];
   const archivedMissions: MissionArchiveSummary[] = [];
 
   for (const mission of deps.completedMissions ?? []) {
