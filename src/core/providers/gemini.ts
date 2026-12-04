@@ -3,13 +3,13 @@ import {
   buildOpenAiToolNameMap,
   classifyInferenceEndpoint,
   parseClaimDecisionScore,
-  PROVIDER_FETCH_REDIRECT,
   scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
 } from "../openaiBackend.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -357,7 +357,7 @@ export class GeminiAdapter implements ProviderAdapter {
     })();
     this.apiKey = options.apiKey?.trim() ?? "";
     this.defaultModel = options.model?.trim() || "gemini-2.5-flash";
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   getModelSpec(modelId = this.defaultModel): ModelSpec {
@@ -431,7 +431,6 @@ export class GeminiAdapter implements ProviderAdapter {
     const res = await this.fetchImpl(url, {
       method: "POST",
       // The key travels in `x-goog-api-key`, which `fetch` would carry on through a redirect.
-      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": this.apiKey,

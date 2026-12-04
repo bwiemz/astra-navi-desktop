@@ -4,6 +4,7 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 /**
  * Generalized OpenAI-Compatible Inference Backend (Ollama, LM Studio, llama-server,
@@ -549,13 +550,6 @@ function historyToWireMessages(
   return wire;
 }
 
-/**
- * Every call to a model provider refuses redirects. `fetch` drops `Authorization` when a
- * redirect leaves the origin, but not `x-api-key` or `x-goog-api-key`, and it sends the
- * prompt on either way: a provider answering 3xx gets an error, not the request again.
- */
-export const PROVIDER_FETCH_REDIRECT = "error" as const;
-
 function authHeaders(apiKey: string): Record<string, string> {
   const trimmed = apiKey.trim();
   return trimmed ? { Authorization: `Bearer ${trimmed}` } : {};
@@ -577,11 +571,11 @@ export async function probeOpenAiModels(
       error: checked.reason,
     };
   }
-  const fetchFn = options.fetchImpl ?? fetch;
+  // Every call to a model server follows a redirect only within its own origin.
+  const fetchFn = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   try {
     const res = await fetchFn(`${checked.apiBaseUrl}/models`, {
       method: "GET",
-      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         accept: "application/json",
         ...authHeaders(config.apiKey),
@@ -645,9 +639,8 @@ export async function openAiSideQuestion(
   const model = config.model.trim();
   if (!checked.ok || !model) return null;
   try {
-    const res = await fetchImpl(`${checked.apiBaseUrl}/chat/completions`, {
+    const res = await sameOriginRedirectsOnly(fetchImpl)(`${checked.apiBaseUrl}/chat/completions`, {
       method: "POST",
-      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         ...authHeaders(config.apiKey),
@@ -804,7 +797,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     this.config = config;
     this.locality = checked;
     this.systemPrompt = systemPrompt;
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = sameOriginRedirectsOnly(fetchImpl);
     if (typeof remoteContextTokens === "number" && Number.isFinite(remoteContextTokens) && remoteContextTokens >= 1_024) {
       this.remoteContextTokens = Math.floor(remoteContextTokens);
       this.probedRemoteContext = true;
@@ -824,7 +817,6 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/models`, {
         method: "GET",
-        redirect: PROVIDER_FETCH_REDIRECT,
         headers: { accept: "application/json", ...authHeaders(this.config.apiKey) },
         signal: combined,
       });
@@ -995,7 +987,6 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
         method: "POST",
-        redirect: PROVIDER_FETCH_REDIRECT,
         headers: {
           "content-type": "application/json",
           accept: "application/json",
@@ -1234,7 +1225,6 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
     const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
       method: "POST",
-      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         accept: "text/event-stream",

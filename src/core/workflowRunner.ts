@@ -81,6 +81,7 @@ import {
   type WorkflowSpec,
   type WorkflowStep,
 } from "./workflowRecorder.ts";
+import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 
 export interface WorkflowStepExecutionResult {
   stepId: string;
@@ -1559,7 +1560,7 @@ export class WorkflowRunner {
     this.maxRepairAttempts = Math.min(3, Math.max(1, options.maxRepairAttempts ?? 2));
     this.trustedPublicKeysPem = options.trustedPublicKeysPem;
     this.signingKeyPair = options.signingKeyPair;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.now = options.now ?? (() => new Date());
   }
 

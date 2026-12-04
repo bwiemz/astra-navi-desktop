@@ -4,11 +4,11 @@ import {
   convertFunctionsToOpenAiTools,
   OpenAiCompatibleSession,
   probeOpenAiModels,
-  PROVIDER_FETCH_REDIRECT,
   type ChatSessionLike,
   type InferenceBackendConfig,
   type OpenAiServerPreset,
 } from "../openaiBackend.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 import { findCloudModelSpec } from "./catalog.ts";
 import {
   assertProviderClassificationAllowed,
@@ -50,7 +50,7 @@ export class OpenAiAdapter implements ProviderAdapter {
     this.defaultModel = options.model?.trim() || "gpt-4.1";
     this.apiKey = options.apiKey?.trim() ?? "";
     this.preset = options.preset ?? "custom";
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
   getEndpointConfig(): { baseUrl: string; apiBaseUrl: string; preset: OpenAiServerPreset } {
@@ -162,7 +162,6 @@ export class OpenAiAdapter implements ProviderAdapter {
     const post = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.apiBaseUrl}/chat/completions`, {
         method: "POST",
-        redirect: PROVIDER_FETCH_REDIRECT,
         headers,
         body: JSON.stringify(
           withThinkingToggle

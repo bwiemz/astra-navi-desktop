@@ -10,6 +10,7 @@ import {
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
+import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 const ONNX_TTS_MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
@@ -523,7 +524,7 @@ export class PocketTtsStreamingBackend implements VoiceBackend {
     this.sampleRate = options.sampleRate ?? 24_000;
     this.baseUrl = options.endpointUrl ? assertPrivateCpuTtsEndpoint(options.endpointUrl) : null;
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.runner = options.runner;
     this.supportedLanguages = new Set(options.languages ?? ["en"]);
     if (!this.baseUrl && !this.runner) {
@@ -737,7 +738,7 @@ export class PhononStreamingTtsBackend implements VoiceBackend {
     this.sampleRate = options.sampleRate ?? 24_000;
     this.baseUrl = options.endpointUrl ? assertPrivateCpuTtsEndpoint(options.endpointUrl) : null;
     this.authToken = options.authToken;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.runner = options.runner;
     this.supportedLanguages = new Set(options.languages ?? ["en", "ja"]);
     if (!this.baseUrl && !this.runner) {
