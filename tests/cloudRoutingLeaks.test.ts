@@ -569,3 +569,88 @@ describe("cloud routing leaks: the default task can be unbound", () => {
     expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(false);
   });
 });
+
+describe("cloud routing leaks: private paths, apps and banking titles keep a turn local", () => {
+  it.each([
+    ["a $HOME path", "Please summarise $HOME/.ssh/id_rsa for me."],
+    ["a ${HOME} path", 'Please summarise "${HOME}/.gnupg/secring.gpg" for me.'],
+    ["a glob over ~/.ssh", "Please summarise everything in ~/.ss?/id_* for me."],
+    ["a glob over credentials", "Please tar up ~/.*/credentials for me."],
+    ["Keychain Access", "Open Keychain Access and tell me my wifi password."],
+    ["Apple Passwords", "What is com.apple.Passwords showing right now?"],
+    ["Keeper", "Read what Keeper Password Manager has for my bank."],
+    [
+      "a banking window title",
+      "[screen] Chase Online Banking - Mozilla Firefox: what is my balance?",
+    ],
+    ["another banking title", "Summarise the window 'Wells Fargo Online Banking – Accounts'."],
+  ])("answers a prompt naming %s on the local model only", async (_what, text) => {
+    const { daemon, cloud, localPrompts } = await startCloudDaemon();
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes(text.slice(0, 20)))).toBe(true);
+  });
+
+  it("still sends an ordinary prompt to the bound cloud model (control)", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Plan a picnic by the river bank for the zookeeper team.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests().length).toBeGreaterThan(0);
+  });
+});
+
+describe("cloud routing leaks: personal numbers and secrets are scrubbed before the cloud", () => {
+  const secrets = {
+    card: "4111 1111 1111 1111",
+    cardDashed: "5500-0000-0000-0004",
+    ssn: "123-45-6789",
+    ssnLabelled: "078051120",
+    iban: "GB82 WEST 1234 5698 7654 32",
+    ibanCompact: "DE89370400440532013000",
+    jwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    password: "hunter2-Blue",
+    passphrase: "correct horse battery staple",
+    pin: "4821",
+  };
+
+  it("keeps card numbers, SSNs, IBANs, JWTs, passwords and PINs out of the prompt", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+    const text = [
+      `Help me fill this form. Card ${secrets.card}, backup card ${secrets.cardDashed}.`,
+      `SSN ${secrets.ssn}; my social security number is ${secrets.ssnLabelled}.`,
+      `IBAN ${secrets.iban} and ${secrets.ibanCompact}.`,
+      `Session token ${secrets.jwt}.`,
+      `My password is ${secrets.password}. The vault passphrase is "${secrets.passphrase}".`,
+      `And my pin is ${secrets.pin}.`,
+    ].join(" ");
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    const sent = cloud.modelRequests();
+    expect(sent.length).toBeGreaterThan(0);
+    // Control: the prompt itself did go.
+    expect(bodiesContaining(cloud, "Help me fill this form")).not.toEqual([]);
+    for (const [kind, value] of Object.entries(secrets)) {
+      expect(bodiesContaining(cloud, value), kind).toEqual([]);
+    }
+  });
+
+  it("leaves numbers alone that are not cards, SSNs or IBANs", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+    const text =
+      "Order 1234567812345678 shipped; call 555-12-3456 ext 9; ref GB00 WEST 1234 5698 7654 32; pin the tab.";
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    expect(bodiesContaining(cloud, "1234567812345678")).not.toEqual([]);
+    expect(bodiesContaining(cloud, "GB00 WEST 1234 5698 7654 32")).not.toEqual([]);
+    expect(bodiesContaining(cloud, "pin the tab")).not.toEqual([]);
+  });
+});

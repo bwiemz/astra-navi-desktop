@@ -1,8 +1,10 @@
 import type { WindowSeen } from "./hands.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
-  CANONICAL_PRIVATE_APPS,
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
 
 /**
@@ -71,15 +73,9 @@ export interface WatchDeps {
   now?(): number;
 }
 
-/** Programs whose windows hold secrets. She knows they are open and reads nothing in them. */
-const PRIVATE_APPS = new RegExp(
-  `(${[...CANONICAL_PRIVATE_APPS.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "tor-?browser", "bank", "ledger", "electrum"].join("|")})`,
-  "i",
-);
 /** Where other people's messages are. She knows the window is open, and does not read it. */
 const MESSAGE_APPS =
   /(signal|element|discord|vesktop|telegram|whatsapp|slack|teams|neochat|fractal|konversation|hexchat|thunderbird|betterbird|kmail|kontact|evolution|geary)/i;
-const PRIVATE_TITLES = CANONICAL_SENSITIVE_WINDOW_TITLE_RE;
 
 const TROUBLE =
   /\b(error|failed|failure|crash(?:ed)?|not responding|fatal|exception|access (?:is )?denied|permission denied|cannot|could not|unable to|has stopped|out of memory|no space left)\b|エラー|失敗|クラッシュ|応答なし|応答していません|错误|錯誤|失败|失敗|崩溃|崩潰|无响应|沒有回應/i;
@@ -96,15 +92,21 @@ const RETELL_AFTER_MS = 20 * 60_000;
 /** Windows smaller than this are treated as dialogs when looking for trouble. */
 const SMALL_WINDOW_AREA = 700 * 500;
 
-/** True for a window whose text, and even whose title, she must not keep. */
+/**
+ * True for a window whose text, and even whose title, she must not keep: a program that
+ * holds secrets or money, a private window, a banking page, or a sign-in or other
+ * secret-entry window. The lists are the canonical ones in `privacyDefaults.ts`.
+ */
 export function isPrivate(
   seen: Pick<WindowSeen, "app" | "title">,
   skip: readonly string[],
 ): boolean {
   const app = seen.app.toLowerCase();
   return (
-    PRIVATE_APPS.test(app) ||
-    PRIVATE_TITLES.test(seen.title) ||
+    isPrivateAppName(seen.app) ||
+    CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(seen.title) ||
+    isPrivateWindowTitle(seen.title) ||
+    isBankingWindowTitle(seen.title) ||
     skip.some((name) => name.trim().length > 0 && app.includes(name.trim().toLowerCase()))
   );
 }
