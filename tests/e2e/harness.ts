@@ -32,6 +32,8 @@ export {
   type BwrapAvailability,
 } from "../helpers/bwrap.ts";
 
+export { measureCpuTime, type CpuTimed } from "./helpers/cpuTime.ts";
+
 export {
   spawnAstraCli,
   spawnNodeScript,
