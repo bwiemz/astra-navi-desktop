@@ -21,7 +21,7 @@ import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "../../../src/core/pluginSigning
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { runNodeScript } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
-import { hasBwrap } from "./helpers/envCapabilities.ts";
+import { requireBwrap } from "../../helpers/bwrap.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
 const BUNDLED_PLUGIN_IDS = [
@@ -297,11 +297,7 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
   });
 
   it("[Tier 1][F16] signed plugin executes inside bwrap on Linux with isolated: true and sandboxBackend: bwrap", async (ctx) => {
-    const bwrapCheck = await hasBwrap();
-    if (!bwrapCheck.available) {
-      ctx.skip(bwrapCheck.reason);
-      return;
-    }
+    await requireBwrap(ctx);
 
     const env = await makeIsolatedEnv("f16-t1-bwrap-exec");
     const keys = generateEd25519PemPair();
@@ -779,11 +775,7 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
   });
 
   it("[Tier 2][F16] API keys and parent signals are isolated from plugin subprocess inside bwrap", async (ctx) => {
-    const bwrapCheck = await hasBwrap();
-    if (!bwrapCheck.available) {
-      ctx.skip(bwrapCheck.reason);
-      return;
-    }
+    await requireBwrap(ctx);
 
     const env = await makeIsolatedEnv("f16-t2-env-signals");
     const keys = generateEd25519PemPair();
@@ -866,11 +858,7 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
   });
 
   it("[Tier 2][F16] undeclared network access and ~/.ssh/id_rsa read are blocked inside bwrap", async (ctx) => {
-    const bwrapCheck = await hasBwrap();
-    if (!bwrapCheck.available) {
-      ctx.skip(bwrapCheck.reason);
-      return;
-    }
+    await requireBwrap(ctx);
 
     const env = await makeIsolatedEnv("f16-t2-net-ssh-blocked");
     const sshDir = join(env.homeDir, ".ssh");

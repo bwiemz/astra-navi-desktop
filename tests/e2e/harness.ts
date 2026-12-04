@@ -25,6 +25,16 @@ export {
 } from "./helpers/sandbox.ts";
 
 export {
+  bwrapForOptionalPart,
+  bwrapRequired,
+  probeTestBwrap,
+  requireBwrap,
+  type BwrapAvailability,
+} from "../helpers/bwrap.ts";
+
+export { measureCpuTime, type CpuTimed } from "./helpers/cpuTime.ts";
+
+export {
   spawnAstraCli,
   spawnNodeScript,
   type CliRunOptions,

@@ -19,6 +19,7 @@ import {
   openSseStream,
   openTestMemory,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestLocalApi,
@@ -2221,9 +2222,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
   });
 
   it("F8.3-T2-03b: blocks network egress under real bwrap with zero tmp leftovers", async ({ skip }) => {
+    await requireBwrap({ skip });
     const caps = await probeCapabilities();
-    if (!caps.hasBwrap || !caps.hasPython3) {
-      skip("Rootless bwrap or python3 unavailable in this environment");
+    if (!caps.hasPython3) {
+      skip("python3 is not installed on this host");
       return;
     }
     const sb = await makeSandbox("f8-3-t2-03-bwrap");
@@ -2307,7 +2309,7 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     ).toThrow(/unredacted API token/i);
   });
 
-  it("F8.3-T2-05 [M6 target]: PluginSandbox refuses unsigned plugins, blocks undeclared FS/net access, and terminates runaway plugins", async () => {
+  it("F8.3-T2-05 [M6 target]: PluginSandbox refuses unsigned plugins, blocks undeclared FS/net access, and terminates runaway plugins", async (ctx) => {
     const sb = await makeSandbox("f8-3-t2-05");
     const mod = await probeContractTarget<PluginSandboxModuleLike>(CONTRACT_TARGETS.pluginSandbox);
     const sdk = await probeTargetModule<PluginSdkModuleLike>("src/core/pluginSdk.ts", "PluginSdk", [
@@ -2357,6 +2359,10 @@ describe("EM4 Tier 2 — R8 Ecosystem Boundary & Negative Cases", () => {
     });
     expect(tamperedRes.ok).toBe(false);
     await expect(readFile(sentinel, "utf8")).rejects.toThrow();
+
+    // Signature refusals above come before the sandbox is looked for. What follows needs a
+    // real one: without it every plugin is refused for that reason, which proves nothing.
+    await requireBwrap(ctx);
 
     // 2. Block undeclared FS (~/.ssh) and network egress
     const sshDir = join(sb.homeDir, ".ssh");

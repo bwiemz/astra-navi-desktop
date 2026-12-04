@@ -16,7 +16,6 @@ import { CostAuditLog } from "../src/core/costAudit.ts";
 import {
   buildBwrapNodeProbeEnv,
   buildCleanBwrapHostEnv,
-  probeBwrapAvailable,
   resolveHostNodeForBwrap,
 } from "../src/core/microSandbox.ts";
 import {
@@ -31,6 +30,7 @@ import {
   verifyThirdPartyPlugin,
   type PluginPermissionScope,
 } from "../src/core/pluginSdk.ts";
+import { requireBwrap } from "./helpers/bwrap.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 
 const tempDirs: string[] = [];
@@ -202,10 +202,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
   it("executes in rootless bwrap when available, scrubs secrets, and logs CostAuditLog", async ({
     skip,
   }) => {
-    if (!(await probeBwrapAvailable())) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
     const dir = await makeTempDir();
     const ws = join(dir, "workspace");
     const home = join(dir, "home");
@@ -299,10 +296,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
   it("blocks net.Socket.prototype.connect and node:http2.connect in bwrap when disallowed or non-LAN under connect_mcp", async ({
     skip,
   }) => {
-    if (!(await probeBwrapAvailable())) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
@@ -878,10 +872,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
   it("enforces positive and negative network matrix in rootless bwrap when available", async ({
     skip,
   }) => {
-    if (!(await probeBwrapAvailable())) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
     const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
@@ -899,10 +890,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
   it("allows fetch http://[::1] under connect_mcp in bwrap to a configured [::1] destination", async ({
     skip,
   }) => {
-    if (!(await probeBwrapAvailable())) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
     const v6 = await tryListenIpv6Loopback();
     if (!v6) {
       skip("IPv6 loopback ::1 unavailable in this environment");
@@ -946,10 +934,7 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
   it("isolates host environment variables, process signals/groups, runaway timeouts, and bundled plugins inside bwrap", async ({
     skip,
   }) => {
-    if (!(await probeBwrapAvailable())) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
 
     const hostEnv = buildCleanBwrapHostEnv();
     expect(Object.keys(hostEnv)).toEqual(["PATH"]);

@@ -8,9 +8,9 @@ import {
   MAX_CPU_SECONDS,
   MAX_MEMORY_MB,
   MAX_SCRIPT_BYTES,
-  probeBwrapAvailable,
   runMicroSandbox,
 } from "../src/core/microSandbox.ts";
+import { requireBwrap } from "./helpers/bwrap.ts";
 
 const tempDirs: string[] = [];
 
@@ -162,38 +162,18 @@ describe("Ephemeral Rootless Micro-Sandboxes (Tier 10 §5.3)", () => {
   });
 
   it("smoke-tests real bubblewrap execution when host user namespaces allow it", async ({ skip }) => {
-    const canRealBwrap =
-      (await probeBwrapAvailable()) &&
-      (await new Promise<boolean>((resolve) => {
-        execFile(
-          "bwrap",
-          [
-            "--unshare-all",
-            "--unshare-net",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind",
-            "/lib64",
-            "/lib64",
-            "--",
-            "python3",
-            "-I",
-            "-c",
-            "print(42)",
-          ],
-          { timeout: 3000 },
-          (err, stdout) => resolve(!err && stdout.trim() === "42"),
-        );
-      }));
-    if (!canRealBwrap) {
-      skip("Rootless bwrap user namespaces unavailable in this environment");
+    await requireBwrap({ skip });
+    // Looked for only in the system directories the sandbox mounts, as the sandbox will.
+    const hasPython = await new Promise<boolean>((resolve) => {
+      execFile(
+        "python3",
+        ["--version"],
+        { timeout: 5_000, env: { PATH: "/usr/local/bin:/usr/bin:/bin" } },
+        (err) => resolve(!err),
+      );
+    });
+    if (!hasPython) {
+      skip("python3 is not installed in /usr/local/bin, /usr/bin or /bin");
       return;
     }
     const ws = await makeTempDir();

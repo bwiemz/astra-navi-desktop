@@ -19,6 +19,7 @@ import {
   openSseStream,
   openTestMemory,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestLocalApi,
@@ -1831,9 +1832,10 @@ rl.on("line", (line) => {
   });
 
   it("F8.3-T1-03: executes Python & Node scripts inside rootless bwrap MicroSandbox with /inputs ro-bind, /work artifact capture, and zero tmp leftovers", async ({ skip }) => {
+    await requireBwrap({ skip });
     const caps = await probeCapabilities();
-    if (!caps.hasBwrap || !caps.hasPython3) {
-      skip("Rootless bwrap or python3 unavailable in this environment");
+    if (!caps.hasPython3) {
+      skip("python3 is not installed on this host");
       return;
     }
     const sb = await makeSandbox("f8-3-t1-03");
@@ -1946,7 +1948,8 @@ rl.on("line", (line) => {
     ]);
   });
 
-  it("F8.3-T1-05 [M6 target]: PluginSandbox executes signed plugin bundle inside isolated worker/sandbox with upfront manifest permissions", async () => {
+  it("F8.3-T1-05 [M6 target]: PluginSandbox executes signed plugin bundle inside isolated worker/sandbox with upfront manifest permissions", async (ctx) => {
+    await requireBwrap(ctx);
     const sb = await makeSandbox("f8-3-t1-05");
     const mod = await probeContractTarget<PluginSandboxModuleLike>(CONTRACT_TARGETS.pluginSandbox);
     const sdk = await probeTargetModule<PluginSdkModuleLike>("src/core/pluginSdk.ts", "PluginSdk", [
