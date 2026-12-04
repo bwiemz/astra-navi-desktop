@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { cp, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { copyFile, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,7 @@ import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import {
   ACCEPT_UNSEALED_ROWS_ENV,
+  EncryptedStore,
   KEY_SLOTS_FILE,
   KeyUnavailableError,
   parseRecoveryKey,
@@ -15,6 +16,7 @@ import {
 } from "../src/core/encryptedStore.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -542,5 +544,145 @@ describe("At-rest key management", () => {
     }
     const sealedDb = await readFile(join(dataDir, "her.db"));
     expect(sealedDb.includes(Buffer.from("Older version plaintext turn"))).toBe(false);
+  });
+
+  it("a passphrase upgrade interrupted at any point opens on the next start and finishes", async () => {
+    const passphrase = "interrupted-upgrade-passphrase";
+    const legacyDir = await makeTempDir("astra-upgrade-legacy-");
+    const workspace = await makeTempDir("astra-upgrade-ws-");
+
+    // A passphrase store from before key slots: every envelope has its own scrypt salt.
+    const seedEnc = new EncryptedStore({ dataDir: legacyDir, passphrase });
+    const seedDb = new HerStore(join(legacyDir, "her.db"), { encryptedStore: seedEnc });
+    const seedMemory = new MemoryStore(join(legacyDir, "memory.json"), seedDb, {
+      encryptedStore: seedEnc,
+    });
+    await seedMemory.load();
+    for (const text of ["Upgrade fact one", "Upgrade fact two", "Upgrade fact three"]) {
+      await seedMemory.save({ kind: "fact", text });
+    }
+    await seedEnc.rotateKey(passphrase, { store: seedDb });
+    seedDb.close();
+    await rm(join(legacyDir, KEY_SLOTS_FILE));
+
+    // What the upgrade leaves when it completes, to rebuild the states a crash could leave.
+    const doneDir = await makeTempDir("astra-upgrade-done-");
+    await cp(legacyDir, doneDir, { recursive: true });
+    expect(
+      await new EncryptedStore({ dataDir: doneDir, passphrase }).upgradeLegacyKeyMaterial(),
+    ).toBe(true);
+    const journal = JSON.parse(await readFile(join(doneDir, KEY_SLOTS_FILE), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    const journalBytes = JSON.stringify({ ...journal, resealPending: true });
+
+    // Crash right after the key slots were written, and after her.db was re-sealed too.
+    const slotsOnly = await makeTempDir("astra-upgrade-crash-slots-");
+    await cp(legacyDir, slotsOnly, { recursive: true });
+    await writeFile(join(slotsOnly, KEY_SLOTS_FILE), journalBytes, { mode: 0o600 });
+    const dbResealed = await makeTempDir("astra-upgrade-crash-db-");
+    await cp(legacyDir, dbResealed, { recursive: true });
+    await writeFile(join(dbResealed, KEY_SLOTS_FILE), journalBytes, { mode: 0o600 });
+    await copyFile(join(doneDir, "her.db"), join(dbResealed, "her.db"));
+
+    for (const dataDir of [slotsOnly, dbResealed]) {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: workspace,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: passphrase,
+      });
+      daemons.push(daemon);
+      await daemon.start();
+      expect(
+        daemon
+          .getMemoryStore()
+          ?.all()
+          .map((m) => m.text),
+      ).toEqual(
+        expect.arrayContaining(["Upgrade fact one", "Upgrade fact two", "Upgrade fact three"]),
+      );
+      await stopDaemon(daemon);
+      const slots = JSON.parse(await readFile(join(dataDir, KEY_SLOTS_FILE), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(slots["resealPending"]).toBeUndefined();
+      const memoryEnvelope = JSON.parse(await readFile(join(dataDir, "memory.enc"), "utf8")) as {
+        kdf?: string;
+      };
+      expect(memoryEnvelope.kdf).toBe("hkdf");
+    }
+  });
+
+  it("a stale keyring entry for the same path never replaces a passphrase store's key slots", async () => {
+    const dataDir = await makeTempDir("astra-stale-keyring-");
+    const workspace = await makeTempDir("astra-stale-keyring-ws-");
+    const keystore = await makeTempDir("astra-stale-keyring-keystore-");
+    const keyring = electronKeyring(keystore);
+
+    // An entry left from keyring-mode data that once lived at this path.
+    const pathBoundId = new EncryptedStore({ dataDir, ...keyring }).getKeyringId();
+    keyring.keyring?.setSecret(pathBoundId, randomBytes(32));
+
+    const first = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "stale-keyring-passphrase",
+    });
+    daemons.push(first);
+    await first.start();
+    await first.getMemoryStore()?.save({ kind: "fact", text: "Stale keyring canary" });
+    await stopDaemon(first);
+    const slotsBefore = await readFile(join(dataDir, KEY_SLOTS_FILE));
+
+    // Started without the passphrase, the app finds that stale entry.
+    setEnvPassphrase(undefined);
+    const withoutPassphrase = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await expect(withoutPassphrase.start()).rejects.toThrow(KeyUnavailableError);
+    await stopDaemon(withoutPassphrase);
+    expect((await readFile(join(dataDir, KEY_SLOTS_FILE))).equals(slotsBefore)).toBe(true);
+
+    setEnvPassphrase("stale-keyring-passphrase");
+    const withPassphrase = makeDaemon(dataDir, workspace, electronKeyring(keystore));
+    await withPassphrase.start();
+    expect(
+      withPassphrase
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toContain("Stale keyring canary");
+  });
+
+  it("two processes setting up the same new data dir end up with one key", async () => {
+    for (const mode of ["passphrase", "keyring"] as const) {
+      const dataDir = await makeTempDir(`astra-first-run-race-${mode}-`);
+      const keystore = await makeTempDir(`astra-first-run-race-${mode}-keystore-`);
+      const open = (): EncryptedStore =>
+        mode === "passphrase"
+          ? new EncryptedStore({ dataDir, passphrase: "race-passphrase" })
+          : new EncryptedStore({ dataDir, ...electronKeyring(keystore) });
+
+      // B looks before A has written anything, then A sets the store up first.
+      const late = open();
+      expect(late.getKeyringId()).not.toContain(":store:");
+      const early = open();
+      early.verifyKeyAccess();
+      late.verifyKeyAccess();
+
+      await early.writeEncrypted("early.enc", "sealed by the first process");
+      await late.writeEncrypted("late.enc", "sealed by the second process");
+      const reopened = open();
+      expect((await reopened.readEncrypted("early.enc")).toString("utf8")).toBe(
+        "sealed by the first process",
+      );
+      expect((await reopened.readEncrypted("late.enc")).toString("utf8")).toBe(
+        "sealed by the second process",
+      );
+    }
   });
 });

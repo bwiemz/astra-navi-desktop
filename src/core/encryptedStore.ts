@@ -15,6 +15,7 @@ import {
   type Dirent,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -111,6 +112,12 @@ interface KeySlotsFile {
   keyCheck?: string;
   passphrase?: WrappedKeySlot;
   recovery?: RecoveryKeySlot;
+  /**
+   * Set while data is being re-sealed under this key (the passphrase upgrade). The slots are
+   * written before any data changes, so an interrupted upgrade leaves every file readable
+   * (old envelopes by the passphrase, new ones by this key) and the next start finishes it.
+   */
+  resealPending?: true;
 }
 
 function newStoreId(): string {
@@ -236,6 +243,7 @@ function parseKeySlotsFile(raw: string): KeySlotsFile {
     const rec = parsed["recovery"] as Record<string, unknown>;
     out.recovery = { ...recovery, acknowledged: rec["acknowledged"] === true };
   }
+  if (parsed["resealPending"] === true) out.resealPending = true;
   return out;
 }
 
@@ -1330,6 +1338,39 @@ export class EncryptedStore {
     this.keySlotsCache = slots;
   }
 
+  /**
+   * Creates the key slots file only if there is none yet (first run). Returns false when
+   * another process created it first, so the caller adopts that one instead of sealing data
+   * under a key whose slots were replaced.
+   */
+  private createKeySlotsExclusive(slots: KeySlotsFile): boolean {
+    assertNoSymlinkFilesInDataDir(this.dataDir);
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const target = join(this.dataDir, KEY_SLOTS_FILE);
+    const bytes = encodeKeySlots(slots);
+    const tmpPath = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+    writeFileSync(tmpPath, bytes, { mode: 0o600, flag: "wx" });
+    try {
+      // link() refuses an existing target, and the file appears complete or not at all.
+      linkSync(tmpPath, target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+      // No hard links on this filesystem: exclusive create of the file itself.
+      try {
+        writeFileSync(target, bytes, { mode: 0o600, flag: "wx" });
+      } catch (fallbackError) {
+        if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw fallbackError;
+      }
+    } finally {
+      rmSync(tmpPath, { force: true });
+    }
+    this.keySlotsCache = slots;
+    return true;
+  }
+
   private lookupKeyringSecret(keyring: KeyringSecretBackend): {
     secret: Buffer | null;
     viaLegacyId: boolean;
@@ -1458,7 +1499,13 @@ export class EncryptedStore {
       slots?.storeId ?? newStoreId(),
       passphrase,
     );
-    this.writeKeySlots(next);
+    if (slots) {
+      this.writeKeySlots(next);
+    } else if (!this.createKeySlotsExclusive(next)) {
+      // Another process set this data dir up first: use its key.
+      this.keySlotsCache = undefined;
+      return this.unlockWithPassphrase(passphrase);
+    }
     this.pendingRecoverySecret = recoverySecret;
     this.rawMasterKey = master;
     return { mode: "hkdf", secret: master };
@@ -1502,6 +1549,25 @@ export class EncryptedStore {
 
       if (found.secret) {
         this.rawMasterKey = Buffer.from(found.secret);
+        const slots = this.peekKeySlots();
+        const slotsMatch =
+          slots?.keyCheck !== undefined && keyMatchesCheck(this.rawMasterKey, slots);
+        if (!slotsMatch && existingCiphertextFiles.length > 0) {
+          // The slots are about to be rewritten for this key: first prove it opens the data,
+          // so a stale keyring entry can never destroy the slots that do.
+          try {
+            this.verifyExistingCiphertextAccess();
+          } catch (error) {
+            this.rawMasterKey = null;
+            throw new KeyUnavailableError({
+              reason: "key_missing_for_existing_ciphertext",
+              dataDir: this.dataDir,
+              existingCiphertextFiles,
+              message: `The key the OS keyring holds for "${this.dataDir}" does not open the encrypted data there, so nothing was changed. ${slots?.passphrase !== undefined ? "Set ASTRA_NAVI_PASSPHRASE to this data's passphrase, or recover" : "Recover"} with your ANRK1 recovery key.`,
+              cause: error,
+            });
+          }
+        }
         this.reconcileKeySlotsForKeyring(this.rawMasterKey, found.viaLegacyId);
         return { mode: "hkdf", secret: this.rawMasterKey };
       }
@@ -1524,9 +1590,15 @@ export class EncryptedStore {
 
       assertNoSymlinkFilesInDataDir(this.dataDir);
       const generated = randomBytes(KEY_LENGTH);
+      const slotsLookedUp = this.keySlotsCache ?? null;
+      const existingSlots = this.peekKeySlots(true);
+      if (slotsLookedUp === null && existingSlots !== null) {
+        // Another process set this data dir up since the keyring was checked: use its key.
+        return this.ensureKeyMaterial();
+      }
       const { slots, recoverySecret } = this.freshKeySlots(
         generated,
-        this.peekKeySlots()?.storeId ?? newStoreId(),
+        existingSlots?.storeId ?? newStoreId(),
         null,
       );
       try {
@@ -1534,7 +1606,14 @@ export class EncryptedStore {
       } catch (error) {
         throw this.wrapKeyringError(error, existingCiphertextFiles);
       }
-      this.writeKeySlots(slots);
+      if (existingSlots) {
+        this.writeKeySlots(slots);
+      } else if (!this.createKeySlotsExclusive(slots)) {
+        // Another process set this data dir up first (its key is in the keyring before its
+        // slots are written): use that key.
+        this.keySlotsCache = undefined;
+        return this.ensureKeyMaterial();
+      }
       this.pendingRecoverySecret = recoverySecret;
       this.rawMasterKey = generated;
       return { mode: "hkdf", secret: this.rawMasterKey };
@@ -1927,11 +2006,18 @@ export class EncryptedStore {
    * the same passphrase. Returns true when an upgrade ran. Safe to call on any store.
    */
   async upgradeLegacyKeyMaterial(): Promise<boolean> {
-    if (this.passphrase === null || this.rawMasterKey !== null) return false;
+    if (this.passphrase === null) return false;
     this.ensureKeyMaterial();
-    if (!this.legacyPassphrase) return false;
-    await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
-    return true;
+    if (this.legacyPassphrase) {
+      await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
+      return true;
+    }
+    // An upgrade that was interrupted after its key slots were written: finish re-sealing.
+    if (this.peekKeySlots(true)?.resealPending === true && this.rawMasterKey !== null) {
+      await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
+      return true;
+    }
+    return false;
   }
 
   /** True when a recovery key was created for this data dir and the user has not confirmed saving it. */
@@ -3023,6 +3109,15 @@ export class EncryptedStore {
           stagedFiles.push({ item, tmpPath });
         }
 
+        // 2b. A new key the passphrase keeps is made durable before any data changes, so a
+        // crash from here on leaves every file readable (see `resealPending`).
+        if (keepPassphrase && nextKeySlots !== null) {
+          const journal: KeySlotsFile = { ...nextKeySlots, resealPending: true };
+          await this.writeAtomicPrivate(keySlotsPath, encodeKeySlots(journal));
+          keySlotsReplaced = true;
+          this.keySlotsCache = journal;
+        }
+
         // 3. Re-seal SQLite stores and strictly vacuum + truncate WAL.
         for (const snap of storeSnapshots) {
           mutatedStores.push(snap);
@@ -3062,6 +3157,9 @@ export class EncryptedStore {
           }
         }
       } catch (error) {
+        // Whether every file is back under the previous key; until it is, key slots that open
+        // the new key stay in place (with `resealPending`, the next start finishes the job).
+        let rolledBack = true;
         // Clean up any unrenamed staged temp files.
         for (const staged of stagedFiles) {
           await rm(staged.tmpPath, { force: true }).catch(() => undefined);
@@ -3069,20 +3167,15 @@ export class EncryptedStore {
         // Best-effort restore any `.enc` files that were already renamed.
         for (const committed of committedRenames) {
           await this.writeAtomicPrivate(committed.item.targetPath, committed.item.origBytes).catch(
-            () => undefined,
+            () => {
+              rolledBack = false;
+            },
           );
         }
         if (recoveryEnvelopeRemoved && origRecoveryEnvelope !== null) {
           await this.writeAtomicPrivate(
             join(this.dataDir, RECOVERY_ENVELOPE_FILE),
             origRecoveryEnvelope,
-          ).catch(() => undefined);
-        }
-        if (keySlotsReplaced) {
-          await (
-            origKeySlotsBytes !== null
-              ? this.writeAtomicPrivate(keySlotsPath, origKeySlotsBytes)
-              : rm(keySlotsPath, { force: true })
           ).catch(() => undefined);
         }
         // Restore in-memory key state back to the previous key.
@@ -3103,8 +3196,18 @@ export class EncryptedStore {
               snap.store.settle();
             }
           } catch {
+            rolledBack = false;
             // Preserve original failure error.
           }
+        }
+        if (keySlotsReplaced && (rolledBack || !keepPassphrase)) {
+          await (
+            origKeySlotsBytes !== null
+              ? this.writeAtomicPrivate(keySlotsPath, origKeySlotsBytes)
+              : rm(keySlotsPath, { force: true })
+          ).catch(() => undefined);
+        } else if (keySlotsReplaced) {
+          this.keySlotsCache = undefined;
         }
         throw error;
       }
