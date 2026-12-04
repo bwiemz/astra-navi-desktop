@@ -208,7 +208,7 @@ export class ConversationArchive {
       storedSaid,
       storedReply,
       turn.outside ? 1 : 0,
-      turn.vector ? packVector(turn.vector) : null,
+      turn.vector ? packVector(turn.vector, enc) : null,
     );
     const ftsWords = enc
       ? tokenize(`${turn.said} ${turn.reply}`)
@@ -524,7 +524,13 @@ export class ConversationArchive {
           reply: this.decodeStoredText(row.reply, "turn:reply"),
           outside: row.outside === 1,
         };
-        const score = scoreTurn(turn, unpackVector(row.vector), vector, words, ftsHits.has(row.id));
+        const score = scoreTurn(
+          turn,
+          unpackVector(row.vector, this.encryptedStore),
+          vector,
+          words,
+          ftsHits.has(row.id),
+        );
         if (score >= MIN_SCORE) scored.push({ turn, score });
       }
       return scored.sort((a, b) => b.score - a.score).slice(0, limit);

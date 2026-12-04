@@ -41,6 +41,14 @@ import { pathToFileURL } from "node:url";
 import { searchableText, tokenize, type Memory } from "./memory.ts";
 import { isInside } from "./riskRules.ts";
 import {
+  applyExtraColumns,
+  hasUnsealedExtraColumns,
+  SEALED_CONTEXT,
+  sealExtraColumnsSync,
+  snapshotExtraColumns,
+  type ExtraColumnsSnapshot,
+} from "./sealedColumns.ts";
+import {
   resolveLocalSecretBackend,
   type LocalSecretBackendProbe,
   type LocalSecretBackendResolution,
@@ -966,6 +974,8 @@ interface StoreRotationSnapshot {
     path: string;
   }[];
   actions: { id: number; detail: string }[];
+  /** Columns sealed in `sealedColumns.ts` (episode apps, action tools, orders, games, vectors). */
+  extra?: ExtraColumnsSnapshot;
 }
 
 /**
@@ -1812,6 +1822,7 @@ export class EncryptedStore {
     const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
 
     store.together(() => {
+      if (snap.extra) applyExtraColumns(store, this, snap.extra);
       for (const turn of snap.turns) {
         store.run(
           "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
@@ -2206,7 +2217,7 @@ export class EncryptedStore {
               .map((row) => ({
                 id: row.id,
                 at: row.at,
-                activeApp: row.active_app,
+                activeApp: this.unsealIfSealed(row.active_app, SEALED_CONTEXT.episodeApp(row.id)),
                 summary: this.unsealIfSealed(row.summary, `ep:${row.id}:summary`),
               }))
           : [];
@@ -2301,6 +2312,7 @@ export class EncryptedStore {
           connectorItems,
           screenTimeline,
           actions,
+          extra: snapshotExtraColumns(store, this),
         });
       }
 
@@ -2634,7 +2646,7 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
     return true;
   }
 
-  return false;
+  return hasUnsealedExtraColumns(db);
 }
 
 export function probeSqliteMigrationNeedSync(
@@ -3181,7 +3193,9 @@ export function migrateStorePlaintextToSealedSync(
             store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
             const rawText = [
               plainSummary,
-              ep.active_app,
+              enc.isSealedField(ep.active_app)
+                ? enc.unsealField(ep.active_app, SEALED_CONTEXT.episodeApp(ep.id))
+                : ep.active_app,
               weekdayToken(ep.at),
               ctx?.windowTitle ?? "",
               ctx?.fileUri ?? "",
@@ -3304,6 +3318,9 @@ export function migrateStorePlaintextToSealedSync(
         }
       }
     }
+
+    // 9. episode apps, action tools and outcomes, standing orders, games, vectors
+    sealExtraColumnsSync(store, enc);
   });
 
   if (hasUnsealedDataInDatabase(db)) {

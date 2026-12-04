@@ -14,6 +14,7 @@ import {
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "./privacyDefaults.ts";
+import { SEALED_CONTEXT } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
@@ -1733,6 +1734,8 @@ export class MemoryStore {
         const plainSummary = (
           mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`
         ).slice(0, 300);
+        const episodeBucket = mutation.source_event.contextBucket ?? "memory:mutation:general";
+        const episodeApp = mutation.source_event.activeApp ?? "memory_graph";
         episodeId = db.together(() => {
           const id = db.run(
             `INSERT INTO episodes (
@@ -1741,8 +1744,8 @@ export class MemoryStore {
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             at,
             "memory_mutation",
-            mutation.source_event.contextBucket ?? "memory:mutation:general",
-            mutation.source_event.activeApp ?? "memory_graph",
+            enc ? "" : episodeBucket,
+            enc ? "" : episodeApp,
             mutation.source_event.mode ?? "active",
             enc ? "" : plainSummary,
             `${subject}.${field}`,
@@ -1753,8 +1756,10 @@ export class MemoryStore {
           );
           if (enc) {
             db.run(
-              "UPDATE episodes SET summary = ? WHERE id = ?",
+              "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
               enc.sealField(plainSummary, `ep:${id}:summary`),
+              enc.sealField(episodeApp, SEALED_CONTEXT.episodeApp(id)),
+              enc.sealField(episodeBucket, SEALED_CONTEXT.episodeBucket(id)),
               id,
             );
           }

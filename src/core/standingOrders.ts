@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { isStatusCommand } from "./fleetRules.ts";
+import { openText, SEALED_CONTEXT, sealText } from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
@@ -452,21 +453,24 @@ export class StandingOrders {
   }
 
   private insertOrder(store: HerStore, order: StandingOrder): void {
+    const enc = store.getEncryptedStore();
+    const seal = (field: string, value: string): string =>
+      sealText(enc, value, SEALED_CONTEXT.orderField(order.id, field));
     store.run(
       `INSERT INTO standing_orders (
         id, title, check_json, tell_when, value, every_minutes, repeat,
         created_at, expires_at, baseline, held, last_checked_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       order.id,
-      order.title,
-      JSON.stringify(order.check),
+      seal("title", order.title),
+      seal("check_json", JSON.stringify(order.check)),
       order.tellWhen,
-      order.value,
+      order.value ? seal("value", order.value) : "",
       order.everyMinutes,
       order.repeat ? 1 : 0,
       order.createdAt,
       order.expiresAt,
-      order.baseline,
+      order.baseline === null ? null : seal("baseline", order.baseline),
       order.held === null ? null : order.held ? 1 : 0,
       order.lastCheckedAt,
     );
@@ -491,6 +495,7 @@ export class StandingOrders {
     if (this.deps.store) {
       const store = this.deps.store;
       if (store.isOpen) {
+        const enc = store.getEncryptedStore();
         if (!store.wasBroughtOver("standing-orders.json")) {
           let imported: StandingOrder[] = [];
           try {
@@ -505,6 +510,8 @@ export class StandingOrders {
             store.noteBroughtOver("standing-orders.json", this.now());
           });
         }
+        // With her records sealed, the old plain file is not kept once it has been brought over.
+        if (enc) await rm(this.file, { force: true }).catch(() => undefined);
         const rows = store.all<{
           id: string;
           title: string;
@@ -522,17 +529,19 @@ export class StandingOrders {
         const loaded: StandingOrder[] = [];
         for (const row of rows) {
           try {
+            const open = (field: string, value: string): string =>
+              openText(enc, value, SEALED_CONTEXT.orderField(row.id, field));
             const parsed = OrderSchema.safeParse({
               id: row.id,
-              title: row.title,
-              check: JSON.parse(row.check_json) as unknown,
+              title: open("title", row.title),
+              check: JSON.parse(open("check_json", row.check_json)) as unknown,
               tellWhen: row.tell_when,
-              value: row.value,
+              value: open("value", row.value),
               everyMinutes: row.every_minutes,
               repeat: row.repeat === 1,
               createdAt: row.created_at,
               expiresAt: row.expires_at,
-              baseline: row.baseline,
+              baseline: row.baseline === null ? null : open("baseline", row.baseline),
               held: row.held === null ? null : row.held === 1,
               lastCheckedAt: row.last_checked_at,
             });

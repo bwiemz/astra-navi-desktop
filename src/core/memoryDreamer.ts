@@ -12,6 +12,7 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import type { Recall } from "./recall.ts";
+import { SEALED_CONTEXT } from "./sealedColumns.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
 /**
@@ -222,7 +223,7 @@ async function resolveVectors(
     );
     for (const row of rows) {
       if (vectors.has(row.id)) continue;
-      const unpacked = unpackVector(row.vector);
+      const unpacked = unpackVector(row.vector, deps.db.getEncryptedStore());
       if (unpacked) vectors.set(row.id, unpacked);
     }
   }
@@ -297,8 +298,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         nowIso,
         "dream_consolidation",
-        "idle:dreaming:memory_graph",
-        "memory_dreamer",
+        enc ? "" : "idle:dreaming:memory_graph",
+        enc ? "" : "memory_dreamer",
         "away",
         enc ? "" : plainSummary,
         "memory_dreamer",
@@ -308,8 +309,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       );
       if (enc) {
         db.run(
-          "UPDATE episodes SET summary = ? WHERE id = ?",
+          "UPDATE episodes SET summary = ?, active_app = ?, context_bucket = ? WHERE id = ?",
           enc.sealField(plainSummary, `ep:${id}:summary`),
+          enc.sealField("memory_dreamer", SEALED_CONTEXT.episodeApp(id)),
+          enc.sealField("idle:dreaming:memory_graph", SEALED_CONTEXT.episodeBucket(id)),
           id,
         );
       }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
@@ -16,6 +17,7 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
+import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
 
@@ -129,8 +131,15 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-function hashOf(text: string): string {
-  return createHash("sha1").update(text).digest("hex");
+/**
+ * What a cached vector is checked against to tell whether its note has changed. With an
+ * `EncryptedStore` it is a keyed digest: a plain SHA-1 of the note, kept beside it on disk,
+ * would let anyone holding the file confirm a guess at what the note says.
+ */
+function hashOf(text: string, enc: EncryptedStore | null): string {
+  return enc
+    ? keyedDigest(enc, "memory-vector", text)
+    : createHash("sha1").update(text).digest("hex");
 }
 
 function extractTrigramTerms(query: string): string[] {
@@ -331,6 +340,7 @@ export class Recall {
   ): Promise<void> {
     const db = this.db && this.db.isOpen ? this.db : null;
     const hasTrigrams = db ? db.hasTable("memory_trigrams") : false;
+    const vectorKey = db ? (this.store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
 
     if (db && memories.some((memory) => !cache.has(memory.id))) {
       const rows = db.all<{ id: string; hash: string; vector: Uint8Array }>(
@@ -339,7 +349,7 @@ export class Recall {
       );
       for (const row of rows) {
         if (cache.has(row.id)) continue;
-        const vector = unpackVector(row.vector);
+        const vector = unpackVector(row.vector, vectorKey);
         if (vector) cache.set(row.id, { hash: row.hash, vector });
       }
     }
@@ -347,7 +357,7 @@ export class Recall {
     const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
     for (const memory of memories) {
       const text = textOf(memory);
-      const hash = hashOf(text);
+      const hash = hashOf(text, vectorKey);
       if (cache.get(memory.id)?.hash !== hash) {
         stale.push({ id: memory.id, text, hash, active: isActiveMemory(memory) });
       }
@@ -443,7 +453,7 @@ export class Recall {
             entry.id,
             cacheKind,
             entry.hash,
-            packVector(entry.vector),
+            packVector(entry.vector, vectorKey),
           );
         }
       });

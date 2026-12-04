@@ -9,6 +9,7 @@ import {
   probeSqliteMigrationNeedSync,
 } from "./encryptedStore.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
+import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -624,15 +625,33 @@ export function ftsTrigramQuery(tokens: readonly string[]): string | null {
   return unique.length > 0 ? unique.join(" OR ") : null;
 }
 
-/** Views a vector's raw bytes for storing in a BLOB column. */
-export function packVector(vector: Float32Array): Uint8Array {
-  return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+/**
+ * A vector's bytes for storing in a BLOB column: sealed when there is an `EncryptedStore`,
+ * since an embedding can be turned back into a fair guess at the words it was made from.
+ */
+export function packVector(vector: Float32Array, enc?: EncryptedStore | null): Uint8Array {
+  const raw = new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+  return enc ? sealVectorBytes(enc, raw) : raw;
 }
 
-/** Copies a stored BLOB back into an aligned Float32Array, or null when missing or malformed. */
-export function unpackVector(blob: Uint8Array | null | undefined): Float32Array | null {
-  if (!(blob instanceof Uint8Array) || blob.byteLength === 0 || blob.byteLength % 4 !== 0) {
-    return null;
+/**
+ * Copies a stored BLOB back into an aligned Float32Array, or null when missing, malformed,
+ * or sealed and not openable with `enc` (the caller then works the vector out again).
+ */
+export function unpackVector(
+  blob: Uint8Array | null | undefined,
+  enc?: EncryptedStore | null,
+): Float32Array | null {
+  if (!(blob instanceof Uint8Array)) return null;
+  let bytes: Uint8Array = blob;
+  if (isSealedVector(blob)) {
+    const opened = enc ? openVectorBytes(enc, blob) : null;
+    if (!opened) return null;
+    bytes = opened;
   }
-  return new Float32Array(blob.slice().buffer);
+  if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return null;
+  // A copy into a fresh buffer: a Buffer's `slice()` is a view into a shared pool.
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Float32Array(copy.buffer);
 }
