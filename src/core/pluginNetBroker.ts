@@ -350,10 +350,24 @@ export class PluginNetBroker {
     }
     const target = declared ? declared.host : host;
     let addresses: string[];
+    let lookupTimer: NodeJS.Timeout | undefined;
     try {
-      addresses = isIP(target) ? [target] : await this.options.resolveHost(target);
+      // A stalled lookup must not hold one of the plugin's connection slots indefinitely.
+      addresses = isIP(target)
+        ? [target]
+        : await Promise.race([
+            this.options.resolveHost(target),
+            new Promise<never>((_resolve, reject) => {
+              lookupTimer = setTimeout(
+                () => reject(new Error("lookup timed out")),
+                this.options.connectTimeoutMs,
+              );
+            }),
+          ]);
     } catch {
       return { ok: false, reason: `Could not resolve ${host}.` };
+    } finally {
+      clearTimeout(lookupTimer);
     }
     if (addresses.length === 0) return { ok: false, reason: `Could not resolve ${host}.` };
     if (addresses.some((a) => isForbiddenPluginAddress(a))) {

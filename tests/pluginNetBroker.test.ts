@@ -246,6 +246,19 @@ describe("plugin network broker (host side)", () => {
     expect(reasons[2]).toMatch(/not a public internet address/);
   });
 
+  it("gives up on a name lookup that never answers instead of holding the slot", async () => {
+    const { broker, socketPath } = await startBroker({
+      destinations: [{ host: "slow.example.test", port: 8123 }],
+      connectTimeoutMs: 200,
+      resolveHost: () => new Promise<string[]>(() => undefined),
+    });
+    const started = Date.now();
+    await rawRequest(socketPath, "CONNECT slow.example.test 8123");
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(broker.events.at(-1)).toMatchObject({ allowed: false });
+    expect(broker.events.at(-1)?.reason).toMatch(/Could not resolve/);
+  });
+
   it("refuses malformed destination lines", async () => {
     const srv = await echoServer();
     const { broker, socketPath } = await startBroker({
