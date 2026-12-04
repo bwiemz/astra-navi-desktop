@@ -58,8 +58,20 @@ export class ScreenTimelineConnector {
     }
   }
 
-  clear(): void {
+  /** Forgets everything recorded; returns how many entries there were. */
+  clear(): number {
+    const count = this.recorded.length;
     this.recorded.length = 0;
+    return count;
+  }
+
+  /** Forgets the entries recorded at `timestamp`; returns how many were removed. */
+  forgetAt(timestamp: string): number {
+    const before = this.recorded.length;
+    const kept = this.recorded.filter((entry) => entry.timestamp !== timestamp);
+    this.recorded.length = 0;
+    this.recorded.push(...kept);
+    return before - kept.length;
   }
 
   private assertEnabled(): void {

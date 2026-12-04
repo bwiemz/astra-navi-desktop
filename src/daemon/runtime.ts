@@ -54,6 +54,7 @@ import {
   requireSingleConnectorKind,
   type ConnectorKind,
   type ConnectorOptInState,
+  type ConnectorPurgeResult,
 } from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
 import {
@@ -541,6 +542,23 @@ export class AstraDaemon {
   }
   getScreenTimeline(): ScreenTimelineConnector | null {
     return this.screenTimeline;
+  }
+
+  /**
+   * Deletes everything one connector brought in (or one item of it, with `item`) from every
+   * store and index, including notes that came from it and Recall's copies of them.
+   */
+  async purgeConnectorData(
+    target: { kind: unknown } | { item: unknown },
+  ): Promise<ConnectorPurgeResult> {
+    if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+    const result =
+      "kind" in target
+        ? await this.connectorManager.purgeConnector(target.kind)
+        : await this.connectorManager.purgeItem(target.item);
+    this.recall?.drop(result.memoryIds);
+    if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
+    return result;
   }
   getMemoryDreamer(): MemoryDreamer | null {
     return this.memoryDreamer;
@@ -3630,6 +3648,8 @@ export class AstraDaemon {
           results: this.connectorManager.search(query, limit),
         };
       },
+      "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
+      "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(

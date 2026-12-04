@@ -17,6 +17,7 @@ import {
   type ConnectorScopePrompt,
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
+import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -122,7 +123,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
-      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra memory review [resolve <id>] [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
@@ -799,6 +800,42 @@ export async function runCli(
               out.write(`- [${item.sourceKind}] ${item.id}: ${item.text.slice(0, 120)}\n`);
             }
           }
+        }
+        return 0;
+      }
+
+      // Deletes data from every store and index; one connector, or one item, at a time.
+      if (sub === "purge" || sub === "forget") {
+        const target =
+          sub === "purge"
+            ? { kind: requireSingleConnectorKind(positional[2]) }
+            : { item: (positional[2] ?? "").trim() };
+        if ("item" in target && !target.item) {
+          throw new Error("Usage: astra connectors forget <item-id>");
+        }
+        if ("kind" in target && flags["yes"] !== true) {
+          throw new Error(
+            `This deletes everything the "${target.kind}" connector brought in, and notes saved from it. Run again with --yes to go ahead.`,
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            "kind" in target
+              ? c.call("connectors.purge", { kind: target.kind })
+              : c.call("connectors.purgeItem", { id: target.item }),
+          (d) => d.purgeConnectorData(target),
+        );
+        const r = result as ConnectorPurgeResult;
+        if (asJson) {
+          out.write(`${JSON.stringify(r, null, 2)}\n`);
+        } else if ("item" in target && r.itemIds.length === 0) {
+          out.write(`No connector item has the id ${target.item}.\n`);
+        } else {
+          out.write(
+            `Deleted ${r.itemIds.length} connector item(s), ${r.memoryIds.length} note(s) and ${r.ramEntries} screen timeline entr${r.ramEntries === 1 ? "y" : "ies"}.\n`,
+          );
         }
         return 0;
       }

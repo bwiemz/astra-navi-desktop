@@ -49,6 +49,18 @@ export {
 } from "./screenTimeline.ts";
 export { registerMemorySubsystem, type MemorySubsystemDeps } from "../memoryExport.ts";
 
+/** What a purge removed. */
+export interface ConnectorPurgeResult {
+  /** The connector purged, or null for a single item. */
+  kind: ConnectorKind | null;
+  /** Connector items removed from the index in memory and from her.db. */
+  itemIds: string[];
+  /** Long-term notes removed because they came from, or were saved after reading, this data. */
+  memoryIds: string[];
+  /** Screen timeline entries cleared from RAM. */
+  ramEntries: number;
+}
+
 export interface EnableConnectorOptions {
   scopePromptConfirmed?: unknown;
   sources?: readonly string[];
@@ -585,6 +597,108 @@ export class MemoryConnectorManager {
       errors,
       records: allRecords,
     };
+  }
+
+  /**
+   * Deletes everything one connector brought in: its items (in memory and in her.db, with
+   * their word index), the screen timeline's RAM entries, and any long-term note that came
+   * from it or was saved after reading it. Whether the connector stays enabled is unchanged.
+   * The caller drops `memoryIds` from Recall.
+   */
+  async purgeConnector(rawKind: unknown): Promise<ConnectorPurgeResult> {
+    const kind = requireSingleConnectorKind(rawKind);
+    const itemIds = new Set<string>();
+    for (const [id, record] of this.indexedRecords) {
+      if (record.sourceKind === kind) itemIds.add(id);
+    }
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (db?.hasTable("connector_items")) {
+      for (const row of db.all<{ id: string }>(
+        "SELECT id FROM connector_items WHERE source_kind = ?",
+        kind,
+      )) {
+        itemIds.add(row.id);
+      }
+    }
+    this.deleteItems([...itemIds]);
+
+    let ramEntries = 0;
+    if (kind === "screen_timeline") {
+      ramEntries = this.screenTimeline?.clear() ?? 0;
+      // Older builds had a table for it; nothing writes it now, but nothing may be left in it.
+      if (db?.hasTable("screen_timeline")) db.run("DELETE FROM screen_timeline");
+    }
+
+    const tag = `connector:${kind}`;
+    const memoryIds = this.memoryStore
+      .allHistory()
+      .filter((m) => m.connectorKind === kind || m.tags.some((t) => t.trim().toLowerCase() === tag))
+      .map((m) => m.id);
+    await this.memoryStore.forgetIds(memoryIds);
+    db?.settle();
+    return { kind, itemIds: [...itemIds], memoryIds, ramEntries };
+  }
+
+  /**
+   * Deletes one connector item from every place it is kept, along with any long-term note
+   * recorded as coming from that item. A screen timeline entry (`ram-st-<time>`) is dropped
+   * from RAM. The caller drops `memoryIds` from Recall.
+   */
+  async purgeItem(rawId: unknown): Promise<ConnectorPurgeResult> {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) throw new Error("A connector item id is required.");
+    const empty: ConnectorPurgeResult = { kind: null, itemIds: [], memoryIds: [], ramEntries: 0 };
+
+    const ram = /^ram-st-(.+)$/.exec(id);
+    if (ram?.[1] !== undefined) {
+      const ramEntries = this.screenTimeline?.forgetAt(ram[1]) ?? 0;
+      return { ...empty, itemIds: ramEntries > 0 ? [id] : [], ramEntries };
+    }
+
+    const db = this.store && this.store.isOpen ? this.store : null;
+    const known = this.indexedRecords.get(id);
+    const row = db?.hasTable("connector_items")
+      ? db.one<{ id: string; source_uri: string }>(
+          "SELECT id, source_uri FROM connector_items WHERE id = ?",
+          id,
+        )
+      : undefined;
+    if (!known && !row) return empty;
+
+    let sourceUri = known?.sourceUri;
+    if (sourceUri === undefined && row) {
+      const enc = this.encryptedStore ?? db?.getEncryptedStore() ?? undefined;
+      sourceUri =
+        enc && enc.isSealedField(row.source_uri)
+          ? enc.unsealField(row.source_uri, `conn:${id}:source_uri`)
+          : row.source_uri;
+    }
+    this.deleteItems([id]);
+    const memoryIds =
+      sourceUri === undefined
+        ? []
+        : this.memoryStore
+            .allHistory()
+            .filter((m) => m.connectorUri !== undefined && m.connectorUri === sourceUri)
+            .map((m) => m.id);
+    await this.memoryStore.forgetIds(memoryIds);
+    db?.settle();
+    return { ...empty, itemIds: [id], memoryIds };
+  }
+
+  /** Removes connector items from the index in memory, from her.db and from its word index. */
+  private deleteItems(ids: readonly string[]): void {
+    for (const id of ids) this.indexedRecords.delete(id);
+    const db = this.store && this.store.isOpen ? this.store : null;
+    if (!db || ids.length === 0) return;
+    const hasItems = db.hasTable("connector_items");
+    const hasWords = db.hasTable("connector_words");
+    db.together(() => {
+      for (const id of ids) {
+        if (hasItems) db.run("DELETE FROM connector_items WHERE id = ?", id);
+        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", id);
+      }
+    });
   }
 
   search(
