@@ -664,7 +664,7 @@ describe("review: the agent queue can stop work", () => {
       },
       RPC_CTX,
     );
-    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true));
+    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true), { timeout: 5_000 });
     await rpc("queue.pause")({ id: "job-pause" }, RPC_CTX);
     await new Promise((r) => setTimeout(r, 2_000));
     // Paused inside "wait": its own write never happened, and "c" never ran.

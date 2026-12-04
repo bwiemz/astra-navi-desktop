@@ -346,8 +346,9 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
       skipBackgroundTimers: true,
       fetchImpl: cloud.fetchImpl,
     });
-    await daemon.start();
     try {
+      // Inside the try: a failed start still stops the daemon and lifts the fetch guard.
+      await daemon.start();
       await daemon.applyMigration({ from: "openclaw", sourceDir: openclawDir });
       const store = daemon.getConfigStore();
       await store.update({
