@@ -2365,7 +2365,11 @@ export class LocalEngine {
     text: string,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    const remote = this.activeRemoteConfig();
+    // The chosen inference server answers only for a task that runs on it, as in `session()`:
+    // a task bound by name (to her own model, or to a provider) is not its work.
+    const remote = this.modelRouter?.getExplicitBinding(this.activeTaskId)
+      ? null
+      : this.activeRemoteConfig();
     if (remote) {
       if (this.disposed || this.answering) return null;
       const checked = classifyInferenceEndpoint(remote.baseUrl);

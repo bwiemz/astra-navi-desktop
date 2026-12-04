@@ -263,4 +263,34 @@ describe("local-only work never goes to an off-machine openai-compatible server"
     expect(hits.download).toBe(0);
     expect(hits.getLlama).toBe(0);
   });
+
+  /**
+   * Making room in a long conversation and the after-conversation notes both ask
+   * `engine.sideQuestion`. For a task bound to her own model by name, that is her model's
+   * work: the server chosen for other conversations is not asked.
+   */
+  it("keeps the side question of a task bound to the local model off the server", async () => {
+    const { daemon, cloud, rpc } = await startRemoteInferenceDaemon({ localModelHere: false });
+    await rpc("model.bindTask", { taskId: "private-notes", provider: "local-llama" });
+    const engine = daemon.getEngine();
+    if (!engine) throw new Error("no engine");
+    engine.setActiveTask("private-notes");
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+
+    const answer = await engine.sideQuestion("Summarise.", `Conversation so far: ${MARKER}.`);
+
+    expect(answer).toBeNull();
+    expect(sentToRemote(cloud, MARKER)).toEqual([]);
+    expect(cloud.escapes()).toEqual([]);
+  });
+
+  it("asks the chosen server for a task that runs on it (control)", async () => {
+    const { daemon, cloud } = await startRemoteInferenceDaemon({ localModelHere: false });
+    const engine = daemon.getEngine();
+    if (!engine) throw new Error("no engine");
+
+    await engine.sideQuestion("Summarise.", `Conversation so far: ${MARKER}.`);
+
+    expect(sentToRemote(cloud, MARKER)).toEqual([`POST ${REMOTE_BASE}/chat/completions`]);
+  });
 });
