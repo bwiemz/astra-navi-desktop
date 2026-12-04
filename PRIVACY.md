@@ -55,11 +55,11 @@ Astra Navi makes outbound requests only when you explicitly trigger or configure
 ## 5. Browser Bridge WebExtension (`browser-bridge`)
 - The Astra Navi Browser Bridge extension (`app.astranavi.dom_bridge`) communicates **solely over local stdio Native Messaging** with the Astra Navi Desktop app running on the same computer.
 - It **does not** open external HTTP connections, transmit browsing history to any remote server, inject advertisements, or collect analytics, and refuses private-browsing (`incognito`) tabs.
-- DOM snapshots and safe clicks/text entry happen only when the desktop app explicitly requests active-tab inspection or user-approved form actions.
+- It only reads: it answers a ping and, when the desktop app asks, returns the readable text of the active tab on a site you allowed. It does not click, type, or fill in forms.
 
 ## 6. Redacted Support Bundles & In-App AI Output Reports
 If you use **Settings -> Her mind -> Export Support Bundle (Redacted)** or **Report AI Output** to share diagnostics for troubleshooting:
-- Conversation transcripts, long-term memory, journal entries, Brave/SearXNG/cloud API keys (`providers.*`, `inference.apiKey`, `search.braveApiKey`), short/numeric secrets, custom endpoint URLs, Station usernames, SSH hostnames, email addresses, IPv4/IPv6 addresses, URL query strings, PEM/SSH keys, and local usernames/home paths are **excluded or scrubbed before the file is saved**.
+- Conversation transcripts, long-term memory, journal entries, Brave/SearXNG/cloud API keys (`providers.*`, `inference.apiKey`, `search.braveApiKey`), short/numeric secrets, custom endpoint URLs, Station usernames, SSH hostnames, email addresses, IPv4/IPv6 addresses, URL query strings, private keys (PEM, OpenSSH and PGP), SSH public keys (PGP public key blocks are left as they are), and home paths (the username in them included) are **excluded or scrubbed before the file is saved**.
 - Support bundles and AI output reports are written strictly locally (`0o600` permissions on POSIX) for you to inspect before choosing whether to share them.
 
 ## 7. Contact & Security Reporting

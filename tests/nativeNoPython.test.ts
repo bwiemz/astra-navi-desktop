@@ -1,6 +1,7 @@
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -25,6 +26,50 @@ afterEach(async () => {
   }
 });
 
+type SpawnOptions = { file?: string; args?: readonly string[] };
+type SyncLauncher = (...args: unknown[]) => unknown;
+
+/**
+ * Records every child process started while it is on: each asynchronous one goes through
+ * `ChildProcess.prototype.spawn` (spawn, exec, execFile and fork alike), and the
+ * synchronous launchers are wrapped on the module every importer shares.
+ */
+function watchChildProcesses(): { started: string[]; stop: () => void } {
+  const started: string[] = [];
+  const proto = ChildProcess.prototype as unknown as {
+    spawn: (this: ChildProcess, options: SpawnOptions) => unknown;
+  };
+  const asyncSpawn = proto.spawn;
+  proto.spawn = function (this: ChildProcess, options: SpawnOptions) {
+    started.push([options.file ?? "", ...(options.args ?? [])].join(" "));
+    return asyncSpawn.call(this, options);
+  };
+  const shared = createRequire(import.meta.url)("node:child_process") as Record<
+    string,
+    SyncLauncher
+  >;
+  const syncNames = ["spawnSync", "execSync", "execFileSync"] as const;
+  const originals = new Map<string, SyncLauncher>();
+  for (const name of syncNames) {
+    const original = shared[name];
+    if (!original) continue;
+    originals.set(name, original);
+    shared[name] = (...args: unknown[]) => {
+      started.push(String(args[0]));
+      return original(...args);
+    };
+  }
+  syncBuiltinESMExports();
+  return {
+    started,
+    stop: () => {
+      proto.spawn = asyncSpawn;
+      for (const [name, original] of originals) shared[name] = original;
+      syncBuiltinESMExports();
+    },
+  };
+}
+
 describe("Pillar 7: Zero-Python runtime (ONNX voice, Rust linux-hands, Python-free bootstrap)", () => {
   it("synthesizes speech through OnnxVoice without spawning Python processes", async () => {
     expect(resolveOnnxVoicePreset("astra", "en").kokoroVoice).toBe("af_heart");
@@ -47,14 +92,32 @@ describe("Pillar 7: Zero-Python runtime (ONNX voice, Rust linux-hands, Python-fr
     expect(voice.supports("en")).toBe(true);
     expect(voice.supports("ja")).toBe(false);
     expect(voice.supports("zh")).toBe(false);
-    await voice.warm();
-    const out = await voice.synthesize("Ready for takeoff.", "en");
+
+    // The watcher itself sees a child process (so an empty list below means something).
+    const probe = watchChildProcesses();
+    try {
+      await promisify(execFile)(process.execPath, ["-e", ""]);
+    } finally {
+      probe.stop();
+    }
+    expect(probe.started).toHaveLength(1);
+
+    // The engine here is a stand-in: this shows OnnxVoice's own warm/synthesize/rest path
+    // starts no process at all (Python or otherwise), not that the Kokoro model loads.
+    const watch = watchChildProcesses();
+    let out: Awaited<ReturnType<OnnxVoice["synthesize"]>>;
+    try {
+      await voice.warm();
+      out = await voice.synthesize("Ready for takeoff.", "en");
+      await voice.restIfIdle();
+      await voice.dispose();
+    } finally {
+      watch.stop();
+    }
+    expect(watch.started).toEqual([]);
     expect(out.sampleRate).toBe(24_000);
     expect(out.samples.length).toBe(3);
     expect(calls[0]?.voice).toBe("af_heart");
-
-    await voice.restIfIdle();
-    await voice.dispose();
   });
 
   it("compiles/runs native Rust linux-hands binary over stdio JSON-RPC on Linux", async () => {

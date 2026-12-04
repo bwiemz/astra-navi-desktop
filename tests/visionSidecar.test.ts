@@ -13,7 +13,9 @@ import {
   VISION_SIDECAR_MODELS,
 } from "../src/core/models.ts";
 import { checkCatalogSizes } from "../scripts/check-model-sizes.ts";
+import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { Sight } from "../src/core/sight.ts";
+import { describeSomMarks } from "../src/core/som.ts";
 import {
   buildVisionMessages,
   LlamaVisionSidecar,
@@ -522,7 +524,7 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
 });
 
 describe("Sight native vision sidecar preference", () => {
-  it("prefers the local vision sidecar over Florence-2 and forwards SoM marks + question", async () => {
+  it("prefers the local vision sidecar over Florence-2 and forwards the question and window title", async () => {
     const dir = await makeTempDir("astra-sight-");
     const pngPath = join(dir, "frame.png");
     await writeFile(pngPath, await makeTestPng(320, 200));
@@ -557,6 +559,72 @@ describe("Sight native vision sidecar preference", () => {
 
     await sight.rest();
     expect(disposed).toBe(true);
+  });
+
+  it("forwards the numbered Set-of-Mark targets and the marked image to the vision sidecar", async () => {
+    const dir = await makeTempDir("astra-sight-som-");
+    const screen = await makeTestPng(320, 200);
+    const calls: {
+      options: VisionDescribeOptions;
+      width?: number;
+      height?: number;
+      plain: boolean;
+    }[] = [];
+    const stubSidecar: VisionDescriber = {
+      async describeImage(png, options) {
+        const meta = await sharp(png).metadata();
+        // The screen is one flat colour, so any variation in the image is the drawn marks.
+        const { channels } = await sharp(png).stats();
+        const plain = channels.every((channel) => channel.min === channel.max);
+        calls.push({ options, width: meta.width, height: meta.height, plain });
+        return "A dialog with Save and Cancel buttons.";
+      },
+      async dispose() {},
+    };
+    // The screen capture and OCR are stand-ins; the window's controls come from the
+    // accessibility tree in the app.
+    const adapter = {
+      screenCapture: { captureScreen: (file: string) => writeFile(file, screen) },
+    } as unknown as PlatformAdapter;
+    const sight = new Sight(join(dir, "cache"), join(dir, "work"), {
+      adapter,
+      visionSidecar: stubSidecar,
+    });
+    (sight as unknown as { ocr: unknown }).ocr = {
+      recognize: async () => ({ boxes: [], text: "", engine: "tesseract", ms: 1 }),
+      rest: async () => undefined,
+    };
+
+    const seen = await sight.lookAtWindowWithSom({
+      window: { x: 20, y: 10, width: 200, height: 120, title: "Save changes?" },
+      desktop: { width: 320, height: 200 },
+      controls: [
+        { n: 1, kind: "push button", name: "Save", rect: { x: 40, y: 90, width: 60, height: 24 } },
+        {
+          n: 2,
+          kind: "push button",
+          name: "Cancel",
+          rect: { x: 120, y: 90, width: 60, height: 24 },
+        },
+      ],
+      question: "Which button saves?",
+    });
+
+    expect(seen.description).toBe("A dialog with Save and Cancel buttons.");
+    expect(seen.visionEngine).toBe("llama-mmproj");
+    expect(seen.marks.map((mark) => mark.label)).toEqual(["Save", "Cancel"]);
+    expect(calls).toHaveLength(1);
+    const call = calls[0];
+    expect(call?.options.mode).toBe("som");
+    expect(call?.options.question).toBe("Which button saves?");
+    expect(call?.options.windowTitle).toBe("Save changes?");
+    // The marks' numbers and names, as drawn on the image, go with it.
+    expect(call?.options.marksHint).toBe(describeSomMarks(seen.marks));
+    expect(call?.options.marksHint).toMatch(/^\[1\] .*"Save".*\n\[2\] .*"Cancel"/);
+    // The image is the window cropped out of the screen, with the marks drawn on it.
+    expect([call?.width, call?.height]).toEqual([200, 120]);
+    expect(call?.plain).toBe(false);
+    await sight.rest();
   });
 });
 
