@@ -182,7 +182,7 @@ async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:code.git_diff_summary";
 	return createCodingCompanionPlugin({
-		workspace: typeof args["workspace"] === "string" && args["workspace"].trim() ? args["workspace"].trim() : process.cwd(),
+		workspace: typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? context.workspaceDir.trim() : process.cwd(),
 		readGitDiff: async () => typeof args["diff"] === "string" ? args["diff"] : "",
 		readDiagnostics: async () => [],
 		runTests: async (command) => ({

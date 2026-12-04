@@ -1113,6 +1113,7 @@ export class AstraDaemon {
         error: `Hands-off mode blocks plugin execution ("${pluginId}").`,
       };
     }
+    const configuredVaultRoots = this.config.value.wave2.vaultRoots;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1120,6 +1121,7 @@ export class AstraDaemon {
       entryPath: verified.entryPath,
       action: toolName,
       input,
+      ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,

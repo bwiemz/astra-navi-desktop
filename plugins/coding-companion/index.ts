@@ -234,6 +234,7 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
 
 export interface PluginExecuteContext {
   action?: string;
+  workspaceDir?: string;
 }
 
 export async function execute(
@@ -251,8 +252,8 @@ export async function execute(
         ? input["tool"].trim()
         : "plugin:code.git_diff_summary";
   const workspace =
-    typeof args["workspace"] === "string" && args["workspace"].trim()
-      ? args["workspace"].trim()
+    typeof context.workspaceDir === "string" && context.workspaceDir.trim()
+      ? context.workspaceDir.trim()
       : process.cwd();
   const plugin = createCodingCompanionPlugin({
     workspace,

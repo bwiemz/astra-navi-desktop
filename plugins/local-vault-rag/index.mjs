@@ -48,6 +48,7 @@ const SENSITIVE_PATTERNS = [
 	/(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
 	/(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
 	/(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+	/(^|\/)ProgramData\/ssh(\/|$)/i,
 	/(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
 	/(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
 	/(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -139,14 +140,14 @@ function normalizeComparePath(path) {
 	return process.platform === "win32" ? canon.toLowerCase() : canon;
 }
 function hasWindowsPathSyntax(candidate) {
-	return process.platform === "win32" || candidate.includes("\\") || /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(candidate.trim());
+	return process.platform === "win32" || candidate.includes("\\") || /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(candidate.trim());
 }
 function normalizeWindowsEnvAndPrefixes(raw) {
 	let out = raw.trim();
 	if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(out)) out = `//${out.slice(8)}`;
 	else if (/^(?:\\\\[?.]\\|\/\/[?.]\/)/.test(out)) out = out.slice(4);
 	out = out.replace(/\\/g, "/");
-	out = out.replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local").replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming").replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~").replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData").replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+	out = out.replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local").replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming").replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~").replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData").replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i, "/Windows");
 	out = out.replace(/\/{2,}/g, "/");
 	return out;
 }
@@ -767,6 +768,7 @@ function createLocalVaultRagPlugin(deps) {
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:vault.index_status";
-	return createLocalVaultRagPlugin({ approvedRoots: Array.isArray(args["approvedRoots"]) ? args["approvedRoots"].filter((v) => typeof v === "string" && v.trim().length > 0) : [process.cwd()] }).handleTool(rawAction, args);
+	const contextRoots = Array.isArray(context.approvedRoots) ? context.approvedRoots.filter((v) => typeof v === "string" && v.trim().length > 0) : [];
+	return createLocalVaultRagPlugin({ approvedRoots: contextRoots.length > 0 ? contextRoots : typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? [context.workspaceDir.trim()] : [process.cwd()] }).handleTool(rawAction, args);
 }
 export { VaultRagIndex, createLocalVaultRagPlugin, execute as default, execute };

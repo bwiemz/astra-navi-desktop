@@ -64,6 +64,7 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
   /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)ProgramData\/ssh(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
   /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
   /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -185,7 +186,7 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   return (
     process.platform === "win32" ||
     candidate.includes("\\") ||
-    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(
       candidate.trim(),
     )
   );
@@ -200,11 +201,14 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
-    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
-    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
-    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i,
+      "/Windows",
+    );
   out = out.replace(/\/{2,}/g, "/");
   return out;
 }
@@ -995,6 +999,8 @@ export function createLocalVaultRagPlugin(deps: LocalVaultPluginDeps) {
 
 export interface PluginExecuteContext {
   action?: string;
+  workspaceDir?: string;
+  approvedRoots?: readonly string[];
 }
 
 export async function execute(
@@ -1011,9 +1017,15 @@ export async function execute(
       : typeof input["tool"] === "string" && input["tool"].trim()
         ? input["tool"].trim()
         : "plugin:vault.index_status";
-  const approvedRoots = Array.isArray(args["approvedRoots"])
-    ? args["approvedRoots"].filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-    : [process.cwd()];
+  const contextRoots = Array.isArray(context.approvedRoots)
+    ? context.approvedRoots.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    : [];
+  const approvedRoots =
+    contextRoots.length > 0
+      ? contextRoots
+      : typeof context.workspaceDir === "string" && context.workspaceDir.trim()
+        ? [context.workspaceDir.trim()]
+        : [process.cwd()];
   const plugin = createLocalVaultRagPlugin({ approvedRoots });
   return plugin.handleTool(rawAction, args);
 }

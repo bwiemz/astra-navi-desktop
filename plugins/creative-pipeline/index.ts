@@ -35,6 +35,7 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
   /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)ProgramData\/ssh(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
   /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
   /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -156,7 +157,7 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   return (
     process.platform === "win32" ||
     candidate.includes("\\") ||
-    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(
       candidate.trim(),
     )
   );
@@ -171,11 +172,14 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
-    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
-    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
-    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i,
+      "/Windows",
+    );
   out = out.replace(/\/{2,}/g, "/");
   return out;
 }
@@ -256,16 +260,26 @@ export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
 
   function validateOutputDir(dirPath: string): { ok: true; resolved: string } | { ok: false; reason: string } {
     const clean = dirPath.trim();
-    if (!clean) return { ok: false, reason: "Empty output directory." };
-    const abs = resolve(clean);
-    if (isSensitivePath(abs)) {
+    if (!clean || clean.includes("\0")) return { ok: false, reason: "Empty output directory." };
+    if (isSensitivePath(clean)) {
       return { ok: false, reason: `Refused sensitive output path "${clean}".` };
     }
-    const allowed = deps.approvedRenderRoots.some((root) => isInside(abs, resolve(root)));
+    const baseRoot = deps.approvedRenderRoots[0] ? resolve(deps.approvedRenderRoots[0]) : process.cwd();
+    const abs = isAbsolute(clean) ? resolve(clean) : resolve(baseRoot, clean);
+    const realAbs = canonicalSync(abs);
+    if (isSensitivePath(abs) || isSensitivePath(realAbs)) {
+      return { ok: false, reason: `Refused sensitive output path "${clean}".` };
+    }
+    const allowed = deps.approvedRenderRoots.some((root) => {
+      const resolvedRoot = resolve(root);
+      const realRoot = canonicalSync(resolvedRoot);
+      if (isSensitivePath(resolvedRoot) || isSensitivePath(realRoot)) return false;
+      return isInside(abs, resolvedRoot) && isInside(realAbs, realRoot);
+    });
     if (!allowed) {
       return { ok: false, reason: `Render output "${clean}" lies outside approved render roots.` };
     }
-    return { ok: true, resolved: abs };
+    return { ok: true, resolved: realAbs };
   }
 
   return {
@@ -319,6 +333,8 @@ export function createCreativePipelinePlugin(deps: CreativePipelineDeps) {
 
 export interface PluginExecuteContext {
   action?: string;
+  workspaceDir?: string;
+  approvedRenderRoots?: readonly string[];
 }
 
 export async function execute(
@@ -335,9 +351,17 @@ export async function execute(
       : typeof input["tool"] === "string" && input["tool"].trim()
         ? input["tool"].trim()
         : "plugin:creative.render_progress";
-  const roots = Array.isArray(args["approvedRenderRoots"])
-    ? args["approvedRenderRoots"].filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-    : [process.cwd()];
+  const contextRoots = Array.isArray(context.approvedRenderRoots)
+    ? context.approvedRenderRoots.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      )
+    : [];
+  const roots =
+    contextRoots.length > 0
+      ? contextRoots
+      : typeof context.workspaceDir === "string" && context.workspaceDir.trim()
+        ? [context.workspaceDir.trim()]
+        : [process.cwd()];
   const plugin = createCreativePipelinePlugin({ approvedRenderRoots: roots });
   return plugin.handleTool(rawAction, args);
 }

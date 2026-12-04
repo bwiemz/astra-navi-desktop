@@ -1,7 +1,207 @@
+import { existsSync, realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isIP } from "node:net";
-import { isAbsolute, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 // plugins/lan-game-copilot/index.ts
+const SENSITIVE_PATTERNS = [
+	/(^|\/)\.ssh(\/|$)/,
+	/(^|\/)\.gnupg(\/|$)/,
+	/(^|\/)\.(aws|azure|kube)(\/|$)/,
+	/(^|\/)\.docker\/config\.json$/,
+	/(^|\/)\.claude(\/|$)/,
+	/(^|\/)\.config\/(anthropic|gh|gcloud|rclone|fish|discord|Signal|Element|Slack|telegram-desktop|1Password|Bitwarden|keepassxc)(\/|$)/i,
+	/(^|\/)\.password-store(\/|$)/,
+	/(^|\/)\.config\/(git\/credentials|sops|kwalletrc)(\/|$)/,
+	/(^|\/)\.local\/share\/(keyrings|kwalletd|fish|TelegramDesktop)(\/|$)/,
+	/(^|\/)\.(mozilla|librewolf|thunderbird|zen)(\/|$)/,
+	/(^|\/)\.var\/app(\/|$)/,
+	/(^|\/)\.config\/(google-chrome|chromium|BraveSoftware|vivaldi|microsoft-edge|opera)[^/]*(\/|$)/i,
+	/(^|\/)\.(netrc|git-credentials|pgpass|npmrc|pypirc)$/,
+	/(^|\/)\.(bash|zsh|python|node_repl|psql|mysql|sqlite)_history$/,
+	/(^|\/)\.env(\.[\w.-]+)?$/,
+	/(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,
+	/\.(pem|key|p12|pfx|kdbx)$/i,
+	/^\/(?:private\/)?etc\/(shadow|gshadow|sudoers|master\.passwd)(\b|\.d\/)/,
+	/^\/proc\/(?!(?:cpuinfo|meminfo|version|uptime|loadavg|stat|mounts|partitions|swaps)$)/,
+	/(^|\/)\.(bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin|xprofile|pam_environment)$/,
+	/(^|\/)\.gitconfig$/,
+	/(^|\/)\.config\/(git\/config|environment\.d)(\/|$)/,
+	/^\/run\/user\/\d+(\/|$)/,
+	/(credentials|secrets?)\.(json|ya?ml|toml|ini)$/i,
+	/(^|\/)\.local\/share\/(?:astra-navi|ai-chan)(\/|$)/,
+	/(^|\/)AppData\/(?:Local|Roaming)\/(?:astra-navi|ai-chan)(\/|$)/i,
+	/(^|\/)Library\/Keychains(\/|$)/i,
+	/^\/private\/var\/db\/SystemKeychain(\/|$)/i,
+	/(^|\/)Library\/Messages(\/|$)/i,
+	/(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
+	/(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
+	/(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+	/(^|\/)ProgramData\/ssh(\/|$)/i,
+	/(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
+	/(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
+	/(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
+	/(^|\/)\.config\/(autostart|systemd)(\/|$)/,
+	/(^|\/)\.local\/share\/applications(\/|$)/,
+	/^\/(?:private\/)?etc\/(?:systemd\/system|xdg\/autostart)(\/|$)/,
+	/(^|\/)Library\/Launch(?:Agents|Daemons)(\/|$)/i,
+	/(^|\/)Start Menu\/Programs\/Startup(\/|$)/i
+];
+const CASE_INSENSITIVE_SENSITIVE_PATTERNS = SENSITIVE_PATTERNS.map((pattern) => pattern.ignoreCase ? pattern : new RegExp(pattern.source, `${pattern.flags}i`));
+function safePercentDecode(raw, maxPasses = 64) {
+	let cur = raw;
+	for (let pass = 0; pass < maxPasses; pass += 1) {
+		const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+			try {
+				return decodeURIComponent(seq);
+			} catch {
+				return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+					try {
+						return decodeURIComponent(one);
+					} catch {
+						return one;
+					}
+				});
+			}
+		});
+		if (next === cur) break;
+		cur = next;
+	}
+	return cur;
+}
+const FILE_URI_PREFIX_RE = /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+function decodeFileUriInput(raw) {
+	let candidate = raw.trim();
+	if (!FILE_URI_PREFIX_RE.test(candidate)) {
+		if (!/^file%3a/i.test(candidate)) return raw;
+		candidate = safePercentDecode(candidate);
+		if (!FILE_URI_PREFIX_RE.test(candidate)) return raw;
+	}
+	let decodedPath;
+	const afterScheme = candidate.slice(5);
+	if (/^\/\/(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) decodedPath = `~${afterScheme.replace(/^\/\/(?:~|%7e)/i, "")}`;
+	else if (/^(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
+	else try {
+		decodedPath = fileURLToPath(candidate);
+	} catch {
+		try {
+			const parsed = new URL(candidate);
+			if (safePercentDecode(parsed.hostname || "") === "~") decodedPath = `~${parsed.pathname === "/" && !/\/$/.test(candidate) ? "" : parsed.pathname}`;
+			else decodedPath = parsed.pathname || candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+		} catch {
+			decodedPath = candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+		}
+	}
+	let decoded = safePercentDecode(decodedPath);
+	const slashNorm = decoded.replace(/\\/g, "/");
+	if (/^\/+~(?:\/|$)/.test(slashNorm)) decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
+	else if (/^~(?:\/|$)/.test(slashNorm)) decoded = slashNorm;
+	else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
+	return decoded;
+}
+function canonicalSync(path) {
+	const clean = decodeFileUriInput(path).replace(/\\/g, "/");
+	if (!isAbsolute(clean)) return clean;
+	let current = clean;
+	for (let pass = 0; pass < 64; pass += 1) {
+		let probe = current;
+		const tail = [];
+		let next;
+		for (;;) try {
+			next = join(realpathSync.native(probe), ...tail);
+			break;
+		} catch {
+			const parent = dirname(probe);
+			if (parent === probe) {
+				next = resolve(current);
+				break;
+			}
+			tail.unshift(basename(probe));
+			probe = parent;
+		}
+		if (next === current) return next;
+		current = next;
+	}
+	return current;
+}
+function normalizeComparePath(path) {
+	const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+	return process.platform === "win32" ? canon.toLowerCase() : canon;
+}
+function hasWindowsPathSyntax(candidate) {
+	return process.platform === "win32" || candidate.includes("\\") || /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(candidate.trim());
+}
+function normalizeWindowsEnvAndPrefixes(raw) {
+	let out = raw.trim();
+	if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(out)) out = `//${out.slice(8)}`;
+	else if (/^(?:\\\\[?.]\\|\/\/[?.]\/)/.test(out)) out = out.slice(4);
+	out = out.replace(/\\/g, "/");
+	out = out.replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local").replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming").replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~").replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData").replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i, "/Windows");
+	out = out.replace(/\/{2,}/g, "/");
+	return out;
+}
+function normalizeForSensitiveMatch(candidate) {
+	let normalized = normalizeWindowsEnvAndPrefixes(candidate).replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^[a-zA-Z]:(?=\/)/, "").replace(/^[a-zA-Z]:(?=[^/~])/, "").replace(/^\/+(?=~(?:\/|$))/, "");
+	if (process.platform !== "win32") normalized = normalized.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+	if (normalized === "~") return "~";
+	if (normalized.startsWith("~/")) {
+		const rest = posix.normalize(normalized.slice(2));
+		return rest === "." ? "~" : `~/${rest}`;
+	}
+	if (normalized.startsWith("//")) return `/${posix.normalize(normalized.slice(1))}`;
+	if (normalized) return posix.normalize(normalized);
+	return normalized;
+}
+function isSensitivePath(path) {
+	const pctDecoded = safePercentDecode(path);
+	const decoded = decodeFileUriInput(pctDecoded);
+	const check = (candidate) => {
+		const normalized = normalizeForSensitiveMatch(candidate);
+		return (hasWindowsPathSyntax(candidate) ? CASE_INSENSITIVE_SENSITIVE_PATTERNS : SENSITIVE_PATTERNS).some((pattern) => pattern.test(normalized));
+	};
+	if (check(path)) return true;
+	if (pctDecoded !== path && check(pctDecoded)) return true;
+	if (decoded !== path && decoded !== pctDecoded && check(decoded)) return true;
+	for (const variant of [pctDecoded, decoded]) if (variant !== path) {
+		const winStripped = variant.replace(/\\/g, "/").replace(/^\/([a-zA-Z]:\/)/, "$1");
+		if (winStripped !== variant && check(winStripped)) return true;
+	}
+	return false;
+}
+function expandHome(path, home) {
+	let norm = path.replace(/\\/g, "/").replace(/^\/+(?=~(?:\/|$))/, "");
+	if (process.platform !== "win32") norm = norm.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+	if (norm === "~") return home;
+	if (norm.startsWith("~/")) return join(home, norm.slice(2));
+	return path;
+}
+function isPrivatePath(path, context = {}) {
+	const pctDecoded = safePercentDecode(path);
+	const decoded = decodeFileUriInput(pctDecoded);
+	const slashNorm = normalizeWindowsEnvAndPrefixes(decoded);
+	let winStripped = slashNorm.replace(/^\/([a-zA-Z]:\/)/, "$1").replace(/^\/+(?=~(?:\/|$))/, "");
+	if (process.platform !== "win32") winStripped = winStripped.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
+	if (isSensitivePath(path) || pctDecoded !== path && isSensitivePath(pctDecoded) || decoded !== path && isSensitivePath(decoded) || slashNorm !== decoded && isSensitivePath(slashNorm) || winStripped !== slashNorm && isSensitivePath(winStripped)) return true;
+	const normalized = normalizeComparePath(expandHome(winStripped, context.home ?? homedir()));
+	const isWin = hasWindowsPathSyntax(path) || hasWindowsPathSyntax(decoded);
+	return (context.privateDirs ?? []).some((dir) => {
+		const folder = normalizeComparePath(dir);
+		if (folder.replace(/^[a-z]:(?=\/|$)/i, "").length <= 1) return false;
+		if (isWin && /^[a-z]:\//i.test(normalized) && /^[a-z]:\//i.test(folder)) {
+			const nLower = normalized.toLowerCase();
+			const fLower = folder.toLowerCase();
+			return nLower === fLower || nLower.startsWith(`${fLower}/`);
+		}
+		return normalized === folder || normalized.startsWith(`${folder}/`);
+	});
+}
+const ALLOWED_TELEMETRY_EXTENSIONS = /* @__PURE__ */ new Set([
+	".json",
+	".log",
+	".txt"
+]);
+const FORBIDDEN_TELEMETRY_BASENAME_RE = /^(?:\.|.*(?:secret|credential|password|token|private[-_]?key|api[-_]?key))/i;
 const FORBIDDEN_MEMORY_PATH_PATTERNS = [
 	/^\/proc\/(?:self|\d+)\/(?:mem|pagemap|maps|smaps|auxv|syscall|environ)$/i,
 	/^\/dev\/(?:mem|kmem|port)$/i,
@@ -196,18 +396,36 @@ async function validateReadOnlyTelemetryPath(filePath, approvedDirs, options = {
 	const trimmed = filePath.trim();
 	if (!trimmed || trimmed.includes("\0")) throw new Error("Invalid telemetry file path.");
 	if (isForbiddenProcessMemoryPath(trimmed)) throw new Error(`Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${trimmed}".`);
+	const policyCtx = options.policyContext ?? {};
+	if (isPrivatePath(trimmed, policyCtx)) throw new Error(`Refused sensitive telemetry file path "${trimmed}".`);
+	if (options.exclusionPolicy?.isExcluded({ path: trimmed })) throw new Error(`Refused telemetry file "${trimmed}" excluded by ExclusionPolicy.`);
 	if (approvedDirs.length === 0) throw new Error("No approved read-only telemetry directories are configured. Grant an explicit telemetry folder first.");
 	const candidate = resolve(trimmed);
 	if (isForbiddenProcessMemoryPath(candidate)) throw new Error(`Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${candidate}".`);
-	const realCandidate = options.skipRealpath ? candidate : await realpath(candidate).catch(() => candidate);
+	if (isPrivatePath(candidate, policyCtx)) throw new Error(`Refused sensitive telemetry file path "${candidate}".`);
+	if (options.exclusionPolicy?.isExcluded({ path: candidate })) throw new Error(`Refused telemetry file "${candidate}" excluded by ExclusionPolicy.`);
+	const realCandidate = options.skipRealpath ? candidate : existsSync(candidate) ? await realpath(candidate).catch(() => candidate) : canonicalSync(candidate);
 	if (isForbiddenProcessMemoryPath(realCandidate)) throw new Error(`Anti-Cheat Safe Game Mode refused forbidden process/kernel memory path "${realCandidate}".`);
+	let matchedRealPath = null;
 	for (const dir of approvedDirs) {
 		const resolvedDir = resolve(dir);
 		const realDir = options.skipRealpath ? resolvedDir : await realpath(resolvedDir).catch(() => resolvedDir);
+		if (isPrivatePath(resolvedDir, policyCtx) || isPrivatePath(realDir, policyCtx)) continue;
 		const rel = relative(realDir, realCandidate);
-		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return realCandidate;
+		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+			matchedRealPath = realCandidate;
+			break;
+		}
 	}
-	throw new Error(`Refused telemetry file "${trimmed}" outside approved read-only telemetry directories.`);
+	if (!matchedRealPath) throw new Error(`Refused telemetry file "${trimmed}" outside approved read-only telemetry directories.`);
+	if (isPrivatePath(matchedRealPath, policyCtx)) throw new Error(`Refused sensitive telemetry file path "${matchedRealPath}".`);
+	if (options.exclusionPolicy?.isExcluded({ path: matchedRealPath })) throw new Error(`Refused telemetry file "${matchedRealPath}" excluded by ExclusionPolicy.`);
+	const candBase = basename(candidate);
+	const realBase = basename(matchedRealPath);
+	const candExt = extname(candBase).toLowerCase();
+	const realExt = extname(realBase).toLowerCase();
+	if (FORBIDDEN_TELEMETRY_BASENAME_RE.test(candBase) || FORBIDDEN_TELEMETRY_BASENAME_RE.test(realBase) || !ALLOWED_TELEMETRY_EXTENSIONS.has(candExt) || !ALLOWED_TELEMETRY_EXTENSIONS.has(realExt)) throw new Error(`Refused unsupported or sensitive telemetry filename "${candBase}". Only non-dotfile .json/.log/.txt telemetry files are permitted.`);
+	return matchedRealPath;
 }
 /** Parses official War Thunder `http://127.0.0.1:8111/state` + `/indicators` JSON cleanly. */
 function parseWarThunderTelemetry(statePayload, indicatorsPayload) {
@@ -352,7 +570,12 @@ function createLanGameCopilotPlugin(deps = {}) {
 		const filePath = typeof args["filePath"] === "string" ? args["filePath"].trim() : "";
 		if (filePath) {
 			if (game === "war-thunder") throw new Error("War Thunder uses its official read-only localhost HTTP API (http://127.0.0.1:8111), not file reads.");
-			const safePath = await validateReadOnlyTelemetryPath(filePath, approvedDirs, { skipRealpath: Boolean(deps.readLocalTextFile) });
+			const safePath = await validateReadOnlyTelemetryPath(filePath, approvedDirs, {
+				skipRealpath: Boolean(deps.readLocalTextFile),
+				policyContext: deps.policyContext,
+				exclusionPolicy: deps.exclusionPolicy
+			});
+			if (game !== "minecraft" && extname(safePath).toLowerCase() !== ".json") throw new Error(`Telemetry file for "${game}" must have a .json extension.`);
 			const rawText = await readLocalTextFile(safePath, MAX_TELEMETRY_BYTES);
 			let payload = rawText;
 			if (game !== "minecraft" || rawText.trimStart().startsWith("{")) payload = JSON.parse(rawText);
@@ -496,6 +719,6 @@ function createLanGameCopilotPlugin(deps = {}) {
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:game.telemetry_snapshot";
-	return createLanGameCopilotPlugin({ approvedTelemetryDirs: Array.isArray(args["approvedTelemetryDirs"]) ? args["approvedTelemetryDirs"].filter((v) => typeof v === "string" && v.trim().length > 0) : [] }).handleTool(rawAction, args);
+	return createLanGameCopilotPlugin({ approvedTelemetryDirs: Array.isArray(context.approvedTelemetryDirs) ? context.approvedTelemetryDirs.filter((v) => typeof v === "string" && v.trim().length > 0) : [] }).handleTool(rawAction, args);
 }
 export { createLanGameCopilotPlugin, execute as default, execute, parseFactorioTelemetry, parseMinecraftTelemetry, parseRimWorldTelemetry, parseWarThunderTelemetry, validateReadOnlyTelemetryPath };

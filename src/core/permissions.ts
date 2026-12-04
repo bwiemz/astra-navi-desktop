@@ -1,7 +1,11 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import type { CapabilityGrantStore } from "./capabilityGrants.ts";
+import {
+  extractPolicyRequestPaths,
+  RequestPathDepthError,
+  type CapabilityGrantStore,
+} from "./capabilityGrants.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { operateVerdict } from "./operateRules.ts";
@@ -28,6 +32,7 @@ import {
   isInside,
   isPlainWebAddress,
   isPrivatePath,
+  isSensitivePath,
   resolvePath,
   SENSITIVE_REASON,
   type ToolSequenceGuard,
@@ -1524,6 +1529,36 @@ async function evaluateCoreVerdict(
     }
     default: {
       if (toolName.startsWith("plugin:")) {
+        if (typeof input === "object" && input !== null) {
+          let candidatePaths: string[];
+          try {
+            candidatePaths = extractPolicyRequestPaths([input]);
+          } catch (err) {
+            if (err instanceof RequestPathDepthError) {
+              return {
+                decision: "ask",
+                sensitive: true,
+                rememberable: false,
+                reason: SENSITIVE_REASON,
+              };
+            }
+            throw err;
+          }
+          for (const rawPath of candidatePaths) {
+            if (
+              isSensitivePath(rawPath) ||
+              isPrivatePath(rawPath, effectiveContext) ||
+              isPrivatePath(await resolvePath(rawPath, effectiveContext), effectiveContext)
+            ) {
+              return {
+                decision: "ask",
+                sensitive: true,
+                rememberable: false,
+                reason: SENSITIVE_REASON,
+              };
+            }
+          }
+        }
         if (effectiveContext.pluginPolicy) {
           const decided = effectiveContext.pluginPolicy(toolName, input);
           if (decided.decision === "allow" && (effectiveContext.readOutsideText || visualTainted)) {
