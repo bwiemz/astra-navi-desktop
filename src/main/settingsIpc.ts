@@ -15,7 +15,7 @@ import {
   characterFromImportedCard,
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
-import type { ConfigStore } from "../core/config.ts";
+import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -34,13 +34,19 @@ import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
 import {
   generateListenerToken,
+  listenerTokenWeakness,
   MCP_STDIO_IN_DAEMON_ERROR,
   validateListenerBindHost,
 } from "../core/listenerSecurity.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
-import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import {
+  MEMORY_KINDS,
+  parseReviewDecision,
+  type MemoryKind,
+  type MemoryStore,
+} from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
   holdImportedPersona,
@@ -440,7 +446,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         ciphertextDetected: st.ciphertextDetected,
         existingCiphertextFiles: [...st.existingCiphertextFiles],
         recoveryEnvelopeConfigured: hasRecoveryEnvelope(enc.dataDir),
-        canRevealRecoveryKey: canExportRecovery,
+        // A new recovery key can be made in every mode once the data key is unlocked.
+        canRevealRecoveryKey: st.available,
         canSetRecoveryPassphrase: canExportRecovery,
         message: st.message,
         recoveryKeyPending: st.available && enc.isRecoveryKeyPending(),
@@ -964,6 +971,19 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           if (next.wyoming.enabled && !next.wyoming.authToken.trim()) {
             throw new Error("Generate an auth token before enabling Wyoming.");
           }
+          // A token typed into config.json by hand may be weak; the listener would refuse
+          // to start with it, so say so here.
+          const weakTokens: [boolean, string, string][] = [
+            [next.localApi.enabled, "Local API", next.localApi.bearerToken],
+            [next.mcpServer.enabled, "MCP server", next.mcpServer.bearerToken],
+            [next.wyoming.enabled, "Wyoming", next.wyoming.authToken],
+          ];
+          for (const [enabled, name, token] of weakTokens) {
+            const weakness = enabled ? listenerTokenWeakness(token) : null;
+            if (weakness) {
+              throw new Error(`The ${name} token is too weak (${weakness}). Generate a new one.`);
+            }
+          }
           return next;
         })()
       : undefined;
@@ -991,6 +1011,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     const nextCharacter = patch.character
       ? {
           ...config.value.character,
+          // The page saves one field at a time. Saving any field of an imported persona the
+          // owner has not adopted keeps only what they typed: the imported words they did not
+          // touch are cleared, never made theirs by the save.
+          ...(config.value.character.untrusted ? characterFreeTextDefaults() : {}),
           ...(patch.character.userAddress !== undefined
             ? { userAddress: sanitizePersonaText(patch.character.userAddress, 40) }
             : {}),
@@ -1924,6 +1948,40 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
       },
     );
+    // Settles a note marked "needs your review": keep it (the others are set aside), keep
+    // both (not asked again unless one is edited), or edit it.
+    ipcMain.handle(
+      "settings:memory-resolve-review",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const store = deps.memoryStore();
+        if (!store) return { ok: false, error: "Memory store is not initialized." };
+        const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        if (!id) return { ok: false, error: "Memory ID is required." };
+        const decision = parseReviewDecision(rec);
+        if (typeof decision === "string") return { ok: false, error: decision };
+        const existing = store.get(id);
+        if (!existing || store.getExclusionPolicy()?.isMemoryExcluded(existing)) {
+          return { ok: false, error: `"${id}" is not waiting for review.` };
+        }
+        try {
+          const { resolved, setAside } = await store.resolveReview(id, decision);
+          if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
+          if (setAside.length > 0) deps.recall?.()?.drop(setAside);
+          deps.onMemoryChanged?.();
+          return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    );
     ipcMain.handle(
       "settings:test-inference",
       async (event, raw: unknown): Promise<OpenAiProbeResult> => {
@@ -2213,7 +2271,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return { ok: false, error: "Encrypted store is not initialized." };
         }
         try {
-          return { ok: true, recoveryKey: enc.getRecoveryKey() };
+          // "Make a New Recovery Key": replaces the recovery slot's key (the old one stops
+          // working) and stays pending until confirmed. Never the raw data key, so there is
+          // one kind of recovery key in every mode.
+          return { ok: true, recoveryKey: enc.createNewRecoveryKey() };
         } catch (error) {
           return {
             ok: false,

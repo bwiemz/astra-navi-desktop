@@ -24,8 +24,6 @@ export interface A2aListenerSettings {
   port: number;
   lanOptIn: boolean;
   allowPublicRelay: boolean;
-  /** Listener-wide token from Settings; accepted from enrolled peers, never sent out. */
-  bearerToken: string;
   caPem?: string;
   allowedClientCertSha256?: readonly string[];
 }
@@ -91,7 +89,9 @@ export class A2aDaemonWiring {
       lanOptIn: listener.lanOptIn,
       allowPublicRelay: listener.allowPublicRelay,
       mode: "https",
-      bearerToken: listener.bearerToken,
+      // Only the token each enrolled peer was issued signs it in. The listener-wide token
+      // from Settings is not accepted: any enrolled peer could present it as any sender.
+      peerTokensOnly: true,
       nonceStorePath: join(this.options.dataDir, "a2a-nonces.json"),
       ...(listener.allowedClientCertSha256?.length
         ? { allowedClientCertSha256: listener.allowedClientCertSha256 }

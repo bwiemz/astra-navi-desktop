@@ -5,10 +5,15 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
+  ACCEPT_LEFTOVER_OWNER_RULES_ENV,
+  ACCEPT_UNSEALED_ROWS_ENV,
+  acceptLeftoverOwnerRulesFromEnv,
+  acceptUnsealedRowsFromEnv,
   createEncryptedPreMigrationBackup,
   purgePreMigrationBackups,
   EncryptedStore,
   readFileNoFollow,
+  UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -90,6 +95,9 @@ export interface OwnerRuleAuthority {
   readOutsideText?: boolean;
 }
 
+/** How many connector item ids one note remembers having been read before it was saved. */
+export const MAX_CONNECTOR_ITEM_IDS = 256;
+
 /** Why notes were marked "needs your review". Stored as a code: no note text is copied. */
 export const REVIEW_CODES = [
   "opposite_polarity",
@@ -104,6 +112,21 @@ export const REVIEW_QUESTIONS: Readonly<Record<ReviewCode, string>> = {
   slot_disagreement: "These notes give different answers about the same thing. Which is current?",
   inferred_vs_owner: "A newer guess disagrees with what you said. Which one is true?",
 };
+
+/** How the owner settled a flagged note (see `MemoryStore.resolveReview`). */
+export type ReviewDecision =
+  { choice: "keep" } | { choice: "both" } | { choice: "edit"; text: string };
+
+/** Reads the owner's choice from an RPC or IPC request; a string is the error to show. */
+export function parseReviewDecision(raw: Record<string, unknown>): ReviewDecision | string {
+  const choice = raw["choice"];
+  if (choice === "keep" || choice === "both") return { choice };
+  if (choice === "edit") {
+    const text = typeof raw["text"] === "string" ? raw["text"].trim() : "";
+    return text ? { choice, text } : 'Choosing "edit" needs the corrected "text".';
+  }
+  return 'Choose how to settle it: "keep" (this note stands, the others are set aside), "both" (all stand and are not asked about again) or "edit" (with the corrected "text").';
+}
 
 const MemorySchema = z.object({
   id: z.string(),
@@ -171,6 +194,11 @@ const MemorySchema = z.object({
   /** Source connector URI if originated from a connector. */
   connectorUri: z.string().max(1000).optional(),
   /**
+   * The connector items read in the conversation before this note was saved: forgetting any
+   * one of them forgets the note too.
+   */
+  connectorItemIds: z.array(z.string().max(300)).max(MAX_CONNECTOR_ITEM_IDS).optional(),
+  /**
    * Set when a background pass found other notes that disagree with this one. Both stay
    * exactly as they were until the owner decides which is true; nothing is merged,
    * superseded or deleted on their behalf. Holds only IDs and a reason code, never any
@@ -183,6 +211,11 @@ const MemorySchema = z.object({
       flaggedAt: z.string(),
     })
     .optional(),
+  /**
+   * Notes the owner looked at alongside this one and said may both stand ("keep both"). The
+   * pair is not marked again until either note is edited. IDs only, kept on both notes.
+   */
+  reviewDismissed: z.array(z.string().max(120)).max(64).optional(),
 });
 export type Memory = z.infer<typeof MemorySchema>;
 
@@ -670,6 +703,8 @@ export interface SaveInput {
     | "transcript"
     | "screen_timeline";
   connectorUri?: string;
+  /** Connector items this note may hold words from; at most `MAX_CONNECTOR_ITEM_IDS` kept. */
+  connectorItemIds?: readonly string[];
 }
 
 export interface MutationSourceEvent {
@@ -770,6 +805,38 @@ export interface AllMemoriesOptions {
 export interface MemoryStoreOptions {
   encryptedStore?: EncryptedStore;
   exclusionPolicy?: ExclusionPolicy;
+  /**
+   * Import a leftover plain `memory.json` found next to the encrypted memory (default:
+   * `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1`). Without it such a file is refused and left alone.
+   */
+  acceptUnsealedRows?: boolean;
+  /** Also adopt owner rules from that file (default: `ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES=1`). */
+  acceptLeftoverOwnerRules?: boolean;
+}
+
+/** Tag on notes brought in from a leftover plain memory file. */
+export const LEFTOVER_IMPORT_TAG = "imported-from-leftover";
+
+function describeLeftover(plan: {
+  notes: readonly unknown[];
+  rules: readonly unknown[];
+  edges: readonly unknown[];
+}): string {
+  const parts = [
+    plan.notes.length > 0 ? `${plan.notes.length} note(s)` : "",
+    plan.rules.length > 0 ? `${plan.rules.length} owner rule(s)` : "",
+    plan.edges.length > 0 ? `${plan.edges.length} graph edge(s)` : "",
+  ].filter(Boolean);
+  return parts.join(", ");
+}
+
+interface LeftoverImport {
+  /** New notes to add, already marked as imported; never replacements of existing notes. */
+  notes: Memory[];
+  /** How many of them share an id with an existing note (that note is kept as it is). */
+  conflicting: number;
+  rules: OwnerRule[];
+  edges: BiTemporalEdge[];
 }
 
 export interface EpisodeRecorder {
@@ -865,6 +932,8 @@ export class MemoryStore {
   private db: HerStore | null;
   private encryptedStore: EncryptedStore | null;
   private exclusionPolicy: ExclusionPolicy | null;
+  private readonly acceptUnsealedRows: boolean | undefined;
+  private readonly acceptLeftoverOwnerRules: boolean | undefined;
   private memories: Memory[] = [];
   private rules: OwnerRule[] = [];
   private edges: BiTemporalEdge[] = [];
@@ -878,6 +947,8 @@ export class MemoryStore {
     this.db = db ?? null;
     this.encryptedStore = options.encryptedStore ?? db?.getEncryptedStore() ?? null;
     this.exclusionPolicy = options.exclusionPolicy ?? null;
+    this.acceptUnsealedRows = options.acceptUnsealedRows;
+    this.acceptLeftoverOwnerRules = options.acceptLeftoverOwnerRules;
     if (this.db && this.encryptedStore) {
       this.encryptedStore.registerAttachedStore(this.db);
     }
@@ -974,8 +1045,10 @@ export class MemoryStore {
       try {
         this.encryptedStore.verifyKeyAccess();
         const encName = this.encryptedEntryName();
+        let encryptedFileRead = false;
         try {
           const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          encryptedFileRead = true;
           const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
           if (!parsed.success) {
             throw new Error(
@@ -985,20 +1058,47 @@ export class MemoryStore {
           this.memories = parsed.data.memories;
           this.rules = parsed.data.ownerRules ?? [];
           this.edges = parsed.data.edges ?? [];
-          let mergedLeftover = 0;
+          let imported: LeftoverImport | null = null;
+          let keepLeftover = false;
           if (encName !== basename(this.file)) {
-            // A plain memory file next to the encrypted one was written by an older version
-            // after a downgrade (or is a crash leftover). Its notes are merged, never dropped.
+            // A plain memory file next to the encrypted one: a crash leftover of the migration
+            // (nothing new in it, cleared below), or written by an older version after a
+            // downgrade, or planted by anyone who can write to the folder. It is unauthenticated,
+            // so anything new in it needs the user's explicit say-so.
             const leftover = await this.readLeftoverPlainFile();
-            if (leftover) mergedLeftover = this.mergeLeftover(leftover);
+            const plan = leftover ? this.planLeftoverImport(leftover) : null;
+            if (plan && plan.notes.length + plan.rules.length + plan.edges.length > 0) {
+              const accepted = this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv();
+              const adoptRules =
+                accepted && (this.acceptLeftoverOwnerRules ?? acceptLeftoverOwnerRulesFromEnv());
+              if (!accepted && plan.notes.length + plan.edges.length > 0) {
+                throw new UnsealedFileRefusedError(
+                  basename(this.file),
+                  describeLeftover(plan),
+                  plan.rules.length > 0
+                    ? `Owner rules in it are only adopted with ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well.`
+                    : undefined,
+                );
+              }
+              if (accepted) {
+                this.applyLeftoverImport(plan, adoptRules);
+                imported = plan;
+              } else {
+                console.warn(
+                  `[memory] "${basename(this.file)}" is not encrypted and holds ${plan.rules.length} owner rule(s) that were not adopted; it was left untouched. Start once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 and ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 to adopt them, or move the file out of the folder.`,
+                );
+              }
+              // Owner rules not adopted stay in the file, for the user to decide on.
+              keepLeftover = plan.rules.length > 0 && !adoptRules;
+            }
           }
           this.syncToStore();
           this.loaded = true;
           this.loadError = null;
-          if (mergedLeftover > 0) {
+          if (imported !== null) {
             await this.persist();
           }
-          if (encName !== basename(this.file)) {
+          if (encName !== basename(this.file) && !keepLeftover) {
             try {
               await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
               await rm(this.file, { force: true });
@@ -1010,7 +1110,9 @@ export class MemoryStore {
           }
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Only a missing encrypted file means "not migrated yet"; any other ENOENT (the
+          // folder vanishing mid-write) must not reach the ungated migration below.
+          if (encryptedFileRead || (error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
           }
         }
@@ -1121,41 +1223,80 @@ export class MemoryStore {
   }
 
   /**
-   * Adds the notes, rules and graph edges of a leftover plain memory file that the encrypted
-   * one lacks; for a note present in both, the more recently updated one is kept.
+   * What a leftover plain memory file holds that the encrypted memory does not. Nothing in it
+   * may replace or attach to an existing note: a note whose id is taken is added under a new
+   * id, and every note and graph edge is marked as imported and untrusted (the file is
+   * unauthenticated, whatever it claims about itself).
    */
-  private mergeLeftover(leftover: z.infer<typeof FileSchema>): number {
-    let changed = 0;
-    const byId = new Map(this.memories.map((m, index) => [m.id, index]));
+  private planLeftoverImport(leftover: z.infer<typeof FileSchema>): LeftoverImport {
+    const usedIds = new Set(this.memories.map((m) => m.id));
+    // A note saying what an existing note already says adds nothing: the crash leftover of
+    // the migration itself, or a note imported before (if the file could not be removed).
+    const said = (m: Pick<Memory, "kind" | "text">): string => `${m.kind}\u0000${m.text}`;
+    const known = new Set(this.memories.map(said));
+    const notes: Memory[] = [];
+    /** Leftover note id to the id it is imported under. */
+    const importedIds = new Map<string, string>();
+    let conflicting = 0;
     for (const memory of leftover.memories) {
-      const index = byId.get(memory.id);
-      if (index === undefined) {
-        byId.set(memory.id, this.memories.length);
-        this.memories.push(memory);
-        changed += 1;
-        continue;
+      if (known.has(said(memory))) continue;
+      known.add(said(memory));
+      let id = memory.id;
+      if (usedIds.has(id)) {
+        conflicting += 1;
+        do id = randomBytes(4).toString("hex");
+        while (usedIds.has(id));
       }
-      const current = this.memories[index];
-      if (current && Date.parse(memory.updatedAt) > Date.parse(current.updatedAt)) {
-        this.memories[index] = memory;
-        changed += 1;
-      }
+      usedIds.add(id);
+      importedIds.set(memory.id, id);
+      // Marked the way other imports are (untrusted, tainted, kept on this machine), whatever
+      // the file claims: an older version's notes and planted ones look the same.
+      const note: Memory = {
+        ...memory,
+        id,
+        tags: [...new Set([...memory.tags, LEFTOVER_IMPORT_TAG])],
+        source: "imported",
+        provenanceClass: "imported",
+        trust: "untrusted",
+        tainted: true,
+        classification: "local-only",
+        visibility: "private",
+      };
+      // It may not pin itself into every prompt, or claim another device or a connector.
+      delete note.pinned;
+      delete note.syncOriginNodeId;
+      delete note.connectorKind;
+      delete note.connectorUri;
+      notes.push(note);
     }
+    // A rule whose id is taken is never a replacement; only new rules count.
     const ruleIds = new Set(this.rules.map((r) => r.id));
-    for (const rule of leftover.ownerRules ?? []) {
-      if (ruleIds.has(rule.id)) continue;
-      ruleIds.add(rule.id);
-      this.rules.push(rule);
-      changed += 1;
-    }
+    const rules = (leftover.ownerRules ?? []).filter((rule) => !ruleIds.has(rule.id));
+    // Edges come along only with their own imported note (or none), never onto existing ones.
     const edgeIds = new Set(this.edges.map((e) => e.id));
+    const edges: BiTemporalEdge[] = [];
     for (const edge of leftover.edges ?? []) {
       if (edgeIds.has(edge.id)) continue;
-      edgeIds.add(edge.id);
-      this.edges.push(edge);
-      changed += 1;
+      const factId = edge.factId === null ? null : (importedIds.get(edge.factId) ?? undefined);
+      if (factId === undefined) continue;
+      edges.push({ ...edge, factId, provenanceClass: "imported" });
     }
-    return changed;
+    return { notes, conflicting, rules, edges };
+  }
+
+  private applyLeftoverImport(plan: LeftoverImport, adoptRules: boolean): void {
+    this.memories.push(...plan.notes);
+    this.edges.push(...plan.edges);
+    if (adoptRules) this.rules.push(...plan.rules);
+    const ruleNote =
+      plan.rules.length === 0
+        ? "no owner rules"
+        : adoptRules
+          ? `${plan.rules.length} owner rule(s) adopted (${plan.rules.map((r) => r.id).join(", ")})`
+          : `${plan.rules.length} owner rule(s) NOT adopted and left in the file (set ${ACCEPT_LEFTOVER_OWNER_RULES_ENV}=1 as well to adopt them)`;
+    console.warn(
+      `[memory] ${ACCEPT_UNSEALED_ROWS_ENV}=1: imported from "${basename(this.file)}" ${plan.notes.length} note(s) as new notes tagged "${LEFTOVER_IMPORT_TAG}" (${plan.notes.map((m) => m.id).join(", ") || "none"}; ${plan.conflicting} shared an id with an existing note, which was kept), ${plan.edges.length} graph edge(s), ${ruleNote}.`,
+    );
   }
 
   /** Forgetting has to reach the whole copies of older data kept from migrations as well. */
@@ -1562,6 +1703,16 @@ export class MemoryStore {
           )
         : undefined);
     if (existing) {
+      // Untrusted or local-only words (read from a connector, imported) that restate a trusted
+      // note leave that note exactly as it is. Taking on their marks would move the owner's
+      // note out of her instructions and sync, and delete it with that connector's data.
+      if (
+        input.id === undefined &&
+        isUntrustedOrLocalOnlyMemory({ ...input, provenanceClass, tags }) &&
+        !isUntrustedOrLocalOnlyMemory(existing)
+      ) {
+        return { memory: existing, merged: true };
+      }
       const existingProv = inferProvenanceClass(existing);
       if (
         provenanceClass !== "owner_direct" &&
@@ -1642,6 +1793,9 @@ export class MemoryStore {
       ...(input.classification !== undefined ? { classification: input.classification } : {}),
       ...(input.connectorKind !== undefined ? { connectorKind: input.connectorKind } : {}),
       ...(input.connectorUri !== undefined ? { connectorUri: input.connectorUri } : {}),
+      ...(input.connectorItemIds && input.connectorItemIds.length > 0
+        ? { connectorItemIds: [...new Set(input.connectorItemIds)].slice(-MAX_CONNECTOR_ITEM_IDS) }
+        : {}),
     };
     this.memories.push(memory);
     this.syncSingleMemory(memory);
@@ -2271,7 +2425,11 @@ export class MemoryStore {
     for (const id of group) {
       const memory = this.memories.find((m) => m.id === id);
       if (!memory) continue;
-      const others = group.filter((other) => other !== id);
+      // A pair the owner said may both stand is not asked about again.
+      const others = group.filter(
+        (other) => other !== id && !this.reviewDismissedBetween(id, other),
+      );
+      if (others.length === 0) continue;
       const prior = memory.reviewNeeded;
       memory.reviewNeeded = {
         code: prior?.code ?? code,
@@ -2336,16 +2494,77 @@ export class MemoryStore {
     return out;
   }
 
+  /** True when the owner said these two notes may both stand and neither has changed since. */
+  reviewDismissedBetween(a: string, b: string): boolean {
+    const first = this.memories.find((m) => m.id === a);
+    const second = this.memories.find((m) => m.id === b);
+    return (
+      first?.reviewDismissed?.includes(b) === true || second?.reviewDismissed?.includes(a) === true
+    );
+  }
+
   /**
-   * The owner has looked at a flagged note: its mark is removed, and it is taken off the
-   * marks of the notes it disagreed with (a mark left with no counterpart goes too).
+   * Settles a flagged note the way the owner chose, so the next dreaming pass does not ask
+   * again:
+   * - `keep`: this note stands; the notes it disagreed with are set aside (invalidated, kept
+   *   in history).
+   * - `both`: every note stands; the pairs are remembered by ID and not marked again until
+   *   one of them is edited.
+   * - `edit`: this note's text becomes the owner's correction; it is looked at afresh.
+   * Returns false when the note is not waiting for review.
    */
-  async resolveReview(id: string): Promise<boolean> {
+  async resolveReview(
+    id: string,
+    decision: ReviewDecision,
+  ): Promise<{ resolved: boolean; setAside: string[] }> {
     this.assertWritable();
     const memory = this.memories.find((m) => m.id === id);
-    if (!memory?.reviewNeeded) return false;
-    const partners = memory.reviewNeeded.conflictsWith;
-    delete memory.reviewNeeded;
+    if (!memory?.reviewNeeded) return { resolved: false, setAside: [] };
+    const partners = [...memory.reviewNeeded.conflictsWith];
+    if (decision.choice === "edit") {
+      // The same words again would settle nothing: the next pass would ask the same question.
+      if (oneLine(decision.text) === memory.text) {
+        throw new Error(
+          'The correction is the same as the note. Change its words, or choose "keep" or "both".',
+        );
+      }
+      // Editing releases the note's marks and dismissals (see `update`).
+      const updated = await this.update(id, decision.text, { ownerConfirmed: true });
+      return { resolved: updated !== null, setAside: [] };
+    }
+    this.clearReviewBetween(id, partners);
+    const setAside: string[] = [];
+    if (decision.choice === "both") {
+      const dismiss = (note: Memory, other: string): void => {
+        note.reviewDismissed = [...new Set([...(note.reviewDismissed ?? []), other])].slice(-64);
+      };
+      for (const partnerId of partners) {
+        const partner = this.memories.find((m) => m.id === partnerId);
+        if (!partner) continue;
+        dismiss(memory, partnerId);
+        dismiss(partner, id);
+      }
+      await this.persist();
+    } else {
+      await this.persist();
+      const at = new Date().toISOString();
+      for (const partnerId of partners) {
+        if (await this.invalidateFact(partnerId, { at, ownerConfirmed: true })) {
+          setAside.push(partnerId);
+        }
+      }
+    }
+    return { resolved: true, setAside };
+  }
+
+  /** Takes `id` and `partners` off each other's review marks; a mark left empty goes. */
+  private clearReviewBetween(id: string, partners: readonly string[]): void {
+    const memory = this.memories.find((m) => m.id === id);
+    if (memory?.reviewNeeded) {
+      const rest = memory.reviewNeeded.conflictsWith.filter((other) => !partners.includes(other));
+      if (rest.length === 0) delete memory.reviewNeeded;
+      else memory.reviewNeeded = { ...memory.reviewNeeded, conflictsWith: rest };
+    }
     for (const partnerId of partners) {
       const partner = this.memories.find((m) => m.id === partnerId);
       if (!partner?.reviewNeeded) continue;
@@ -2353,14 +2572,34 @@ export class MemoryStore {
       if (rest.length === 0) delete partner.reviewNeeded;
       else partner.reviewNeeded = { ...partner.reviewNeeded, conflictsWith: rest };
     }
-    await this.persist();
-    return true;
   }
 
-  /** Forgotten notes leave the review marks of the notes they disagreed with. */
+  /**
+   * A note whose words changed is a new statement: its marks and the owner's "keep both" with
+   * other notes no longer apply, on either side, and the next pass looks at it afresh.
+   */
+  private releaseReviewState(id: string): void {
+    const memory = this.memories.find((m) => m.id === id);
+    if (!memory) return;
+    if (memory.reviewNeeded) this.clearReviewBetween(id, memory.reviewNeeded.conflictsWith);
+    delete memory.reviewDismissed;
+    for (const other of this.memories) {
+      if (!other.reviewDismissed?.includes(id)) continue;
+      const rest = other.reviewDismissed.filter((entry) => entry !== id);
+      if (rest.length === 0) delete other.reviewDismissed;
+      else other.reviewDismissed = rest;
+    }
+  }
+
+  /** Forgotten notes leave the review marks, and the "keep both" lists, of other notes. */
   private dropFromReviews(ids: readonly string[]): void {
     const gone = new Set(ids);
     for (const memory of this.memories) {
+      if (memory.reviewDismissed?.some((id) => gone.has(id))) {
+        const kept = memory.reviewDismissed.filter((id) => !gone.has(id));
+        if (kept.length === 0) delete memory.reviewDismissed;
+        else memory.reviewDismissed = kept;
+      }
       if (!memory.reviewNeeded) continue;
       const rest = memory.reviewNeeded.conflictsWith.filter((id) => !gone.has(id));
       if (rest.length === memory.reviewNeeded.conflictsWith.length) continue;
@@ -2783,6 +3022,7 @@ export class MemoryStore {
         "Blocked updating memory to match ExclusionPolicy.",
       );
     }
+    if (trimmed !== memory.text) this.releaseReviewState(id);
     memory.text = trimmed;
     if (options.kind) memory.kind = options.kind;
     if (options.points) {

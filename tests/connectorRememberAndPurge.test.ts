@@ -10,7 +10,10 @@ import { LocalEngine } from "../src/core/engine.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { isUntrustedOrLocalOnlyMemory, MemoryStore } from "../src/core/memory.ts";
-import { MemoryConnectorManager } from "../src/core/memoryConnectors/index.ts";
+import {
+  MemoryConnectorManager,
+  ScreenTimelineConnector,
+} from "../src/core/memoryConnectors/index.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -73,6 +76,7 @@ async function brainWithScript(
     store,
     exclusionPolicy: policy,
     enforceOptIn: true,
+    screenTimeline: new ScreenTimelineConnector({ dataDir, memoryStore: memory }),
   });
   await manager.enableConnector("email", { scopePromptConfirmed: true, sources: [emlPath] });
   await manager.ingestConnector("email");
@@ -190,6 +194,93 @@ describe("a note saved after reading connector data keeps the connector's taint"
       const saved = memory.all().find((m) => m.text === "I like green tea");
       expect(saved).toBeDefined();
       expect(saved && isUntrustedOrLocalOnlyMemory(saved)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("remember after a connector read leaves the owner's matching note theirs, and a purge keeps it", async () => {
+    const root = await makeTempDir("astra-conn-remember-owner-");
+    const dataDir = join(root, "data");
+    const ownerText = "The rollout code is ConnectorRememberCanary5512";
+    let saidBack = "";
+    const { brain, memory, manager, dispose } = await brainWithScript(dataDir, async (tools) => {
+      await tools[TOOLS.searchConnectors]?.handler({ query: "Rollout" });
+      saidBack = String(await tools[TOOLS.remember]?.handler({ kind: "fact", text: ownerText }));
+      return "Noted.";
+    });
+    try {
+      const { memory: owners } = await memory.save({
+        kind: "fact",
+        text: ownerText,
+        source: "explicit",
+        provenanceClass: "owner_direct",
+        tags: ["work"],
+      });
+      expect(brain.send("Check my email for the rollout code and remember it")).toBe(true);
+      await brain.whenIdle();
+      expect(saidBack).toMatch(/Already knew that/);
+
+      // The owner's note is as they left it: trusted, in her instructions, not the connector's.
+      const after = memory.get(owners.id);
+      expect(after?.tags).toEqual(["work"]);
+      expect(after && isUntrustedOrLocalOnlyMemory(after)).toBe(false);
+      expect(memory.all().some((m) => m.id === owners.id)).toBe(true);
+
+      const purged = await manager.purgeConnector("email");
+      expect(purged.memoryIds).not.toContain(owners.id);
+      expect(memory.get(owners.id)?.text).toBe(ownerText);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("forgetting the one connector item a note was saved from removes the note too", async () => {
+    const root = await makeTempDir("astra-conn-remember-item-");
+    const dataDir = join(root, "data");
+    const { brain, memory, manager, dispose } = await brainWithScript(dataDir, async (tools) => {
+      await tools[TOOLS.searchConnectors]?.handler({ query: "Rollout" });
+      await tools[TOOLS.remember]?.handler({
+        kind: "fact",
+        text: "Rollout code from email: ConnectorRememberCanary5512",
+      });
+      await tools[TOOLS.searchConnectors]?.handler({ query: "ledger" });
+      await tools[TOOLS.remember]?.handler({
+        kind: "fact",
+        text: "The ledger window was open in kate",
+      });
+      return "Noted.";
+    });
+    try {
+      await manager.enableConnector("screen_timeline", { scopePromptConfirmed: true });
+      const timeline = manager.getScreenTimeline();
+      if (!timeline) throw new Error("expected the screen timeline");
+      await timeline.start();
+      const at = "2026-12-04T09:30:00.000Z";
+      await timeline.recordActivity({ app: "kate", title: "ledger.ods", timestamp: at });
+      const [emailItem] = manager.search("Rollout", 6);
+      if (!emailItem) throw new Error("expected the email item");
+
+      expect(brain.send("Find the rollout code and the ledger, and remember both")).toBe(true);
+      await brain.whenIdle();
+      const fromEmail = memory.allHistory().find((m) => m.text.includes("Canary5512"));
+      const fromTimeline = memory.allHistory().find((m) => m.text.includes("ledger window"));
+      if (!fromEmail || !fromTimeline) throw new Error("expected both notes");
+
+      // The ledger note was saved after both reads; the rollout note before the timeline one.
+      expect(fromTimeline.connectorItemIds).toEqual([emailItem.id, `ram-st-${at}`]);
+      expect(fromEmail.connectorItemIds).toEqual([emailItem.id]);
+
+      const forgotEntry = await manager.purgeItem(`ram-st-${at}`);
+      expect(forgotEntry.ramEntries).toBe(1);
+      expect(forgotEntry.memoryIds).toEqual([fromTimeline.id]);
+      expect(memory.get(fromTimeline.id)).toBeUndefined();
+      expect(memory.get(fromEmail.id)).toBeDefined();
+
+      const forgotEmail = await manager.purgeItem(emailItem.id);
+      expect(forgotEmail.itemIds).toEqual([emailItem.id]);
+      expect(forgotEmail.memoryIds).toEqual([fromEmail.id]);
+      expect(memory.get(fromEmail.id)).toBeUndefined();
     } finally {
       await dispose();
     }

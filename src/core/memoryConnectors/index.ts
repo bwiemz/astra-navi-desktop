@@ -656,7 +656,10 @@ export class MemoryConnectorManager {
     const ram = /^ram-st-(.+)$/.exec(id);
     if (ram?.[1] !== undefined) {
       const ramEntries = this.screenTimeline?.forgetAt(ram[1]) ?? 0;
-      return { ...empty, itemIds: ramEntries > 0 ? [id] : [], ramEntries };
+      const memoryIds = this.notesSavedFrom(id);
+      await this.memoryStore.forgetIds(memoryIds);
+      if (memoryIds.length > 0 && this.store?.isOpen) this.store.settle();
+      return { ...empty, itemIds: ramEntries > 0 ? [id] : [], memoryIds, ramEntries };
     }
 
     const db = this.store && this.store.isOpen ? this.store : null;
@@ -667,7 +670,13 @@ export class MemoryConnectorManager {
           id,
         )
       : undefined;
-    if (!known && !row) return empty;
+    if (!known && !row) {
+      // The item may be gone already while a note saved after reading it is still kept.
+      const memoryIds = this.notesSavedFrom(id);
+      await this.memoryStore.forgetIds(memoryIds);
+      if (memoryIds.length > 0) db?.settle();
+      return { ...empty, memoryIds };
+    }
 
     let sourceUri = known?.sourceUri;
     if (sourceUri === undefined && row) {
@@ -678,16 +687,25 @@ export class MemoryConnectorManager {
           : row.source_uri;
     }
     this.deleteItems([id]);
-    const memoryIds =
+    const fromUri =
       sourceUri === undefined
         ? []
         : this.memoryStore
             .allHistory()
             .filter((m) => m.connectorUri !== undefined && m.connectorUri === sourceUri)
             .map((m) => m.id);
+    const memoryIds = [...new Set([...fromUri, ...this.notesSavedFrom(id)])];
     await this.memoryStore.forgetIds(memoryIds);
     db?.settle();
     return { ...empty, itemIds: [id], memoryIds };
+  }
+
+  /** Notes saved in a conversation after this connector item was read. */
+  private notesSavedFrom(itemId: string): string[] {
+    return this.memoryStore
+      .allHistory()
+      .filter((m) => m.connectorItemIds?.includes(itemId) === true)
+      .map((m) => m.id);
   }
 
   /** Removes connector items from the index in memory, from her.db and from its word index. */

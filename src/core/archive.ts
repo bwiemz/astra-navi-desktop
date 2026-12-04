@@ -4,12 +4,15 @@ import { appendFile, chmod, mkdir, rename, rm, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import type { Embedder } from "./embedder.ts";
 import {
+  ACCEPT_UNSEALED_ROWS_ENV,
+  acceptUnsealedRowsFromEnv,
   createEncryptedPreMigrationBackup,
   EncryptedStore,
   purgePreMigrationBackups,
   readFileNoFollow,
   SealedFieldRejectedError,
   turnFieldContext,
+  UnsealedFileRefusedError,
 } from "./encryptedStore.ts";
 import { tokenize } from "./memory.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
@@ -93,6 +96,12 @@ function scoreTurn(
  */
 export interface ConversationArchiveOptions {
   encryptedStore?: EncryptedStore;
+  /**
+   * Import turns from a leftover plain `conversations.jsonl` found once the archive is
+   * encrypted (default: `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1`). Without it such a file is
+   * refused and left alone.
+   */
+  acceptUnsealedRows?: boolean;
 }
 
 export class ConversationArchive {
@@ -101,6 +110,7 @@ export class ConversationArchive {
   private readonly limit: number;
   private readonly store: HerStore | null;
   private encryptedStore: EncryptedStore | null;
+  private readonly acceptUnsealedRows: boolean | undefined;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private sinceTidy = 0;
@@ -119,6 +129,33 @@ export class ConversationArchive {
     this.limit = limit;
     this.store = store ?? null;
     this.encryptedStore = options.encryptedStore ?? store?.getEncryptedStore() ?? null;
+    this.acceptUnsealedRows = options.acceptUnsealedRows;
+  }
+
+  /** The plain conversation file's text, or null when there is none. */
+  private async readPlainFileIfAny(): Promise<string | null> {
+    try {
+      return (await readFileNoFollow(this.file)).toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Turns in a leftover plain file (once the archive is encrypted) are unauthenticated: they
+   * may come from an older version after a downgrade, or be planted. New ones need the
+   * user's say-so; the file is left untouched when refused.
+   */
+  private assertLeftoverAccepted(missing: number): void {
+    if (missing === 0 || (this.acceptUnsealedRows ?? acceptUnsealedRowsFromEnv())) return;
+    throw new UnsealedFileRefusedError(basename(this.file), `${missing} conversation turn(s)`);
+  }
+
+  private logLeftoverImport(count: number): void {
+    console.warn(
+      `[archive] ${ACCEPT_UNSEALED_ROWS_ENV}=1: imported ${count} conversation turn(s) from "${basename(this.file)}" as new turns; existing turns were kept as they were.`,
+    );
   }
 
   private encryptedEntryName(): string {
@@ -276,6 +313,19 @@ export class ConversationArchive {
         }
         if (this.encryptedStore) {
           store.migratePlaintextToSealedIfNeeded();
+          const broughtOver = store.wasBroughtOver("conversations.jsonl");
+          let missing: Stored[] = [];
+          // Brought over before, yet a plain file is back: a crash leftover, a file an older
+          // version wrote after a downgrade, or a planted one. Once the database was sealed
+          // before this start, what is new in it needs the user's say-so.
+          const gated = broughtOver && store.wasSealedBeforeOpen();
+          if (broughtOver) {
+            const leftoverRaw = await this.readPlainFileIfAny();
+            if (leftoverRaw !== null) {
+              missing = this.parseLegacy(leftoverRaw).filter((turn) => !this.hasTurn(store, turn));
+              if (gated) this.assertLeftoverAccepted(missing.length);
+            }
+          }
           let legacyRaw: string | null = null;
           let legacyExists = false;
           try {
@@ -292,25 +342,20 @@ export class ConversationArchive {
             }
           }
 
-          if (!store.wasBroughtOver("conversations.jsonl")) {
+          if (!broughtOver) {
             const imported = legacyRaw ? this.parseLegacy(legacyRaw).slice(-this.limit) : [];
             store.together(() => {
               for (const turn of imported) this.insertTurnInStore(store, turn);
               store.noteBroughtOver("conversations.jsonl", new Date());
             });
             store.settle();
-          } else if (legacyRaw) {
-            // Brought over before, yet the file is back: an older version wrote it after a
-            // downgrade. Keep the exchanges that are not in the store yet instead of dropping them.
-            const missing = this.parseLegacy(legacyRaw).filter(
-              (turn) => !this.hasTurn(store, turn),
-            );
-            if (missing.length > 0) {
-              store.together(() => {
-                for (const turn of missing.slice(-this.limit)) this.insertTurnInStore(store, turn);
-              });
-              store.settle();
-            }
+          } else if (missing.length > 0) {
+            const toAdd = missing.slice(-this.limit);
+            store.together(() => {
+              for (const turn of toAdd) this.insertTurnInStore(store, turn);
+            });
+            store.settle();
+            if (gated) this.logLeftoverImport(toAdd.length);
           }
           if (legacyExists) {
             store.migratePlaintextToSealedIfNeeded();
@@ -365,42 +410,51 @@ export class ConversationArchive {
       try {
         this.encryptedStore.verifyKeyAccess();
         const encName = this.encryptedEntryName();
+        let encryptedFileRead = false;
         try {
           const rawEnc = (await this.encryptedStore.readEncrypted(encName)).toString("utf8");
+          encryptedFileRead = true;
           const turns = this.parseLegacy(rawEnc);
           this.turns = turns.slice(-this.limit);
           this.loaded = true;
           this.loadError = null;
           if (turns.length > this.limit) await this.rewrite();
           if (encName !== basename(this.file)) {
-            try {
-              const { sourceBytes } = await createEncryptedPreMigrationBackup(
-                "conversations",
-                this.file,
-                this.encryptedStore,
-              );
-              // A plain file next to the encrypted one was written by an older version after a
-              // downgrade (or is a crash leftover): keep what is not in the encrypted file yet.
-              const missing = this.parseLegacy(sourceBytes.toString("utf8")).filter(
+            // A plain file next to the encrypted one: a crash leftover, a file an older version
+            // wrote after a downgrade, or a planted one.
+            const leftoverRaw = await this.readPlainFileIfAny();
+            if (leftoverRaw !== null) {
+              const missing = this.parseLegacy(leftoverRaw).filter(
                 (turn) =>
                   !this.turns.some((kept) => kept.at === turn.at && kept.said === turn.said),
               );
-              if (missing.length > 0) {
-                this.turns = [...this.turns, ...missing]
-                  .sort((a, b) => a.at.localeCompare(b.at))
-                  .slice(-this.limit);
-                await this.rewrite();
-              }
-              await rm(this.file, { force: true });
-            } catch (cleanupError) {
-              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw cleanupError;
+              this.assertLeftoverAccepted(missing.length);
+              try {
+                await createEncryptedPreMigrationBackup(
+                  "conversations",
+                  this.file,
+                  this.encryptedStore,
+                );
+                if (missing.length > 0) {
+                  this.turns = [...this.turns, ...missing]
+                    .sort((a, b) => a.at.localeCompare(b.at))
+                    .slice(-this.limit);
+                  await this.rewrite();
+                  this.logLeftoverImport(missing.length);
+                }
+                await rm(this.file, { force: true });
+              } catch (cleanupError) {
+                if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+                  throw cleanupError;
+                }
               }
             }
           }
           return;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Only a missing encrypted file means "not migrated yet"; any other ENOENT must not
+          // reach the ungated migration below.
+          if (encryptedFileRead || (error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
           }
         }

@@ -13,7 +13,7 @@ import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
-import { Brain, type TurnModelOverride } from "../core/brain.ts";
+import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { SealedConfigSecrets } from "../core/configSecrets.ts";
@@ -28,7 +28,11 @@ import {
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
-import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
+import {
+  EncryptedStore,
+  RECOVERY_KEY_PENDING_NOTICE,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
@@ -388,6 +392,39 @@ export interface AstraDaemonOptions {
   uiBridge?: DaemonUiBridge;
 }
 
+/**
+ * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
+ * (its own checks stop it), and its later failure is not left unhandled.
+ */
+function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  why: string,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      void work.catch(() => undefined);
+      reject(new Error(why));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 async function pendingUpdates(): Promise<number | null> {
   try {
     const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
@@ -706,6 +743,22 @@ export class AstraDaemon {
         enc,
       );
       const { nodeId } = identity;
+      // Settings entries listed under a peer's former id follow it to its key-bound id.
+      const aliases = identity.nodeIdAliases ?? {};
+      const lanPeers = this.config.value.wave2.lanPeers;
+      if (lanPeers.some((p) => aliases[p.id])) {
+        void this.config
+          .update({
+            wave2: {
+              ...this.config.value.wave2,
+              lanPeers: lanPeers.map((p) => ({ ...p, id: aliases[p.id] ?? p.id })),
+            },
+          })
+          .catch((error: unknown) => {
+            // The resolver below still matches the former ids, so sync keeps working meanwhile.
+            this.uiBridge.onError?.("sync", error);
+          });
+      }
       // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
       // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({
@@ -713,7 +766,9 @@ export class AstraDaemon {
         privateKeyPem: identity.ed25519PrivateKeyPem,
         publicKeyPem: identity.ed25519PublicKeyPem,
         pairedPeerKeys: (peerId) => {
-          const listed = this.config.value.wave2.lanPeers.find((p) => p.id === peerId);
+          const listed = this.config.value.wave2.lanPeers.find(
+            (p) => (aliases[p.id] ?? p.id) === peerId,
+          );
           const keys = this.syncBridge?.pairedPeerKeys(peerId) ?? null;
           if (!listed || !keys) return null;
           return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
@@ -853,7 +908,12 @@ export class AstraDaemon {
     await this.missions?.stopAll();
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
-  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+  async runQueuedTask(
+    task: string,
+    signal?: AbortSignal,
+    jobId?: string,
+    onOutsideText?: () => void,
+  ): Promise<string> {
     if (this.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
     }
@@ -881,18 +941,27 @@ export class AstraDaemon {
     ) {
       throw new Error("No model provider available to execute queued task.");
     }
-    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is.
+    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is, and
+    // this run returns at once: it does not wait behind other chats or the user's own turn.
     const stop = (): void => this.brain?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
+    // The turn runs in her conversation: if it held outside text before or after, so may
+    // the reply (and an error), and the job is marked so listeners never hand it out.
+    if (this.brain.hasReadOutsideText()) onOutsideText?.();
     try {
-      const res = await this.sendChat({
-        taskId,
-        text: cleanTask,
-        ...(signal ? { signal } : {}),
-      });
+      const res = await unlessAborted(
+        this.sendChat({
+          taskId,
+          text: cleanTask,
+          ...(signal ? { signal } : {}),
+        }),
+        signal,
+        "Queued task stopped.",
+      );
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
+      if (this.brain?.hasReadOutsideText()) onOutsideText?.();
       signal?.removeEventListener("abort", stop);
     }
   }
@@ -1914,6 +1983,8 @@ export class AstraDaemon {
         cpuThrottled: authoritativeProbe.cpuThrottled,
         onAcPower: authoritativeProbe.onAcPower,
         conversationActive: authoritativeProbe.conversationActive,
+        // A probe that says whether the user is away also says from what, or nothing.
+        idleSignal: customProbe.userAway !== undefined ? customProbe.idleSignal : probed.idleSignal,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);
@@ -2057,6 +2128,10 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    if (encryptedStore.isRecoveryKeyPending()) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
+    }
 
     // Settings secrets, reply records and training examples are sealed like the rest of her.
     this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
@@ -3370,7 +3445,11 @@ export class AstraDaemon {
       }
       const chunks: string[] = [];
       let turnError: string | null = null;
+      // Followed to the end of this message's own turn, not of whatever else she is doing.
+      const ticket = new TurnTicket();
       const listener = (ev: BrainEvent): void => {
+        // Another turn's words, questions or errors (the user's own chat) are not this reply.
+        if (!brain.isCurrentTurn(ticket)) return;
         onEvent?.("brain:event", ev);
         if (ev.type === "text") {
           chunks.push(ev.delta);
@@ -3383,10 +3462,11 @@ export class AstraDaemon {
       if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
       this.brainEventListeners.add(listener);
       try {
-        brain.send(effectiveText, {
+        const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
           away: params.away === true,
           taskId,
+          ticket,
           ...(dryRun ? { dryRun: true } : {}),
           // Consent covers the model checked above (else the route the turn starts on), not
           // another one the turn escalates to.
@@ -3399,7 +3479,14 @@ export class AstraDaemon {
           // before the next one starts, so messages queued behind it keep their model.
           ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
         });
-        await brain.whenIdle();
+        if (taken) {
+          const outcome = await unlessAborted(
+            ticket.settled,
+            params.signal,
+            "Stopped while waiting for the turn.",
+          );
+          if (outcome === "dropped") throw new Error("The message was dropped before its turn.");
+        }
       } finally {
         this.lastTurnEndedAtMs = Date.now();
         this.brainEventListeners.delete(listener);
@@ -3870,16 +3957,21 @@ export class AstraDaemon {
         return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
       },
       "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
-      "sync.exportRecoveryKey": (params) => {
-        const { bridge } = this.ensureSyncSubsystem();
-        const passphrase =
-          typeof params["passphrase"] === "string" && params["passphrase"].trim()
-            ? params["passphrase"]
-            : undefined;
-        return {
-          recoveryBundle: bridge.exportRecoveryKey(passphrase),
-          passphraseProtected: Boolean(passphrase),
-        };
+      // Recovery key for the local owner's CLI (this socket needs the owner's token). The
+      // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
+      "recoveryKey.status": () => ({
+        pending: this.encryptedStore?.isRecoveryKeyPending() === true,
+      }),
+      "recoveryKey.new": () => {
+        if (!this.encryptedStore) throw new Error("Encrypted storage is not available.");
+        return { recoveryKey: this.encryptedStore.createNewRecoveryKey() };
+      },
+      "recoveryKey.ack": (params) => {
+        const recoveryKey = typeof params["recoveryKey"] === "string" ? params["recoveryKey"] : "";
+        if (!this.encryptedStore || !recoveryKey) {
+          throw new Error('recoveryKey.ack requires "recoveryKey".');
+        }
+        return { acknowledged: this.encryptedStore.acknowledgeRecoveryKey(recoveryKey) };
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";

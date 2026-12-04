@@ -1290,7 +1290,9 @@
           <span class="what">Encryption &amp; key recovery</span>
           <div class="enc-status-wrap">
             <span id="enc-status-badge" class="mcp-badge mcp-badge-ok">AES-256-GCM Active</span>
-            <button id="enc-reveal-key" type="button" class="quiet">View Recovery Key…</button>
+            <button id="enc-reveal-key" type="button" class="quiet">
+              Make a New Recovery Key…
+            </button>
           </div>
           <span id="enc-status-note" class="why">
             Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM
@@ -1298,7 +1300,12 @@
             keychain access is ever lost.
           </span>
           <div id="enc-recovery-key-box" class="enc-key-box" hidden>
+            <p class="why">
+              Your new recovery key. The previous one no longer works. Write this one down or keep
+              it in a password manager; it is not stored anywhere.
+            </p>
             <code id="enc-recovery-key-value" class="firewall-cmd"></code>
+            <button id="enc-recovery-key-ack" type="button">I Have Saved It</button>
             <button id="enc-hide-key" type="button" class="quiet">Hide Key</button>
           </div>
           <form id="enc-set-passphrase-form" class="enc-passphrase-form" autocomplete="off">

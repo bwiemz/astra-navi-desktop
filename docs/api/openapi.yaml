@@ -162,7 +162,11 @@ paths:
       summary: List queued and running background agent tasks (read-only; POST /v1/tasks returns 405)
       description: >
         Strictly read-only task inspection. Mutating requests such as POST /v1/tasks are
-        disabled and rejected with 405 Method Not Allowed (Allow: GET).
+        disabled and rejected with 405 Method Not Allowed (Allow: GET). Each task is
+        metadata only (no title, task, output or error) unless the token's memory scope
+        covers every namespace and private visibility; the same holds for task events on
+        /v1/events. Jobs that read outside text (a file, a web page, MCP or plugin output)
+        are never listed.
       operationId: listTasks
       responses:
         "200":

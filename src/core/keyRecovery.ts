@@ -10,6 +10,7 @@ import {
   keySlotsStateFor,
   openRecoveryKeySlot,
   parseRecoveryKey,
+  QUARANTINE_DIR_NAME,
   readFileNoFollow,
   RECOVERY_ENVELOPE_FILE,
   RECOVERY_ENVELOPE_MAGIC,
@@ -280,7 +281,7 @@ export async function quarantineLockedDataDir(
   }
 
   candidates.sort();
-  const quarantineRoot = join(realDir, "quarantined-locked");
+  const quarantineRoot = join(realDir, QUARANTINE_DIR_NAME);
   try {
     const rootSt = await lstat(quarantineRoot);
     if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
@@ -297,6 +298,16 @@ export async function quarantineLockedDataDir(
   await mkdir(quarantineDir, { recursive: true, mode: 0o700 });
   await chmod(quarantineDir, 0o700).catch(() => undefined);
 
+  // The quarantined files keep a copy of the key slots that open them (the recovery key
+  // still works there), made first so the data never sits there without it. The original
+  // stays so the data dir keeps its store id; that copy is also what tells a new passphrase
+  // that the slots here are stale.
+  const slotsPath = join(realDir, KEY_SLOTS_FILE);
+  const slotsSt = await lstat(slotsPath).catch(() => null);
+  if (slotsSt?.isFile()) {
+    await copyFile(slotsPath, join(quarantineDir, KEY_SLOTS_FILE));
+    await chmod(join(quarantineDir, KEY_SLOTS_FILE), 0o600).catch(() => undefined);
+  }
   const movedFiles: string[] = [];
   for (const name of candidates) {
     const src = join(realDir, name);
@@ -304,14 +315,6 @@ export async function quarantineLockedDataDir(
     await rename(src, dst);
     await chmod(dst, 0o600).catch(() => undefined);
     movedFiles.push(name);
-  }
-  // The quarantined files keep a copy of the key slots that open them (the recovery key
-  // still works there); the original stays so the data dir keeps its store id.
-  const slotsPath = join(realDir, KEY_SLOTS_FILE);
-  const slotsSt = await lstat(slotsPath).catch(() => null);
-  if (slotsSt?.isFile()) {
-    await copyFile(slotsPath, join(quarantineDir, KEY_SLOTS_FILE));
-    await chmod(join(quarantineDir, KEY_SLOTS_FILE), 0o600).catch(() => undefined);
   }
 
   return { quarantineDir, movedFiles };

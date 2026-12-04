@@ -125,10 +125,25 @@ export class ListenerClientTokens {
       wyoming: [],
     };
     if (existsSync(join(this.store.dataDir, LISTENER_CLIENTS_FILE))) {
-      const parsed: unknown = JSON.parse(
-        this.store.readEncryptedSync(LISTENER_CLIENTS_FILE).toString("utf8"),
-      );
-      const clients = isRecord(parsed) && isRecord(parsed["clients"]) ? parsed["clients"] : {};
+      // Unreadable means refuse, never start over: an empty list saved over it would
+      // silently revoke every client.
+      let clients: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(
+          this.store.readEncryptedSync(LISTENER_CLIENTS_FILE).toString("utf8"),
+        );
+        if (!isRecord(parsed) || !isRecord(parsed["clients"])) {
+          throw new Error("it does not hold a list of clients");
+        }
+        clients = parsed["clients"];
+      } catch (error) {
+        throw new Error(
+          `The issued client tokens (${LISTENER_CLIENTS_FILE}) could not be read, so they were left as they are: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
+      }
       for (const listener of CLIENT_TOKEN_LISTENERS) {
         const list = clients[listener];
         if (Array.isArray(list)) empty[listener] = list.filter(isStoredClientToken);

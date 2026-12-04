@@ -28,7 +28,7 @@ import {
   type ParsedShellSegment,
 } from "./shellSnapshotTargets.ts";
 import { compareText } from "./textDiff.ts";
-import { compileSafeRegex } from "./safeRegex.ts";
+import { compileSafeRegex, testSafeRegex } from "./safeRegex.ts";
 
 /**
  * Copy-on-Write Causal Dry-Run Engine (Tier 10 §5.1).
@@ -2207,7 +2207,8 @@ async function evaluatePostConditions(
         let matched = false;
         let regexError: string | undefined;
         try {
-          matched = compileSafeRegex(condition.pattern, "postCondition.output_matches").test(
+          matched = await testSafeRegex(
+            compileSafeRegex(condition.pattern, "postCondition.output_matches"),
             combinedOutput,
           );
         } catch (err) {
@@ -2265,7 +2266,9 @@ async function evaluatePostConditions(
             let matched = false;
             let regexError: string | undefined;
             try {
-              matched = compileSafeRegex(condition.pattern, "postCondition.file_contains").test(
+              // Long files are matched a piece at a time when that gives the same answer.
+              matched = await testSafeRegex(
+                compileSafeRegex(condition.pattern, "postCondition.file_contains"),
                 text,
               );
             } catch (err) {
