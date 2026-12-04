@@ -2765,24 +2765,6 @@ export class AstraDaemon {
       });
     }
 
-    if (this.options.startIpcServer !== false) {
-      this.ipcServer = new DaemonIpcServer({
-        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
-        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
-        principal: localPrincipal,
-        handlers: this.buildCoreRpcHandlers(),
-        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
-      });
-      try {
-        await this.ipcServer.start();
-      } catch (err) {
-        this.ipcServer = null;
-        this.store?.close();
-        this.store = null;
-        throw err;
-      }
-    }
-
     await this.uiBridge.onReady?.();
 
     // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
@@ -2834,6 +2816,26 @@ export class AstraDaemon {
       } catch (error) {
         sub.lastError = error instanceof Error ? error.message : String(error);
         this.uiBridge.onError?.(`subsystem:${sub.name}`, error);
+      }
+    }
+
+    // The socket opens last: a request over it can start a turn that leaves the machine, and
+    // until the safety subsystem has started no cost audit is attached to record it.
+    if (this.options.startIpcServer !== false) {
+      this.ipcServer = new DaemonIpcServer({
+        socketPath: this.options.socketPath ?? resolveDaemonSocketPath(this.dataPath),
+        tokenFile: this.options.tokenFile ?? resolveDaemonTokenFile(this.dataPath),
+        principal: localPrincipal,
+        handlers: this.buildCoreRpcHandlers(),
+        fallbackHandler: (method) => this.getRegisteredRpcHandler(method),
+      });
+      try {
+        await this.ipcServer.start();
+      } catch (err) {
+        this.ipcServer = null;
+        // Subsystems are running by now: stop them with the rest, not only the store.
+        await this.stop().catch(() => undefined);
+        throw err;
       }
     }
 
