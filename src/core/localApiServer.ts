@@ -831,23 +831,22 @@ export class LocalApiServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
-    // must not lock out the others sharing its address (every loopback client does).
-    const preAuthKey = `ip:${clientIp}`;
-    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
-    if (!preAuthRate.allowed) {
-      this.sendJson(
-        res,
-        429,
-        { error: "Rate limit exceeded" },
-        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
-      );
-      return;
-    }
-
     const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
     if (!identity) {
-      this.preAuthLimiter.consume(preAuthKey);
+      // Only failed sign-ins spend this per-address budget, and a valid token is checked
+      // before it: someone guessing from the same address (every loopback client shares
+      // one) cannot lock out a client that holds a token. Tokens are 256-bit random, so
+      // the budget is there to slow noise, not to make a token guessable.
+      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      if (!preAuthRate.allowed) {
+        this.sendJson(
+          res,
+          429,
+          { error: "Rate limit exceeded" },
+          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+        );
+        return;
+      }
       this.sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
@@ -1987,21 +1986,19 @@ export function registerEcosystemSubsystem(
         clients: requireListenerClients().list(clientTokenListener(params["listener"])),
       }),
       "ecosystem.listeners.clients.issue": async (params) => {
-        const issued = requireListenerClients().issue(
-          clientTokenListener(params["listener"]),
-          params["label"],
-        );
-        // Restart the listener so the new token is accepted.
+        const listener = clientTokenListener(params["listener"]);
+        const issued = requireListenerClients().issue(listener, params["label"]);
+        // Restart the listener so the new token is accepted. A listener on port 0 comes
+        // back on a new port. If it does not come back, say why with the token, which is
+        // saved either way.
         if (ctxRef) await syncFromConfig(ctxRef.config.value, false);
-        return issued;
+        return { ...issued, listenerError: listenerErrors[listener] };
       },
       "ecosystem.listeners.clients.revoke": async (params) => {
-        const revoked = requireListenerClients().revoke(
-          clientTokenListener(params["listener"]),
-          String(params["id"] ?? ""),
-        );
+        const listener = clientTokenListener(params["listener"]);
+        const revoked = requireListenerClients().revoke(listener, String(params["id"] ?? ""));
         if (revoked && ctxRef) await syncFromConfig(ctxRef.config.value, false);
-        return { revoked };
+        return { revoked, listenerError: listenerErrors[listener] };
       },
       "ecosystem.a2a.card": async () => requireA2aWiring().card(),
       "ecosystem.a2a.peers": async () => ({ peers: requireA2aWiring().trust.summaries() }),

@@ -475,6 +475,38 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(limited.ok).toBe(false);
     expect(limited.status).toBe(429);
 
+    // 3b. Failed sign-ins run out the per-address budget, but a peer that signs in is
+    // never locked out by them (both come from 127.0.0.1 here).
+    nowMs += 61_000;
+    const guesser = new A2aTransport({
+      nodeId: "alice",
+      bearerToken: "astra_tok_a_unused_1234",
+      peerBearerTokens: { bob: "astra_tok_wrong_guess_for_bob_1234" },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeers: { bob: kpB.publicKey },
+      trustedPeerCerts: { bob: certB.sha256 },
+      privateKeyPem: kpA.privateKey,
+      publicKeyPem: kpA.publicKey,
+      requestTimeoutMs: 1000,
+    });
+    const guessStatuses: (number | undefined)[] = [];
+    for (let i = 0; i < 61; i += 1) {
+      const res = await guesser.send(startedB.url, {
+        targetPeerId: "bob",
+        skillId: "meeting.schedule",
+        payload: { guess: i },
+      });
+      guessStatuses.push(res.status);
+    }
+    expect(guessStatuses[0]).toBe(401);
+    expect(guessStatuses.at(-1)).toBe(429);
+    const signedIn = await clientA.send(startedB.url, {
+      targetPeerId: "bob",
+      skillId: "meeting.schedule",
+      payload: { afterGuesses: true },
+    });
+    expect(signedIn.ok).toBe(true);
+
     // 4. Outbound response-size cap & requestTimeoutMs against misbehaving peer
     const bloatedHttps = createHttpsServer({ key: certB.keyPem, cert: certB.certPem }, (_req, res) => {
       const big = JSON.stringify({ ok: true, response: { blob: "B".repeat(4096) } });

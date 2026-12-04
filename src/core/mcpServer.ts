@@ -2003,23 +2003,20 @@ export class McpServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
-    // must not lock out the others sharing its address (every loopback client does).
-    const preAuthKey = `ip:${clientIp}`;
-    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
-    if (!preAuthRate.allowed) {
-      this.sendHttpJson(
-        res,
-        429,
-        { error: "Rate limit exceeded" },
-        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
-      );
-      return;
-    }
-
     const authIdentity = this.authenticateHttpRequest(req.headers.authorization);
     if (!authIdentity) {
-      this.preAuthLimiter.consume(preAuthKey);
+      // Only failed sign-ins spend this per-address budget, and a valid token is checked
+      // before it, so guessing from a shared address cannot lock out a client with a token.
+      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      if (!preAuthRate.allowed) {
+        this.sendHttpJson(
+          res,
+          429,
+          { error: "Rate limit exceeded" },
+          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+        );
+        return;
+      }
       this.sendHttpJson(res, 401, { error: "Unauthorized" });
       return;
     }
