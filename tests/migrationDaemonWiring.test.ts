@@ -2,20 +2,19 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { defaultCharacterConfig } from "../src/core/characterLayer.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { runAgentMigration } from "../src/core/migrationImport.ts";
-import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { SkillMdLoader } from "../src/core/skillMdLoader.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { startRecordingCloud } from "./helpers/recordingCloud.ts";
+import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
 const tempDirs: string[] = [];
 
@@ -31,52 +30,6 @@ afterEach(async () => {
     if (d) await rm(d, { recursive: true, force: true });
   }
 });
-
-/**
- * A local stand-in model that calls the brain's real tools through the functions its turn
- * offers, as the local model does. `script` says which tools a message makes it call.
- */
-class ScriptedLocalSession implements ChatSessionLike {
-  private history: ChatHistoryItem[];
-  private readonly script: (text: string) => { name: string; params: object }[];
-  private readonly results: string[];
-  constructor(
-    systemPrompt: string,
-    script: (text: string) => { name: string; params: object }[],
-    results: string[],
-  ) {
-    this.history = [{ type: "system", text: systemPrompt }];
-    this.script = script;
-    this.results = results;
-  }
-  getChatHistory(): ChatHistoryItem[] {
-    return [...this.history];
-  }
-  setChatHistory(items: ChatHistoryItem[]): void {
-    this.history = [...items];
-  }
-  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
-    const response: Extract<ChatHistoryItem, { type: "model" }>["response"] = [];
-    for (const call of this.script(text)) {
-      const fn = options?.functions?.[call.name];
-      const raw: unknown = fn ? await fn.handler(call.params as never) : `no tool ${call.name}`;
-      const result = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
-      this.results.push(result);
-      response.push({ type: "functionCall", name: call.name, params: call.params, result });
-    }
-    const reply = "[[neutral]] LOCAL-REPLY done.";
-    options?.onTextChunk?.(reply);
-    response.push(reply);
-    this.history.push({ type: "user", text }, { type: "model", response });
-    return reply;
-  }
-  decide(): Promise<{ claimed: { value: number } }> {
-    return Promise.resolve({ claimed: { value: 0 } });
-  }
-  dispose(): void {
-    // nothing held
-  }
-}
 
 describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b)", () => {
   it("never automatically scans ~/.openclaw or ~/.hermes on AstraDaemon boot and preserves default prompt byte-identity", async () => {
@@ -422,30 +375,11 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
       const answerRpc = daemon.getRegisteredRpcHandler("permission.answer");
       if (!brain || !answerRpc) throw new Error("Expected the daemon's Brain");
 
-      const toolResults: string[] = [];
-      const engine = daemon.getEngine() as unknown as {
-        nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
-        sideQuestion: (instructions: string, text: string) => Promise<string | null>;
-        isDownloaded: () => Promise<boolean>;
-        hasLocalModelSync: () => boolean;
-        markSessionLocalOnly: () => void;
-      };
-      const script = (text: string): { name: string; params: object }[] =>
+      const { toolResults, engine } = useScriptedLocalModel(daemon, (text) =>
         text.includes("imported-helper")
           ? [{ name: TOOLS.activateSkill, params: { action: "activate", name: "imported-helper" } }]
-          : [];
-      engine.nativeLocalSession = (systemPrompt) =>
-        Promise.resolve(new ScriptedLocalSession(systemPrompt, script, toolResults));
-      engine.sideQuestion = () =>
-        Promise.resolve(
-          JSON.stringify({
-            summary: "A summary.",
-            keyPoints: [],
-            containsSuspiciousInstructions: false,
-          }),
-        );
-      engine.isDownloaded = () => Promise.resolve(true);
-      engine.hasLocalModelSync = () => true;
+          : [],
+      );
       const lockCalls = vi.spyOn(engine, "markSessionLocalOnly");
 
       // Her questions are answered as the CLI answers them, over the permission.answer RPC.
