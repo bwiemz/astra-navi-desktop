@@ -1948,6 +1948,10 @@ export class Brain {
             ...(message.ticket ? { ticket: message.ticket } : {}),
             ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
             ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+            // The consent covers the model it was given for, in the correction as in the reply.
+            ...(message.cloudConsentTarget !== undefined
+              ? { cloudConsentTarget: message.cloudConsentTarget }
+              : {}),
             ...(message.allowHistoryTransfer !== undefined
               ? { allowHistoryTransfer: message.allowHistoryTransfer }
               : {}),
