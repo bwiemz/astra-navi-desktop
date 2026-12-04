@@ -81,12 +81,21 @@ export function collectConfigSecrets(config: Record<string, unknown>): Record<st
   return out;
 }
 
-/** Returns a deep copy of the config with every secret blanked, ready for config.json. */
-export function withoutConfigSecrets<T extends Record<string, unknown>>(config: T): T {
+/**
+ * Returns a deep copy of the config with every secret blanked, ready for config.json.
+ * A path whose value still equals `keepAsOnDisk[path]` is left as it is (it is already
+ * there in plain text, and blanking it with no sealed copy would lose it).
+ */
+export function withoutConfigSecrets<T extends Record<string, unknown>>(
+  config: T,
+  keepAsOnDisk: Record<string, string> = {},
+): T {
   const copy = structuredClone(config);
   for (const [path, kind] of Object.entries(SEALED_CONFIG_PATHS)) {
     const parent = parentOf(copy, path);
     if (!parent) continue;
+    const kept = keepAsOnDisk[path];
+    if (kept !== undefined && parent[leafOf(path)] === kept) continue;
     // An optional key set to undefined is left out of the JSON entirely.
     if (kind === "optional") parent[leafOf(path)] = undefined;
     else if (typeof parent[leafOf(path)] === "string") parent[leafOf(path)] = "";

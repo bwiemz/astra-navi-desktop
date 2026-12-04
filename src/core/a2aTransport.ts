@@ -610,6 +610,11 @@ export class A2aTransport {
     this.tokenRegistry = this.buildTokenRegistry();
   }
 
+  /** Ids of the peers whose signing keys this transport trusts. */
+  trustedPeerIds(): string[] {
+    return [...this.trustedPeers.keys()];
+  }
+
   /** Forgets a peer entirely: key, certificate pin and both tokens. */
   untrustPeer(peerId: string): void {
     this.trustedPeers.delete(peerId);

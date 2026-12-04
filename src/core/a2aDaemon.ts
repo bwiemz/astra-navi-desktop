@@ -119,9 +119,19 @@ export class A2aDaemonWiring {
     });
   }
 
-  /** The running transport, so enrollment changes apply without restarting the listener. */
+  /**
+   * The running transport, so enrollment changes apply without restarting the listener.
+   * Peers enrolled or removed while it was starting are brought up to date here.
+   */
   attach(transport: A2aTransport | null): void {
     this.transport = transport;
+    if (!transport) return;
+    const peers = this.trust.listPeers();
+    const enrolled = new Set(peers.map((p) => p.peerId));
+    for (const peerId of transport.trustedPeerIds()) {
+      if (!enrolled.has(peerId)) transport.untrustPeer(peerId);
+    }
+    for (const peer of peers) this.applyPeer(peer);
   }
 
   card(): A2aPeerCard & { certSha256: string } {

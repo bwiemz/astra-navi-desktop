@@ -364,5 +364,33 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
         expect(res.error).toMatch(/own inbound A2A tokens/);
       }
     }
+
+    // Re-enrolling a peer without a token keeps the token that peer issued before.
+    await enroll(alice.daemon, againCard);
+    const alicePeers = (await rpc(alice.daemon, "ecosystem.a2a.peers")({})) as {
+      peers: { peerId: string; hasOutboundToken: boolean }[];
+    };
+    expect(alicePeers.peers.find((p) => p.peerId === bob.card.nodeId)?.hasOutboundToken).toBe(true);
+    expect((await ask(alice.daemon, bob.card.nodeId, window)).ok).toBe(true);
+
+    // A transport built before a peer was removed (a listener restart racing the removal)
+    // forgets that peer the moment it is attached.
+    const wiring = bobAgain.getEcosystemHandle()?.a2aWiring;
+    const running = bobAgain.getEcosystemHandle()?.a2aTransport ?? null;
+    if (!wiring || !running) throw new Error("Expected Bob's A2A wiring and transport");
+    const staleBuild = wiring.buildTransport({
+      host: "127.0.0.1",
+      port: 0,
+      lanOptIn: false,
+      allowPublicRelay: false,
+      bearerToken: "astra_tok_bob2_listener_1234567890",
+    });
+    expect(staleBuild.trustedPeerIds()).toContain(alice.card.nodeId);
+    wiring.attach(null);
+    expect(wiring.remove(alice.card.nodeId)).toBe(true);
+    wiring.attach(staleBuild);
+    expect(staleBuild.trustedPeerIds()).not.toContain(alice.card.nodeId);
+    wiring.attach(running);
+    expect(running.trustedPeerIds()).not.toContain(alice.card.nodeId);
   }, 60_000);
 });

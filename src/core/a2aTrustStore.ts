@@ -282,8 +282,10 @@ export class A2aTrustStore {
         ? request.label.trim().slice(0, 64)
         : nodeId;
 
-    const peers = this.loadPeers();
-    if (!peers.has(nodeId) && peers.size >= MAX_PEERS) {
+    // Changed on a copy, so a failed sealed write leaves memory as it was on disk.
+    const peers = new Map(this.loadPeers());
+    const previous = peers.get(nodeId);
+    if (!previous && peers.size >= MAX_PEERS) {
       throw new Error(`At most ${MAX_PEERS} A2A peers can be enrolled.`);
     }
     const inboundToken = generateListenerToken();
@@ -295,7 +297,11 @@ export class A2aTrustStore {
       tlsCertPem,
       certSha256,
       inboundToken,
-      outboundToken: validateOutboundToken(request.outboundToken),
+      // Re-enrolling without a token keeps the one the peer issued before.
+      outboundToken:
+        request.outboundToken === undefined && previous
+          ? previous.outboundToken
+          : validateOutboundToken(request.outboundToken),
       trustTier: trustTier as A2aTrustTier,
       allowedSkills: [...new Set(allowedSkills as string[])],
       disclosureMode: disclosureMode as A2aDisclosureMode,
@@ -307,7 +313,7 @@ export class A2aTrustStore {
   }
 
   setOutboundToken(peerId: string, token: unknown): A2aEnrolledPeer {
-    const peers = this.loadPeers();
+    const peers = new Map(this.loadPeers());
     const peer = peers.get(peerId);
     if (!peer) throw new Error(`No enrolled A2A peer "${peerId}".`);
     const next = { ...peer, outboundToken: validateOutboundToken(token) };
@@ -317,7 +323,7 @@ export class A2aTrustStore {
   }
 
   remove(peerId: string): boolean {
-    const peers = this.loadPeers();
+    const peers = new Map(this.loadPeers());
     const removed = peers.delete(peerId);
     if (removed) this.savePeers(peers);
     return removed;
