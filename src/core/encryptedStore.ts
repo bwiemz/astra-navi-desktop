@@ -1978,7 +1978,7 @@ export class EncryptedStore {
     this.verifyKeyAccess();
     if (this.passphrase !== null || this.rawMasterKey === null) {
       throw new Error(
-        "Recovery key export is only available when using OS keyring or raw-key mode; passphrase mode derives its key directly from your passphrase.",
+        "Recovery key export is only available when using OS keyring or raw-key mode; in passphrase mode, use the recovery key shown on first run.",
       );
     }
     return formatRecoveryKey(this.rawMasterKey);
