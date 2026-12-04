@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -1985,6 +1985,7 @@ export class AstraDaemon {
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
 
+    await mkdir(this.workspacePath, { recursive: true });
     this.environment = await detectEnvironment(this.workspacePath);
 
     this.portal = new XdgDesktopPortalAdapter();

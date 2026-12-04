@@ -47,15 +47,15 @@ async function makeDirs(prefix = "astra-f17a-"): Promise<{
 }
 
 async function withWorkspaceEnv<T>(workspaceDir: string, fn: () => Promise<T>): Promise<T> {
-  const prev = process.env["ASTRA_NAVI_WORKSPACE_DIR"];
-  process.env["ASTRA_NAVI_WORKSPACE_DIR"] = workspaceDir;
+  const prev = process.env["ASTRA_NAVI_WORKSPACE"];
+  process.env["ASTRA_NAVI_WORKSPACE"] = workspaceDir;
   try {
     return await fn();
   } finally {
     if (prev === undefined) {
-      delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
+      delete process.env["ASTRA_NAVI_WORKSPACE"];
     } else {
-      process.env["ASTRA_NAVI_WORKSPACE_DIR"] = prev;
+      process.env["ASTRA_NAVI_WORKSPACE"] = prev;
     }
   }
 }
@@ -166,8 +166,8 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
   });
 
   it("enforces workflow.import -> workflow.ratify -> workflow.run over daemon RPC", async () => {
-    const { dataDir, workspaceDir } = await makeDirs("astra-f17a-ratify-");
-    const sampleFile = join(workspaceDir, "shared-out.txt");
+    const { root, dataDir, workspaceDir } = await makeDirs("astra-f17a-ratify-");
+    const sampleFile = join(root, "shared-out.txt");
 
     await withWorkspaceEnv(workspaceDir, async () => {
       const daemon = new AstraDaemon({
@@ -179,7 +179,7 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
       cleanups.push(() => daemon.stop());
       await daemon.start();
 
-      // Build and export a signed workflow bundle (using a read-only command that still asks under readOutsideText taint!)
+      // Build and export a signed workflow bundle writing outside the workspace so approval is required after ratification.
       const sourceRecorder = new WorkflowRecorder({ dataDir: join(dataDir, "src-rec") });
       const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
         publicKeyEncoding: { type: "spki", format: "pem" },
@@ -227,7 +227,7 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
       expect(ratified.untrusted).toBe(false);
       expect(ratified.ratifiedAt).not.toBeNull();
 
-      // Imported workflow marks readOutsideText tainted -> requires approval on step-write
+      // Writing outside the workspace requires per-step approval even after ratification
       const afterRatifyNeedsAsk = (await runHandler(
         { workflowId: imported.id },
         RPC_CTX,
@@ -1001,13 +1001,14 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
 
       // Case D: away mode refuses workflow requiring approval without prompting on PC
       permissionPrompts = 0;
-      // Record a workflow requiring approval even without outsideText (write_file)
+      const awayOutsideFile = join(root, "away.txt");
+      // Record a workflow requiring approval even without outsideText (write_file outside workspace)
       await recorder.startRecording({ name: "Away Write Flow" });
       await recorder.recordStep({
         id: "away-write",
         tier: "os_api",
         tool: "write_file",
-        args: { path: join(workspaceDir, "away.txt"), content: "away" },
+        args: { path: awayOutsideFile, content: "away" },
         capability: "fs.write",
       });
       const awayWf = await recorder.stopRecording();
@@ -1060,7 +1061,7 @@ describe("F17a real WorkflowRunner, AgentQueueManager, LocalApiServer, and Brain
       await awayBrain.whenIdle();
       expect(permissionPrompts).toBe(0);
       expect(outputs["awayWrite"]).toMatch(/that failed|permission gate blocked/i);
-      expect(existsSync(join(workspaceDir, "away.txt"))).toBe(false);
+      expect(existsSync(awayOutsideFile)).toBe(false);
     });
   });
 });

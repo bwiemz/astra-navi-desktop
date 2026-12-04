@@ -151,8 +151,8 @@ describe("astra first-class CLI", () => {
     const workspaceDir = join(root, "ws");
     await mkdir(dataDir, { recursive: true });
     await mkdir(workspaceDir, { recursive: true });
-    const prevWs = process.env["ASTRA_NAVI_WORKSPACE_DIR"];
-    process.env["ASTRA_NAVI_WORKSPACE_DIR"] = workspaceDir;
+    const prevWs = process.env["ASTRA_NAVI_WORKSPACE"];
+    process.env["ASTRA_NAVI_WORKSPACE"] = workspaceDir;
     process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
 
     const daemon = new AstraDaemon({
@@ -303,9 +303,9 @@ describe("astra first-class CLI", () => {
       expect(JSON.parse(outCancel.text())).toMatchObject({ id: "cli-job-1", state: "cancelled" });
     } finally {
       if (prevWs === undefined) {
-        delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
+        delete process.env["ASTRA_NAVI_WORKSPACE"];
       } else {
-        process.env["ASTRA_NAVI_WORKSPACE_DIR"] = prevWs;
+        process.env["ASTRA_NAVI_WORKSPACE"] = prevWs;
       }
       await daemon.stop();
     }

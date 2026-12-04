@@ -187,7 +187,12 @@ export function modelBundleFile(rootDir = dataDir()): string {
 
 /** Default folder for documents and other files the assistant creates. */
 export function workspaceDir(): string {
-  const override = process.env["ASTRA_NAVI_WORKSPACE"] ?? process.env["AI_CHAN_WORKSPACE"];
+  const override = [
+    process.env["ASTRA_NAVI_WORKSPACE"],
+    process.env["AI_CHAN_WORKSPACE"],
+    process.env["ASTRA_NAVI_WORKSPACE_DIR"],
+    process.env["AI_CHAN_WORKSPACE_DIR"],
+  ].find((value) => typeof value === "string" && value.trim().length > 0);
   if (override) return override;
   const primary = join(homedir(), "Documents", "Astra-Navi");
   const legacy = join(homedir(), "Documents", "AI-chan");
