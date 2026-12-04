@@ -574,7 +574,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
       });
 
       // Seed an owner_direct fact vs a newer contradicting agent_inferred fact (must NOT auto-overwrite owner_direct!).
-      await memory.save({
+      const { memory: ownerEditor } = await memory.save({
         kind: "preference",
         text: "Owner uses Neovim as primary editor.",
         provenanceClass: "owner_direct",
@@ -583,7 +583,7 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
         value: "Neovim",
         validFrom: "2026-04-01T10:00:00.000Z",
       });
-      await memory.save({
+      const { memory: inferredEditor } = await memory.save({
         kind: "preference",
         text: "Owner switched editor to VS Code.",
         provenanceClass: "agent_inferred",
@@ -623,8 +623,10 @@ describe("Phase 2 Bi-Temporal SQLite Knowledge Graph (her.db Layout v5)", () => 
 
       // Contradicting agent_inferred editor fact did NOT silently overwrite owner_direct — escalated!
       expect(report.conflictsForOwner).toHaveLength(1);
-      expect(report.conflictsForOwner[0]?.ownerDirectValue).toBe("Neovim");
-      expect(report.conflictsForOwner[0]?.inferredValue).toBe("VS Code");
+      // Named by id only: the report keeps no words of either note.
+      expect(report.conflictsForOwner[0]?.ownerDirectId).toBe(ownerEditor.id);
+      expect(report.conflictsForOwner[0]?.inferredId).toBe(inferredEditor.id);
+      expect(JSON.stringify(report.conflictsForOwner)).not.toContain("Neovim");
 
       // Outside-tainted entry was NEVER promoted and remains quarantined!
       expect(report.skippedOutsideTaintedIds).toContain(tainted.id);

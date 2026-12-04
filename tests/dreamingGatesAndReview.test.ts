@@ -412,6 +412,55 @@ describe("dreaming never merges a fact with its own denial", () => {
     }
   });
 
+  it("the last dreaming report, kept for dreaming.status, holds no words of either note", async () => {
+    const { daemon, run } = await startDaemon(() => ({ ...OPEN_WINDOW }));
+    const OWNER_WORD = "Dr Quillfeather";
+    const GUESS = "Dr Brambleworth";
+    try {
+      const memory = daemon.getMemoryStore();
+      if (!memory) throw new Error("expected the memory store");
+      const owner = await memory.save({
+        kind: "profile",
+        text: `My doctor is ${OWNER_WORD}.`,
+        provenanceClass: "owner_direct",
+        subject: "owner",
+        field: "doctor",
+        value: OWNER_WORD,
+        validFrom: "2026-11-01T10:00:00.000Z",
+      });
+      const guess = await memory.save({
+        kind: "profile",
+        text: `Owner seems to see ${GUESS} now.`,
+        provenanceClass: "agent_inferred",
+        source: "learned",
+        subject: "owner",
+        field: "doctor",
+        value: GUESS,
+        validFrom: "2026-11-20T10:00:00.000Z",
+      });
+
+      const report = await run({});
+      expect(report.ran).toBe(true);
+      // The newer guess did not replace the owner's word: both are left for the owner.
+      expect(report.conflictsForOwner).toEqual([
+        expect.objectContaining({ ownerDirectId: owner.memory.id, inferredId: guess.memory.id }),
+      ]);
+      expect(memory.get(owner.memory.id)?.validUntil ?? null).toBeNull();
+
+      await daemon.getRegisteredRpcHandler("memory.forget")?.(
+        { id: owner.memory.id },
+        { emitEvent: () => undefined },
+      );
+      // The report stays readable after the pass; it never held either note's words.
+      const status = JSON.stringify(daemon.getDreamingStatus());
+      expect(status).toContain(owner.memory.id);
+      expect(status).not.toContain("Quillfeather");
+      expect(status).not.toContain("Brambleworth");
+    } finally {
+      await daemon.stop();
+    }
+  });
+
   it("nightly hygiene keeps opposite notes and reports them as a contradiction", async () => {
     const at = "2026-11-01T00:00:00.000Z";
     const note = (id: string, text: string): Memory => ({

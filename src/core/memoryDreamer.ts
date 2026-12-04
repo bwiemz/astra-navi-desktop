@@ -80,13 +80,17 @@ export interface DreamMergeGroup {
   maxSimilarity: number;
 }
 
+/**
+ * A newer guess that disagrees with the owner's own word, left for the owner. Like a review
+ * item it holds ids and a fixed code only: the last report stays readable over
+ * `dreaming.status`, so it must keep no words of a note the owner may since have forgotten
+ * or excluded.
+ */
 export interface DreamConflict {
-  subject: string;
-  field: string;
   ownerDirectId: string;
-  ownerDirectValue: string;
   inferredId: string;
-  inferredValue: string;
+  code: "inferred_vs_owner";
+  /** The fixed question for `code`; never note text. */
   reason: string;
 }
 
@@ -579,13 +583,10 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       if (inferredTime > ownerTime && !topOwner.pinned) {
         // Never allow agent_inferred to silently supersede owner_direct: escalate to owner!
         conflictsForOwner.push({
-          subject: topOwner.subject ?? "",
-          field: topOwner.field ?? "",
           ownerDirectId: topOwner.id,
-          ownerDirectValue: topOwner.value ?? topOwner.text,
           inferredId: topInferred.id,
-          inferredValue: topInferred.value ?? topInferred.text,
-          reason: `Inferred belief "${topInferred.value ?? topInferred.text}" disagrees with owner_direct "${topOwner.value ?? topOwner.text}"; awaiting owner confirmation.`,
+          code: "inferred_vs_owner",
+          reason: REVIEW_QUESTIONS.inferred_vs_owner,
         });
         if (!sameBelief(topOwner, topInferred)) {
           queueReview([topOwner.id, topInferred.id], "inferred_vs_owner");
