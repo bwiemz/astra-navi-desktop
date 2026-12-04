@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +7,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { SyncRecord } from "../src/core/peerSync.ts";
-import type { PairedDeviceInfo, PairingCodeInfo } from "../src/core/sync/syncPairing.ts";
+import { syncNodeIdForKey } from "../src/core/sync/memorySyncBridge.ts";
+import {
+  buildPairRequest,
+  type PairedDeviceInfo,
+  type PairingCodeInfo,
+} from "../src/core/sync/syncPairing.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -314,6 +320,117 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     });
     await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
     expect(memA.get(ok3.memory.id)?.text).toBe("Library books due on the 14th");
+  }, 60_000);
+
+  it("refuses a code holder who claims a paired device's id, a forged id, or a key it cannot sign with", async () => {
+    const { a, b } = await twoDevices();
+    await pair(a, b);
+    const bridgeA = a.daemon.getSyncBridge();
+    const bridgeB = b.daemon.getSyncBridge();
+    if (!bridgeA || !bridgeB) throw new Error("sync not initialized");
+    const realB = bridgeB.getIdentity();
+    // Node ids are derived from the signing key on both devices.
+    expect(realB.nodeId).toBe(syncNodeIdForKey(realB.ed25519PublicKeyPem));
+    const pinsBefore = JSON.stringify(bridgeA.listPinnedPeers());
+    const listedBefore = JSON.stringify(a.cfg.value.wave2.lanPeers);
+
+    const attackerEd = generateKeyPairSync("ed25519");
+    const attackerX = generateKeyPairSync("x25519");
+    const pem = (k: { export: (o: { type: "spki"; format: "pem" }) => string | Buffer }): string =>
+      k.export({ type: "spki", format: "pem" }).toString();
+    const attackerSign = (payload: Buffer): string =>
+      sign(null, payload, attackerEd.privateKey).toString("base64");
+
+    /** Someone who has a fresh code from A posts a hand-built pairing request. */
+    const attempt = async (claim: {
+      nodeId: string;
+      ed25519PublicKeyPem: string;
+      x25519PublicKeyPem: string;
+      sign: (payload: Buffer) => string;
+    }): Promise<{ status: number; reason: string }> => {
+      const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+      const { request } = await buildPairRequest({
+        code: begun.code,
+        label: "Not really B",
+        endpoint: "",
+        ...claim,
+      });
+      const res = await fetch(`${begun.endpoint}/sync/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      const body = (await res.json()) as { reason?: string };
+      // Whatever the outcome, the code is spent once its MAC checked out.
+      expect(a.daemon.getSyncPairing().isOpen()).toBe(false);
+      return { status: res.status, reason: body.reason ?? "" };
+    };
+
+    // 1. B's id with the attacker's own keys: the id is not derived from that key.
+    const forgedId = await attempt({
+      nodeId: realB.nodeId,
+      ed25519PublicKeyPem: pem(attackerEd.publicKey),
+      x25519PublicKeyPem: pem(attackerX.publicKey),
+      sign: attackerSign,
+    });
+    expect(forgedId.status).toBe(400);
+    expect(forgedId.reason).toMatch(/not derived from its signing key/);
+
+    // 2. B's real public signing key (so the id matches) but the attacker cannot sign with it.
+    const borrowedKey = await attempt({
+      nodeId: realB.nodeId,
+      ed25519PublicKeyPem: realB.ed25519PublicKeyPem,
+      x25519PublicKeyPem: pem(attackerX.publicKey),
+      sign: attackerSign,
+    });
+    expect(borrowedKey.status).toBe(400);
+    expect(borrowedKey.reason).toMatch(/signature/);
+
+    // 3. A second joiner that really holds B's signing key but brings new key-agreement keys
+    //    (say a restored or cloned install): B is already paired, so nothing is replaced.
+    const secondJoiner = await attempt({
+      nodeId: realB.nodeId,
+      ed25519PublicKeyPem: realB.ed25519PublicKeyPem,
+      x25519PublicKeyPem: pem(attackerX.publicKey),
+      sign: (payload) => bridgeB.signAsThisDevice(payload),
+    });
+    expect(secondJoiner.status).toBe(409);
+    expect(secondJoiner.reason).toMatch(/already paired with different keys; unpair it first/);
+
+    // The bridge itself never replaces a pin either.
+    expect(() =>
+      bridgeA.pinPeer({
+        nodeId: realB.nodeId,
+        label: "Replacement",
+        ed25519PublicKeyPem: realB.ed25519PublicKeyPem,
+        x25519PublicKeyPem: pem(attackerX.publicKey),
+        pairedAt: new Date().toISOString(),
+      }),
+    ).toThrow(/already paired with different keys/);
+    expect(() =>
+      bridgeA.pinPeer({
+        nodeId: "desktop-00000000000000000000000000000000",
+        label: "Forged",
+        ed25519PublicKeyPem: pem(attackerEd.publicKey),
+        x25519PublicKeyPem: pem(attackerX.publicKey),
+        pairedAt: new Date().toISOString(),
+      }),
+    ).toThrow(/not derived from its signing key/);
+
+    // B's pin and listing on A are exactly as they were, and B still syncs.
+    expect(JSON.stringify(bridgeA.listPinnedPeers())).toBe(pinsBefore);
+    expect(JSON.stringify(a.cfg.value.wave2.lanPeers)).toBe(listedBefore);
+    const memB = b.daemon.getMemoryStore();
+    const memA = a.daemon.getMemoryStore();
+    if (!memA || !memB) throw new Error("memory not initialized");
+    const still = await memB.save({
+      kind: "fact",
+      text: "Recycling goes out on Thursday",
+      provenanceClass: "owner_direct",
+    });
+    const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
+    expect(round.errors).toEqual([]);
+    expect(memA.get(still.memory.id)?.text).toBe("Recycling goes out on Thursday");
   }, 60_000);
 
   it("pairs from the CLI: pair-code refuses without the running daemon, pair joins a code", async () => {

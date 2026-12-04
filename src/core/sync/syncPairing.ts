@@ -6,13 +6,14 @@ import {
   randomInt,
   scrypt,
   timingSafeEqual,
+  verify as cryptoVerify,
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import type { ConfigStore } from "../config.ts";
 import type { PeerStateSyncEngine } from "../peerSync.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
-import { SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memorySyncBridge.ts";
+import { nodeIdMatchesKey, SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memorySyncBridge.ts";
 
 /**
  * One-time-code pairing for E2E memory sync.
@@ -26,7 +27,11 @@ import { SYNC_NODE_ID_RE, type MemorySyncBridge } from "./memorySyncBridge.ts";
  *    checks out, so a device on the network without the code can neither pair nor substitute
  *    its own keys. The exchange is plain HTTP, so scrypt makes guessing the code from a captured
  *    MAC far too slow to finish within the code's lifetime.
- * 3. Each side pins the other's keys inside its sealed `sync-identity.enc` and lists it in
+ * 3. A device's node id is derived from its Ed25519 key (`syncNodeIdForKey`), and each side also
+ *    signs the transcript with that key. Even someone holding the code therefore cannot pair
+ *    under an id that is not theirs. An id that is already paired is never re-pinned with other
+ *    keys: the old device must be unpaired first.
+ * 4. Each side pins the other's keys inside its sealed `sync-identity.enc` and lists it in
  *    `wave2.lanPeers`. Sync then uses a pairwise AES-256 key from X25519 + HKDF
  *    (`MemorySyncBridge.derivePeerSyncSecret`); nothing secret crosses the network.
  */
@@ -40,6 +45,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const SCRYPT_OPTIONS = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 } as const;
 
 const PemSchema = z.string().min(1).max(2048);
+const SignatureSchema = z.string().regex(/^[A-Za-z0-9+/=]{16,128}$/);
 
 const PairRequestSchema = z.object({
   v: z.literal(1),
@@ -50,7 +56,10 @@ const PairRequestSchema = z.object({
   endpoint: z.string().max(240),
   nonce: z.string().regex(/^[A-Za-z0-9+/=]{16,64}$/),
   mac: z.string().regex(/^[0-9a-f]{64}$/),
+  sig: SignatureSchema,
 });
+/** The body device B posts to `/sync/pair`. */
+export type PairRequest = z.infer<typeof PairRequestSchema>;
 
 const PairResponseSchema = z.object({
   v: z.literal(1),
@@ -59,6 +68,7 @@ const PairResponseSchema = z.object({
   ed25519PublicKeyPem: PemSchema,
   x25519PublicKeyPem: PemSchema,
   mac: z.string().regex(/^[0-9a-f]{64}$/),
+  sig: SignatureSchema,
 });
 
 interface PairingSession {
@@ -145,6 +155,52 @@ function isKeyOfType(pem: string, type: "ed25519" | "x25519"): boolean {
   }
 }
 
+/** What each side signs with its Ed25519 key: the same transcript its MAC covers. */
+function signedTranscript(parts: readonly string[]): Buffer {
+  return Buffer.from(JSON.stringify([PAIRING_CONTEXT, "signature", ...parts]), "utf8");
+}
+
+function signatureValid(
+  ed25519PublicKeyPem: string,
+  parts: readonly string[],
+  sigB64: string,
+): boolean {
+  try {
+    return cryptoVerify(
+      null,
+      signedTranscript(parts),
+      createPublicKey(ed25519PublicKeyPem),
+      Buffer.from(sigB64, "base64"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why a device's pairing identity cannot be accepted, or null when it can: its keys must be of
+ * the right type, its id must be the one derived from its signing key, and its signature over
+ * the transcript must prove it holds that key.
+ */
+function identityProblem(
+  claimed: { nodeId: string; ed25519PublicKeyPem: string; x25519PublicKeyPem: string; sig: string },
+  parts: readonly string[],
+): string | null {
+  if (
+    !isKeyOfType(claimed.ed25519PublicKeyPem, "ed25519") ||
+    !isKeyOfType(claimed.x25519PublicKeyPem, "x25519")
+  ) {
+    return "invalid public keys";
+  }
+  if (!nodeIdMatchesKey(claimed.nodeId, claimed.ed25519PublicKeyPem)) {
+    return `device id "${claimed.nodeId}" is not derived from its signing key`;
+  }
+  if (!signatureValid(claimed.ed25519PublicKeyPem, parts, claimed.sig)) {
+    return "the signature does not prove it holds that signing key";
+  }
+  return null;
+}
+
 /** `http(s)://host:port` for a private-LAN/loopback/Tailscale URL, else null. */
 export function normalizeSyncEndpoint(raw: string): string | null {
   let url: URL;
@@ -162,7 +218,7 @@ export function normalizeSyncEndpoint(raw: string): string | null {
   return `${url.protocol}//${url.hostname}:${port}`;
 }
 
-function requestParts(body: Omit<z.infer<typeof PairRequestSchema>, "mac" | "v">): string[] {
+function requestParts(body: Omit<PairRequest, "mac" | "sig" | "v">): string[] {
   return [
     "request",
     body.nodeId,
@@ -175,11 +231,8 @@ function requestParts(body: Omit<z.infer<typeof PairRequestSchema>, "mac" | "v">
 }
 
 function responseParts(
-  responder: Omit<z.infer<typeof PairResponseSchema>, "mac" | "v">,
-  joiner: Pick<
-    z.infer<typeof PairRequestSchema>,
-    "nodeId" | "ed25519PublicKeyPem" | "x25519PublicKeyPem" | "nonce"
-  >,
+  responder: Omit<z.infer<typeof PairResponseSchema>, "mac" | "sig" | "v">,
+  joiner: Pick<PairRequest, "nodeId" | "ed25519PublicKeyPem" | "x25519PublicKeyPem" | "nonce">,
 ): string[] {
   return [
     "response",
@@ -243,6 +296,48 @@ function postJson(
   });
 }
 
+/**
+ * Builds the request device B posts to A's `/sync/pair`: its identity, a fresh nonce, the MAC
+ * keyed by the code, and its signature. `sign` signs with the Ed25519 key the identity names.
+ */
+export async function buildPairRequest(input: {
+  code: string;
+  nodeId: string;
+  label: string;
+  ed25519PublicKeyPem: string;
+  x25519PublicKeyPem: string;
+  endpoint: string;
+  sign: (payload: Buffer) => string;
+}): Promise<{ request: PairRequest; codeKey: Buffer }> {
+  const code = normalizePairingCode(input.code);
+  if (!code) {
+    throw new Error(`A pairing code is ${CODE_LENGTH} letters and digits (dashes optional).`);
+  }
+  const codeKey = await deriveCodeKey(code);
+  const body = {
+    nodeId: input.nodeId,
+    label: input.label,
+    ed25519PublicKeyPem: input.ed25519PublicKeyPem,
+    x25519PublicKeyPem: input.x25519PublicKeyPem,
+    endpoint: input.endpoint,
+    nonce: randomBytes(24).toString("base64"),
+  };
+  const parts = requestParts(body);
+  return {
+    codeKey,
+    request: {
+      v: 1,
+      ...body,
+      mac: transcriptMac(codeKey, parts),
+      sig: input.sign(signedTranscript(parts)),
+    },
+  };
+}
+
+function sameKey(a: string, b: string): boolean {
+  return a.trim() === b.trim();
+}
+
 /** Pairs this device with another for E2E memory sync using a short one-time code. */
 export class SyncPairing {
   private session: PairingSession | null = null;
@@ -265,11 +360,11 @@ export class SyncPairing {
       );
     }
     const { bridge } = this.deps.ensureSync();
+    const me = this.ownIdentity(bridge);
     const code = newPairingCode();
     const codeKey = await deriveCodeKey(code);
     const expiresAtMs = this.now() + this.ttlMs;
     this.session = { codeKey, expiresAtMs, attemptsLeft: MAX_ATTEMPTS };
-    const me = bridge.getIdentity();
     return {
       code: formatPairingCode(code),
       endpoint,
@@ -322,47 +417,51 @@ export class SyncPairing {
       return;
     }
     const session = this.session;
-    const failAttempt = (status: number, reason: string): void => {
-      session.attemptsLeft -= 1;
-      if (session.attemptsLeft <= 0 && this.session === session) this.session = null;
-      sendJson(status, { ok: false, reason });
-    };
 
+    // Junk and malformed requests do not cost the user one of the code's tries; only a
+    // well-formed request with a wrong code does.
     let raw: unknown;
     try {
       raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
-      failAttempt(400, "Invalid JSON body.");
+      sendJson(400, { ok: false, reason: "Invalid JSON body." });
       return;
     }
     const parsed = PairRequestSchema.safeParse(raw);
     if (!parsed.success) {
-      failAttempt(400, "Malformed pairing request.");
+      sendJson(400, { ok: false, reason: "Malformed pairing request." });
       return;
     }
     const joiner = parsed.data;
-    if (!macMatches(transcriptMac(session.codeKey, requestParts(joiner)), joiner.mac)) {
-      failAttempt(403, "Pairing code did not match.");
-      return;
-    }
-    if (
-      !isKeyOfType(joiner.ed25519PublicKeyPem, "ed25519") ||
-      !isKeyOfType(joiner.x25519PublicKeyPem, "x25519")
-    ) {
-      failAttempt(400, "Pairing request carried invalid public keys.");
-      return;
-    }
-
-    const { engine, bridge } = this.deps.ensureSync();
-    if (joiner.nodeId === engine.nodeId) {
-      failAttempt(409, "Both devices use the same sync node id; they cannot be told apart.");
+    const parts = requestParts(joiner);
+    if (!macMatches(transcriptMac(session.codeKey, parts), joiner.mac)) {
+      session.attemptsLeft -= 1;
+      if (session.attemptsLeft <= 0 && this.session === session) this.session = null;
+      sendJson(403, { ok: false, reason: "Pairing code did not match." });
       return;
     }
     // The code is single-use from here on, whatever happens next.
-    this.session = null;
+    if (this.session === session) this.session = null;
+
+    const { engine, bridge } = this.deps.ensureSync();
+    const problem = identityProblem(joiner, parts);
+    if (problem) {
+      sendJson(400, { ok: false, reason: `Pairing refused: ${problem}; nothing was paired.` });
+      return;
+    }
+    if (joiner.nodeId === engine.nodeId) {
+      sendJson(409, { ok: false, reason: "That is this device's own sync identity." });
+      return;
+    }
+    const conflict = this.conflictWithPaired(bridge, joiner);
+    if (conflict) {
+      sendJson(409, { ok: false, reason: conflict });
+      return;
+    }
     const pairedAt = new Date(this.now()).toISOString();
+    let newPin = false;
     try {
-      bridge.pinPeer({
+      newPin = bridge.pinPeer({
         nodeId: joiner.nodeId,
         label: joiner.label,
         ed25519PublicKeyPem: joiner.ed25519PublicKeyPem,
@@ -378,7 +477,8 @@ export class SyncPairing {
       });
       engine.trustPeer(joiner.nodeId, joiner.ed25519PublicKeyPem);
     } catch (error) {
-      bridge.unpinPeer(joiner.nodeId);
+      // Undo only what this attempt added; an identical earlier pin stays.
+      if (newPin) bridge.unpinPeer(joiner.nodeId);
       sendJson(500, { ok: false, reason: error instanceof Error ? error.message : String(error) });
       return;
     }
@@ -390,10 +490,12 @@ export class SyncPairing {
       ed25519PublicKeyPem: me.ed25519PublicKeyPem,
       x25519PublicKeyPem: me.x25519PublicKeyPem,
     };
+    const answerParts = responseParts(responder, joiner);
     sendJson(200, {
       v: 1,
       ...responder,
-      mac: transcriptMac(session.codeKey, responseParts(responder, joiner)),
+      mac: transcriptMac(session.codeKey, answerParts),
+      sig: bridge.signAsThisDevice(signedTranscript(answerParts)),
     });
   }
 
@@ -410,28 +512,22 @@ export class SyncPairing {
         "Pairing address must be an http(s) URL on loopback, a private LAN, or Tailscale.",
       );
     }
-    const code = normalizePairingCode(input.code);
-    if (!code) {
+    if (!normalizePairingCode(input.code)) {
       throw new Error(`A pairing code is ${CODE_LENGTH} letters and digits (dashes optional).`);
     }
     const { engine, bridge } = this.deps.ensureSync();
-    const codeKey = await deriveCodeKey(code);
-    const me = bridge.getIdentity();
+    const me = this.ownIdentity(bridge);
     const ownListener = this.deps.listenerUrl();
-    const body = {
+    const { request: body, codeKey } = await buildPairRequest({
+      code: input.code,
       nodeId: me.nodeId,
       label: (input.label?.trim() || me.nodeId).slice(0, 80),
       ed25519PublicKeyPem: me.ed25519PublicKeyPem,
       x25519PublicKeyPem: me.x25519PublicKeyPem,
       endpoint: ownListener ? (normalizeSyncEndpoint(ownListener) ?? "") : "",
-      nonce: randomBytes(24).toString("base64"),
-    };
-    const answer = await postJson(
-      endpoint,
-      "/sync/pair",
-      { v: 1, ...body, mac: transcriptMac(codeKey, requestParts(body)) },
-      input.timeoutMs ?? 10_000,
-    );
+      sign: (payload) => bridge.signAsThisDevice(payload),
+    });
+    const answer = await postJson(endpoint, "/sync/pair", body, input.timeoutMs ?? 10_000);
     if (answer.status !== 200) {
       const reason =
         typeof answer.json === "object" &&
@@ -446,20 +542,21 @@ export class SyncPairing {
       throw new Error("Pairing answer was malformed; nothing was paired.");
     }
     const responder = parsed.data;
-    if (!macMatches(transcriptMac(codeKey, responseParts(responder, body)), responder.mac)) {
+    const answerParts = responseParts(responder, body);
+    if (!macMatches(transcriptMac(codeKey, answerParts), responder.mac)) {
       throw new Error("The other device did not prove it knows the code; nothing was paired.");
     }
-    if (
-      !isKeyOfType(responder.ed25519PublicKeyPem, "ed25519") ||
-      !isKeyOfType(responder.x25519PublicKeyPem, "x25519")
-    ) {
-      throw new Error("The other device sent invalid public keys; nothing was paired.");
+    const problem = identityProblem(responder, answerParts);
+    if (problem) {
+      throw new Error(`Pairing refused: the other device's ${problem}; nothing was paired.`);
     }
     if (responder.nodeId === engine.nodeId) {
-      throw new Error("Both devices use the same sync node id; they cannot be told apart.");
+      throw new Error("That is this device's own sync identity; nothing was paired.");
     }
+    const conflict = this.conflictWithPaired(bridge, responder);
+    if (conflict) throw new Error(conflict);
     const pairedAt = new Date(this.now()).toISOString();
-    bridge.pinPeer({
+    const newPin = bridge.pinPeer({
       nodeId: responder.nodeId,
       label: responder.label,
       ed25519PublicKeyPem: responder.ed25519PublicKeyPem,
@@ -475,7 +572,7 @@ export class SyncPairing {
         pairedAt,
       });
     } catch (error) {
-      bridge.unpinPeer(responder.nodeId);
+      if (newPin) bridge.unpinPeer(responder.nodeId);
       throw error;
     }
     engine.trustPeer(responder.nodeId, responder.ed25519PublicKeyPem);
@@ -487,7 +584,43 @@ export class SyncPairing {
     };
   }
 
-  /** Adds or replaces the device's entry in `wave2.lanPeers` (what Settings and status list). */
+  /** This device's public identity, refusing one whose id is not bound to its signing key. */
+  private ownIdentity(bridge: MemorySyncBridge): ReturnType<MemorySyncBridge["getIdentity"]> {
+    const me = bridge.getIdentity();
+    if (!nodeIdMatchesKey(me.nodeId, me.ed25519PublicKeyPem)) {
+      throw new Error(
+        "This device's sync id is not derived from its signing key, so peers would refuse it.",
+      );
+    }
+    return me;
+  }
+
+  /**
+   * Refuses to re-pair an id that is already pinned or listed with other keys: replacing it would
+   * hand that device's records, forgets, and ownership to whoever paired last.
+   */
+  private conflictWithPaired(
+    bridge: MemorySyncBridge,
+    peer: { nodeId: string; ed25519PublicKeyPem: string; x25519PublicKeyPem: string },
+  ): string | null {
+    const pinned = bridge.listPinnedPeers().find((p) => p.nodeId === peer.nodeId);
+    const listed = this.deps.config.value.wave2.lanPeers.find((p) => p.id === peer.nodeId);
+    const pinDiffers =
+      pinned !== undefined &&
+      !(
+        sameKey(pinned.ed25519PublicKeyPem, peer.ed25519PublicKeyPem) &&
+        sameKey(pinned.x25519PublicKeyPem, peer.x25519PublicKeyPem)
+      );
+    const listingDiffers =
+      listed !== undefined && !sameKey(listed.publicKeyPem, peer.ed25519PublicKeyPem);
+    if (!pinDiffers && !listingDiffers) return null;
+    return `Device "${peer.nodeId}" is already paired with different keys; unpair it first (astra sync unpair ${peer.nodeId}).`;
+  }
+
+  /**
+   * Adds the device's entry to `wave2.lanPeers` (what Settings and status list), or refreshes an
+   * entry for the same key. Never swaps the key of an existing entry.
+   */
   private async listPeer(entry: {
     id: string;
     label: string;
@@ -496,6 +629,12 @@ export class SyncPairing {
     pairedAt: string;
   }): Promise<void> {
     const wave2 = this.deps.config.value.wave2;
+    const existing = wave2.lanPeers.find((p) => p.id === entry.id);
+    if (existing && !sameKey(existing.publicKeyPem, entry.publicKeyPem)) {
+      throw new Error(
+        `Device "${entry.id}" is already listed with a different key; unpair it first.`,
+      );
+    }
     const others = wave2.lanPeers.filter((p) => p.id !== entry.id);
     if (others.length >= 24) {
       throw new Error("Maximum of 24 paired devices reached.");

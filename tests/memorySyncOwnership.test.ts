@@ -230,6 +230,62 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       b.store.close();
     }
   });
+
+  it("refuses a record with an impossible time and holds back one dated far ahead, without halting the rest", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      b.engine.put("bad-time", "memory", { kind: "fact", text: "Impossible date" }, 1e300);
+      b.engine.put(
+        "far-ahead",
+        "memory",
+        { kind: "fact", text: "Written by a clock three days fast" },
+        Date.now() + 3 * 24 * 60 * 60_000,
+      );
+      b.engine.put("on-time", "memory", { kind: "fact", text: "Written on time" }, Date.now());
+      expect(a.engine.importEncryptedEnvelope(b.engine.exportEncryptedEnvelope()).ok).toBe(true);
+
+      const first = await a.bridge.applyRemoteChanges();
+      expect(first.applied).toBe(1);
+      expect(first.rejected).toBe(2);
+      expect(a.mem.get("on-time")?.text).toBe("Written on time");
+      const reasons = Object.fromEntries(first.rejections.map((r) => [r.key, r.reason]));
+      expect(reasons["bad-time"]).toMatch(/not a valid date/);
+      expect(reasons["far-ahead"]).toMatch(/more than a day ahead/);
+
+      // The far-ahead record is not recorded as handled (that would freeze later versions); it
+      // waits and is reported again. The impossible one is refused for good.
+      const second = await a.bridge.applyRemoteChanges();
+      expect(second.rejections.map((r) => r.key)).toEqual(["far-ahead"]);
+      expect(a.mem.get("far-ahead")).toBeUndefined();
+      // Waiting each round does not crowd other refusals out of the status log.
+      const logged = a.bridge.recentRejections().map((r) => r.key);
+      expect(logged.filter((k) => k === "far-ahead")).toHaveLength(1);
+      expect(logged).toContain("bad-time");
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
+  it("applies each peer version once even when two applies run at the same time", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      await b.mem.save({ kind: "fact", text: "Plants need water on Sunday" });
+      await b.bridge.pushLocalChanges();
+      expect(a.engine.importEncryptedEnvelope(b.engine.exportEncryptedEnvelope()).ok).toBe(true);
+      const [one, two] = await Promise.all([
+        a.bridge.applyRemoteChanges(),
+        a.bridge.applyRemoteChanges(),
+      ]);
+      expect(one.applied + two.applied).toBe(1);
+      expect(a.mem.all().filter((m) => m.text === "Plants need water on Sunday")).toHaveLength(1);
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
 });
 
 describe("PeerStateSyncEngine pairwise envelopes and per-device record slots", () => {

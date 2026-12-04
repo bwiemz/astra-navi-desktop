@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -180,10 +179,9 @@ import { tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import {
-  ensureDistinctSyncNodeId,
+  ensureKeyBoundSyncNodeId,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
-  randomSyncNodeId,
 } from "../core/sync/memorySyncBridge.ts";
 import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
@@ -339,7 +337,6 @@ export interface AstraDaemonOptions {
   fetchImpl?: typeof fetch;
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
-  syncNodeId?: string;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   engineOverrides?: {
     lean: boolean;
@@ -666,14 +663,13 @@ export class AstraDaemon {
     }
     if (!this.syncEngine || !this.syncBridge) {
       const enc = this.encryptedStore ?? this.store.getEncryptedStore() ?? undefined;
-      const legacyNodeId = `desktop-${createHash("sha1").update(this.getWorkspaceDir()).digest("hex").slice(0, 8)}`;
-      const identity = ensureDistinctSyncNodeId(
-        loadOrCreateUserSyncIdentity(randomSyncNodeId(), this.dataPath, enc),
-        legacyNodeId,
+      // The node id is derived from the device's signing key, so no device can claim another's.
+      const identity = ensureKeyBoundSyncNodeId(
+        loadOrCreateUserSyncIdentity(undefined, this.dataPath, enc),
         this.dataPath,
         enc,
       );
-      const nodeId = this.options.syncNodeId?.trim() || identity.nodeId;
+      const { nodeId } = identity;
       // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
       // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({

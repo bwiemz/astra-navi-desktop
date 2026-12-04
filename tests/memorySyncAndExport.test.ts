@@ -918,7 +918,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       encryptionPassphrase: "daemon-sync-pass-a",
       startIpcServer: false,
       skipBackgroundTimers: true,
-      syncNodeId: "daemon-node-a",
       fetchImpl: async (_url, init) => {
         cloudPayloads.push(String(init?.body ?? ""));
         return new Response(
@@ -949,7 +948,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       encryptionPassphrase: "daemon-sync-pass-b",
       startIpcServer: false,
       skipBackgroundTimers: true,
-      syncNodeId: "daemon-node-b",
       networkInterfaces: () => ({
         eth0: [
           {
