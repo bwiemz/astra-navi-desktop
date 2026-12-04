@@ -15,7 +15,7 @@ import {
   characterFromImportedCard,
   defaultCharacterConfig,
 } from "../core/characterLayer.ts";
-import type { ConfigStore } from "../core/config.ts";
+import { characterFreeTextDefaults, type ConfigStore } from "../core/config.ts";
 import {
   detectExistingCiphertextSync,
   KeyUnavailableError,
@@ -991,6 +991,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     const nextCharacter = patch.character
       ? {
           ...config.value.character,
+          // The page saves one field at a time. Saving any field of an imported persona the
+          // owner has not adopted keeps only what they typed: the imported words they did not
+          // touch are cleared, never made theirs by the save.
+          ...(config.value.character.untrusted ? characterFreeTextDefaults() : {}),
           ...(patch.character.userAddress !== undefined
             ? { userAddress: sanitizePersonaText(patch.character.userAddress, 40) }
             : {}),

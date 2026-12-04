@@ -626,6 +626,47 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** The words of a character the owner can type, at their built-in values. */
+export function characterFreeTextDefaults(): Pick<
+  Config["character"],
+  "userAddress" | "displayName" | "greetingStyle" | "traits" | "bio"
+> {
+  const { userAddress, displayName, greetingStyle, traits, bio } =
+    ConfigSchema.shape.character.parse(undefined);
+  return { userAddress, displayName, greetingStyle, traits, bio };
+}
+
+/**
+ * Moves a persona an older version applied from a SOUL.md (`character.untrusted`) back to
+ * `importedPersona`, where it is shown to the owner and never used, and returns her character
+ * to its defaults. A persona already held is kept as it is.
+ */
+export function holdLegacyAppliedPersona(
+  config: Config,
+  at: Date = new Date(),
+): Pick<Config, "character" | "importedPersona"> {
+  const legacy = config.character;
+  return {
+    character: {
+      ...ConfigSchema.shape.character.parse(undefined),
+      ...(legacy.wakeAliasMigrated !== undefined
+        ? { wakeAliasMigrated: legacy.wakeAliasMigrated }
+        : {}),
+    },
+    importedPersona: config.importedPersona ?? {
+      from: legacy.sourceName.toLowerCase().startsWith("hermes") ? "hermes" : "openclaw",
+      importedAt: at.toISOString(),
+      sourceName: legacy.sourceName,
+      displayName: legacy.displayName,
+      userAddress: legacy.userAddress,
+      greetingStyle: legacy.greetingStyle,
+      traits: [...legacy.traits],
+      speakInThirdPerson: legacy.speakInThirdPerson,
+      bio: legacy.bio,
+    },
+  };
+}
+
 export class ConfigStore {
   private readonly file: string;
   private current: Config = ConfigSchema.parse({});
@@ -683,6 +724,12 @@ export class ConfigStore {
       if (parsed.success) {
         this.current = parsed.data;
         const plaintextSecrets = this.mergeSealedSecrets();
+        // An older version applied an imported SOUL.md straight into her character. It goes
+        // back to being held for the owner, so none of its words (not even the name she goes
+        // by or what she calls the owner) reach her instructions unless the owner types them.
+        if (this.current.character.untrusted) {
+          await this.update(holdLegacyAppliedPersona(this.current));
+        }
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
