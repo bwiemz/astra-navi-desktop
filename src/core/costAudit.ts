@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
@@ -8,10 +8,19 @@ import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
 import { CausalDryRunner } from "./dryRun.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { buildActionPreview, toolVerdict, type PolicyContext } from "./permissions.ts";
 import { findCloudModelSpec } from "./providers/catalog.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import { QuarantinedReader } from "./quarantinedReader.ts";
+import {
+  isKeyedDigest,
+  KEYED_DIGEST_PREFIX,
+  keyedDigest,
+  openText,
+  SEALED_CONTEXT,
+  sealText,
+} from "./sealedColumns.ts";
 import { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { HerStore } from "./store.ts";
 import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
@@ -178,10 +187,32 @@ export interface CostAuditSummary {
 }
 
 export interface CostAuditLogOptions {
+  /**
+   * A plain JSON-lines copy of the log. Not written when `encryptedStore` is given: her.db
+   * then holds the only copy, sealed, and a file an older version left is moved into it.
+   */
   file?: string;
   store?: HerStore;
+  /**
+   * Seals what she saw and whom it went to (`seen_summary`, `disclosed_targets`) in her.db,
+   * keys the digest of what she saw, and keys the hash chain: none of it can be read, or a
+   * guess at it confirmed, without the key.
+   */
+  encryptedStore?: EncryptedStore;
   limit?: number;
   now?: () => Date;
+}
+
+/** The digest of a chained entry: keyed (`hm1:`) with a store, plain SHA-256 without. */
+export type CostAuditDigest = (payload: string) => string;
+
+export function costAuditChainDigest(enc: EncryptedStore): CostAuditDigest {
+  return (payload) => keyedDigest(enc, "cost-audit-chain", payload);
+}
+
+/** What is kept of a digest of seen content: keyed with a store, so it confirms no guess. */
+function keySeenDigest(enc: EncryptedStore | null, digest: string): string {
+  return enc && !isKeyedDigest(digest) ? keyedDigest(enc, "cost-seen-content", digest) : digest;
 }
 
 const DEFAULT_LIMIT = 5000;
@@ -215,6 +246,7 @@ export function computeCostUsd(
 
 export function computeCostAuditHash(
   entry: Omit<CostAuditEntry, "entryHash">,
+  keyed: CostAuditDigest | null = null,
 ): string {
   const payload = JSON.stringify({
     seq: entry.seq,
@@ -239,11 +271,13 @@ export function computeCostAuditHash(
     snapshotId: entry.snapshotId ?? null,
     grantId: entry.grantId ?? null,
   });
-  return createHash("sha256").update(payload, "utf8").digest("hex");
+  return keyed ? keyed(payload) : createHash("sha256").update(payload, "utf8").digest("hex");
 }
 
+/** Checks the chain oldest first. Keyed entries (`hm1:`) need `keyed`; without it they fail. */
 export function verifyCostAuditChain(
   entries: readonly CostAuditEntry[],
+  keyed: CostAuditDigest | null = null,
 ): CostAuditChainVerification {
   let prev: { seq: number; hash: string } | null = null;
   let checked = 0;
@@ -288,7 +322,7 @@ export function verifyCostAuditChain(
     }
 
     const { entryHash, ...unsigned } = entry;
-    const expected = computeCostAuditHash(unsigned);
+    const expected = computeCostAuditHash(unsigned, keyed);
     if (expected !== entryHash) {
       return {
         ok: false,
@@ -330,7 +364,7 @@ interface CostAuditRow {
   entry_hash: string;
 }
 
-function rowToAuditEntry(row: CostAuditRow): CostAuditEntry {
+function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAuditEntry {
   const parseArr = (raw: string): string[] => {
     try {
       const parsed = JSON.parse(raw) as unknown;
@@ -349,9 +383,13 @@ function rowToAuditEntry(row: CostAuditRow): CostAuditEntry {
     ...(row.locality ? { locality: row.locality as ProviderLocality } : {}),
     ...(row.source_kind ? { sourceKind: row.source_kind } : {}),
     ...(row.seen_content_hash ? { seenContentHash: row.seen_content_hash } : {}),
-    ...(row.seen_summary ? { seenSummary: row.seen_summary } : {}),
+    ...(row.seen_summary
+      ? { seenSummary: openText(enc, row.seen_summary, SEALED_CONTEXT.costSeen(row.seq)) }
+      : {}),
     disclosedDataKinds: parseArr(row.disclosed_data_kinds),
-    disclosedTargets: parseArr(row.disclosed_targets),
+    disclosedTargets: parseArr(
+      openText(enc, row.disclosed_targets, SEALED_CONTEXT.costTargets(row.seq)),
+    ),
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
     ...(row.prompt_tokens !== null ? { promptTokens: row.prompt_tokens } : {}),
@@ -372,6 +410,7 @@ function rowToAuditEntry(row: CostAuditRow): CostAuditEntry {
 export class CostAuditLog {
   private readonly file: string | null;
   private readonly store: HerStore | null;
+  private readonly enc: EncryptedStore | null;
   private readonly limit: number;
   private readonly now: () => Date;
   private entries: CostAuditEntry[] = [];
@@ -383,8 +422,148 @@ export class CostAuditLog {
   constructor(options: CostAuditLogOptions = {}) {
     this.file = options.file ?? null;
     this.store = options.store ?? null;
+    this.enc = options.encryptedStore ?? null;
     this.limit = options.limit ?? DEFAULT_LIMIT;
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** The plain JSON-lines copy: only kept when nothing seals the log. */
+  private get plainFile(): string | null {
+    return this.enc ? null : this.file;
+  }
+
+  private chainDigest(): CostAuditDigest | null {
+    return this.enc ? costAuditChainDigest(this.enc) : null;
+  }
+
+  private insertRow(store: HerStore, entry: CostAuditEntry): void {
+    const enc = this.enc;
+    store.run(
+      "INSERT INTO cost_audit (seq, at, task_id, kind, provider, model_id, locality, source_kind, seen_content_hash, seen_summary, disclosed_data_kinds, disclosed_targets, input_tokens, output_tokens, prompt_tokens, estimated_tokens, cost_usd, dry_run, snapshot_id, grant_id, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      entry.seq,
+      entry.at,
+      entry.taskId,
+      entry.kind,
+      entry.provider ?? null,
+      entry.modelId ?? null,
+      entry.locality ?? null,
+      entry.sourceKind ?? null,
+      entry.seenContentHash ?? null,
+      entry.seenSummary
+        ? sealText(enc, entry.seenSummary, SEALED_CONTEXT.costSeen(entry.seq))
+        : null,
+      JSON.stringify(entry.disclosedDataKinds),
+      sealText(enc, JSON.stringify(entry.disclosedTargets), SEALED_CONTEXT.costTargets(entry.seq)),
+      entry.inputTokens,
+      entry.outputTokens,
+      entry.promptTokens ?? null,
+      entry.estimatedTokens ? 1 : 0,
+      entry.costUsd,
+      entry.dryRun ? 1 : 0,
+      entry.snapshotId ?? null,
+      entry.grantId ?? null,
+      entry.prevHash,
+      entry.entryHash,
+    );
+  }
+
+  /**
+   * An older version kept a plain copy of the log in `file` beside her.db. What it holds is
+   * in her.db too (both were written together); when her.db has no entries at all, they
+   * are moved in from the file. Either way the file is deleted.
+   */
+  private async bringOverPlainFile(store: HerStore): Promise<void> {
+    const file = this.file;
+    if (!file) return;
+    let raw: string;
+    try {
+      raw = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.warn("[cost-audit] the plain copy of the log could not be read:", error);
+        return;
+      }
+      await rm(`${file}.tmp`, { force: true });
+      return;
+    }
+    if (!store.one("SELECT 1 AS hit FROM cost_audit LIMIT 1")) {
+      const bySeq = new Map<number, CostAuditEntry>();
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line) as CostAuditEntry;
+          if (Number.isInteger(entry.seq) && entry.seq > 0) bySeq.set(entry.seq, entry);
+        } catch {
+          // A damaged line was never readable; verifyChain() shows the gap it leaves.
+        }
+      }
+      const entries = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-this.limit);
+      store.together(() => {
+        for (const entry of entries) {
+          this.insertRow(store, {
+            ...entry,
+            disclosedDataKinds: Array.isArray(entry.disclosedDataKinds)
+              ? entry.disclosedDataKinds
+              : [],
+            disclosedTargets: Array.isArray(entry.disclosedTargets) ? entry.disclosedTargets : [],
+          });
+        }
+      });
+    }
+    await rm(file, { force: true });
+    await rm(`${file}.tmp`, { force: true });
+  }
+
+  /**
+   * An older version kept the digest of what she saw, and chained the entries, with plain
+   * SHA-256, which lets anyone holding her.db confirm a guess at either. When that chain
+   * still checks out, the digests are keyed and the entries chained again with the keyed
+   * digest; a chain that does not check out is left as found, as evidence.
+   */
+  private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
+    const plain = store.one(
+      `SELECT 1 AS hit FROM cost_audit WHERE entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`,
+    );
+    if (!plain) return;
+    const entries = store
+      .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
+      .map((row) => rowToAuditEntry(row, enc));
+    const verdict = verifyCostAuditChain(entries);
+    if (!verdict.ok) {
+      console.warn(
+        `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
+      );
+      return;
+    }
+    const keyed = costAuditChainDigest(enc);
+    let prev: string | null = null;
+    store.together(() => {
+      for (const entry of entries) {
+        // The first entry kept may follow one that was let go: its link is keyed too.
+        const prevHash: string =
+          prev ??
+          (entry.prevHash === GENESIS_HASH || isKeyedDigest(entry.prevHash)
+            ? entry.prevHash
+            : keyed(`trimmed-predecessor\u0000${entry.prevHash}`));
+        const seenContentHash = entry.seenContentHash
+          ? keySeenDigest(enc, entry.seenContentHash)
+          : undefined;
+        // computeCostAuditHash reads its fields by name; the old entryHash is not one of them.
+        const entryHash = computeCostAuditHash(
+          { ...entry, prevHash, ...(seenContentHash ? { seenContentHash } : {}) },
+          keyed,
+        );
+        store.run(
+          "UPDATE cost_audit SET seen_content_hash = ?, prev_hash = ?, entry_hash = ? WHERE seq = ?",
+          seenContentHash ?? null,
+          prevHash,
+          entryHash,
+          entry.seq,
+        );
+        prev = entryHash;
+      }
+    });
+    store.vacuum();
   }
 
   private ensureTable(): boolean {
@@ -400,6 +579,10 @@ export class CostAuditLog {
   async load(): Promise<void> {
     if (this.store && this.store.isOpen) {
       this.ensureTable();
+      if (this.enc) {
+        await this.bringOverPlainFile(this.store);
+        this.keyLegacyChain(this.store, this.enc);
+      }
       const tail = this.store.one<{ seq: number; entry_hash: string }>(
         "SELECT seq, entry_hash FROM cost_audit ORDER BY seq DESC LIMIT 1",
       );
@@ -410,8 +593,8 @@ export class CostAuditLog {
       return;
     }
 
-    if (!this.file) return;
-    const raw = await readFile(this.file, "utf8").catch(() => null);
+    if (!this.plainFile) return;
+    const raw = await readFile(this.plainFile, "utf8").catch(() => null);
     if (!raw) return;
     const loaded: CostAuditEntry[] = [];
     for (const line of raw.split("\n")) {
@@ -452,7 +635,9 @@ export class CostAuditLog {
       ...(input.modelId ? { modelId: scrubAuditText(input.modelId, 120) } : {}),
       ...(input.locality ? { locality: input.locality } : {}),
       ...(input.sourceKind ? { sourceKind: scrubAuditText(input.sourceKind, 80) } : {}),
-      ...(input.seenContentHash ? { seenContentHash: input.seenContentHash.slice(0, 128) } : {}),
+      ...(input.seenContentHash
+        ? { seenContentHash: keySeenDigest(this.enc, input.seenContentHash.slice(0, 128)) }
+        : {}),
       ...(input.seenSummary ? { seenSummary: scrubAuditText(input.seenSummary, 400) } : {}),
       disclosedDataKinds: [
         ...new Set((input.disclosedDataKinds ?? []).map((k) => scrubAuditText(k, 80)).filter(Boolean)),
@@ -471,7 +656,7 @@ export class CostAuditLog {
       prevHash,
     };
 
-    const entryHash = computeCostAuditHash(unsigned);
+    const entryHash = computeCostAuditHash(unsigned, this.chainDigest());
     const entry: CostAuditEntry = { ...unsigned, entryHash };
     this.chainSeq = seq;
     this.chainHeadHash = entryHash;
@@ -480,31 +665,7 @@ export class CostAuditLog {
     if (store && store.isOpen) {
       this.ensureTable();
       store.together(() => {
-        store.run(
-          "INSERT INTO cost_audit (seq, at, task_id, kind, provider, model_id, locality, source_kind, seen_content_hash, seen_summary, disclosed_data_kinds, disclosed_targets, input_tokens, output_tokens, prompt_tokens, estimated_tokens, cost_usd, dry_run, snapshot_id, grant_id, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          entry.seq,
-          entry.at,
-          entry.taskId,
-          entry.kind,
-          entry.provider ?? null,
-          entry.modelId ?? null,
-          entry.locality ?? null,
-          entry.sourceKind ?? null,
-          entry.seenContentHash ?? null,
-          entry.seenSummary ?? null,
-          JSON.stringify(entry.disclosedDataKinds),
-          JSON.stringify(entry.disclosedTargets),
-          entry.inputTokens,
-          entry.outputTokens,
-          entry.promptTokens ?? null,
-          entry.estimatedTokens ? 1 : 0,
-          entry.costUsd,
-          entry.dryRun ? 1 : 0,
-          entry.snapshotId ?? null,
-          entry.grantId ?? null,
-          entry.prevHash,
-          entry.entryHash,
-        );
+        this.insertRow(store, entry);
         store.run(
           "DELETE FROM cost_audit WHERE seq NOT IN (SELECT seq FROM cost_audit ORDER BY seq DESC LIMIT ?)",
           this.limit,
@@ -515,8 +676,8 @@ export class CostAuditLog {
     this.entries.push(entry);
     if (this.entries.length > this.limit + SLACK) {
       this.entries = this.entries.slice(-this.limit);
-      if (this.file) {
-        const file = this.file;
+      if (this.plainFile) {
+        const file = this.plainFile;
         const body = this.entries.map((e) => JSON.stringify(e)).join("\n");
         this.writeChain = this.writeChain
           .then(async () => {
@@ -530,8 +691,8 @@ export class CostAuditLog {
       return entry;
     }
 
-    if (this.file) {
-      const file = this.file;
+    if (this.plainFile) {
+      const file = this.plainFile;
       this.writeChain = this.writeChain
         .then(async () => {
           await mkdir(dirname(file), { recursive: true });
@@ -548,13 +709,13 @@ export class CostAuditLog {
       this.ensureTable();
       return this.store
         .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
-        .map(rowToAuditEntry);
+        .map((row) => rowToAuditEntry(row, this.enc));
     }
     return [...this.entries];
   }
 
   verifyChain(): CostAuditChainVerification {
-    return verifyCostAuditChain(this.chronologicalEntries());
+    return verifyCostAuditChain(this.chronologicalEntries(), this.chainDigest());
   }
 
   query(filter: CostAuditQuery = {}): CostAuditEntry[] {
@@ -603,7 +764,7 @@ export class CostAuditLog {
           `SELECT * FROM cost_audit ${where} ORDER BY seq DESC LIMIT ?`,
           ...values,
         )
-        .map(rowToAuditEntry);
+        .map((row) => rowToAuditEntry(row, this.enc));
     }
 
     const matched: CostAuditEntry[] = [];
@@ -736,6 +897,7 @@ export function registerSafetySubsystem(
       costAudit = new CostAuditLog({
         file: join(ctx.dataDir, "cost-audit.jsonl"),
         store: ctx.store,
+        ...(ctx.encryptedStore ? { encryptedStore: ctx.encryptedStore } : {}),
       });
     }
     if (!quarantinedReader) {

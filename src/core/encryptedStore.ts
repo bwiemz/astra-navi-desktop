@@ -3429,9 +3429,10 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
  * Written once every row of a database is sealed and bound to its row. After that, a value
  * found unsealed was not written by this store and is refused rather than sealed.
  */
-// v3: the columns of sealedColumns.ts are sealed too. A database a v2 build marked still holds
-// them in plain text, so it is sealed once more instead of being refused.
-const SEALED_ROWS_MARKER = "sealed-rows:v3";
+// v3: the columns of sealedColumns.ts are sealed too. A database an older build marked still
+// holds them in plain text, so it is sealed once more instead of being refused.
+// v4: the cost audit's seen_summary and disclosed_targets joined them.
+const SEALED_ROWS_MARKER = "sealed-rows:v4";
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
 function acceptUnsealedRowsFromEnv(): boolean {

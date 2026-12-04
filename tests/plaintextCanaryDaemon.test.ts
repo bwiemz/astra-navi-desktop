@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import { CostAuditLog } from "../src/core/costAudit.ts";
 import { buildContextBucket } from "../src/core/episodic.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -128,6 +129,10 @@ const ORDER_VALUE = "CanaryOrderValueMoose";
 const ORDER_BASELINE = "CanaryOrderBaselineBison";
 const ORDER_COMMAND = "cat /tmp/CanaryOrderCommandVole";
 const GAME = "CanaryGameNameIbex";
+// A file she reads: its name goes into the cost audit's summary, its text into a digest.
+const SEEN_FILE = "CanarySeenFileStoat.txt";
+const SEEN_TEXT = "The CanarySeenContentNewt is in this file.";
+const AUDIT_TARGET = "CanaryAuditPeerGnu";
 const SECRETS = {
   openai: "sk-CanaryOpenAiKey8856",
   anthropic: "sk-ant-CanaryAnthropicKey9967",
@@ -274,6 +279,46 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await brain.whenIdle();
     expect(memory.search("CanaryForgetOtter7745", 5)).toHaveLength(0);
 
+    // Turn 3: she reads a file, which the cost audit records as seen; a disclosure names a peer.
+    const seenPath = join(root, "workspace", SEEN_FILE);
+    await mkdir(join(root, "workspace"), { recursive: true });
+    await writeFile(seenPath, SEEN_TEXT);
+    // Her quarantined reader summarises what a file says with a session of its own.
+    Object.assign(engine as unknown as Record<string, unknown>, {
+      nativeLocalSession: () =>
+        Promise.resolve({
+          prompt: () =>
+            Promise.resolve(
+              JSON.stringify({
+                summary: "It mentions the CanarySeenContentNewt.",
+                keyPoints: [],
+                containsSuspiciousInstructions: false,
+              }),
+            ),
+          setChatHistory: () => undefined,
+          getChatHistory: () => [],
+        }),
+    });
+    let readBack = "";
+    script.onPrompt = async ({ functions }) => {
+      readBack = String(await functions["read_file"]?.handler({ path: seenPath }));
+      return `Read it, ${REPLY}.`;
+    };
+    expect(brain.send(`Read ${SEEN_FILE} please.`)).toBe(true);
+    await brain.whenIdle();
+    expect(readBack).toContain("CanarySeenContentNewt");
+    const costAudit = daemon.getSafetyHandle()?.costAudit;
+    if (!costAudit) throw new Error("The daemon did not start its cost audit.");
+    costAudit.record({
+      taskId: "default",
+      kind: "tool_disclosure",
+      disclosedDataKinds: ["remote"],
+      disclosedTargets: [AUDIT_TARGET],
+    });
+    expect(costAudit.query({ kind: "content_seen" }).map((e) => e.seenSummary)).toContain(
+      `file:${SEEN_FILE}`,
+    );
+
     // The her.db records the review named: an episode's app, an action's tool and outcome,
     // a standing order, a game played.
     const episodeId = episodic.recordEpisode({
@@ -349,11 +394,15 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       ORDER_BASELINE,
       "CanaryOrderCommandVole",
       GAME,
+      "CanarySeenFileStoat",
+      "CanarySeenContentNewt",
+      AUDIT_TARGET,
       ...Object.values(SECRETS),
       // Unsalted digests of what she noted would let a guess be confirmed.
       hex("sha1", REMEMBERED),
       hex("sha256", REMEMBERED),
       hex("sha1", FORGOTTEN),
+      hex("sha256", SEEN_TEXT),
     ];
     const needles: Needle[] = [
       ...textNeedles(canaryText),
@@ -421,6 +470,17 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     ).toEqual([GAME]);
     expect(again.getActionLog()?.query({ tool: TOOL_CANARY })).toHaveLength(1);
     expect(again.getActionLog()?.verifyChain().ok).toBe(true);
+    const againAudit = again.getSafetyHandle()?.costAudit;
+    const seenAgain = againAudit?.query({ kind: "content_seen" }) ?? [];
+    expect(seenAgain.map((e) => e.seenSummary)).toContain(`file:${SEEN_FILE}`);
+    // The digest of what she saw is keyed: equal texts still match, a guess cannot be checked.
+    expect(seenAgain.find((e) => e.seenSummary === `file:${SEEN_FILE}`)?.seenContentHash).toMatch(
+      /^hm1:[0-9a-f]{64}$/,
+    );
+    expect(againAudit?.query({ kind: "tool_disclosure" })[0]?.disclosedTargets).toEqual([
+      AUDIT_TARGET,
+    ]);
+    expect(againAudit?.verifyChain().ok).toBe(true);
     const episode = again.getEpisodicGraph()?.getEpisode(episodeId);
     expect(episode?.activeApp).toBe(EPISODE_APP);
     expect(episode?.actionKey).toBe(EPISODE_ACTION_KEY);
@@ -441,7 +501,6 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     const root = await makeTempDir("astra-canary-daemon-legacy-");
     const dataDir = join(root, "data");
     const safeStorage = makeMockSafeStorage();
-    const { mkdir } = await import("node:fs/promises");
     await mkdir(dataDir, { recursive: true });
     const oldSaid = "LegacyConversationSaidCanary1191";
     const oldJournal = "LegacyJournalSaidCanary2292";
@@ -469,6 +528,16 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       join(dataDir, "config.json"),
       JSON.stringify({ providers: { openai: { apiKey: oldKey } } }),
     );
+    // The cost audit's plain copy, as an older version wrote it beside her.db.
+    const oldSeen = "LegacyCostAuditSeenCanary5595";
+    const oldAudit = new CostAuditLog({ file: join(dataDir, "cost-audit.jsonl") });
+    oldAudit.record({
+      taskId: "default",
+      kind: "content_seen",
+      seenSummary: `file:${oldSeen}.txt`,
+      seenContentHash: hex("sha256", oldSeen),
+    });
+    await oldAudit.flush();
 
     const boot = (): AstraDaemon =>
       new AstraDaemon({
@@ -508,10 +577,24 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await daemon.getBrain()?.whenIdle();
     expect(JSON.stringify(restored)).toContain(oldSaid);
 
-    for (const name of ["conversation.json", "journal.json", "traces.jsonl"]) {
+    // The old cost audit is in her.db now, and still chained.
+    const audit = daemon.getSafetyHandle()?.costAudit;
+    expect(audit?.query({ kind: "content_seen" }).map((e) => e.seenSummary)).toEqual([
+      `file:${oldSeen}.txt`,
+    ]);
+    expect(audit?.verifyChain().ok).toBe(true);
+
+    for (const name of ["conversation.json", "journal.json", "traces.jsonl", "cost-audit.jsonl"]) {
       expect(existsSync(join(dataDir, name)), `${name} is gone`).toBe(false);
     }
-    const needles = textNeedles([oldSaid, oldJournal, oldTrace, oldKey]);
+    const needles = textNeedles([
+      oldSaid,
+      oldJournal,
+      oldTrace,
+      oldKey,
+      oldSeen,
+      hex("sha256", oldSeen),
+    ]);
     expect(findCanaries(dataDir, needles)).toEqual([]);
     // The old turn and the new one.
     const waiting = daemon.getLearner()?.waiting;

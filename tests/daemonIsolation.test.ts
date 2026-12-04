@@ -323,7 +323,8 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     // Reply records are sealed like memory: the plaintext name must not appear.
     expect(overrideEntries).toContain("traces.enc");
     expect(overrideEntries).not.toContain("traces.jsonl");
-    expect(overrideEntries).toContain("cost-audit.jsonl");
+    // The cost audit is kept sealed in her.db, with no plain copy beside it.
+    expect(overrideEntries).not.toContain("cost-audit.jsonl");
     expect(overrideEntries).toContain("daemon.token");
     expect(overrideEntries).toContain("scratch");
   });
