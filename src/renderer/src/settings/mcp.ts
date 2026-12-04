@@ -123,7 +123,11 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
               .then((res) => {
                 serverNotes.set(
                   server.id,
-                  res.error ? `Error: ${res.error}` : server.enabled ? "Disabled." : "Connected.",
+                  res.error
+                    ? `Error: ${res.error}`
+                    : server.enabled
+                      ? "Disabled."
+                      : (res.note ?? "Connected."),
                 );
                 onView(res.view);
                 stamp(server.enabled ? "MCP server disabled" : "MCP server updated");

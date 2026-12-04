@@ -1509,6 +1509,9 @@ async function main(): Promise<void> {
   registerMcpIpc({
     config,
     mcpHub: () => daemon?.getMcpHub() ?? null,
+    // Offline, a remote server saved here waits, as the daemon's own servers do.
+    mcpServersToConnect: async (servers) =>
+      daemon ? daemon.mcpServersToConnect(servers) : [...servers],
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
   });

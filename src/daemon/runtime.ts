@@ -3561,6 +3561,18 @@ export class AstraDaemon {
     };
   }
 
+  /**
+   * Of these MCP servers, the ones to connect now. Offline, a remote (HTTP) one waits: it is
+   * not connected, and its reconnection is put in the outbox, as going offline does. Settings'
+   * MCP buttons go through this, so what they save offline is not connected at once.
+   */
+  async mcpServersToConnect(servers: readonly McpServerConfig[]): Promise<McpServerConfig[]> {
+    const coordinator = this.offlineCoordinator;
+    const now = servers.filter((s) => !coordinator?.shouldSkipRemoteMcp(s.transport));
+    if (now.length < servers.length) await this.deferRemoteMcpWhileOffline();
+    return now;
+  }
+
   /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
   private activeMcpServers(): McpServerConfig[] {
     return this.config.value.mcp.servers.filter(

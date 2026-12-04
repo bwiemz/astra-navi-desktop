@@ -89,6 +89,7 @@ const bridge: SettingsBridge = {
       ok: boolean;
       view: SettingsView;
       error?: string;
+      note?: string;
     }>,
   setMcpReadOnlyAuto: (id: string, on: boolean) =>
     ipcRenderer.invoke("mcp:set-read-only-auto", id, on) as Promise<SettingsView>,

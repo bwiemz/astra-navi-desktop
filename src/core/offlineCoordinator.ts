@@ -8,6 +8,11 @@ import { SealedDocument } from "./sealedFile.ts";
 
 export type NetworkInterfacesProvider = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
 
+/** Said when a remote MCP server saved, enabled or approved offline is left to connect later. */
+export const REMOTE_MCP_WAITS_OFFLINE =
+  "Offline mode is on, so this remote MCP server connects when you are back online " +
+  "(astra offline replay, or Replay Outbox in Settings).";
+
 /**
  * Zero-packet, zero-DNS synchronous check inspecting OS network interfaces.
  * Returns `true` iff at least one non-internal, non-link-local IPv4/IPv6 address exists.

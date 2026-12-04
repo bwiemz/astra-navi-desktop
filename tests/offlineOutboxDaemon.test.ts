@@ -1,6 +1,4 @@
 import { readdir, readFile, rm, mkdtemp } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +6,7 @@ import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { startHttpMcpServer, type HttpMcpServer } from "./helpers/httpMcpServer.ts";
 import { startRecordingCloud } from "./helpers/recordingCloud.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
 
@@ -33,61 +32,10 @@ async function tempDir(prefix: string): Promise<string> {
 }
 
 /** A remote (HTTP) MCP server on 127.0.0.1 with one tool; it can be made to fail. */
-async function startMcpServer(): Promise<{
-  url: string;
-  initializes: () => number;
-  setDown: (down: boolean) => void;
-}> {
-  let initializes = 0;
-  let down = false;
-  const srv: Server = createServer((req, res) => {
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk: string) => {
-      body += chunk;
-    });
-    req.on("end", () => {
-      if (down) {
-        res.writeHead(503);
-        res.end();
-        return;
-      }
-      const msg = JSON.parse(body || "{}") as { id?: number; method?: string };
-      if (msg.method === "initialize") initializes += 1;
-      const result =
-        msg.method === "initialize"
-          ? { protocolVersion: "2025-03-26", capabilities: { tools: {} } }
-          : msg.method === "tools/list"
-            ? {
-                tools: [
-                  {
-                    name: "ping_lights",
-                    description: "Check lights",
-                    annotations: { readOnlyHint: true },
-                  },
-                ],
-              }
-            : {};
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
-    });
-  });
-  await new Promise<void>((resolveListen) => srv.listen(0, "127.0.0.1", resolveListen));
-  cleanups.push(
-    () =>
-      new Promise<void>((resolveClose) => {
-        srv.closeAllConnections();
-        srv.close(() => resolveClose());
-      }),
-  );
-  const { port } = srv.address() as AddressInfo;
-  return {
-    url: `http://127.0.0.1:${port}/mcp`,
-    initializes: () => initializes,
-    setDown: (d) => {
-      down = d;
-    },
-  };
+async function startMcpServer(): Promise<HttpMcpServer> {
+  const { server, close } = await startHttpMcpServer();
+  cleanups.push(close);
+  return server;
 }
 
 async function until(check: () => boolean, what: string, ms = 10_000): Promise<void> {

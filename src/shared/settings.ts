@@ -628,11 +628,14 @@ export interface SettingsBridge {
   ): Promise<{ ok: true; view: SettingsView; warning?: string } | { ok: false; why: string }>;
   /** Removes an external MCP server and disconnects it. */
   removeMcpServer(id: string): Promise<SettingsView>;
-  /** Enables or disables an external MCP server without deleting its config. */
+  /**
+   * Enables or disables an external MCP server without deleting its config. `note` says when
+   * it was enabled but waits to connect (a remote server while offline).
+   */
   toggleMcpServer(
     id: string,
     enabled: boolean,
-  ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  ): Promise<{ ok: boolean; view: SettingsView; error?: string; note?: string }>;
   /** Toggles whether read-only tools on an MCP server may run without confirmation before outside text is read. */
   setMcpReadOnlyAuto(id: string, on: boolean): Promise<SettingsView>;
   setMcpAlwaysOffer(id: string, on: boolean): Promise<SettingsView>;
