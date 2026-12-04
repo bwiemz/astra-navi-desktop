@@ -564,6 +564,8 @@ export class Brain {
   private currentTicket: TurnTicket | null = null;
   /** Reading the saved conversation back in, once per launch; shared by whoever needs it first. */
   private savedConversationLoad: Promise<void> | null = null;
+  /** New conversations started; a saved conversation read before the latest one is dropped. */
+  private conversationsStarted = 0;
   /** Counts replies begun, so work done between replies can tell that one has started since. */
   private turnsBegun = 0;
   /** Set while the conversation is being made smaller; aborting it stops that work. */
@@ -943,8 +945,10 @@ export class Brain {
     this.deps.engine.clearSessionLocalOnly?.();
     this.instructionsDirty = false;
     // The conversation saved at the last launch is over too: a message sent before the empty
-    // one below is written must not read it back in, with its text and its lock.
-    this.savedConversationLoad ??= Promise.resolve();
+    // one below is written must not read it back in, with its text and its lock. A read
+    // already under way sees the count change and drops what it read.
+    this.conversationsStarted += 1;
+    this.savedConversationLoad = Promise.resolve();
     this.deps.engine.setHistory([]);
     // Unloading makes the next message start from a fresh system prompt with current memories.
     // Her test suite starts over hundreds of times and keeps the model in memory instead.
@@ -2962,8 +2966,10 @@ export class Brain {
    */
   private loadSavedConversationOnce(): Promise<void> {
     this.savedConversationLoad ??= (async () => {
+      const conversation = this.conversationsStarted;
       // What old tool calls returned is not needed word for word after a restart.
       const saved = trimOldResults(await this.loadHistory(), undefined, [NOTES_MARK, FORM_MARK]);
+      if (this.conversationsStarted !== conversation) return;
       this.deps.engine.setHistory(saved);
       // What an earlier session read is not known any more, so assume it read something.
       if (saved.length > 0) this.readOutsideText = true;

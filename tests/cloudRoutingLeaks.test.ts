@@ -1595,6 +1595,45 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     expect(JSON.stringify(daemon.getEngine()?.getHistory())).not.toContain("Who messaged me?");
   });
 
+  it("drops a take-back's read of the old conversation when a new one starts meanwhile", async () => {
+    const first = await sessionThatReadNotifications();
+    await first.daemon.stop();
+
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const brain = daemon.getBrain() as unknown as {
+      loadHistory: () => Promise<ChatHistoryItem[]>;
+      forgetLastTurn: () => Promise<{ removed: boolean }>;
+      newConversation: () => Promise<void>;
+    };
+    // "Take back" right after the launch reads the saved conversation; hold that read until a
+    // new conversation has started.
+    const read = brain.loadHistory.bind(brain);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reading!: () => void;
+    const begun = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    brain.loadHistory = async () => {
+      const items = await read();
+      reading();
+      await held;
+      return items;
+    };
+    const takingBack = brain.forgetLastTurn();
+    await begun;
+    await brain.newConversation();
+    release();
+
+    expect((await takingBack).removed).toBe(false);
+    expect(daemon.getEngine()?.getHistory()).toEqual([]);
+    await rpc("chat.send", { taskId: "default", text: "Plan a picnic.", cloudConsent: true });
+    expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
+  });
+
   it("keeps it on this machine after a restart when its only exchange is taken back", async () => {
     const first = await sessionThatReadNotifications();
     await first.daemon.stop();
