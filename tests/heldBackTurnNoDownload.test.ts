@@ -5,7 +5,11 @@ import { dirname, join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataRoutingPolicyViolationError } from "../src/core/dataRoutingPolicy.ts";
-import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import {
+  offMachineConsentKey,
+  type ChatSessionLike,
+  type ChatSessionPromptOptions,
+} from "../src/core/openaiBackend.ts";
 import { downloadModelResumable } from "../src/core/modelBundle.ts";
 import { resolveBrain, type BrainChoice } from "../src/core/models.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -196,7 +200,13 @@ describe("a turn kept on this machine never downloads a model", () => {
         taskId: "default",
         query: "Where did my sister Mara move?",
         useRecall: true,
+        // Consent for the bound model, so only the saved memory keeps the run here.
         cloudConsent: true,
+        cloudConsentTarget: offMachineConsentKey({
+          provider: "openai",
+          scope: "remote-internet",
+          host: "api.openai.com",
+        }),
       }),
     ).rejects.toThrow(/not yet downloaded|unavailable/i);
 

@@ -320,6 +320,8 @@ describe("Tier 5 Adversarial — GAP-6 HybridPipeline Query & ExclusionPolicy Sc
       taskId: "t5-gap6-rpc-benign",
       query: "Summarize clean TypeScript modules",
       cloudConsent: true,
+      // The model consent was given for, as routing.getSessionConsent names it.
+      cloudConsentTarget: "openai:remote-internet:api.openai.com",
     })) as { usedCloud: boolean; provider: string; answer: string };
     expect(benignRes.usedCloud).toBe(true);
     expect(benignRes.provider).toBe("openai");
