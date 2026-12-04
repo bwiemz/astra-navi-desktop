@@ -1082,4 +1082,137 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(clearedView.listeners.localApi.hasToken).toBe(false);
     expect(config.value.listeners.localApi.bearerToken).toBe("");
   });
+
+  it("wires offline reduced mode controls, connectivity check, outbox replay, sync summary, and multi-connector guard (F19c-3)", async () => {
+    const dir = await makeTempDir("astra-offline-ipc-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+    const configFilePath = join(dir, "config.json");
+    const { ConfigStore } = await import("../src/core/config.ts");
+    const { OfflineCoordinator } = await import("../src/core/offlineCoordinator.ts");
+    const { createSettingsController } = await import("../src/main/settingsIpc.ts");
+    const { SettingsPatchSchema } = await import("../src/main/settingsSchema.ts");
+
+    const config = new ConfigStore(configFilePath);
+    await config.load();
+
+    let probeShouldSucceed = true;
+    const offlineCoord = new OfflineCoordinator({
+      outboxFile: join(dir, "outbox.json"),
+      initialOnline: true,
+      autoDetect: true,
+      forcedOffline: false,
+      probeConnectivity: async () => probeShouldSucceed,
+      onReplayJob: async () => true,
+    });
+    await offlineCoord.load();
+    await offlineCoord.enqueueDeferredJob({ kind: "cloud_sync", payload: { sample: 1 } });
+
+    const ctrl = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(5),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      offlineState: () => offlineCoord.getState(),
+      onOfflineChanged: () => {
+        offlineCoord.setForcedOffline(config.value.offline.forced);
+        offlineCoord.setAutoDetect(config.value.offline.autoDetect);
+      },
+      checkConnectivity: () => offlineCoord.checkConnectivity({ forceProbe: true }),
+      replayOfflineOutbox: () => offlineCoord.replayOutbox(),
+      syncStatus: () => ({
+        initialized: false,
+        nodeId: null,
+        pairedPeers: 0,
+        recordCount: 0,
+        listenerEnabled: false,
+        listenerRunning: false,
+        listenerUrl: null,
+      }),
+      chooseBrain: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseLean: () => undefined,
+      chooseVoice: () => undefined,
+      createVoice: async () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    ctrl.registerSettingsIpc();
+    ctrl.openSettings();
+
+    const validEvent = { sender: mockWebContents };
+    const loadHandler = invokeHandlers.get("settings:load");
+    const saveHandler = invokeHandlers.get("settings:save");
+    const checkHandler = invokeHandlers.get("settings:check-connectivity");
+    const replayHandler = invokeHandlers.get("settings:replay-offline-outbox");
+    expect(loadHandler).toBeTypeOf("function");
+    expect(saveHandler).toBeTypeOf("function");
+    expect(checkHandler).toBeTypeOf("function");
+    expect(replayHandler).toBeTypeOf("function");
+    if (!loadHandler || !saveHandler || !checkHandler || !replayHandler) return;
+
+    const initial = (await loadHandler(validEvent)) as {
+      offline: { online: boolean; forced: boolean; autoDetect: boolean; queuedJobs: number };
+      sync: { initialized: boolean; pairedPeers: number; listenerEnabled: boolean };
+    };
+    expect(initial.offline.online).toBe(true);
+    expect(initial.offline.forced).toBe(false);
+    expect(initial.offline.autoDetect).toBe(true);
+    expect(initial.offline.queuedJobs).toBe(1);
+    expect(initial.sync.initialized).toBe(false);
+    expect(initial.sync.listenerEnabled).toBe(false);
+
+    // Force offline + disable autoDetect via settings:save
+    const forcedView = (await saveHandler(validEvent, {
+      offline: { forced: true, autoDetect: false },
+    })) as { offline: { online: boolean; forced: boolean; autoDetect: boolean; mode: string } };
+    expect(forcedView.offline.forced).toBe(true);
+    expect(forcedView.offline.autoDetect).toBe(false);
+    expect(forcedView.offline.online).toBe(false);
+    expect(forcedView.offline.mode).toBe("offline_reduced");
+
+    // Replay skips while forced offline
+    const skippedReplay = (await replayHandler(validEvent)) as {
+      replayed: number;
+      remaining: number;
+      skippedOffline: boolean;
+    };
+    expect(skippedReplay.skippedOffline).toBe(true);
+    expect(skippedReplay.remaining).toBe(1);
+
+    // Clear forced offline and check connectivity probe + replay outbox
+    await saveHandler(validEvent, { offline: { forced: false } });
+    probeShouldSucceed = false;
+    const offlineProbe = (await checkHandler(validEvent)) as { state: { online: boolean } };
+    expect(offlineProbe.state.online).toBe(false);
+
+    probeShouldSucceed = true;
+    const onlineProbe = (await checkHandler(validEvent)) as {
+      state: { online: boolean; queuedJobs: number };
+    };
+    expect(onlineProbe.state.online).toBe(true);
+    expect(onlineProbe.state.queuedJobs).toBe(0);
+
+    // M5.1 Cleanup #4: SettingsPatchSchema rejects enabling >1 connector in one patch
+    const multiConn = SettingsPatchSchema.safeParse({
+      connectors: {
+        email: { enabled: true, scopeConfirmed: true },
+        chat: { enabled: true, scopeConfirmed: true },
+      },
+    });
+    expect(multiConn.success).toBe(false);
+  });
 });

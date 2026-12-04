@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +25,7 @@ import {
   type DataRoutingRule,
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
+import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
@@ -45,7 +48,19 @@ import {
 } from "../core/localApiServer.ts";
 import { McpHub } from "../core/mcpClient.ts";
 import { MemoryStore } from "../core/memory.ts";
+import {
+  MemoryConnectorManager,
+  ScreenTimelineConnector,
+  requireSingleConnectorKind,
+  type ConnectorKind,
+  type ConnectorOptInState,
+} from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
+import {
+  MemoryDreamer,
+  type DreamingReport,
+  type DreamingWindowState,
+} from "../core/memoryDreamer.ts";
 import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
 import {
   describeFrom,
@@ -60,7 +75,12 @@ import { MissionControl } from "../core/missions.ts";
 import { ModelRouter } from "../core/modelRouter.ts";
 import { validateLocalMlxUrl } from "../core/mlxEngine.ts";
 import { NoticeWatch } from "../core/notices.ts";
-import { OfflineCoordinator } from "../core/offlineCoordinator.ts";
+import {
+  hasRoutableNetworkInterface,
+  OfflineCoordinator,
+  type DeferredOutboxJob,
+  type NetworkInterfacesProvider,
+} from "../core/offlineCoordinator.ts";
 import {
   classifyInferenceEndpoint,
   describeEffectiveInferenceLocality,
@@ -70,6 +90,11 @@ import {
 } from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
 import { buildActionPreview, type PolicyContext } from "../core/permissions.ts";
+import {
+  PeerStateSyncEngine,
+  syncWithLanPeer,
+  type EncryptedSyncEnvelope,
+} from "../core/peerSync.ts";
 import { PluginSandbox, type PluginSandboxResult } from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
@@ -138,7 +163,13 @@ import {
 } from "../core/secrets.ts";
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
+import {
+  runAgentMigration,
+  type MigrationImportReport,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
+import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
 import {
   formatRawPointerContext,
   SpatialContextBinder,
@@ -148,6 +179,10 @@ import { excerpt, StandingOrders } from "../core/standingOrders.ts";
 import { tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
+import {
+  loadOrCreateUserSyncIdentity,
+  MemorySyncBridge,
+} from "../core/sync/memorySyncBridge.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
@@ -299,6 +334,10 @@ export interface AstraDaemonOptions {
   skipBackgroundTimers?: boolean;
   companionOverlay?: PlatformCompanionOverlay;
   fetchImpl?: typeof fetch;
+  offlineProbe?: () => Promise<boolean>;
+  networkInterfaces?: NetworkInterfacesProvider;
+  syncNodeId?: string;
+  dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   engineOverrides?: {
     lean: boolean;
     gameOnCard?: () => Promise<string | null>;
@@ -375,6 +414,9 @@ export class AstraDaemon {
   private offlineCoordinator: OfflineCoordinator | null = null;
   private modelRouter: ModelRouter | null = null;
   private hybridPipeline: HybridPipeline | null = null;
+  private vaultRagIndex: VaultRagIndex | null = null;
+  private syncEngine: PeerStateSyncEngine | null = null;
+  private syncBridge: MemorySyncBridge | null = null;
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
@@ -417,6 +459,16 @@ export class AstraDaemon {
   private readonly pluginVerificationErrors = new Map<string, string>();
   private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
+  private screenTimeline: ScreenTimelineConnector | null = null;
+  private connectorManager: MemoryConnectorManager | null = null;
+  private skillLoader: SkillMdLoader | null = null;
+  private memoryDreamer: MemoryDreamer | null = null;
+  private dreamingTimer: NodeJS.Timeout | null = null;
+  private offlineTimer: NodeJS.Timeout | null = null;
+  private dreamingRunning = false;
+  private lastDreamingCheckedAt: string | null = null;
+  private lastDreamingWindow: DreamingWindowState | null = null;
+  private lastTurnEndedAtMs = 0;
   private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
@@ -481,6 +533,38 @@ export class AstraDaemon {
   }
   getArchive(): ConversationArchive | null {
     return this.archive;
+  }
+  getConnectorManager(): MemoryConnectorManager | null {
+    return this.connectorManager;
+  }
+  getScreenTimeline(): ScreenTimelineConnector | null {
+    return this.screenTimeline;
+  }
+  getMemoryDreamer(): MemoryDreamer | null {
+    return this.memoryDreamer;
+  }
+  getSkillLoader(): SkillMdLoader | null {
+    return this.skillLoader;
+  }
+  isDreamingEnabled(): boolean {
+    return this.config.value.tier10.nightlyHygiene === true;
+  }
+  getDreamingStatus(): {
+    enabled: boolean;
+    localOnly: true;
+    running: boolean;
+    lastCheckedAt: string | null;
+    lastReport: DreamingReport | null;
+    lastWindow: DreamingWindowState | null;
+  } {
+    return {
+      enabled: this.isDreamingEnabled(),
+      localOnly: true,
+      running: this.dreamingRunning,
+      lastCheckedAt: this.lastDreamingCheckedAt,
+      lastReport: this.memoryDreamer?.latestReport ?? null,
+      lastWindow: this.lastDreamingWindow,
+    };
   }
   getActionLog(): ActionLog | null {
     return this.actions;
@@ -565,6 +649,71 @@ export class AstraDaemon {
   }
   getHybridPipeline(): HybridPipeline | null {
     return this.hybridPipeline;
+  }
+  getSyncEngine(): PeerStateSyncEngine | null {
+    return this.syncEngine;
+  }
+  getSyncBridge(): MemorySyncBridge | null {
+    return this.syncBridge;
+  }
+  ensureSyncSubsystem(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge } {
+    if (!this.store || !this.memoryStore) {
+      throw new Error("Sync subsystem cannot initialize before core stores.");
+    }
+    if (!this.syncEngine || !this.syncBridge) {
+      const nodeId =
+        this.options.syncNodeId?.trim() ||
+        `desktop-${createHash("sha1").update(this.getWorkspaceDir()).digest("hex").slice(0, 8)}`;
+      const enc = this.encryptedStore ?? this.store.getEncryptedStore() ?? undefined;
+      const identity = loadOrCreateUserSyncIdentity(nodeId, this.dataPath, enc);
+      const trustedPeers: Record<string, string> = {};
+      for (const peer of this.config.value.wave2.lanPeers) {
+        trustedPeers[peer.id] = peer.publicKeyPem;
+      }
+      this.syncEngine = new PeerStateSyncEngine({
+        nodeId,
+        sharedSecret: Buffer.from(identity.rootKeyHex, "hex"),
+        privateKeyPem: identity.ed25519PrivateKeyPem,
+        publicKeyPem: identity.ed25519PublicKeyPem,
+        trustedPeers,
+      });
+      this.syncBridge = new MemorySyncBridge({
+        dataDir: this.dataPath,
+        store: this.store,
+        memoryStore: this.memoryStore,
+        episodicGraph: this.episodicGraph ?? undefined,
+        syncEngine: this.syncEngine,
+        exclusionPolicy: this.memoryStore.getExclusionPolicy() ?? undefined,
+        encryptedStore: enc,
+      });
+    } else {
+      for (const peer of this.config.value.wave2.lanPeers) {
+        this.syncEngine.trustPeer(peer.id, peer.publicKeyPem);
+      }
+    }
+    return { engine: this.syncEngine, bridge: this.syncBridge };
+  }
+  getSyncStatus(): {
+    initialized: boolean;
+    nodeId: string | null;
+    pairedPeers: number;
+    recordCount: number;
+    listenerEnabled: boolean;
+    listenerRunning: boolean;
+    listenerUrl: string | null;
+    identity: ReturnType<MemorySyncBridge["getIdentity"]> | null;
+  } {
+    const ls = this.getListenersStatus().sync;
+    return {
+      initialized: Boolean(this.syncEngine && this.syncBridge),
+      nodeId: this.syncEngine?.nodeId ?? null,
+      pairedPeers: this.config.value.wave2.lanPeers.length,
+      recordCount: this.syncEngine?.allRecords(false).length ?? 0,
+      listenerEnabled: ls?.enabled ?? this.config.value.listeners.sync.enabled,
+      listenerRunning: ls?.running ?? false,
+      listenerUrl: ls?.baseUrl ?? null,
+      identity: this.syncBridge?.getIdentity() ?? null,
+    };
   }
   getTraceFile(): TraceFile {
     return this.traceFile;
@@ -1020,6 +1169,15 @@ export class AstraDaemon {
         lanOptIn: lc.wyoming.lanOptIn,
         error: null,
       },
+      sync: {
+        enabled: lc.sync.enabled,
+        running: false,
+        host: lc.sync.host,
+        port: lc.sync.port,
+        baseUrl: null,
+        lanOptIn: lc.sync.lanOptIn,
+        error: null,
+      },
     };
   }
   resetStoreHandle(): void {
@@ -1230,6 +1388,7 @@ export class AstraDaemon {
   syncRoutingAndOfflineFromConfig(): void {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
+    this.offlineCoordinator?.setAutoDetect(cfg.offline.autoDetect);
     if (this.dataRoutingPolicy) {
       this.dataRoutingPolicy.setRules(cfg.routing.rules, true);
     }
@@ -1254,7 +1413,515 @@ export class AstraDaemon {
       this.clearOffMachineSessionConsent();
     }
     this.lastEffectiveConsentTarget = nextKey;
+    this.syncVaultRagFromConfig();
+    this.hybridPipeline?.setCloudAdapter(this.resolvePreferredCloudAdapter());
+    this.syncDreamingTimer();
+    this.syncOfflineTimer();
     this.uiBridge.onRouteChanged?.();
+  }
+
+  private resolvePreferredCloudAdapter() {
+    if (!this.modelRouter) return undefined;
+    const cfg = this.config.value;
+    const bound = cfg.routing.bindings["reasoning"]?.provider ?? cfg.routing.bindings["default"]?.provider;
+    if (
+      (bound === "anthropic" || bound === "openai" || bound === "gemini") &&
+      cfg.providers[bound].enabled
+    ) {
+      const adapter = this.modelRouter.getProvider(bound);
+      if (adapter) return adapter;
+    }
+    for (const kind of ["anthropic", "openai", "gemini"] as const) {
+      if (!cfg.providers[kind].enabled) continue;
+      const adapter = this.modelRouter.getProvider(kind);
+      if (adapter) return adapter;
+    }
+    return undefined;
+  }
+
+  private syncVaultRagFromConfig(): VaultRagIndex | undefined {
+    const roots = this.config.value.wave2.vaultRoots;
+    if (!roots.length || !this.environment) {
+      this.vaultRagIndex = null;
+      this.hybridPipeline?.setVaultRag(undefined, []);
+      this.recall?.setVaultRag(null);
+      return undefined;
+    }
+    this.vaultRagIndex = new VaultRagIndex({
+      approvedRoots: roots,
+      policyContext: {
+        workspace: this.environment.workspace,
+        home: this.environment.home,
+        privateDirs: [this.dataPath],
+      },
+      embedder: this.recall?.embedder ?? null,
+      exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? undefined,
+    });
+    this.hybridPipeline?.setVaultRag(this.vaultRagIndex, roots);
+    this.recall?.setVaultRag(this.vaultRagIndex);
+    return this.vaultRagIndex;
+  }
+
+  private async syncWithPairedPeers(): Promise<{
+    syncedPeers: number;
+    appliedFromPeers: number;
+    errors: string[];
+  }> {
+    const peers = this.config.value.wave2.lanPeers;
+    if (peers.length === 0) {
+      return { syncedPeers: 0, appliedFromPeers: 0, errors: [] };
+    }
+    const { engine, bridge } = this.ensureSyncSubsystem();
+    await bridge.pushLocalChanges();
+    let syncedPeers = 0;
+    let appliedFromPeers = 0;
+    const errors: string[] = [];
+    for (const peer of peers) {
+      try {
+        const parsed = new URL(peer.endpoint);
+        const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+        engine.trustPeer(peer.id, peer.publicKeyPem);
+        const res = await syncWithLanPeer({
+          engine,
+          host: parsed.hostname,
+          port,
+          timeoutMs: 4000,
+        });
+        if (res.ok) {
+          syncedPeers += 1;
+          appliedFromPeers += res.appliedFromPeer;
+        } else {
+          errors.push(`${peer.id}: ${res.reason ?? "refused"}`);
+        }
+      } catch (err) {
+        errors.push(`${peer.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    await bridge.applyRemoteChanges();
+    return { syncedPeers, appliedFromPeers, errors };
+  }
+
+  private hasOffMachineFeaturesEnabled(): boolean {
+    const cfg = this.config.value;
+    if (cfg.providers.openai.enabled || cfg.providers.anthropic.enabled || cfg.providers.gemini.enabled) {
+      return true;
+    }
+    if (cfg.inference.provider === "openai-compatible" && cfg.inference.baseUrl.trim()) {
+      const checked = classifyInferenceEndpoint(cfg.inference.baseUrl);
+      if (checked.ok && checked.leavesMachine) return true;
+    }
+    if (cfg.mcp.servers.some((s) => s.enabled !== false && s.transport !== "stdio")) {
+      return true;
+    }
+    if (cfg.search.searxngUrl || cfg.search.braveApiKey) {
+      return true;
+    }
+    return false;
+  }
+
+  private async probeConnectivityNow(): Promise<boolean> {
+    if (!hasRoutableNetworkInterface(this.options.networkInterfaces)) {
+      return false;
+    }
+    if (this.options.offlineProbe) {
+      return this.options.offlineProbe();
+    }
+    if (!this.hasOffMachineFeaturesEnabled()) {
+      return true;
+    }
+    const cfg = this.config.value;
+    const targets: string[] = [];
+    if (cfg.providers.openai.enabled && cfg.providers.openai.baseUrl) targets.push(cfg.providers.openai.baseUrl);
+    if (cfg.providers.anthropic.enabled && cfg.providers.anthropic.baseUrl) targets.push(cfg.providers.anthropic.baseUrl);
+    if (cfg.providers.gemini.enabled && cfg.providers.gemini.baseUrl) targets.push(cfg.providers.gemini.baseUrl);
+    if (cfg.inference.provider === "openai-compatible" && cfg.inference.baseUrl) targets.push(cfg.inference.baseUrl);
+    if (cfg.search.searxngUrl) targets.push(cfg.search.searxngUrl);
+    const probeUrl = targets[0];
+    if (!probeUrl) return true;
+    const fetchFn = this.options.fetchImpl ?? fetch;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 2500);
+    timer.unref();
+    try {
+      await fetchFn(probeUrl, { method: "HEAD", signal: ac.signal });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async handleOfflineReplayJob(job: DeferredOutboxJob): Promise<boolean | "skip"> {
+    if (job.kind === "remote_mcp") {
+      const activeMcpServers = this.config.value.mcp.servers.filter(
+        (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+      );
+      if (this.mcpHub && activeMcpServers.length > 0) {
+        await this.mcpHub.syncServers(activeMcpServers);
+        return true;
+      }
+      return "skip";
+    }
+    if (job.kind === "cloud_sync") {
+      if (this.config.value.wave2.lanPeers.length === 0) {
+        return "skip";
+      }
+      const res = await this.syncWithPairedPeers();
+      return res.syncedPeers > 0;
+    }
+    return "skip";
+  }
+
+  private syncOfflineTimer(): void {
+    if (this.offlineTimer) {
+      clearInterval(this.offlineTimer);
+      this.offlineTimer = null;
+    }
+    if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
+    if (!this.config.value.offline.autoDetect) return;
+    this.offlineTimer = setInterval(() => {
+      void this.offlineCoordinator?.checkConnectivity().catch(() => undefined);
+    }, 60_000);
+    this.offlineTimer.unref();
+  }
+
+  private syncDreamingTimer(): void {
+    if (this.dreamingTimer) {
+      clearInterval(this.dreamingTimer);
+      this.dreamingTimer = null;
+    }
+    if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
+    if (!this.isDreamingEnabled()) return;
+    this.dreamingTimer = setInterval(() => {
+      void this.runDreamingNow().catch(() => undefined);
+    }, 10 * 60_000);
+    this.dreamingTimer.unref();
+  }
+
+  async setDreamingEnabled(enabled: boolean): Promise<ReturnType<AstraDaemon["getDreamingStatus"]>> {
+    await this.config.update({
+      tier10: {
+        ...this.config.value.tier10,
+        nightlyHygiene: enabled,
+      },
+    });
+    this.syncDreamingTimer();
+    return this.getDreamingStatus();
+  }
+
+  async listSkills(): Promise<SkillIndexEntry[]> {
+    if (!this.skillLoader) return [];
+    return this.skillLoader.discoverIndex();
+  }
+
+  async previewMigration(opts: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<MigrationImportReport> {
+    return runAgentMigration({
+      from: opts.from,
+      ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      targetDir: this.dataPath,
+      dryRun: true,
+    });
+  }
+
+  async applyMigration(opts: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    MigrationImportReport & {
+      appliedSoul: boolean;
+      appliedMemories: number;
+      appliedMcpServers: number;
+    }
+  > {
+    const report = await runAgentMigration({
+      from: opts.from,
+      ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      targetDir: this.dataPath,
+      dryRun: false,
+    });
+    await this.skillLoader?.discoverIndex();
+
+    let appliedSoul = false;
+    if (opts.applySoul && report.soul) {
+      await this.config.update({
+        character: {
+          ...this.config.value.character,
+          displayName: report.soul.displayName,
+          ...(report.soul.userAddress !== undefined
+            ? { userAddress: report.soul.userAddress }
+            : {}),
+          greetingStyle: report.soul.greetingStyle,
+          traits: [...report.soul.traits],
+          speakInThirdPerson: report.soul.speakInThirdPerson,
+          bio: report.soul.bio,
+          source: "custom",
+          sourceName: report.soul.sourceName,
+          untrusted: true,
+          wakeAliasMigrated: true,
+        },
+      });
+      this.brain?.markInstructionsDirty();
+      appliedSoul = true;
+    }
+
+    let appliedMemories = 0;
+    if (opts.applyMemories && report.importedMemories.length > 0 && this.memoryStore) {
+      for (const item of report.importedMemories) {
+        await this.memoryStore.save({
+          kind: item.kind,
+          text: item.text,
+          tags: [...item.tags],
+          source: "imported",
+          provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
+          reason: `Imported via user-initiated ${opts.from} migration (untrusted local-only).`,
+        });
+        appliedMemories += 1;
+      }
+      this.brain?.markInstructionsDirty();
+    }
+
+    let appliedMcpServers = 0;
+    if (opts.applyMcpServers && report.importedMcpServers.length > 0) {
+      const existing = new Set(this.config.value.mcp.servers.map((s) => s.id));
+      const additions = report.importedMcpServers
+        .filter((s) => !existing.has(s.id))
+        .map((s) => ({
+          ...s,
+          enabled: false,
+          readOnlyAutoAllow: false,
+        }));
+      if (additions.length > 0) {
+        await this.config.update({
+          mcp: {
+            ...this.config.value.mcp,
+            servers: [...this.config.value.mcp.servers, ...additions].slice(0, 16),
+          },
+        });
+        appliedMcpServers = additions.length;
+      }
+    }
+
+    return {
+      ...report,
+      appliedSoul,
+      appliedMemories,
+      appliedMcpServers,
+    };
+  }
+
+  async runDreamingNow(overrideWindow?: Partial<DreamingWindowState>): Promise<DreamingReport> {
+    if (!this.memoryDreamer) {
+      return {
+        ran: false,
+        localOnly: true,
+        reason: "MemoryDreamer is not initialized.",
+        episodeId: null,
+        mergedGroups: [],
+        supersededIds: [],
+        invalidatedIds: [],
+        skippedOutsideTaintedIds: [],
+        quarantinedIds: [],
+        conflictsForOwner: [],
+        edgesConsolidated: 0,
+        vacuumed: false,
+      };
+    }
+    if (this.dreamingRunning) {
+      return {
+        ran: false,
+        localOnly: true,
+        reason: "Deferred: an idle dreaming pass is already running.",
+        episodeId: null,
+        mergedGroups: [],
+        supersededIds: [],
+        invalidatedIds: [],
+        skippedOutsideTaintedIds: [],
+        quarantinedIds: [],
+        conflictsForOwner: [],
+        edgesConsolidated: 0,
+        vacuumed: false,
+      };
+    }
+    this.dreamingRunning = true;
+    try {
+      const enabled = this.isDreamingEnabled();
+      this.lastDreamingCheckedAt = new Date().toISOString();
+      if (!enabled) {
+        const disabledWindow: DreamingWindowState = {
+          enabled: false,
+          localOnly: true,
+          inferenceLocalityLeavesMachine: false,
+          userAway: false,
+          gameActive: (this.gameWatch?.current()?.game ?? null) !== null,
+        };
+        this.lastDreamingWindow = disabledWindow;
+        return await this.memoryDreamer.dream(disabledWindow);
+      }
+      const probed = await probeDreamingWindow({
+        enabled,
+        yieldToGames: this.config.value.yieldToGames,
+        gameActive: (this.gameWatch?.current()?.game ?? null) !== null,
+        conversationActive: this.brain?.isTurnActive() ?? false,
+        lastTurnEndedAtMs: this.lastTurnEndedAtMs,
+        platformAdapter: this.platformAdapter,
+        engineFreeVramBytesFn: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
+      });
+      const customProbe = this.options.dreamingProbe ? await this.options.dreamingProbe() : {};
+      const authoritativeProbe = {
+        ...probed,
+        ...customProbe,
+      };
+      const windowState: DreamingWindowState = {
+        ...authoritativeProbe,
+        ...(overrideWindow ?? {}),
+        enabled,
+        localOnly: customProbe.localOnly ?? true,
+        inferenceLocalityLeavesMachine:
+          customProbe.inferenceLocalityLeavesMachine ?? false,
+        gameActive: authoritativeProbe.gameActive,
+        vramYielded: authoritativeProbe.vramYielded,
+        vramFreeBytes: authoritativeProbe.vramFreeBytes,
+        vramTotalBytes: authoritativeProbe.vramTotalBytes,
+        minFreeVramRatio: authoritativeProbe.minFreeVramRatio,
+        gpuBusyPercent: authoritativeProbe.gpuBusyPercent,
+        maxGpuBusyPercent: authoritativeProbe.maxGpuBusyPercent,
+        gpuTempC: authoritativeProbe.gpuTempC,
+        cpuThrottled: authoritativeProbe.cpuThrottled,
+        onAcPower: authoritativeProbe.onAcPower,
+        conversationActive: authoritativeProbe.conversationActive,
+      };
+      this.lastDreamingWindow = windowState;
+      return await this.memoryDreamer.dream(windowState);
+    } finally {
+      this.dreamingRunning = false;
+    }
+  }
+
+  private connectorStatesFromConfig(
+    cfg: Config,
+  ): Partial<Record<ConnectorKind, Partial<ConnectorOptInState>>> {
+    const c = cfg.connectors;
+    return {
+      files: {
+        enabled: c.files.enabled && c.files.scopeConfirmed,
+        scopeConfirmed: c.files.scopeConfirmed,
+        scopeConfirmedAt: c.files.scopeConfirmedAt,
+        sources: [...c.files.sources],
+        approvedRoots: [...c.files.approvedRoots],
+      },
+      email: {
+        enabled: c.email.enabled && c.email.scopeConfirmed,
+        scopeConfirmed: c.email.scopeConfirmed,
+        scopeConfirmedAt: c.email.scopeConfirmedAt,
+        sources: [...c.email.sources],
+      },
+      chat: {
+        enabled: c.chat.enabled && c.chat.scopeConfirmed,
+        scopeConfirmed: c.chat.scopeConfirmed,
+        scopeConfirmedAt: c.chat.scopeConfirmedAt,
+        sources: [...c.chat.sources],
+      },
+      browser: {
+        enabled: c.browser.enabled && c.browser.scopeConfirmed,
+        scopeConfirmed: c.browser.scopeConfirmed,
+        scopeConfirmedAt: c.browser.scopeConfirmedAt,
+        sources: [...c.browser.sources],
+      },
+      calendar: {
+        enabled: c.calendar.enabled && c.calendar.scopeConfirmed,
+        scopeConfirmed: c.calendar.scopeConfirmed,
+        scopeConfirmedAt: c.calendar.scopeConfirmedAt,
+        sources: [...c.calendar.sources],
+      },
+      transcript: {
+        enabled: c.transcript.enabled && c.transcript.scopeConfirmed,
+        scopeConfirmed: c.transcript.scopeConfirmed,
+        scopeConfirmedAt: c.transcript.scopeConfirmedAt,
+        sources: [...c.transcript.sources],
+      },
+      screen_timeline: {
+        enabled: c.screenTimeline.enabled && c.screenTimeline.scopeConfirmed,
+        scopeConfirmed: c.screenTimeline.scopeConfirmed,
+        scopeConfirmedAt: c.screenTimeline.scopeConfirmedAt,
+        sources: [...c.screenTimeline.sources],
+      },
+    };
+  }
+
+  private async persistConnectorStatesToConfig(
+    states: Record<ConnectorKind, ConnectorOptInState>,
+  ): Promise<void> {
+    await this.config.update({
+      connectors: {
+        files: {
+          enabled: states.files.enabled && states.files.scopeConfirmed,
+          scopeConfirmed: states.files.scopeConfirmed,
+          scopeConfirmedAt: states.files.scopeConfirmedAt,
+          sources: [...states.files.sources],
+          approvedRoots: [...(states.files.approvedRoots ?? [])],
+        },
+        email: {
+          enabled: states.email.enabled && states.email.scopeConfirmed,
+          scopeConfirmed: states.email.scopeConfirmed,
+          scopeConfirmedAt: states.email.scopeConfirmedAt,
+          sources: [...states.email.sources],
+        },
+        chat: {
+          enabled: states.chat.enabled && states.chat.scopeConfirmed,
+          scopeConfirmed: states.chat.scopeConfirmed,
+          scopeConfirmedAt: states.chat.scopeConfirmedAt,
+          sources: [...states.chat.sources],
+        },
+        browser: {
+          enabled: states.browser.enabled && states.browser.scopeConfirmed,
+          scopeConfirmed: states.browser.scopeConfirmed,
+          scopeConfirmedAt: states.browser.scopeConfirmedAt,
+          sources: [...states.browser.sources],
+        },
+        calendar: {
+          enabled: states.calendar.enabled && states.calendar.scopeConfirmed,
+          scopeConfirmed: states.calendar.scopeConfirmed,
+          scopeConfirmedAt: states.calendar.scopeConfirmedAt,
+          sources: [...states.calendar.sources],
+        },
+        transcript: {
+          enabled: states.transcript.enabled && states.transcript.scopeConfirmed,
+          scopeConfirmed: states.transcript.scopeConfirmed,
+          scopeConfirmedAt: states.transcript.scopeConfirmedAt,
+          sources: [...states.transcript.sources],
+        },
+        screenTimeline: {
+          enabled: states.screen_timeline.enabled && states.screen_timeline.scopeConfirmed,
+          scopeConfirmed: states.screen_timeline.scopeConfirmed,
+          scopeConfirmedAt: states.screen_timeline.scopeConfirmedAt,
+          sources: [...states.screen_timeline.sources],
+        },
+      },
+    });
+  }
+
+  async syncConnectorsFromConfig(): Promise<void> {
+    if (!this.connectorManager) return;
+    this.connectorManager.syncStates(this.connectorStatesFromConfig(this.config.value));
+    if (this.screenTimeline) {
+      if (this.connectorManager.isConnectorEnabled("screen_timeline")) {
+        this.screenTimeline.setOptInEnabled(true);
+        await this.screenTimeline.start();
+      } else {
+        await this.screenTimeline.stop();
+        this.screenTimeline.setOptInEnabled(false);
+      }
+    }
   }
 
   async start(): Promise<void> {
@@ -1307,6 +1974,11 @@ export class AstraDaemon {
       throw error;
     }
     this.memoryStore = memory;
+    this.memoryDreamer = new MemoryDreamer({
+      memory,
+      db: store,
+      episodic: this.episodicGraph,
+    });
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
@@ -1337,6 +2009,12 @@ export class AstraDaemon {
     this.offlineCoordinator = new OfflineCoordinator({
       outboxFile: join(this.dataPath, "offline-outbox.json"),
       forcedOffline: this.config.value.offline.forced,
+      autoDetect: this.config.value.offline.autoDetect,
+      initialOnline: this.config.value.offline.autoDetect
+        ? hasRoutableNetworkInterface(this.options.networkInterfaces)
+        : true,
+      probeConnectivity: () => this.probeConnectivityNow(),
+      onReplayJob: (job) => this.handleOfflineReplayJob(job),
       onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
     });
     await this.offlineCoordinator.load();
@@ -1410,6 +2088,12 @@ export class AstraDaemon {
     this.routines = new RoutineWatch(routinesFile(this.dataPath));
     await this.routines.load();
     this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
+    this.memoryDreamer = new MemoryDreamer({
+      memory,
+      db: store,
+      episodic: this.episodicGraph,
+      recall: this.recall,
+    });
     this.learner = new Learner({
       memory,
       recall: this.recall,
@@ -1668,12 +2352,47 @@ export class AstraDaemon {
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
 
+    const screenTimelineEnabled = Boolean(
+      this.config.value.connectors.screenTimeline.enabled &&
+        this.config.value.connectors.screenTimeline.scopeConfirmed,
+    );
+    this.screenTimeline = new ScreenTimelineConnector({
+      dataDir: this.dataPath,
+      memoryStore: memory,
+      store,
+      encryptedStore: encryptedStore ?? undefined,
+      exclusionPolicy,
+      enabled: screenTimelineEnabled,
+    });
+    if (screenTimelineEnabled) {
+      await this.screenTimeline.start();
+    }
+    this.connectorManager = new MemoryConnectorManager({
+      dataDir: this.dataPath,
+      memoryStore: memory,
+      store,
+      encryptedStore: encryptedStore ?? undefined,
+      exclusionPolicy,
+      workspaceDir: this.getWorkspaceDir(),
+      enforceOptIn: true,
+      initialStates: this.connectorStatesFromConfig(this.config.value),
+      screenTimeline: this.screenTimeline,
+      onStateChanged: (states) => this.persistConnectorStatesToConfig(states),
+    });
+
     await this.syncPluginsFromConfig();
+
+    this.skillLoader = new SkillMdLoader({
+      workspaceDir: this.getWorkspaceDir(),
+      dataDir: this.dataPath,
+    });
 
     this.brain = new Brain({
       config: this.config,
       memory,
       recall: this.recall,
+      ...(this.connectorManager ? { connectors: this.connectorManager } : {}),
+      ...(this.skillLoader ? { skillLoader: this.skillLoader } : {}),
       learner: this.learner,
       archive: this.archive,
       actions: this.actions,
@@ -1756,17 +2475,36 @@ export class AstraDaemon {
       },
     });
 
+    const initialVaultRag = this.syncVaultRagFromConfig();
+    const shouldAutoInitSync =
+      this.config.value.listeners.sync.enabled ||
+      this.config.value.wave2.lanPeers.length > 0 ||
+      existsSync(join(this.dataPath, "sync-identity.enc")) ||
+      existsSync(join(this.dataPath, "sync-identity.json"));
+    if (shouldAutoInitSync) {
+      this.ensureSyncSubsystem();
+    }
+
     const localAdapter = this.modelRouter.getProvider("local-llama");
     if (localAdapter) {
       this.hybridPipeline = new HybridPipeline({
         localAdapter,
-        cloudAdapter:
-          this.modelRouter.getProvider("anthropic") ??
-          this.modelRouter.getProvider("openai") ??
-          this.modelRouter.getProvider("gemini"),
+        cloudAdapter: this.resolvePreferredCloudAdapter(),
+        getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
         dataRoutingPolicy: this.dataRoutingPolicy,
         offlineCoordinator: this.offlineCoordinator,
+        ...(initialVaultRag
+          ? {
+              vaultRag: initialVaultRag,
+              vaultRoots: this.config.value.wave2.vaultRoots,
+            }
+          : {}),
         recall: this.recall,
+        readLocalScreen: async () => {
+          if (!this.config.value.sight.withoutAsking || !this.sight) return null;
+          const text = await this.sight.readFrontWindow();
+          return text ? { text } : null;
+        },
         home: this.environment.home,
         userName: this.environment.userName,
       });
@@ -1794,23 +2532,12 @@ export class AstraDaemon {
 
     // Auto-wire M2–M6 subsystems unless explicitly registered by a caller/test beforehand.
     if (!this.subsystems.has("memory")) {
-      const vaultRag =
-        this.config.value.wave2.vaultRoots.length > 0
-          ? new VaultRagIndex({
-              approvedRoots: this.config.value.wave2.vaultRoots,
-              policyContext: {
-                workspace: this.environment.workspace,
-                home: this.environment.home,
-                privateDirs: [this.dataPath],
-              },
-              embedder: this.recall?.embedder ?? null,
-              exclusionPolicy,
-            })
-          : undefined;
       registerMemorySubsystem(this, {
         exclusionPolicy,
         encryptedStore: this.encryptedStore ?? undefined,
-        ...(vaultRag ? { vaultRag } : {}),
+        ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
+        ...(initialVaultRag ? { vaultRag: initialVaultRag } : {}),
+        syncBridge: () => this.ensureSyncSubsystem().bridge,
       });
     }
     if (!this.subsystems.has("safety")) {
@@ -1904,6 +2631,8 @@ export class AstraDaemon {
     addTimer(() => void this.recall?.warm().catch(() => undefined), 3000);
     addTimer(() => void this.morningBriefing().catch(() => undefined), 8000);
     addTimer(() => void this.board?.load().catch(() => undefined), 5000);
+    this.syncDreamingTimer();
+    this.syncOfflineTimer();
   }
 
   private startShipServices(workspace: string): void {
@@ -2543,6 +3272,7 @@ export class AstraDaemon {
           });
           await brain.whenIdle();
         } finally {
+          this.lastTurnEndedAtMs = Date.now();
           this.brainEventListeners.delete(listener);
         }
         if (turnError !== null) {
@@ -2764,6 +3494,19 @@ export class AstraDaemon {
         });
         return state;
       },
+      "offline.check": async () => {
+        if (!this.offlineCoordinator) return null;
+        return this.offlineCoordinator.checkConnectivity({ forceProbe: true });
+      },
+      "offline.setAutoDetect": async (params) => {
+        const autoDetect = params["autoDetect"] === true;
+        const state = this.offlineCoordinator?.setAutoDetect(autoDetect) ?? null;
+        await this.config.update({
+          offline: { ...this.config.value.offline, autoDetect },
+        });
+        this.syncOfflineTimer();
+        return state;
+      },
       "offline.replayOutbox": async () => {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
@@ -2835,6 +3578,239 @@ export class AstraDaemon {
         }
         return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
       },
+      "connectors.list": () => {
+        return this.connectorManager?.listConnectors() ?? [];
+      },
+      "connectors.scope": (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.getScopePrompt(kind);
+      },
+      "connectors.enable": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        const sources = Array.isArray(params["sources"])
+          ? params["sources"].filter((s): s is string => typeof s === "string")
+          : undefined;
+        const approvedRoots = Array.isArray(params["approvedRoots"])
+          ? params["approvedRoots"].filter((s): s is string => typeof s === "string")
+          : undefined;
+        return this.connectorManager.enableConnector(kind, {
+          scopePromptConfirmed: params["scopePromptConfirmed"],
+          sources,
+          approvedRoots,
+        });
+      },
+      "connectors.disable": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.disableConnector(kind);
+      },
+      "connectors.ingest": async (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const kind = requireSingleConnectorKind(params["kind"]);
+        return this.connectorManager.ingestConnector(kind);
+      },
+      "connectors.search": (params) => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        const query = typeof params["query"] === "string" ? params["query"] : "";
+        const limit = typeof params["limit"] === "number" ? params["limit"] : 10;
+        return {
+          results: this.connectorManager.search(query, limit),
+        };
+      },
+      "connectors.screenTimeline.status": () => {
+        return {
+          enabled: Boolean(
+            this.connectorManager?.isConnectorEnabled("screen_timeline") &&
+              this.screenTimeline?.enabled,
+          ),
+          active: Boolean(this.screenTimeline?.isActive),
+          ramEntries: this.screenTimeline?.entries().length ?? 0,
+          ramOnly: true,
+        };
+      },
+      "connectors.screenTimeline.entries": () => {
+        if (
+          !this.connectorManager?.isConnectorEnabled("screen_timeline") ||
+          !this.screenTimeline?.enabled
+        ) {
+          throw new Error("screen_timeline connector is disabled or lacks scope confirmation.");
+        }
+        return {
+          ramOnly: true,
+          entries: this.screenTimeline.entries(),
+        };
+      },
+      "connectors.screenTimeline.record": async (params) => {
+        if (
+          !this.connectorManager?.isConnectorEnabled("screen_timeline") ||
+          !this.screenTimeline?.enabled
+        ) {
+          throw new Error("screen_timeline connector is disabled or lacks scope confirmation.");
+        }
+        const app = typeof params["app"] === "string" ? params["app"] : "";
+        const title = typeof params["title"] === "string" ? params["title"] : "";
+        const url = typeof params["url"] === "string" ? params["url"] : undefined;
+        const path = typeof params["path"] === "string" ? params["path"] : undefined;
+        const timestamp =
+          typeof params["timestamp"] === "string"
+            ? params["timestamp"]
+            : new Date().toISOString();
+        return this.screenTimeline.recordActivity({ app, title, url, path, timestamp });
+      },
+      "connectors.screenTimeline.clear": () => {
+        this.screenTimeline?.clear();
+        return { ok: true, ramEntries: 0 };
+      },
+      "dreaming.status": () => this.getDreamingStatus(),
+      "dreaming.setEnabled": async (params) => {
+        if (typeof params["enabled"] !== "boolean") {
+          throw new Error('dreaming.setEnabled requires boolean "enabled".');
+        }
+        return this.setDreamingEnabled(params["enabled"]);
+      },
+      "dreaming.run": async (params) => {
+        const rawWindow = params["window"];
+        let windowOverride: Partial<DreamingWindowState> | undefined;
+        if (typeof rawWindow === "object" && rawWindow !== null && !Array.isArray(rawWindow)) {
+          const blockedKeys = new Set([
+            "enabled",
+            "localOnly",
+            "inferenceLocalityLeavesMachine",
+            "gameActive",
+            "vramYielded",
+            "vramFreeBytes",
+            "vramTotalBytes",
+            "minFreeVramRatio",
+            "freeVramRatio",
+            "gpuBusyPercent",
+            "gpuBusyPct",
+            "maxGpuBusyPercent",
+            "gpuTempC",
+            "cpuThrottled",
+            "onAcPower",
+            "conversationActive",
+          ]);
+          windowOverride = Object.fromEntries(
+            Object.entries(rawWindow as Record<string, unknown>).filter(
+              ([key]) => !blockedKeys.has(key),
+            ),
+          ) as Partial<DreamingWindowState>;
+        }
+        return this.runDreamingNow(windowOverride);
+      },
+      "skills.list": () => this.listSkills(),
+      "migration.preview": (params) => {
+        const from = params["from"];
+        if (from !== "openclaw" && from !== "hermes") {
+          throw new Error('migration.preview requires "from" ("openclaw" | "hermes").');
+        }
+        const sourceDir =
+          typeof params["sourceDir"] === "string" && params["sourceDir"].trim()
+            ? params["sourceDir"].trim()
+            : undefined;
+        return this.previewMigration({ from, ...(sourceDir ? { sourceDir } : {}) });
+      },
+      "migration.apply": (params) => {
+        const from = params["from"];
+        if (from !== "openclaw" && from !== "hermes") {
+          throw new Error('migration.apply requires "from" ("openclaw" | "hermes").');
+        }
+        const sourceDir =
+          typeof params["sourceDir"] === "string" && params["sourceDir"].trim()
+            ? params["sourceDir"].trim()
+            : undefined;
+        return this.applyMigration({
+          from,
+          ...(sourceDir ? { sourceDir } : {}),
+          applySoul: params["applySoul"] === true,
+          applyMemories: params["applyMemories"] === true,
+          applyMcpServers: params["applyMcpServers"] === true,
+        });
+      },
+      "sync.status": () => this.getSyncStatus(),
+      "sync.push": async () => {
+        const { bridge } = this.ensureSyncSubsystem();
+        return bridge.pushLocalChanges();
+      },
+      "sync.pull": async () => {
+        const { bridge } = this.ensureSyncSubsystem();
+        return bridge.applyRemoteChanges();
+      },
+      "sync.exportEnvelope": async () => {
+        const { engine, bridge } = this.ensureSyncSubsystem();
+        await bridge.pushLocalChanges();
+        return {
+          nodeId: engine.nodeId,
+          envelope: engine.exportEncryptedEnvelope(),
+        };
+      },
+      "sync.importEnvelope": async (params) => {
+        const envelope = params["envelope"];
+        if (typeof envelope !== "object" || envelope === null || Array.isArray(envelope)) {
+          throw new Error('sync.importEnvelope requires an "envelope" object.');
+        }
+        const { engine, bridge } = this.ensureSyncSubsystem();
+        const imported = engine.importEncryptedEnvelope(envelope as EncryptedSyncEnvelope);
+        const applied = imported.ok ? await bridge.applyRemoteChanges() : { applied: 0, rejected: 0 };
+        return {
+          ok: imported.ok,
+          reason: imported.reason,
+          recordsImported: imported.applied,
+          applied: applied.applied,
+          rejected: applied.rejected,
+        };
+      },
+      "sync.syncPeers": async () => this.syncWithPairedPeers(),
+      "sync.exportRecoveryKey": (params) => {
+        const { bridge } = this.ensureSyncSubsystem();
+        const passphrase =
+          typeof params["passphrase"] === "string" && params["passphrase"].trim()
+            ? params["passphrase"]
+            : undefined;
+        return {
+          recoveryBundle: bridge.exportRecoveryKey(passphrase),
+          passphraseProtected: Boolean(passphrase),
+        };
+      },
+      "sync.revokePeer": async (params) => {
+        const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
+        if (!peerId) throw new Error('sync.revokePeer requires "peerId".');
+        const revokedInEngine = this.syncEngine ? this.syncEngine.revokePeer(peerId) : false;
+        const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== peerId);
+        const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
+        if (removedFromConfig) {
+          await this.config.update({
+            wave2: { ...this.config.value.wave2, lanPeers: remaining },
+          });
+        }
+        return { ok: revokedInEngine || removedFromConfig, peerId, revokedInEngine, removedFromConfig };
+      },
+      "hybrid.run": async (params) => {
+        if (!this.hybridPipeline) {
+          throw new Error("HybridPipeline is not initialized.");
+        }
+        const query = typeof params["query"] === "string" ? params["query"].trim() : "";
+        if (!query) throw new Error('hybrid.run requires a non-empty "query".');
+        const taskId =
+          typeof params["taskId"] === "string" && params["taskId"].trim()
+            ? params["taskId"].trim()
+            : "default";
+        return this.hybridPipeline.run({
+          query,
+          taskId,
+          ...(Array.isArray(params["taskPaths"])
+            ? { taskPaths: params["taskPaths"].filter((p): p is string => typeof p === "string") }
+            : {}),
+          ...(typeof params["useVault"] === "boolean" ? { useVault: params["useVault"] } : {}),
+          ...(typeof params["useRecall"] === "boolean" ? { useRecall: params["useRecall"] } : {}),
+          ...(typeof params["useScreen"] === "boolean" ? { useScreen: params["useScreen"] } : {}),
+          ...(typeof params["maxItemsForBrief"] === "number"
+            ? { maxItemsForBrief: params["maxItemsForBrief"] }
+            : {}),
+        });
+      },
     };
   }
 
@@ -2859,6 +3835,19 @@ export class AstraDaemon {
       clearInterval(this.watchTimer);
       this.watchTimer = null;
     }
+    if (this.dreamingTimer) {
+      clearInterval(this.dreamingTimer);
+      this.dreamingTimer = null;
+    }
+    if (this.offlineTimer) {
+      clearInterval(this.offlineTimer);
+      this.offlineTimer = null;
+    }
+    this.memoryDreamer = null;
+    this.skillLoader = null;
+    this.syncBridge = null;
+    this.syncEngine = null;
+    this.vaultRagIndex = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();
@@ -2910,6 +3899,9 @@ export class AstraDaemon {
       this.verifiedPlugins.clear();
       this.pluginVerificationErrors.clear();
       this.pluginExecutors.clear();
+      await this.screenTimeline?.stop().catch(() => undefined);
+      this.screenTimeline = null;
+      this.connectorManager = null;
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;

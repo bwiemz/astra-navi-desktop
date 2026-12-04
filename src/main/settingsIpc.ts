@@ -37,9 +37,24 @@ import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
 import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
+import {
+  runAgentMigration,
+  type MigrationImportReport,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
+import { SkillMdLoader, type SkillIndexEntry } from "../core/skillMdLoader.ts";
+import {
+  CONNECTOR_KINDS,
+  CONNECTOR_SCOPE_PROMPTS,
+  connectorConfigKey,
+  requireSingleConnectorKind,
+  type MemoryConnectorManager,
+} from "../core/memoryConnectors/index.ts";
 import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
+import type { OfflineState } from "../core/offlineCoordinator.ts";
 import { dataDir, memoryFile, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
 import {
   classifyInferenceEndpoint,
@@ -82,22 +97,30 @@ import {
 } from "../shared/edition.ts";
 import type {
   BootstrapStatusView,
+  ConnectorIngestResult,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
   DiskSpaceCheckView,
+  DreamingStatusView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   ListenerTargetId,
   ModelDownloadStatusView,
+  OfflineSettingsView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
   ProfileRestoreActionResult,
   SettingsPatch,
   SettingsView,
   SupportBundleResultView,
+  SyncSettingsSummaryView,
 } from "../shared/settings.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 import { buildMcpServerViews } from "./mcpIpc.ts";
 import {
+  EnableConnectorIpcSchema,
   ListenerTargetSchema,
+  MigrationIpcSchema,
   ProfileBackupPassphraseSchema,
   QuarantineLockedDataSchema,
   RecoverEncryptionSchema,
@@ -184,6 +207,39 @@ export interface SettingsIpcDeps {
   onInferenceChanged?(): Promise<void>;
   onListenersChanged?(): Promise<void>;
   listenersStatus?(): ListenersRuntimeStatus;
+  connectorManager?(): MemoryConnectorManager | null;
+  onConnectorsChanged?(): Promise<void>;
+  dreamingStatus?(): DreamingStatusView;
+  onDreamingChanged?(): void;
+  runDreamingNow?(): Promise<DreamingReport>;
+  offlineState?(): OfflineState | null;
+  onOfflineChanged?(): void;
+  checkConnectivity?(): Promise<OfflineState | null>;
+  replayOfflineOutbox?(): Promise<{
+    replayed: number;
+    failed: number;
+    remaining: number;
+    skippedOffline: boolean;
+  }>;
+  syncStatus?(): SyncSettingsSummaryView;
+  listSkills?(): Promise<SkillIndexEntry[]>;
+  previewMigration?(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<MigrationImportReport>;
+  applyMigration?(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    MigrationImportReport & {
+      appliedSoul: boolean;
+      appliedMemories: number;
+      appliedMcpServers: number;
+    }
+  >;
   /** Optional fetch override used by `settings:test-inference` (for deterministic testing). */
   probeFetch?: typeof fetch;
   detectGameOnCard?(): Promise<string | null>;
@@ -398,6 +454,32 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     };
   }
 
+  function connectorsViewNow(): ConnectorStatusView[] {
+    const mgr = deps.connectorManager?.() ?? null;
+    if (mgr) return mgr.listConnectors();
+    const cfg = config.value.connectors;
+    return CONNECTOR_KINDS.map((kind) => {
+      const prompt = CONNECTOR_SCOPE_PROMPTS[kind];
+      const key = connectorConfigKey(kind);
+      const entry = cfg[key];
+      const scopeConfirmed = entry.scopeConfirmed === true;
+      return {
+        kind,
+        configKey: key,
+        title: prompt.title,
+        enabled: entry.enabled === true && scopeConfirmed,
+        scopeConfirmed,
+        scopeConfirmedAt: scopeConfirmed ? entry.scopeConfirmedAt : null,
+        sources: [...entry.sources],
+        ...(kind === "files"
+          ? { approvedRoots: [...cfg.files.approvedRoots] }
+          : {}),
+        ramOnly: prompt.ramOnly,
+        scopePrompt: prompt,
+      };
+    });
+  }
+
   function settingsView(): SettingsView {
     const { voice } = config.value;
     const reach = deps.reach();
@@ -521,6 +603,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         bio: config.value.character.bio,
         source: config.value.character.source,
         sourceName: config.value.character.sourceName,
+        untrusted: config.value.character.untrusted === true,
         characterBundle: config.value.characterBundle,
       },
       vision: (() => {
@@ -628,6 +711,35 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           },
         };
       })(),
+      connectors: connectorsViewNow(),
+      dreaming: deps.dreamingStatus?.() ?? {
+        enabled: config.value.tier10.nightlyHygiene === true,
+        localOnly: true,
+        running: false,
+        lastCheckedAt: null,
+        lastReport: null,
+      },
+      offline: (() => {
+        const st = deps.offlineState?.();
+        return {
+          online: st?.online ?? !config.value.offline.forced,
+          mode: st?.mode ?? (config.value.offline.forced ? "offline_reduced" : "normal"),
+          forced: st?.forcedOffline ?? config.value.offline.forced,
+          autoDetect: st?.autoDetect ?? config.value.offline.autoDetect,
+          queuedJobs: st?.queuedJobs ?? 0,
+          lastCheckedAt: st?.lastCheckedAt ?? null,
+          reason: st?.reason ?? null,
+        };
+      })(),
+      sync: deps.syncStatus?.() ?? {
+        initialized: false,
+        nodeId: null,
+        pairedPeers: config.value.wave2.lanPeers.length,
+        recordCount: 0,
+        listenerEnabled: config.value.listeners.sync.enabled,
+        listenerRunning: false,
+        listenerUrl: null,
+      },
       tier10: { ...config.value.tier10 },
     };
   }
@@ -786,6 +898,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               ...(patch.listeners?.wyoming?.host !== undefined
                 ? { host: patch.listeners.wyoming.host.trim() }
                 : {}),
+            },
+            sync: {
+              ...cur.sync,
             },
           };
 
@@ -961,6 +1076,73 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         ? { tier10: { ...config.value.tier10, ...patch.tier10 } }
         : {}),
       ...(nextListeners !== undefined ? { listeners: nextListeners } : {}),
+      ...(patch.connectors !== undefined
+        ? {
+            connectors: (() => {
+              const cur = config.value.connectors;
+              const nowIso = new Date().toISOString();
+              const mergeEntry = <
+                T extends {
+                  enabled: boolean;
+                  scopeConfirmed: boolean;
+                  scopeConfirmedAt: string | null;
+                  sources: string[];
+                },
+              >(
+                prev: T,
+                p?: { enabled?: boolean; scopeConfirmed?: boolean; sources?: string[] },
+              ): T => {
+                if (!p) return prev;
+                if (p.enabled === true && p.scopeConfirmed !== true) {
+                  throw new Error("Explicit scopeConfirmed: true is required before enabling a connector.");
+                }
+                const nextEnabled = p.enabled !== undefined ? p.enabled : prev.enabled;
+                const nextScopeConfirmed =
+                  nextEnabled === false
+                    ? false
+                    : p.scopeConfirmed !== undefined
+                      ? p.scopeConfirmed
+                      : prev.scopeConfirmed;
+                return {
+                  ...prev,
+                  enabled: nextEnabled && nextScopeConfirmed,
+                  scopeConfirmed: nextScopeConfirmed,
+                  scopeConfirmedAt: nextScopeConfirmed
+                    ? (prev.scopeConfirmedAt ?? nowIso)
+                    : null,
+                  ...(p.sources !== undefined ? { sources: [...p.sources] } : {}),
+                };
+              };
+              const pc = patch.connectors;
+              if (!pc) return cur;
+              return {
+                files: {
+                  ...mergeEntry(cur.files, pc.files),
+                  ...(pc.files?.approvedRoots !== undefined
+                    ? { approvedRoots: [...pc.files.approvedRoots] }
+                    : {}),
+                },
+                email: mergeEntry(cur.email, pc.email),
+                chat: mergeEntry(cur.chat, pc.chat),
+                browser: mergeEntry(cur.browser, pc.browser),
+                calendar: mergeEntry(cur.calendar, pc.calendar),
+                transcript: mergeEntry(cur.transcript, pc.transcript),
+                screenTimeline: mergeEntry(cur.screenTimeline, pc.screenTimeline),
+              };
+            })(),
+          }
+        : {}),
+      ...(patch.offline !== undefined
+        ? {
+            offline: {
+              ...config.value.offline,
+              ...(patch.offline.forced !== undefined ? { forced: patch.offline.forced } : {}),
+              ...(patch.offline.autoDetect !== undefined
+                ? { autoDetect: patch.offline.autoDetect }
+                : {}),
+            },
+          }
+        : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -1023,6 +1205,17 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await attempt(async () => {
         await deps.onListenersChanged?.();
       });
+    }
+    if (patch.connectors !== undefined) {
+      await attempt(async () => {
+        await deps.onConnectorsChanged?.();
+      });
+    }
+    if (patch.tier10?.nightlyHygiene !== undefined) {
+      deps.onDreamingChanged?.();
+    }
+    if (patch.offline !== undefined) {
+      deps.onOfflineChanged?.();
     }
     if (patch.startAtLogin !== undefined) {
       await setStartAtLogin(patch.startAtLogin);
@@ -2092,6 +2285,353 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         await config.update({ listeners: updatedListeners });
         await deps.onListenersChanged?.().catch(() => undefined);
         return settingsView();
+      },
+    );
+    ipcMain.handle("settings:list-connectors", async (event): Promise<ConnectorStatusView[]> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      return connectorsViewNow();
+    });
+    ipcMain.handle(
+      "settings:get-connector-scope",
+      async (event, rawKind: unknown): Promise<ConnectorScopePrompt> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const kind = requireSingleConnectorKind(rawKind);
+        const mgr = deps.connectorManager?.() ?? null;
+        return mgr ? mgr.getScopePrompt(kind) : CONNECTOR_SCOPE_PROMPTS[kind];
+      },
+    );
+    ipcMain.handle(
+      "settings:enable-connector",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = EnableConnectorIpcSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error:
+              parsed.error.issues[0]?.message ??
+              "Explicit single-connector kind and scopePromptConfirmed: true are required.",
+          };
+        }
+        try {
+          const kind = requireSingleConnectorKind(parsed.data.kind);
+          const mgr = deps.connectorManager?.() ?? null;
+          if (mgr) {
+            const connector = await mgr.enableConnector(kind, {
+              scopePromptConfirmed: parsed.data.scopePromptConfirmed,
+              sources: parsed.data.sources,
+              approvedRoots: parsed.data.approvedRoots,
+            });
+            return { ok: true, connector, view: settingsView() };
+          }
+          const key = connectorConfigKey(kind);
+          const cur = config.value.connectors;
+          const nowIso = new Date().toISOString();
+          const prevEntry = cur[key];
+          const updatedEntry = {
+            ...prevEntry,
+            enabled: true,
+            scopeConfirmed: true,
+            scopeConfirmedAt: nowIso,
+            sources:
+              parsed.data.sources !== undefined ? [...parsed.data.sources] : [...prevEntry.sources],
+            ...(key === "files"
+              ? {
+                  approvedRoots:
+                    parsed.data.approvedRoots !== undefined
+                      ? [...parsed.data.approvedRoots]
+                      : [...cur.files.approvedRoots],
+                }
+              : {}),
+          };
+          await config.update({
+            connectors: {
+              ...cur,
+              [key]: updatedEntry,
+            },
+          });
+          await deps.onConnectorsChanged?.();
+          const connector = connectorsViewNow().find((c) => c.kind === kind);
+          if (!connector) {
+            return { ok: false, error: `Unknown connector "${kind}".` };
+          }
+          return { ok: true, connector, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:disable-connector",
+      async (
+        event,
+        rawKind: unknown,
+      ): Promise<
+        { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const kind = requireSingleConnectorKind(rawKind);
+          const mgr = deps.connectorManager?.() ?? null;
+          if (mgr) {
+            const connector = await mgr.disableConnector(kind);
+            return { ok: true, connector, view: settingsView() };
+          }
+          const key = connectorConfigKey(kind);
+          const cur = config.value.connectors;
+          await config.update({
+            connectors: {
+              ...cur,
+              [key]: {
+                ...cur[key],
+                enabled: false,
+                scopeConfirmed: false,
+                scopeConfirmedAt: null,
+              },
+            },
+          });
+          await deps.onConnectorsChanged?.();
+          const connector = connectorsViewNow().find((c) => c.kind === kind);
+          if (!connector) {
+            return { ok: false, error: `Unknown connector "${kind}".` };
+          }
+          return { ok: true, connector, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:ingest-connector",
+      async (
+        event,
+        rawKind: unknown,
+      ): Promise<{ ok: true; result: ConnectorIngestResult } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        try {
+          const kind = requireSingleConnectorKind(rawKind);
+          const mgr = deps.connectorManager?.() ?? null;
+          if (!mgr) {
+            return { ok: false, error: "MemoryConnectorManager is not initialized." };
+          }
+          const result = await mgr.ingestConnector(kind);
+          return { ok: true, result };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:clear-screen-timeline",
+      async (event): Promise<{ ok: true; view: SettingsView }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        deps.connectorManager?.()?.getScreenTimeline()?.clear();
+        return { ok: true, view: settingsView() };
+      },
+    );
+    ipcMain.handle(
+      "settings:run-dreaming",
+      async (
+        event,
+      ): Promise<
+        { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (!deps.runDreamingNow) {
+          return { ok: false, error: "Idle dreaming runtime is not initialized." };
+        }
+        try {
+          const report = await deps.runDreamingNow();
+          return { ok: true, report, view: settingsView() };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:check-connectivity",
+      async (event): Promise<{ state: OfflineSettingsView; view: SettingsView }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        if (deps.checkConnectivity) {
+          await deps.checkConnectivity();
+        }
+        const view = settingsView();
+        return {
+          state: view.offline ?? {
+            online: !config.value.offline.forced,
+            mode: config.value.offline.forced ? "offline_reduced" : "normal",
+            forced: config.value.offline.forced,
+            autoDetect: config.value.offline.autoDetect,
+            queuedJobs: 0,
+            lastCheckedAt: null,
+            reason: null,
+          },
+          view,
+        };
+      },
+    );
+    ipcMain.handle(
+      "settings:replay-offline-outbox",
+      async (
+        event,
+      ): Promise<{
+        replayed: number;
+        failed: number;
+        remaining: number;
+        skippedOffline: boolean;
+        view: SettingsView;
+      }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const res = deps.replayOfflineOutbox
+          ? await deps.replayOfflineOutbox()
+          : { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+        return { ...res, view: settingsView() };
+      },
+    );
+    ipcMain.handle("settings:list-skills", async (event): Promise<SkillIndexEntry[]> => {
+      if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+      if (deps.listSkills) return deps.listSkills();
+      return new SkillMdLoader({ dataDir: dataDir() }).discoverIndex();
+    });
+    ipcMain.handle(
+      "settings:preview-migration",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<{ ok: true; report: MigrationImportReport } | { ok: false; error: string }> => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = MigrationIpcSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: parsed.error.issues[0]?.message ?? "Invalid migration preview request.",
+          };
+        }
+        try {
+          const report = deps.previewMigration
+            ? await deps.previewMigration(parsed.data)
+            : await runAgentMigration({
+                from: parsed.data.from,
+                ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
+                targetDir: dataDir(),
+                dryRun: true,
+              });
+          return { ok: true, report };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    );
+    ipcMain.handle(
+      "settings:apply-migration",
+      async (
+        event,
+        raw: unknown,
+      ): Promise<
+        | {
+            ok: true;
+            report: MigrationImportReport & {
+              appliedSoul: boolean;
+              appliedMemories: number;
+              appliedMcpServers: number;
+            };
+            view: SettingsView;
+          }
+        | { ok: false; error: string }
+      > => {
+        if (!fromSettingsWindow(event)) throw new Error("Not allowed from here.");
+        const parsed = MigrationIpcSchema.safeParse(raw);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: parsed.error.issues[0]?.message ?? "Invalid migration apply request.",
+          };
+        }
+        try {
+          if (deps.applyMigration) {
+            const report = await deps.applyMigration(parsed.data);
+            if (report.appliedSoul) deps.onCharacterChanged?.();
+            if (report.appliedMemories > 0) deps.onMemoryChanged?.();
+            return { ok: true, report, view: settingsView() };
+          }
+          const baseReport = await runAgentMigration({
+            from: parsed.data.from,
+            ...(parsed.data.sourceDir ? { sourceDir: parsed.data.sourceDir } : {}),
+            targetDir: dataDir(),
+            dryRun: false,
+          });
+          let appliedSoul = false;
+          if (parsed.data.applySoul && baseReport.soul) {
+            await config.update({
+              character: {
+                ...config.value.character,
+                displayName: baseReport.soul.displayName,
+                ...(baseReport.soul.userAddress !== undefined
+                  ? { userAddress: baseReport.soul.userAddress }
+                  : {}),
+                greetingStyle: baseReport.soul.greetingStyle,
+                traits: [...baseReport.soul.traits],
+                speakInThirdPerson: baseReport.soul.speakInThirdPerson,
+                bio: baseReport.soul.bio,
+                source: "custom",
+                sourceName: baseReport.soul.sourceName,
+                untrusted: true,
+                wakeAliasMigrated: true,
+              },
+            });
+            deps.onCharacterChanged?.();
+            appliedSoul = true;
+          }
+          let appliedMemories = 0;
+          const memStore = deps.memoryStore();
+          if (parsed.data.applyMemories && baseReport.importedMemories.length > 0 && memStore) {
+            for (const item of baseReport.importedMemories) {
+              await memStore.save({
+                kind: item.kind,
+                text: item.text,
+                tags: [...item.tags],
+                source: "imported",
+                provenanceClass: "imported",
+                trust: "untrusted",
+                tainted: true,
+                classification: "local-only",
+                reason: `Imported via user-initiated ${parsed.data.from} migration (untrusted local-only).`,
+              });
+              appliedMemories += 1;
+            }
+            deps.onMemoryChanged?.();
+          }
+          return {
+            ok: true,
+            report: { ...baseReport, appliedSoul, appliedMemories, appliedMcpServers: 0 },
+            view: settingsView(),
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
       },
     );
   }

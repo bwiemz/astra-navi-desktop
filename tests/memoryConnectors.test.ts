@@ -210,10 +210,21 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
       title: "design-doc.md",
       timestamp: "2026-12-01T12:02:00Z",
     });
-    expect(ok.persisted).toBe(true);
+    expect(ok.persisted).toBe(false);
+    expect(ok.recorded).toBe(true);
     expect(enabled.entries()).toHaveLength(1);
-    expect(store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n).toBe(1);
+    const hasTimelineTable = Boolean(
+      store.one<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
+      ),
+    );
+    expect(
+      hasTimelineTable
+        ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? 0)
+        : 0,
+    ).toBe(0);
     await enabled.stop();
+    expect(enabled.entries()).toEqual([]);
     store.close();
   });
 
@@ -302,7 +313,7 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
     });
     expect(JSON.stringify(ingestRes.records[0])).not.toContain(secretKey);
 
-    // ScreenTimelineConnector url/path tag propagation + sealed screen_timeline table
+    // ScreenTimelineConnector url/path exclusion + strictly RAM-only storage (F18c)
     const timeline = new ScreenTimelineConnector({
       dataDir,
       memoryStore: memory,
@@ -314,18 +325,17 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
     await timeline.start();
     const docPath = join(root, "Docs", "Project-Atlas.md");
     const docUrl = "https://atlas.internal.local/Spec";
-    expect(
-      (
-        await timeline.recordActivity({
-          app: "org.kde.kate",
-          title: "Project-Atlas-Spec",
-          url: docUrl,
-          path: docPath,
-          timestamp: "2026-12-01T16:00:00.000Z",
-        })
-      ).persisted,
-    ).toBe(true);
-    expect(memory.search("Project-Atlas-Spec")).toHaveLength(1);
+    const stRes = await timeline.recordActivity({
+      app: "org.kde.kate",
+      title: "Project-Atlas-Spec",
+      url: docUrl,
+      path: docPath,
+      timestamp: "2026-12-01T16:00:00.000Z",
+    });
+    expect(stRes.persisted).toBe(false);
+    expect(stRes.recorded).toBe(true);
+    expect(timeline.entries()).toHaveLength(1);
+    expect(memory.search("Project-Atlas-Spec")).toEqual([]);
 
     const offlineEmbedder: Embedder = {
       async embed() {
@@ -333,18 +343,19 @@ describe("F2.2 Multi-Source Memory Connectors & Opt-In Screen Timeline", () => {
       },
     };
     const recall = new Recall(memory, offlineEmbedder, store, { exclusionPolicy: policy });
-    expect((await recall.unifiedSearch("Project-Atlas-Spec")).memories).toHaveLength(1);
+    expect((await recall.unifiedSearch("Project-Atlas-Spec")).memories).toEqual([]);
 
-    // Retroactive URL exclusion suppresses the ScreenTimeline episode in MemoryStore & Recall
+    // Retroactive URL exclusion hides the RAM ScreenTimeline entry from entries()
     policy.addRule({ urls: ["https://atlas.internal.local/*"] });
     expect(timeline.entries()).toEqual([]);
     expect(memory.search("Project-Atlas-Spec")).toEqual([]);
     expect((await recall.unifiedSearch("Project-Atlas-Spec")).memories).toEqual([]);
 
+    await timeline.stop();
     store.settle();
     store.close();
 
-    // Zero raw secret or unsealed metadata/timeline strings in her.db
+    // Zero raw secret, connector metadata, or RAM timeline strings in her.db
     const rawBytes = await readFile(dbPath);
     for (const leaked of [
       secretKey,

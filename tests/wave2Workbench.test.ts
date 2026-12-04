@@ -1,12 +1,17 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { generatePeerKeypair, PeerStateSyncEngine } from "../src/core/peerSync.ts";
+import { HerStore } from "../src/core/store.ts";
+import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { VaultRagIndex } from "../src/core/vaultRag.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -588,7 +593,7 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(reloaded.wave2.enabledPlugins).toEqual(["com.astra.unit_plugin-1"]);
   });
 
-  it("renders Workbench Wave 2 panel with honest Linux-only bwrap plugin copy, M5 previews, and disabled states (F16d)", async () => {
+  it("renders Workbench Wave 2 panel with honest Linux-only bwrap plugin copy, live Vault RAG & LAN sync, and disabled states (F16d)", async () => {
     class FakeDomElement {
       readonly tagName: string;
       className = "";
@@ -752,11 +757,14 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     const renderedText = root.allText();
     expect(renderedText).toContain("Plugins Live on Linux");
     expect(renderedText).toContain("rootless Linux bubblewrap (bwrap)");
-    expect(renderedText).toContain("M5 Chat Preview");
-    expect(renderedText).toContain("M5 Preview");
+    expect(renderedText).toContain("M5 Live Integration");
+    expect(renderedText).toContain("Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)");
+    expect(renderedText).toContain("sync-identity.enc");
+    expect(renderedText).not.toContain("M5 Previews");
     expect(renderedText).not.toContain("Experimental Preview — Not Connected to Live Chat Yet");
     expect(renderedText).not.toContain("not wired into live chat tools yet");
     expect(renderedText).not.toContain("node identity resets on restart");
+    expect(renderedText).not.toContain("no inbound /sync listener yet");
 
     expect(renderedText).toContain("Linux-only (bwrap required)");
     expect(renderedText).toContain("bwrap Unavailable");
@@ -772,6 +780,107 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
 
     const wbHtml = await readFile(join(process.cwd(), "src/renderer/workbench.html"), "utf8");
     expect(wbHtml).not.toContain("Preview only · not wired to chat");
-    expect(wbHtml).toContain("Linux bwrap plugins, Vault &amp; sync preview");
+    expect(wbHtml).not.toContain("sync preview");
+    expect(wbHtml).toContain("Linux bwrap plugins, Vault RAG &amp; LAN sync");
+  });
+
+  it("routes wave2Ipc identity/sync through dataDir + EncryptedStore + MemorySyncBridge (never workspace .astra-sync)", async () => {
+    const workspace = await makeTempDir();
+    const dataDir = await makeTempDir();
+    const cfg = new ConfigStore(join(dataDir, "config.json"));
+    await cfg.load();
+    const enc = new EncryptedStore({ dataDir, passphrase: "w2-sync-bridge-pass" });
+    const store = new HerStore(join(dataDir, "her.db"), { encryptedStore: enc });
+    const mem = new MemoryStore(join(dataDir, "memory.json"), store, { encryptedStore: enc });
+    await mem.load();
+    await mem.save({
+      kind: "fact",
+      text: "Workbench bridge sync test fact",
+      provenanceClass: "owner_direct",
+    });
+
+    const kpLocal = generatePeerKeypair("desktop-local");
+    const kpRemote = generatePeerKeypair("remote-nas");
+    const shared = new Uint8Array(32).fill(0x55);
+    const localEngine = new PeerStateSyncEngine({
+      nodeId: "desktop-local",
+      sharedSecret: shared,
+      privateKeyPem: kpLocal.privateKeyPem,
+      publicKeyPem: kpLocal.publicKeyPem,
+      trustedPeers: { "remote-nas": kpRemote.publicKeyPem },
+    });
+    const remoteEngine = new PeerStateSyncEngine({
+      nodeId: "remote-nas",
+      sharedSecret: shared,
+      privateKeyPem: kpRemote.privateKeyPem,
+      publicKeyPem: kpRemote.publicKeyPem,
+      trustedPeers: { "desktop-local": kpLocal.publicKeyPem },
+    });
+    remoteEngine.put("remote-pref-1", "memory", {
+      id: "remote-pref-1",
+      kind: "preference",
+      text: "Remote synced dark theme",
+      points: [],
+      tags: [],
+      provenanceClass: "owner_direct",
+      confidence: 0.9,
+      pinned: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const bridge = new MemorySyncBridge({
+      dataDir,
+      store,
+      memoryStore: mem,
+      syncEngine: localEngine,
+      encryptedStore: enc,
+    });
+
+    const srv = createServer((req, res) => {
+      void remoteEngine.handleHttpRequest(req, res);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+
+    try {
+      const { createWave2Ipc } = await import("../src/main/wave2Ipc.ts");
+      const authSender = { id: 88 };
+      const authEvent = { sender: authSender };
+      const ctrl = createWave2Ipc({
+        config: cfg,
+        workspaceDir: workspace,
+        dataDir,
+        encryptedStore: enc,
+        syncEngine: localEngine,
+        syncBridge: bridge,
+        isAuthorizedSender: (ev) => ev.sender === authSender,
+      });
+      ctrl.registerIpc();
+
+      expect(existsSync(join(workspace, ".astra-sync"))).toBe(false);
+      expect(existsSync(join(dataDir, "sync-identity.enc"))).toBe(true);
+
+      const pairHandler = ipcHandlers.get("wave2:peer-pair");
+      const probeHandler = ipcHandlers.get("wave2:peer-probe");
+      if (!pairHandler || !probeHandler) throw new Error("Missing peer handlers");
+
+      const paired = (await pairHandler(authEvent, {
+        id: "remote-nas",
+        label: "Remote NAS",
+        endpoint: `http://127.0.0.1:${addr.port}`,
+        publicKeyPem: kpRemote.publicKeyPem,
+      })) as { ok: boolean };
+      expect(paired.ok).toBe(true);
+
+      const probed = (await probeHandler(authEvent, "remote-nas")) as { ok: boolean };
+      expect(probed.ok).toBe(true);
+      expect(mem.get("remote-pref-1")?.provenanceClass).toBe("peer_synced");
+      expect(remoteEngine.allRecords(false).some((r) => String((r.value as { text?: string }).text).includes("Workbench bridge sync test fact"))).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      store.close();
+    }
   });
 });

@@ -17,6 +17,7 @@ import {
 export interface EmailConnectorOptions {
   sources: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 interface ParsedEmail {
@@ -79,15 +80,25 @@ function splitMboxMessages(raw: string): string[] {
 
 export class EmailConnector implements MemoryConnector {
   readonly kind = "email" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
 
   constructor(options: EmailConnectorOptions) {
     this.sources = options.sources;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["email connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];
@@ -173,6 +184,9 @@ export class EmailConnector implements MemoryConnector {
           text: screened.text,
           timestamp: ts,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags,
           metadata: {
             from: cleanFrom,

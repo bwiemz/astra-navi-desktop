@@ -15,6 +15,7 @@ import {
   inferProvenanceClass,
   isActiveMemory,
   isGraphEdgeExcluded,
+  isUntrustedOrLocalOnlyMemory,
   MEMORY_KINDS,
   MemoryContractError,
   MemoryStore,
@@ -71,7 +72,7 @@ export interface MemorySubsystemDeps {
   encryptedStore?: EncryptedStore;
   vaultRag?: VaultRagIndex;
   connectorManager?: MemoryConnectorManager;
-  syncBridge?: MemorySyncBridge;
+  syncBridge?: MemorySyncBridge | (() => MemorySyncBridge | null | undefined);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -234,8 +235,7 @@ export async function exportMemoryBundle(
     const exportedMemories: Memory[] = [];
 
     for (const m of rawMemories) {
-      const prov = inferProvenanceClass(m);
-      if (m.quarantined === true || prov === "outside_tainted") {
+      if (isUntrustedOrLocalOnlyMemory(m)) {
         excludedIds.add(m.id);
         continue;
       }
@@ -271,7 +271,12 @@ export async function exportMemoryBundle(
             exclusionPolicy: options.exclusionPolicy,
             limit: 500,
           })
-          .filter((ep) => !options.exclusionPolicy?.isEpisodeExcluded(ep))
+          .filter(
+            (ep) =>
+              ep.activeApp !== "screen_timeline" &&
+              !ep.contextBucket.startsWith("connector:") &&
+              !options.exclusionPolicy?.isEpisodeExcluded(ep),
+          )
           .map(sanitizeEpisodeForExport)
       : [];
 
@@ -902,11 +907,13 @@ export function registerMemorySubsystem(
       },
 
       "memory.sync": async () => {
-        if (!deps.syncBridge) {
+        const bridge =
+          typeof deps.syncBridge === "function" ? deps.syncBridge() : deps.syncBridge;
+        if (!bridge) {
           return { ok: true, synced: 0, applied: 0, exported: 0, skipped: 0 };
         }
-        const push = await deps.syncBridge.pushLocalChanges();
-        const pull = await deps.syncBridge.applyRemoteChanges();
+        const push = await bridge.pushLocalChanges();
+        const pull = await bridge.applyRemoteChanges();
         return {
           ok: true,
           synced: push.exported + pull.applied,

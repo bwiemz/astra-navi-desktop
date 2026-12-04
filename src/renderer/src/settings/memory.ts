@@ -259,6 +259,38 @@ function renderList(onView: (fresh: SettingsView) => void): void {
   );
 }
 
+export function showDreamingStatus(view: SettingsView): void {
+  const toggle = element<HTMLInputElement>("nightlyHygiene");
+  const statusEl = element("dreaming-status");
+  const enabled = view.dreaming?.enabled ?? view.tier10.nightlyHygiene === true;
+  toggle.checked = enabled;
+  const lastReport = view.dreaming?.lastReport;
+  if (!enabled) {
+    statusEl.textContent = "Off · local-only";
+  } else if (view.dreaming?.running) {
+    statusEl.textContent = "Running local memory consolidation…";
+  } else if (lastReport) {
+    statusEl.textContent = lastReport.ran
+      ? `Last ran ${view.dreaming?.lastCheckedAt?.slice(0, 16) ?? "recently"} · merged ${lastReport.mergedGroups.length}, consolidated ${lastReport.edgesConsolidated} edge(s)`
+      : `Enabled · ${lastReport.reason}`;
+  } else {
+    statusEl.textContent = "Enabled · waiting for idle AC window (local-only)";
+  }
+
+  const syncStatusEl = document.getElementById("sync-summary-status");
+  if (syncStatusEl && view.sync) {
+    const listenerState = view.sync.listenerRunning
+      ? `listener ${view.sync.listenerUrl ?? "on"}`
+      : view.sync.listenerEnabled
+        ? "listener enabled (stopped)"
+        : "/sync listener off by default";
+    const initLabel = view.sync.initialized
+      ? `Active (${view.sync.nodeId ?? "local"})`
+      : "Lazy (not initialized)";
+    syncStatusEl.textContent = `${initLabel} · ${view.sync.pairedPeers} paired peer(s) · ${view.sync.recordCount} record(s) · ${listenerState}`;
+  }
+}
+
 export function refreshMemoryManager(onView: (fresh: SettingsView) => void): void {
   void bridge
     .listMemories()
@@ -272,6 +304,44 @@ export function refreshMemoryManager(onView: (fresh: SettingsView) => void): voi
 }
 
 export function wireMemoryManager(onView: (fresh: SettingsView) => void): void {
+  const dreamToggle = element<HTMLInputElement>("nightlyHygiene");
+  dreamToggle.addEventListener("change", () => {
+    void bridge
+      .save({ tier10: { nightlyHygiene: dreamToggle.checked } })
+      .then((fresh) => {
+        onView(fresh);
+        stamp(dreamToggle.checked ? "Idle dreaming enabled" : "Idle dreaming disabled");
+      })
+      .catch((err: unknown) => {
+        element("dreaming-status").textContent = stripIpcError(err, "Could not update dreaming setting.");
+      });
+  });
+
+  const dreamRunBtn = element<HTMLButtonElement>("dreaming-run-btn");
+  dreamRunBtn.addEventListener("click", () => {
+    dreamRunBtn.disabled = true;
+    void bridge
+      .runDreamingNow()
+      .then((res) => {
+        if (res.ok) {
+          onView(res.view);
+          element("dreaming-status").textContent = res.report.ran
+            ? `Ran local dreaming pass (merged ${res.report.mergedGroups.length}, edges ${res.report.edgesConsolidated}).`
+            : res.report.reason;
+          stamp(res.report.ran ? "Dreaming pass complete" : "Dreaming deferred");
+        } else {
+          element("dreaming-status").textContent = res.error;
+          stamp("Dreaming check failed", true);
+        }
+      })
+      .catch((err: unknown) => {
+        element("dreaming-status").textContent = stripIpcError(err, "Could not run dreaming check.");
+      })
+      .finally(() => {
+        dreamRunBtn.disabled = false;
+      });
+  });
+
   const searchInput = element<HTMLInputElement>("memory-search");
   searchInput.addEventListener("input", () => {
     searchQuery = searchInput.value;

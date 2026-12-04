@@ -462,6 +462,7 @@ interface MemoryConnectorManagerLike {
     errors?: readonly string[];
     records?: readonly MemoryConnectorRecordLike[];
   }>;
+  search?(query: string, limit?: number): readonly MemoryConnectorRecordLike[];
 }
 
 interface MemoryConnectorsModuleLike extends Record<string, unknown> {
@@ -1207,10 +1208,11 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       ];
 
       for (const expected of expectedQueries) {
-        const hits = memory.search(expected.query, 5);
+        const hits = manager.search ? manager.search(expected.query, 5) : [];
         expect(hits.length).toBeGreaterThan(0);
         const serializedHits = JSON.stringify(hits);
         expect(serializedHits).toContain(expected.uriFragment);
+        expect(memory.search(expected.query, 5)).toEqual([]);
         if (ingestRes.records && ingestRes.records.length > 0) {
           expect(
             ingestRes.records.some(
@@ -1278,7 +1280,7 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
         title: "architecture-notes.md",
         timestamp: "2026-12-01T12:02:00.000Z",
       });
-      expect(allowedRes.persisted).toBe(true);
+      expect(allowedRes.persisted).toBe(false);
 
       const indexedEntries = enabledConnector.entries();
       expect(
@@ -1291,9 +1293,20 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       ).toBe(true);
       expect(indexedEntries.some((e) => e.app === "KeePassXC")).toBe(false);
 
-      const memHits = memory.search("architecture-notes", 5);
-      expect(memHits.length).toBeGreaterThan(0);
-      expect(JSON.stringify(memHits)).toContain("2026-12-01T12:02:00.000Z");
+      // Strictly RAM-only (F18c): never written to MemoryStore or SQLite screen_timeline
+      expect(memory.search("architecture-notes", 5)).toEqual([]);
+      const hasTimelineTable = Boolean(
+        store.one<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screen_timeline'",
+        ),
+      );
+      expect(
+        hasTimelineTable
+          ? (store.one<{ n: number }>("SELECT COUNT(*) AS n FROM screen_timeline")?.n ?? 0)
+          : 0,
+      ).toBe(0);
+      await enabledConnector.stop?.();
+      expect(enabledConnector.entries()).toEqual([]);
     });
   });
 

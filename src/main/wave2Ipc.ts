@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { ipcMain } from "electron";
 import type { Config, ConfigStore } from "../core/config.ts";
+import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
 import type { ExclusionPolicy, ExclusionRuleInput } from "../core/exclusionPolicy.ts";
 import { inspectMemoryItem } from "../core/learned.ts";
@@ -17,7 +18,10 @@ import {
 } from "../core/pluginSigning.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
 import type { HerStore } from "../core/store.ts";
-import { loadOrCreateUserSyncIdentity } from "../core/sync/memorySyncBridge.ts";
+import {
+  loadOrCreateUserSyncIdentity,
+  type MemorySyncBridge,
+} from "../core/sync/memorySyncBridge.ts";
 import { VaultRagIndex } from "../core/vaultRag.ts";
 import { isPrivateLanHost } from "../core/workerMesh.ts";
 import type {
@@ -50,15 +54,27 @@ export interface Wave2IpcDeps {
   dataDir?: string;
   pluginsDir?: string;
   localNodeId?: string;
-  memoryStore?: MemoryStore;
-  store?: HerStore;
-  episodicGraph?: EpisodicGraph;
-  exclusionPolicy?: ExclusionPolicy;
+  encryptedStore?: EncryptedStore | (() => EncryptedStore | null | undefined);
+  memoryStore?: MemoryStore | (() => MemoryStore | null | undefined);
+  store?: HerStore | (() => HerStore | null | undefined);
+  episodicGraph?: EpisodicGraph | (() => EpisodicGraph | null | undefined);
+  exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined);
+  syncEngine?: PeerStateSyncEngine | (() => PeerStateSyncEngine | null | undefined);
+  syncBridge?: MemorySyncBridge | (() => MemorySyncBridge | null | undefined);
+  ensureSync?: () => { engine: PeerStateSyncEngine; bridge: MemorySyncBridge } | null | undefined;
   platform?: NodeJS.Platform;
   probeBwrap?: () => Promise<boolean>;
   trustedPublicKeysPem?: readonly string[];
   onPluginsChanged?: () => Promise<void> | void;
+  onVaultChanged?: () => Promise<void> | void;
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
+}
+
+function resolveMaybeGetter<T>(value: T | (() => T | null | undefined) | undefined): T | undefined {
+  if (typeof value === "function") {
+    return (value as () => T | null | undefined)() ?? undefined;
+  }
+  return value ?? undefined;
 }
 
 function fingerprintPem(pem: string): string {
@@ -183,9 +199,21 @@ function loadBundledPluginManifests(pluginsDir: string): DiscoveredPluginEntry[]
 }
 
 function createSyncEngine(deps: Wave2IpcDeps): PeerStateSyncEngine {
+  const injected = resolveMaybeGetter(deps.syncEngine);
+  if (injected) {
+    for (const peer of deps.config.value.wave2.lanPeers) {
+      injected.trustPeer(peer.id, peer.publicKeyPem);
+    }
+    return injected;
+  }
   const nodeId = deps.localNodeId ?? `desktop-${createHash("sha1").update(deps.workspaceDir).digest("hex").slice(0, 8)}`;
   const keyDir = deps.dataDir ?? join(deps.workspaceDir, ".astra-sync");
-  const identity = loadOrCreateUserSyncIdentity(nodeId, keyDir);
+  const enc =
+    resolveMaybeGetter(deps.encryptedStore) ??
+    resolveMaybeGetter(deps.store)?.getEncryptedStore() ??
+    resolveMaybeGetter(deps.memoryStore)?.getEncryptedStore() ??
+    undefined;
+  const identity = loadOrCreateUserSyncIdentity(nodeId, keyDir, enc);
   const trustedPeers: Record<string, string> = {};
   for (const peer of deps.config.value.wave2.lanPeers) {
     trustedPeers[peer.id] = peer.publicKeyPem;
@@ -208,6 +236,10 @@ export async function buildWave2Snapshot(
     | "dataDir"
     | "pluginsDir"
     | "localNodeId"
+    | "encryptedStore"
+    | "store"
+    | "memoryStore"
+    | "syncEngine"
     | "platform"
     | "probeBwrap"
     | "trustedPublicKeysPem"
@@ -349,7 +381,34 @@ export interface Wave2IpcController {
 export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
   let ipcRegistered = false;
   const pluginsDir = deps.pluginsDir ?? join(process.cwd(), "plugins");
-  const syncEngine = createSyncEngine(deps);
+  let fallbackSyncEngine: PeerStateSyncEngine | null = null;
+
+  const getSyncEngine = (): PeerStateSyncEngine => {
+    const fromEnsure = deps.ensureSync?.();
+    if (fromEnsure?.engine) {
+      for (const peer of deps.config.value.wave2.lanPeers) {
+        fromEnsure.engine.trustPeer(peer.id, peer.publicKeyPem);
+      }
+      return fromEnsure.engine;
+    }
+    const fromDep = resolveMaybeGetter(deps.syncEngine);
+    if (fromDep) {
+      for (const peer of deps.config.value.wave2.lanPeers) {
+        fromDep.trustPeer(peer.id, peer.publicKeyPem);
+      }
+      return fromDep;
+    }
+    if (!fallbackSyncEngine) {
+      fallbackSyncEngine = createSyncEngine(deps);
+    }
+    return fallbackSyncEngine;
+  };
+
+  const getSyncBridge = (): MemorySyncBridge | undefined => {
+    const fromEnsure = deps.ensureSync?.();
+    if (fromEnsure?.bridge) return fromEnsure.bridge;
+    return resolveMaybeGetter(deps.syncBridge);
+  };
 
   function fromAuthorized(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
     return deps.isAuthorizedSender ? deps.isAuthorizedSender(event) : false;
@@ -363,7 +422,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
       if (!fromAuthorized(event)) {
         throw new Error("Unauthorized IPC sender for Wave 2 Control.");
       }
-      return buildWave2Snapshot({ ...deps, pluginsDir }, syncEngine);
+      return buildWave2Snapshot({ ...deps, pluginsDir }, getSyncEngine());
     });
 
     ipcMain.handle(
@@ -393,6 +452,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           vaultRoots: [...existing, check.realPath],
         };
         await deps.config.update({ wave2: nextWave2 });
+        await deps.onVaultChanged?.();
         return {
           ok: true,
           message: `Approved Vault folder "${check.realPath}" (${stats.filesScanned} file(s), ${stats.totalChunks} chunk(s), ${stats.filesSkippedUnsafe} blocked unsafe path(s)).`,
@@ -415,6 +475,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         await deps.config.update({
           wave2: { ...deps.config.value.wave2, vaultRoots: nextRoots },
         });
+        await deps.onVaultChanged?.();
         return { ok: true, message: `Revoked Vault RAG folder "${target}".` };
       },
     );
@@ -466,7 +527,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (remaining.length >= 24) {
           return { ok: false, message: "Maximum of 24 paired LAN nodes reached." };
         }
-        syncEngine.trustPeer(id, pem);
+        getSyncEngine().trustPeer(id, pem);
         await deps.config.update({
           wave2: {
             ...deps.config.value.wave2,
@@ -491,7 +552,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (nextPeers.length === deps.config.value.wave2.lanPeers.length) {
           return { ok: false, message: `Peer "${target}" not found.` };
         }
-        syncEngine.revokePeer(target);
+        getSyncEngine().revokePeer(target);
         await deps.config.update({
           wave2: { ...deps.config.value.wave2, lanPeers: nextPeers },
         });
@@ -516,14 +577,22 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           return { ok: false, message: `Peer "${peer.id}" has malformed endpoint "${peer.endpoint}".` };
         }
         const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+        const syncEngine = getSyncEngine();
+        const syncBridge = getSyncBridge();
         syncEngine.trustPeer(peer.id, peer.publicKeyPem);
         try {
+          if (syncBridge) {
+            await syncBridge.pushLocalChanges();
+          }
           const res = await syncWithLanPeer({
             engine: syncEngine,
             host: parsed.hostname,
             port,
             timeoutMs: 4000,
           });
+          if (res.ok && syncBridge) {
+            await syncBridge.applyRemoteChanges();
+          }
           return {
             ok: res.ok,
             message: res.ok
@@ -594,11 +663,13 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.memoryStore) {
+        const memoryStore = resolveMaybeGetter(deps.memoryStore);
+        const exclusionPolicy = resolveMaybeGetter(deps.exclusionPolicy);
+        if (!memoryStore) {
           return { ok: false, message: "MemoryStore not attached." };
         }
-        const mem = deps.memoryStore.get(String(id ?? "").trim());
-        if (!mem || deps.exclusionPolicy?.isMemoryExcluded(mem)) {
+        const mem = memoryStore.get(String(id ?? "").trim());
+        if (!mem || exclusionPolicy?.isMemoryExcluded(mem)) {
           return { ok: false, message: `Memory "${id}" not found.` };
         }
         return { ok: true, message: "Memory found.", detail: inspectMemoryItem(mem) };
@@ -614,16 +685,17 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.memoryStore) {
+        const memoryStore = resolveMaybeGetter(deps.memoryStore);
+        if (!memoryStore) {
           return { ok: false, message: "MemoryStore not attached." };
         }
         const cleanId = String(patch?.id ?? "").trim();
-        let updated = deps.memoryStore.get(cleanId) ?? null;
+        let updated = memoryStore.get(cleanId) ?? null;
         if (!updated) {
           return { ok: false, message: `Memory "${cleanId}" not found.` };
         }
         if (patch.text !== undefined) {
-          updated = await deps.memoryStore.update(cleanId, patch.text, {
+          updated = await memoryStore.update(cleanId, patch.text, {
             kind: patch.kind,
             points: patch.points,
             reason: patch.reason,
@@ -631,7 +703,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           });
         }
         if (updated && patch.pinned !== undefined) {
-          updated = await deps.memoryStore.pin(cleanId, patch.pinned);
+          updated = await memoryStore.pin(cleanId, patch.pinned);
         }
         return updated
           ? { ok: true, message: `Updated memory "${cleanId}".`, detail: inspectMemoryItem(updated) }
@@ -645,10 +717,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.memoryStore) {
+        const memoryStore = resolveMaybeGetter(deps.memoryStore);
+        if (!memoryStore) {
           return { ok: false, message: "MemoryStore not attached." };
         }
-        const ok = await deps.memoryStore.forget(String(id ?? "").trim());
+        const ok = await memoryStore.forget(String(id ?? "").trim());
         return ok
           ? { ok: true, message: `Forgot memory "${id}".` }
           : { ok: false, message: `Memory "${id}" not found.` };
@@ -664,12 +737,14 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.episodicGraph) {
+        const episodicGraph = resolveMaybeGetter(deps.episodicGraph);
+        const exclusionPolicy = resolveMaybeGetter(deps.exclusionPolicy);
+        if (!episodicGraph) {
           return { ok: true, message: "No episodic graph attached.", detail: [] };
         }
-        const episodes = deps.episodicGraph.queryEpisodes({
+        const episodes = episodicGraph.queryEpisodes({
           ...filter,
-          exclusionPolicy: deps.exclusionPolicy,
+          exclusionPolicy,
         });
         return { ok: true, message: `Found ${episodes.length} episode(s).`, detail: episodes };
       },
@@ -679,7 +754,8 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
       if (!fromAuthorized(event)) {
         return { ok: false, message: "Unauthorized caller." };
       }
-      const rules = deps.exclusionPolicy?.listRules() ?? [];
+      const exclusionPolicy = resolveMaybeGetter(deps.exclusionPolicy);
+      const rules = exclusionPolicy?.listRules() ?? [];
       return { ok: true, message: `${rules.length} exclusion rule(s).`, detail: rules };
     });
 
@@ -689,11 +765,12 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.exclusionPolicy) {
+        const exclusionPolicy = resolveMaybeGetter(deps.exclusionPolicy);
+        if (!exclusionPolicy) {
           return { ok: false, message: "ExclusionPolicy not attached." };
         }
         try {
-          const added = deps.exclusionPolicy.addRule(rule);
+          const added = exclusionPolicy.addRule(rule);
           return { ok: true, message: `Added exclusion rule "${added.id}".`, detail: added };
         } catch (error) {
           return {
@@ -710,11 +787,12 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!fromAuthorized(event)) {
           return { ok: false, message: "Unauthorized caller." };
         }
-        if (!deps.exclusionPolicy) {
+        const exclusionPolicy = resolveMaybeGetter(deps.exclusionPolicy);
+        if (!exclusionPolicy) {
           return { ok: false, message: "ExclusionPolicy not attached." };
         }
         try {
-          const removed = deps.exclusionPolicy.removeRule(String(id ?? "").trim());
+          const removed = exclusionPolicy.removeRule(String(id ?? "").trim());
           return removed
             ? { ok: true, message: `Removed exclusion rule "${id}".` }
             : { ok: false, message: `Exclusion rule "${id}" not found.` };
@@ -730,6 +808,6 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
 
   return {
     registerIpc,
-    engine: () => syncEngine,
+    engine: getSyncEngine,
   };
 }

@@ -314,6 +314,24 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       "今日の予定は",
     ],
   },
+  [TOOLS.searchConnectors]: {
+    words:
+      /\b(?:connectors?|email|emails|inbox|mbox|chat logs?|browser history|transcripts?|screen timeline)\b|メール|チャット|履歴|議事録|邮件|聊天记录|浏览历史/i,
+    sayings: [
+      "search my email connector for the report",
+      "check my chat logs or browser history exports",
+      "look up what was in the meeting transcript or screen timeline",
+      "メールコネクタから探して",
+    ],
+  },
+  [TOOLS.activateSkill]: {
+    words: /\b(?:skill\.md|imported skill|activate_skill|activate skill|list skills)\b/i,
+    sayings: [
+      "activate that imported SKILL.md skill",
+      "list available imported skills",
+      "load instructions from my skill file",
+    ],
+  },
 };
 
 /** A machine's name is as good as the word "server": "how is aw-runner doing?" */

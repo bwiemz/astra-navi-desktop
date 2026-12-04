@@ -16,6 +16,54 @@ export const StationAccountSchema = z.object({
   password: z.string().max(200),
 });
 
+const ConnectorSinglePatchSchema = z
+  .strictObject({
+    enabled: z.boolean().optional(),
+    scopeConfirmed: z.boolean().optional(),
+    sources: z.array(z.string().max(500)).max(64).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.enabled === true && val.scopeConfirmed !== true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["scopeConfirmed"],
+        message: "Explicit scopeConfirmed: true is required before enabling a connector.",
+      });
+    }
+  });
+
+const FilesConnectorPatchSchema = z
+  .strictObject({
+    enabled: z.boolean().optional(),
+    scopeConfirmed: z.boolean().optional(),
+    sources: z.array(z.string().max(500)).max(64).optional(),
+    approvedRoots: z.array(z.string().max(500)).max(16).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.enabled === true && val.scopeConfirmed !== true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["scopeConfirmed"],
+        message: "Explicit scopeConfirmed: true is required before enabling a connector.",
+      });
+    }
+  });
+
+export const EnableConnectorIpcSchema = z.strictObject({
+  kind: z.string().min(1).max(40),
+  scopePromptConfirmed: z.literal(true),
+  sources: z.array(z.string().max(500)).max(64).optional(),
+  approvedRoots: z.array(z.string().max(500)).max(16).optional(),
+});
+
+export const MigrationIpcSchema = z.strictObject({
+  from: z.enum(["openclaw", "hermes"]),
+  sourceDir: z.string().max(500).optional(),
+  applySoul: z.boolean().optional(),
+  applyMemories: z.boolean().optional(),
+  applyMcpServers: z.boolean().optional(),
+});
+
 export const SettingsPatchSchema = z
   .object({
     // "auto", a built-in tier, a rolling catalog preset, or a model file of the user's own.
@@ -191,6 +239,31 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    connectors: z
+      .strictObject({
+        files: FilesConnectorPatchSchema.optional(),
+        email: ConnectorSinglePatchSchema.optional(),
+        chat: ConnectorSinglePatchSchema.optional(),
+        browser: ConnectorSinglePatchSchema.optional(),
+        calendar: ConnectorSinglePatchSchema.optional(),
+        transcript: ConnectorSinglePatchSchema.optional(),
+        screenTimeline: ConnectorSinglePatchSchema.optional(),
+      })
+      .superRefine((val, ctx) => {
+        const enabledEntries = Object.entries(val).filter(
+          ([, entry]) => entry !== undefined && entry.enabled === true,
+        );
+        if (enabledEntries.length > 1) {
+          ctx.addIssue({
+            code: "custom",
+            message: "Only one connector may be enabled per explicit opt-in change.",
+          });
+        }
+      }),
+    offline: z.strictObject({
+      forced: z.boolean().optional(),
+      autoDetect: z.boolean().optional(),
+    }),
   })
   .partial()
   .strict();

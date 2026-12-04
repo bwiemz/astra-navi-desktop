@@ -826,9 +826,72 @@ const settings = createSettingsController({
         lanOptIn: config.value.listeners.wyoming.lanOptIn,
         error: null,
       },
+      sync: {
+        enabled: config.value.listeners.sync.enabled,
+        running: false,
+        host: config.value.listeners.sync.host,
+        port: config.value.listeners.sync.port,
+        baseUrl: null,
+        lanOptIn: config.value.listeners.sync.lanOptIn,
+        error: null,
+      },
     },
   onListenersChanged: async () => {
     await daemon?.syncListenersFromConfig();
+  },
+  connectorManager: () => daemon?.getConnectorManager() ?? null,
+  onConnectorsChanged: async () => {
+    await daemon?.syncConnectorsFromConfig();
+  },
+  dreamingStatus: () =>
+    daemon?.getDreamingStatus() ?? {
+      enabled: config.value.tier10.nightlyHygiene === true,
+      localOnly: true,
+      running: false,
+      lastCheckedAt: null,
+      lastReport: null,
+    },
+  onDreamingChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  runDreamingNow: async () => {
+    if (!daemon) {
+      throw new Error("AstraDaemon is not running.");
+    }
+    return daemon.runDreamingNow();
+  },
+  offlineState: () => daemon?.getOfflineCoordinator()?.getState() ?? null,
+  onOfflineChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  checkConnectivity: async () => {
+    const coord = daemon?.getOfflineCoordinator();
+    if (!coord) return null;
+    return coord.checkConnectivity({ forceProbe: true });
+  },
+  replayOfflineOutbox: async () => {
+    const coord = daemon?.getOfflineCoordinator();
+    if (!coord) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
+    return coord.replayOutbox();
+  },
+  syncStatus: () =>
+    daemon?.getSyncStatus() ?? {
+      initialized: false,
+      nodeId: null,
+      pairedPeers: config.value.wave2.lanPeers.length,
+      recordCount: 0,
+      listenerEnabled: config.value.listeners.sync.enabled,
+      listenerRunning: false,
+      listenerUrl: null,
+    },
+  listSkills: async () => daemon?.listSkills() ?? [],
+  previewMigration: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.previewMigration(input);
+  },
+  applyMigration: async (input) => {
+    if (!daemon) throw new Error("AstraDaemon is not running.");
+    return daemon.applyMigration(input);
   },
   detectGameOnCard: gameOnCard,
   recall: () => daemon?.getRecall() ?? null,
@@ -845,6 +908,14 @@ const workbench = createWorkbenchController({
   onPluginsChanged: async () => {
     await daemon?.syncPluginsFromConfig();
   },
+  onVaultChanged: () => {
+    daemon?.syncRoutingAndOfflineFromConfig();
+  },
+  encryptedStore: () => daemon?.getEncryptedStore() ?? null,
+  exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
+  syncEngine: () => daemon?.getSyncEngine() ?? null,
+  syncBridge: () => daemon?.getSyncBridge() ?? null,
+  ensureSync: () => (daemon ? daemon.ensureSyncSubsystem() : null),
   board: () => daemon?.getMissionBoard() ?? null,
   approvalDesk: () => daemon?.getApprovalDesk() ?? null,
   memoryStore: () => daemon?.getMemoryStore() ?? null,

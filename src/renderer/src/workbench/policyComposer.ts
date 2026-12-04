@@ -178,7 +178,7 @@ export function renderWorkbenchPolicyPanel(
     el(
       "p",
       "muted",
-      "All flags default off. Runtime-wired flags (such as signedPlugins, modelCascade, semanticBridges, and sessionContinuity) take effect when enabled; remaining M5 staging flags persist preferences without activating unshipped modules.",
+      "All flags default off. Wired runtime flags (such as signedPlugins, nightlyHygiene, modelCascade, semanticBridges, and sessionContinuity) take effect when enabled and are audited by ruleAudit; preference-only flags persist configuration safely off by default.",
     ),
   );
   const expGrid = el("div", "option-grid");

@@ -1,13 +1,49 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
 import type { ProviderLocality } from "./providers/types.ts";
+
+export type NetworkInterfacesProvider = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+
+/**
+ * Zero-packet, zero-DNS synchronous check inspecting OS network interfaces.
+ * Returns `true` iff at least one non-internal, non-link-local IPv4/IPv6 address exists.
+ */
+export function hasRoutableNetworkInterface(
+  interfacesProvider: NetworkInterfacesProvider = networkInterfaces,
+): boolean {
+  try {
+    const map = interfacesProvider();
+    for (const entries of Object.values(map)) {
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.internal) continue;
+        const addr = entry.address.trim().toLowerCase();
+        if (!addr) continue;
+        const fam = entry.family as string | number;
+        if (fam === "IPv4" || fam === 4) {
+          if (addr.startsWith("169.254.") || addr === "127.0.0.1" || addr === "0.0.0.0") continue;
+          return true;
+        }
+        if (fam === "IPv6" || fam === 6) {
+          if (addr === "::1" || addr === "::" || addr.startsWith("fe80:")) continue;
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export interface OfflineState {
   online: boolean;
   mode: "normal" | "offline_reduced";
   reason: string | null;
   forcedOffline: boolean;
+  autoDetect: boolean;
   lastCheckedAt: string | null;
   queuedJobs: number;
 }
@@ -21,11 +57,13 @@ export interface DeferredOutboxJob {
   attempts: number;
 }
 
-export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<boolean>;
+export type OutboxReplayResult = boolean | "skip";
+export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<OutboxReplayResult>;
 
 export interface OfflineCoordinatorOptions {
   outboxFile?: string;
   forcedOffline?: boolean;
+  autoDetect?: boolean;
   initialOnline?: boolean;
   probeConnectivity?: () => Promise<boolean>;
   onReplayJob?: OutboxReplayHandler;
@@ -39,6 +77,7 @@ export class OfflineCoordinator {
   private onReplayJob?: OutboxReplayHandler;
   private online: boolean;
   private forcedOffline: boolean;
+  private autoDetect: boolean;
   private reason: string | null;
   private lastCheckedAt: string | null = null;
   private outbox: DeferredOutboxJob[] = [];
@@ -52,6 +91,7 @@ export class OfflineCoordinator {
     this.onReplayJob = options.onReplayJob;
     this.onStateChange = options.onStateChange;
     this.forcedOffline = options.forcedOffline === true;
+    this.autoDetect = options.autoDetect !== false;
     this.online = options.initialOnline ?? true;
     this.reason = this.forcedOffline
       ? "Offline reduced mode forced by user."
@@ -130,9 +170,28 @@ export class OfflineCoordinator {
       mode,
       reason: this.reason,
       forcedOffline: this.forcedOffline,
+      autoDetect: this.autoDetect,
       lastCheckedAt: this.lastCheckedAt,
       queuedJobs: this.outbox.length,
     };
+  }
+
+  setAutoDetect(enabled: boolean): OfflineState {
+    this.autoDetect = enabled;
+    const state = this.getState();
+    this.onStateChange?.(state);
+    return state;
+  }
+
+  /** Zero-packet passive interface update without emitting outbound probes. */
+  refreshFromNetworkInterfaces(
+    interfacesProvider: NetworkInterfacesProvider = networkInterfaces,
+  ): OfflineState {
+    const hasNic = hasRoutableNetworkInterface(interfacesProvider);
+    if (!hasNic) {
+      return this.setOnline(false, "No active non-loopback network interface detected.");
+    }
+    return this.setOnline(true);
   }
 
   isOffline(): boolean {
@@ -190,8 +249,11 @@ export class OfflineCoordinator {
     return state;
   }
 
-  async checkConnectivity(): Promise<OfflineState> {
+  async checkConnectivity(options?: { forceProbe?: boolean }): Promise<OfflineState> {
     await this.load();
+    if (!this.autoDetect && !options?.forceProbe) {
+      return this.getState();
+    }
     if (!this.probeConnectivity) {
       this.lastCheckedAt = new Date().toISOString();
       if (!this.isOffline() && this.onReplayJob && this.outbox.length > 0) {
@@ -270,14 +332,16 @@ export class OfflineCoordinator {
     let failed = 0;
     const remaining: DeferredOutboxJob[] = [];
     for (const job of this.outbox) {
-      let ok: boolean;
+      let outcome: OutboxReplayResult;
       try {
-        ok = await fn(job);
+        outcome = await fn(job);
       } catch {
-        ok = false;
+        outcome = false;
       }
-      if (ok) {
+      if (outcome === true) {
         replayed += 1;
+      } else if (outcome === "skip") {
+        remaining.push(job);
       } else {
         failed += 1;
         remaining.push({ ...job, attempts: job.attempts + 1 });

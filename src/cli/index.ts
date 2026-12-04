@@ -12,6 +12,16 @@ import {
 import type { ProviderKind } from "../core/providers/types.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
 import { KeyUnavailableError } from "../core/encryptedStore.ts";
+import {
+  requireSingleConnectorKind,
+  type ConnectorScopePrompt,
+  type ConnectorStatusView,
+} from "../core/memoryConnectors/types.ts";
+import {
+  formatMigrationReport,
+  runAgentMigration,
+  type MigrationSourceKind,
+} from "../core/migrationImport.ts";
 import { DaemonIpcClient, resolveLocalIpcPrincipal } from "../daemon/ipcServer.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
@@ -36,11 +46,13 @@ export interface CliDeps {
 interface ParsedArgs {
   positional: string[];
   flags: Record<string, string | boolean>;
+  multiFlags: Record<string, string[]>;
 }
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     if (arg === "--") {
@@ -50,7 +62,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        flags[key] = val;
+        (multiFlags[key] ??= []).push(val);
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
@@ -63,9 +78,15 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           key !== "dry-run" &&
           key !== "consent-remote" &&
           key !== "yes-remote" &&
+          key !== "confirm-scope" &&
+          key !== "apply-soul" &&
+          key !== "apply-memories" &&
+          key !== "apply-mcp" &&
+          key !== "strict" &&
           key !== "help"
         ) {
           flags[key] = next;
+          (multiFlags[key] ??= []).push(next);
           i += 1;
         } else {
           flags[key] = true;
@@ -79,7 +100,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     positional.push(arg);
   }
-  return { positional, flags };
+  return { positional, flags, multiFlags };
 }
 
 function printHelp(out: CliOutputStream): void {
@@ -99,8 +120,12 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
-      "  astra offline on | off | replay [--json]",
+      "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra dream status | enable | disable | run [--json]",
+      "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
+      "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
       "  astra daemon start [--foreground] | stop | status [--json]",
@@ -169,7 +194,7 @@ export async function runCli(
 ): Promise<number> {
   const out = deps.stdout ?? process.stdout;
   const err = deps.stderr ?? process.stderr;
-  const { positional, flags } = parseArgs(argv);
+  const { positional, flags, multiFlags } = parseArgs(argv);
   const asJson = flags["json"] === true;
   const standalone = flags["standalone"] === true;
 
@@ -459,6 +484,48 @@ export async function runCli(
         return 0;
       }
 
+      if (sub === "check") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.check"),
+          async (d) =>
+            (await d.getOfflineCoordinator()?.checkConnectivity({ forceProbe: true })) ?? null,
+        );
+        const st = result as { online?: boolean; mode?: string; autoDetect?: boolean } | null;
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? true}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "auto") {
+        const arg = positional[2]?.toLowerCase();
+        if (arg !== "on" && arg !== "off") {
+          throw new Error("Usage: astra offline auto <on|off>");
+        }
+        const autoDetect = arg === "on";
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("offline.setAutoDetect", { autoDetect }),
+          async (d) => {
+            const state = d.getOfflineCoordinator()?.setAutoDetect(autoDetect) ?? null;
+            const cfg = d.getConfigStore();
+            await cfg.update({ offline: { ...cfg.value.offline, autoDetect } });
+            return state;
+          },
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Offline auto-detection: ${autoDetect ? "ON" : "OFF"}\n`,
+        );
+        return 0;
+      }
+
       throw new Error(`Unknown offline subcommand: ${sub}`);
     }
 
@@ -532,6 +599,378 @@ export async function runCli(
       }
 
       throw new Error(`Unknown plugin subcommand: ${sub}`);
+    }
+
+    if (cmd === "connectors") {
+      const formatScopePrompt = (prompt: ConnectorScopePrompt): string => {
+        const lines = [
+          `Connector: ${prompt.kind} (${prompt.title})`,
+          `Scope: ${prompt.scopeSummary}`,
+          `Inputs: ${prompt.inputsAccessed}`,
+          `Local-only: ${prompt.localOnly} | Untrusted input: ${prompt.untrustedInput}`,
+        ];
+        if (prompt.thirdPartyDataNotice) {
+          lines.push("Notice: Contains third-party communications/data from other people.");
+        }
+        if (prompt.ramOnly) {
+          lines.push("Notice: Kept in volatile RAM only; zero titles/URLs written to disk.");
+        }
+        return lines.join("\n");
+      };
+
+      if (sub === "list" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.list"),
+          (d) => Promise.resolve(d.getConnectorManager()?.listConnectors() ?? []),
+        );
+        const connectors = result as ConnectorStatusView[];
+        if (asJson) {
+          out.write(`${JSON.stringify({ connectors }, null, 2)}\n`);
+        } else {
+          for (const c of connectors) {
+            out.write(
+              `- ${c.kind}: ${c.enabled ? "enabled" : "off"} (scopeConfirmed=${c.scopeConfirmed}, sources=${c.sources.length}${c.ramOnly ? ", ram-only" : ""})\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === "scope") {
+        const kind = requireSingleConnectorKind(positional[2]);
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.scope", { kind }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return Promise.resolve(mgr.getScopePrompt(kind));
+          },
+        );
+        const prompt = result as ConnectorScopePrompt;
+        if (asJson) {
+          out.write(`${JSON.stringify(prompt, null, 2)}\n`);
+        } else {
+          out.write(`${formatScopePrompt(prompt)}\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "enable") {
+        const kind = requireSingleConnectorKind(positional[2]);
+        const { result: scopeRes } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.scope", { kind }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return Promise.resolve(mgr.getScopePrompt(kind));
+          },
+        );
+        const scopePrompt = scopeRes as ConnectorScopePrompt;
+        let confirmed = flags["confirm-scope"] === true;
+        if (!confirmed) {
+          const stdinStream = deps.stdin ?? process.stdin;
+          const isTty = (stdinStream as { isTTY?: boolean }).isTTY === true;
+          if (!isTty || asJson) {
+            throw new Error(
+              `Scope prompt confirmation required to enable connector "${kind}". Review with "astra connectors scope ${kind}" and pass --confirm-scope.`,
+            );
+          }
+          out.write(`${formatScopePrompt(scopePrompt)}\n`);
+          out.write(`Enable connector "${kind}" with this scope? [y/N] `);
+          const rl = createInterface({ input: stdinStream });
+          try {
+            const answer = await rl.question("");
+            confirmed = /^(?:y|yes)$/i.test(answer.trim());
+          } finally {
+            rl.close();
+          }
+          if (!confirmed) {
+            throw new Error(`Connector "${kind}" enable aborted: scope confirmation declined.`);
+          }
+        }
+        const sourceArgs = [
+          ...(multiFlags["source"] ?? []),
+          ...(multiFlags["sources"] ?? []).flatMap((s) => s.split(",")),
+        ]
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const rootArgs = (multiFlags["root"] ?? []).map((r) => r.trim()).filter(Boolean);
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            c.call("connectors.enable", {
+              kind,
+              scopePromptConfirmed: true,
+              ...(sourceArgs.length > 0 ? { sources: sourceArgs } : {}),
+              ...(rootArgs.length > 0 ? { approvedRoots: rootArgs } : {}),
+            }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return mgr.enableConnector(kind, {
+              scopePromptConfirmed: true,
+              ...(sourceArgs.length > 0 ? { sources: sourceArgs } : {}),
+              ...(rootArgs.length > 0 ? { approvedRoots: rootArgs } : {}),
+            });
+          },
+        );
+        const view = result as ConnectorStatusView;
+        if (asJson) {
+          out.write(`${JSON.stringify(view, null, 2)}\n`);
+        } else {
+          out.write(`Enabled connector "${view.kind}" (${view.title}).\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "disable") {
+        const kind = requireSingleConnectorKind(positional[2]);
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.disable", { kind }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return mgr.disableConnector(kind);
+          },
+        );
+        const view = result as ConnectorStatusView;
+        if (asJson) {
+          out.write(`${JSON.stringify(view, null, 2)}\n`);
+        } else {
+          out.write(`Disabled connector "${view.kind}".\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "ingest") {
+        const kind = requireSingleConnectorKind(positional[2]);
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.ingest", { kind }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return mgr.ingestConnector(kind);
+          },
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const r = result as { ingested: number; skipped: number; errors: string[] };
+          out.write(`Ingested ${r.ingested} record(s) from "${kind}" (skipped ${r.skipped}).\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "search") {
+        const query = positional.slice(2).join(" ").trim();
+        if (!query) throw new Error("Usage: astra connectors search <query> [--limit <n>]");
+        const rawLimit = typeof flags["limit"] === "string" ? Number(flags["limit"]) : 10;
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.round(rawLimit) : 10;
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("connectors.search", { query, limit }),
+          (d) => {
+            const mgr = d.getConnectorManager();
+            if (!mgr) throw new Error("MemoryConnectorManager is not initialized.");
+            return Promise.resolve({ results: mgr.search(query, limit) });
+          },
+        );
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          const r = result as { results: { id: string; sourceKind: string; text: string }[] };
+          if (r.results.length === 0) {
+            out.write("No matching connector records.\n");
+          } else {
+            for (const item of r.results) {
+              out.write(`- [${item.sourceKind}] ${item.id}: ${item.text.slice(0, 120)}\n`);
+            }
+          }
+        }
+        return 0;
+      }
+
+      throw new Error(`Unknown connectors subcommand: ${sub}`);
+    }
+
+    if (cmd === "dream" || cmd === "dreaming") {
+      if (sub === "status" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.status"),
+          (d) => Promise.resolve(d.getDreamingStatus()),
+        );
+        const st = result as { enabled: boolean; localOnly: boolean; running: boolean; lastCheckedAt: string | null };
+        out.write(
+          asJson
+            ? `${JSON.stringify(st, null, 2)}\n`
+            : `enabled=${st.enabled} localOnly=${st.localOnly} running=${st.running} lastCheckedAt=${st.lastCheckedAt ?? "never"}\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "enable" || sub === "disable") {
+        const enabled = sub === "enable";
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.setEnabled", { enabled }),
+          (d) => d.setDreamingEnabled(enabled),
+        );
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Idle dreaming: ${enabled ? "ENABLED" : "DISABLED"} (local-only)\n`,
+        );
+        return 0;
+      }
+
+      if (sub === "run") {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("dreaming.run", {}),
+          (d) => d.runDreamingNow(),
+        );
+        const report = result as { ran: boolean; reason: string; localOnly?: boolean };
+        out.write(
+          asJson
+            ? `${JSON.stringify(report, null, 2)}\n`
+            : `ran=${report.ran} localOnly=${report.localOnly ?? true} reason="${report.reason}"\n`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown dream subcommand: ${sub}`);
+    }
+
+    if (cmd === "import") {
+      const rawFrom = typeof flags["from"] === "string" ? flags["from"].trim().toLowerCase() : "";
+      if (rawFrom !== "openclaw" && rawFrom !== "hermes") {
+        throw new Error('Usage: astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]');
+      }
+      const from = rawFrom as MigrationSourceKind;
+      const sourceDir = typeof flags["source"] === "string" ? flags["source"].trim() : undefined;
+      const targetDir = typeof flags["target"] === "string" ? flags["target"].trim() : undefined;
+      const dryRun = flags["dry-run"] === true;
+      const applySoul = flags["apply-soul"] === true;
+      const applyMemories = flags["apply-memories"] === true;
+      const applyMcpServers = flags["apply-mcp"] === true;
+
+      let report: Awaited<ReturnType<typeof runAgentMigration>>;
+      if (targetDir) {
+        report = await runAgentMigration({
+          from,
+          ...(sourceDir ? { sourceDir } : {}),
+          targetDir,
+          dryRun,
+        });
+      } else if (dryRun) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("migration.preview", { from, ...(sourceDir ? { sourceDir } : {}) }),
+          (d) => d.previewMigration({ from, ...(sourceDir ? { sourceDir } : {}) }),
+        );
+        report = result as Awaited<ReturnType<typeof runAgentMigration>>;
+      } else {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            c.call("migration.apply", {
+              from,
+              ...(sourceDir ? { sourceDir } : {}),
+              applySoul,
+              applyMemories,
+              applyMcpServers,
+            }),
+          (d) =>
+            d.applyMigration({
+              from,
+              ...(sourceDir ? { sourceDir } : {}),
+              applySoul,
+              applyMemories,
+              applyMcpServers,
+            }),
+        );
+        report = result as Awaited<ReturnType<typeof runAgentMigration>>;
+      }
+
+      if (asJson) {
+        out.write(`${JSON.stringify(report, null, 2)}\n`);
+      } else {
+        out.write(`${formatMigrationReport(report)}\n`);
+      }
+      if (flags["strict"] === true && report.securitySummary.blocked) {
+        return 1;
+      }
+      return 0;
+    }
+
+    if (cmd === "sync") {
+      const action = sub ?? "status";
+      const callSyncRpc = async (method: string, rpcParams: Record<string, unknown> = {}) => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Sync handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (action === "status") {
+        const result = (await callSyncRpc("sync.status")) as Record<string, unknown>;
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          out.write(
+            `Sync initialized=${String(result["initialized"])} node=${String(result["nodeId"] ?? "uninitialized")} peers=${String(result["pairedPeers"] ?? 0)} listener=${result["listenerRunning"] ? String(result["listenerUrl"] ?? "on") : "off"}\n`,
+          );
+        }
+        return 0;
+      }
+
+      if (action === "run") {
+        const pushed = await callSyncRpc("sync.push");
+        const peers = await callSyncRpc("sync.syncPeers");
+        const pulled = await callSyncRpc("sync.pull");
+        const summary = { ok: true, push: pushed, peers, pull: pulled };
+        out.write(`${JSON.stringify(summary, null, 2)}\n`);
+        return 0;
+      }
+
+      if (action === "export-key") {
+        const passphrase =
+          typeof flags["passphrase"] === "string" && flags["passphrase"].trim()
+            ? flags["passphrase"]
+            : undefined;
+        const result = await callSyncRpc("sync.exportRecoveryKey", {
+          ...(passphrase ? { passphrase } : {}),
+        });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+
+      throw new Error(`Unknown sync subcommand: ${action}`);
     }
 
     if (cmd === "workflow") {

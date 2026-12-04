@@ -168,6 +168,12 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             port: 0,
             authToken: "astra_tok_wyoming_secret_1234567890",
           },
+          sync: {
+            enabled: false,
+            lanOptIn: false,
+            host: "127.0.0.1",
+            port: 0,
+          },
         },
       });
       await daemon.syncListenersFromConfig();

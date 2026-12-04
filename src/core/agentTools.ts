@@ -15,7 +15,13 @@ import {
   type CausalDryRunner,
   computeDryRunWritePreview,
 } from "./dryRun.ts";
-import { NOTE_KINDS, type Memory, type MemoryStore } from "./memory.ts";
+import { NOTE_KINDS, tokenize, type Memory, type MemoryStore } from "./memory.ts";
+import {
+  frameUntrustedConnectorRecords,
+  normalizeConnectorRecord,
+  type MemoryConnectorManager,
+  type MemoryConnectorRecord,
+} from "./memoryConnectors/index.ts";
 import {
   type ActionPreview,
   buildActionPreview,
@@ -41,6 +47,11 @@ import {
 import { describeRequest } from "./requestWords.ts";
 import { sanitizeExtractedValue, type QuarantinedReader } from "./quarantinedReader.ts";
 import type { Recall } from "./recall.ts";
+import {
+  frameUntrustedSkillInstructions,
+  sanitizeSkillFragment,
+  type SkillMdLoader,
+} from "./skillMdLoader.ts";
 import {
   clip,
   isReadOnlyCommand,
@@ -165,6 +176,10 @@ export interface ToolHost {
   memory: MemoryStore;
   /** Finds memories by meaning. Without it, her recall tool matches on shared words. */
   recall?: Recall;
+  /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
+  connectors?: MemoryConnectorManager;
+  /** Progressive SKILL.md loader (F19b); imported skills are untrusted & never auto-injected. */
+  skillLoader?: SkillMdLoader;
   /** Past conversations, word for word. */
   archive?: ConversationArchive;
   /** How the web is reached. The desktop app supplies a real browser; without it, plain requests. */
@@ -173,6 +188,10 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /** Latches the current turn and session as having read strictly local-only data (F18b). */
+  noteLocalOnly?(): void;
+  /** True when the current turn route leaves this machine (off-machine / cloud). */
+  isOffMachineRoute?(): boolean;
   /**
    * Something on disk has changed. Approvals given "for this chat" are dropped, because
    * the same command may now do something different (a script it runs was rewritten).
@@ -315,8 +334,11 @@ function isDryRunSafeLocalReadOnly(toolName: string, input: unknown): boolean {
     case TOOLS.shipStatus:
     case TOOLS.calculate:
     case TOOLS.recall:
+    case TOOLS.searchConnectors:
     case TOOLS.selfCheck:
       return true;
+    case TOOLS.activateSkill:
+      return action === "list";
     case TOOLS.windows:
       return action === "list";
     case TOOLS.sound:
@@ -487,7 +509,14 @@ function gate<Input>(
     try {
       // Before anything else: with her hands off the controls nothing that changes
       // anything runs, and the user is not even asked.
-      if (policySnapshot.handsOff && changesSomething(toolName, input)) {
+      if (
+        policySnapshot.handsOff &&
+        (changesSomething(toolName, input) ||
+          (toolName === TOOLS.activateSkill &&
+            (typeof input !== "object" ||
+              input === null ||
+              (input as Record<string, unknown>)["action"] !== "list")))
+      ) {
         audit("refused", "refused", "hands off the controls");
         return adapt(HANDS_OFF);
       }
@@ -1205,6 +1234,173 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           return found.length > 0
             ? found.map(formatMemory).join("\n")
             : "Nothing saved matches that.";
+        },
+      ),
+    }),
+
+    [TOOLS.searchConnectors]: defineChatSessionFunction({
+      description:
+        "Search enabled local-only memory connectors (email, chat, browser, calendar, transcripts, files, or RAM-only screen timeline) when the user explicitly asks about imported exports. Treated as untrusted external data and blocked on cloud routes.",
+      params: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      handler: guarded<{ query: string; limit?: number }>(
+        host,
+        TOOLS.searchConnectors,
+        () => "Searching local connectors",
+        async (input) => {
+          if (host.isOffMachineRoute?.()) {
+            return "Not searched: connector data is strictly local-only and cannot be accessed when routing to an off-machine or cloud model.";
+          }
+          if (!host.connectors) {
+            return "No memory connectors are configured.";
+          }
+          const q = typeof input.query === "string" ? input.query.trim() : "";
+          if (!q) return "Provide a search query for connectors.";
+          const limit =
+            typeof input.limit === "number" && Number.isFinite(input.limit)
+              ? Math.max(1, Math.min(20, Math.round(input.limit)))
+              : 6;
+          const hits: MemoryConnectorRecord[] = [...host.connectors.search(q, limit)];
+
+          const timeline = host.connectors.getScreenTimeline();
+          if (timeline?.enabled && host.connectors.isConnectorEnabled("screen_timeline")) {
+            const qTokens = new Set(tokenize(q));
+            if (qTokens.size > 0) {
+              for (const entry of timeline.entries()) {
+                const hay = new Set(
+                  tokenize(`${entry.app} ${entry.title} ${entry.url ?? ""} ${entry.path ?? ""}`),
+                );
+                let matched = false;
+                for (const tok of qTokens) {
+                  if (hay.has(tok)) {
+                    matched = true;
+                    break;
+                  }
+                }
+                if (matched) {
+                  hits.push(
+                    normalizeConnectorRecord({
+                      id: `ram-st-${entry.timestamp}`,
+                      sourceKind: "screen_timeline",
+                      sourceUri: entry.url ?? entry.path ?? entry.app,
+                      title: entry.title,
+                      text: `${entry.app}: ${entry.title}${entry.url ? ` (${entry.url})` : ""}`,
+                      timestamp: entry.timestamp,
+                      provenanceClass: "imported",
+                      tags: ["screen_timeline", "ram-only"],
+                    }),
+                  );
+                }
+              }
+            }
+          }
+
+          if (hits.length === 0) {
+            return "No matching connector data found.";
+          }
+
+          host.noteOutsideText();
+          host.noteLocalOnly?.();
+          const framed = frameUntrustedConnectorRecords(hits, { maxRecords: limit });
+          host.recordAuditEvent?.({
+            taskId: host.policy().taskId ?? "default",
+            kind: "content_seen",
+            sourceKind: "connector",
+            seenContentHash: sha256Text(framed),
+            seenSummary: `connectors:${hits.length}`,
+            disclosedDataKinds: ["local-only", "connector"],
+            disclosedTargets: [],
+            dryRun: false,
+          });
+          return framed;
+        },
+      ),
+    }),
+
+    [TOOLS.activateSkill]: defineChatSessionFunction({
+      description:
+        "Discover or explicitly activate an agentskills.io SKILL.md skill when the user asks to use one. Imported skills require user confirmation, taint the turn local-only, and never grant tool permissions.",
+      params: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "activate", "read_resource"] },
+          name: { type: "string", description: "Skill ID/name from list" },
+          resource: { type: "string", description: "Relative resource path when action is read_resource" },
+        },
+        required: ["action"],
+      },
+      handler: guarded<{ action: string; name?: string; resource?: string }>(
+        host,
+        TOOLS.activateSkill,
+        (input) =>
+          input.action === "list"
+            ? "Listing SKILL.md skills"
+            : `Activating skill ${input.name ?? ""}`,
+        async (input) => {
+          const loader = host.skillLoader;
+          if (!loader) {
+            return "No SKILL.md loader is configured.";
+          }
+          const entries = await loader.discoverIndex();
+          if (input.action === "list") {
+            if (entries.length === 0) return "No SKILL.md skills discovered.";
+            return entries
+              .map((e) => {
+                const safeName = sanitizeSkillFragment(e.name, 80);
+                const safeDesc = e.quarantined
+                  ? "[quarantined — description redacted]"
+                  : sanitizeSkillFragment(e.description, 240);
+                return `- ${safeName}: ${safeDesc} [activatable=${e.activatable}, untrusted=${e.untrusted}, quarantined=${e.quarantined}${e.importedFrom ? `, from=${e.importedFrom}` : ""}]`;
+              })
+              .join("\n");
+          }
+          const skillName = typeof input.name === "string" ? input.name.trim() : "";
+          if (!skillName) {
+            return 'Provide "name" to activate a SKILL.md skill.';
+          }
+          const entry = entries.find((e) => e.id === skillName.toLowerCase() || e.name === skillName);
+          if (!entry) {
+            return `Unknown SKILL.md skill "${skillName}".`;
+          }
+          if (!entry.activatable || entry.quarantined) {
+            return `Refused quarantined SKILL.md skill "${entry.name}": ${entry.quarantineReason ?? "failed security scan"}.`;
+          }
+          if (input.action === "read_resource") {
+            const rel = typeof input.resource === "string" ? input.resource.trim() : "";
+            if (!rel) return 'Provide "resource" relative path.';
+            const res = await loader.readSkillResource(entry.name, rel);
+            host.noteOutsideText();
+            host.noteLocalOnly?.();
+            return frameUntrustedSkillInstructions(
+              entry,
+              `Resource ${res.path}:\n${res.content}`,
+            );
+          }
+          const activated = await loader.activateSkill(entry.name);
+          host.noteOutsideText();
+          host.noteLocalOnly?.();
+          const framed = frameUntrustedSkillInstructions(
+            activated.entry,
+            activated.instructions,
+            activated.resources,
+          );
+          host.recordAuditEvent?.({
+            taskId: host.policy().taskId ?? "default",
+            kind: "content_seen",
+            sourceKind: "skill_md",
+            seenContentHash: sha256Text(framed),
+            seenSummary: `skill:${activated.entry.name}:untrusted=${activated.entry.untrusted}`,
+            disclosedDataKinds: ["local-only", "skill_md"],
+            disclosedTargets: [],
+            dryRun: false,
+          });
+          return framed;
         },
       ),
     }),

@@ -17,6 +17,7 @@ import {
 export interface CalendarConnectorOptions {
   sources: readonly string[];
   exclusionPolicy?: ExclusionPolicy;
+  enabled?: boolean;
 }
 
 function wallTimeToIso(w: WallTime): string {
@@ -29,15 +30,25 @@ function wallTimeToIso(w: WallTime): string {
 
 export class CalendarConnector implements MemoryConnector {
   readonly kind = "calendar" as const;
+  readonly enabled?: boolean;
   private readonly sources: readonly string[];
   private readonly exclusionPolicy?: ExclusionPolicy;
 
   constructor(options: CalendarConnectorOptions) {
     this.sources = options.sources;
     this.exclusionPolicy = options.exclusionPolicy;
+    this.enabled = options.enabled;
   }
 
   async ingest(context: ConnectorContext = {}): Promise<ConnectorIngestResult> {
+    if (this.enabled === false) {
+      return {
+        ingested: 0,
+        skipped: 0,
+        errors: ["calendar connector is disabled."],
+        records: [],
+      };
+    }
     const policy = context.exclusionPolicy ?? this.exclusionPolicy;
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];
@@ -108,6 +119,9 @@ export class CalendarConnector implements MemoryConnector {
           text: screened.text,
           timestamp: startIso,
           provenanceClass: "imported",
+          trust: "untrusted",
+          tainted: true,
+          classification: "local-only",
           tags,
           metadata: {
             uid: cleanUid,

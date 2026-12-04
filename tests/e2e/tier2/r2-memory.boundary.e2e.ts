@@ -287,6 +287,7 @@ interface MemoryConnectorManagerLike {
     errors?: readonly string[];
     records?: readonly Record<string, unknown>[];
   }>;
+  search?(query: string, limit?: number): readonly Record<string, unknown>[];
 }
 
 interface MemoryConnectorsModuleLike extends Record<string, unknown> {
@@ -857,7 +858,10 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
       expect(ingestRes.ingested).toBeGreaterThanOrEqual(1);
       expect((ingestRes.skipped ?? 0) + (ingestRes.errors?.length ?? 0)).toBeGreaterThanOrEqual(3);
 
-      expect(memory.search("Valid Connector Email", 5).length).toBeGreaterThan(0);
+      expect((manager.search?.("Valid Connector Email", 5) ?? []).length).toBeGreaterThan(0);
+      expect(manager.search?.("etc/passwd", 5) ?? []).toEqual([]);
+      expect(manager.search?.("Traversal Secret Probe", 5) ?? []).toEqual([]);
+      expect(memory.search("Valid Connector Email", 5)).toEqual([]);
       expect(memory.search("etc/passwd", 5)).toEqual([]);
       expect(memory.search("Traversal Secret Probe", 5)).toEqual([]);
       expect(JSON.stringify(memory.all())).not.toContain("/etc/passwd");

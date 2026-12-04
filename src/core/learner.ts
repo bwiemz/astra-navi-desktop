@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
+  isUntrustedOrLocalOnlyMemory,
   MemoryContractError,
   PROVENANCE_CLASSES,
   type Memory,
@@ -580,7 +581,7 @@ export class Learner {
 
   /** The text the model is given: what is already known, then the conversation. */
   private async describe(batch: readonly JournalTurn[], said: string): Promise<string> {
-    const all = this.deps.memory.all();
+    const all = this.deps.memory.all().filter((m) => !isUntrustedOrLocalOnlyMemory(m));
     const byUse = (a: Memory, b: Memory): number => b.hits - a.hits;
     const names = (kind: Memory["kind"]): string =>
       all

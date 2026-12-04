@@ -33,6 +33,7 @@ import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import type { MemoryStore, ProvenanceClass } from "./memory.ts";
+import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { MoodStream } from "./moodStream.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
@@ -47,6 +48,7 @@ import type { QuarantinedReader } from "./quarantinedReader.ts";
 import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
+import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
@@ -101,6 +103,10 @@ export interface BrainDeps {
   historyFile: string;
   /** Finds her notes by meaning, so the related ones come back when a subject returns. */
   recall?: Recall;
+  /** Opt-in local-only untrusted memory connector manager (F18a/F18b). */
+  connectors?: MemoryConnectorManager;
+  /** Progressive SKILL.md loader (F19b). */
+  skillLoader?: SkillMdLoader;
   /** Writes up conversations into lasting notes once things go quiet. */
   learner?: Learner;
   /** Keeps what was said, word for word, so she can look back. */
@@ -308,7 +314,11 @@ const TURNS_A_TOOL_STAYS_ON_OFFER = 3;
  * people's messages. She has it in mind for as long as the conversation is in memory;
  * the copy saved for the next launch says only that it was there.
  */
-const NEVER_SAVED: ReadonlySet<string> = new Set([TOOLS.notifications]);
+const NEVER_SAVED: ReadonlySet<string> = new Set([
+  TOOLS.notifications,
+  TOOLS.searchConnectors,
+  TOOLS.activateSkill,
+]);
 const NOT_KEPT = "(what this returned was read at the time and is not kept)";
 const SAID_NOT_KEPT =
   "[[neutral]] (AI-chan told Captain what they said. Neither the notifications nor her words about them are kept: to say more about them she looks again.)";
@@ -476,6 +486,9 @@ export class Brain {
   private toolsDone = 0;
   /** A tool whose result is never written down ran in the reply being written. */
   private turnReadUnsaved = false;
+  /** Strictly local-only data (e.g. memory connectors) was read in this turn or session (F18b). */
+  private turnReadLocalOnly = false;
+  private sessionReadLocalOnly = false;
   /** For the record of the reply being written: its calls, the checks that stepped in, its first word. */
   private tracedCalls: TracedCall[] = [];
   private tracedChecks: TracedCheck[] = [];
@@ -790,6 +803,9 @@ export class Brain {
     this.deps.mcp?.sequenceGuard.clear();
     this.revokeAllSessionGrants();
     this.readOutsideText = false;
+    this.turnReadLocalOnly = false;
+    this.sessionReadLocalOnly = false;
+    this.deps.engine.clearSessionLocalOnly?.();
     this.instructionsDirty = false;
     this.deps.engine.setHistory([]);
     // Unloading makes the next message start from a fresh system prompt with current memories.
@@ -1070,6 +1086,7 @@ export class Brain {
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
+    this.turnReadLocalOnly = false;
     this.actionsRun = 0;
     this.turnTools = [];
     this.tracedCalls = [];
@@ -1130,9 +1147,10 @@ export class Brain {
       const turnApps = new Set<string>();
       const turnTitles = new Set<string>();
       const turnProvenance = new Set<ProvenanceClass>(
-        this.readOutsideText ? ["outside_tainted"] : [],
+        this.readOutsideText || this.sessionReadLocalOnly ? ["outside_tainted"] : [],
       );
       const turnDataKinds = new Set<string>(["prompt"]);
+      if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
       if (message.allowHistoryTransfer === true) turnDataKinds.add("history");
       const privacyBuckets = {
         paths: turnPaths,
@@ -1319,6 +1337,10 @@ export class Brain {
           }
         }
         if (this.readOutsideText) turnProvenance.add("outside_tainted");
+        if (this.turnReadLocalOnly || this.sessionReadLocalOnly) {
+          turnDataKinds.add("local-only");
+          turnProvenance.add("outside_tainted");
+        }
         const policy =
           this.dataRoutingPolicy ?? deps.engine.getModelRouter?.()?.getDataRoutingPolicy();
         if (policy) {
@@ -1332,6 +1354,21 @@ export class Brain {
             targetProvider,
             targetLocality,
           });
+        } else if (
+          turnDataKinds.has("local-only") ||
+          this.turnReadLocalOnly ||
+          this.sessionReadLocalOnly
+        ) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: "Session contains local-only connector data and cannot leave this machine.",
+              matchedRuleId: "locked-local-only-connector",
+            },
+            targetLocality,
+            targetProvider,
+          );
         }
       };
 
@@ -1378,11 +1415,11 @@ export class Brain {
       };
 
       if (activeLocality?.leavesMachine && !turnDryRun) {
-        await ensureOffMachineConsent(activeLocality);
         await assertOffMachineStepAllowed({
           provider: toProviderKind(activeLocality.provider),
           locality: activeLocality.scope,
         });
+        await ensureOffMachineConsent(activeLocality);
       }
       const session = await deps.engine.session(this.instructions(activeLocality), {
         allowHistoryTransfer: message.allowHistoryTransfer === true,
@@ -1489,7 +1526,12 @@ export class Brain {
                   treatStringsAsTitles: isScreenOrWindowTool,
                 });
                 if (this.readOutsideText) turnProvenance.add("outside_tainted");
-                if (this.turnReadUnsaved) turnDataKinds.add("local-only");
+                if (this.turnReadUnsaved || this.turnReadLocalOnly || this.sessionReadLocalOnly) {
+                  turnDataKinds.add("local-only");
+                }
+                if (this.turnReadLocalOnly || this.sessionReadLocalOnly) {
+                  turnProvenance.add("outside_tainted");
+                }
                 deps.engine.setActiveTask?.(turnTaskId, {
                   paths: [...turnPaths],
                   apps: [...turnApps],
@@ -1553,6 +1595,10 @@ export class Brain {
         const targetLocality = ctx.locality ?? activeLocality?.scope ?? "local-gguf";
         const targetProvider =
           ctx.provider ?? toProviderKind(activeLocality?.provider);
+        await assertOffMachineStepAllowed(
+          { provider: targetProvider, locality: targetLocality },
+          [ctx.systemPrompt, ctx.messages],
+        );
         if (
           targetLocality !== "local-gguf" &&
           targetLocality !== "local-loopback" &&
@@ -1572,10 +1618,6 @@ export class Brain {
             });
           }
         }
-        await assertOffMachineStepAllowed(
-          { provider: targetProvider, locality: targetLocality },
-          [ctx.systemPrompt, ctx.messages],
-        );
         if (targetLocality === "local-gguf" || targetLocality === "local-loopback") {
           return {};
         }
@@ -2051,6 +2093,7 @@ export class Brain {
       // Who the user is and how they like things is in her instructions already.
       skipKinds: ["profile", "preference"],
       patienceMs: NOTES_PATIENCE_MS,
+      allowLexicalFallback: this.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
     });
     const keyOf = (memory: { id: string; updatedAt: string }): string =>
       `${memory.id}@${memory.updatedAt}`;
@@ -2074,7 +2117,7 @@ export class Brain {
   private journal(message: QueuedMessage, falseClaim: boolean): void {
     const { learner, archive, config } = this.deps;
     // A reply that read out notifications is not kept word for word either.
-    const readOut = this.turnReadUnsaved;
+    const readOut = this.turnReadUnsaved || this.turnReadLocalOnly;
     if (archive && config.value.keepConversations && !message.event && !falseClaim && !readOut) {
       void archive.add({
         at: new Date().toISOString(),
@@ -2371,6 +2414,8 @@ export class Brain {
       }),
       memory: deps.memory,
       recall: deps.recall,
+      ...(deps.connectors ? { connectors: deps.connectors } : {}),
+      ...(deps.skillLoader ? { skillLoader: deps.skillLoader } : {}),
       archive: deps.config.value.keepConversations ? deps.archive : undefined,
       web: deps.web,
       dryRun: this.turnDryRun,
@@ -2408,6 +2453,16 @@ export class Brain {
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
         this.readOutsideText = true;
+      },
+      noteLocalOnly: () => {
+        this.turnReadLocalOnly = true;
+        this.sessionReadLocalOnly = true;
+        deps.engine.markSessionLocalOnly?.();
+      },
+      isOffMachineRoute: () => {
+        const loc =
+          deps.engine.effectiveLocality?.(this.activeTaskId) ?? deps.engine.inferenceLocality?.();
+        return loc?.leavesMachine === true;
       },
       noteChange: (byCommand) => {
         const own = byCommand === undefined ? null : Brain.commandKey(byCommand);

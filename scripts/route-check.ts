@@ -24,7 +24,7 @@ const COST: Record<string, number> = {
   weather: 126, run_command: 125, listen_to_pc: 122, web_search: 116, read_file: 109,
   clipboard: 106, ship_status: 99, read_web_page: 90, self_check: 90, tidy_storage: 83,
   deck_log: 83, open: 82, reminders: 79, missions: 74, forget: 73, find_apps: 68, open_app: 63,
-  lock_screen: 47,
+  lock_screen: 47, search_connectors: 120, activate_skill: 110,
 }; // prettier-ignore
 
 const everything: string[] = Object.values(TOOLS);

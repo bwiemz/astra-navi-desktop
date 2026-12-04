@@ -1,10 +1,16 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { MemoryKind } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
 import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
+import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type {
   BootstrapStatusView,
+  ConnectorIngestResult,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
   DiskSpaceCheckView,
   EncryptionRecoveryStatusView,
   HardwareRecommendationView,
@@ -13,6 +19,7 @@ import type {
   McpServerAddRequest,
   MemoryManagerSnapshot,
   ModelDownloadStatusView,
+  OfflineSettingsView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
   ProfileRestoreActionResult,
@@ -199,6 +206,65 @@ const bridge: SettingsBridge = {
     >,
   clearListenerToken: (listener: ListenerTargetId) =>
     ipcRenderer.invoke("settings:clear-listener-token", listener) as Promise<SettingsView>,
+  listConnectors: () =>
+    ipcRenderer.invoke("settings:list-connectors") as Promise<ConnectorStatusView[]>,
+  getConnectorScope: (kind: string) =>
+    ipcRenderer.invoke("settings:get-connector-scope", kind) as Promise<ConnectorScopePrompt>,
+  enableConnector: (input) =>
+    ipcRenderer.invoke("settings:enable-connector", input) as Promise<
+      { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+    >,
+  disableConnector: (kind: string) =>
+    ipcRenderer.invoke("settings:disable-connector", kind) as Promise<
+      { ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }
+    >,
+  ingestConnector: (kind: string) =>
+    ipcRenderer.invoke("settings:ingest-connector", kind) as Promise<
+      { ok: true; result: ConnectorIngestResult } | { ok: false; error: string }
+    >,
+  clearScreenTimeline: () =>
+    ipcRenderer.invoke("settings:clear-screen-timeline") as Promise<{ ok: true; view: SettingsView }>,
+  runDreamingNow: () =>
+    ipcRenderer.invoke("settings:run-dreaming") as Promise<
+      { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+    >,
+  listSkills: () => ipcRenderer.invoke("settings:list-skills") as Promise<SkillIndexEntry[]>,
+  checkConnectivity: () =>
+    ipcRenderer.invoke("settings:check-connectivity") as Promise<{
+      state: OfflineSettingsView;
+      view: SettingsView;
+    }>,
+  replayOfflineOutbox: () =>
+    ipcRenderer.invoke("settings:replay-offline-outbox") as Promise<{
+      replayed: number;
+      failed: number;
+      remaining: number;
+      skippedOffline: boolean;
+      view: SettingsView;
+    }>,
+  previewMigration: (input: { from: MigrationSourceKind; sourceDir?: string }) =>
+    ipcRenderer.invoke("settings:preview-migration", input) as Promise<
+      { ok: true; report: MigrationImportReport } | { ok: false; error: string }
+    >,
+  applyMigration: (input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }) =>
+    ipcRenderer.invoke("settings:apply-migration", input) as Promise<
+      | {
+          ok: true;
+          report: MigrationImportReport & {
+            appliedSoul: boolean;
+            appliedMemories: number;
+            appliedMcpServers: number;
+          };
+          view: SettingsView;
+        }
+      | { ok: false; error: string }
+    >,
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

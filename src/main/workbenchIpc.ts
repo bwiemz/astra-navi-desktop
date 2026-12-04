@@ -2,13 +2,17 @@ import { app, BrowserWindow } from "electron";
 import { join } from "node:path";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
+import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../core/episodic.ts";
+import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import type { MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
+import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { Recall } from "../core/recall.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
+import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { TraceKeeper } from "../core/trace.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createMissionControlIpc } from "./missionControlIpc.ts";
@@ -29,6 +33,12 @@ export interface WorkbenchDeps {
   workspaceDir: string;
   pluginsDir?: string;
   onPluginsChanged?: () => Promise<void> | void;
+  onVaultChanged?: () => Promise<void> | void;
+  encryptedStore?(): EncryptedStore | null;
+  exclusionPolicy?(): ExclusionPolicy | null;
+  syncEngine?(): PeerStateSyncEngine | null;
+  syncBridge?(): MemorySyncBridge | null;
+  ensureSync?(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge } | null;
   board(): MissionBoard | null;
   approvalDesk(): ApprovalDesk | null;
   memoryStore(): MemoryStore | null;
@@ -87,8 +97,17 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
   const wave2Ipc = createWave2Ipc({
     config: deps.config,
     workspaceDir: deps.workspaceDir,
+    dataDir: deps.dataDir(),
     pluginsDir: deps.pluginsDir,
+    encryptedStore: deps.encryptedStore,
+    memoryStore: deps.memoryStore,
+    episodicGraph: deps.episodic,
+    exclusionPolicy: deps.exclusionPolicy,
+    syncEngine: deps.syncEngine,
+    syncBridge: deps.syncBridge,
+    ensureSync: deps.ensureSync,
     onPluginsChanged: deps.onPluginsChanged,
+    onVaultChanged: deps.onVaultChanged,
     isAuthorizedSender: fromWorkbenchWindow,
   });
 

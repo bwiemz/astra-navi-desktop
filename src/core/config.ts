@@ -24,6 +24,15 @@ const CalendarSchema = z.object({
     .refine((source) => whyNotThisCalendar(source) === null),
 });
 
+const ConnectorConfigEntrySchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    scopeConfirmed: z.boolean().default(false),
+    scopeConfirmedAt: z.string().nullable().default(null),
+    sources: z.array(z.string().max(500)).max(64).default([]),
+  })
+  .prefault({});
+
 export const ConfigSchema = z.object({
   /**
    * Which language model she thinks with: "auto" (picked for this computer), "small",
@@ -274,6 +283,8 @@ export const ConfigSchema = z.object({
       source: z.enum(["default", "custom", "bundle", "card"]).default("default"),
       /** Name of the active imported persona card or character bundle. */
       sourceName: z.string().max(80).default(""),
+      /** True when the persona originated from an untrusted external import (e.g. SOUL.md). */
+      untrusted: z.boolean().default(false),
       /** One-time migration marker so existing multi-word custom names preserve first-word wake alias once. */
       wakeAliasMigrated: z.boolean().optional(),
     })
@@ -523,6 +534,42 @@ export const ConfigSchema = z.object({
             ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
           }
         }),
+      sync: z
+        .object({
+          enabled: z.boolean().default(false),
+          lanOptIn: z.boolean().default(false),
+          host: z.string().trim().max(120).default("127.0.0.1"),
+          port: z.number().int().min(0).max(65535).default(47825),
+        })
+        .prefault({})
+        .superRefine((val, ctx) => {
+          const check = validateListenerBindHost("sync", val.host, {
+            lanOptIn: val.lanOptIn,
+          });
+          if (!check.ok) {
+            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
+          }
+        }),
+    })
+    .prefault({}),
+  /** Opt-in local memory connectors: ALL Off by default and enabled individually after an explicit scope prompt. */
+  connectors: z
+    .object({
+      files: z
+        .object({
+          enabled: z.boolean().default(false),
+          scopeConfirmed: z.boolean().default(false),
+          scopeConfirmedAt: z.string().nullable().default(null),
+          sources: z.array(z.string().max(500)).max(64).default([]),
+          approvedRoots: z.array(z.string().max(500)).max(16).default([]),
+        })
+        .prefault({}),
+      email: ConnectorConfigEntrySchema,
+      chat: ConnectorConfigEntrySchema,
+      browser: ConnectorConfigEntrySchema,
+      calendar: ConnectorConfigEntrySchema,
+      transcript: ConnectorConfigEntrySchema,
+      screenTimeline: ConnectorConfigEntrySchema,
     })
     .prefault({}),
 });

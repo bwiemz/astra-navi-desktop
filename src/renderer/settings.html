@@ -319,6 +319,34 @@
           </div>
           <span id="char-status" class="why" role="status" aria-live="polite"></span>
         </div>
+        <h3>Import from OpenClaw / Hermes (user-initiated only)</h3>
+        <p class="note">
+          Astra Navi never scans third-party agent folders automatically. Run an explicit preview or
+          import below; imported skills, personas, and memories are quarantined as untrusted
+          local-only data and never override safety rules.
+        </p>
+        <div class="row">
+          <span class="what">Source ecosystem</span>
+          <div class="backup-actions">
+            <select id="migration-from" aria-label="Migration source ecosystem">
+              <option value="openclaw">OpenClaw (~/.openclaw)</option>
+              <option value="hermes">Hermes (~/.hermes)</option>
+            </select>
+            <input
+              id="migration-source-dir"
+              type="text"
+              placeholder="Optional custom source folder"
+              autocomplete="off"
+            />
+            <button id="migration-preview-btn" type="button" class="quiet">Preview (Dry Run)</button>
+            <button id="migration-apply-btn" type="button">Import Skills &amp; Stage</button>
+          </div>
+          <span id="migration-status" class="why" role="status" aria-live="polite"></span>
+        </div>
+        <div class="row">
+          <span class="what">Discovered SKILL.md</span>
+          <ul id="skills-list" class="machines"></ul>
+        </div>
       </section>
 
       <section id="sec-voice" class="panel">
@@ -963,6 +991,55 @@
           <span class="what">Past conversations</span>
           <button id="forget" type="button" class="danger">Forget them all…</button>
         </div>
+        <h3>Memory connectors (Off by default)</h3>
+        <p class="note">
+          Every connector starts disabled and requires your explicit per-connector scope
+          confirmation. Connector data is treated as untrusted, stays local-only (never uploaded to
+          cloud models or added automatically to the system prompt), and Screen Timeline stays in
+          RAM only.
+        </p>
+        <div id="connector-scope-prompt" class="banner" role="dialog" aria-label="Connector scope confirmation" hidden>
+          <strong id="connector-scope-title"></strong>
+          <p id="connector-scope-summary" class="why"></p>
+          <p id="connector-scope-inputs" class="why"></p>
+          <p id="connector-scope-notice" class="why"></p>
+          <div id="connector-scope-sources-row" class="row">
+            <span class="what">Local export paths (comma or newline separated)</span>
+            <textarea id="connector-scope-sources" rows="2" placeholder="/path/to/export.eml"></textarea>
+          </div>
+          <label class="row switch">
+            <input id="connector-scope-confirm-check" type="checkbox" />
+            <span class="what">I understand this scope and want to enable this connector</span>
+          </label>
+          <div class="backup-actions">
+            <button id="connector-scope-confirm-btn" type="button">Confirm &amp; Enable</button>
+            <button id="connector-scope-cancel-btn" type="button" class="quiet">Cancel</button>
+          </div>
+        </div>
+        <p id="connectors-status" class="why" role="status" aria-live="polite"></p>
+        <ul id="connectors-list" class="machines"></ul>
+        <h3>Idle dreaming (Off by default)</h3>
+        <p class="note">
+          Consolidates verified local notes while you are away using local embeddings only — never
+          cloud models. Automatically defers when a game is running, GPU VRAM is yielded, GPU
+          temperature exceeds 72°C, or the PC is on battery power.
+        </p>
+        <label class="row switch">
+          <input id="nightlyHygiene" type="checkbox" />
+          <span class="what">Enable idle memory dreaming</span>
+          <span id="dreaming-status" class="why" role="status" aria-live="polite">Off · local-only</span>
+        </label>
+        <div class="row">
+          <span class="what">Manual dreaming check</span>
+          <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
+        </div>
+        <h3>Encrypted LAN Sync</h3>
+        <div class="row">
+          <span class="what">Peer sync status</span>
+          <span id="sync-summary-status" class="why" role="status" aria-live="polite"
+            >Lazy (not initialized) · 0 paired peer(s) · /sync listener off by default</span
+          >
+        </div>
       </section>
 
       <section id="sec-search" class="panel advanced-only">
@@ -1248,6 +1325,22 @@
             >Exports hardware, self-check, bootstrap status, and redacted recent errors. Never
             includes chat history, memory, SSH hosts, or keys.</span
           >
+        </div>
+        <div class="row">
+          <span class="what">Offline reduced mode</span>
+          <span id="offline-status" class="mcp-badge mcp-badge-ok">Online · Normal</span>
+          <div class="backup-actions">
+            <button id="offline-check-btn" type="button" class="quiet">Check Connectivity</button>
+            <button id="offline-replay-btn" type="button" class="quiet">Replay Outbox</button>
+          </div>
+          <label class="row switch">
+            <input id="offlineForced" type="checkbox" />
+            <span class="what">Force offline reduced mode (block cloud &amp; remote MCP)</span>
+          </label>
+          <label class="row switch">
+            <input id="offlineAutoDetect" type="checkbox" />
+            <span class="what">Auto-detect connectivity (passive NIC check + active probe when enabled)</span>
+          </label>
         </div>
         <label class="row switch advanced-only">
           <input id="leanMemory" type="checkbox" />

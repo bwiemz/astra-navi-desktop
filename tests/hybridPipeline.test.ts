@@ -260,4 +260,86 @@ describe("HybridPipeline local-index + scrub -> cloud reasoner", () => {
     expect(cloudPayloads).toHaveLength(0);
     expect(localPrompts.length).toBeGreaterThan(0);
   });
+
+  it("supports dynamic getCloudAdapter, setCloudAdapter, and setVaultRag updates", async () => {
+    const cloudPayloads: string[] = [];
+    const adapterRef: { current?: AnthropicAdapter } = {};
+
+    const localAdapter = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local dynamic fallback",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local dynamic fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const cloudAdapter = new AnthropicAdapter({
+      apiKey: "sk-ant-dynamic-test-1234",
+      fetchImpl: async (_url, init) => {
+        cloudPayloads.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "Dynamic cloud response" }],
+            usage: { input_tokens: 10, output_tokens: 10 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const pipeline = new HybridPipeline({
+      localAdapter,
+      getCloudAdapter: () => adapterRef.current,
+      dataRoutingPolicy: new DataRoutingPolicy({ home: "/home/alice", workspace: "/home/alice/project" }),
+      offlineCoordinator: new OfflineCoordinator({ initialOnline: true }),
+      home: "/home/alice",
+    });
+
+    // Initially no cloud adapter -> local fallback
+    const localRes = await pipeline.run({
+      taskId: "dyn-1",
+      query: "design summary",
+      items: [{ id: "d1", sourceKind: "document", path: "/home/alice/project/a.md", text: "Adapter notes" }],
+    });
+    expect(localRes.usedCloud).toBe(false);
+    expect(cloudPayloads).toHaveLength(0);
+
+    // Enable dynamic cloud adapter and attach VaultRagIndex dynamically
+    adapterRef.current = cloudAdapter;
+    pipeline.setCloudAdapter(cloudAdapter);
+    pipeline.setVaultRag(
+      {
+        status: () => ({ files: 1, chunks: 1, roots: ["/home/alice/project"] }),
+        search: async () => [
+          {
+            chunkId: "v1",
+            relativePath: "project/notes.md",
+            heading: null,
+            startLine: 1,
+            endLine: 2,
+            score: 8,
+            snippet: "Dynamic vault snippet for alice@example.com",
+            framedText: "",
+            outsideText: true as const,
+          },
+        ],
+      } as never,
+      ["/home/alice/project"],
+    );
+
+    const cloudRes = await pipeline.run({
+      taskId: "dyn-2",
+      query: "vault notes",
+      useVault: true,
+    });
+    expect(cloudRes.usedCloud).toBe(true);
+    expect(cloudPayloads).toHaveLength(1);
+    expect(cloudPayloads[0]).not.toContain("alice@example.com");
+  });
 });

@@ -17,7 +17,6 @@ import { MemoryStore } from "../src/core/memory.ts";
 import {
   EmailConnector,
   MemoryConnectorManager,
-  ScreenTimelineConnector,
 } from "../src/core/memoryConnectors/index.ts";
 import {
   exportProfileBackup,
@@ -466,20 +465,23 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     });
     await manager.ingestAll();
 
-    const timeline = new ScreenTimelineConnector({
-      dataDir: dir,
-      memoryStore: memory,
-      store: db,
-      encryptedStore: enc,
-      enabled: true,
-    });
-    await timeline.start();
-    await timeline.recordActivity({
-      app: "org.kde.kate",
-      title: "top-secret-roadmap.md",
-      url: "https://intranet.local/roadmap",
-      path: join(dir, "top-secret-roadmap.md"),
-      timestamp: "2026-12-01T15:00:00.000Z",
+    // Seed legacy screen_timeline row directly to verify EncryptedStore rotation on legacy schema
+    db.ensureM2Tables();
+    db.together(() => {
+      const rowId = db.run(
+        `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
+         VALUES ('', '', '', '', ?, ?)`,
+        "2026-12-01T15:00:00.000Z",
+        0,
+      );
+      db.run(
+        `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?`,
+        enc.sealField("org.kde.kate", `st:${rowId}:app`),
+        enc.sealField("top-secret-roadmap.md", `st:${rowId}:title`),
+        enc.sealField("https://intranet.local/roadmap", `st:${rowId}:url`),
+        enc.sealField(join(dir, "top-secret-roadmap.md"), `st:${rowId}:path`),
+        rowId,
+      );
     });
 
     // Rotate WITHOUT passing { store } — relies on HerStore auto-registration
@@ -868,23 +870,21 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
         name: "screen_timeline",
         seed: async (db, enc) => {
           db.ensureM2Tables();
-          const mem = new MemoryStore(join(dirnamePlaceholder(db.filePath), "memory.json"), db, {
-            encryptedStore: enc,
-          });
-          const tl = new ScreenTimelineConnector({
-            dataDir: dirnamePlaceholder(db.filePath),
-            memoryStore: mem,
-            store: db,
-            encryptedStore: enc,
-            enabled: true,
-          });
-          await tl.start();
-          await tl.recordActivity({
-            app: "kate",
-            title: "secret.ts",
-            url: "https://local.test",
-            path: "/tmp/secret.ts",
-            timestamp: "2026-12-03T01:00:00.000Z",
+          db.together(() => {
+            const rowId = db.run(
+              `INSERT INTO screen_timeline (app, title, url, path, timestamp, duration_ms)
+               VALUES ('', '', '', '', ?, ?)`,
+              "2026-12-03T01:00:00.000Z",
+              0,
+            );
+            db.run(
+              `UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?`,
+              enc.sealField("kate", `st:${rowId}:app`),
+              enc.sealField("secret.ts", `st:${rowId}:title`),
+              enc.sealField("https://local.test", `st:${rowId}:url`),
+              enc.sealField("/tmp/secret.ts", `st:${rowId}:path`),
+              rowId,
+            );
           });
           db.run("DELETE FROM memory_facts");
           await rm(join(dirnamePlaceholder(db.filePath), "memory.enc"), { force: true });

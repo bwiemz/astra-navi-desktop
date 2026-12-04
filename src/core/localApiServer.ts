@@ -46,7 +46,13 @@ import {
 } from "./listenerSecurity.ts";
 import type { McpHub } from "./mcpClient.ts";
 import { extractMemoryPathRefs, McpServer, type McpServerOptions } from "./mcpServer.ts";
-import { inferProvenanceClass, isActiveMemory, MemoryStore, type Memory } from "./memory.ts";
+import {
+  inferProvenanceClass,
+  isActiveMemory,
+  isUntrustedOrLocalOnlyMemory,
+  MemoryStore,
+  type Memory,
+} from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
@@ -262,7 +268,7 @@ export class LocalApiServer {
     ctx: PolicyContext = this.resolvePolicyContext(),
     identity?: VerifiedListenerToken,
   ): boolean {
-    if (!isActiveMemory(m)) return false;
+    if (!isActiveMemory(m) || isUntrustedOrLocalOnlyMemory(m)) return false;
     if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
     if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
@@ -739,6 +745,7 @@ export class LocalApiServer {
         mode: "normal" as const,
         reason: null,
         forcedOffline: false,
+        autoDetect: true,
         lastCheckedAt: null,
         queuedJobs: 0,
       };
@@ -1113,6 +1120,7 @@ export interface ListenersRuntimeStatus {
   mcpServer: ListenerRuntimeState;
   a2a: ListenerRuntimeState;
   wyoming: ListenerRuntimeState;
+  sync?: ListenerRuntimeState;
 }
 
 export interface EcosystemSubsystemDeps {
@@ -1172,18 +1180,22 @@ export function registerEcosystemSubsystem(
   let localApiServer: LocalApiServer | null = deps.localApiServer ?? null;
   let a2aTransport: A2aTransport | null = deps.a2aTransport ?? null;
   let wyomingBridge: WyomingBridgeLike | null = deps.wyomingBridge ?? null;
+  let syncHttpServer: Server | null = null;
+  let syncBaseUrl: string | null = null;
   let ctxRef: DaemonSubsystemContext | null = null;
 
   let activeLocalApiSig = "";
   let activeMcpSig = "";
   let activeA2aSig = "";
   let activeWyomingSig = "";
+  let activeSyncSig = "";
 
-  const listenerErrors: Record<"localApi" | "mcpServer" | "a2a" | "wyoming", string | null> = {
+  const listenerErrors: Record<"localApi" | "mcpServer" | "a2a" | "wyoming" | "sync", string | null> = {
     localApi: null,
     mcpServer: null,
     a2a: null,
     wyoming: null,
+    sync: null,
   };
 
   const livePolicyContext = (ctx: DaemonSubsystemContext): (() => PolicyContext) => {
@@ -1497,6 +1509,72 @@ export function registerEcosystemSubsystem(
     if (throwOnError && errors.length > 0) {
       throw errors[0];
     }
+
+    const sc = listeners.sync;
+    const stopSyncServer = async (): Promise<void> => {
+      if (!syncHttpServer) return;
+      const srv = syncHttpServer;
+      syncHttpServer = null;
+      syncBaseUrl = null;
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolveClose) => {
+        srv.close(() => resolveClose());
+      });
+    };
+    if (!sc?.enabled) {
+      await stopSyncServer();
+      activeSyncSig = "";
+      listenerErrors.sync = null;
+    } else {
+      const sig = JSON.stringify([sc.lanOptIn, sc.host, sc.port]);
+      if (!syncHttpServer || sig !== activeSyncSig) {
+        await stopSyncServer();
+        try {
+          const bindCheck = validateListenerBindHost("sync", sc.host, {
+            lanOptIn: sc.lanOptIn,
+          });
+          if (!bindCheck.ok) throw new Error(bindCheck.reason);
+          const { engine, bridge } = ctx.daemon.ensureSyncSubsystem();
+          const srv = createServer((req, res) => {
+            void engine
+              .handleHttpRequest(req, res, {
+                beforeExport: async () => {
+                  await bridge.pushLocalChanges();
+                },
+                onMerged: async () => {
+                  await bridge.applyRemoteChanges();
+                },
+              })
+              .catch(() => {
+                if (!res.headersSent) res.writeHead(500);
+                res.end();
+              });
+          });
+          applyHardenedHttpServerTimeouts(srv);
+          await new Promise<void>((resolveListen, rejectListen) => {
+            srv.once("error", rejectListen);
+            srv.listen(sc.port, bindCheck.host, () => {
+              srv.off("error", rejectListen);
+              resolveListen();
+            });
+          });
+          const addr = srv.address() as AddressInfo | null;
+          syncHttpServer = srv;
+          syncBaseUrl = addr ? `http://${formatHostForUrl(addr.address)}:${addr.port}` : null;
+          activeSyncSig = sig;
+          listenerErrors.sync = null;
+        } catch (err) {
+          const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
+          listenerErrors.sync = msg;
+          activeSyncSig = "";
+          errors.push(new Error(msg));
+        }
+      }
+    }
+
+    if (throwOnError && errors.length > 0) {
+      throw errors[0];
+    }
   };
 
   const getListenersStatus = (): ListenersRuntimeStatus => {
@@ -1539,6 +1617,18 @@ export function registerEcosystemSubsystem(
         baseUrl: wyomingUrl,
         lanOptIn: cfg.wyoming.lanOptIn,
         error: listenerErrors.wyoming,
+      },
+      sync: {
+        enabled: cfg.sync.enabled || Boolean(syncHttpServer),
+        running: Boolean(syncBaseUrl),
+        host: cfg.sync.host,
+        port:
+          syncHttpServer && typeof syncHttpServer.address() === "object" && syncHttpServer.address() !== null
+            ? (syncHttpServer.address() as AddressInfo).port
+            : cfg.sync.port,
+        baseUrl: syncBaseUrl,
+        lanOptIn: cfg.sync.lanOptIn,
+        error: listenerErrors.sync,
       },
     };
   };
@@ -1609,13 +1699,22 @@ export function registerEcosystemSubsystem(
       a2aTransport = null;
       await wyomingBridge?.stop().catch(() => undefined);
       wyomingBridge = null;
+      if (syncHttpServer) {
+        const srv = syncHttpServer;
+        syncHttpServer = null;
+        syncBaseUrl = null;
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolveClose) => {
+          srv.close(() => resolveClose());
+        });
+      }
       await deps.pluginSandbox?.dispose().catch(() => undefined);
       eventBus.dispose();
     },
     health() {
       return {
         ok: true,
-        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"}, a2a=${a2aTransport?.url || "off"}, wyoming=${wyomingBridge?.address() ? "on" : "off"})`,
+        detail: `M6 ecosystem ready (api=${localApiServer?.baseUrl || "off"}, mcp=${mcpServer?.baseUrl || "off"}, a2a=${a2aTransport?.url || "off"}, wyoming=${wyomingBridge?.address() ? "on" : "off"}, sync=${syncBaseUrl || "off"})`,
       };
     },
     rpcHandlers: {
@@ -1627,6 +1726,7 @@ export function registerEcosystemSubsystem(
           mcpUrl: status.mcpServer.baseUrl,
           a2aUrl: status.a2a.baseUrl,
           wyomingAddress: wyomingBridge?.address() ?? null,
+          syncUrl: status.sync?.baseUrl ?? null,
           listeners: status,
           eventBusEnabled: eventBus.isEnabled(),
           offline: ctxRef?.offlineCoordinator.getState() ?? null,

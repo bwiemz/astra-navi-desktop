@@ -1,6 +1,16 @@
 import type { LanguageCode } from "../core/languages.ts";
 import type { MemoryManagerEntry, MemoryManagerSnapshot } from "../core/learned.ts";
 import type { MemoryKind } from "../core/memory.ts";
+import type { DreamingReport } from "../core/memoryDreamer.ts";
+import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
+import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
+import type {
+  ConnectorConfigKey,
+  ConnectorIngestResult,
+  ConnectorKind,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
+} from "../core/memoryConnectors/types.ts";
 import type {
   InferenceProvider,
   InferenceScope,
@@ -161,9 +171,54 @@ export interface SettingsView {
   encryption?: EncryptionRecoveryStatusView;
   /** Default-off external & local listener servers (never includes raw tokens). */
   listeners: ListenersSettingsView;
+  /** Default-off opt-in memory connectors with per-connector scope status. */
+  connectors: ConnectorStatusView[];
+  /** Idle memory dreaming status (default-off, local-only, gated on AC/game/VRAM). */
+  dreaming?: DreamingStatusView;
+  /** Offline mode, auto-detection & outbox queue state. */
+  offline?: OfflineSettingsView;
+  /** Lazy E2E encrypted LAN sync summary (metadata only; never includes keys). */
+  sync?: SyncSettingsSummaryView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
 }
+
+export interface OfflineSettingsView {
+  online: boolean;
+  mode: "normal" | "offline_reduced";
+  forced: boolean;
+  autoDetect: boolean;
+  queuedJobs: number;
+  lastCheckedAt: string | null;
+  reason: string | null;
+}
+
+export interface SyncSettingsSummaryView {
+  initialized: boolean;
+  nodeId: string | null;
+  pairedPeers: number;
+  recordCount: number;
+  listenerEnabled: boolean;
+  listenerRunning: boolean;
+  listenerUrl: string | null;
+}
+
+export interface DreamingStatusView {
+  enabled: boolean;
+  localOnly: true;
+  running: boolean;
+  lastCheckedAt: string | null;
+  lastReport: DreamingReport | null;
+}
+
+export interface ConnectorSinglePatch {
+  enabled?: boolean;
+  scopeConfirmed?: boolean;
+  sources?: string[];
+  approvedRoots?: string[];
+}
+
+export type ConnectorsSettingsPatch = Partial<Record<ConnectorConfigKey, ConnectorSinglePatch>>;
 
 export type ListenerTargetId = "localApi" | "mcpServer" | "a2a" | "wyoming";
 
@@ -323,6 +378,7 @@ export interface CharacterSettingsView {
   bio: string;
   source: "default" | "custom" | "bundle" | "card";
   sourceName: string;
+  untrusted?: boolean;
   characterBundle: string | null;
 }
 
@@ -469,6 +525,11 @@ export interface SettingsPatch {
   }>;
   tier10?: Partial<Tier10Settings>;
   listeners?: ListenersSettingsPatch;
+  connectors?: ConnectorsSettingsPatch;
+  offline?: Partial<{
+    forced: boolean;
+    autoDetect: boolean;
+  }>;
 }
 
 export type SettingsPage = "learned" | "actions" | "self-check";
@@ -646,6 +707,55 @@ export interface SettingsBridge {
     listener: ListenerTargetId,
   ): Promise<{ ok: true; token: string; view: SettingsView } | { ok: false; error: string }>;
   clearListenerToken(listener: ListenerTargetId): Promise<SettingsView>;
+  listConnectors(): Promise<ConnectorStatusView[]>;
+  getConnectorScope(kind: ConnectorKind | string): Promise<ConnectorScopePrompt>;
+  enableConnector(input: {
+    kind: ConnectorKind | string;
+    scopePromptConfirmed: boolean;
+    sources?: string[];
+    approvedRoots?: string[];
+  }): Promise<{ ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }>;
+  disableConnector(
+    kind: ConnectorKind | string,
+  ): Promise<{ ok: true; connector: ConnectorStatusView; view: SettingsView } | { ok: false; error: string }>;
+  ingestConnector(
+    kind: ConnectorKind | string,
+  ): Promise<{ ok: true; result: ConnectorIngestResult } | { ok: false; error: string }>;
+  clearScreenTimeline(): Promise<{ ok: true; view: SettingsView }>;
+  runDreamingNow(): Promise<
+    { ok: true; report: DreamingReport; view: SettingsView } | { ok: false; error: string }
+  >;
+  listSkills(): Promise<SkillIndexEntry[]>;
+  checkConnectivity(): Promise<{ state: OfflineSettingsView; view: SettingsView }>;
+  replayOfflineOutbox(): Promise<{
+    replayed: number;
+    failed: number;
+    remaining: number;
+    skippedOffline: boolean;
+    view: SettingsView;
+  }>;
+  previewMigration(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+  }): Promise<{ ok: true; report: MigrationImportReport } | { ok: false; error: string }>;
+  applyMigration(input: {
+    from: MigrationSourceKind;
+    sourceDir?: string;
+    applySoul?: boolean;
+    applyMemories?: boolean;
+    applyMcpServers?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        report: MigrationImportReport & {
+          appliedSoul: boolean;
+          appliedMemories: number;
+          appliedMcpServers: number;
+        };
+        view: SettingsView;
+      }
+    | { ok: false; error: string }
+  >;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -770,7 +880,15 @@ export type ProfileRestoreActionResult =
   | { ok: true; canceled: false; path: string; result: ProfileRestoreResult }
   | { ok: false; canceled: boolean; error?: string };
 
-export type { MemoryManagerEntry, MemoryManagerSnapshot };
+export type {
+  ConnectorConfigKey,
+  ConnectorIngestResult,
+  ConnectorKind,
+  ConnectorScopePrompt,
+  ConnectorStatusView,
+  MemoryManagerEntry,
+  MemoryManagerSnapshot,
+};
 
 export interface SupportBundleResultView {
   path: string;
