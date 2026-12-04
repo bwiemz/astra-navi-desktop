@@ -17,6 +17,7 @@ import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { SealedConfigSecrets } from "../core/configSecrets.ts";
+import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
 import {
@@ -484,6 +485,8 @@ export class AstraDaemon {
   private sight: Sight | null = null;
   private noticeWatch: NoticeWatch | null = null;
   private reach: Reach | null = null;
+  /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
+  private continuity: SessionContinuityManager | null = null;
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -2419,6 +2422,10 @@ export class AstraDaemon {
 
     this.semanticResolver = new SemanticResolver(this.config.value.tier10.semanticBridges);
 
+    // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
+    // Station, and one a phone leaves is the one `continuity.claim` finds.
+    this.continuity = new SessionContinuityManager({ enabled: true });
+
     this.reach = new Reach({
       config: this.config,
       sight: this.sight,
@@ -2443,6 +2450,7 @@ export class AstraDaemon {
         this.uiBridge.onVoiceStopSpeaking?.();
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
+      continuity: this.continuity,
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -2795,6 +2803,7 @@ export class AstraDaemon {
       registerContinuityAndUxSubsystem(this, {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
+        ...(this.continuity ? { continuity: this.continuity } : {}),
       });
     }
     if (!this.subsystems.has("ecosystem")) {

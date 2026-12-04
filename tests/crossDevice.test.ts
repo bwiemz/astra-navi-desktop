@@ -7,6 +7,7 @@ import type { TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CrossDeviceDispatcher,
+  CrossDeviceNotImplementedError,
   CrossDevicePolicyError,
   CrossDeviceValidationError,
   mintCrossDeviceApprovalToken,
@@ -167,6 +168,7 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
     let handsOff = false;
     let visualTaint = false;
     const sequenceGuard = new ToolSequenceGuard();
+    const ran: string[] = [];
     const dispatcher = new CrossDeviceDispatcher({
       household,
       policyContext: () => ({
@@ -176,9 +178,19 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
         visualTaint,
         sequenceGuard,
       }),
+      commandHandlers: {
+        export_render: (params) => {
+          ran.push(`export_render ${JSON.stringify(params)}`);
+          return { rendered: true };
+        },
+        status: () => {
+          ran.push("status");
+          return { idle: true };
+        },
+      },
     });
 
-    // Valid owner command succeeds
+    // Valid owner command runs its handler
     const okReceipt = await dispatcher.dispatchCommand({
       command: "export_render",
       params: { path: "renders/scene.png" },
@@ -186,6 +198,14 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
     });
     expect(okReceipt.ok).toBe(true);
     expect(okReceipt.status).toBe("completed");
+    expect(okReceipt.result).toEqual({ rendered: true });
+    expect(ran).toEqual(['export_render {"path":"renders/scene.png"}']);
+
+    // A known command with no handler is refused, never reported done
+    await expect(
+      new CrossDeviceDispatcher().dispatchCommand({ command: "export_render", deviceId: "d" }),
+    ).rejects.toBeInstanceOf(CrossDeviceNotImplementedError);
+    ran.length = 0;
 
     // Empty / malformed / unknown commands rejected with CrossDeviceValidationError
     await expect(
@@ -231,6 +251,8 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
       dispatcher.dispatchCommand({ command: "status", deviceId: "dev-owner" }),
     ).rejects.toBeInstanceOf(CrossDevicePolicyError);
     visualTaint = false;
+    // Nothing refused above reached a handler.
+    expect(ran).toEqual([]);
 
     // Public IP handoff fails closed without leaking secret literal in error
     const secret = "sk-live-secret-token-abcdef1234567890";
@@ -263,15 +285,15 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
       },
     });
     try {
-      // /api/command accepts valid command & rejects empty/unknown command
-      const cmdOk = await httpJson(port, "/api/command", {
+      // /api/command refuses a known command nothing carries out (501) & rejects unknown ones
+      const cmdNoHandler = await httpJson(port, "/api/command", {
         method: "POST",
         token,
         session,
         body: { command: "export_render", args: { format: "png" } },
       });
-      expect(cmdOk.status).toBe(202);
-      expect(cmdOk.json["ok"]).toBe(true);
+      expect(cmdNoHandler.status).toBe(501);
+      expect(cmdNoHandler.json["ok"]).toBeUndefined();
 
       const cmdBad = await httpJson(port, "/api/command", {
         method: "POST",
@@ -813,11 +835,14 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
       expect(attnFlush.summary).not.toContain("onload=alert");
       expect(attnFlush.items[0]?.text).toBe("Alert [redacted-image] Bearer [hidden]");
 
-      const dispatchRes = (await dispatchHandler(
-        { command: "export_render", args: { format: "png" } },
-        { emitEvent: () => undefined },
-      )) as Record<string, unknown>;
-      expect(dispatchRes["ok"]).toBe(true);
+      await expect(
+        Promise.resolve(
+          dispatchHandler(
+            { command: "export_render", args: { format: "png" } },
+            { emitEvent: () => undefined },
+          ),
+        ),
+      ).rejects.toThrow(/not run/i);
 
       const handoffRes = (await handoffHandler(
         { reason: "suspend", targetNode: "home-server", taskId: "task-1" },

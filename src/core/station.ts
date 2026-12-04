@@ -17,6 +17,7 @@ import type { TLSSocket } from "node:tls";
 import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
 import {
   CrossDeviceDispatcher,
+  CrossDeviceNotImplementedError,
   CrossDevicePolicyError,
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
@@ -1356,6 +1357,9 @@ export class Station {
         ...(receipt.result !== undefined ? { result: receipt.result } : {}),
       });
     } catch (error) {
+      if (error instanceof CrossDeviceNotImplementedError) {
+        throw new Refusal(501, error.message);
+      }
       if (error instanceof CrossDevicePolicyError) {
         throw new Refusal(403, error.message);
       }
