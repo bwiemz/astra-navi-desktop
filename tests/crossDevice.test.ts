@@ -202,9 +202,18 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
     expect(ran).toEqual(['export_render {"path":"renders/scene.png"}']);
 
     // A known command with no handler is refused, never reported done
+    const bare = new CrossDeviceDispatcher({ policyContext: { workspace: dir, home: dir } });
     await expect(
-      new CrossDeviceDispatcher().dispatchCommand({ command: "export_render", deviceId: "d" }),
+      bare.dispatchCommand({ command: "export_render", deviceId: "d" }),
     ).rejects.toBeInstanceOf(CrossDeviceNotImplementedError);
+    // ...but only after the policy checks: a private path is still refused as one.
+    await expect(
+      bare.dispatchCommand({
+        command: "export_render",
+        params: { path: join(dir, ".ssh", "id_rsa") },
+        deviceId: "d",
+      }),
+    ).rejects.toBeInstanceOf(CrossDevicePolicyError);
     ran.length = 0;
 
     // Empty / malformed / unknown commands rejected with CrossDeviceValidationError

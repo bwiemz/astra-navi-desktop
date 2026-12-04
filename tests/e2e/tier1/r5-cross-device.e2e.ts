@@ -600,11 +600,18 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
       expect(handle.saidMessages[0]?.text).toBe("Export Blender render");
     });
 
-    it("[F5.1][m5] probes CrossDeviceDispatcher and dispatches a typed PolicyContext-gated command", async () => {
+    it("[F5.1][m5] probes CrossDeviceDispatcher and runs a typed PolicyContext-gated command through its handler", async () => {
       const sb = await makeSandbox("f51-m5-dispatcher");
       const mod = await probeContractTarget<CrossDeviceModuleLike>(CONTRACT_TARGETS.crossDevice);
+      const ran: Record<string, unknown>[] = [];
       const dispatcher = new mod.CrossDeviceDispatcher({
         policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+        commandHandlers: {
+          export_render: (params: Record<string, unknown>) => {
+            ran.push(params);
+            return { rendered: true };
+          },
+        },
       });
       const dispatchFn = dispatcher["dispatchCommand"];
       if (typeof dispatchFn !== "function") {
@@ -623,9 +630,23 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
       })) as Record<string, unknown>;
       expect(receipt["ok"]).toBe(true);
       expect(typeof receipt["commandId"]).toBe("string");
+      expect(receipt["result"]).toEqual({ rendered: true });
+      expect(ran).toEqual([{ path: "renders/out.png" }]);
+
+      // With no handler behind it, the same command is refused, not reported done.
+      const bare = new mod.CrossDeviceDispatcher({
+        policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+      });
+      await expect(
+        (bare["dispatchCommand"] as (req: Record<string, unknown>) => Promise<unknown>).call(bare, {
+          command: "export_render",
+          params: { path: "renders/out.png" },
+          deviceId: "dev-1",
+        }),
+      ).rejects.toThrow(/not run/);
     });
 
-    it("[F5.1][m5] dispatches typed RPC via Station POST /api/command over TLS-pinned HTTPS and receives SSE completion", async () => {
+    it("[F5.1][m5] refuses Station POST /api/command over TLS-pinned HTTPS with 501 when no handler carries the command out", async () => {
       const sb = await makeSandbox("f51-m5-station-command");
       const handle = await startTestStation(sb);
       const auth = await pairAndSignInStation(handle, { deviceName: "Phone RPC" });
@@ -649,21 +670,22 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
           "POST /api/command route is not implemented yet (returned 404).",
         );
       }
-      expect([200, 202]).toContain(res.status);
+      expect(res.status).toBe(501);
       const payload = res.json();
-      expect(typeof payload["commandId"]).toBe("string");
-      await sse.waitForEvent((ev) => ev.data.includes(String(payload["commandId"])));
+      expect(String(payload["error"] ?? "")).toMatch(/not run/);
+      expect(payload["commandId"]).toBeUndefined();
+      expect(payload["status"]).not.toBe("completed");
       await sse.close();
     });
 
-    it("[F5.1][m5] bridges AstraDaemon IPC command dispatch to CrossDeviceDispatcher and Reach", async () => {
+    it("[F5.1][m5] bridges AstraDaemon IPC command dispatch to CrossDeviceDispatcher, which refuses a command no handler carries out", async () => {
       const sb = await makeSandbox("f51-m5-daemon-command");
       const daemon = await startDaemonClient(sb, { mode: "in-process" });
       await probeContractTarget<CrossDeviceModuleLike>(CONTRACT_TARGETS.crossDevice);
 
-      let result: Record<string, unknown>;
+      let refusal: unknown = null;
       try {
-        result = await daemon.rpc<Record<string, unknown>>("crossDevice.dispatch", {
+        await daemon.rpc<Record<string, unknown>>("crossDevice.dispatch", {
           command: "export_render",
           args: { format: "png" },
         });
@@ -679,10 +701,12 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
             `Daemon cross-device RPC is not implemented: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
-        throw err;
+        refusal = err;
       }
-      expect(result["ok"]).toBe(true);
-      assertNoSecretsInOutput(JSON.stringify(result));
+      // Nothing on the PC carries out "export_render", so the daemon says so instead of "ok".
+      expect(refusal).toBeInstanceOf(Error);
+      expect((refusal as Error).message).toMatch(/not run/);
+      assertNoSecretsInOutput((refusal as Error).message);
     });
   });
 

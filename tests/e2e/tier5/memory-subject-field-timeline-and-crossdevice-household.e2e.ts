@@ -852,6 +852,8 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
     const dispatcher = new cdMod.CrossDeviceDispatcher({
       household,
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+      // Handlers, so what the gates let through runs (a command with none is refused).
+      commandHandlers: { export_render: () => ({ rendered: true }) },
       cameraTransport: async (req: { purpose: string; requestId: string }) => ({
         ok: true,
         requestId: req.requestId,
@@ -943,6 +945,10 @@ describe("Tier 5 Adversarial — Memory.subject/field, ScreenTimeline title/orde
     const nonHouseholdDispatcher = new cdMod.CrossDeviceDispatcher({
       household: new hhMod.HouseholdIsolationManager({ enabled: false }),
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
+      commandHandlers: {
+        status: () => ({ state: "idle" }),
+        export_render: () => ({ rendered: true }),
+      },
     });
     const nonHhOk = await nonHouseholdDispatcher.dispatchCommand({
       command: "status",

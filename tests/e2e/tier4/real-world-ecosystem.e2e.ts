@@ -2217,7 +2217,8 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       expectedServerCertSha256: stationA.certSha256 ?? undefined,
       body: { command: "ping", args: {} },
     });
-    expect(ownerCmd.status).toBe(202);
+    // Past the role gate (a member got 403): refused only because nothing carries out "ping".
+    expect(ownerCmd.status).toBe(501);
 
     // Station-to-station Ed25519 Federation
     const kpA = generateKeyPairSync("ed25519", {

@@ -191,6 +191,8 @@ describe("Tier 5 Adversarial — McpServer @/+ pathGlobs, file:/~/ Home URIs & M
     const dispatcher = new cdMod.CrossDeviceDispatcher({
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
       dataRoutingPolicy: routingPolicy,
+      // Handlers, so what the gates let through runs (a command with none is refused).
+      commandHandlers: { status: () => ({ state: "idle" }) },
     });
 
     const financeVectors = [

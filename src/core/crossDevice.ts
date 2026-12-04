@@ -560,12 +560,6 @@ export class CrossDeviceDispatcher {
     if (!this.allowedCommands.has(command)) {
       throw new CrossDeviceValidationError(`Unknown or disallowed cross-device command "${command}".`);
     }
-    // A known name with nothing behind it used to come back "completed" with
-    // `{ dispatched: true }` while nothing ran. It is refused before anything is accepted.
-    const handler = this.handlers.get(command);
-    if (!handler) {
-      throw new CrossDeviceNotImplementedError(command);
-    }
 
     const rawParams = req.params ?? req.args;
     if (rawParams !== undefined && !isPlainObject(rawParams)) {
@@ -604,6 +598,14 @@ export class CrossDeviceDispatcher {
       }
     }
     await this.enforcePathParams(params, policy);
+
+    // A known name with nothing behind it used to come back "completed" with
+    // `{ dispatched: true }` while nothing ran. After the policy checks above (so a
+    // refusal they owe still comes first), it is refused before anything is accepted.
+    const handler = this.handlers.get(command);
+    if (!handler) {
+      throw new CrossDeviceNotImplementedError(command);
+    }
 
     const commandId = randomUUID();
     const deviceId = req.deviceId?.trim() || "paired-device";
