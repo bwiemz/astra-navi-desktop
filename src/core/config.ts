@@ -295,6 +295,25 @@ export const ConfigSchema = z.object({
       wakeAliasMigrated: z.boolean().optional(),
     })
     .prefault({}),
+  /**
+   * A persona read from another agent's SOUL.md during an import, held for the owner to read.
+   * Nothing here is ever put into her instructions: the owner adopts any of it only by typing
+   * it into the character fields themselves.
+   */
+  importedPersona: z
+    .object({
+      from: z.enum(["openclaw", "hermes"]),
+      importedAt: z.string().max(40),
+      sourceName: z.string().max(80).default(""),
+      displayName: z.string().max(40).default(""),
+      userAddress: z.string().max(40).optional(),
+      greetingStyle: z.string().max(160).default(""),
+      traits: z.array(z.string().max(160)).max(8).default([]),
+      speakInThirdPerson: z.boolean().default(true),
+      bio: z.string().max(800).default(""),
+    })
+    .nullable()
+    .default(null),
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */

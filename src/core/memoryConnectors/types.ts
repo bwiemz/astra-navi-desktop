@@ -125,8 +125,9 @@ export const CONNECTOR_SCOPE_PROMPTS: Readonly<Record<ConnectorKind, ConnectorSc
     configKey: "screenTimeline",
     title: "Screen Timeline (RAM-only)",
     scopeSummary:
-      "Observes active window app/title/URL/path in volatile RAM only while enabled and clears memory when stopped. Zero plaintext titles or URLs are ever written to disk, SQLite, or logs.",
-    inputsAccessed: "Active window metadata in RAM only (respecting ExclusionPolicy and private windows).",
+      "While enabled, looks at the focused window's app and title every 15 seconds and keeps them in volatile RAM only; paused while a game runs, and cleared when stopped. Zero plaintext titles or URLs are ever written to disk, SQLite, or logs.",
+    inputsAccessed:
+      "Focused window app and title in RAM only (skipping excluded and private windows; nothing while a game runs).",
     thirdPartyDataNotice: false,
     ramOnly: true,
     localOnly: true,

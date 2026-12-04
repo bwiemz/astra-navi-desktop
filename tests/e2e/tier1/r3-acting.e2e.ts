@@ -13,6 +13,7 @@ import {
   createLoopbackOpenAiServer,
   createTestMcpHub,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   runTestMicroSandbox,
@@ -703,9 +704,10 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
 
   describe("F3.2 Isolated Virtual Workspace", () => {
     it("[LIVE] MicroSandbox runs isolated Python task in rootless bwrap with zero network and ephemeral scratch cleanup", async ({ skip }) => {
+      await requireBwrap({ skip });
       const caps = await probeCapabilities();
-      if (!caps.hasBwrap || !caps.hasPython3) {
-        skip("Rootless bwrap or python3 unavailable in this environment");
+      if (!caps.hasPython3) {
+        skip("python3 is not installed on this host");
         return;
       }
       const sb = await makeSandbox("f32-microsandbox-live");

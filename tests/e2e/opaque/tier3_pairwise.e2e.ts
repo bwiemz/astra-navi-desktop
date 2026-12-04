@@ -134,7 +134,7 @@ import {
   inspectRendererHtmlCsp,
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
-import { hasBwrap } from "./helpers/envCapabilities.ts";
+import { requireBwrap } from "../../helpers/bwrap.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -2114,11 +2114,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
     expect(parsedDarwin.sandboxBackend).toBe("none");
 
     // 2. Live bwrap execution of signed plugin step inside WorkflowRunner + AgentQueueManager
-    const bwrapCheck = await hasBwrap();
-    if (!bwrapCheck.available) {
-      ctx.skip(bwrapCheck.reason);
-      return;
-    }
+    await requireBwrap(ctx);
 
     const liveSandbox = new PluginSandbox({
       trustedPublicKeysPem: [keys.publicKeyPem],

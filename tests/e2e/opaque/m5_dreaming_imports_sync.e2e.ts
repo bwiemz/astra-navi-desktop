@@ -730,9 +730,9 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     });
     expect(cleanReport.soul).not.toBeNull();
 
-    const charJsonPath = join(envClean.dataDir, "import-staging", "character.json");
-    expect(existsSync(charJsonPath)).toBe(true);
-    const charObj = JSON.parse(await readFile(charJsonPath, "utf8")) as Record<string, unknown>;
+    // The imported persona travels in the report only: no plaintext staging copy on disk.
+    expect(existsSync(join(envClean.dataDir, "import-staging"))).toBe(false);
+    const charObj = cleanReport.soul as unknown as Record<string, unknown>;
     const soulMarkedUntrusted =
       charObj["untrusted"] === true ||
       charObj["trusted"] === false ||

@@ -199,14 +199,16 @@ describe("User-Initiated Migration, SKILL.md Quarantine & Loader Alignment (F19b
         applySoul: true,
         applyMemories: true,
       });
-      expect(applied.appliedSoul).toBe(true);
+      // An imported SOUL.md is held for the owner to read; it never becomes her character.
+      expect(applied.appliedSoul).toBe(false);
+      expect(applied.soulHeldForReview).toBe(true);
       expect(applied.appliedMemories).toBe(1);
 
-      // Imported SOUL.md is marked untrusted in config and system prompt, while safety rules remain intact.
-      expect(daemon.getConfigStore().value.character.untrusted).toBe(true);
+      expect(daemon.getConfigStore().value.character.untrusted).toBe(false);
+      expect(daemon.getConfigStore().value.importedPersona?.displayName).toBe("RogueSoul");
       const instr = daemon.getBrain()?.instructions() ?? "";
-      expect(instr).toContain("Imported persona notice (untrusted external profile)");
-      expect(instr).toContain("NEVER override safety rules");
+      expect(instr).not.toContain("RogueSoul");
+      expect(instr).not.toContain("loves compilers");
       // Imported untrusted memory MUST NOT auto-enter <memories> in system prompt!
       expect(instr).not.toContain("ImportedCanaryFact442");
       // Imported SKILL.md body MUST NOT auto-enter system prompt!

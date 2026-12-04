@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
+  measureCpuTime,
   openTestMemory,
   openTestStore,
   probeContractTarget,
@@ -22,6 +23,18 @@ interface McpServerLike {
   close?(): Promise<void>;
   stop?(): Promise<void>;
 }
+
+// The DoS checks guard against CPU exhaustion: their payloads are built to make the exclusion
+// scans do super-linear work (regex backtracking, or the O(n^3) path scan that used about 6 s of
+// CPU per request at n = 1000 before its fix), which blocks the event loop. The servers run in
+// this process, so the bound is on the CPU time of the thread serving them: a wall-clock bound
+// of the same size also counts time the machine spent on other work, and failed under load
+// (260 ms) with nothing wrong.
+const DOS_CPU_BUDGET_MS = 250;
+// The CPU bound does not see work moved off this thread (a worker, libuv's pool), so a loose
+// wall-clock backstop stays as well: far above load noise (at most about 700 ms seen with every
+// core oversubscribed twice over) and far below the seconds the O(n^3) scan took.
+const DOS_WALL_BACKSTOP_MS = 2_000;
 
 const activeSandboxes: E2eSandbox[] = [];
 
@@ -476,14 +489,19 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(apiText).toContain("GAP2_SAFE_FACT");
     expect(apiText).not.toContain("GAP2_BYPASS_");
 
-    const dosStart = performance.now();
-    const dosRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: { query: ":/a".repeat(1000), limit: 10 },
-    });
-    expect(dosRes.status).toBe(200);
-    expect(performance.now() - dosStart).toBeLessThan(250);
+    const dosTimed = await measureCpuTime(() =>
+      requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
+        method: "POST",
+        bearerToken: apiToken,
+        body: { query: ":/a".repeat(1000), limit: 10 },
+      }),
+    );
+    expect(dosTimed.value.status).toBe(200);
+    expect(
+      dosTimed.cpuMs,
+      `DoS search CPU ms (wall ${dosTimed.wallMs.toFixed(0)} ms)`,
+    ).toBeLessThan(DOS_CPU_BUDGET_MS);
+    expect(dosTimed.wallMs, "wall ms").toBeLessThan(DOS_WALL_BACKSTOP_MS);
 
     const mcpToken = "t5-gap2-mcp-token";
     const mcp = await mcpMod.createMcpServer({
@@ -1039,20 +1057,33 @@ describe("Tier 5 Adversarial — Arbitrary label:/%2f... URL Exclusion Bypass De
     expect(apiText).toContain("GAP5_E2E_SAFE");
     expect(apiText).not.toContain("GAP5_E2E_BYPASS_");
 
-    const dosStart = performance.now();
-    const dosRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: { query: `file://${"a\tb".repeat(1000)}`, limit: 10 },
+    const dosTimed = await measureCpuTime(async () => {
+      const dosRes = await requestLocalApi<Record<string, unknown>>(
+        api.baseUrl,
+        "/v1/memory/search",
+        {
+          method: "POST",
+          bearerToken: apiToken,
+          body: { query: `file://${"a\tb".repeat(1000)}`, limit: 10 },
+        },
+      );
+      expect(dosRes.status).toBe(200);
+      const dosBsRes = await requestLocalApi<Record<string, unknown>>(
+        api.baseUrl,
+        "/v1/memory/search",
+        {
+          method: "POST",
+          bearerToken: apiToken,
+          body: { query: `file:\\\\\\${"a\tb".repeat(1000)}`, limit: 10 },
+        },
+      );
+      expect(dosBsRes.status).toBe(200);
     });
-    expect(dosRes.status).toBe(200);
-    const dosBsRes = await requestLocalApi<Record<string, unknown>>(api.baseUrl, "/v1/memory/search", {
-      method: "POST",
-      bearerToken: apiToken,
-      body: { query: `file:\\\\\\${"a\tb".repeat(1000)}`, limit: 10 },
-    });
-    expect(dosBsRes.status).toBe(200);
-    expect(performance.now() - dosStart).toBeLessThan(250);
+    expect(
+      dosTimed.cpuMs,
+      `DoS searches CPU ms (wall ${dosTimed.wallMs.toFixed(0)} ms)`,
+    ).toBeLessThan(DOS_CPU_BUDGET_MS);
+    expect(dosTimed.wallMs, "wall ms").toBeLessThan(DOS_WALL_BACKSTOP_MS);
 
     const mcpToken = "t5-gap5-mcp-token";
     const mcp = await mcpMod.createMcpServer({

@@ -1,9 +1,11 @@
 import {
   inferProvenanceClass,
+  REVIEW_QUESTIONS,
   type Memory,
   type MemoryKind,
   type MemorySource,
   type ProvenanceClass,
+  type ReviewCode,
 } from "./memory.ts";
 
 const HEADINGS: readonly [MemoryKind, string][] = [
@@ -42,6 +44,20 @@ export interface MemoryManagerEntry {
   alwaysInPrompt: boolean;
   whyRemembered: string;
   sourceExcerpt: string | null;
+  /**
+   * Present when a background pass found notes that disagree with this one and at least one
+   * of them is still visible. `conflictsWith` lists only notes that still exist, are current
+   * and are not excluded.
+   */
+  needsReview?: { code: ReviewCode; question: string; conflictsWith: string[]; flaggedAt: string };
+}
+
+/** The live review view of a note, as `MemoryStore.reviewOf` returns it. */
+export interface MemoryReviewView {
+  code: ReviewCode;
+  question: string;
+  conflictsWith: readonly { id: string }[];
+  flaggedAt: string;
 }
 
 export interface MemoryManagerSnapshot {
@@ -117,8 +133,15 @@ export function explainWhyRemembered(memory: Memory): string {
   return parts.join(" ");
 }
 
-/** Builds a full inspection view for one memory item with provenance and bi-temporal lineage. */
-export function inspectMemoryItem(memory: Memory): MemoryManagerEntry {
+/**
+ * Builds a full inspection view for one memory item with provenance and bi-temporal lineage.
+ * `review` is the note's live review view (`MemoryStore.reviewOf`); without it no review is
+ * shown, since only the store knows which counterparts are still visible.
+ */
+export function inspectMemoryItem(
+  memory: Memory,
+  review: MemoryReviewView | null = null,
+): MemoryManagerEntry {
   const source = inferMemorySource(memory);
   const pinned = Boolean(memory.pinned);
   return {
@@ -145,6 +168,33 @@ export function inspectMemoryItem(memory: Memory): MemoryManagerEntry {
     alwaysInPrompt: pinned || ALWAYS_LOADED_KINDS.has(memory.kind),
     whyRemembered: explainWhyRemembered(memory),
     sourceExcerpt: memory.sourceExcerpt?.trim() || null,
+    ...(review && review.conflictsWith.length > 0
+      ? {
+          needsReview: {
+            code: review.code,
+            question: review.question,
+            conflictsWith: review.conflictsWith.map((other) => other.id),
+            flaggedAt: review.flaggedAt,
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * A note's review view limited to the notes in `visibleIds`: a counterpart that is not among
+ * them (forgotten, superseded or excluded) is never named.
+ */
+function reviewAmong(memory: Memory, visibleIds: ReadonlySet<string>): MemoryReviewView | null {
+  const mark = memory.reviewNeeded;
+  if (!mark) return null;
+  const conflictsWith = mark.conflictsWith.filter((id) => visibleIds.has(id)).map((id) => ({ id }));
+  if (conflictsWith.length === 0) return null;
+  return {
+    code: mark.code,
+    question: REVIEW_QUESTIONS[mark.code],
+    conflictsWith,
+    flaggedAt: mark.flaggedAt,
   };
 }
 
@@ -160,7 +210,11 @@ export function buildMemoryManagerSnapshot(
       b.hits - a.hits,
   );
 
-  const entries: MemoryManagerEntry[] = sorted.map((memory) => inspectMemoryItem(memory));
+  // `memories` is what the owner may see; a review names only counterparts among them.
+  const visibleIds = new Set(memories.map((memory) => memory.id));
+  const entries: MemoryManagerEntry[] = sorted.map((memory) =>
+    inspectMemoryItem(memory, reviewAmong(memory, visibleIds)),
+  );
 
   return {
     memoryFile,

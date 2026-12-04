@@ -1,6 +1,7 @@
+import { readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACT_TARGETS,
   ContractMismatchError,
@@ -30,6 +31,7 @@ import {
   openTestStore,
   pairAndSignInStation,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestHttpJson,
@@ -56,6 +58,30 @@ async function makeSandbox(name: string): Promise<E2eSandbox> {
   const sb = await createE2eSandbox(name);
   activeSandboxes.push(sb);
   return sb;
+}
+
+/**
+ * Whether a process still runs: "gone" (no such process), "zombie" (dead, waiting for its parent
+ * to collect it), or "running". `kill(pid, 0)` succeeds on a zombie, and a killed orphan is a
+ * zombie until its new parent reaps it: init does that soon, but a container's PID 1 that is not
+ * an init never does. So a zombie is dead for this check, which is about the kill.
+ */
+function processState(pid: number): "gone" | "zombie" | "running" {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+  }
+  if (process.platform !== "linux") return "running";
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch {
+    return "gone";
+  }
+  // "pid (comm) S ...": the state letter follows the command name, which may hold spaces.
+  const state = stat.slice(stat.lastIndexOf(")") + 2).charAt(0);
+  return state === "Z" || state === "X" ? "zombie" : "running";
 }
 
 afterEach(async () => {
@@ -216,16 +242,12 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
 
     const gcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());
     expect(Number.isInteger(gcPid) && gcPid > 0).toBe(true);
-    await expect(
-      new Promise<void>((resolveCheck, rejectCheck) => {
-        try {
-          process.kill(gcPid, 0);
-          rejectCheck(new Error(`Grandchild PID ${gcPid} is still alive`));
-        } catch (err) {
-          resolveCheck(void err);
-        }
-      }),
-    ).resolves.toBeUndefined();
+    // The pipes close while the grandchild is still exiting, a moment before it is a zombie, so
+    // allow that moment; one still running after it was not killed.
+    await vi.waitFor(
+      () => expect(processState(gcPid), `grandchild PID ${gcPid}`).not.toBe("running"),
+      { timeout: 5_000, interval: 20 },
+    );
   });
 
   it("probes all M1 CONTRACT_TARGETS and drives live AstraDaemon (in-process + subprocess) and AstraCli", async () => {
@@ -744,9 +766,10 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
   });
 
   it("drives live rootless bwrap MicroSandbox and blocks private input mounts", async ({ skip }) => {
+    await requireBwrap({ skip });
     const caps = await probeCapabilities();
-    if (!caps.hasBwrap || !caps.hasPython3) {
-      skip("Rootless bwrap or python3 unavailable in this environment");
+    if (!caps.hasPython3) {
+      skip("python3 is not installed on this host");
       return;
     }
     const sb = await makeSandbox("core-live-bwrap");

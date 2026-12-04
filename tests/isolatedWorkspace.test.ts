@@ -13,7 +13,7 @@ import {
   WindowsWorkspaceDriver,
   type WorkspaceDriver,
 } from "../src/core/isolatedWorkspace.ts";
-import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import { requireBwrap } from "./helpers/bwrap.ts";
 
 const tempDirs: string[] = [];
 const managers: IsolatedWorkspaceManager[] = [];
@@ -390,10 +390,7 @@ describe("F3.2 Isolated Virtual Workspace", () => {
   });
 
   it("runs live Linux bwrap-headless workspace when rootless bwrap user namespaces are available", async ({ skip }) => {
-    if (process.platform !== "linux" || !(await probeBwrapAvailable())) {
-      skip("Rootless Linux bwrap user namespaces unavailable in this environment");
-      return;
-    }
+    await requireBwrap({ skip });
     const dir = await makeTempDir("astra-f32-bwrap-live-");
     const safeMount = join(dir, "mount-ok");
     await mkdir(safeMount, { recursive: true });

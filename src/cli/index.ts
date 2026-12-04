@@ -2,7 +2,8 @@
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   isLockedDefaultRuleId,
@@ -17,6 +18,7 @@ import {
   type ConnectorScopePrompt,
   type ConnectorStatusView,
 } from "../core/memoryConnectors/types.ts";
+import type { ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -123,8 +125,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
-      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
+      "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
+      "  astra memory review [resolve <id>] [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
@@ -216,6 +219,85 @@ function parseProviderModelSpec(spec: string): { provider: ProviderKind; modelId
     throw new Error(`Invalid provider or model in "${spec}".`);
   }
   return { provider, modelId };
+}
+
+/**
+ * Where readline shows its prompts: the CLI's own output, so that they go wherever everything
+ * else it prints goes (a terminal, or the stream a caller passed in).
+ */
+function promptOutputFor(out: CliOutputStream): NodeJS.WritableStream {
+  if (out === process.stdout) return process.stdout;
+  return new Writable({
+    write(chunk: Buffer | string, _encoding, done) {
+      out.write(chunk.toString());
+      done();
+    },
+  });
+}
+
+/**
+ * The lines typed into the interactive chat, none of them lost.
+ *
+ * readline hands a line to `question()` only while one is waiting. A line that arrives at any
+ * other moment, such as the next message typed while a reply is still coming in, is emitted as
+ * "line" and, with nobody listening, dropped. So every line is kept here as it arrives.
+ */
+class ChatLines {
+  private readonly rl: ReadlineInterface;
+  private readonly queued: string[] = [];
+  private waiter: ((line: string | null) => void) | null = null;
+  private ended = false;
+
+  constructor(rl: ReadlineInterface) {
+    this.rl = rl;
+    rl.on("line", (line: string) => {
+      const waiter = this.waiter;
+      if (waiter) {
+        this.waiter = null;
+        waiter(line);
+      } else {
+        this.queued.push(line);
+      }
+    });
+    rl.on("close", () => {
+      this.ended = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.(null);
+    });
+  }
+
+  /** Shows `prompt` and gives the oldest line not yet read; null once input has ended. */
+  next(prompt: string): Promise<string | null> {
+    const line = this.queued.shift();
+    if (line !== undefined) {
+      this.show(prompt);
+      return Promise.resolve(line);
+    }
+    return this.wait(prompt);
+  }
+
+  /**
+   * Shows `question` and gives the first line typed after it; null once input has ended.
+   * Lines typed before the question was shown stay queued for `next()`: an answer counts only
+   * when it was given to a question that had been seen.
+   */
+  answer(question: string): Promise<string | null> {
+    return this.wait(question);
+  }
+
+  private wait(prompt: string): Promise<string | null> {
+    if (this.ended) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      this.waiter = resolve;
+      this.show(prompt);
+    });
+  }
+
+  private show(prompt: string): void {
+    this.rl.setPrompt(prompt);
+    this.rl.prompt();
+  }
 }
 
 export async function runCli(
@@ -832,6 +914,42 @@ export async function runCli(
         return 0;
       }
 
+      // Deletes data from every store and index; one connector, or one item, at a time.
+      if (sub === "purge" || sub === "forget") {
+        const target =
+          sub === "purge"
+            ? { kind: requireSingleConnectorKind(positional[2]) }
+            : { item: (positional[2] ?? "").trim() };
+        if ("item" in target && !target.item) {
+          throw new Error("Usage: astra connectors forget <item-id>");
+        }
+        if ("kind" in target && flags["yes"] !== true) {
+          throw new Error(
+            `This deletes everything the "${target.kind}" connector brought in, and notes saved from it. Run again with --yes to go ahead.`,
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) =>
+            "kind" in target
+              ? c.call("connectors.purge", { kind: target.kind })
+              : c.call("connectors.purgeItem", { id: target.item }),
+          (d) => d.purgeConnectorData(target),
+        );
+        const r = result as ConnectorPurgeResult;
+        if (asJson) {
+          out.write(`${JSON.stringify(r, null, 2)}\n`);
+        } else if ("item" in target && r.itemIds.length === 0) {
+          out.write(`No connector item has the id ${target.item}.\n`);
+        } else {
+          out.write(
+            `Deleted ${r.itemIds.length} connector item(s), ${r.memoryIds.length} note(s) and ${r.ramEntries} screen timeline entr${r.ramEntries === 1 ? "y" : "ies"}.\n`,
+          );
+        }
+        return 0;
+      }
+
       throw new Error(`Unknown connectors subcommand: ${sub}`);
     }
 
@@ -949,6 +1067,68 @@ export async function runCli(
         return 1;
       }
       return 0;
+    }
+
+    if (cmd === "memory") {
+      const callMemoryRpc = async (
+        method: string,
+        rpcParams: Record<string, unknown> = {},
+      ): Promise<unknown> => {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call(method, rpcParams),
+          (d) => {
+            const handler = d.getRegisteredRpcHandler(method);
+            if (!handler) throw new Error(`Memory handler "${method}" unavailable.`);
+            return Promise.resolve(handler(rpcParams, { emitEvent: () => undefined }));
+          },
+        );
+        return result;
+      };
+
+      if (sub === "review") {
+        const action = positional[2];
+        if (action === "resolve") {
+          const id = positional[3]?.trim() ?? "";
+          if (!id) throw new Error("Usage: astra memory review resolve <id>");
+          const result = (await callMemoryRpc("memory.review.resolve", { id })) as {
+            resolved: boolean;
+          };
+          out.write(
+            asJson
+              ? `${JSON.stringify(result, null, 2)}\n`
+              : result.resolved
+                ? `Cleared the review mark on ${id}.\n`
+                : `${id} was not waiting for review.\n`,
+          );
+          return 0;
+        }
+        if (action !== undefined) throw new Error(`Unknown memory review action: ${action}`);
+        const result = (await callMemoryRpc("memory.review.list")) as {
+          items: {
+            id: string;
+            text: string;
+            question: string;
+            conflictsWith: { id: string; text: string }[];
+          }[];
+        };
+        if (asJson) {
+          out.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else if (result.items.length === 0) {
+          out.write("Nothing is waiting for your review.\n");
+        } else {
+          for (const item of result.items) {
+            out.write(`- [${item.id}] ${item.text}\n    ${item.question}\n`);
+            for (const other of item.conflictsWith) {
+              out.write(`    disagrees with [${other.id}] ${other.text}\n`);
+            }
+          }
+        }
+        return 0;
+      }
+
+      throw new Error(`Unknown memory subcommand: ${sub ?? ""}`);
     }
 
     if (cmd === "sync") {
@@ -1414,16 +1594,13 @@ export async function runCli(
         throw new Error("Usage: astra run <prompt>");
       }
 
-      const promptConfirm = async (
-        question: string,
-        activeRl?: ReturnType<typeof createInterface>,
-      ): Promise<string> => {
-        if (activeRl) {
-          return (await activeRl.question(question)).trim();
+      const promptConfirm = async (question: string, chatLines?: ChatLines): Promise<string> => {
+        if (chatLines) {
+          return ((await chatLines.answer(question)) ?? "").trim();
         }
         const promptRl = createInterface({
           input: stdinStream,
-          output: process.stdout,
+          output: promptOutputFor(out),
         });
         try {
           return (await promptRl.question(question)).trim();
@@ -1434,7 +1611,7 @@ export async function runCli(
 
       const sendWithConsent = async (
         textToSend: string,
-        activeRl?: ReturnType<typeof createInterface>,
+        chatLines?: ChatLines,
       ): Promise<unknown> => {
         let lastTargetKey = "";
         const resolveConsent = (
@@ -1540,7 +1717,7 @@ export async function runCli(
           }
           const answer = await promptConfirm(
             `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
-            activeRl,
+            chatLines,
           );
           if (!/^(?:y|yes)$/i.test(answer)) {
             throw new Error("Off-machine inference aborted: consent not granted.", {
@@ -1572,17 +1749,15 @@ export async function runCli(
       // Interactive REPL mode for `astra chat` without positional prompt.
       const rl = createInterface({
         input: stdinStream,
-        output: process.stdout,
+        output: promptOutputFor(out),
       });
+      const chatLines = new ChatLines(rl);
       try {
         out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
         for (;;) {
-          let line: string;
-          try {
-            line = (await rl.question("you> ")).trim();
-          } catch {
-            break;
-          }
+          const typed = await chatLines.next("you> ");
+          if (typed === null) break;
+          const line = typed.trim();
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
@@ -1600,7 +1775,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await sendWithConsent(line, rl);
+          await sendWithConsent(line, chatLines);
           out.write("\n");
         }
       } finally {

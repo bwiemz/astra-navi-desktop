@@ -1,0 +1,407 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli/index.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { Embedder } from "../src/core/embedder.ts";
+import { LocalEngine } from "../src/core/engine.ts";
+import { detectEnvironment } from "../src/core/environment.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { isUntrustedOrLocalOnlyMemory, MemoryStore } from "../src/core/memory.ts";
+import { MemoryConnectorManager } from "../src/core/memoryConnectors/index.ts";
+import { TOOLS } from "../src/core/permissions.ts";
+import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
+import { Recall } from "../src/core/recall.ts";
+import { HerStore, packVector } from "../src/core/store.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const offlineEmbedder: Embedder = {
+  async embed() {
+    throw new Error("offline");
+  },
+};
+
+type ToolFns = Record<string, { handler: (p: unknown) => Promise<string> }>;
+
+/**
+ * A Brain on a real engine whose model is replaced by `script`: the script gets the real tool
+ * functions she is offered and calls them the way the model would.
+ */
+async function brainWithScript(
+  dataDir: string,
+  script: (tools: ToolFns) => Promise<string>,
+): Promise<{
+  brain: Brain;
+  memory: MemoryStore;
+  manager: MemoryConnectorManager;
+  dispose: () => Promise<void>;
+}> {
+  const srcDir = join(dataDir, "..", "src");
+  await mkdir(srcDir, { recursive: true });
+  const emlPath = join(srcDir, "plan.eml");
+  await writeFile(
+    emlPath,
+    "From: alice@local.test\r\nSubject: Rollout\r\n\r\nRollout code is ConnectorRememberCanary5512.",
+    "utf8",
+  );
+  const config = new ConfigStore(join(dataDir, "config.json"));
+  await config.load();
+  const store = new HerStore(join(dataDir, "her.db"));
+  const memory = new MemoryStore(join(dataDir, "memory.json"), store);
+  await memory.load();
+  const policy = new ExclusionPolicy({ home: dataDir, dataDir });
+  const manager = new MemoryConnectorManager({
+    dataDir,
+    memoryStore: memory,
+    store,
+    exclusionPolicy: policy,
+    enforceOptIn: true,
+  });
+  await manager.enableConnector("email", { scopePromptConfirmed: true, sources: [emlPath] });
+  await manager.ingestConnector("email");
+
+  const engine = new LocalEngine({
+    modelsDir: join(dataDir, "models"),
+    choice: "small",
+    contextSize: 8192,
+    idleUnloadMs: 0,
+    exclusionPolicy: policy,
+    providerConfigs: () => config.value.providers,
+    onStatus: () => undefined,
+  });
+  let history: unknown[] = [];
+  const session = {
+    getChatHistory: () => history as never,
+    setChatHistory: (items: unknown[]) => {
+      history = [...items];
+    },
+    prompt: async (
+      _text: string,
+      opts: { functions?: ToolFns; onTextChunk?: (c: string) => void },
+    ) => {
+      const reply = await script(opts.functions ?? {});
+      opts.onTextChunk?.(reply);
+      return reply;
+    },
+    decide: async () => ({ claimed: { value: 0 } }),
+    dispose: () => undefined,
+  };
+  engine.session = async () => session as never;
+  engine.getHistory = () => history as never;
+  engine.setHistory = (items) => {
+    history = [...items];
+  };
+
+  const brain: Brain = new Brain({
+    config,
+    memory,
+    recall: new Recall(memory, offlineEmbedder, store, { connectorManager: manager }),
+    connectors: manager,
+    environment: await detectEnvironment(dataDir),
+    engine,
+    historyFile: join(dataDir, "history.json"),
+    exclusionPolicy: policy,
+    canPromptOffMachineConsent: false,
+    // The owner says yes to saving the note, as they would in the app.
+    emit: (event) => {
+      if (event.type === "permission") brain.answerPermission(event.request.id, "allow");
+    },
+  });
+  return {
+    brain,
+    memory,
+    manager,
+    dispose: async () => {
+      brain.interrupt();
+      await brain.whenIdle();
+      engine.dispose();
+      store.close();
+    },
+  };
+}
+
+describe("a note saved after reading connector data keeps the connector's taint", () => {
+  it("remember, after search_connectors, saves an untrusted local-only note tagged with the connector (real Brain)", async () => {
+    const root = await makeTempDir("astra-conn-remember-");
+    const dataDir = join(root, "data");
+    let saidBack = "";
+    const { brain, memory, dispose } = await brainWithScript(dataDir, async (tools) => {
+      const found = await tools[TOOLS.searchConnectors]?.handler({ query: "Rollout" });
+      expect(String(found)).toContain("ConnectorRememberCanary5512");
+      saidBack = String(
+        await tools[TOOLS.remember]?.handler({
+          kind: "fact",
+          text: "The rollout code is ConnectorRememberCanary5512",
+        }),
+      );
+      return "Noted.";
+    });
+    try {
+      expect(brain.send("Look up the rollout code in my email and remember it")).toBe(true);
+      await brain.whenIdle();
+      expect(saidBack).toMatch(/Saved/);
+
+      const saved = memory.allHistory().find((m) => m.text.includes("ConnectorRememberCanary5512"));
+      expect(saved).toBeDefined();
+      expect(saved?.trust).toBe("untrusted");
+      expect(saved?.tainted).toBe(true);
+      expect(saved?.classification).toBe("local-only");
+      expect(saved?.connectorKind).toBe("email");
+      expect(saved?.tags).toContain("connector:email");
+      expect(saved && isUntrustedOrLocalOnlyMemory(saved)).toBe(true);
+      // So it never rides along in her standing instructions or leaves the machine.
+      expect(memory.all().some((m) => m.id === saved?.id)).toBe(false);
+      const env = await detectEnvironment(root);
+      expect(buildSystemPrompt(env, memory.snapshot(), "en", 1, EVERY_ABILITY)).not.toContain(
+        "ConnectorRememberCanary5512",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("remember with no connector read in the session still saves the owner's own trusted note", async () => {
+    const root = await makeTempDir("astra-conn-remember-clean-");
+    const dataDir = join(root, "data");
+    const { brain, memory, dispose } = await brainWithScript(dataDir, async (tools) => {
+      await tools[TOOLS.remember]?.handler({ kind: "preference", text: "I like green tea" });
+      return "Noted.";
+    });
+    try {
+      expect(brain.send("Remember that I like green tea")).toBe(true);
+      await brain.whenIdle();
+      const saved = memory.all().find((m) => m.text === "I like green tea");
+      expect(saved).toBeDefined();
+      expect(saved && isUntrustedOrLocalOnlyMemory(saved)).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+const EMAIL_CANARY = "PurgeCanaryEmail7781";
+const CHAT_CANARY = "PurgeCanaryChat3301";
+
+async function startDaemon(dataDir: string): Promise<{
+  daemon: AstraDaemon;
+  rpc: (name: string, params?: Record<string, unknown>) => Promise<unknown>;
+}> {
+  const daemon = new AstraDaemon({
+    dataDirOverride: dataDir,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+  });
+  await daemon.start();
+  return {
+    daemon,
+    rpc: async (name, params = {}) => {
+      const handler = daemon.getRegisteredRpcHandler(name);
+      if (!handler) throw new Error(`${name} is not registered`);
+      return handler(params, { emitEvent: () => undefined });
+    },
+  };
+}
+
+async function cli(dataDir: string, args: string[]): Promise<{ code: number; out: string }> {
+  let out = "";
+  const code = await runCli([...args, "--standalone"], {
+    stdout: { write: (s) => void (out += s) },
+    stderr: { write: (s) => void (out += s) },
+    createDaemon: () =>
+      new AstraDaemon({
+        dataDirOverride: dataDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      }),
+  });
+  return { code, out };
+}
+
+describe("purging connector data removes it from every store and index", () => {
+  it("connectors.purge deletes one connector's items, word index and the notes saved from it (real daemon RPC and CLI)", async () => {
+    const root = await makeTempDir("astra-conn-purge-");
+    const dataDir = join(root, "data");
+    const srcDir = join(root, "src");
+    await mkdir(srcDir, { recursive: true });
+    const emlPath = join(srcDir, "plan.eml");
+    const chatPath = join(srcDir, "chat.jsonl");
+    await writeFile(
+      emlPath,
+      `From: alice@local.test\r\nSubject: Rollout\r\n\r\nRollout code is ${EMAIL_CANARY}.`,
+    );
+    await writeFile(
+      chatPath,
+      `${JSON.stringify({ ts: "2026-12-01T10:00:00Z", sender: "Carol", channel: "#dev", text: `${CHAT_CANARY} ready.` })}\n`,
+    );
+
+    const { daemon, rpc } = await startDaemon(dataDir);
+    let chatNoteId: string;
+    try {
+      for (const [kind, source] of [
+        ["email", emlPath],
+        ["chat", chatPath],
+      ] as const) {
+        await rpc("connectors.enable", { kind, scopePromptConfirmed: true, sources: [source] });
+        await rpc("connectors.ingest", { kind });
+      }
+      const memory = daemon.getMemoryStore();
+      const store = daemon.getStore();
+      if (!memory || !store) throw new Error("expected the daemon's stores");
+      const tainted = {
+        source: "explicit",
+        provenanceClass: "imported",
+        trust: "untrusted",
+        tainted: true,
+        classification: "local-only",
+      } as const;
+      const emailNoteId = (
+        await memory.save({
+          ...tainted,
+          kind: "fact",
+          text: `The rollout code is ${EMAIL_CANARY}`,
+          tags: ["local-only", "connector:email"],
+          connectorKind: "email",
+        })
+      ).memory.id;
+      chatNoteId = (
+        await memory.save({
+          ...tainted,
+          kind: "fact",
+          text: `Carol said ${CHAT_CANARY}`,
+          tags: ["local-only", "connector:chat"],
+          connectorKind: "chat",
+        })
+      ).memory.id;
+      const ownNoteId = (
+        await memory.save({ kind: "preference", text: "I like green tea", source: "explicit" })
+      ).memory.id;
+      // Recall's embedding of the note, kept beside it in her.db.
+      store.run(
+        "INSERT OR REPLACE INTO memory_vectors (id, kind, hash, vector) VALUES (?, 'passage', 'h', ?)",
+        emailNoteId,
+        packVector(new Float32Array([1, 0, 0, 0])),
+      );
+      const countEmailItems = (): number =>
+        store.one<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM connector_items WHERE source_kind = 'email'",
+        )?.n ?? -1;
+      expect(countEmailItems()).toBe(1);
+      const before = (await rpc("connectors.search", { query: EMAIL_CANARY })) as {
+        results: { id: string }[];
+      };
+      expect(before.results).toHaveLength(1);
+      const emailItemId = before.results[0]?.id ?? "";
+
+      const purged = (await rpc("connectors.purge", { kind: "email" })) as {
+        itemIds: string[];
+        memoryIds: string[];
+      };
+      expect(purged.itemIds).toEqual([emailItemId]);
+      expect(purged.memoryIds).toEqual([emailNoteId]);
+
+      expect(countEmailItems()).toBe(0);
+      expect(
+        store.one<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM connector_words WHERE id = ?",
+          emailItemId,
+        )?.n,
+      ).toBe(0);
+      expect(
+        store.one<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM memory_vectors WHERE id = ?",
+          emailNoteId,
+        )?.n,
+      ).toBe(0);
+      expect(memory.get(emailNoteId)).toBeUndefined();
+      expect(
+        ((await rpc("connectors.search", { query: EMAIL_CANARY })) as { results: unknown[] })
+          .results,
+      ).toEqual([]);
+      // Nothing else was touched.
+      expect(memory.get(chatNoteId)).toBeDefined();
+      expect(memory.get(ownNoteId)).toBeDefined();
+      expect(
+        ((await rpc("connectors.search", { query: CHAT_CANARY })) as { results: unknown[] })
+          .results,
+      ).toHaveLength(1);
+    } finally {
+      await daemon.stop();
+    }
+
+    // After a restart the email data is still gone; the chat item goes by id from the CLI, and
+    // a whole-connector purge from the CLI wants --yes.
+    expect((await cli(dataDir, ["connectors", "search", EMAIL_CANARY])).out).toContain(
+      "No matching connector records",
+    );
+    const chatSearch = await cli(dataDir, ["connectors", "search", CHAT_CANARY, "--json"]);
+    const chatItemId =
+      (JSON.parse(chatSearch.out) as { results: { id: string }[] }).results[0]?.id ?? "";
+    expect(chatItemId).not.toBe("");
+    const forgot = await cli(dataDir, ["connectors", "forget", chatItemId]);
+    expect(forgot.code).toBe(0);
+    expect(forgot.out).toContain("Deleted 1 connector item(s)");
+    expect((await cli(dataDir, ["connectors", "search", CHAT_CANARY])).out).toContain(
+      "No matching connector records",
+    );
+    const unconfirmed = await cli(dataDir, ["connectors", "purge", "chat"]);
+    expect(unconfirmed.code).not.toBe(0);
+    expect(unconfirmed.out).toContain("--yes");
+    const confirmed = await cli(dataDir, ["connectors", "purge", "chat", "--yes", "--json"]);
+    expect(confirmed.code).toBe(0);
+    expect((JSON.parse(confirmed.out) as { memoryIds: string[] }).memoryIds).toEqual([chatNoteId]);
+    // Several standalone CLI runs each open the store: ~3 s idle, past 5 s on a loaded machine.
+  }, 30_000);
+
+  it("clears the RAM-only screen timeline by entry and by connector", async () => {
+    const dataDir = await makeTempDir("astra-conn-purge-st-");
+    const { daemon, rpc } = await startDaemon(dataDir);
+    try {
+      await rpc("connectors.enable", { kind: "screen_timeline", scopePromptConfirmed: true });
+      const at = "2026-12-04T09:00:00.000Z";
+      await rpc("connectors.screenTimeline.record", {
+        app: "kate",
+        title: "Notes one",
+        timestamp: at,
+      });
+      await rpc("connectors.screenTimeline.record", {
+        app: "kate",
+        title: "Notes two",
+        timestamp: "2026-12-04T09:05:00.000Z",
+      });
+      const one = (await rpc("connectors.purgeItem", { id: `ram-st-${at}` })) as {
+        ramEntries: number;
+      };
+      expect(one.ramEntries).toBe(1);
+      const left = (await rpc("connectors.screenTimeline.entries")) as {
+        entries: { title: string }[];
+      };
+      expect(left.entries.map((e) => e.title)).toEqual(["Notes two"]);
+      const all = (await rpc("connectors.purge", { kind: "screen_timeline" })) as {
+        ramEntries: number;
+      };
+      expect(all.ramEntries).toBe(1);
+      expect(
+        ((await rpc("connectors.screenTimeline.entries")) as { entries: unknown[] }).entries,
+      ).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});

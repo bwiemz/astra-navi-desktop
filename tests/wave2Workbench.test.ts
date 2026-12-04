@@ -135,11 +135,15 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     const authEvent = { sender: authSender };
     const badEvent = { sender: { id: 999 } };
 
+    // This flow is about managing the toggles, not the sandbox (whose refusals the next test
+    // covers): say this is a Linux host with a working sandbox, so it runs the same everywhere.
     const ctrl = createWave2Ipc({
       config: cfg,
       workspaceDir: dir,
       pluginsDir: join(process.cwd(), "plugins"),
       localNodeId: "test-workstation",
+      platform: "linux",
+      probeBwrap: async () => true,
       isAuthorizedSender: (ev) => ev.sender === authSender,
     });
     ctrl.registerIpc();
@@ -243,7 +247,14 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     expect(cfg.value.wave2.enabledPlugins).toHaveLength(5);
 
     const snapshot = await buildWave2Snapshot(
-      { config: cfg, workspaceDir: dir, pluginsDir: join(process.cwd(), "plugins"), localNodeId: "test-workstation" },
+      {
+        config: cfg,
+        workspaceDir: dir,
+        pluginsDir: join(process.cwd(), "plugins"),
+        localNodeId: "test-workstation",
+        platform: "linux",
+        probeBwrap: async () => true,
+      },
       ctrl.engine(),
     );
     expect(snapshot.vaultRoots).toHaveLength(1);

@@ -265,7 +265,8 @@ const bridge: SettingsBridge = {
       | {
           ok: true;
           report: MigrationImportReport & {
-            appliedSoul: boolean;
+            appliedSoul: false;
+            soulHeldForReview: boolean;
             appliedMemories: number;
             appliedMcpServers: number;
           };

@@ -24,6 +24,7 @@ import {
   openTestStore,
   pairAndSignInStation,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestLocalApi,
@@ -632,7 +633,7 @@ afterEach(async () => {
 // ============================================================================
 
 describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
-  it("T4-E01 [M6 target]: Signed sandboxed plugin (PluginSandbox) + rule-governed A2A meeting scheduling (A2aPolicyEngine + A2aTransport) + LocalApiServer REST/SSE", async () => {
+  it("T4-E01 [M6 target]: Signed sandboxed plugin (PluginSandbox) + rule-governed A2A meeting scheduling (A2aPolicyEngine + A2aTransport) + LocalApiServer REST/SSE", async (ctx) => {
     const sb = await makeSandbox("t4-e01");
     const pluginSandboxMod = await probeContractTarget<PluginSandboxModuleLike>(
       CONTRACT_TARGETS.pluginSandbox,
@@ -735,6 +736,9 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
     });
     expect(matchedGrant?.grantId).toBe(grant.grantId);
     expect(grants.consume(grant.grantId)).toBe(true);
+
+    // From here the plugin runs in a real sandbox, and its output feeds the A2A part.
+    await requireBwrap(ctx);
 
     const sandbox = new pluginSandboxMod.PluginSandbox({
       trustedPublicKeysPem: [publicKey],
@@ -1876,9 +1880,10 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
   });
 
   it("T4-E07b: Rootless bwrap MicroSandbox analytics (Python + Node usePrlimit:false) -> QuarantinedReader -> ActionLog & CostAudit chains", async ({ skip }) => {
+    await requireBwrap({ skip });
     const caps = await probeCapabilities();
-    if (!caps.hasBwrap || !caps.hasPython3) {
-      skip("Rootless bwrap or python3 unavailable in this environment");
+    if (!caps.hasPython3) {
+      skip("python3 is not installed on this host");
       return;
     }
     const sb = await makeSandbox("t4-e07");

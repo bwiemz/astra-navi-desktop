@@ -32,6 +32,8 @@ beforeAll(async () => {
     onSay: () => true,
     onStop: () => undefined,
     now: () => clock.now,
+    // The least cost the account takes: every test here signs in, and none is about the cost.
+    passwordCost: 1 << 14,
     localAddresses: () => ["127.0.0.1"],
     phoneApp: () => (offered ? builtPhoneApp(appFile) : null),
     makeCertificate: async (target) => {

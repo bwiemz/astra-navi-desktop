@@ -685,7 +685,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (!mem || exclusionPolicy?.isMemoryExcluded(mem)) {
           return { ok: false, message: `Memory "${id}" not found.` };
         }
-        return { ok: true, message: "Memory found.", detail: inspectMemoryItem(mem) };
+        return {
+          ok: true,
+          message: "Memory found.",
+          detail: inspectMemoryItem(mem, memoryStore.reviewOf(mem)),
+        };
       },
     );
 
@@ -719,7 +723,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           updated = await memoryStore.pin(cleanId, patch.pinned);
         }
         return updated
-          ? { ok: true, message: `Updated memory "${cleanId}".`, detail: inspectMemoryItem(updated) }
+          ? {
+              ok: true,
+              message: `Updated memory "${cleanId}".`,
+              detail: inspectMemoryItem(updated, memoryStore.reviewOf(updated)),
+            }
           : { ok: false, message: `Memory "${cleanId}" not found.` };
       },
     );

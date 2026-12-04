@@ -43,6 +43,7 @@ import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/
 import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import {
+  holdImportedPersona,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -240,7 +241,8 @@ export interface SettingsIpcDeps {
     applyMcpServers?: boolean;
   }): Promise<
     MigrationImportReport & {
-      appliedSoul: boolean;
+      appliedSoul: false;
+      soulHeldForReview: boolean;
       appliedMemories: number;
       appliedMcpServers: number;
     }
@@ -611,6 +613,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         sourceName: config.value.character.sourceName,
         untrusted: config.value.character.untrusted === true,
         characterBundle: config.value.characterBundle,
+        importedPersona: config.value.importedPersona
+          ? {
+              from: config.value.importedPersona.from,
+              importedAt: config.value.importedPersona.importedAt,
+              displayName: config.value.importedPersona.displayName,
+              ...(config.value.importedPersona.userAddress !== undefined
+                ? { userAddress: config.value.importedPersona.userAddress }
+                : {}),
+              greetingStyle: config.value.importedPersona.greetingStyle,
+              traits: [...config.value.importedPersona.traits],
+              speakInThirdPerson: config.value.importedPersona.speakInThirdPerson,
+              bio: config.value.importedPersona.bio,
+            }
+          : null,
       },
       vision: (() => {
         const st = deps.visionSidecar?.()?.status();
@@ -1002,6 +1018,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             config.value.character.source === "default"
               ? ("custom" as const)
               : config.value.character.source,
+          // The owner has edited and saved the persona as shown: from here on it is theirs.
+          untrusted: false,
         }
       : undefined;
 
@@ -1032,6 +1050,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
       ...(nextCharacter !== undefined ? { character: nextCharacter } : {}),
+      ...(patch.discardImportedPersona === true ? { importedPersona: null } : {}),
       ...(nextInference !== undefined ? { inference: nextInference } : {}),
       ...(patch.pingPhone !== undefined
         ? { devices: { ...config.value.devices, pingPhone: patch.pingPhone } }
@@ -2611,7 +2630,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         | {
             ok: true;
             report: MigrationImportReport & {
-              appliedSoul: boolean;
+              appliedSoul: false;
+              soulHeldForReview: boolean;
               appliedMemories: number;
               appliedMcpServers: number;
             };
@@ -2630,7 +2650,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         try {
           if (deps.applyMigration) {
             const report = await deps.applyMigration(parsed.data);
-            if (report.appliedSoul) deps.onCharacterChanged?.();
             if (report.appliedMemories > 0) deps.onMemoryChanged?.();
             return { ok: true, report, view: settingsView() };
           }
@@ -2640,27 +2659,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             targetDir: dataDir(),
             dryRun: false,
           });
-          let appliedSoul = false;
+          // An imported SOUL.md is held for the owner to read; it never becomes her character.
+          let soulHeldForReview = false;
           if (parsed.data.applySoul && baseReport.soul) {
             await config.update({
-              character: {
-                ...config.value.character,
-                displayName: baseReport.soul.displayName,
-                ...(baseReport.soul.userAddress !== undefined
-                  ? { userAddress: baseReport.soul.userAddress }
-                  : {}),
-                greetingStyle: baseReport.soul.greetingStyle,
-                traits: [...baseReport.soul.traits],
-                speakInThirdPerson: baseReport.soul.speakInThirdPerson,
-                bio: baseReport.soul.bio,
-                source: "custom",
-                sourceName: baseReport.soul.sourceName,
-                untrusted: true,
-                wakeAliasMigrated: true,
-              },
+              importedPersona: holdImportedPersona(baseReport.soul, parsed.data.from),
             });
-            deps.onCharacterChanged?.();
-            appliedSoul = true;
+            soulHeldForReview = true;
           }
           let appliedMemories = 0;
           const memStore = deps.memoryStore();
@@ -2683,7 +2688,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
           return {
             ok: true,
-            report: { ...baseReport, appliedSoul, appliedMemories, appliedMcpServers: 0 },
+            report: {
+              ...baseReport,
+              appliedSoul: false,
+              soulHeldForReview,
+              appliedMemories,
+              appliedMcpServers: 0,
+            },
             view: settingsView(),
           };
         } catch (error) {

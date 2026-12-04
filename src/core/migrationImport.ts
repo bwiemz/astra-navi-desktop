@@ -1,6 +1,27 @@
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rm,
+  rmdir,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, posix, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { dataDir } from "./paths.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
@@ -149,13 +170,220 @@ async function resolveSourceDir(options: MigrationImportOptions): Promise<string
   return candidates[0] ?? join(home, `.${options.from}`);
 }
 
-async function readBoundedTextIfExists(filePath: string): Promise<string | null> {
-  const info = await stat(filePath).catch(() => null);
-  if (!info?.isFile() || info.size > MAX_IMPORT_FILE_BYTES) return null;
-  return readFile(filePath, "utf8").catch(() => null);
+/**
+ * Reads files and folders of the import source without ever leaving it. The source folder
+ * itself may be a link (it is the one the user chose); nothing inside it may be: a link is
+ * skipped and reported, a path whose real location is outside the source is skipped, and a
+ * file is opened with O_NOFOLLOW and checked to be the same regular file that was looked at.
+ */
+interface SourceReader {
+  /** Text of a regular file inside the source, or null when absent, too large or refused. */
+  text(filePath: string): Promise<string | null>;
+  /** Identity of a regular file inside the source (for de-duplication), or null. */
+  fileKey(filePath: string): Promise<string | null>;
+  /** True for a real folder (not a link) inside the source. */
+  isDir(dirPath: string): Promise<boolean>;
+  /** Records that a link was met and refused. */
+  refuseLink(path: string): void;
+}
+
+async function makeSourceReader(
+  sourceDir: string,
+  findings: SecurityScanFinding[],
+): Promise<SourceReader> {
+  const rootReal = await realpath(sourceDir).catch(() => resolve(sourceDir));
+  const refused = new Set<string>();
+  const refuseLink = (path: string): void => {
+    if (refused.has(path)) return;
+    refused.add(path);
+    findings.push({
+      code: "SYMLINK_OR_PATH_TRAVERSAL",
+      severity: "high",
+      source: path,
+      snippet: basename(path),
+      message: `"${basename(path)}" is a link (or lies behind one); links are never followed during import.`,
+      remediation: "Copy the file into the import folder instead of linking to it.",
+    });
+  };
+  /** lstat of a path that is not a link and whose real location is inside the source. */
+  const contained = async (path: string): Promise<Stats | null> => {
+    const info = await lstat(path).catch(() => null);
+    if (!info) return null;
+    if (info.isSymbolicLink()) {
+      refuseLink(path);
+      return null;
+    }
+    const real = await realpath(path).catch(() => null);
+    if (real === null) return null;
+    if (!isInside(real, rootReal)) {
+      // A folder on the way here is a link that leads out of the source.
+      refuseLink(path);
+      return null;
+    }
+    return info;
+  };
+  return {
+    refuseLink,
+    async isDir(dirPath) {
+      return (await contained(dirPath))?.isDirectory() === true;
+    },
+    async fileKey(filePath) {
+      const info = await contained(filePath);
+      if (!info?.isFile()) return null;
+      return info.ino > 0 ? `ino:${info.dev}:${info.ino}` : `path:${filePath.toLowerCase()}`;
+    },
+    async text(filePath) {
+      const info = await contained(filePath);
+      if (!info?.isFile() || info.size > MAX_IMPORT_FILE_BYTES) return null;
+      const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+      const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+      const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock).catch(
+        () => null,
+      );
+      if (!handle) return null;
+      try {
+        const opened = await handle.stat();
+        // Swapped between the look and the open: not the file that was checked.
+        if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev) return null;
+        if (opened.size > MAX_IMPORT_FILE_BYTES) return null;
+        return await handle.readFile({ encoding: "utf8" });
+      } catch {
+        return null;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    },
+  };
+}
+
+/**
+ * Writes imported files under the target folder without following links: every folder on
+ * the way is created or checked to be a real folder, and each file is opened with
+ * O_NOFOLLOW. Files this run created are removed again if the import fails part-way.
+ */
+class ContainedWriter {
+  private readonly targetDir: string;
+  private readonly created: string[] = [];
+  private readonly createdDirs: string[] = [];
+
+  constructor(targetDir: string) {
+    this.targetDir = targetDir;
+  }
+
+  private async ensureDir(dirPath: string): Promise<void> {
+    const rel = relative(this.targetDir, dirPath);
+    if (rel.startsWith("..") || isAbsolute(rel)) {
+      throw new Error(`Refusing to write outside the import target: ${dirPath}`);
+    }
+    let current = this.targetDir;
+    for (const part of rel.split(sep).filter(Boolean)) {
+      current = join(current, part);
+      const info = await lstat(current).catch(() => null);
+      if (!info) {
+        await mkdir(current, { mode: 0o700 });
+        this.createdDirs.push(current);
+        continue;
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        throw new Error(
+          `Refusing to write imported files through "${current}": it is a link or not a folder.`,
+        );
+      }
+    }
+  }
+
+  async write(filePath: string, content: string): Promise<void> {
+    await this.ensureDir(dirname(filePath));
+    const existed = (await lstat(filePath).catch(() => null)) !== null;
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    let handle: FileHandle;
+    try {
+      handle = await open(
+        filePath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow,
+        0o600,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+        throw new Error(`Refusing to write imported file "${filePath}": it is a link.`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    if (!existed) this.created.push(filePath);
+    try {
+      await handle.writeFile(content, { encoding: "utf8" });
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** Removes what this run created, newest first; used when the import fails. */
+  async rollback(): Promise<void> {
+    for (const file of this.created.reverse()) {
+      await rm(file, { force: true }).catch(() => undefined);
+    }
+    for (const dir of this.createdDirs.reverse()) {
+      await rmdir(dir).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Removes the `import-staging` folder older versions left in the data folder: plaintext
+ * copies of the imported persona, memories and MCP server configs (env tokens included).
+ * A link in its place is removed without touching what it points at.
+ */
+export async function removeLegacyImportStaging(targetDir: string): Promise<boolean> {
+  const staging = join(targetDir, "import-staging");
+  const info = await lstat(staging).catch(() => null);
+  if (!info) return false;
+  await rm(staging, { recursive: !info.isSymbolicLink(), force: true });
+  return true;
 }
 
 // ---------- SOUL.md -> Astra Character Persona ----------
+
+/** An imported SOUL.md persona as it is held in config for the owner to read: never applied. */
+export interface HeldImportedPersona {
+  from: MigrationSourceKind;
+  importedAt: string;
+  sourceName: string;
+  displayName: string;
+  userAddress?: string;
+  greetingStyle: string;
+  traits: string[];
+  speakInThirdPerson: boolean;
+  bio: string;
+}
+
+/**
+ * The record kept when the owner asks to import a SOUL.md persona. It is untrusted text from
+ * another program, so it is held for the owner to read and never becomes her character.
+ */
+export function holdImportedPersona(
+  soul: ImportedSoulPersona,
+  from: MigrationSourceKind,
+  at: Date = new Date(),
+): HeldImportedPersona {
+  return {
+    from,
+    importedAt: at.toISOString(),
+    sourceName: sanitizePersonaText(soul.sourceName, 80),
+    displayName: sanitizePersonaText(soul.displayName, 40),
+    ...(soul.userAddress !== undefined
+      ? { userAddress: sanitizePersonaText(soul.userAddress, 40) }
+      : {}),
+    greetingStyle: sanitizePersonaText(soul.greetingStyle, 160),
+    traits: soul.traits
+      .map((trait) => sanitizePersonaText(trait, 160))
+      .filter(Boolean)
+      .slice(0, 8),
+    speakInThirdPerson: soul.speakInThirdPerson,
+    bio: sanitizePersonaText(soul.bio, 800),
+  };
+}
 
 function stripHtmlCommentsPreservingLines(raw: string): string {
   return raw.replace(/<!--[\s\S]*?(?:-->|$)/g, (block) => block.replace(/[^\r\n]/g, ""));
@@ -535,22 +763,25 @@ async function collectSkillsFromRoot(
   importedSkills: ImportedSkillArtifact[],
   blockedSkills: BlockedSkillArtifact[],
   seenNames: Set<string>,
+  reader: SourceReader,
 ): Promise<void> {
-  const rootInfo = await stat(rootDir).catch(() => null);
-  if (!rootInfo?.isDirectory()) return;
+  if (!(await reader.isDir(rootDir))) return;
   const rootCanon = await canonical(rootDir);
   const dirents = await readdir(rootCanon, { withFileTypes: true }).catch(() => []);
   dirents.sort((a, b) => a.name.localeCompare(b.name));
 
   for (const dirent of dirents) {
-    if (dirent.isSymbolicLink()) continue;
+    if (dirent.isSymbolicLink()) {
+      reader.refuseLink(join(rootCanon, dirent.name));
+      continue;
+    }
     const entryPath = join(rootCanon, dirent.name);
     const entryCanon = await canonical(entryPath);
     if (!isInside(entryCanon, rootCanon)) continue;
 
     if (dirent.isDirectory()) {
       const skillFile = join(entryCanon, "SKILL.md");
-      const raw = await readBoundedTextIfExists(skillFile);
+      const raw = await reader.text(skillFile);
       if (raw === null) continue;
       discoveredFiles.push(skillFile);
 
@@ -590,7 +821,7 @@ async function collectSkillsFromRoot(
           if (child.isDirectory()) {
             queue.push(nextRel);
           } else if (child.isFile() && nextRel !== "SKILL.md") {
-            const text = await readBoundedTextIfExists(nextAbs);
+            const text = await reader.text(nextAbs);
             if (text !== null) {
               const auxScan = scanTextSecurity(text, `${skillFile}:${nextRel}`);
               extraFindings.push(...auxScan.findings);
@@ -625,7 +856,7 @@ async function collectSkillsFromRoot(
       });
     } else if (dirent.isFile() && extname(dirent.name).toLowerCase() === ".md") {
       // Single-file legacy markdown skill -> wrap cleanly into `agentskills.io` `SKILL.md` format.
-      const raw = await readBoundedTextIfExists(entryCanon);
+      const raw = await reader.text(entryCanon);
       if (raw === null) continue;
       discoveredFiles.push(entryCanon);
       const parsed = parseSkillMd(raw, entryCanon);
@@ -689,6 +920,7 @@ export async function runAgentMigration(
   const blockedSkills: BlockedSkillArtifact[] = [];
   const importedMcpServers: McpServerConfig[] = [];
   const blockedMcpServers: BlockedMcpServerArtifact[] = [];
+  const reader = await makeSourceReader(sourceDir, allFindings);
 
   // 1. SOUL.md (+ optional IDENTITY.md / USER.md)
   const soulCandidates = [
@@ -697,11 +929,11 @@ export async function runAgentMigration(
     join(sourceDir, "soul.md"),
   ];
   for (const soulPath of soulCandidates) {
-    const rawSoul = await readBoundedTextIfExists(soulPath);
+    const rawSoul = await reader.text(soulPath);
     if (rawSoul === null) continue;
     discoveredFiles.push(soulPath);
-    const identityText = await readBoundedTextIfExists(join(dirname(soulPath), "IDENTITY.md"));
-    const userText = await readBoundedTextIfExists(join(dirname(soulPath), "USER.md"));
+    const identityText = await reader.text(join(dirname(soulPath), "IDENTITY.md"));
+    const userText = await reader.text(join(dirname(soulPath), "USER.md"));
     if (identityText !== null) discoveredFiles.push(join(dirname(soulPath), "IDENTITY.md"));
     if (userText !== null) discoveredFiles.push(join(dirname(soulPath), "USER.md"));
 
@@ -724,12 +956,8 @@ export async function runAgentMigration(
   const memoryFiles: string[] = [];
   const seenMemoryFileKeys = new Set<string>();
   const addMemoryFile = async (cand: string): Promise<void> => {
-    const info = await stat(cand, { bigint: true }).catch(() => null);
-    if (!info?.isFile()) return;
-    const key =
-      info.ino > 0n
-        ? `ino:${info.dev.toString()}:${info.ino.toString()}`
-        : `path:${cand.toLowerCase()}`;
+    const key = await reader.fileKey(cand);
+    if (key === null) return;
     if (seenMemoryFileKeys.has(key)) return;
     seenMemoryFileKeys.add(key);
     memoryFiles.push(cand);
@@ -742,17 +970,18 @@ export async function runAgentMigration(
     await addMemoryFile(cand);
   }
   const memoriesSubdir = join(sourceDir, "memories");
-  const memoriesSubInfo = await stat(memoriesSubdir).catch(() => null);
-  if (memoriesSubInfo?.isDirectory()) {
+  if (await reader.isDir(memoriesSubdir)) {
     const entries = await readdir(memoriesSubdir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isSymbolicLink() && entry.isFile() && extname(entry.name).toLowerCase() === ".md") {
+      if (entry.isSymbolicLink()) {
+        reader.refuseLink(join(memoriesSubdir, entry.name));
+      } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".md") {
         await addMemoryFile(join(memoriesSubdir, entry.name));
       }
     }
   }
   for (const memFile of memoryFiles) {
-    const rawMem = await readBoundedTextIfExists(memFile);
+    const rawMem = await reader.text(memFile);
     if (rawMem === null) continue;
     discoveredFiles.push(memFile);
     const parsed = parseMemoryMarkdown(rawMem, options.from, memFile);
@@ -772,7 +1001,14 @@ export async function runAgentMigration(
     join(sourceDir, "workspace", "skills"),
   ];
   for (const root of skillRoots) {
-    await collectSkillsFromRoot(root, discoveredFiles, importedSkills, blockedSkills, seenSkillNames);
+    await collectSkillsFromRoot(
+      root,
+      discoveredFiles,
+      importedSkills,
+      blockedSkills,
+      seenSkillNames,
+      reader,
+    );
   }
   for (const blocked of blockedSkills) {
     allFindings.push(...blocked.scanReport.findings);
@@ -797,7 +1033,7 @@ export async function runAgentMigration(
 
   const seenServerIds = new Set<string>();
   for (const cfgPath of mcpConfigCandidates) {
-    const rawText = await readBoundedTextIfExists(cfgPath);
+    const rawText = await reader.text(cfgPath);
     if (rawText === null) continue;
     discoveredFiles.push(cfgPath);
     const ext = extname(cfgPath).toLowerCase();
@@ -858,11 +1094,10 @@ export async function runAgentMigration(
   }
 
   const securitySummary = buildSecurityScanReport(allFindings);
-  const stagingDir = join(targetDir, "import-staging");
+  // The persona, memories and MCP configs travel only in this report, in memory: they are
+  // never staged to disk, where a plaintext copy (MCP env tokens included) would outlive the
+  // import. Only the skills themselves are written, as untrusted, into the skills folder.
   const plannedWrites: string[] = [];
-  if (soul) plannedWrites.push(join(stagingDir, "character.json"));
-  if (importedMemories.length > 0) plannedWrites.push(join(stagingDir, "memories.json"));
-  if (importedMcpServers.length > 0) plannedWrites.push(join(stagingDir, "mcp-servers.json"));
   for (const skill of importedSkills) {
     plannedWrites.push(join(targetDir, skill.targetRelativePath));
     plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, ".astra-import-meta.json"));
@@ -870,92 +1105,46 @@ export async function runAgentMigration(
       plannedWrites.push(join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath));
     }
   }
-  plannedWrites.push(join(stagingDir, "migration-report.json"));
 
   const writtenFiles: string[] = [];
   if (!dryRun) {
-    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    if (soul) {
-      const charPath = join(stagingDir, "character.json");
-      await writeFile(charPath, `${JSON.stringify(soul, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      writtenFiles.push(charPath);
-    }
-    if (importedMemories.length > 0) {
-      const memPath = join(stagingDir, "memories.json");
-      await writeFile(memPath, `${JSON.stringify(importedMemories, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      writtenFiles.push(memPath);
-    }
-    if (importedMcpServers.length > 0) {
-      const mcpPath = join(stagingDir, "mcp-servers.json");
-      await writeFile(mcpPath, `${JSON.stringify({ servers: importedMcpServers }, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      writtenFiles.push(mcpPath);
-    }
-    const importedAt = new Date().toISOString();
-    for (const skill of importedSkills) {
-      const skillDest = join(targetDir, skill.targetRelativePath);
-      await mkdir(dirname(skillDest), { recursive: true, mode: 0o700 });
-      await writeFile(skillDest, skill.content, { encoding: "utf8", mode: 0o600 });
-      writtenFiles.push(skillDest);
-      const metaDest = join(dirname(skillDest), ".astra-import-meta.json");
-      await writeFile(
-        metaDest,
-        `${JSON.stringify(
-          {
-            untrusted: true,
-            tainted: true,
-            importedFrom: options.from,
-            originFile: skill.sourceFile,
-            sha256: skill.sha256,
-            importedAt,
-          },
-          null,
-          2,
-        )}\n`,
-        { encoding: "utf8", mode: 0o600 },
-      );
-      writtenFiles.push(metaDest);
-      for (const aux of skill.auxiliaryFiles) {
-        const auxDest = join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath);
-        await mkdir(dirname(auxDest), { recursive: true, mode: 0o700 });
-        await writeFile(auxDest, aux.content, { encoding: "utf8", mode: 0o600 });
-        writtenFiles.push(auxDest);
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    await removeLegacyImportStaging(targetDir);
+    const writer = new ContainedWriter(targetDir);
+    try {
+      const importedAt = new Date().toISOString();
+      for (const skill of importedSkills) {
+        const skillDest = join(targetDir, skill.targetRelativePath);
+        await writer.write(skillDest, skill.content);
+        writtenFiles.push(skillDest);
+        const metaDest = join(dirname(skillDest), ".astra-import-meta.json");
+        await writer.write(
+          metaDest,
+          `${JSON.stringify(
+            {
+              untrusted: true,
+              tainted: true,
+              importedFrom: options.from,
+              originFile: skill.sourceFile,
+              sha256: skill.sha256,
+              importedAt,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        writtenFiles.push(metaDest);
+        for (const aux of skill.auxiliaryFiles) {
+          const auxDest = join(targetDir, AGENTSKILLS_RELATIVE_DIR, skill.name, aux.relativePath);
+          await writer.write(auxDest, aux.content);
+          writtenFiles.push(auxDest);
+        }
       }
+    } catch (error) {
+      await writer.rollback();
+      writtenFiles.length = 0;
+      throw error;
     }
-    const reportPath = join(stagingDir, "migration-report.json");
-    const redactedReport = {
-      from: options.from,
-      sourceDir,
-      targetDir,
-      dryRun: false,
-      soulImported: soul !== null,
-      soulBlocked: blockedSoul !== null,
-      importedMemoryCount: importedMemories.length,
-      quarantinedMemoryCount: quarantinedMemories.length,
-      importedSkills: importedSkills.map((s) => s.name),
-      blockedSkills: blockedSkills.map((s) => ({ name: s.name, reason: s.reason })),
-      importedMcpServers: importedMcpServers.map((s) => ({
-        id: s.id,
-        transport: s.transport,
-        enabled: s.enabled,
-        readOnlyAutoAllow: s.readOnlyAutoAllow,
-      })),
-      blockedMcpServers: blockedMcpServers.map((s) => ({ id: s.id, reason: s.reason })),
-      securitySummary,
-    };
-    await writeFile(reportPath, `${JSON.stringify(redactedReport, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    writtenFiles.push(reportPath);
   }
 
   return {
@@ -988,11 +1177,19 @@ export function formatMigrationReport(report: MigrationImportReport): string {
     "",
     `Persona (SOUL.md): ${
       report.soul
-        ? `ready (${report.soul.displayName}, ${report.soul.traits.length} trait(s))`
+        ? `found (${report.soul.displayName}, ${report.soul.traits.length} trait(s)); never applied. With --apply-soul it is kept in Settings > Character for you to read, and you copy in what you want.`
         : report.blockedSoul
           ? `BLOCKED (${report.blockedSoul.scanReport.findings.length} security finding(s))`
           : "none found"
     }`,
+    ...(report.soul
+      ? [
+          `  Name: ${report.soul.displayName}`,
+          ...(report.soul.greetingStyle ? [`  Greeting: ${report.soul.greetingStyle}`] : []),
+          ...report.soul.traits.map((trait) => `  - ${trait}`),
+          ...(report.soul.bio ? [`  Background: ${report.soul.bio}`] : []),
+        ]
+      : []),
     `Memories (MEMORY.md): ${report.importedMemories.length} clean, ${report.quarantinedMemories.length} quarantined`,
     `Skills (SKILL.md): ${report.importedSkills.length} clean, ${report.blockedSkills.length} blocked`,
     `MCP servers: ${report.importedMcpServers.length} clean (staged disabled), ${report.blockedMcpServers.length} blocked`,
