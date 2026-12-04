@@ -85,4 +85,17 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(pkgExtScript).toContain('background: { service_worker: "background.js" }');
     expect(pkgExtScript).toContain('background: { scripts: ["background.js"] }');
   });
+
+  it("attaches an unsigned SHA256SUMS.txt of the release files to the draft GitHub release (workflow source)", () => {
+    const releaseYml = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");
+    const start = releaseYml.indexOf("\n  draft-github-release:\n");
+    expect(start).toBeGreaterThan(0);
+    const job = releaseYml.slice(start);
+    expect(job).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(job).toContain("(cd upload && sha256sum * > SHA256SUMS.txt)");
+    expect(job).toContain('gh release create "${TAG}" upload/*');
+    expect(job).toContain("--draft");
+    // Nothing in the job signs the sums file: it is for checking a download by hand.
+    expect(job).not.toMatch(/sign|\.sig\b|minisign|cosign|gpg/i);
+  });
 });
