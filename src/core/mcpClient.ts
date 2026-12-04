@@ -4,7 +4,7 @@ import { basename as pathBasename, win32 as win32Path } from "node:path";
 import { z } from "zod";
 import { MOODS } from "../shared/ipc.ts";
 import {
-  formatLockfileDiffForSignoff,
+  formatLockfileDiffInFull,
   McpLockfileStore,
   mcpToolsFingerprint,
   type McpLockfileToolInput,
@@ -2069,7 +2069,7 @@ export interface McpPendingDriftReview {
   /** Names the definitions the server offers now; approving must name the same one. */
   fingerprint: string;
   reason: string;
-  /** Side by side, what each changed tool said before and says now. */
+  /** Every changed, added and removed tool written out whole, before and after: what is approved. */
   summary: string;
   changes: {
     kind: McpToolSchemaDiff["kind"];
@@ -2229,7 +2229,7 @@ export class McpHub {
         serverId,
         fingerprint: mcpToolsFingerprint(raw),
         reason: result.reason ?? `MCP server "${serverId}" differs from its pinned tools.`,
-        summary: formatLockfileDiffForSignoff(result),
+        summary: formatLockfileDiffInFull(result),
         changes: result.diffs.map((diff) => ({
           kind: diff.kind,
           toolName: diff.toolName,

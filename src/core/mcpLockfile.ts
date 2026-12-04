@@ -652,6 +652,39 @@ export class McpLockfileStore {
   }
 }
 
+/** A tool definition written out whole, keys in a fixed order. */
+function snapshotInFull(snapshot: McpToolSnapshot | null): string {
+  if (!snapshot) return "(none)";
+  return JSON.stringify(JSON.parse(canonicalJson(snapshot)) as unknown, null, 2);
+}
+
+/**
+ * The changes a refused server offers, written out with nothing cut short: what a user
+ * approves (`McpHub.approveReviewedDrift`) is every definition shown here, so each changed,
+ * added and removed tool appears whole, before and after.
+ */
+export function formatLockfileDiffInFull(result: McpLockfileVerificationResult): string {
+  const parts = [result.reason ?? `The tools "${result.serverId}" offers differ from its pins.`];
+  for (const diff of result.diffs) {
+    const name = `${diff.serverId}.${diff.toolName}`;
+    if (diff.kind === "drifted") {
+      const paths = diff.changes.map((change) => change.path).join(", ");
+      parts.push(
+        [
+          `CHANGED TOOL ${name} (where: ${paths || "?"})`,
+          `BEFORE:\n${snapshotInFull(diff.before)}`,
+          `AFTER:\n${snapshotInFull(diff.after)}`,
+        ].join("\n"),
+      );
+    } else if (diff.kind === "shadow_added") {
+      parts.push(`NEW TOOL ${name}\n${snapshotInFull(diff.after)}`);
+    } else {
+      parts.push(`REMOVED TOOL ${name} (was)\n${snapshotInFull(diff.before)}`);
+    }
+  }
+  return parts.join("\n\n");
+}
+
 /** Formats all lockfile schema diffs into a side-by-side human sign-off summary. */
 export function formatLockfileDiffForSignoff(result: McpLockfileVerificationResult): string {
   if (result.diffs.length === 0) {
