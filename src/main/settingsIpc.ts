@@ -32,7 +32,11 @@ import {
 } from "../core/keyRecovery.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
-import { generateListenerToken, validateListenerBindHost } from "../core/listenerSecurity.ts";
+import {
+  generateListenerToken,
+  MCP_STDIO_IN_DAEMON_ERROR,
+  validateListenerBindHost,
+} from "../core/listenerSecurity.ts";
 import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../core/learned.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../core/models.ts";
@@ -925,6 +929,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
           if (next.localApi.enabled && !next.localApi.bearerToken.trim()) {
             throw new Error("Generate a bearer token before enabling Local API.");
+          }
+          if (next.mcpServer.enabled && next.mcpServer.transport !== "http") {
+            throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
           }
           if (
             next.mcpServer.enabled &&

@@ -26,6 +26,14 @@ export const ALL_LOCAL_API_SCOPES: readonly LocalApiScope[] = [
   "read:a2a",
 ] as const;
 
+/**
+ * The daemon's standard input is not an MCP client (it is a terminal, a pipe from the
+ * service manager, or nothing), and serving MCP over it would read stdin until it closes,
+ * which is never for a daemon. So the daemon serves MCP only over loopback HTTP.
+ */
+export const MCP_STDIO_IN_DAEMON_ERROR =
+  'The MCP server cannot use the "stdio" transport inside the daemon: the daemon\'s standard input is not an MCP client. Switch listeners.mcpServer.transport to "http" (loopback, bearer token).';
+
 export type McpServerScope = "read:memory" | "read:episodes" | "read:coach" | "read:events";
 
 export const ALL_MCP_SERVER_SCOPES: readonly McpServerScope[] = [

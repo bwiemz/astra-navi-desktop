@@ -28,6 +28,7 @@ import {
   ALL_LOCAL_API_SCOPES,
   DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   ListenerTokenRegistry,
+  MCP_STDIO_IN_DAEMON_ERROR,
   PerClientRateLimiter,
   SseClientRegistry,
   applyHardenedHttpServerTimeouts,
@@ -1309,20 +1310,20 @@ export function registerEcosystemSubsystem(
             mcpServer = null;
           }
           try {
-            let normalizedHost = mc.host;
-            if (mc.transport === "http") {
-              const bindCheck = validateListenerBindHost("mcpServer", mc.host);
-              if (!bindCheck.ok) throw new Error(bindCheck.reason);
-              normalizedHost = bindCheck.host;
-              if (!mc.bearerToken.trim()) {
-                throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
-              }
+            if (mc.transport !== "http") {
+              throw new Error(MCP_STDIO_IN_DAEMON_ERROR);
+            }
+            const bindCheck = validateListenerBindHost("mcpServer", mc.host);
+            if (!bindCheck.ok) throw new Error(bindCheck.reason);
+            const normalizedHost = bindCheck.host;
+            if (!mc.bearerToken.trim()) {
+              throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
             }
             const nextMcp = new McpServer({
-              transport: mc.transport,
+              transport: "http",
               host: normalizedHost,
               port: mc.port,
-              ...(mc.transport === "http" ? { bearerToken: mc.bearerToken.trim() } : {}),
+              bearerToken: mc.bearerToken.trim(),
               bearerTokenMemoryScope: {
                 namespaces: mc.allowedNamespaces,
                 visibilities: mc.allowedVisibilities,
@@ -1707,7 +1708,14 @@ export function registerEcosystemSubsystem(
   daemon.registerSubsystem("ecosystem", {
     async start(ctx) {
       ctxRef = ctx;
-      if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
+      if (
+        !mcpServer &&
+        (deps.startMcpServer || deps.mcpServerOptions) &&
+        (deps.mcpServerOptions?.transport ?? "http") !== "http"
+      ) {
+        // Never await an MCP stdio loop here: it would hold daemon boot until stdin closes.
+        listenerErrors.mcpServer = MCP_STDIO_IN_DAEMON_ERROR;
+      } else if (!mcpServer && (deps.startMcpServer || deps.mcpServerOptions)) {
         const mcpTransport = deps.mcpServerOptions?.transport ?? "http";
         const hasMcpAuth =
           deps.mcpServerOptions?.bearerToken !== undefined ||
