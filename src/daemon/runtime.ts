@@ -28,7 +28,11 @@ import {
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
-import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
+import {
+  EncryptedStore,
+  RECOVERY_KEY_PENDING_NOTICE,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
@@ -2095,6 +2099,10 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    if (encryptedStore.isRecoveryKeyPending()) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
+    }
 
     // Settings secrets, reply records and training examples are sealed like the rest of her.
     this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
@@ -3925,6 +3933,22 @@ export class AstraDaemon {
           recoveryBundle: bridge.exportRecoveryKey(passphrase),
           passphraseProtected: Boolean(passphrase),
         };
+      },
+      // Recovery key for the local owner's CLI (this socket needs the owner's token). The
+      // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
+      "recoveryKey.status": () => ({
+        pending: this.encryptedStore?.isRecoveryKeyPending() === true,
+      }),
+      "recoveryKey.new": () => {
+        if (!this.encryptedStore) throw new Error("Encrypted storage is not available.");
+        return { recoveryKey: this.encryptedStore.createNewRecoveryKey() };
+      },
+      "recoveryKey.ack": (params) => {
+        const recoveryKey = typeof params["recoveryKey"] === "string" ? params["recoveryKey"] : "";
+        if (!this.encryptedStore || !recoveryKey) {
+          throw new Error('recoveryKey.ack requires "recoveryKey".');
+        }
+        return { acknowledged: this.encryptedStore.acknowledgeRecoveryKey(recoveryKey) };
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";

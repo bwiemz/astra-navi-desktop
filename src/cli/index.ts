@@ -12,7 +12,7 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
-import { KeyUnavailableError } from "../core/encryptedStore.ts";
+import { KeyUnavailableError, RECOVERY_KEY_PENDING_NOTICE } from "../core/encryptedStore.ts";
 import {
   requireSingleConnectorKind,
   type ConnectorScopePrompt,
@@ -133,6 +133,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
+      "  astra recovery-key new [--ack]   (shows a new recovery key, in a terminal only)",
       "  astra daemon start [--foreground] | stop | status [--json]",
       "  astra daemon unit print [--platform linux|darwin|win32]",
       "  astra daemon unit install [--platform linux|darwin|win32]",
@@ -143,30 +144,52 @@ function printHelp(out: CliOutputStream): void {
 }
 
 /**
- * A recovery key made on first run is printed once, and only to a terminal (never into a log
- * or a service journal), then marked as saved. Without a terminal it stays pending, silently,
- * for Settings or the next start in a terminal.
+ * While a recovery key has not been confirmed as saved, every command run in a terminal says
+ * so in one line. The line never holds the key, and nothing is written to a pipe, a log or a
+ * service journal; `astra recovery-key new` shows a key, in a terminal only.
  */
-function announcePendingRecoveryKey(daemon: AstraDaemon, err: CliOutputStream): void {
+function remindOfPendingRecoveryKey(pending: boolean, err: CliOutputStream): void {
+  if (pending && err.isTTY === true) err.write(`${RECOVERY_KEY_PENDING_NOTICE}\n`);
+}
+
+async function remindOfPendingRecoveryKeyVia(
+  client: DaemonIpcClient,
+  err: CliOutputStream,
+): Promise<void> {
   if (err.isTTY !== true) return;
-  const enc = daemon.getEncryptedStore();
-  if (!enc?.isRecoveryKeyPending()) return;
-  const recoveryKey = enc.takePendingRecoveryKey();
-  if (recoveryKey === null) return;
-  err.write(
-    [
-      "",
-      "==================== RECOVERY KEY (shown once) ====================",
-      recoveryKey,
-      "Write this down or keep it in a password manager. If this computer's",
-      "keyring or your passphrase is lost, or you move to a new computer,",
-      "it is the only way to open your memories. It is not stored anywhere.",
-      "===================================================================",
-      "",
-      "",
-    ].join("\n"),
-  );
-  enc.acknowledgeRecoveryKey(recoveryKey);
+  try {
+    const status = (await client.call("recoveryKey.status")) as { pending?: unknown } | null;
+    remindOfPendingRecoveryKey(status?.pending === true, err);
+  } catch {
+    // A daemon from before this call: no reminder.
+  }
+}
+
+/** Waits for the user to press Enter; false when the input ends first. */
+async function waitForEnter(input: NodeJS.ReadableStream): Promise<boolean> {
+  const rl = createInterface({ input });
+  try {
+    return await new Promise<boolean>((resolveAnswer) => {
+      rl.once("line", () => resolveAnswer(true));
+      rl.once("close", () => resolveAnswer(false));
+    });
+  } finally {
+    rl.close();
+  }
+}
+
+function recoveryKeyBlock(recoveryKey: string): string {
+  return [
+    "",
+    "========================= NEW RECOVERY KEY =========================",
+    recoveryKey,
+    "Write this down or keep it in a password manager. If this computer's",
+    "keyring or your passphrase is lost, or you move to a new computer,",
+    "it is the only way to open your memories. It is not stored anywhere,",
+    "and the previous recovery key no longer works.",
+    "====================================================================",
+    "",
+  ].join("\n");
 }
 
 async function withClientOrStandalone<T>(
@@ -174,7 +197,9 @@ async function withClientOrStandalone<T>(
   standaloneOnly: boolean,
   onClient: (client: DaemonIpcClient) => Promise<T>,
   onDaemon: (daemon: AstraDaemon) => Promise<T>,
+  remind = true,
 ): Promise<{ via: "daemon" | "standalone"; result: T }> {
+  const err = deps.stderr ?? process.stderr;
   if (!standaloneOnly) {
     const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
     let connected = false;
@@ -186,6 +211,7 @@ async function withClientOrStandalone<T>(
     }
     if (connected) {
       try {
+        if (remind) await remindOfPendingRecoveryKeyVia(client, err);
         const result = await onClient(client);
         return { via: "daemon", result };
       } finally {
@@ -198,7 +224,9 @@ async function withClientOrStandalone<T>(
     ? deps.createDaemon()
     : new AstraDaemon({ startIpcServer: false, skipBackgroundTimers: true });
   await daemon.start();
-  announcePendingRecoveryKey(daemon, deps.stderr ?? process.stderr);
+  if (remind) {
+    remindOfPendingRecoveryKey(daemon.getEncryptedStore()?.isRecoveryKeyPending() === true, err);
+  }
   try {
     const result = await onDaemon(daemon);
     return { via: "standalone", result };
@@ -319,6 +347,75 @@ export async function runCli(
   const sub = positional[1];
 
   try {
+    if (cmd === "recovery-key") {
+      if (sub !== "new") throw new Error("Usage: astra recovery-key new [--ack]");
+      // The key is a secret: written to a terminal only, never to a pipe, log or journal.
+      if (err.isTTY !== true) {
+        err.write(
+          "astra recovery-key new shows a secret, so it only writes to a terminal, and stderr is not one here. Nothing was changed.\n",
+        );
+        return 1;
+      }
+      const stdinStream = deps.stdin ?? process.stdin;
+      const showAndConfirm = async (
+        make: () => Promise<string>,
+        acknowledge: (recoveryKey: string) => Promise<boolean>,
+      ): Promise<number> => {
+        const recoveryKey = await make();
+        err.write(recoveryKeyBlock(recoveryKey));
+        let confirmed = flags["ack"] === true;
+        if (!confirmed && (stdinStream as { isTTY?: boolean }).isTTY === true) {
+          err.write("Press Enter once it is saved (Ctrl+C leaves it unconfirmed): ");
+          confirmed = await waitForEnter(stdinStream);
+          err.write("\n");
+        }
+        if (!confirmed) {
+          err.write(
+            "Not confirmed as saved, so Astra Navi will keep reminding you. Run `astra recovery-key new` again once you can save it.\n",
+          );
+          return 1;
+        }
+        if (!(await acknowledge(recoveryKey))) {
+          err.write(
+            "That recovery key was replaced in the meantime, so it was not recorded as saved. Run `astra recovery-key new` again.\n",
+          );
+          return 1;
+        }
+        err.write("Recovery key recorded as saved.\n");
+        return 0;
+      };
+      const { result } = await withClientOrStandalone(
+        deps,
+        standalone,
+        (c) =>
+          showAndConfirm(
+            async () => {
+              const made = (await c.call("recoveryKey.new")) as { recoveryKey?: unknown } | null;
+              if (typeof made?.recoveryKey !== "string") {
+                throw new Error("The running daemon did not return a recovery key.");
+              }
+              return made.recoveryKey;
+            },
+            async (recoveryKey) => {
+              const res = (await c.call("recoveryKey.ack", { recoveryKey })) as {
+                acknowledged?: unknown;
+              } | null;
+              return res?.acknowledged === true;
+            },
+          ),
+        (d) => {
+          const enc = d.getEncryptedStore();
+          if (!enc) throw new Error("Encrypted storage is not available.");
+          return showAndConfirm(
+            () => Promise.resolve(enc.createNewRecoveryKey()),
+            (recoveryKey) => Promise.resolve(enc.acknowledgeRecoveryKey(recoveryKey)),
+          );
+        },
+        false,
+      );
+      return result;
+    }
+
     if (cmd === "health") {
       const { via, result } = await withClientOrStandalone(
         deps,
@@ -1510,6 +1607,7 @@ export async function runCli(
         try {
           await client.connect();
           const health = await client.call("health");
+          await remindOfPendingRecoveryKeyVia(client, err);
           await client.close();
           out.write(
             asJson
@@ -1541,7 +1639,10 @@ export async function runCli(
         if (flags["foreground"] === true) {
           const daemon = deps.createDaemon ? deps.createDaemon() : new AstraDaemon();
           await daemon.start();
-          announcePendingRecoveryKey(daemon, err);
+          remindOfPendingRecoveryKey(
+            daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+            err,
+          );
           out.write(`AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}\n`);
           await new Promise<void>((resolveStop) => {
             const onSig = (): void => {

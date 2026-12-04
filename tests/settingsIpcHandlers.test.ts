@@ -466,6 +466,87 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(bundleText).not.toContain("secret-calendar-slug.ics");
   });
 
+  it("Make a New Recovery Key hands out a recovery-slot key in keyring and passphrase mode, never the raw data key", async () => {
+    const keyringMap = new Map<string, Buffer>();
+    const keyring: KeyringSecretBackend = {
+      getSecret: (id) => {
+        const val = keyringMap.get(id);
+        return val ? Buffer.from(val) : null;
+      },
+      setSecret: (id, secret) => {
+        keyringMap.set(id, Buffer.from(secret));
+      },
+    };
+    const probe = {
+      platform: "linux" as const,
+      safeStorageAvailable: true,
+      hasSecretService: true,
+    };
+
+    for (const mode of ["os-keyring", "passphrase"] as const) {
+      invokeHandlers.clear();
+      const dir = await makeTempDir(`astra-settings-new-recovery-${mode}-`);
+      process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+      const enc =
+        mode === "os-keyring"
+          ? new EncryptedStore({ dataDir: dir, keyring, secretBackend: probe })
+          : new EncryptedStore({ dataDir: dir, passphrase: "settings-new-recovery-pass" });
+      enc.verifyKeyAccess();
+      // The first-run key was shown and saved; the user now wants a new one.
+      expect(enc.acknowledgeRecoveryKey(enc.takePendingRecoveryKey() ?? "")).toBe(true);
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const controller = createSettingsController({
+        appOrigin: "app://astra-navi",
+        config,
+        engine: () => null,
+        memoryStore: () => null,
+        archive: () => null,
+        traces: new TraceKeeper(10),
+        noticeWatch: () => null,
+        initiative: () => null,
+        reach: () => null,
+        searchBudget: () => null,
+        designedVoices: () => [],
+        fullVoiceReady: () => false,
+        createVoice: async () => undefined,
+        chooseBrain: () => undefined,
+        chooseLean: () => undefined,
+        chooseLanguage: () => undefined,
+        chooseVoice: () => undefined,
+        setHandsOff: async () => undefined,
+        forgetConversations: async () => undefined,
+        showLearned: async () => undefined,
+        showActions: async () => undefined,
+        showSelfCheck: async () => undefined,
+        encryptedStore: () => enc,
+        encryptionLockState: () => null,
+        sendToWindow: () => undefined,
+        rebuildTrayMenu: () => undefined,
+      });
+      controller.openSettings();
+      controller.registerSettingsIpc();
+      const event = { sender: mockWebContents };
+      const load = invokeHandlers.get("settings:load");
+      const makeNew = invokeHandlers.get("settings:reveal-recovery-key");
+      const acknowledge = invokeHandlers.get("settings:acknowledge-recovery-key");
+      if (!load || !makeNew || !acknowledge) throw new Error("Expected recovery key handlers.");
+
+      expect(((await load(event)) as SettingsView).encryption?.canRevealRecoveryKey).toBe(true);
+      const made = (await makeNew(event)) as { ok: boolean; recoveryKey?: string; error?: string };
+      expect(made.error).toBeUndefined();
+      expect(made.recoveryKey).toMatch(/^ANRK1-/);
+      if (mode === "os-keyring") expect(made.recoveryKey).not.toBe(enc.getRecoveryKey());
+      // It is the recovery slot's key: pending until confirmed, and confirming it works.
+      expect(((await load(event)) as SettingsView).encryption?.recoveryKeyPending).toBe(true);
+      const confirmed = (await acknowledge(event, { recoveryKey: made.recoveryKey })) as {
+        ok: boolean;
+      };
+      expect(confirmed.ok).toBe(true);
+      expect(((await load(event)) as SettingsView).encryption?.recoveryKeyPending).toBe(false);
+    }
+  });
+
   it("enforces mandatory .anprof passphrases, sender isolation, and full key-recovery & quarantine IPC flows (F12)", async () => {
     const dir = await makeTempDir("astra-settings-enc-ipc-");
     process.env["ASTRA_NAVI_DATA_DIR"] = dir;
