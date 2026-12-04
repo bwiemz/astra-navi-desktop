@@ -5,6 +5,7 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import type { Notice, NoticeWatch } from "../src/core/notices.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
 import {
   offMachineConsentKey,
@@ -13,7 +14,7 @@ import {
 } from "../src/core/openaiBackend.ts";
 import { OpenAiAdapter } from "../src/core/providers/openai.ts";
 import type { ProviderAdapter } from "../src/core/providers/types.ts";
-import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { AstraDaemon, type AstraDaemonOptions } from "../src/daemon/runtime.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import {
   jsonReply,
@@ -88,6 +89,7 @@ async function startCloudDaemon(
     bindDefaultToOpenAi?: boolean;
     openAiEnabled?: boolean;
     supportsPermissionPrompts?: boolean;
+    brainOverrides?: AstraDaemonOptions["brainOverrides"];
   } = {},
 ): Promise<CloudDaemon> {
   const cloud = await startRecordingCloud(options.responder);
@@ -100,6 +102,7 @@ async function startCloudDaemon(
     skipBackgroundTimers: true,
     fetchImpl: cloud.fetchImpl,
     ...(options.supportsPermissionPrompts ? { uiBridge: { supportsPermissionPrompts: true } } : {}),
+    ...(options.brainOverrides ? { brainOverrides: options.brainOverrides } : {}),
   });
   await daemon.start();
   cleanups.push(() => daemon.stop());
@@ -1425,6 +1428,107 @@ describe("cloud routing leaks: hybrid.run scrubs secrets from the query it sends
     for (const [kind, value] of Object.entries(secrets)) {
       expect(bodiesContaining(cloud, value), kind).toEqual([]);
     }
+  });
+});
+
+describe("cloud routing leaks: what notifications said is never uploaded later", () => {
+  const DOOR_CODE = "4471";
+
+  /** Desktop notifications as she would read them, with one message from Alice. */
+  function oneNotification(): NoticeWatch {
+    const notice: Notice = {
+      app: "Signal",
+      summary: "Alice",
+      body: `the door code is ${DOOR_CODE}, see you at 5`,
+      at: new Date().toISOString(),
+      notRead: false,
+      replaces: 0,
+    };
+    const watch: Pick<NoticeWatch, "running" | "listeningSince" | "trouble" | "recent"> = {
+      running: true,
+      listeningSince: new Date(),
+      trouble: null,
+      recent: () => [notice],
+    };
+    return watch as NoticeWatch;
+  }
+
+  /** A daemon on the local model whose stand-in reads the notifications through the real tool. */
+  async function sessionThatReadNotifications(): Promise<CloudDaemon & { toolResults: string[] }> {
+    const watch = oneNotification();
+    const started = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      brainOverrides: { notices: () => watch },
+    });
+    const store = started.daemon.getConfigStore();
+    await store.update({ notices: { ...store.value.notices, read: true } });
+    const toolResults: string[] = [];
+    const script = (text: string): ScriptedLocalTurn =>
+      /who messaged/i.test(text)
+        ? {
+            calls: [{ name: TOOLS.notifications, params: { app: "", count: 0 } }],
+            reply: () => `[[neutral]] Alice says the door code is ${DOOR_CODE}.`,
+          }
+        : { reply: () => "[[neutral]] Answered here, on this computer." };
+    const engine = started.daemon.getEngine() as unknown as {
+      nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+      getHistory: () => ChatHistoryItem[];
+      setHistory: (items: ChatHistoryItem[]) => void;
+    };
+    // One stand-in plays the loaded local model, and the engine reads the conversation back
+    // from it and writes it to it, as it does with llama.cpp's session.
+    const local = new ScriptedLocalSession("", script, toolResults);
+    const setHistory = engine.setHistory.bind(engine);
+    engine.nativeLocalSession = () => Promise.resolve(local);
+    engine.getHistory = () => local.getChatHistory().filter((item) => item.type !== "system");
+    engine.setHistory = (items) => {
+      local.setChatHistory(items.filter((item) => item.type !== "system"));
+      setHistory(items);
+    };
+    await started.daemon.sendChat({ taskId: "default", text: "Who messaged me?" });
+    // Control: the notification really was read, through the real tool (its text summarised
+    // on this machine first), and her reply repeated the code.
+    expect(toolResults.some((result) => result.includes("source=notice"))).toBe(true);
+    expect(started.localSideQuestions.some((text) => text.includes(DOOR_CODE))).toBe(true);
+    expect(started.cloud.modelRequests()).toEqual([]);
+    // What she holds of that turn no longer has the code in it.
+    expect(JSON.stringify(engine.getHistory())).not.toContain(DOOR_CODE);
+    return { ...started, toolResults };
+  }
+
+  it("leaves what notifications said out of a hybrid run sent to a cloud model", async () => {
+    const { cloud, rpc } = await sessionThatReadNotifications();
+    await rpc("model.bindTask", { taskId: "research", provider: "openai", modelId: "gpt-4.1" });
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "research",
+      query: "Compare two public sorting algorithms.",
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(bodiesContaining(cloud, "public sorting algorithms")).not.toEqual([]);
+    expect(bodiesContaining(cloud, DOOR_CODE)).toEqual([]);
+  });
+
+  it("keeps what notifications said out of a later chat turn bound to a cloud model, history allowed", async () => {
+    const { daemon, cloud, rpc } = await sessionThatReadNotifications();
+    await rpc("model.bindTask", { taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+
+    const reply = (await rpc("chat.send", {
+      taskId: "default",
+      text: "What should I answer her?",
+      cloudConsent: true,
+      allowHistoryTransfer: true,
+    })) as { ok: boolean };
+
+    expect(reply.ok).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(bodiesContaining(cloud, DOOR_CODE)).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
   });
 });
 
