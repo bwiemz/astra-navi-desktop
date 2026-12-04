@@ -23,7 +23,7 @@ import {
   loadOrCreateUserSyncIdentity,
   type MemorySyncBridge,
 } from "../core/sync/memorySyncBridge.ts";
-import { VaultRagIndex } from "../core/vaultRag.ts";
+import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { isPrivateLanHost } from "../core/workerMesh.ts";
 import type {
   LanPeerPairInput,
@@ -68,6 +68,11 @@ export interface Wave2IpcDeps {
   trustedPublicKeysPem?: readonly string[];
   onPluginsChanged?: () => Promise<void> | void;
   onVaultChanged?: () => Promise<void> | void;
+  /**
+   * Reads the approved folders again into the index the daemon searches (Reindex). Without
+   * it, Reindex only counts what a fresh read would find.
+   */
+  reindexVault?: () => Promise<VaultReindexStats | null>;
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
 
@@ -516,11 +521,19 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
       if (validRoots.length === 0) {
         return { ok: true, message: "No valid approved Vault folders to reindex." };
       }
-      const rag = new VaultRagIndex({
-        approvedRoots: validRoots,
-        policyContext: { workspace: deps.workspaceDir },
-      });
-      const stats = await rag.reindex();
+      // The daemon's own index when it is running, so what Reindex reports is what is searched.
+      const stats = deps.reindexVault
+        ? await deps.reindexVault()
+        : await new VaultRagIndex({
+            approvedRoots: validRoots,
+            policyContext: { workspace: deps.workspaceDir },
+          }).reindex();
+      if (!stats) {
+        return {
+          ok: false,
+          message: "Nothing was reindexed: the daemon that searches these folders is not running.",
+        };
+      }
       return {
         ok: true,
         message: `Indexed ${stats.filesScanned} file(s) -> ${stats.totalChunks} chunk(s) across ${validRoots.length} root(s) (${stats.filesSkippedUnsafe} unsafe skipped).`,

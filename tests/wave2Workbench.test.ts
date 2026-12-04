@@ -1,7 +1,7 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -971,6 +971,111 @@ describe("Wave 2 Workbench Management UI & IPC (`Extensions & Sync`)", () => {
     } finally {
       await desk.daemon.stop();
       await nas.daemon.stop();
+    }
+  }, 60_000);
+
+  it("a folder approved in the Workbench is searched by the daemon, Reindex picks up a new file, and once revoked it is not searched, also after a restart", async () => {
+    const workspace = await makeTempDir();
+    const dir = await makeTempDir();
+    const vault = await realpath(await makeTempDir());
+    await writeFile(join(vault, "rack.md"), "# Rack\n\nThe rack UPS is an APC SMT1500.\n");
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const boot = async (): Promise<AstraDaemon> => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        workspaceDirOverride: workspace,
+        config: cfg,
+        encryptionPassphrase: "w2-vault-search",
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      await daemon.start();
+      return daemon;
+    };
+    // The Workbench with the vault deps src/main/index.ts gives it.
+    const { createWorkbenchController } = await import("../src/main/workbenchIpc.ts");
+    const openWorkbench = (
+      d: AstraDaemon,
+    ): (<T>(channel: string, ...args: unknown[]) => Promise<T>) => {
+      const workbench = createWorkbenchController({
+        appOrigin: "app://astra-navi",
+        config: cfg,
+        dataDir: () => dir,
+        workspaceDir: workspace,
+        onVaultChanged: () => {
+          d.syncRoutingAndOfflineFromConfig();
+        },
+        reindexVault: () => d.reindexVault(),
+        encryptedStore: () => d.getEncryptedStore() ?? null,
+        exclusionPolicy: () => d.getMemoryStore()?.getExclusionPolicy() ?? null,
+        board: () => d.getMissionBoard() ?? null,
+        approvalDesk: () => d.getApprovalDesk() ?? null,
+        memoryStore: () => d.getMemoryStore() ?? null,
+        episodic: () => d.getEpisodicGraph() ?? null,
+        orders: () => d.getStandingOrders() ?? null,
+        skills: () => d.getCompiledSkills() ?? null,
+        traces: { list: () => d.traces.list(), clear: () => d.traces.clear() } as never,
+        recall: () => d.getRecall() ?? null,
+        brain: () => d.getBrain() ?? null,
+      });
+      workbench.registerIpc();
+      workbench.open("extensions");
+      const ev = { sender: lastWindow?.webContents };
+      return async <T>(channel: string, ...args: unknown[]): Promise<T> => {
+        const handler = ipcHandlers.get(channel);
+        if (!handler) throw new Error(`Missing ${channel}`);
+        return (await handler(ev, ...args)) as T;
+      };
+    };
+    // What the daemon's own search (`memory.search`) finds in the approved folders.
+    const vaultText = async (d: AstraDaemon, query: string): Promise<string> => {
+      const handler = d.getRegisteredRpcHandler("memory.search");
+      if (!handler) throw new Error("memory.search is not registered");
+      const found = (await handler({ query }, { emitEvent: () => undefined })) as {
+        vaultHits: { snippet: string }[];
+      };
+      return found.vaultHits.map((h) => h.snippet).join("\n");
+    };
+    const until = async (check: () => Promise<boolean>, what: string): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+      }
+    };
+
+    let daemon = await boot();
+    try {
+      let call = openWorkbench(daemon);
+      expect(await vaultText(daemon, "APC SMT1500 UPS")).toBe("");
+      const added = await call<{ ok: boolean; message: string }>("wave2:vault-add", vault);
+      expect(added.ok, added.message).toBe(true);
+      await until(
+        async () => (await vaultText(daemon, "APC SMT1500 UPS")).includes("APC SMT1500"),
+        "the approved folder to be searched",
+      );
+
+      // A file written later is found once Reindex is pressed.
+      await writeFile(join(vault, "nas.md"), "# NAS\n\nThe NAS is a Synology DS923.\n");
+      const reindexed = await call<{ ok: boolean; message: string }>("wave2:vault-reindex");
+      expect(reindexed.ok, reindexed.message).toBe(true);
+      expect(await vaultText(daemon, "Synology DS923 NAS")).toContain("Synology DS923");
+
+      // After a restart the folder is searched again; revoking it stops that at once.
+      await daemon.stop();
+      daemon = await boot();
+      call = openWorkbench(daemon);
+      await until(
+        async () => (await vaultText(daemon, "Synology DS923 NAS")).includes("Synology DS923"),
+        "the folder to be searched after the restart",
+      );
+      const removed = await call<{ ok: boolean; message: string }>("wave2:vault-remove", vault);
+      expect(removed.ok, removed.message).toBe(true);
+      expect(await vaultText(daemon, "Synology DS923 NAS")).toBe("");
+      expect(await vaultText(daemon, "APC SMT1500 UPS")).toBe("");
+    } finally {
+      await daemon.stop();
     }
   }, 60_000);
 

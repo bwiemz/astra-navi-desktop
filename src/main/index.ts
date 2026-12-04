@@ -911,6 +911,7 @@ const workbench = createWorkbenchController({
   onVaultChanged: () => {
     daemon?.syncRoutingAndOfflineFromConfig();
   },
+  reindexVault: () => daemon?.reindexVault() ?? Promise.resolve(null),
   encryptedStore: () => daemon?.getEncryptedStore() ?? null,
   exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
   syncEngine: () => daemon?.getSyncEngine() ?? null,

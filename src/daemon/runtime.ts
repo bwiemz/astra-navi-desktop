@@ -209,7 +209,7 @@ import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
-import { VaultRagIndex } from "../core/vaultRag.ts";
+import { VaultRagIndex, type VaultReindexStats } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
@@ -472,6 +472,9 @@ export class AstraDaemon {
   private modelRouter: ModelRouter | null = null;
   private hybridPipeline: HybridPipeline | null = null;
   private vaultRagIndex: VaultRagIndex | null = null;
+  /** The approved folders `vaultRagIndex` was built for, and its read of them in progress. */
+  private vaultRagRootsKey = "";
+  private vaultRagIndexing: Promise<VaultReindexStats | null> | null = null;
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
   private syncPairing: SyncPairing | null = null;
@@ -1639,10 +1642,17 @@ export class AstraDaemon {
     const roots = this.config.value.wave2.vaultRoots;
     if (!roots.length || !this.environment) {
       this.vaultRagIndex = null;
+      this.vaultRagRootsKey = "";
+      this.vaultRagIndexing = null;
       this.hybridPipeline?.setVaultRag(undefined, []);
       this.recall?.setVaultRag(null);
       return undefined;
     }
+    // Every config change comes through here: an index for the same folders is kept, not
+    // rebuilt and read again from disk.
+    const rootsKey = JSON.stringify(roots);
+    if (this.vaultRagIndex && rootsKey === this.vaultRagRootsKey) return this.vaultRagIndex;
+    this.vaultRagRootsKey = rootsKey;
     this.vaultRagIndex = new VaultRagIndex({
       approvedRoots: roots,
       policyContext: {
@@ -1655,7 +1665,28 @@ export class AstraDaemon {
     });
     this.hybridPipeline?.setVaultRag(this.vaultRagIndex, roots);
     this.recall?.setVaultRag(this.vaultRagIndex);
-    return this.vaultRagIndex;
+    // A new index holds nothing until it has read the folders: read them now, in the
+    // background, or searching the approved folders would find nothing.
+    const index = this.vaultRagIndex;
+    this.vaultRagIndexing = index.reindex().catch((error: unknown) => {
+      this.uiBridge.onError?.("vault", error);
+      return null;
+    });
+    return index;
+  }
+
+  /**
+   * Reads the approved Vault folders again (the Workbench's Reindex), so files added or
+   * changed since are searched. Null when no folder is approved.
+   */
+  async reindexVault(): Promise<VaultReindexStats | null> {
+    const index = this.syncVaultRagFromConfig();
+    if (!index) return null;
+    await this.vaultRagIndexing;
+    if (index !== this.vaultRagIndex) return this.reindexVault();
+    const run = index.reindex();
+    this.vaultRagIndexing = run.catch(() => null);
+    return run;
   }
 
   private async syncWithPairedPeers(): Promise<{
@@ -2835,7 +2866,8 @@ export class AstraDaemon {
         exclusionPolicy,
         encryptedStore: this.encryptedStore ?? undefined,
         ...(this.connectorManager ? { connectorManager: this.connectorManager } : {}),
-        ...(initialVaultRag ? { vaultRag: initialVaultRag } : {}),
+        // No fixed Vault index: memory.search then uses Recall's, which follows the approved
+        // folders as they change. A fixed one kept searching folders revoked since boot.
         syncBridge: () => this.ensureSyncSubsystem().bridge,
       });
     }
@@ -4184,6 +4216,8 @@ export class AstraDaemon {
     this.syncEngine = null;
     this.syncPairing = null;
     this.vaultRagIndex = null;
+    this.vaultRagRootsKey = "";
+    this.vaultRagIndexing = null;
     this.reminders?.stop();
     this.orders?.dispose();
     this.noticeWatch?.dispose();
