@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ProviderLocality } from "./providers/types.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 export type NetworkInterfacesProvider = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
 
@@ -62,6 +64,8 @@ export type OutboxReplayHandler = (job: DeferredOutboxJob) => Promise<OutboxRepl
 
 export interface OfflineCoordinatorOptions {
   outboxFile?: string;
+  /** With a store the outbox (what waits to be sent) is kept sealed, as `offline-outbox.enc`. */
+  encryptedStore?: EncryptedStore;
   forcedOffline?: boolean;
   /** Probe connectivity (`checkConnectivity`). Off unless true. */
   autoDetect?: boolean;
@@ -73,6 +77,7 @@ export interface OfflineCoordinatorOptions {
 
 export class OfflineCoordinator {
   private readonly outboxFile?: string;
+  private readonly sealedOutbox: SealedDocument | null;
   private readonly probeConnectivity?: () => Promise<boolean>;
   private readonly onStateChange?: (state: OfflineState) => void;
   private onReplayJob?: OutboxReplayHandler;
@@ -88,6 +93,10 @@ export class OfflineCoordinator {
 
   constructor(options: OfflineCoordinatorOptions = {}) {
     this.outboxFile = options.outboxFile;
+    this.sealedOutbox =
+      options.outboxFile && options.encryptedStore
+        ? new SealedDocument(options.outboxFile, options.encryptedStore)
+        : null;
     this.probeConnectivity = options.probeConnectivity;
     this.onReplayJob = options.onReplayJob;
     this.onStateChange = options.onStateChange;
@@ -114,9 +123,15 @@ export class OfflineCoordinator {
     const file = this.outboxFile;
     this.loadPromise ??= (async () => {
       try {
-        const raw = await readFile(file, "utf8");
-        await chmod(file, 0o600).catch(() => undefined);
-        const parsed = JSON.parse(raw) as unknown;
+        const sealed = this.sealedOutbox;
+        let raw: string | null;
+        if (sealed) {
+          raw = await sealed.read();
+        } else {
+          raw = await readFile(file, "utf8");
+          await chmod(file, 0o600).catch(() => undefined);
+        }
+        const parsed = raw === null ? null : (JSON.parse(raw) as unknown);
         if (Array.isArray(parsed)) {
           const fromDisk = parsed.filter(
             (item): item is DeferredOutboxJob =>
@@ -152,9 +167,14 @@ export class OfflineCoordinator {
     if (!this.outboxFile) return;
     const file = this.outboxFile;
     const payload = JSON.stringify(this.outbox, null, 2);
+    const sealed = this.sealedOutbox;
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(file), { recursive: true, mode: 0o700 });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });

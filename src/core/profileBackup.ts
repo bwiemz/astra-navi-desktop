@@ -59,12 +59,18 @@ const SEALED_LISTENER_FILES = [
   "a2a-identity.enc",
   "a2a-peers.enc",
 ] as const;
+/**
+ * Her lists kept sealed (`SealedDocument`) instead of as the plain .json files an older
+ * version wrote: her agenda, reminders, missions and the habits she noticed.
+ */
+const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "routines.enc"] as const;
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
   "her.db",
   "content-key.enc",
   ...SEALED_LISTENER_FILES,
+  ...SEALED_STATE_FILES,
 ]);
 
 export interface ProfileBackupCryptoOptions {
@@ -97,6 +103,7 @@ export const PROFILE_STATE_FILES = [
   // The settings' secrets (config-secrets.enc, kept out of config.json once sealed), issued
   // client tokens, and the A2A identity and peers.
   ...SEALED_LISTENER_FILES,
+  ...SEALED_STATE_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);

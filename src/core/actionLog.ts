@@ -8,7 +8,13 @@ import {
   type EncryptedStore,
 } from "./encryptedStore.ts";
 import { saveReplayBundle, type ReplaySnapshot } from "./replay.ts";
-import { KEYED_DIGEST_PREFIX, keyedDigest, openText, SEALED_CONTEXT } from "./sealedColumns.ts";
+import {
+  contentKeyIsNew,
+  KEYED_DIGEST_PREFIX,
+  keyedDigest,
+  openText,
+  SEALED_CONTEXT,
+} from "./sealedColumns.ts";
 import type { HerStore } from "./store.ts";
 
 /** One thing she did, tried to do, or was stopped from doing. */
@@ -89,6 +95,9 @@ interface ActionRow {
 export const GENESIS_HASH = "0".repeat(64);
 const MAX_DETAIL_CHARS = 400;
 const SLACK = 200;
+/** Noted in her.db's `brought_over` once the chain is keyed: from then on, nothing is keyed again. */
+const ACTIONS_KEYED = "actions:keyed";
+const UNKEYED_ACTION_SQL = `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function validOutcome(value: unknown): ActionEntry["outcome"] {
   return value === "failed" || value === "declined" || value === "refused" ? value : "done";
@@ -168,7 +177,9 @@ export function computeActionEntryHash(
 
 /**
  * Verifies chronological hash-chain integrity across an ordered oldest-first array of
- * entries. A keyed entry (`hm1:`) is checked with `keyed`; without it, it cannot be.
+ * entries. With `keyed` every chained entry must carry a keyed digest (`hm1:`): a plain
+ * SHA-256 one can be made up by anyone, so in a keyed record it was not written by her.
+ * Without `keyed`, only plain digests can be checked.
  */
 export function verifyActionChain(
   entries: readonly ActionEntry[],
@@ -241,12 +252,14 @@ export function verifyActionChain(
     }
 
     const isKeyed = entry.entryHash.startsWith(KEYED_DIGEST_PREFIX);
-    if (isKeyed && !keyed) {
+    if (isKeyed !== (keyed !== null)) {
       return {
         ok: false,
         checked,
         firstBrokenIndex: i,
-        reason: `Entry at index ${i} (seq ${entry.seq}) has a keyed digest and no key was given.`,
+        reason: isKeyed
+          ? `Entry at index ${i} (seq ${entry.seq}) has a keyed digest and no key was given.`
+          : `Entry at index ${i} (seq ${entry.seq}) has a plain digest in a keyed record: it was not written by her.`,
       };
     }
     const expected = computeActionEntryHash(
@@ -263,7 +276,7 @@ export function verifyActionChain(
         ...(entry.snapshotId ? { snapshotId: entry.snapshotId } : {}),
         ...(entry.dryRun === true ? { dryRun: true } : {}),
       },
-      isKeyed ? keyed : null,
+      keyed,
     );
     if (expected !== entry.entryHash) {
       return {
@@ -421,7 +434,15 @@ export class ActionLog {
           store.vacuum({ strict: true });
           await rm(this.file, { force: true });
         }
-        this.keyLegacyChain(store, enc);
+        // Keyed once, and noted: a plain-hashed entry found after that was not written by
+        // her, so it is never keyed (re-signed); the keyed chain reports it instead.
+        if (!store.wasBroughtOver(ACTIONS_KEYED)) {
+          this.keyLegacyChain(store, enc);
+        } else if (store.one(UNKEYED_ACTION_SQL)) {
+          console.warn(
+            "[actions] entries without a keyed hash were found in a record that was already keyed; they were not written by her, and its chain does not check out.",
+          );
+        }
       } else if (!store.wasBroughtOver("actions.jsonl")) {
         let raw: string | null = null;
         try {
@@ -631,23 +652,39 @@ export class ActionLog {
    * An older version chained entries with plain SHA-256, which lets anyone holding the file
    * confirm a guess at an entry. When that chain still checks out, it is chained again
    * with the keyed digest; a chain that does not check out is left as found, as evidence.
+   * Only ever run before `ACTIONS_KEYED` is noted, which it notes whatever it finds.
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
-    const plain = store.one(
-      `SELECT 1 AS hit FROM actions WHERE entry_hash IS NOT NULL AND entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`,
-    );
-    if (!plain) return;
+    const noteKeyed = (): void => {
+      store.noteBroughtOver(ACTIONS_KEYED, new Date());
+      store.settle();
+    };
+    if (!store.one(UNKEYED_ACTION_SQL)) {
+      noteKeyed();
+      return;
+    }
+    if (!contentKeyIsNew(enc)) {
+      // Keyed digests were made before this start, so this is no older version's record: with
+      // the marker gone as well, someone put these entries there. They are never re-signed.
+      console.warn(
+        "[actions] entries without a keyed hash were found though this install already keyed its records; they were not written by her, and the record's chain does not check out.",
+      );
+      noteKeyed();
+      return;
+    }
     this.ensureSnapshotTable();
     const rows = store.all<ActionRow & { id: number }>(
       "SELECT actions.id, actions.at, actions.tool, actions.detail, actions.outcome, actions.asked, actions.by, actions.seq, actions.prev_hash, actions.entry_hash, actions.approval_sig, s.snapshot_id, s.dry_run FROM actions LEFT JOIN action_snapshots s ON s.seq = actions.seq ORDER BY actions.id ASC",
     );
     const entries = rows.map((row) => rowToEntry(row, enc));
     const keyed = actionChainDigest(enc);
-    const verdict = verifyActionChain(entries, keyed);
+    // The chain as an older version wrote it: plain SHA-256 throughout.
+    const verdict = verifyActionChain(entries);
     if (!verdict.ok) {
       console.warn(
         `[actions] the record's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
       );
+      noteKeyed();
       return;
     }
     let prev: string | null = null;
@@ -677,6 +714,7 @@ export class ActionLog {
         );
         prev = entryHash;
       });
+      store.noteBroughtOver(ACTIONS_KEYED, new Date());
     });
     store.vacuum();
   }

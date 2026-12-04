@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import { CostAuditLog } from "../src/core/costAudit.ts";
 import { buildContextBucket } from "../src/core/episodic.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
+import { EmailConnector } from "../src/core/memoryConnectors/index.ts";
+import { planMission } from "../src/core/missionPlan.ts";
+import type { RoutineWatch } from "../src/core/routines.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -128,6 +132,19 @@ const ORDER_VALUE = "CanaryOrderValueMoose";
 const ORDER_BASELINE = "CanaryOrderBaselineBison";
 const ORDER_COMMAND = "cat /tmp/CanaryOrderCommandVole";
 const GAME = "CanaryGameNameIbex";
+// A file she reads: its name goes into the cost audit's summary, its text into a digest.
+const SEEN_FILE = "CanarySeenFileStoat.txt";
+const SEEN_TEXT = "The CanarySeenContentNewt is in this file.";
+const AUDIT_TARGET = "CanaryAuditPeerGnu";
+// Her lists: a reminder, an entry on her agenda, a mission, a habit she noticed, an outbox job.
+const REMINDER = "CanaryReminderDentistOkapi";
+const AGENDA_ENTRY = "CanaryAgendaBiopsyTapir";
+const MISSION = "CanaryMissionTitleQuokka";
+const ROUTINE = "CanaryRoutinePayslipNarwhal";
+const OUTBOX_URL = "https://example.invalid/CanaryOutboxClinicDingo";
+// An email an opted-in connector brought in.
+const CONNECTOR_SUBJECT = "CanaryConnectorSubjectMink";
+const CONNECTOR_BODY = "CanaryConnectorBodyLemur";
 const SECRETS = {
   openai: "sk-CanaryOpenAiKey8856",
   anthropic: "sk-ant-CanaryAnthropicKey9967",
@@ -274,6 +291,46 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await brain.whenIdle();
     expect(memory.search("CanaryForgetOtter7745", 5)).toHaveLength(0);
 
+    // Turn 3: she reads a file, which the cost audit records as seen; a disclosure names a peer.
+    const seenPath = join(root, "workspace", SEEN_FILE);
+    await mkdir(join(root, "workspace"), { recursive: true });
+    await writeFile(seenPath, SEEN_TEXT);
+    // Her quarantined reader summarises what a file says with a session of its own.
+    Object.assign(engine as unknown as Record<string, unknown>, {
+      nativeLocalSession: () =>
+        Promise.resolve({
+          prompt: () =>
+            Promise.resolve(
+              JSON.stringify({
+                summary: "It mentions the CanarySeenContentNewt.",
+                keyPoints: [],
+                containsSuspiciousInstructions: false,
+              }),
+            ),
+          setChatHistory: () => undefined,
+          getChatHistory: () => [],
+        }),
+    });
+    let readBack = "";
+    script.onPrompt = async ({ functions }) => {
+      readBack = String(await functions["read_file"]?.handler({ path: seenPath }));
+      return `Read it, ${REPLY}.`;
+    };
+    expect(brain.send(`Read ${SEEN_FILE} please.`)).toBe(true);
+    await brain.whenIdle();
+    expect(readBack).toContain("CanarySeenContentNewt");
+    const costAudit = daemon.getSafetyHandle()?.costAudit;
+    if (!costAudit) throw new Error("The daemon did not start its cost audit.");
+    costAudit.record({
+      taskId: "default",
+      kind: "tool_disclosure",
+      disclosedDataKinds: ["remote"],
+      disclosedTargets: [AUDIT_TARGET],
+    });
+    expect(costAudit.query({ kind: "content_seen" }).map((e) => e.seenSummary)).toContain(
+      `file:${SEEN_FILE}`,
+    );
+
     // The her.db records the review named: an episode's app, an action's tool and outcome,
     // a standing order, a game played.
     const episodeId = episodic.recordEpisode({
@@ -331,6 +388,61 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     expect(games.current()).toBeNull();
     expect(games.log().map((session) => session.game)).toEqual([GAME]);
 
+    const tomorrow = new Date(Date.now() + 86_400_000);
+    await daemon.getReminders()?.add(REMINDER, tomorrow);
+    await daemon.getAgenda()?.add(AGENDA_ENTRY, tomorrow, null, false);
+    // Not before tomorrow, so nothing in it runs during the test.
+    const planned = planMission(
+      {
+        title: MISSION,
+        notBefore: tomorrow.toISOString(),
+        steps: [{ title: "Look", command: "true" }],
+      },
+      [],
+      new Date(),
+    );
+    if ("problem" in planned) throw new Error(planned.problem);
+    await daemon.getMissionBoard()?.add(planned.mission);
+    await daemon.getMissionBoard()?.whenSaved();
+    await (daemon as unknown as { routines: RoutineWatch }).routines.note(
+      "canary-routine",
+      ROUTINE,
+      new Date().toISOString(),
+    );
+    await daemon.getOfflineCoordinator()?.enqueueDeferredJob({
+      kind: "web_request",
+      payload: { url: OUTBOX_URL },
+    });
+
+    // An email a connector brought in. Its id as the connector names it is a plain hash of the
+    // file's path, its time and its text: on disk it would let a guess at those be confirmed.
+    const emlPath = join(root, "connector-src", "canary.eml");
+    await mkdir(join(root, "connector-src"), { recursive: true });
+    await writeFile(
+      emlPath,
+      `From: canary@local.test\r\nSubject: ${CONNECTOR_SUBJECT}\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\nThe ${CONNECTOR_BODY} is here.`,
+    );
+    const rpc = (name: string, params: Record<string, unknown>): Promise<unknown> => {
+      const handler = daemon.getRegisteredRpcHandler(name);
+      if (!handler) throw new Error(`${name} is not registered`);
+      return Promise.resolve(handler(params, { emitEvent: () => undefined }));
+    };
+    await rpc("connectors.enable", {
+      kind: "email",
+      scopePromptConfirmed: true,
+      sources: [emlPath],
+    });
+    await rpc("connectors.ingest", { kind: "email" });
+    const plainItemIds = (await new EmailConnector({ sources: [emlPath] }).ingest()).records.map(
+      (record) => record.id,
+    );
+    expect(plainItemIds).toHaveLength(1);
+    const found = (await rpc("connectors.search", { query: CONNECTOR_BODY })) as {
+      results: { id: string }[];
+    };
+    expect(found.results.map((item) => item.id)).not.toContain(plainItemIds[0]);
+    expect(found.results).toHaveLength(1);
+
     await daemon.getTraceFile().whenWritten();
     await daemon.getTrainingSink().whenWritten();
     await new Promise((r) => setTimeout(r, 50));
@@ -349,11 +461,25 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       ORDER_BASELINE,
       "CanaryOrderCommandVole",
       GAME,
+      "CanarySeenFileStoat",
+      "CanarySeenContentNewt",
+      AUDIT_TARGET,
+      REMINDER,
+      AGENDA_ENTRY,
+      MISSION,
+      ROUTINE,
+      "CanaryOutboxClinicDingo",
+      CONNECTOR_SUBJECT,
+      CONNECTOR_BODY,
+      ...plainItemIds,
+      // The hash part alone, wherever it might be kept.
+      ...plainItemIds.map((id) => id.slice(id.lastIndexOf("-") + 1)),
       ...Object.values(SECRETS),
       // Unsalted digests of what she noted would let a guess be confirmed.
       hex("sha1", REMEMBERED),
       hex("sha256", REMEMBERED),
       hex("sha1", FORGOTTEN),
+      hex("sha256", SEEN_TEXT),
     ];
     const needles: Needle[] = [
       ...textNeedles(canaryText),
@@ -421,6 +547,47 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     ).toEqual([GAME]);
     expect(again.getActionLog()?.query({ tool: TOOL_CANARY })).toHaveLength(1);
     expect(again.getActionLog()?.verifyChain().ok).toBe(true);
+    const againAudit = again.getSafetyHandle()?.costAudit;
+    const seenAgain = againAudit?.query({ kind: "content_seen" }) ?? [];
+    expect(seenAgain.map((e) => e.seenSummary)).toContain(`file:${SEEN_FILE}`);
+    // The digest of what she saw is keyed: equal texts still match, a guess cannot be checked.
+    expect(seenAgain.find((e) => e.seenSummary === `file:${SEEN_FILE}`)?.seenContentHash).toMatch(
+      /^hm1:[0-9a-f]{64}$/,
+    );
+    expect(againAudit?.query({ kind: "tool_disclosure" })[0]?.disclosedTargets).toEqual([
+      AUDIT_TARGET,
+    ]);
+    expect(againAudit?.verifyChain().ok).toBe(true);
+    // Her lists come back from their sealed copies (read in by hand, as their timers would).
+    await again.getReminders()?.start();
+    again.getReminders()?.stop();
+    await again.getMissionBoard()?.load();
+    expect(
+      again
+        .getReminders()
+        ?.list()
+        .map((r) => r.text),
+    ).toEqual([REMINDER]);
+    expect(
+      again
+        .getMissionBoard()
+        ?.list()
+        .map((m) => m.title),
+    ).toEqual([MISSION]);
+    const agendaAgain = await again
+      .getAgenda()
+      ?.between(new Date(), new Date(tomorrow.getTime() + 3_600_000));
+    expect(agendaAgain?.items.map((item) => item.title)).toEqual([AGENDA_ENTRY]);
+    expect(
+      (await again.getOfflineCoordinator()?.listOutbox())?.map((job) => job.payload["url"]),
+    ).toEqual([OUTBOX_URL]);
+    // The email is found again under the same keyed id.
+    expect(
+      again
+        .getConnectorManager()
+        ?.search(CONNECTOR_BODY)
+        .map((item) => item.id),
+    ).toEqual(found.results.map((item) => item.id));
     const episode = again.getEpisodicGraph()?.getEpisode(episodeId);
     expect(episode?.activeApp).toBe(EPISODE_APP);
     expect(episode?.actionKey).toBe(EPISODE_ACTION_KEY);
@@ -441,7 +608,6 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     const root = await makeTempDir("astra-canary-daemon-legacy-");
     const dataDir = join(root, "data");
     const safeStorage = makeMockSafeStorage();
-    const { mkdir } = await import("node:fs/promises");
     await mkdir(dataDir, { recursive: true });
     const oldSaid = "LegacyConversationSaidCanary1191";
     const oldJournal = "LegacyJournalSaidCanary2292";
@@ -469,6 +635,16 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       join(dataDir, "config.json"),
       JSON.stringify({ providers: { openai: { apiKey: oldKey } } }),
     );
+    // The cost audit's plain copy, as an older version wrote it beside her.db.
+    const oldSeen = "LegacyCostAuditSeenCanary5595";
+    const oldAudit = new CostAuditLog({ file: join(dataDir, "cost-audit.jsonl") });
+    oldAudit.record({
+      taskId: "default",
+      kind: "content_seen",
+      seenSummary: `file:${oldSeen}.txt`,
+      seenContentHash: hex("sha256", oldSeen),
+    });
+    await oldAudit.flush();
 
     const boot = (): AstraDaemon =>
       new AstraDaemon({
@@ -508,10 +684,24 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await daemon.getBrain()?.whenIdle();
     expect(JSON.stringify(restored)).toContain(oldSaid);
 
-    for (const name of ["conversation.json", "journal.json", "traces.jsonl"]) {
+    // The old cost audit is in her.db now, and still chained.
+    const audit = daemon.getSafetyHandle()?.costAudit;
+    expect(audit?.query({ kind: "content_seen" }).map((e) => e.seenSummary)).toEqual([
+      `file:${oldSeen}.txt`,
+    ]);
+    expect(audit?.verifyChain().ok).toBe(true);
+
+    for (const name of ["conversation.json", "journal.json", "traces.jsonl", "cost-audit.jsonl"]) {
       expect(existsSync(join(dataDir, name)), `${name} is gone`).toBe(false);
     }
-    const needles = textNeedles([oldSaid, oldJournal, oldTrace, oldKey]);
+    const needles = textNeedles([
+      oldSaid,
+      oldJournal,
+      oldTrace,
+      oldKey,
+      oldSeen,
+      hex("sha256", oldSeen),
+    ]);
     expect(findCanaries(dataDir, needles)).toEqual([]);
     // The old turn and the new one.
     const waiting = daemon.getLearner()?.waiting;

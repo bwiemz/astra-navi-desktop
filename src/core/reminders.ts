@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 const ReminderSchema = z.object({
   id: z.string(),
@@ -164,23 +166,32 @@ function stamp(date: Date): string {
  */
 export class ReminderStore {
   private readonly file: string;
+  /** With an `EncryptedStore` the reminders are kept sealed, as `reminders.enc`. */
+  private readonly sealed: SealedDocument | null;
   private readonly onDue: (reminder: Reminder, lateByMs: number) => void;
   private reminders: Reminder[] = [];
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private started = false;
 
-  constructor(file: string, onDue: (reminder: Reminder, lateByMs: number) => void) {
+  constructor(
+    file: string,
+    onDue: (reminder: Reminder, lateByMs: number) => void,
+    options: { encryptedStore?: EncryptedStore } = {},
+  ) {
     this.file = file;
+    this.sealed = options.encryptedStore ? new SealedDocument(file, options.encryptedStore) : null;
     this.onDue = onDue;
   }
 
   /** Loads saved reminders and starts watching the clock. */
   async start(): Promise<void> {
     try {
-      const parsed = FileSchema.safeParse(JSON.parse(await readFile(this.file, "utf8")));
-      if (parsed.success) this.reminders = parsed.data.reminders;
-      else console.warn("[reminders] the saved reminders are not readable; starting with none.");
+      const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
+      const parsed = text === null ? null : FileSchema.safeParse(JSON.parse(text));
+      if (parsed?.success) this.reminders = parsed.data.reminders;
+      else if (parsed)
+        console.warn("[reminders] the saved reminders are not readable; starting with none.");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }
@@ -283,6 +294,10 @@ export class ReminderStore {
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (this.sealed) {
+          await this.sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.tmp`;
         await writeFile(tmp, payload, "utf8");

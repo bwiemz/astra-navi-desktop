@@ -21,6 +21,9 @@ import type { HerStore } from "./store.ts";
  * - every timestamp, sequence number and count: needed for ordering and pruning in SQL.
  * - `episode_thresholds.context_bucket` is a keyed digest (see `keyedDigest`), so lookups by
  *   bucket still work; the bucket's words come back from the sealed `episodes` rows.
+ * - `cost_audit`: its task id, kind, provider, model, source kind and data kinds (fixed
+ *   vocabularies and generated ids, filtered on in SQL), counts and costs. What she saw and
+ *   whom it went to are sealed here; the digest of what she saw is keyed by `CostAuditLog`.
  */
 
 const SEALED_PREFIX = "enc:v1:";
@@ -42,6 +45,8 @@ export const SEALED_CONTEXT = {
   actionOutcome: (id: number | string): string => `action:${id}:outcome`,
   orderField: (id: number | string, field: string): string => `order:${id}:${field}`,
   playGame: "play:game",
+  costSeen: (seq: number | string): string => `cost:${seq}:seen_summary`,
+  costTargets: (seq: number | string): string => `cost:${seq}:disclosed_targets`,
 } as const;
 
 const TEXT_COLUMNS: readonly TextColumn[] = [
@@ -68,6 +73,13 @@ const TEXT_COLUMNS: readonly TextColumn[] = [
   })),
   { table: "play_sessions", key: "id", column: "game", context: () => SEALED_CONTEXT.playGame },
   { table: "play_open", key: "singleton", column: "game", context: () => SEALED_CONTEXT.playGame },
+  { table: "cost_audit", key: "seq", column: "seen_summary", context: SEALED_CONTEXT.costSeen },
+  {
+    table: "cost_audit",
+    key: "seq",
+    column: "disclosed_targets",
+    context: SEALED_CONTEXT.costTargets,
+  },
 ];
 
 interface VectorColumn {
@@ -132,6 +144,19 @@ export const CONTENT_KEY_FILE = "content-key.enc";
 export const KEYED_DIGEST_PREFIX = "hm1:";
 const CONTENT_KEY_BYTES = 32;
 const contentKeys = new WeakMap<EncryptedStore, Buffer>();
+/** The stores whose content key was made by this process, not found on disk. */
+const madeHere = new WeakSet<EncryptedStore>();
+
+/**
+ * Whether `enc`'s content key was made by this process, rather than found on disk from an
+ * earlier start. Only then can nothing keyed with it be older than this start: a record
+ * chained with plain SHA-256 found now is an older version's, and keying it is a migration.
+ * Found on disk, the install was keying already, and a plain chain was put there by someone.
+ */
+export function contentKeyIsNew(enc: EncryptedStore): boolean {
+  contentKey(enc);
+  return madeHere.has(enc);
+}
 
 function contentKey(enc: EncryptedStore): Buffer {
   const cached = contentKeys.get(enc);
@@ -148,6 +173,7 @@ function contentKey(enc: EncryptedStore): Buffer {
     if (!enc.readEncryptedSync(CONTENT_KEY_FILE).equals(key)) {
       throw new Error(`Could not verify the newly written "${CONTENT_KEY_FILE}".`);
     }
+    madeHere.add(enc);
   }
   if (key.length !== CONTENT_KEY_BYTES) {
     throw new Error(`"${CONTENT_KEY_FILE}" does not hold a ${CONTENT_KEY_BYTES}-byte key.`);

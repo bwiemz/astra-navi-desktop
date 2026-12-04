@@ -488,10 +488,17 @@ export class TrainingSink {
   /**
    * Seals the examples from now on (they are her conversations, word for word), and any an
    * older version left in plain text. `readPairs` / `readSft` give them back for training.
+   * With `readOnly`, only reads them: nothing on disk is changed (see `SealedLog`).
    */
-  async useEncryptedStore(enc: EncryptedStore): Promise<void> {
+  async useEncryptedStore(
+    enc: EncryptedStore,
+    options: { readOnly?: boolean } = {},
+  ): Promise<void> {
     try {
-      await Promise.all([this.pairs.useEncryptedStore(enc), this.sft.useEncryptedStore(enc)]);
+      await Promise.all([
+        this.pairs.useEncryptedStore(enc, options),
+        this.sft.useEncryptedStore(enc, options),
+      ]);
     } catch (error) {
       console.warn("[training] the earlier training examples could not be sealed:", error);
     }

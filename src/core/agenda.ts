@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { hasUnseen } from "./unseen.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
 import {
@@ -93,6 +95,8 @@ export interface CalendarSource {
 export interface AgendaDeps {
   /** Where her own list is kept. */
   file: string;
+  /** With a store her own list is kept sealed, as `agenda.enc`. */
+  encryptedStore?: EncryptedStore;
   /** The calendars from Settings, read afresh each time so a change takes effect at once. */
   sources(): readonly CalendarSource[];
   readFile?(path: string): Promise<string>;
@@ -361,9 +365,11 @@ export class Agenda {
   private epoch = 0;
   private looked: { calendars: number; unread: string[] } | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly sealed: SealedDocument | null;
 
   constructor(deps: AgendaDeps) {
     this.deps = deps;
+    this.sealed = deps.encryptedStore ? new SealedDocument(deps.file, deps.encryptedStore) : null;
   }
 
   private now(): Date {
@@ -383,7 +389,9 @@ export class Agenda {
   private async readOwn(): Promise<void> {
     let written = 0;
     try {
-      const parsed = OwnFile.safeParse(JSON.parse(await readFile(this.deps.file, "utf8")));
+      const text = this.sealed ? await this.sealed.read() : await readFile(this.deps.file, "utf8");
+      if (text === null) return;
+      const parsed = OwnFile.safeParse(JSON.parse(text));
       if (parsed.success) {
         written = parsed.data.entries.length;
         const oldest = this.now().getTime() - KEEP_OWN_MS;
@@ -440,9 +448,14 @@ export class Agenda {
   private save(): Promise<void> {
     const payload = JSON.stringify({ version: 1, entries: this.own }, null, 2);
     const { file } = this.deps;
+    const sealed = this.sealed;
     const written = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(file), { recursive: true });
         const tmp = `${file}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
