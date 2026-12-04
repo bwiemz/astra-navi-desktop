@@ -1,12 +1,9 @@
 import {
-  createCipheriv,
-  createDecipheriv,
   createHash,
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
-  scryptSync,
   sign as cryptoSign,
   createPrivateKey,
   createPublicKey,
@@ -38,14 +35,12 @@ import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
 import { scrubCredentialTokens } from "../supportBundle.ts";
 
-const RECOVERY_MAGIC = "ASTRANAVI_SYNC_RECOVERY_V1";
-const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const PUSHED_MEMORY_IDS_META_KEY = "pushed_memory_ids";
 const MAX_REPORTED_ISSUES = 50;
 const SYNC_IDENTITY_ENC = "sync-identity.enc";
 const MAX_PAIRED_PEERS = 24;
 /** Peer records dated further ahead than this wait (unapplied) until the clock catches up. */
-const MAX_FUTURE_SKEW_MS = 24 * 60 * 60_000;
+const MAX_FUTURE_SKEW_MS = 5 * 60_000;
 /** Largest instant a JS Date can hold; later "timestamps" cannot be real. */
 const MAX_DATE_MS = 8.64e15;
 
@@ -64,6 +59,10 @@ export type PinnedSyncPeer = z.infer<typeof PinnedPeerSchema>;
 
 export interface UserSyncIdentity {
   nodeId: string;
+  /**
+   * Unused: sync keys are made per paired device (X25519 + HKDF), so there is no shared root
+   * key to back up. Still generated and read so existing identity files keep loading.
+   */
   rootKeyHex: string;
   ed25519PublicKeyPem: string;
   ed25519PrivateKeyPem: string;
@@ -72,6 +71,8 @@ export interface UserSyncIdentity {
   createdAt: string;
   /** Devices paired with this one; their keys are pinned here, never taken from config. */
   pairedPeers: PinnedSyncPeer[];
+  /** Former node ids (this device's and its peers') -> their key-bound ids. */
+  nodeIdAliases?: Record<string, string>;
 }
 
 const IdentitySchema = z.object({
@@ -83,6 +84,7 @@ const IdentitySchema = z.object({
   x25519PrivateKeyPem: z.string().min(1),
   createdAt: z.string().min(1),
   pairedPeers: z.array(PinnedPeerSchema).max(24).default([]),
+  nodeIdAliases: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
 });
 
 /** One record that sync left out, and why. */
@@ -116,6 +118,32 @@ export interface ApplyRemoteChangesResult {
   /** Peer records that were refused or kept back (first 50), so nothing is dropped silently. */
   rejections: SyncRecordIssue[];
 }
+
+/** The last version of an own memory put into the CRDT. */
+interface PushedVersion {
+  ts: number;
+  /** Digest of the pushed content (see `pushedDigest`); "" when unknown. */
+  digest: string;
+}
+
+/**
+ * Digest of a pushed memory body, leaving out the recall counter: a memory only counts as
+ * changed (and gets a new, higher version) when what it says changes.
+ */
+function pushedDigest(value: unknown): string {
+  const body = isRecord(value) ? { ...value, hits: undefined } : value;
+  return createHash("sha256")
+    .update(JSON.stringify(body) ?? "", "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * A peer record this device holds a copy of ("held"), or one whose copy the user forgot here
+ * ("suppressed": no version applies again until its owner forgets it too, or the user takes it
+ * back with `unforgetPeerRecord`).
+ */
+type PeerCopyState = "held" | "suppressed";
 
 type ApplyOutcome =
   { kind: "applied" } | { kind: "noop" } | { kind: "rejected"; reason: string; final: boolean };
@@ -227,7 +255,9 @@ export function saveUserSyncIdentity(
  * Moves an identity onto the node id derived from its signing key. Older identities carry
  * `desktop-<sha1(workspace path)>`, identical on two machines with the same user name and path
  * (so each would take the other's records for its own), and nothing tied that id to the key.
- * Pins whose id is not derived from their own key are dropped: peers refuse them anyway.
+ * Pins move to their peer's key-bound id too (the peer migrates the same way); a pin whose key
+ * cannot be read is dropped. Every old -> new id is kept in `nodeIdAliases` so the bridge can
+ * carry stored forgets, applied versions, and peer copies over (`MemorySyncBridge`).
  */
 export function ensureKeyBoundSyncNodeId(
   identity: UserSyncIdentity,
@@ -235,13 +265,33 @@ export function ensureKeyBoundSyncNodeId(
   encryptedStore?: EncryptedStore,
 ): UserSyncIdentity {
   const nodeId = syncNodeIdForKey(identity.ed25519PublicKeyPem);
-  const pairedPeers = identity.pairedPeers.filter((p) =>
-    nodeIdMatchesKey(p.nodeId, p.ed25519PublicKeyPem),
-  );
-  if (identity.nodeId === nodeId && pairedPeers.length === identity.pairedPeers.length) {
-    return identity;
+  const aliases: Record<string, string> = { ...identity.nodeIdAliases };
+  let changed = false;
+  if (identity.nodeId !== nodeId) {
+    aliases[identity.nodeId] = nodeId;
+    changed = true;
   }
-  const next: UserSyncIdentity = { ...identity, nodeId, pairedPeers };
+  const pairedPeers: PinnedSyncPeer[] = [];
+  for (const pin of identity.pairedPeers) {
+    let derived: string;
+    try {
+      derived = syncNodeIdForKey(pin.ed25519PublicKeyPem);
+    } catch {
+      changed = true;
+      continue;
+    }
+    if (derived !== pin.nodeId) {
+      aliases[pin.nodeId] = derived;
+      changed = true;
+    }
+    if (derived === nodeId || pairedPeers.some((p) => p.nodeId === derived)) {
+      changed = true;
+      continue;
+    }
+    pairedPeers.push(derived === pin.nodeId ? pin : { ...pin, nodeId: derived });
+  }
+  if (!changed) return identity;
+  const next: UserSyncIdentity = { ...identity, nodeId, pairedPeers, nodeIdAliases: aliases };
   saveUserSyncIdentity(next, dataDir, encryptedStore);
   return next;
 }
@@ -327,69 +377,6 @@ export function deriveSharedSecretFromX25519(
   return Buffer.from(hkdfSync("sha256", dh, Buffer.from(salt, "utf8"), "astranavi-sync-v1", 32));
 }
 
-/** Exports a user-owned sync root key as a passphrase-encrypted (or raw) recovery bundle. */
-export function exportSyncRecoveryKey(rootKey: Uint8Array, passphrase?: string): string {
-  if (rootKey.length !== 32) {
-    throw new Error("Sync root key must be 32 bytes.");
-  }
-  if (passphrase !== undefined) {
-    if (passphrase.length === 0) throw new Error("Recovery passphrase cannot be empty.");
-    const salt = randomBytes(32);
-    const iv = randomBytes(12);
-    const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(RECOVERY_MAGIC, "utf8"));
-    const ct = Buffer.concat([cipher.update(Buffer.from(rootKey)), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return JSON.stringify({
-      magic: RECOVERY_MAGIC,
-      encrypted: true,
-      salt: salt.toString("base64"),
-      iv: iv.toString("base64"),
-      tag: tag.toString("base64"),
-      ciphertext: ct.toString("base64"),
-    });
-  }
-  return JSON.stringify({
-    magic: RECOVERY_MAGIC,
-    encrypted: false,
-    rootKeyB64: Buffer.from(rootKey).toString("base64"),
-  });
-}
-
-/** Imports and verifies a user-owned sync root key from an exported recovery bundle. */
-export function importSyncRecoveryKey(recoveryBundle: string, passphrase?: string): Buffer {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(recoveryBundle);
-  } catch {
-    throw new Error("Invalid recovery key bundle: malformed JSON.");
-  }
-  if (!isRecord(parsed) || parsed["magic"] !== RECOVERY_MAGIC) {
-    throw new Error("Invalid recovery key bundle magic.");
-  }
-  if (parsed["encrypted"] === true) {
-    if (!passphrase) throw new Error("Encrypted recovery key requires a passphrase.");
-    const salt = Buffer.from(String(parsed["salt"] ?? ""), "base64");
-    const iv = Buffer.from(String(parsed["iv"] ?? ""), "base64");
-    const tag = Buffer.from(String(parsed["tag"] ?? ""), "base64");
-    const ct = Buffer.from(String(parsed["ciphertext"] ?? ""), "base64");
-    if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
-      throw new Error("Invalid encrypted recovery key parameters.");
-    }
-    const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
-    const decipher = createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(Buffer.from(RECOVERY_MAGIC, "utf8"));
-    decipher.setAuthTag(tag);
-    const out = Buffer.concat([decipher.update(ct), decipher.final()]);
-    if (out.length !== 32) throw new Error("Recovered key length mismatch.");
-    return out;
-  }
-  const raw = Buffer.from(String(parsed["rootKeyB64"] ?? ""), "base64");
-  if (raw.length !== 32) throw new Error("Invalid unencrypted recovery key length.");
-  return raw;
-}
-
 /**
  * Bridges `MemoryStore`, `HerStore`, and `EpisodicGraph` deltas and tombstones into
  * `PeerStateSyncEngine` under user-held keys, enforcing taint, quarantine, exclusion,
@@ -409,14 +396,18 @@ export class MemorySyncBridge {
   private readonly exclusionPolicy?: ExclusionPolicy;
   private readonly encryptedStore?: EncryptedStore;
   private identity: UserSyncIdentity;
-  private readonly pushedIds = new Set<string>();
+  /** Own memories put into the CRDT: id -> the last version pushed (persisted in sync_meta). */
+  private readonly pushedIds = new Map<string, PushedVersion>();
   private readonly pairwiseKeyCache = new Map<string, Buffer>();
+  /** Fallback for `sync_peer_copies` when the HerStore is closed. */
+  private readonly peerCopiesInMemory = new Map<string, PeerCopyState>();
   /** Fallback for `sync_applied` when the HerStore is closed. */
   private readonly appliedVersionsInMemory = new Map<string, number>();
   /** Latest refused peer records (newest last), for status views; RAM only. */
   private readonly recentRejectionsLog: SyncRecordIssue[] = [];
   /** Tail of the running `applyRemoteChanges` calls, which run one at a time. */
   private applyQueue: Promise<void> = Promise.resolve();
+  private aliasedCopiesCarried: Promise<void> | null = null;
 
   constructor(options: MemorySyncBridgeOptions) {
     this.dataDir = options.dataDir ? resolve(options.dataDir) : null;
@@ -437,9 +428,52 @@ export class MemorySyncBridge {
     );
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
+      this.carryOverAliasedRows();
       this.loadPersistedPushedIds();
     }
     this.seedPushedIdsFromEngine();
+  }
+
+  /**
+   * After a node id migration (`ensureKeyBoundSyncNodeId`), moves stored forgets, applied
+   * versions, and copy states from former ids to the key-bound ones. Idempotent.
+   */
+  private carryOverAliasedRows(): void {
+    for (const [from, to] of Object.entries(this.identity.nodeIdAliases ?? {})) {
+      this.store.run(
+        `UPDATE sync_tombstones SET origin_node_id = ? WHERE origin_node_id = ?`,
+        to,
+        from,
+      );
+      this.store.run(
+        `UPDATE OR REPLACE sync_applied SET origin_node_id = ? WHERE origin_node_id = ?`,
+        to,
+        from,
+      );
+      this.store.run(
+        `UPDATE OR REPLACE sync_peer_copies SET origin_node_id = ? WHERE origin_node_id = ?`,
+        to,
+        from,
+      );
+    }
+  }
+
+  /** Re-owns peer copies still stamped with a former node id, once per run. */
+  private carryOverAliasedCopies(): Promise<void> {
+    this.aliasedCopiesCarried ??= (async () => {
+      const aliases = this.identity.nodeIdAliases ?? {};
+      if (Object.keys(aliases).length === 0) return;
+      for (const memory of [...this.memoryStore.allHistory()]) {
+        const to = memory.syncOriginNodeId ? aliases[memory.syncOriginNodeId] : undefined;
+        if (!to) continue;
+        try {
+          await this.memoryStore.applyExternalRecord({ ...memory, syncOriginNodeId: to });
+        } catch {
+          // Left as it was; that copy simply stays frozen, as before the migration.
+        }
+      }
+    })();
+    return this.aliasedCopiesCarried;
   }
 
   private loadPersistedPushedIds(): void {
@@ -450,21 +484,35 @@ export class MemorySyncBridge {
     );
     if (!row) return;
     try {
-      const parsed = JSON.parse(row.value);
-      if (Array.isArray(parsed)) {
-        for (const id of parsed) {
-          if (typeof id === "string" && id.trim()) this.pushedIds.add(id);
-        }
+      const parsed: unknown = JSON.parse(row.value);
+      // Older builds stored a plain id list; newer ones map id -> [version time, content digest].
+      const entries: [unknown, unknown][] = Array.isArray(parsed)
+        ? parsed.map((id) => [id, null])
+        : isRecord(parsed)
+          ? Object.entries(parsed)
+          : [];
+      for (const [id, version] of entries) {
+        if (typeof id !== "string" || !id.trim()) continue;
+        const [ts, digest] = Array.isArray(version) ? version : [];
+        this.notePushed(id, {
+          ts: typeof ts === "number" && Number.isFinite(ts) ? ts : 0,
+          digest: typeof digest === "string" ? digest : "",
+        });
       }
     } catch {
       // Ignore malformed persisted set and recover from syncEngine/current state.
     }
   }
 
+  private notePushed(id: string, version: PushedVersion): void {
+    const prev = this.pushedIds.get(id);
+    if (!prev || version.ts >= prev.ts) this.pushedIds.set(id, version);
+  }
+
   private seedPushedIdsFromEngine(): void {
     for (const rec of this.syncEngine.allRecords(false)) {
       if (rec.originNodeId === this.syncEngine.nodeId && rec.namespace === "memory") {
-        this.pushedIds.add(rec.key);
+        this.notePushed(rec.key, { ts: rec.updatedAtMs, digest: pushedDigest(rec.value) });
       }
     }
   }
@@ -474,7 +522,9 @@ export class MemorySyncBridge {
     this.store.run(
       `INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)`,
       PUSHED_MEMORY_IDS_META_KEY,
-      JSON.stringify([...this.pushedIds]),
+      JSON.stringify(
+        Object.fromEntries([...this.pushedIds].map(([id, v]) => [id, [v.ts, v.digest]])),
+      ),
       new Date().toISOString(),
     );
   }
@@ -592,10 +642,6 @@ export class MemorySyncBridge {
     return { ed25519PublicKeyPem: pin.ed25519PublicKeyPem, sharedKey: key };
   }
 
-  exportRecoveryKey(passphrase?: string): string {
-    return exportSyncRecoveryKey(Buffer.from(this.identity.rootKeyHex, "hex"), passphrase);
-  }
-
   revokeDevice(peerNodeId: string): boolean {
     const revoked = this.syncEngine.revokePeer(peerNodeId);
     this.unpinPeer(peerNodeId);
@@ -613,6 +659,7 @@ export class MemorySyncBridge {
 
   /** Pushes eligible local memory deltas and deletion tombstones into `PeerStateSyncEngine`. */
   async pushLocalChanges(): Promise<PushChangesResult> {
+    await this.carryOverAliasedCopies();
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
       this.loadPersistedPushedIds();
@@ -645,9 +692,14 @@ export class MemorySyncBridge {
     }
 
     // Emit CRDT tombstones for previously exported memories that were forgotten locally
-    for (const prevId of [...this.pushedIds]) {
+    for (const [prevId, lastPushed] of [...this.pushedIds]) {
       if (currentIds.has(prevId)) continue;
-      const nowMs = Date.now();
+      // A forget must outrank the last version sent, even one stamped by a clock that ran ahead.
+      const nowMs = Math.max(
+        Date.now(),
+        lastPushed.ts + 1,
+        (this.syncEngine.get("memory", prevId)?.updatedAtMs ?? 0) + 1,
+      );
       try {
         // Durable first: if this write fails, the id stays in pushedIds and is retried next push.
         if (this.store.isOpen) {
@@ -758,22 +810,6 @@ export class MemorySyncBridge {
     if (this.exclusionPolicy?.isMemoryExcluded(memory)) return "withheld";
 
     currentIds.add(memory.id);
-    const updatedMs = Date.parse(memory.updatedAt);
-    let tsMs = Number.isFinite(updatedMs) ? updatedMs : Date.now();
-    const tombstonedAt = ownTombstones.get(memory.id);
-    if (tombstonedAt !== undefined) {
-      // Withheld earlier (e.g. excluded, then the rule was lifted): the live record must outrank
-      // its own tombstone or it would never reach peers again.
-      tsMs = Math.max(tsMs, tombstonedAt + 1);
-      ownTombstones.delete(memory.id);
-      if (this.store.isOpen) {
-        this.store.run(
-          `DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'memory' AND origin_node_id = ?`,
-          memory.id,
-          this.syncEngine.nodeId,
-        );
-      }
-    }
     const payload = {
       id: memory.id,
       kind: memory.kind,
@@ -797,8 +833,39 @@ export class MemorySyncBridge {
       updatedAt: memory.updatedAt,
       hits: memory.hits,
     };
+    const digest = pushedDigest(payload);
+    const prev = this.pushedIds.get(memory.id);
+    let tsMs: number;
+    if (prev && prev.digest === digest) {
+      // Unchanged since the last push: the same version, never re-stamped.
+      tsMs = prev.ts;
+    } else {
+      // A new version is never dated ahead of now (it would outrank every later edit and
+      // forget) and always outranks the version already sent, whatever the clocks said then.
+      const nowMs = Date.now();
+      const updatedMs = Date.parse(memory.updatedAt);
+      tsMs = Math.max(
+        Number.isFinite(updatedMs) ? Math.min(updatedMs, nowMs) : nowMs,
+        (prev?.ts ?? -1) + 1,
+        (this.syncEngine.get("memory", memory.id)?.updatedAtMs ?? -1) + 1,
+      );
+    }
+    const tombstonedAt = ownTombstones.get(memory.id);
+    if (tombstonedAt !== undefined) {
+      // Withheld earlier (e.g. excluded, then the rule was lifted): the live record must outrank
+      // its own tombstone or it would never reach peers again.
+      tsMs = Math.max(tsMs, tombstonedAt + 1);
+      ownTombstones.delete(memory.id);
+      if (this.store.isOpen) {
+        this.store.run(
+          `DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'memory' AND origin_node_id = ?`,
+          memory.id,
+          this.syncEngine.nodeId,
+        );
+      }
+    }
     this.syncEngine.put(memory.id, "memory", payload, tsMs);
-    this.pushedIds.add(memory.id);
+    this.notePushed(memory.id, { ts: tsMs, digest });
     return "exported";
   }
 
@@ -819,6 +886,7 @@ export class MemorySyncBridge {
   }
 
   private async applyRemoteChangesNow(): Promise<ApplyRemoteChangesResult> {
+    await this.carryOverAliasedCopies();
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
     }
@@ -867,8 +935,8 @@ export class MemorySyncBridge {
   }
 
   /**
-   * A record whose time is no real date is refused for good. One dated more than a day ahead
-   * waits, unapplied: recording its version would freeze every later version of that record.
+   * A record whose time is no real date is refused for good. One dated more than five minutes
+   * ahead waits, unapplied: recording its version would freeze every later version of it.
    */
   private checkRecordTime(rec: SyncRecord): ApplyOutcome | null {
     if (!Number.isFinite(rec.updatedAtMs) || Math.abs(rec.updatedAtMs) > MAX_DATE_MS) {
@@ -877,11 +945,65 @@ export class MemorySyncBridge {
     if (rec.updatedAtMs > Date.now() + MAX_FUTURE_SKEW_MS) {
       return {
         kind: "rejected",
-        reason: `Record is dated ${new Date(rec.updatedAtMs).toISOString()}, more than a day ahead; check that device's clock.`,
+        reason: `Record is dated ${new Date(rec.updatedAtMs).toISOString()}, more than five minutes ahead; check that device's clock.`,
         final: false,
       };
     }
     return null;
+  }
+
+  /**
+   * Takes back a forget of another device's record on this device, so its owner's latest version
+   * applies again on the next sync. Returns false when that record was not forgotten here.
+   */
+  unforgetPeerRecord(originNodeId: string, key: string): boolean {
+    if (this.peerCopyState(originNodeId, key) !== "suppressed") return false;
+    this.setPeerCopyState(originNodeId, key, null);
+    if (this.store.isOpen && this.store.hasTable("sync_applied")) {
+      this.store.run(
+        `DELETE FROM sync_applied WHERE namespace = 'memory' AND origin_node_id = ? AND record_key = ?`,
+        originNodeId,
+        key,
+      );
+    } else {
+      this.appliedVersionsInMemory.delete(`${originNodeId}\u0000${key}`);
+    }
+    return true;
+  }
+
+  private peerCopyState(originNodeId: string, key: string): PeerCopyState | null {
+    if (this.store.isOpen && this.store.hasTable("sync_peer_copies")) {
+      const row = this.store.one<{ state: string }>(
+        `SELECT state FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?`,
+        originNodeId,
+        key,
+      );
+      return row?.state === "held" || row?.state === "suppressed" ? row.state : null;
+    }
+    return this.peerCopiesInMemory.get(`${originNodeId}\u0000${key}`) ?? null;
+  }
+
+  private setPeerCopyState(originNodeId: string, key: string, state: PeerCopyState | null): void {
+    if (this.store.isOpen && this.store.hasTable("sync_peer_copies")) {
+      if (state === null) {
+        this.store.run(
+          `DELETE FROM sync_peer_copies WHERE origin_node_id = ? AND record_key = ?`,
+          originNodeId,
+          key,
+        );
+      } else {
+        this.store.run(
+          `INSERT OR REPLACE INTO sync_peer_copies (origin_node_id, record_key, state) VALUES (?, ?, ?)`,
+          originNodeId,
+          key,
+          state,
+        );
+      }
+      return;
+    }
+    const mapKey = `${originNodeId}\u0000${key}`;
+    if (state === null) this.peerCopiesInMemory.delete(mapKey);
+    else this.peerCopiesInMemory.set(mapKey, state);
   }
 
   /** Peer records refused in recent rounds (up to 50), including ones applied by the listener. */
@@ -940,10 +1062,12 @@ export class MemorySyncBridge {
     }
 
     if (rec.deleted) {
-      if (!existing) return { kind: "noop" };
-      if (existing.pinned === true) {
+      if (existing?.pinned === true) {
         return reject(`Kept "${rec.key}": it is pinned on this device.`);
       }
+      // The owner forgot it too, so a forget made here no longer needs holding.
+      this.setPeerCopyState(rec.originNodeId, rec.key, null);
+      if (!existing) return { kind: "noop" };
       const forgotten = await this.memoryStore.forget(rec.key);
       if (!forgotten) return { kind: "noop" };
       if (this.store.isOpen) {
@@ -956,6 +1080,14 @@ export class MemorySyncBridge {
         );
       }
       return { kind: "applied" };
+    }
+
+    // The user forgot this device's copy: no later version from its owner brings it back.
+    const copyState = this.peerCopyState(rec.originNodeId, rec.key);
+    if (copyState === "suppressed") return { kind: "noop" };
+    if (copyState === "held" && !existing) {
+      this.setPeerCopyState(rec.originNodeId, rec.key, "suppressed");
+      return { kind: "noop" };
     }
 
     if (!isRecord(rec.value)) return reject("Record body is not an object.");
@@ -1052,6 +1184,7 @@ export class MemorySyncBridge {
     };
 
     await this.memoryStore.applyExternalRecord(incomingMemory);
+    this.setPeerCopyState(rec.originNodeId, rec.key, "held");
     return { kind: "applied" };
   }
 }

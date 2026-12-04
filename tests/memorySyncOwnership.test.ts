@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,8 +8,11 @@ import { generatePeerKeypair, PeerStateSyncEngine, type SyncRecord } from "../sr
 import { HerStore } from "../src/core/store.ts";
 import {
   deriveSharedSecretFromX25519,
+  ensureKeyBoundSyncNodeId,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
+  saveUserSyncIdentity,
+  syncNodeIdForKey,
 } from "../src/core/sync/memorySyncBridge.ts";
 
 /**
@@ -199,7 +203,7 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     }
   });
 
-  it("does not resurrect a memory the receiving device forgot, but does take a newer edit from its owner", async () => {
+  it("does not resurrect a memory the receiving device forgot, not even with a newer edit from its owner", async () => {
     const a = await openDevice("node-a");
     const b = await openDevice("node-b");
     try {
@@ -218,13 +222,13 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       await b.bridge.applyRemoteChanges();
       expect(b.mem.get(shared.memory.id)).toBeUndefined();
 
-      // A later edit by the owner is a newer version, so it is delivered again.
+      // A later edit by the owner is a newer version, but the forget made here still holds.
       await new Promise((r) => setTimeout(r, 5));
       await a.mem.update(shared.memory.id, "Shared once, then edited on A", {
         ownerConfirmed: true,
       });
       await sendTo(a, b);
-      expect(b.mem.get(shared.memory.id)?.text).toBe("Shared once, then edited on A");
+      expect(b.mem.get(shared.memory.id)).toBeUndefined();
     } finally {
       a.store.close();
       b.store.close();
@@ -251,7 +255,7 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
       expect(a.mem.get("on-time")?.text).toBe("Written on time");
       const reasons = Object.fromEntries(first.rejections.map((r) => [r.key, r.reason]));
       expect(reasons["bad-time"]).toMatch(/not a valid date/);
-      expect(reasons["far-ahead"]).toMatch(/more than a day ahead/);
+      expect(reasons["far-ahead"]).toMatch(/more than five minutes ahead/);
 
       // The far-ahead record is not recorded as handled (that would freeze later versions); it
       // waits and is reported again. The impossible one is refused for good.
@@ -265,6 +269,209 @@ describe("MemorySyncBridge record ownership, skip-and-report, and durable forget
     } finally {
       a.store.close();
       b.store.close();
+    }
+  });
+
+  it("keeps a forgotten peer copy forgotten when its owner edits it concurrently, until un-forgotten or the owner forgets it", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      const x = await a.mem.save({
+        kind: "fact",
+        text: "Gym on Mondays",
+        provenanceClass: "owner_direct",
+      });
+      await sendTo(a, b);
+      expect(b.mem.get(x.memory.id)).toBeDefined();
+
+      // B forgets its copy while A edits the original: the newer edit must not bring it back.
+      await b.mem.forget(x.memory.id);
+      await new Promise((r) => setTimeout(r, 5));
+      await a.mem.update(x.memory.id, "Gym on Mondays and Thursdays", { ownerConfirmed: true });
+      const afterEdit = await sendTo(a, b);
+      expect(b.mem.get(x.memory.id)).toBeUndefined();
+      expect(afterEdit.applied).toBe(0);
+      await new Promise((r) => setTimeout(r, 5));
+      await a.mem.update(x.memory.id, "Gym on Mondays, Thursdays and Saturdays", {
+        ownerConfirmed: true,
+      });
+      await sendTo(a, b);
+      expect(b.mem.get(x.memory.id)).toBeUndefined();
+
+      // The user can take it back explicitly; the owner's latest version then applies.
+      expect(b.bridge.unforgetPeerRecord("node-a", x.memory.id)).toBe(true);
+      await b.bridge.applyRemoteChanges();
+      expect(b.mem.get(x.memory.id)?.text).toBe("Gym on Mondays, Thursdays and Saturdays");
+
+      // Forgotten again, then the owner forgets it too: the suppression is no longer needed.
+      await b.mem.forget(x.memory.id);
+      await sendTo(a, b);
+      expect(b.mem.get(x.memory.id)).toBeUndefined();
+      await a.mem.forget(x.memory.id);
+      await sendTo(a, b);
+      expect(b.bridge.unforgetPeerRecord("node-a", x.memory.id)).toBe(false);
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
+  it("stamps a forget and an edit after the last version pushed, even one dated by a clock that ran ahead", async () => {
+    const a = await openDevice("node-a");
+    try {
+      const x = await a.mem.save({
+        kind: "fact",
+        text: "Car service in May",
+        provenanceClass: "owner_direct",
+      });
+      const y = await a.mem.save({
+        kind: "fact",
+        text: "Boiler check in June",
+        provenanceClass: "owner_direct",
+      });
+      await a.bridge.pushLocalChanges();
+      // The last push happened while this device's clock was ten minutes fast.
+      const ahead = Date.now() + 10 * 60_000;
+      for (const id of [x.memory.id, y.memory.id]) {
+        const pushed = a.engine.get("memory", id);
+        a.engine.put(id, "memory", pushed?.value, ahead);
+      }
+
+      await a.mem.update(x.memory.id, "Car service moved to July", { ownerConfirmed: true });
+      await a.mem.forget(y.memory.id);
+      await a.bridge.pushLocalChanges();
+
+      const edited = a.engine.get("memory", x.memory.id);
+      expect((edited?.value as { text?: string } | undefined)?.text).toBe(
+        "Car service moved to July",
+      );
+      expect(edited?.updatedAtMs).toBeGreaterThan(ahead);
+      const forgotten = a.engine.allRecords(true).find((r) => r.key === y.memory.id);
+      expect(forgotten?.deleted).toBe(true);
+      expect(forgotten?.updatedAtMs).toBeGreaterThan(ahead);
+    } finally {
+      a.store.close();
+    }
+  });
+
+  it("holds a peer record dated more than five minutes ahead", async () => {
+    const a = await openDevice("node-a");
+    const b = await openDevice("node-b");
+    try {
+      b.engine.put(
+        "ten-min-ahead",
+        "memory",
+        { kind: "fact", text: "Clock ten minutes fast" },
+        Date.now() + 10 * 60_000,
+      );
+      b.engine.put(
+        "one-min-ahead",
+        "memory",
+        { kind: "fact", text: "Clock one minute fast" },
+        Date.now() + 60_000,
+      );
+      expect(a.engine.importEncryptedEnvelope(b.engine.exportEncryptedEnvelope()).ok).toBe(true);
+      const res = await a.bridge.applyRemoteChanges();
+      expect(a.mem.get("one-min-ahead")?.text).toBe("Clock one minute fast");
+      expect(a.mem.get("ten-min-ahead")).toBeUndefined();
+      expect(res.rejections.map((r) => r.key)).toEqual(["ten-min-ahead"]);
+    } finally {
+      a.store.close();
+      b.store.close();
+    }
+  });
+
+  it("carries forgets, applied versions, peer copies, and pins over to key-bound node ids", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-sync-migrate-"));
+    tempDirs.push(dir);
+    // An identity from before ids were bound to keys, with a pin under the peer's old id.
+    const legacy = loadOrCreateUserSyncIdentity("desktop-legacy01", dir);
+    const peerEd = generateKeyPairSync("ed25519");
+    const peerX = generateKeyPairSync("x25519");
+    const peerEdPem = peerEd.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const peerNewId = syncNodeIdForKey(peerEdPem);
+    saveUserSyncIdentity(
+      {
+        ...legacy,
+        pairedPeers: [
+          {
+            nodeId: "desktop-oldpeer9",
+            label: "Laptop",
+            ed25519PublicKeyPem: peerEdPem,
+            x25519PublicKeyPem: peerX.publicKey.export({ type: "spki", format: "pem" }).toString(),
+            pairedAt: new Date().toISOString(),
+          },
+        ],
+      },
+      dir,
+    );
+    const store = new HerStore(join(dir, "her.db"));
+    const mem = new MemoryStore(join(dir, "memory.json"), store);
+    await mem.load();
+    try {
+      store.ensureM2Tables();
+      // A forget this device made under its old id, and a peer copy under the peer's old id.
+      store.run(
+        `INSERT INTO sync_tombstones (id, namespace, deleted_at, origin_node_id) VALUES (?, 'memory', ?, ?)`,
+        "forgot-before-migration",
+        new Date(Date.now() - 60_000).toISOString(),
+        "desktop-legacy01",
+      );
+      const now = new Date().toISOString();
+      await mem.applyExternalRecord({
+        id: "peer-copy-1",
+        kind: "fact",
+        text: "Laptop battery replaced in March",
+        points: [],
+        tags: [],
+        source: "imported",
+        provenanceClass: "peer_synced",
+        syncOriginNodeId: "desktop-oldpeer9",
+        createdAt: now,
+        updatedAt: now,
+        hits: 0,
+      });
+      store.run(
+        `INSERT INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms) VALUES ('memory', ?, ?, ?)`,
+        "desktop-oldpeer9",
+        "peer-copy-1",
+        Date.now() - 1000,
+      );
+
+      const migrated = ensureKeyBoundSyncNodeId(loadOrCreateUserSyncIdentity(undefined, dir), dir);
+      expect(migrated.nodeId).toBe(syncNodeIdForKey(migrated.ed25519PublicKeyPem));
+      const kp = generatePeerKeypair(migrated.nodeId);
+      const engine = new PeerStateSyncEngine({
+        nodeId: migrated.nodeId,
+        sharedSecret: SHARED,
+        privateKeyPem: kp.privateKeyPem,
+        publicKeyPem: kp.publicKeyPem,
+        trustedPeers: {},
+      });
+      const bridge = new MemorySyncBridge({
+        dataDir: dir,
+        store,
+        memoryStore: mem,
+        syncEngine: engine,
+      });
+      await bridge.pushLocalChanges();
+
+      // The pin follows the peer to its key-bound id instead of being dropped.
+      expect(bridge.listPinnedPeers().map((p) => p.nodeId)).toEqual([peerNewId]);
+      // The old forget is re-announced under this device's new id.
+      const tomb = engine.allRecords(true).find((r) => r.key === "forgot-before-migration");
+      expect(tomb?.deleted).toBe(true);
+      expect(tomb?.originNodeId).toBe(migrated.nodeId);
+      // The peer copy and its applied version now belong to the peer's new id, so its updates apply.
+      expect(mem.get("peer-copy-1")?.syncOriginNodeId).toBe(peerNewId);
+      expect(
+        store.one<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM sync_applied WHERE origin_node_id = ?`,
+          peerNewId,
+        )?.n,
+      ).toBe(1);
+    } finally {
+      store.close();
     }
   });
 

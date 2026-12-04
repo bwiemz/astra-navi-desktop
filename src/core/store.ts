@@ -496,7 +496,8 @@ export class HerStore {
   /**
    * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
    * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
-   * `sync_tombstones`, `sync_meta`, `sync_applied`) exist without altering `LAYOUT_VERSION` (5).
+   * `sync_tombstones`, `sync_meta`, `sync_applied`, `sync_peer_copies`) exist without altering
+   * `LAYOUT_VERSION` (5).
    */
   ensureM2Tables(): void {
     if (this.closed) return;
@@ -564,6 +565,12 @@ export class HerStore {
           record_key TEXT NOT NULL,
           updated_at_ms INTEGER NOT NULL,
           PRIMARY KEY (namespace, origin_node_id, record_key)
+        );
+        CREATE TABLE IF NOT EXISTS sync_peer_copies (
+          origin_node_id TEXT NOT NULL,
+          record_key TEXT NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY (origin_node_id, record_key)
         );
       `);
       if (!hadConnectorWords) {

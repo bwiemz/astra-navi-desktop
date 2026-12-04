@@ -125,7 +125,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
-      "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
+      "  astra sync status | run [--json]",
       "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
@@ -1049,15 +1049,10 @@ export async function runCli(
       }
 
       if (action === "export-key") {
-        const passphrase =
-          typeof flags["passphrase"] === "string" && flags["passphrase"].trim()
-            ? flags["passphrase"]
-            : undefined;
-        const result = await callSyncRpc("sync.exportRecoveryKey", {
-          ...(passphrase ? { passphrase } : {}),
-        });
-        out.write(`${JSON.stringify(result, null, 2)}\n`);
-        return 0;
+        // Sync keys are now made per paired device; the old root key recovered nothing.
+        throw new Error(
+          "astra sync export-key was removed: sync keys are made per paired device, so there is no sync key to back up. Pair a restored device again with astra sync pair-code / pair.",
+        );
       }
 
       throw new Error(`Unknown sync subcommand: ${action}`);
