@@ -5,6 +5,13 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { dataDir, modelsDir, resolveBundledRoot, voiceEnvPython } from "./paths.ts";
+import {
+  bytesMatchPin,
+  describePin,
+  isWellFormedPin,
+  PinnedDigestMismatchError,
+  type PinnedDigest,
+} from "./pinnedDigest.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,31 +59,58 @@ export interface BootstrapDeps {
   ): Promise<{ stdout: string; stderr: string }>;
   fetchBytes?(url: string): Promise<Buffer>;
   onProgress?(progress: BootstrapProgress): void;
+  /** Where download-address overrides are read from (`ASTRA_NAVI_OCR_*`); default `process.env`. */
+  env?: NodeJS.ProcessEnv;
 }
 
-export const DEFAULT_OCR_FILES = [
-  {
-    name: "det.onnx",
-    url:
-      process.env["ASTRA_NAVI_OCR_DET_URL"] ??
-      process.env["AI_CHAN_OCR_DET_URL"] ??
-      "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx",
-  },
-  {
-    name: "rec.onnx",
-    url:
-      process.env["ASTRA_NAVI_OCR_REC_URL"] ??
-      process.env["AI_CHAN_OCR_REC_URL"] ??
-      "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx",
-  },
-  {
-    name: "dict.txt",
-    url:
-      process.env["ASTRA_NAVI_OCR_DICT_URL"] ??
-      process.env["AI_CHAN_OCR_DICT_URL"] ??
-      "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt",
-  },
-] as const;
+/** The commit of `monkt/paddleocr-onnx` the OCR files are pinned to. */
+export const OCR_REPO_REVISION = "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65";
+const OCR_BASE_URL = `https://huggingface.co/monkt/paddleocr-onnx/resolve/${OCR_REPO_REVISION}`;
+
+export interface OcrDownload {
+  name: "det.onnx" | "rec.onnx" | "dict.txt";
+  url: string;
+  /**
+   * The digest the download must match, or null when its address was overridden and no
+   * SHA-256 was given for it (then nothing is installed).
+   */
+  pin: PinnedDigest | null;
+}
+
+/**
+ * The OCR files, each pinned to the digest Hugging Face lists for it at `OCR_REPO_REVISION`:
+ * the two ONNX models are LFS files with a published SHA-256; the dictionary is a plain git
+ * file, for which Hugging Face publishes only its git blob id (SHA-1), so that is what it is
+ * checked against. An address overridden with `ASTRA_NAVI_OCR_<DET|REC|DICT>_URL` (or the old
+ * `AI_CHAN_` names) is used only with the file's SHA-256 in `ASTRA_NAVI_OCR_<...>_SHA256`.
+ */
+export function ocrDownloads(env: NodeJS.ProcessEnv = process.env): OcrDownload[] {
+  const one = (
+    name: OcrDownload["name"],
+    key: "DET" | "REC" | "DICT",
+    path: string,
+    pin: PinnedDigest,
+  ): OcrDownload => {
+    const override = env[`ASTRA_NAVI_OCR_${key}_URL`] ?? env[`AI_CHAN_OCR_${key}_URL`];
+    if (!override) return { name, url: `${OCR_BASE_URL}/${path}`, pin };
+    const sha256 = (env[`ASTRA_NAVI_OCR_${key}_SHA256`] ?? "").trim().toLowerCase();
+    return { name, url: override, pin: sha256 ? { sha256 } : null };
+  };
+  return [
+    one("det.onnx", "DET", "detection/v5/det.onnx", {
+      sha256: "61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133",
+    }),
+    one("rec.onnx", "REC", "languages/english/rec.onnx", {
+      sha256: "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7",
+    }),
+    one("dict.txt", "DICT", "languages/english/dict.txt", {
+      gitBlobSha1: "7bf3f5fad8abead63f0c271d871bb3961b984cdd",
+    }),
+  ];
+}
+
+/** The OCR files as configured when this module loaded (see `ocrDownloads`). */
+export const DEFAULT_OCR_FILES: readonly OcrDownload[] = ocrDownloads();
 
 async function defaultRun(
   command: string,
@@ -140,6 +174,7 @@ function resolveEnv(deps: BootstrapDeps) {
     runCommand: deps.runCommand ?? defaultRun,
     fetchBytes: deps.fetchBytes ?? defaultFetchBytes,
     onProgress: deps.onProgress ?? (() => undefined),
+    ocrFiles: ocrDownloads(deps.env ?? process.env),
   };
 }
 
@@ -357,26 +392,58 @@ async function setupVoice(env: ReturnType<typeof resolveEnv>): Promise<string> {
 
 async function setupOcr(env: ReturnType<typeof resolveEnv>): Promise<string> {
   const ocrDir = join(env.modelsRoot, "ocr");
+  const files = env.ocrFiles;
   env.onProgress({ task: "ocr", step: "prepare", percent: 10, detail: `Preparing ${ocrDir}...`, ok: true });
+  // Every file must have a digest to check before anything is fetched.
+  const unpinned = files.filter((file) => !isWellFormedPin(file.pin));
+  if (unpinned.length > 0) {
+    const names = unpinned.map((file) => file.name).join(", ");
+    throw new Error(
+      `OCR setup refused: a custom download address was set for ${names} without a SHA-256 to ` +
+        "check it against (set ASTRA_NAVI_OCR_<DET|REC|DICT>_SHA256). Nothing was installed.",
+    );
+  }
   if (env.dryRun) {
     env.onProgress({
       task: "ocr",
       step: "done",
       percent: 100,
-      detail: `Dry run: would download ${DEFAULT_OCR_FILES.length} ONNX OCR assets into ${ocrDir}.`,
+      detail: `Dry run: would download ${files.length} ONNX OCR assets into ${ocrDir}.`,
       ok: true,
     });
     return `Dry run: OCR directory ${ocrDir}`;
   }
 
-  await mkdir(ocrDir, { recursive: true, mode: 0o700 });
+  // All three are fetched and checked before any is written, so a bad one installs nothing.
+  const checked: { name: string; bytes: Buffer }[] = [];
   let idx = 0;
-  for (const file of DEFAULT_OCR_FILES) {
+  for (const file of files) {
     idx += 1;
-    const pct = Math.round((idx / (DEFAULT_OCR_FILES.length + 1)) * 100);
+    const pct = Math.round((idx / (files.length + 1)) * 100);
     env.onProgress({ task: "ocr", step: "download", percent: pct, detail: `Fetching ${file.name}...`, ok: true });
     const bytes = await env.fetchBytes(file.url);
-    const dest = join(ocrDir, file.name);
+    const pin = file.pin as PinnedDigest;
+    const check = bytesMatchPin(bytes, pin);
+    if (!check.ok) {
+      throw new PinnedDigestMismatchError(
+        `The OCR download ${file.name}`,
+        pin,
+        check.actual,
+        false,
+      );
+    }
+    env.onProgress({
+      task: "ocr",
+      step: "verify",
+      percent: pct,
+      detail: `${file.name} matches its pinned ${describePin(pin)}.`,
+      ok: true,
+    });
+    checked.push({ name: file.name, bytes });
+  }
+  await mkdir(ocrDir, { recursive: true, mode: 0o700 });
+  for (const { name, bytes } of checked) {
+    const dest = join(ocrDir, name);
     const tmp = `${dest}.tmp`;
     await writeFile(tmp, bytes, { mode: 0o600 });
     await rename(tmp, dest);
