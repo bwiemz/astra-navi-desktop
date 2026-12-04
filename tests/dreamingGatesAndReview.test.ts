@@ -8,6 +8,7 @@ import { deduplicateMemories, runNightlyHygiene } from "../src/core/hygiene.ts";
 import type { Memory } from "../src/core/memory.ts";
 import type { DreamingReport, DreamingWindowState } from "../src/core/memoryDreamer.ts";
 import { negationCount, oppositePolarity } from "../src/core/polarity.ts";
+import { keyedDigest } from "../src/core/sealedColumns.ts";
 import { packVector } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -137,11 +138,13 @@ function nearVector(tilt: number): Float32Array {
 function storeVector(daemon: AstraDaemon, id: string, vector: Float32Array): void {
   const store = daemon.getStore();
   if (!store) throw new Error("expected the daemon's store");
+  // Sealed and keyed as Recall writes them: her.db refuses plain vectors once it is encrypted.
+  const enc = store.getEncryptedStore();
   store.run(
     "INSERT OR REPLACE INTO memory_vectors (id, kind, hash, vector) VALUES (?, 'passage', ?, ?)",
     id,
-    `test-${id}`,
-    packVector(vector),
+    enc ? keyedDigest(enc, "memory-vector", `test-${id}`) : `test-${id}`,
+    packVector(vector, enc),
   );
 }
 
