@@ -2731,9 +2731,10 @@ export class AstraDaemon {
     });
 
     const initialVaultRag = this.syncVaultRagFromConfig();
+    // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
+    // none there is no pin, and nothing to sync with it.
     const shouldAutoInitSync =
       this.config.value.listeners.sync.enabled ||
-      this.config.value.wave2.lanPeers.length > 0 ||
       existsSync(join(this.dataPath, "sync-identity.enc")) ||
       existsSync(join(this.dataPath, "sync-identity.json"));
     if (shouldAutoInitSync) {

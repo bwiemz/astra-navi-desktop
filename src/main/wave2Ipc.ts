@@ -228,7 +228,11 @@ function createSyncEngine(deps: Wave2IpcDeps): PeerStateSyncEngine {
   });
 }
 
-/** Builds a serializable snapshot of Wave 2 Vault RAG roots, LAN Sync peers, and opt-in plugins. */
+/**
+ * Builds a serializable snapshot of Wave 2 Vault RAG roots, LAN Sync peers, and opt-in plugins.
+ * It only reads: without a sync engine already running (`syncEngine`), `localNode` is null and
+ * no sync identity is made. Only pairing or a sync action makes one.
+ */
 export async function buildWave2Snapshot(
   deps: Pick<
     Wave2IpcDeps,
@@ -245,13 +249,13 @@ export async function buildWave2Snapshot(
     | "probeBwrap"
     | "trustedPublicKeysPem"
   >,
-  syncEngine?: PeerStateSyncEngine,
+  syncEngine: PeerStateSyncEngine | null = null,
   now = new Date(),
 ): Promise<Wave2Snapshot> {
   const cfg = deps.config.value;
   const wave2 = cfg.wave2;
   const pluginsDir = deps.pluginsDir ?? join(process.cwd(), "plugins");
-  const engine = syncEngine ?? createSyncEngine(deps);
+  const engine = syncEngine;
 
   const vaultRoots: VaultRootStatus[] = [];
   for (const rootPath of wave2.vaultRoots) {
@@ -368,18 +372,20 @@ export async function buildWave2Snapshot(
   return {
     generatedAt: now.toISOString(),
     vaultRoots,
-    localNode: {
-      nodeId: engine.nodeId,
-      publicKeyFingerprint: fingerprintPem(engine.publicKeyPem),
-      publicKeyPem: engine.publicKeyPem,
-      recordCount: engine.allRecords(true).length,
-      protections: [
-        "AES-256-GCM AEAD + Ed25519 sender signatures",
-        "Replay-nonce cache (4,096 bounded, +/-5 min skew)",
-        "Private RFC1918 / loopback / Tailscale host gate",
-        "Automated secret & raw-capture redaction",
-      ],
-    },
+    localNode: engine
+      ? {
+          nodeId: engine.nodeId,
+          publicKeyFingerprint: fingerprintPem(engine.publicKeyPem),
+          publicKeyPem: engine.publicKeyPem,
+          recordCount: engine.allRecords(true).length,
+          protections: [
+            "AES-256-GCM AEAD + Ed25519 sender signatures",
+            "Replay-nonce cache (4,096 bounded, +/-5 min skew)",
+            "Private RFC1918 / loopback / Tailscale host gate",
+            "Automated secret & raw-capture redaction",
+          ],
+        }
+      : null,
     lanPeers,
     plugins,
   };
@@ -422,6 +428,12 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
     return resolveMaybeGetter(deps.syncBridge);
   };
 
+  // What already runs, never made here: showing the panel, listing or removing a peer must not
+  // give a user who never paired a device a sync identity (`sync-identity.enc`).
+  const peekSyncEngine = (): PeerStateSyncEngine | null =>
+    resolveMaybeGetter(deps.syncEngine) ?? fallbackSyncEngine;
+  const peekSyncBridge = (): MemorySyncBridge | null => resolveMaybeGetter(deps.syncBridge) ?? null;
+
   function fromAuthorized(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
     return deps.isAuthorizedSender ? deps.isAuthorizedSender(event) : false;
   }
@@ -434,7 +446,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
       if (!fromAuthorized(event)) {
         throw new Error("Unauthorized IPC sender for Wave 2 Control.");
       }
-      return buildWave2Snapshot({ ...deps, pluginsDir }, getSyncEngine());
+      return buildWave2Snapshot({ ...deps, pluginsDir }, peekSyncEngine());
     });
 
     ipcMain.handle(
@@ -547,7 +559,9 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         if (remaining.length >= 24) {
           return { ok: false, message: "Maximum of 24 paired LAN nodes reached." };
         }
-        getSyncEngine().trustPeer(id, pem);
+        // Listing alone pairs nothing: the daemon's engine syncs only with a device paired with
+        // a one-time code. A running group-key engine (no daemon) learns the key here.
+        peekSyncEngine()?.trustPeer(id, pem);
         await deps.config.update({
           wave2: {
             ...deps.config.value.wave2,
@@ -573,10 +587,11 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
           return { ok: false, message: `Peer "${target}" not found.` };
         }
         // The bridge also drops the sealed pin, so re-adding the entry cannot revive sync
-        // without a new one-time-code pairing.
-        const bridge = getSyncBridge();
+        // without a new one-time-code pairing. With no sync running there is no pin to drop
+        // (the daemon starts sync at boot whenever an identity exists).
+        const bridge = peekSyncBridge();
         if (bridge) bridge.revokeDevice(target);
-        else getSyncEngine().revokePeer(target);
+        else peekSyncEngine()?.revokePeer(target);
         await deps.config.update({
           wave2: { ...deps.config.value.wave2, lanPeers: nextPeers },
         });
