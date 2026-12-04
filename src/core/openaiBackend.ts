@@ -549,6 +549,13 @@ function historyToWireMessages(
   return wire;
 }
 
+/**
+ * Every call to a model provider refuses redirects. `fetch` drops `Authorization` when a
+ * redirect leaves the origin, but not `x-api-key` or `x-goog-api-key`, and it sends the
+ * prompt on either way: a provider answering 3xx gets an error, not the request again.
+ */
+export const PROVIDER_FETCH_REDIRECT = "error" as const;
+
 function authHeaders(apiKey: string): Record<string, string> {
   const trimmed = apiKey.trim();
   return trimmed ? { Authorization: `Bearer ${trimmed}` } : {};
@@ -574,6 +581,7 @@ export async function probeOpenAiModels(
   try {
     const res = await fetchFn(`${checked.apiBaseUrl}/models`, {
       method: "GET",
+      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         accept: "application/json",
         ...authHeaders(config.apiKey),
@@ -639,6 +647,7 @@ export async function openAiSideQuestion(
   try {
     const res = await fetchImpl(`${checked.apiBaseUrl}/chat/completions`, {
       method: "POST",
+      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         ...authHeaders(config.apiKey),
@@ -815,6 +824,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/models`, {
         method: "GET",
+        redirect: PROVIDER_FETCH_REDIRECT,
         headers: { accept: "application/json", ...authHeaders(this.config.apiKey) },
         signal: combined,
       });
@@ -985,6 +995,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const sendDecide = (withThinkingToggle: boolean): Promise<Response> =>
       this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
         method: "POST",
+        redirect: PROVIDER_FETCH_REDIRECT,
         headers: {
           "content-type": "application/json",
           accept: "application/json",
@@ -1223,6 +1234,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
     const res = await this.fetchImpl(`${this.locality.apiBaseUrl}/chat/completions`, {
       method: "POST",
+      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         accept: "text/event-stream",

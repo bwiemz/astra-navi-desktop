@@ -3,6 +3,7 @@ import {
   buildOpenAiToolNameMap,
   classifyInferenceEndpoint,
   parseClaimDecisionScore,
+  PROVIDER_FETCH_REDIRECT,
   scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
@@ -422,6 +423,8 @@ export class AnthropicAdapter implements ProviderAdapter {
 
     const res = await this.fetchImpl(messagesEndpoint(this.baseUrl), {
       method: "POST",
+      // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
+      redirect: PROVIDER_FETCH_REDIRECT,
       headers: {
         "content-type": "application/json",
         "x-api-key": this.apiKey,
