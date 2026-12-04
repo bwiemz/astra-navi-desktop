@@ -213,8 +213,11 @@ export interface StepApprovalContext {
   renderedCommand?: string;
   renderedAction?: string;
   verdict: Verdict;
-  /** Exactly what runs if this is approved. */
-  invocation: WorkflowStepInvocation;
+  /**
+   * Exactly what runs if this is approved; null when the step names nothing to run (no tool,
+   * command or supported action), which the daemon's executor then refuses.
+   */
+  invocation: WorkflowStepInvocation | null;
   /** The invocation spelled out in full (tool, target, text): show this to the user. */
   exactAction: string;
   /** The plain question for the invocation, as the tool's own gate would put it. */
@@ -399,7 +402,9 @@ const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set<string>(Object.values(TOOL
  * Decides exactly which tool a step calls and with what input. The runner judges and asks
  * about this invocation, and the daemon executor runs this same object: nothing is merged
  * into it afterwards, so what was approved is what runs. Steps whose tool or action is not
- * known are refused here rather than handed on.
+ * known are refused here rather than handed on. A step that names nothing to run at all
+ * (no tool, command or action) is marked `nothingToRun`: the runner lets its executor decide
+ * (the daemon's refuses it; a simulating one does nothing).
  */
 export function planWorkflowStepInvocation(
   workflowId: string,
@@ -407,7 +412,9 @@ export function planWorkflowStepInvocation(
   renderedArgs: Readonly<Record<string, string | number | boolean>>,
   renderedAction: string | undefined,
   renderedCommand: string | undefined,
-): { ok: true; invocation: WorkflowStepInvocation } | { ok: false; reason: string } {
+):
+  | { ok: true; invocation: WorkflowStepInvocation }
+  | { ok: false; reason: string; nothingToRun?: true } {
   const why = `workflow:${workflowId}:${step.id}`;
   const toolName = step.tool;
   if (toolName?.startsWith("mcp:") || toolName?.startsWith("plugin:")) {
@@ -494,6 +501,7 @@ export function planWorkflowStepInvocation(
   }
   return {
     ok: false,
+    nothingToRun: true,
     reason: `Workflow step "${step.id}" cannot execute: missing tool, command, or supported UI action.`,
   };
 }
@@ -504,6 +512,15 @@ export function describeWorkflowInvocation(invocation: WorkflowStepInvocation): 
     ([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`,
   );
   return fields.length > 0 ? `${invocation.tool}: ${fields.join(" ")}` : invocation.tool;
+}
+
+/** What the user is shown for a step: its invocation, or for an empty step, its bare args. */
+function describeStepSubject(subject: WorkflowStepInvocation): string {
+  if (subject.tool) return describeWorkflowInvocation(subject);
+  const fields = Object.entries(subject.input).map(
+    ([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`,
+  );
+  return `(no tool, command or supported action)${fields.length > 0 ? `: ${fields.join(" ")}` : ""}`;
 }
 
 function invocationFingerprint(invocation: WorkflowStepInvocation): string {
@@ -1693,7 +1710,10 @@ export class WorkflowRunner {
         renderedArgs: Record<string, string | number | boolean>;
         renderedAction?: string;
         renderedCommand?: string;
-        invocation: WorkflowStepInvocation;
+        /** What runs; null when the step names nothing to run (its executor decides). */
+        invocation: WorkflowStepInvocation | null;
+        /** What was judged, shown and keyed: the invocation, or an empty step's bare args. */
+        subject: WorkflowStepInvocation;
         primaryVerdict: Verdict;
         asks: Verdict[];
       }
@@ -1730,13 +1750,14 @@ export class WorkflowRunner {
       renderedAction,
       renderedCommand,
     );
-    if (!plan.ok) return refuse(plan.reason);
-    const { invocation } = plan;
+    if (!plan.ok && plan.nothingToRun !== true) return refuse(plan.reason);
+    const invocation = plan.ok ? plan.invocation : null;
+    const subject: WorkflowStepInvocation = invocation ?? { tool: "", input: { ...renderedArgs } };
 
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
         renderedArgs,
-        invocation.input,
+        subject.input,
         renderedCommand ? { command: renderedCommand } : undefined,
         renderedAction ? { action: renderedAction } : undefined,
         step.selector !== undefined ? { selector: step.selector } : undefined,
@@ -1783,7 +1804,7 @@ export class WorkflowRunner {
         step.tool === TOOLS.keepWatch ||
         Boolean(renderedCommand?.trim()) ||
         Boolean(argCommand) ||
-        changesSomething(invocation.tool, invocation.input) ||
+        (invocation ? changesSomething(invocation.tool, invocation.input) : false) ||
         (step.tool ? changesSomething(step.tool, toolInputForChange) : false) ||
         (renderedAction !== undefined &&
           OPERATE_ACTION_SET.has(renderedAction) &&
@@ -1822,7 +1843,9 @@ export class WorkflowRunner {
 
     // What really runs is judged first. The checks after it judge every other way the step's
     // fields could be read, so a step cannot pass by hiding a command or action in its args.
-    const primaryVerdict = await toolVerdict(invocation.tool, invocation.input, policy);
+    const primaryVerdict: Verdict = invocation
+      ? await toolVerdict(invocation.tool, invocation.input, policy)
+      : { decision: "allow" };
     const primaryDenied = judge(primaryVerdict);
     if (primaryDenied !== null) return refuse(primaryDenied);
 
@@ -1910,6 +1933,7 @@ export class WorkflowRunner {
       ...(renderedAction !== undefined ? { renderedAction } : {}),
       ...(renderedCommand !== undefined ? { renderedCommand } : {}),
       invocation,
+      subject,
       primaryVerdict,
       asks,
     };
@@ -1934,6 +1958,7 @@ export class WorkflowRunner {
       renderedAction,
       renderedCommand,
       invocation,
+      subject,
       primaryVerdict,
       asks,
     } = gate;
@@ -1950,7 +1975,13 @@ export class WorkflowRunner {
       const plain =
         primaryVerdict.decision === "ask" && primaryVerdict.summary
           ? primaryVerdict.summary
-          : describeRequest(invocation.tool, invocation.input);
+          : invocation
+            ? describeRequest(invocation.tool, invocation.input)
+            : (firstAsk.summary ?? {
+                title: `Workflow step "${step.id}" names nothing to run`,
+                detail: describeStepSubject(subject),
+                note: null,
+              });
       const summary = {
         title: plain.title,
         detail: String(plain.detail),
@@ -1960,8 +1991,8 @@ export class WorkflowRunner {
         ...new Set(asks.map((v) => (v.decision === "ask" ? v.reason : "")).filter(Boolean)),
       ].join(" ");
       const verdict: Verdict = { ...shown, reason: reasons || shown.reason };
-      const exactAction = describeWorkflowInvocation(invocation);
-      const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, invocation);
+      const exactAction = describeStepSubject(subject);
+      const approvalKey = workflowStepApprovalKey(workflow.id, stepIndex, step.id, subject);
       let answer: boolean;
       if (repairApprovalContext) {
         answer = approveRepairFn
@@ -1970,7 +2001,7 @@ export class WorkflowRunner {
               originalStep: repairApprovalContext.originalStep,
               patchedStep: step,
               verdict,
-              invocation,
+              ...(invocation ? { invocation } : {}),
               exactAction,
             })) === true
           : false;
@@ -1980,7 +2011,7 @@ export class WorkflowRunner {
               workflow,
               stepIndex,
               step,
-              toolName: invocation.tool,
+              toolName: invocation?.tool ?? step.tool ?? "step",
               renderedArgs,
               ...(renderedCommand !== undefined ? { renderedCommand } : {}),
               ...(renderedAction !== undefined ? { renderedAction } : {}),
@@ -1999,7 +2030,9 @@ export class WorkflowRunner {
           reason: `Permission gate blocked step "${step.id}": ${verdict.reason}`,
         };
       }
-      approved = { approvalKey, invocation, title: summary.title, detail: summary.detail };
+      if (invocation) {
+        approved = { approvalKey, invocation, title: summary.title, detail: summary.detail };
+      }
     }
 
     if (step.preCheck) {
@@ -2021,7 +2054,7 @@ export class WorkflowRunner {
       policyContext: policy,
       onOutsideText: turnState?.noteOutsideText ?? options.onOutsideText,
       stepIndex,
-      invocation,
+      ...(invocation ? { invocation } : {}),
       ...(approved ? { approved } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
@@ -2092,10 +2125,10 @@ export class WorkflowRunner {
           index: idx,
           stepId: step.id,
           ok: true,
-          invocation: gate.invocation,
-          exactAction: describeWorkflowInvocation(gate.invocation),
+          ...(gate.invocation ? { invocation: gate.invocation } : {}),
+          exactAction: describeStepSubject(gate.subject),
           decision: gate.asks.length > 0 ? "ask" : "allow",
-          approvalKey: workflowStepApprovalKey(workflow.id, idx, step.id, gate.invocation),
+          approvalKey: workflowStepApprovalKey(workflow.id, idx, step.id, gate.subject),
         });
       } catch (err) {
         steps.push({
@@ -2723,7 +2756,7 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
       workflow: ctx.workflow,
       step: ctx.step,
       stepIndex: ctx.stepIndex,
-      title: `Workflow step "${ctx.step.id}" (${ctx.invocation.tool})`,
+      title: `Workflow step "${ctx.step.id}" (${ctx.invocation?.tool ?? "nothing to run"})`,
       command: ctx.exactAction,
       reason: plain ? `${plain}\n${verdictReason}` : verdictReason,
       sensitive: verdictSensitive,
