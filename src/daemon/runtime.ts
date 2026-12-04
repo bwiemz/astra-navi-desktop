@@ -170,6 +170,7 @@ import {
   type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
+import { ramBackedDir } from "../core/ramDir.ts";
 import { Reach } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
@@ -2378,6 +2379,12 @@ export class AstraDaemon {
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
     await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
+    // Pictures of the screen are kept in memory while they are read, where the system has a
+    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to
+    // scratch/ for that moment. Each is deleted once read; what a crash left is cleared here.
+    const sightDir =
+      (await ramBackedDir(this.dataPath, "sight")) ?? join(scratchDir(this.dataPath), "sight");
+    await rm(sightDir, { recursive: true, force: true }).catch(() => undefined);
 
     let cachedTotalVramBytes: number | null = null;
     try {
@@ -2410,7 +2417,7 @@ export class AstraDaemon {
       },
     });
 
-    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), scratchDir(this.dataPath), {
+    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), sightDir, {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
