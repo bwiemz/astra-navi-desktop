@@ -40,6 +40,16 @@ const NEGATION_WORDS: ReadonlySet<string> = new Set([
   "havent",
   "hadnt",
   "aint",
+  "mustnt",
+  "neednt",
+  "shant",
+  "oughtnt",
+  "mightnt",
+  // Softer denials: "I rarely drink coffee" is not "I drink coffee".
+  "hardly",
+  "barely",
+  "rarely",
+  "seldom",
   "stopped",
   "quit",
   // "non" also covers English "non smoker" written apart.

@@ -38,6 +38,10 @@ const DISAGREE: readonly (readonly [string, string])[] = [
   ["Mangio carne", "Non mangio mai carne"],
   // Same parity, different count: never merged without the owner.
   ["I like it", "I can't not like it"],
+  ["I can eat nuts", "I mustn't eat nuts"],
+  ["You need to sign it", "You needn't sign it"],
+  ["I drink coffee", "I rarely drink coffee"],
+  ["I sleep well", "I hardly sleep"],
 ];
 
 /** Restatements that must still merge. */

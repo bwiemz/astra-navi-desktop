@@ -1952,9 +1952,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         if (!id) return { ok: false, error: "Memory ID is required." };
         const decision = parseReviewDecision(rec);
         if (typeof decision === "string") return { ok: false, error: decision };
+        const existing = store.get(id);
+        if (!existing || store.getExclusionPolicy()?.isMemoryExcluded(existing)) {
+          return { ok: false, error: `"${id}" is not waiting for review.` };
+        }
         try {
-          const { resolved } = await store.resolveReview(id, decision);
+          const { resolved, setAside } = await store.resolveReview(id, decision);
           if (!resolved) return { ok: false, error: `"${id}" is not waiting for review.` };
+          if (setAside.length > 0) deps.recall?.()?.drop(setAside);
           deps.onMemoryChanged?.();
           return { ok: true, snapshot: memorySnapshotNow(), view: settingsView() };
         } catch (error) {

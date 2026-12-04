@@ -178,6 +178,16 @@ describe("settling a contradiction sticks: dreaming does not ask again", () => {
       const { allergicId, notAllergicId } = await h.contradiction();
       expect((await h.dream()).reviewQueued).toHaveLength(1);
 
+      // The same words again would settle nothing, so they are refused and the question stays.
+      await expect(
+        h.rpc("memory.review.resolve", {
+          id: allergicId,
+          choice: "edit",
+          text: "  I am allergic to penicillin ",
+        }),
+      ).rejects.toThrow(/same as the note/);
+      expect(memory.get(allergicId)?.reviewNeeded?.conflictsWith).toEqual([notAllergicId]);
+
       const settled = (await h.rpc("memory.review.resolve", {
         id: allergicId,
         choice: "both",
@@ -326,6 +336,13 @@ describe("settling a contradiction sticks: dreaming does not ask again", () => {
         ownerConfirmed: true,
       });
       await memory.flagForReview([ids.allergicId, ids.notAllergicId], "opposite_polarity");
+      const unchanged = (await resolve(event, {
+        id: ids.allergicId,
+        choice: "edit",
+        text: "I am allergic to penicillin, says my doctor",
+      })) as { ok: boolean };
+      expect(unchanged.ok).toBe(false);
+      expect(memory.get(ids.allergicId)?.reviewNeeded?.conflictsWith).toEqual([ids.notAllergicId]);
       const keep = (await resolve(event, { id: ids.allergicId, choice: "keep" })) as {
         ok: boolean;
       };
@@ -335,6 +352,28 @@ describe("settling a contradiction sticks: dreaming does not ask again", () => {
         ok: boolean;
       };
       expect(refused.ok).toBe(false);
+
+      // A note the owner has since excluded cannot be used to set its partner aside.
+      const visible = await memory.save({
+        kind: "profile",
+        text: "I drink coffee every morning",
+        source: "explicit",
+      });
+      const hidden = await memory.save({
+        kind: "profile",
+        text: "I never drink coffee",
+        source: "explicit",
+        tags: ["app:SecretVaultApp"],
+      });
+      expect(
+        await memory.flagForReview([visible.memory.id, hidden.memory.id], "opposite_polarity"),
+      ).toHaveLength(2);
+      memory.getExclusionPolicy()?.addRule({ apps: ["SecretVaultApp"] });
+      const excluded = (await resolve(event, { id: hidden.memory.id, choice: "keep" })) as {
+        ok: boolean;
+      };
+      expect(excluded.ok).toBe(false);
+      expect(memory.get(visible.memory.id)?.validUntil ?? null).toBeNull();
     } finally {
       await h2.stop();
     }

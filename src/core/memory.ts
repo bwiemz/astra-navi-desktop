@@ -2405,6 +2405,12 @@ export class MemoryStore {
     if (!memory?.reviewNeeded) return { resolved: false, setAside: [] };
     const partners = [...memory.reviewNeeded.conflictsWith];
     if (decision.choice === "edit") {
+      // The same words again would settle nothing: the next pass would ask the same question.
+      if (oneLine(decision.text) === memory.text) {
+        throw new Error(
+          'The correction is the same as the note. Change its words, or choose "keep" or "both".',
+        );
+      }
       // Editing releases the note's marks and dismissals (see `update`).
       const updated = await this.update(id, decision.text, { ownerConfirmed: true });
       return { resolved: updated !== null, setAside: [] };
