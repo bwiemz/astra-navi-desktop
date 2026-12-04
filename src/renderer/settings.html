@@ -176,7 +176,7 @@
           <label class="row switch">
             <input id="wiz-always-listening" type="checkbox" />
             <span class="what">Hands-free wake word ("Astra")</span>
-            <span class="why">Processed strictly offline on this computer.</span>
+            <span class="why">Checked on this computer; speech models download on first use.</span>
           </label>
           <div id="wiz-bootstrap-list" class="wiz-services"></div>
           <p id="wiz-bootstrap-note" class="why" role="status"></p>
@@ -1370,8 +1370,8 @@
           <span class="what">Support diagnostics</span>
           <button id="export-support-bundle" type="button">Export Support Bundle (Redacted)</button>
           <span id="support-bundle-status" class="why" role="status" aria-live="polite"
-            >Exports hardware, self-check, bootstrap status, and redacted recent errors. Never
-            includes chat history, memory, SSH hosts, or keys.</span
+            >Exports hardware, self-check, bootstrap status, and recent error lines with keys, SSH
+            hosts and paths scrubbed; it does not collect chat history or memory notes.</span
           >
         </div>
         <div class="row">

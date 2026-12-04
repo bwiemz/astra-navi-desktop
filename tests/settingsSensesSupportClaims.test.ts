@@ -252,7 +252,7 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     expect(why("readNotices")).toContain("kept in memory only and never saved");
     expect(why("alwaysListening")).toContain("checked for her name on this computer and dropped");
     expect(page.byId("wiz-always-listening").closest("label")?.shownText).toContain(
-      "Processed strictly offline on this computer.",
+      "Checked on this computer; speech models download on first use.",
     );
 
     // Turning one on goes through the preload and the real save handler into config.json.
@@ -301,7 +301,7 @@ describe("CLM-47: senses switches and the support bundle button on the real Sett
     const status = page.byId("support-bundle-status");
     expect(button.shownText).toBe("Export Support Bundle (Redacted)");
     expect(status.shownText).toBe(
-      "Exports hardware, self-check, bootstrap status, and redacted recent errors. Never includes chat history, memory, SSH hosts, or keys.",
+      "Exports hardware, self-check, bootstrap status, and recent error lines with keys, SSH hosts and paths scrubbed; it does not collect chat history or memory notes.",
     );
 
     button.click();
