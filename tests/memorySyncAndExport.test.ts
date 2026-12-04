@@ -1072,7 +1072,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           daemonB.getMemoryStore()?.all().some((m) => m.text.includes("Replayed after coming back online")),
         ).toBe(true);
 
-        // HybridPipeline RPC dynamically picks up newly enabled cloudAdapter + VaultRagIndex
+        // HybridPipeline RPC dynamically picks up a newly bound cloud model + VaultRagIndex
         const vaultDir = join(dirA, "vault-notes");
         await mkdir(vaultDir, { recursive: true });
         await writeFile(
@@ -1091,13 +1091,18 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
               model: "gpt-4.1",
             },
           },
+          // An enabled provider is not used until a task is bound to it.
+          routing: {
+            ...cfgA.value.routing,
+            bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+          },
         });
         daemonA.syncRoutingAndOfflineFromConfig();
         await daemonA.getHybridPipeline();
         const hybridHandler = daemonA.getRegisteredRpcHandler("hybrid.run");
         expect(hybridHandler).toBeTypeOf("function");
         const hybridRes = (await hybridHandler?.(
-          { query: "backup target", useVault: true },
+          { query: "backup target", useVault: true, cloudConsent: true },
           { emitEvent: () => undefined },
         )) as { usedCloud: boolean; answer: string };
         expect(hybridRes.usedCloud).toBe(true);

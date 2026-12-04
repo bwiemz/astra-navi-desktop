@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ConfigStore } from "../../../src/core/config.ts";
 import { DataRoutingPolicy } from "../../../src/core/dataRoutingPolicy.ts";
 import { ExclusionPolicy } from "../../../src/core/exclusionPolicy.ts";
 import { HybridPipeline } from "../../../src/core/hybridPipeline.ts";
@@ -470,6 +471,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     // Daemon must wire autoDetect connectivity probing (updating `lastCheckedAt` as a non-empty timestamp string)
     // Use running daemon RPCs + 1 CLI status call against the live daemon to stay well under timeout.
+    // Auto-detection is off unless the user turns it on.
+    const optIn = new ConfigStore(join(env.dataDir, "config.json"));
+    await optIn.load();
+    await optIn.update({ offline: { ...optIn.value.offline, autoDetect: true } });
     const daemon = await startIsolatedDaemon(env, { mode: "subprocess" });
     env.onDispose(() => daemon.stop());
     const daemonOffline = await daemon.rpc<{ lastCheckedAt?: string | null }>("offline.getState");

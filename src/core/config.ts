@@ -494,7 +494,16 @@ export const ConfigSchema = z.object({
   offline: z
     .object({
       forced: z.boolean().default(false),
-      autoDetect: z.boolean().default(true),
+      /**
+       * Off unless the user turns it on: it reads the network interfaces and sends a HEAD
+       * request to a configured provider every minute to learn whether it is online.
+       */
+      autoDetect: z.boolean().default(false),
+      /**
+       * Set once a config has had auto-detection turned off by the change of default: in a
+       * config written before it, `autoDetect: true` was the old default, not a choice.
+       */
+      autoDetectDefaultOff: z.boolean().optional(),
     })
     .prefault({}),
   /** Optional local & LAN listener servers: ALL Off by default until explicitly enabled in Settings. */
@@ -626,9 +635,15 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** The settings of a new install: those of this version, with nothing to migrate. */
+function newConfig(): Config {
+  const defaults = ConfigSchema.parse({});
+  return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
+}
+
 export class ConfigStore {
   private readonly file: string;
-  private current: Config = ConfigSchema.parse({});
+  private current: Config = newConfig();
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
@@ -711,6 +726,14 @@ export class ConfigStore {
         }
         // Tokens an earlier version wrote in plain text: seal them and blank config.json.
         if (plaintextSecrets) await this.update({});
+        // ONE-TIME: offline auto-detection probes the network every minute and was on by
+        // default, so an older config's `true` was not chosen. It is turned off once; a
+        // later choice to turn it on is kept.
+        if (this.current.offline.autoDetectDefaultOff !== true) {
+          await this.update({
+            offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+          });
+        }
       } else {
         console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
         this.current = {

@@ -1,9 +1,13 @@
 /**
  * Canonical privacy defaults shared across `DataRoutingPolicy`, `ExclusionPolicy`,
  * `ScreenWatch`, `NoticeWatch`, `SpatialContextBinder`, `operateRules`, `multimodal`,
- * and `ruleAudit`.
+ * and `ruleAudit`. The lists of private apps, private-window titles and banking sites
+ * live here only; `tests/privacyListsAgree.test.ts` fails when a consumer decides
+ * differently from `isPrivateAppName`, `isPrivateWindowTitle`, `isBankingWindowTitle`
+ * or `isBankingUrl`.
  */
 
+/** Matched as substrings, in a program's name and in any text. */
 export const CANONICAL_PASSWORD_MANAGER_APPS: readonly string[] = [
   "keepass",
   "keepassxc",
@@ -22,6 +26,14 @@ export const CANONICAL_PASSWORD_MANAGER_APPS: readonly string[] = [
   "gnome-keyring",
   "authenticator",
   "keyring",
+  "keychain access",
+  "keychainaccess",
+  "com.apple.keychainaccess",
+  "apple passwords",
+  "com.apple.passwords",
+  "keeper password manager",
+  "keeperpasswordmanager",
+  "keeper security",
 ];
 
 export const CANONICAL_SECRET_PROMPT_APPS: readonly string[] = [
@@ -31,10 +43,59 @@ export const CANONICAL_SECRET_PROMPT_APPS: readonly string[] = [
   "gnome-screensaver",
 ];
 
+/** Browsers whose every window is private. */
+export const CANONICAL_PRIVATE_BROWSER_APPS: readonly string[] = [
+  "torbrowser",
+  "tor-browser",
+  "tor browser",
+];
+
+/** Cryptocurrency wallets. */
+export const CANONICAL_WALLET_APPS: readonly string[] = ["electrum", "ledger live", "ledger-live"];
+
 export const CANONICAL_PRIVATE_APPS: readonly string[] = [
   ...CANONICAL_PASSWORD_MANAGER_APPS,
   ...CANONICAL_SECRET_PROMPT_APPS,
+  ...CANONICAL_PRIVATE_BROWSER_APPS,
+  ...CANONICAL_WALLET_APPS,
 ];
+
+/**
+ * Words that make a program private when they are a whole word of its own name
+ * ("Passwords", "com.apple.Passwords", "Keeper", "MyBank", "Ledger") but mean other
+ * things inside ordinary text ("river bank", "zookeeper"), so they are not looked for
+ * there.
+ */
+export const CANONICAL_PRIVATE_APP_NAME_WORDS: readonly string[] = [
+  "passwords",
+  "keeper",
+  "bank",
+  "banking",
+  "ledger",
+];
+
+/** The words of a program's name: split at punctuation, spaces and camelCase humps. */
+function appNameWords(app: string): string[] {
+  return app
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 0);
+}
+
+/** True when a program, by its name, is one whose windows hold secrets or money. */
+export function isPrivateAppName(app: string): boolean {
+  const clean = app.trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (CANONICAL_PRIVATE_APPS.some((name) => lower.includes(name))) return true;
+  const words = appNameWords(clean);
+  return CANONICAL_PRIVATE_APP_NAME_WORDS.some((word) => words.includes(word));
+}
+
+function escapeRegExpSource(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export const CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS: readonly string[] = [
   "private browsing",
@@ -48,11 +109,55 @@ export const CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS: readonly string[] = [
   "无痕",
 ];
 
-export const CANONICAL_PRIVATE_WINDOW_TITLE_RE =
-  /private browsing|private window|incognito|inprivate|プライベート|シークレット|隐私|無痕|无痕/i;
+export const CANONICAL_PRIVATE_WINDOW_TITLE_RE = new RegExp(
+  CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS.map(escapeRegExpSource).join("|"),
+  "i",
+);
 
-export const CANONICAL_SENSITIVE_WINDOW_TITLE_RE =
-  /private browsing|private window|incognito|inprivate|プライベート|シークレット|隐私|無痕|无痕|\bpass(?:word|phrase|wort|code)s?\b|パスワード|密码|密碼|\bsign[ -]?in\b|\blog[ -]?in\b|\b2fa\b|verification code|recovery (?:key|phrase|code)|seed phrase/i;
+/** Titles of sign-in and secret-entry windows: not kept by the screen watch. */
+const SECRET_ENTRY_WINDOW_TITLE_SOURCE =
+  "\\bpass(?:word|phrase|wort|code)s?\\b|パスワード|密码|密碼|\\bsign[ -]?in\\b|\\blog[ -]?in\\b|\\b2fa\\b|verification code|recovery (?:key|phrase|code)|seed phrase";
+
+export const CANONICAL_SENSITIVE_WINDOW_TITLE_RE = new RegExp(
+  `${CANONICAL_PRIVATE_WINDOW_TITLE_RE.source}|${SECRET_ENTRY_WINDOW_TITLE_SOURCE}`,
+  "i",
+);
+
+/**
+ * Phrases in a window title (or a message quoting one) that show a banking session.
+ * Brand names are only the ones that cannot mean anything else; single words such as
+ * "Chase" or "Discover" are not enough on their own.
+ */
+export const CANONICAL_BANKING_WINDOW_TITLE_PATTERNS: readonly string[] = [
+  "online banking",
+  "internet banking",
+  "mobile banking",
+  "net banking",
+  "netbanking",
+  "e-banking",
+  "ebanking",
+  "bank account",
+  "credit union",
+  "bank of america",
+  "wells fargo",
+  "chase online",
+  "chase bank",
+  "citibank",
+  "capital one",
+  "pnc bank",
+  "td bank",
+  "ally bank",
+  "charles schwab",
+  "american express",
+  "interactive brokers",
+  "hsbc",
+  "barclays",
+];
+
+export const CANONICAL_BANKING_WINDOW_TITLE_RE = new RegExp(
+  `\\b(?:${CANONICAL_BANKING_WINDOW_TITLE_PATTERNS.map(escapeRegExpSource).join("|")})\\b`,
+  "i",
+);
 
 export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
   "bankofamerica.com",
@@ -126,6 +231,14 @@ export function isPrivateWindowTitle(title: string): boolean {
   if (CANONICAL_PRIVATE_WINDOW_TITLE_RE.test(clean)) return true;
   const decoded = safePercentDecodeLocal(clean).trim();
   return Boolean(decoded && decoded !== clean && CANONICAL_PRIVATE_WINDOW_TITLE_RE.test(decoded));
+}
+
+export function isBankingWindowTitle(title: string): boolean {
+  const clean = title.trim();
+  if (!clean) return false;
+  if (CANONICAL_BANKING_WINDOW_TITLE_RE.test(clean)) return true;
+  const decoded = safePercentDecodeLocal(clean).trim();
+  return Boolean(decoded && decoded !== clean && CANONICAL_BANKING_WINDOW_TITLE_RE.test(decoded));
 }
 
 export function isBankingHostname(rawHost: string): boolean {

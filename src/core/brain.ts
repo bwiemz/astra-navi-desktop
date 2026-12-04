@@ -176,6 +176,8 @@ export interface BrainDeps {
   onOffMachineConsentGranted?: (targetKey: string) => void;
   /** Called whenever Brain clears per-session off-machine consent (e.g. clear/newConversation). */
   onOffMachineConsentCleared?: () => void;
+  /** Called when a turn's own model override starts or ends, so the route shown is current. */
+  onRouteChanged?: () => void;
   /** Optional exclusion policy enforced before off-machine requests & tool steps. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforced before off-machine requests & tool steps. */
@@ -233,10 +235,15 @@ export interface SendOptions {
   taskId?: string;
   /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
   dryRun?: boolean;
-  /** Explicit per-session consent to send prompts to the off-machine route for this session. */
+  /**
+   * Explicit consent to send this message's turn to its off-machine route. It covers this
+   * turn only; consent for the rest of the session is given at the prompt ("allow-session").
+   */
   cloudConsent?: boolean;
   /** Explicit consent to transfer sanitized prior conversation history when switching to off-machine. */
   allowHistoryTransfer?: boolean;
+  /** Use this model for this message's turn only; the task's own binding is back afterwards. */
+  modelOverride?: TurnModelOverride;
 }
 
 interface QueuedMessage {
@@ -259,6 +266,27 @@ interface QueuedMessage {
   dryRun?: boolean;
   cloudConsent?: boolean;
   allowHistoryTransfer?: boolean;
+  /** A one-off model for this message's turn only (`--model`). */
+  modelOverride?: TurnModelOverride;
+}
+
+/** A model to use for one turn instead of the task's binding. */
+export interface TurnModelOverride {
+  provider: ProviderKind;
+  modelId: string;
+}
+
+/** A turn's call to a model off this machine, followed until the cost audit has it. */
+interface OffMachineCall {
+  provider: ProviderKind;
+  modelId: string;
+  locality: ProviderLocality;
+  /** What the turn carries; it grows as the turn reads more. */
+  dataKinds: ReadonlySet<string>;
+  /** A step's prompt was handed to it. */
+  sent: boolean;
+  /** Its entry is written (or will be, as a `model_call`). */
+  settled: boolean;
 }
 
 /**
@@ -714,6 +742,7 @@ export class Brain {
       ...(options.allowHistoryTransfer !== undefined
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
+      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
     });
     return true;
   }
@@ -1159,7 +1188,16 @@ export class Brain {
       ...(message.correction ? { correction: true } : {}),
     });
 
+    let endModelOverride: (() => void) | null = null;
+    // The model off this machine the turn sends to (or was to), so that the cost audit also
+    // keeps the calls that sent nothing or were cut short.
+    const offMachine: { call: OffMachineCall | null } = { call: null };
     try {
+      // A one-off model is bound for this message's turn alone and taken off again in
+      // `finally`, before the next message in line starts: that one uses the task's own model.
+      if (message.modelOverride) {
+        endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
+      }
       if (!this.historyLoaded) {
         this.historyLoaded = true;
         // What old tool calls returned is not needed word for word after a restart.
@@ -1172,11 +1210,13 @@ export class Brain {
       let effectiveMessageText = message.text;
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
+        // Runs before this turn's off-machine consent is asked for, so it must never leave
+        // the machine: what it reads (a notification, a job's output) is local-only.
         const q = await this.quarantinedReader.summarizeUntrusted({
           source: "notice",
           sourceRef: "brain.announce",
           content: message.text,
-          classification: "private",
+          classification: "local-only",
           taskId: turnTaskId,
           signal,
         });
@@ -1200,6 +1240,9 @@ export class Brain {
       );
       const turnDataKinds = new Set<string>(["prompt"]);
       if (this.sessionReadLocalOnly) turnDataKinds.add("local-only");
+      // An announcement carrying outside text (a notification, a job's output, a calendar
+      // entry someone else wrote) is told by the local model: that text is local-only.
+      if (message.outsideText) turnDataKinds.add("local-only");
       if (message.allowHistoryTransfer === true) turnDataKinds.add("history");
       const privacyBuckets = {
         paths: turnPaths,
@@ -1373,10 +1416,9 @@ export class Brain {
       }): Promise<void> => {
         if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
         const consentKey = offMachineConsentKey(loc);
-        if (message.cloudConsent === true) {
-          this.grantOffMachineConsent(consentKey);
-          turnConsentedTargets.add(consentKey);
-        }
+        // Consent sent with the message covers this turn; only "allow-session" at the
+        // prompt (or the consent RPC) covers the turns after it.
+        if (message.cloudConsent === true) turnConsentedTargets.add(consentKey);
         if (
           !this.offMachineConsentedTargets.has(consentKey) &&
           !turnConsentedTargets.has(consentKey)
@@ -1406,6 +1448,28 @@ export class Brain {
         }
       };
 
+      if (!turnDryRun) {
+        const heldBack = deps.engine.heldBackOffMachineRoute?.(turnTaskId) ?? null;
+        if (heldBack) {
+          // Bound off this machine, but the router kept this turn here: nothing is sent.
+          const { reason } = heldBack;
+          this.recordOffMachineCall(turnTaskId, heldBack, "model_call_blocked", reason, []);
+        } else if (activeLocality?.leavesMachine) {
+          const provider = toProviderKind(activeLocality.provider) ?? "openai";
+          const routeBinding = deps.engine.routeSummary?.()?.binding ?? null;
+          offMachine.call = {
+            provider,
+            modelId:
+              routeBinding?.provider === provider
+                ? routeBinding.modelId
+                : deps.config.value.inference.model.trim() || "unknown",
+            locality: activeLocality.scope,
+            dataKinds: turnDataKinds,
+            sent: false,
+            settled: false,
+          };
+        }
+      }
       if (activeLocality?.leavesMachine && !turnDryRun) {
         await assertOffMachineStepAllowed({
           provider: toProviderKind(activeLocality.provider),
@@ -1607,6 +1671,22 @@ export class Brain {
                 label: `${targetProvider ?? "openai-compatible"} (${ctx.host ?? targetLocality})`,
               })
             : ctx.systemPrompt;
+        if (targetLeavesMachine && !turnDryRun) {
+          const provider = targetProvider ?? "openai";
+          const current = offMachine.call;
+          if (!current || current.provider !== provider || current.locality !== targetLocality) {
+            // A step escalated to a model off this machine that the turn did not start on.
+            const escalation = deps.engine.getModelRouter?.()?.getEscalationTarget();
+            offMachine.call = {
+              provider,
+              modelId: escalation?.provider === provider ? escalation.modelId : "unknown",
+              locality: targetLocality,
+              dataKinds: turnDataKinds,
+              sent: false,
+              settled: false,
+            };
+          }
+        }
         await assertOffMachineStepAllowed(
           { provider: targetProvider, locality: targetLocality },
           [effectiveSystem, ctx.messages],
@@ -1629,6 +1709,8 @@ export class Brain {
         if (!targetLeavesMachine) {
           return {};
         }
+        // Allowed and consented: this step's prompt now goes.
+        if (offMachine.call && !turnDryRun) offMachine.call.sent = true;
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         return {
@@ -1895,7 +1977,19 @@ export class Brain {
           explicitCostUsd: turnCostUsd,
           dryRun: turnDryRun,
         });
+        const call = offMachine.call;
+        if (call?.sent && (call.provider !== traceProvider || call.locality !== traceLocality)) {
+          // The turn was escalated to a model off this machine: that call is kept as well.
+          this.recordOffMachineCall(
+            turnTaskId,
+            call,
+            "model_call",
+            "turn:escalated",
+            this.offMachineDataKinds(call),
+          );
+        }
       }
+      if (!signal.aborted && offMachine.call) offMachine.call.settled = true;
       if (!signal.aborted && deps.onTrace) {
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
@@ -1951,6 +2045,13 @@ export class Brain {
         }
       }
     } catch (error) {
+      const call = offMachine.call;
+      if (call && !call.sent && !call.settled) {
+        // Stopped before anything was sent: no consent, policy kept the data here, or a failure.
+        call.settled = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.recordOffMachineCall(turnTaskId, call, "model_call_blocked", reason, []);
+      }
       if (!signal.aborted) {
         console.error("[brain]", error);
         deps.emit({
@@ -1959,6 +2060,18 @@ export class Brain {
         });
       }
     } finally {
+      const call = offMachine.call;
+      if (call?.sent && !call.settled) {
+        // Its prompt went out, but the turn was stopped or failed before the call finished.
+        call.settled = true;
+        this.recordOffMachineCall(
+          turnTaskId,
+          call,
+          "model_call_aborted",
+          signal.aborted ? "stopped" : "failed",
+          this.offMachineDataKinds(call),
+        );
+      }
       // An event cut off before she said a word (the user spoke, or pressed stop) has not
       // been told. It goes back in line once, so a reminder is not silently lost.
       const untold = signal.aborted && message.event && !message.correction && !this.replyHasText;
@@ -1990,8 +2103,68 @@ export class Brain {
           console.warn("[brain] could not put the notifications out of mind:", error);
         }
       }
+      if (endModelOverride) {
+        try {
+          endModelOverride();
+        } catch (error) {
+          console.warn("[brain] could not put the task's own model back:", error);
+        }
+      }
       this.turnDryRun = false;
       this.finishReply(turnDryRun);
+    }
+  }
+
+  /** Binds `override` to `taskId` and returns what puts the previous binding back. */
+  private beginTurnModelOverride(taskId: string, override: TurnModelOverride): () => void {
+    const { engine } = this.deps;
+    const previous = engine.getDirectTaskBinding(taskId);
+    engine.bindTaskModel({ taskId, provider: override.provider, modelId: override.modelId });
+    this.deps.onRouteChanged?.();
+    return () => {
+      engine.restoreDirectTaskBinding(taskId, previous);
+      this.deps.onRouteChanged?.();
+    };
+  }
+
+  /** What a turn carried to a model off this machine: its own data and its tools' results. */
+  private offMachineDataKinds(call: OffMachineCall): string[] {
+    const kinds = new Set<string>(["prompt", ...call.dataKinds]);
+    for (const record of this.turnTools) {
+      for (const kind of disclosedKindsForTool(record.tool)) kinds.add(kind);
+    }
+    return [...kinds];
+  }
+
+  /** Keeps a call to a model off this machine in the cost audit: made, held back or cut short. */
+  private recordOffMachineCall(
+    taskId: string,
+    call: { provider: ProviderKind; modelId: string; locality: ProviderLocality },
+    kind: "model_call" | "model_call_blocked" | "model_call_aborted",
+    reason: string,
+    dataKinds: readonly string[],
+  ): void {
+    if (!this.costAudit) return;
+    const sentNothing = kind === "model_call_blocked";
+    try {
+      this.costAudit.record({
+        taskId,
+        kind,
+        provider: call.provider,
+        modelId: call.modelId,
+        locality: call.locality,
+        seenSummary:
+          kind === "model_call_blocked"
+            ? `turn: blocked, nothing sent (${reason})`
+            : kind === "model_call_aborted"
+              ? `turn: sent, then ${reason}`
+              : reason,
+        disclosedDataKinds: sentNothing ? [] : [...dataKinds],
+        disclosedTargets: sentNothing ? [] : [`${call.provider}:${call.modelId}`],
+        estimatedTokens: true,
+      });
+    } catch (error) {
+      console.warn("[brain] could not record the off-machine call in the cost audit:", error);
     }
   }
 

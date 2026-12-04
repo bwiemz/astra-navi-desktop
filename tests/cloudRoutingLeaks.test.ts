@@ -1,0 +1,792 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
+import { afterEach, describe, expect, it } from "vitest";
+import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
+import { ModelRouter } from "../src/core/modelRouter.ts";
+import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../src/core/permissions.ts";
+import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
+import { OpenAiAdapter } from "../src/core/providers/openai.ts";
+import type { ProviderAdapter } from "../src/core/providers/types.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
+import {
+  openAiChatReply,
+  startRecordingCloud,
+  type CloudResponder,
+  type RecordingCloud,
+} from "./helpers/recordingCloud.ts";
+
+/**
+ * Each test here drives a real `AstraDaemon` whose cloud provider is configured with its
+ * real address. The injected fetch delivers every request to a recording server on
+ * 127.0.0.1 (see `helpers/recordingCloud.ts`), so the assertions are about what would
+ * have left the machine. The local model is replaced by a recording stand-in, so no test
+ * loads llama.cpp or touches a graphics card.
+ */
+
+const OPENAI_KEY = "sk-test-configured-for-api-openai-0123456789";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn().catch(() => undefined);
+  }
+});
+
+class FakeLocalSession implements ChatSessionLike {
+  private history: ChatHistoryItem[];
+  private readonly prompts: string[];
+  constructor(prompts: string[], systemPrompt: string) {
+    this.prompts = prompts;
+    this.history = [{ type: "system", text: systemPrompt }];
+  }
+  getChatHistory(): ChatHistoryItem[] {
+    return [...this.history];
+  }
+  setChatHistory(items: ChatHistoryItem[]): void {
+    this.history = [...items];
+  }
+  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    this.prompts.push(text);
+    const reply = "[[neutral]] Local reply.";
+    options?.onTextChunk?.(reply);
+    this.history.push({ type: "user", text }, { type: "model", response: [reply] });
+    return Promise.resolve(reply);
+  }
+  decide(): Promise<{ claimed: { value: number } }> {
+    return Promise.resolve({ claimed: { value: 0 } });
+  }
+  dispose(): void {
+    // nothing held
+  }
+}
+
+interface CloudDaemon {
+  daemon: AstraDaemon;
+  cloud: RecordingCloud;
+  dir: string;
+  /** Prompts the local stand-in model was given. */
+  localPrompts: string[];
+  /** Untrusted-text summaries the local stand-in model was asked for. */
+  localSideQuestions: string[];
+  rpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
+async function startCloudDaemon(
+  options: {
+    responder?: CloudResponder;
+    bindDefaultToOpenAi?: boolean;
+    openAiEnabled?: boolean;
+    supportsPermissionPrompts?: boolean;
+  } = {},
+): Promise<CloudDaemon> {
+  const cloud = await startRecordingCloud(options.responder);
+  cleanups.push(() => cloud.close());
+  const dir = await mkdtemp(join(tmpdir(), "astra-cloud-leaks-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const daemon = new AstraDaemon({
+    dataDirOverride: dir,
+    startIpcServer: false,
+    skipBackgroundTimers: true,
+    fetchImpl: cloud.fetchImpl,
+    ...(options.supportsPermissionPrompts ? { uiBridge: { supportsPermissionPrompts: true } } : {}),
+  });
+  await daemon.start();
+  cleanups.push(() => daemon.stop());
+
+  const store = daemon.getConfigStore();
+  await store.update({
+    providers: {
+      ...store.value.providers,
+      openai: {
+        enabled: options.openAiEnabled !== false,
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: OPENAI_KEY,
+      },
+    },
+    routing: {
+      ...store.value.routing,
+      bindings:
+        options.bindDefaultToOpenAi === false
+          ? {}
+          : { default: { provider: "openai", modelId: "gpt-4.1" } },
+    },
+  });
+  daemon.syncRoutingAndOfflineFromConfig();
+
+  const localPrompts: string[] = [];
+  const localSideQuestions: string[] = [];
+  const engine = daemon.getEngine() as unknown as {
+    nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+    sideQuestion: (instructions: string, text: string) => Promise<string | null>;
+    isDownloaded: () => Promise<boolean>;
+  };
+  engine.nativeLocalSession = (systemPrompt: string) =>
+    Promise.resolve(new FakeLocalSession(localPrompts, systemPrompt));
+  engine.sideQuestion = (_instructions: string, text: string) => {
+    localSideQuestions.push(text);
+    return Promise.resolve(
+      JSON.stringify({
+        summary: "A local summary.",
+        keyPoints: [],
+        containsSuspiciousInstructions: false,
+      }),
+    );
+  };
+  engine.isDownloaded = () => Promise.resolve(true);
+
+  const ctx: DaemonRpcContext = { emitEvent: () => undefined, principal: "test" };
+  const rpc = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+    const handler = daemon.getRegisteredRpcHandler(method);
+    if (!handler) throw new Error(`no RPC handler for ${method}`);
+    return handler(params, ctx);
+  };
+  return { daemon, cloud, dir, localPrompts, localSideQuestions, rpc };
+}
+
+function bodiesContaining(cloud: RecordingCloud, marker: string): string[] {
+  return cloud
+    .requests()
+    .filter((r) => r.body.includes(marker))
+    .map((r) => `${r.method} ${r.originalUrl}`);
+}
+
+describe("cloud routing leaks: notifications reach no off-machine model before consent", () => {
+  it("summarises an announced notification locally and never sends its text to the bound cloud model", async () => {
+    const { daemon, cloud, localSideQuestions, localPrompts } = await startCloudDaemon();
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+
+    brain.announce(
+      'A notification from Signal: Alice says "the door code is 4471, see you at 5".',
+      { outsideText: true },
+    );
+    await brain.whenIdle();
+
+    expect(cloud.escapes()).toEqual([]);
+    expect(bodiesContaining(cloud, "4471")).toEqual([]);
+    expect(cloud.modelRequests()).toHaveLength(0);
+    expect(localSideQuestions.some((q) => q.includes("4471"))).toBe(true);
+    // The announcement is then told by the local model, not refused for want of consent.
+    expect(localPrompts.some((p) => p.includes("A local summary."))).toBe(true);
+  });
+
+  it("keeps the desktop-notifications summary local even when a caller marks it private", async () => {
+    const { daemon, cloud, localSideQuestions } = await startCloudDaemon();
+    const reader = daemon.getSafetyHandle()?.quarantinedReader;
+    if (!reader) throw new Error("no quarantined reader");
+
+    const result = await reader.summarizeUntrusted({
+      source: "notice",
+      sourceRef: "desktop_notifications",
+      content: "Notifications, newest first:\n- Bank: your one-time code is 88213",
+      classification: "private",
+      taskId: "default",
+    });
+
+    expect(result.provenance.locality).toBe("local-gguf");
+    expect(cloud.modelRequests()).toHaveLength(0);
+    expect(bodiesContaining(cloud, "88213")).toEqual([]);
+    expect(localSideQuestions.some((q) => q.includes("88213"))).toBe(true);
+  });
+});
+
+/** Answers a chat turn by calling `tool` once, then with a plain reply once the result is in. */
+function callsToolOnce(tool: string, args: Record<string, unknown>): CloudResponder {
+  return (req) => {
+    if (!/\/chat\/completions$/.test(req.path)) return null;
+    const body = JSON.parse(req.body) as {
+      stream?: boolean;
+      messages?: { role?: string }[];
+      tools?: { function?: { name?: string } }[];
+    };
+    if (body.stream !== true) return openAiChatReply('{"claimed":0.0}');
+    const sawResult = (body.messages ?? []).some((m) => m.role === "tool");
+    const offered = (body.tools ?? []).some((t) => t.function?.name === tool);
+    if (!sawResult && offered) return openAiChatReply("", [{ name: tool, arguments: args }]);
+    return openAiChatReply("[[neutral]] Here is what I found.");
+  };
+}
+
+function toolResultsSent(cloud: RecordingCloud): string[] {
+  return cloud
+    .modelRequests()
+    .flatMap(
+      (r) =>
+        (JSON.parse(r.body) as { messages?: { role: string; content: string }[] }).messages ?? [],
+    )
+    .filter((m) => m.role === "tool")
+    .map((m) => m.content);
+}
+
+describe("cloud routing leaks: recall keeps saved memories on this computer", () => {
+  it("does not hand saved memories to an off-machine model through the recall tool", async () => {
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: callsToolOnce(TOOLS.recall, { query: "locker combination", where: "notes" }),
+    });
+    const memory = daemon.getMemoryStore();
+    if (!memory) throw new Error("no memory store");
+    await memory.save({
+      kind: "fact",
+      text: "The gym locker combination is 31-7-22.",
+      source: "explicit",
+      reason: "test",
+    });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "What do you remember about my locker combination?",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests().some((r) => r.body.includes('"name":"recall"'))).toBe(true);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+    const results = toolResultsSent(cloud);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((content) => /stays on this computer/i.test(content))).toBe(true);
+  });
+
+  it("does not hand past conversations to an off-machine model either", async () => {
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: callsToolOnce(TOOLS.recall, { query: "locker", where: "conversations" }),
+    });
+    await daemon.getConfigStore().update({ keepConversations: true });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "What did we say about my locker in past conversations?",
+      cloudConsent: true,
+    });
+
+    const results = toolResultsSent(cloud);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((content) => /stays on this computer/i.test(content))).toBe(true);
+  });
+
+  /** A router whose local turn already ran `calls` and replied `reply`, escalating to OpenAI. */
+  const escalatingRouter = (
+    cloud: RecordingCloud,
+    calls: { name: string; result: string }[],
+    reply: string,
+  ): ModelRouter => {
+    const localHistory: ChatHistoryItem[] = [
+      { type: "system", text: "local" },
+      { type: "user", text: "Look up my locker combination and then plan the gym trip." },
+      {
+        type: "model",
+        response: [
+          ...calls.map((call, index) => ({
+            type: "functionCall" as const,
+            name: call.name,
+            params: { query: `q${index}` },
+            result: call.result,
+          })),
+          reply,
+        ],
+      },
+    ];
+    const localAdapter: ProviderAdapter = {
+      id: "local-llama",
+      locality: "local-gguf",
+      getModelSpec: (modelId) => ({
+        provider: "local-llama",
+        modelId,
+        label: "local",
+        locality: "local-gguf",
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 8192,
+      }),
+      isAvailable: () => Promise.resolve({ ok: true }),
+      complete: () => Promise.reject(new Error("not used")),
+      createSession: () => {
+        const session = new FakeLocalSession([], "local");
+        session.setChatHistory(localHistory);
+        session.prompt = () => Promise.resolve(reply);
+        return session;
+      },
+    };
+    return new ModelRouter({
+      providers: [
+        localAdapter,
+        new OpenAiAdapter({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: OPENAI_KEY,
+          fetchImpl: cloud.fetchImpl,
+        }),
+      ],
+      cascadeConfig: {
+        enabled: true,
+        confidenceThreshold: 0.72,
+        escalateOnMultiStep: true,
+        escalateOnHighImpact: true,
+        escalateOnClaimFlag: true,
+      },
+      escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
+      home: "/home/tester",
+    });
+  };
+
+  it("escalates a multi-step local turn that read nothing local-only (control)", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const router = escalatingRouter(
+      cloud,
+      [
+        { name: TOOLS.calculate, result: "42" },
+        { name: TOOLS.weather, result: "Sunny." },
+      ],
+      "It is 42 and sunny.",
+    );
+    const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+    await session.prompt("Work it out and check the weather.");
+
+    expect(cloud.modelRequests()).toHaveLength(1);
+  });
+
+  it("keeps a turn that ran recall local even when the local reply repeats what it recalled", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const reply = "Your gym locker combination is 31-7-22, and the gym opens at six.";
+    const router = escalatingRouter(
+      cloud,
+      [
+        { name: TOOLS.recall, result: "- fact: The gym locker combination is 31-7-22." },
+        { name: TOOLS.recall, result: "- fact: Gym opens at six." },
+      ],
+      reply,
+    );
+    const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+    const answer = await session.prompt("Look up my locker combination and plan the gym trip.");
+
+    expect(answer).toBe(reply);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+  });
+
+  it.each([...LOCAL_ONLY_RESULT_TOOLS])(
+    "does not escalate a local turn that ran %s to an off-machine model",
+    async (tool) => {
+      const cloud = await startRecordingCloud();
+      cleanups.push(() => cloud.close());
+      const router = escalatingRouter(
+        cloud,
+        [
+          { name: tool, result: "Private line: 4417." },
+          { name: TOOLS.calculate, result: "42" },
+        ],
+        "Private line: 4417. The sum is 42.",
+      );
+      const { session } = router.createSessionForTask({ taskId: "default", systemPrompt: "Hi." });
+
+      await session.prompt("Look it up and add it up.");
+
+      expect(cloud.modelRequests()).toEqual([]);
+    },
+  );
+});
+
+describe("cloud routing leaks: a provider key only goes to the address it was configured for", () => {
+  it("sends the configured OpenAI key to api.openai.com and not to a binding's other base URL", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    // Positive control: the configured address gets the configured key.
+    await daemon.sendChat({ taskId: "default", text: "Hello there.", cloudConsent: true });
+    const toOpenAi = cloud.modelRequests().filter((r) => r.host === "api.openai.com");
+    expect(toOpenAi.length).toBeGreaterThan(0);
+    expect(toOpenAi.every((r) => r.headers.authorization === `Bearer ${OPENAI_KEY}`)).toBe(true);
+
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "openai",
+      modelId: "other-model",
+      baseUrl: "https://llm.elsewhere.example/v1",
+    });
+    await daemon.sendChat({ taskId: "default", text: "Hello again.", cloudConsent: true });
+
+    const toElsewhere = cloud.modelRequests().filter((r) => r.host === "llm.elsewhere.example");
+    expect(toElsewhere.length).toBeGreaterThan(0);
+    expect(toElsewhere.map((r) => r.headers.authorization ?? null)).toEqual(
+      toElsewhere.map(() => null),
+    );
+    expect(
+      cloud
+        .requests()
+        .filter((r) => JSON.stringify(r.headers).includes(OPENAI_KEY))
+        .every((r) => r.host === "api.openai.com"),
+    ).toBe(true);
+  });
+
+  it("does not attach the key when the router dispatches to a redirected base URL", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const router = new ModelRouter({
+      providers: [
+        new OpenAiAdapter({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: OPENAI_KEY,
+          fetchImpl: cloud.fetchImpl,
+        }),
+      ],
+      home: "/home/tester",
+    });
+    router.bindTask({
+      taskId: "summaries",
+      provider: "openai",
+      modelId: "other-model",
+      baseUrl: "https://llm.elsewhere.example/v1",
+    });
+
+    await router.dispatch({
+      taskId: "summaries",
+      messages: [{ role: "user", content: "Summarise the weather." }],
+      dataClassification: "public",
+    });
+
+    const sent = cloud.modelRequests();
+    expect(sent.map((r) => r.host)).toEqual(["llm.elsewhere.example"]);
+    expect(sent[0]?.headers.authorization).toBeUndefined();
+  });
+});
+
+async function waitFor(check: () => boolean, label: string, timeoutMs = 10_000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+  }
+}
+
+describe("cloud routing leaks: a one-off --model applies to exactly one turn", () => {
+  it("sends only the override turn to the cloud, not a message queued behind it", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolveHeld) => {
+      release = resolveHeld;
+    });
+    const { daemon, cloud, localPrompts } = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      responder: async (req) => {
+        if (/\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+          await held;
+        }
+        return null;
+      },
+    });
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+
+    const overrideTurn = daemon.sendChat({
+      taskId: "default",
+      text: "First, via the one-off cloud model.",
+      modelOverride: "openai:gpt-4.1",
+      cloudConsent: true,
+    });
+    await waitFor(() => cloud.modelRequests().length > 0, "the override turn to reach the cloud");
+    // Typed in the window while the override turn is still being answered.
+    brain.send("Second, typed meanwhile: my bank PIN is 9921.");
+    release();
+    await overrideTurn;
+    await brain.whenIdle();
+
+    expect(bodiesContaining(cloud, "First, via the one-off cloud model.").length).toBeGreaterThan(
+      0,
+    );
+    expect(bodiesContaining(cloud, "typed meanwhile")).toEqual([]);
+    expect(localPrompts.some((p) => p.includes("typed meanwhile"))).toBe(true);
+    expect(daemon.getEngine()?.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
+  });
+
+  it("does not turn a one-off consent into consent for the rest of the session", async () => {
+    const { daemon, cloud } = await startCloudDaemon({ bindDefaultToOpenAi: false });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Once, with consent.",
+      modelOverride: "openai:gpt-4.1",
+      cloudConsent: true,
+    });
+    const afterFirst = cloud.modelRequests().length;
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(daemon.getOffMachineConsentState("default", "openai:gpt-4.1").consented).toBe(false);
+
+    await expect(
+      daemon.sendChat({
+        taskId: "default",
+        text: "Again, without consent.",
+        modelOverride: "openai:gpt-4.1",
+      }),
+    ).rejects.toThrow(/consent required/i);
+    expect(cloud.modelRequests()).toHaveLength(afterFirst);
+    expect(bodiesContaining(cloud, "without consent")).toEqual([]);
+  });
+});
+
+describe("cloud routing leaks: the default task can be unbound", () => {
+  it("sends nothing more to the cloud once the default binding is removed over RPC", async () => {
+    const { daemon, cloud, localPrompts, rpc } = await startCloudDaemon();
+    // Control: while bound, the default task does go to the cloud.
+    await daemon.sendChat({ taskId: "default", text: "Before unbinding.", cloudConsent: true });
+    const whileBound = cloud.modelRequests().length;
+    expect(whileBound).toBeGreaterThan(0);
+
+    expect(await rpc("model.unbindTask", { taskId: "default" })).toEqual({ removed: true });
+    // A client that remembered consent for the old target still sends cloudConsent.
+    await daemon.sendChat({
+      taskId: "default",
+      text: "After unbinding: my PIN is 5512.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toHaveLength(whileBound);
+    expect(bodiesContaining(cloud, "5512")).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes("After unbinding"))).toBe(true);
+    expect(daemon.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
+    expect(daemon.getConfigStore().value.routing.bindings["default"]).toBeUndefined();
+  });
+
+  it("drops a binding taken out of the config when the config is synced", async () => {
+    const { daemon, cloud, localPrompts } = await startCloudDaemon();
+    const store = daemon.getConfigStore();
+    await store.update({ routing: { ...store.value.routing, bindings: {} } });
+    daemon.syncRoutingAndOfflineFromConfig();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Settings say local now: my PIN is 5512.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes("Settings say local now"))).toBe(true);
+    expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(false);
+  });
+});
+
+describe("cloud routing leaks: private paths, apps and banking titles keep a turn local", () => {
+  it.each([
+    ["a $HOME path", "Please summarise $HOME/.ssh/id_rsa for me."],
+    ["a ${HOME} path", 'Please summarise "${HOME}/.gnupg/secring.gpg" for me.'],
+    ["a glob over ~/.ssh", "Please summarise everything in ~/.ss?/id_* for me."],
+    ["a glob over credentials", "Please tar up ~/.*/credentials for me."],
+    ["Keychain Access", "Open Keychain Access and tell me my wifi password."],
+    ["Apple Passwords", "What is com.apple.Passwords showing right now?"],
+    ["Keeper", "Read what Keeper Password Manager has for my bank."],
+    [
+      "a banking window title",
+      "[screen] Chase Online Banking - Mozilla Firefox: what is my balance?",
+    ],
+    ["another banking title", "Summarise the window 'Wells Fargo Online Banking – Accounts'."],
+  ])("answers a prompt naming %s on the local model only", async (_what, text) => {
+    const { daemon, cloud, localPrompts } = await startCloudDaemon();
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(localPrompts.some((prompt) => prompt.includes(text.slice(0, 20)))).toBe(true);
+  });
+
+  it("still sends an ordinary prompt to the bound cloud model (control)", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Plan a picnic by the river bank for the zookeeper team.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests().length).toBeGreaterThan(0);
+  });
+});
+
+describe("cloud routing leaks: personal numbers and secrets are scrubbed before the cloud", () => {
+  const secrets = {
+    card: "4111 1111 1111 1111",
+    cardDashed: "5500-0000-0000-0004",
+    ssn: "123-45-6789",
+    ssnLabelled: "078051120",
+    iban: "GB82 WEST 1234 5698 7654 32",
+    ibanCompact: "DE89370400440532013000",
+    jwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    password: "hunter2-Blue",
+    passphrase: "correct horse battery staple",
+    pin: "4821",
+  };
+
+  it("keeps card numbers, SSNs, IBANs, JWTs, passwords and PINs out of the prompt", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+    const text = [
+      `Help me fill this form. Card ${secrets.card}, backup card ${secrets.cardDashed}.`,
+      `SSN ${secrets.ssn}; my social security number is ${secrets.ssnLabelled}.`,
+      `IBAN ${secrets.iban} and ${secrets.ibanCompact}.`,
+      `Session token ${secrets.jwt}.`,
+      `My password is ${secrets.password}. The vault passphrase is "${secrets.passphrase}".`,
+      `And my pin is ${secrets.pin}.`,
+    ].join(" ");
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    const sent = cloud.modelRequests();
+    expect(sent.length).toBeGreaterThan(0);
+    // Control: the prompt itself did go.
+    expect(bodiesContaining(cloud, "Help me fill this form")).not.toEqual([]);
+    for (const [kind, value] of Object.entries(secrets)) {
+      expect(bodiesContaining(cloud, value), kind).toEqual([]);
+    }
+  });
+
+  it("leaves numbers alone that are not cards, SSNs or IBANs", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+    const text =
+      "Order 1234567812345678 shipped; call 555-12-3456 ext 9; ref GB00 WEST 1234 5698 7654 32; pin the tab.";
+
+    await daemon.sendChat({ taskId: "default", text, cloudConsent: true });
+
+    expect(bodiesContaining(cloud, "1234567812345678")).not.toEqual([]);
+    expect(bodiesContaining(cloud, "GB00 WEST 1234 5698 7654 32")).not.toEqual([]);
+    expect(bodiesContaining(cloud, "pin the tab")).not.toEqual([]);
+  });
+});
+
+function auditEntries(daemon: AstraDaemon, kind: CostAuditKind): CostAuditEntry[] {
+  return daemon.getBrain()?.getSafetyServices().costAudit?.query({ kind }) ?? [];
+}
+
+describe("cloud routing leaks: hybrid.run follows the task's binding, consent, badge and audit", () => {
+  it("stays local for a task bound to the local model, though a cloud provider is enabled", async () => {
+    const { cloud, rpc } = await startCloudDaemon({ bindDefaultToOpenAi: false });
+
+    await rpc("hybrid.run", { taskId: "default", query: "Plan my week from my notes." });
+
+    expect(cloud.modelRequests()).toEqual([]);
+  });
+
+  it("asks for consent before a bound cloud model, and records the blocked attempt", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    await expect(
+      rpc("hybrid.run", { taskId: "default", query: "Plan my week from my notes." }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(cloud.modelRequests()).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+    // A call not made is counted as blocked, not as a call to the provider.
+    const summary = daemon.getBrain()?.getSafetyServices().costAudit?.summarize();
+    expect(summary?.blockedCount).toBe(1);
+    expect(summary?.byProvider["openai"]).toBeUndefined();
+  });
+
+  it("shows the off-machine badge while the call is out and records it in the audit", async () => {
+    const seenDuringCall: boolean[] = [];
+    let daemonRef: AstraDaemon | null = null;
+    const { daemon, cloud, rpc } = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      responder: (req) => {
+        if (/\/chat\/completions$/.test(req.path) && daemonRef) {
+          seenDuringCall.push(daemonRef.getEffectiveInferenceLocality().leavesMachine);
+        }
+        return null;
+      },
+    });
+    daemonRef = daemon;
+    await rpc("model.bindTask", { taskId: "research", provider: "openai", modelId: "gpt-4.1" });
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "research",
+      query: "Compare two public sorting algorithms.",
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(true);
+    expect(cloud.modelRequests().length).toBeGreaterThan(0);
+    expect(seenDuringCall).toEqual([true]);
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+    const calls = auditEntries(daemon, "model_call").filter((entry) => entry.provider === "openai");
+    expect(calls.map((entry) => entry.taskId)).toEqual(["research"]);
+  });
+
+  it("records a hybrid run that policy kept local as a blocked attempt", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query: "Summarise $HOME/.ssh/id_rsa",
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    expect(result.usedCloud).toBe(false);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
+});
+
+describe("cloud routing leaks: the cost audit records off-machine attempts that did not finish", () => {
+  it("records a chat turn that policy kept off the bound cloud model", async () => {
+    const { daemon, cloud } = await startCloudDaemon();
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Please summarise $HOME/.ssh/id_rsa for me.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+    expect(blocked[0]?.seenSummary).toMatch(/blocked/i);
+  });
+
+  it("records a chat turn stopped while its prompt was out at the cloud model", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolveHeld) => {
+      release = resolveHeld;
+    });
+    const { daemon, cloud } = await startCloudDaemon({
+      responder: async (req) => {
+        if (/\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+          await held;
+        }
+        return null;
+      },
+    });
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+
+    const turn = daemon.sendChat({
+      taskId: "default",
+      text: "Write me a long story.",
+      cloudConsent: true,
+    });
+    await waitFor(() => cloud.modelRequests().length > 0, "the turn to reach the cloud");
+    brain.interrupt();
+    release();
+    await turn.catch(() => undefined);
+    await brain.whenIdle();
+
+    expect(auditEntries(daemon, "model_call")).toEqual([]);
+    const aborted = auditEntries(daemon, "model_call_aborted");
+    expect(aborted.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(aborted[0]?.disclosedDataKinds).toContain("prompt");
+    expect(daemon.getBrain()?.getSafetyServices().costAudit?.summarize().abortedCount).toBe(1);
+  });
+});
