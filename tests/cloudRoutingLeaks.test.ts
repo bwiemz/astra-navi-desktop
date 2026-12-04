@@ -407,3 +407,76 @@ describe("cloud routing leaks: a provider key only goes to the address it was co
     expect(sent[0]?.headers.authorization).toBeUndefined();
   });
 });
+
+async function waitFor(check: () => boolean, label: string, timeoutMs = 10_000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+  }
+}
+
+describe("cloud routing leaks: a one-off --model applies to exactly one turn", () => {
+  it("sends only the override turn to the cloud, not a message queued behind it", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolveHeld) => {
+      release = resolveHeld;
+    });
+    const { daemon, cloud, localPrompts } = await startCloudDaemon({
+      bindDefaultToOpenAi: false,
+      responder: async (req) => {
+        if (/\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+          await held;
+        }
+        return null;
+      },
+    });
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("no brain");
+    expect(daemon.getEffectiveInferenceLocality().leavesMachine).toBe(false);
+
+    const overrideTurn = daemon.sendChat({
+      taskId: "default",
+      text: "First, via the one-off cloud model.",
+      modelOverride: "openai:gpt-4.1",
+      cloudConsent: true,
+    });
+    await waitFor(() => cloud.modelRequests().length > 0, "the override turn to reach the cloud");
+    // Typed in the window while the override turn is still being answered.
+    brain.send("Second, typed meanwhile: my bank PIN is 9921.");
+    release();
+    await overrideTurn;
+    await brain.whenIdle();
+
+    expect(bodiesContaining(cloud, "First, via the one-off cloud model.").length).toBeGreaterThan(
+      0,
+    );
+    expect(bodiesContaining(cloud, "typed meanwhile")).toEqual([]);
+    expect(localPrompts.some((p) => p.includes("typed meanwhile"))).toBe(true);
+    expect(daemon.getEngine()?.getModelRouter()?.getDirectBinding("default")).toBeUndefined();
+  });
+
+  it("does not turn a one-off consent into consent for the rest of the session", async () => {
+    const { daemon, cloud } = await startCloudDaemon({ bindDefaultToOpenAi: false });
+
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Once, with consent.",
+      modelOverride: "openai:gpt-4.1",
+      cloudConsent: true,
+    });
+    const afterFirst = cloud.modelRequests().length;
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(daemon.getOffMachineConsentState("default", "openai:gpt-4.1").consented).toBe(false);
+
+    await expect(
+      daemon.sendChat({
+        taskId: "default",
+        text: "Again, without consent.",
+        modelOverride: "openai:gpt-4.1",
+      }),
+    ).rejects.toThrow(/consent required/i);
+    expect(cloud.modelRequests()).toHaveLength(afterFirst);
+    expect(bodiesContaining(cloud, "without consent")).toEqual([]);
+  });
+});

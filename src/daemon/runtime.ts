@@ -14,7 +14,7 @@ import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
-import { Brain } from "../core/brain.ts";
+import { Brain, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
@@ -469,7 +469,6 @@ export class AstraDaemon {
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
   private lastTurnEndedAtMs = 0;
-  private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
 
@@ -1309,9 +1308,6 @@ export class AstraDaemon {
   }
 
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality {
-    if (this.activeTurnLocalityOverride) {
-      return this.activeTurnLocalityOverride;
-    }
     if (this.engine) {
       return this.engine.effectiveLocality(taskId);
     }
@@ -1360,14 +1356,7 @@ export class AstraDaemon {
       const providerRaw = colon > 0 ? trimmedOverride.slice(0, colon).trim() : "";
       const modelId = colon > 0 ? trimmedOverride.slice(colon + 1).trim() : "";
       if (isValidProviderKind(providerRaw) && modelId) {
-        activeTarget = describeEffectiveInferenceLocality({
-          inference: this.config.value.inference,
-          binding: {
-            provider: providerRaw,
-            modelId,
-          },
-          providers: this.config.value.providers,
-        });
+        activeTarget = this.describeModelOverrideLocality({ provider: providerRaw, modelId });
       } else {
         activeTarget = this.getEffectiveInferenceLocality(taskId);
       }
@@ -1385,6 +1374,15 @@ export class AstraDaemon {
       consented,
       consentedTargets: [...this.offMachineConsentedTargets],
     };
+  }
+
+  /** Where a one-off `--model` would send a turn. */
+  private describeModelOverrideLocality(override: TurnModelOverride): EffectiveInferenceLocality {
+    return describeEffectiveInferenceLocality({
+      inference: this.config.value.inference,
+      binding: { provider: override.provider, modelId: override.modelId },
+      providers: this.config.value.providers,
+    });
   }
 
   syncRoutingAndOfflineFromConfig(): void {
@@ -2444,6 +2442,7 @@ export class AstraDaemon {
       onOffMachineConsentCleared: () => {
         this.offMachineConsentedTargets.clear();
       },
+      onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
       offlineCoordinator: this.offlineCoordinator ?? undefined,
@@ -3070,7 +3069,7 @@ export class AstraDaemon {
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
-    let parsedOverride: { provider: ProviderKind; modelId: string } | undefined;
+    let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
       const colon = params.modelOverride.indexOf(":");
       if (colon <= 0) {
@@ -3119,193 +3118,155 @@ export class AstraDaemon {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
-      const prevDirectBinding = parsedOverride
-        ? (this.engine?.getDirectTaskBinding(taskId) ?? this.modelRouter?.getDirectBinding(taskId))
-        : undefined;
-      if (parsedOverride) {
-        if (this.engine) {
-          this.engine.bindTaskModel({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
-        } else {
-          this.modelRouter?.bindTask({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
+      if (
+        !parsedOverride &&
+        (this.config.value.inference.provider !== "openai-compatible" ||
+          Boolean(this.modelRouter?.getExplicitBinding(taskId)))
+      ) {
+        const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
+        if (
+          activeBinding &&
+          (activeBinding.provider === "openai" ||
+            activeBinding.provider === "anthropic" ||
+            activeBinding.provider === "gemini") &&
+          this.config.value.providers[activeBinding.provider].enabled !== true
+        ) {
+          const loopbackCheck = activeBinding.baseUrl
+            ? classifyInferenceEndpoint(activeBinding.baseUrl)
+            : null;
+          const isExplicitLoopback = Boolean(
+            activeBinding.provider === "openai" &&
+              loopbackCheck?.ok &&
+              loopbackCheck.scope === "local-loopback",
+          );
+          if (!isExplicitLoopback) {
+            throw new Error(
+              `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
+            );
+          }
         }
-        this.activeTurnLocalityOverride = this.engine
-          ? this.engine.effectiveLocality(taskId)
-          : describeEffectiveInferenceLocality({
-              inference: {
-                ...this.config.value.inference,
-                provider: "local",
-              },
-              binding: {
-                provider: parsedOverride.provider,
-                modelId: parsedOverride.modelId,
-              },
-              providers: this.config.value.providers,
+      }
+
+      if (dryRun) {
+        const routeBinding = parsedOverride ?? this.modelRouter?.getExplicitBinding(taskId);
+        const hasBoundNonLocal = Boolean(
+          routeBinding && routeBinding.provider !== "local-llama",
+        );
+        const hasRemoteInference =
+          !routeBinding &&
+          this.config.value.inference.provider === "openai-compatible" &&
+          this.config.value.inference.baseUrl.trim().length > 0;
+        // A one-off model is not bound yet here, so a local override is checked directly.
+        const hasLocalModel = this.engine
+          ? await (parsedOverride ? this.engine.hasLocalModel() : this.engine.isDownloaded())
+          : false;
+        const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+
+        if (!hasConfiguredModel) {
+          const safetyServices = brain.getSafetyServices();
+          const dryRunner =
+            this.safetyHandle?.dryRunner ??
+            safetyServices.dryRunner ??
+            new CausalDryRunner({
+              home: this.environment?.home,
+              privateDirs: [this.dataPath],
             });
+          const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
+          const ws = this.getWorkspaceDir();
+          const preview = buildActionPreview(
+            "run_command",
+            { command: effectiveText },
+            { sensitive: false, reason: "Dry-run preview" },
+            { workspace: ws, home: this.environment?.home },
+          );
+          let simSummary: string;
+          try {
+            const sim = await dryRunner.dryRunSingleCommand(
+              text,
+              ws,
+              "Dry-run chat preview",
+              { isolatedOnly: true },
+            );
+            simSummary = sim.summary;
+          } catch {
+            simSummary = `Dry-run (non-executing): ${preview.summary}`;
+          }
+          const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
+          costAudit?.record({
+            taskId,
+            kind: "dry_run",
+            seenSummary: preview.summary,
+            disclosedDataKinds: ["prompt"],
+            disclosedTargets: ["causal-dry-runner"],
+            dryRun: true,
+          });
+          onEvent?.("brain:event", { type: "text", delta: reply });
+          onEvent?.("brain:event", { type: "done" });
+          return { ok: true, taskId, reply, dryRun: true };
+        }
+      }
+
+      const effectiveLoc = parsedOverride
+        ? this.describeModelOverrideLocality(parsedOverride)
+        : this.getEffectiveInferenceLocality(taskId);
+      if (effectiveLoc.leavesMachine && !dryRun) {
+        const consentKey = offMachineConsentKey(effectiveLoc);
+        // `cloudConsent` covers this message's turn only and is handed to the brain with it.
+        if (
+          params.cloudConsent !== true &&
+          !this.offMachineConsentedTargets.has(consentKey) &&
+          !brain.hasOffMachineConsent(consentKey)
+        ) {
+          if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
+            throw new Error(
+              `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
+            );
+          }
+        }
+      }
+
+      const prevTaskId = this.engine?.getActiveTask();
+      this.engine?.setActiveTask(taskId);
+      if (this.engine && prevTaskId !== taskId && !parsedOverride) {
         this.uiBridge.onRouteChanged?.();
       }
-
+      const chunks: string[] = [];
+      let turnError: string | null = null;
+      const listener = (ev: BrainEvent): void => {
+        onEvent?.("brain:event", ev);
+        if (ev.type === "text") {
+          chunks.push(ev.delta);
+        } else if (ev.type === "error") {
+          turnError = ev.message;
+        }
+      };
+      this.brainEventListeners.add(listener);
       try {
-        if (
-          !parsedOverride &&
-          (this.config.value.inference.provider !== "openai-compatible" ||
-            Boolean(this.modelRouter?.getExplicitBinding(taskId)))
-        ) {
-          const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          if (
-            activeBinding &&
-            (activeBinding.provider === "openai" ||
-              activeBinding.provider === "anthropic" ||
-              activeBinding.provider === "gemini") &&
-            this.config.value.providers[activeBinding.provider].enabled !== true
-          ) {
-            const loopbackCheck = activeBinding.baseUrl
-              ? classifyInferenceEndpoint(activeBinding.baseUrl)
-              : null;
-            const isExplicitLoopback = Boolean(
-              activeBinding.provider === "openai" &&
-                loopbackCheck?.ok &&
-                loopbackCheck.scope === "local-loopback",
-            );
-            if (!isExplicitLoopback) {
-              throw new Error(
-                `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
-              );
-            }
-          }
-        }
-
-        if (dryRun) {
-          const routeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          const hasBoundNonLocal = Boolean(
-            routeBinding && routeBinding.provider !== "local-llama",
-          );
-          const hasRemoteInference =
-            !routeBinding &&
-            this.config.value.inference.provider === "openai-compatible" &&
-            this.config.value.inference.baseUrl.trim().length > 0;
-          const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
-          const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
-
-          if (!hasConfiguredModel) {
-            const safetyServices = brain.getSafetyServices();
-            const dryRunner =
-              this.safetyHandle?.dryRunner ??
-              safetyServices.dryRunner ??
-              new CausalDryRunner({
-                home: this.environment?.home,
-                privateDirs: [this.dataPath],
-              });
-            const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
-            const ws = this.getWorkspaceDir();
-            const preview = buildActionPreview(
-              "run_command",
-              { command: effectiveText },
-              { sensitive: false, reason: "Dry-run preview" },
-              { workspace: ws, home: this.environment?.home },
-            );
-            let simSummary: string;
-            try {
-              const sim = await dryRunner.dryRunSingleCommand(
-                text,
-                ws,
-                "Dry-run chat preview",
-                { isolatedOnly: true },
-              );
-              simSummary = sim.summary;
-            } catch {
-              simSummary = `Dry-run (non-executing): ${preview.summary}`;
-            }
-            const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
-            costAudit?.record({
-              taskId,
-              kind: "dry_run",
-              seenSummary: preview.summary,
-              disclosedDataKinds: ["prompt"],
-              disclosedTargets: ["causal-dry-runner"],
-              dryRun: true,
-            });
-            onEvent?.("brain:event", { type: "text", delta: reply });
-            onEvent?.("brain:event", { type: "done" });
-            return { ok: true, taskId, reply, dryRun: true };
-          }
-        }
-
-        const effectiveLoc = this.getEffectiveInferenceLocality(taskId);
-        if (effectiveLoc.leavesMachine && !dryRun) {
-          const consentKey = offMachineConsentKey(effectiveLoc);
-          if (params.cloudConsent === true) {
-            this.offMachineConsentedTargets.add(consentKey);
-            brain.grantOffMachineConsent(consentKey);
-          } else if (
-            !this.offMachineConsentedTargets.has(consentKey) &&
-            !brain.hasOffMachineConsent(consentKey)
-          ) {
-            if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
-              throw new Error(
-                `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
-              );
-            }
-          }
-        }
-
-        const prevTaskId = this.engine?.getActiveTask();
-        this.engine?.setActiveTask(taskId);
-        if (this.engine && prevTaskId !== taskId && !parsedOverride) {
-          this.uiBridge.onRouteChanged?.();
-        }
-        const chunks: string[] = [];
-        let turnError: string | null = null;
-        const listener = (ev: BrainEvent): void => {
-          onEvent?.("brain:event", ev);
-          if (ev.type === "text") {
-            chunks.push(ev.delta);
-          } else if (ev.type === "error") {
-            turnError = ev.message;
-          }
-        };
-        this.brainEventListeners.add(listener);
-        try {
-          brain.send(effectiveText, {
-            spoken: params.spoken === true,
-            away: params.away === true,
-            taskId,
-            ...(dryRun ? { dryRun: true } : {}),
-            ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
-            ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
-          });
-          await brain.whenIdle();
-        } finally {
-          this.lastTurnEndedAtMs = Date.now();
-          this.brainEventListeners.delete(listener);
-        }
-        if (turnError !== null) {
-          throw new Error(turnError);
-        }
-        return {
-          ok: true,
+        brain.send(effectiveText, {
+          spoken: params.spoken === true,
+          away: params.away === true,
           taskId,
-          reply: chunks.join(""),
           ...(dryRun ? { dryRun: true } : {}),
-        };
+          ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
+          ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
+          // The brain binds a one-off model for this message's own turn and takes it off
+          // before the next one starts, so messages queued behind it keep their model.
+          ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
+        });
+        await brain.whenIdle();
       } finally {
-        if (parsedOverride) {
-          if (this.engine) {
-            this.engine.restoreDirectTaskBinding(taskId, prevDirectBinding);
-          } else {
-            this.modelRouter?.restoreDirectBinding(taskId, prevDirectBinding);
-          }
-          this.activeTurnLocalityOverride = null;
-          this.uiBridge.onRouteChanged?.();
-        }
+        this.lastTurnEndedAtMs = Date.now();
+        this.brainEventListeners.delete(listener);
       }
+      if (turnError !== null) {
+        throw new Error(turnError);
+      }
+      return {
+        ok: true,
+        taskId,
+        reply: chunks.join(""),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
     };
 
     const run = this.chatSendQueue.then(executeTurn);

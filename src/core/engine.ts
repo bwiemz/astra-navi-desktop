@@ -1348,6 +1348,11 @@ export class LocalEngine {
     if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       return this.activeRemoteConfig() !== null;
     }
+    return this.hasLocalModel();
+  }
+
+  /** Whether her own local model is in memory or on disk, whatever the task is routed to. */
+  async hasLocalModel(): Promise<boolean> {
     if (this.loaded) return true;
     try {
       // Without asking the graphics card: "auto" then checks for the small model, which

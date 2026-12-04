@@ -1026,6 +1026,9 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       });
       daemon.syncRoutingAndOfflineFromConfig();
       await daemon.sendChat({ text: "Hi", cloudConsent: true });
+      // Consent sent with a message covers that message's turn only.
+      expect(daemon.getOffMachineConsentState().consented).toBe(false);
+      daemon.grantOffMachineSessionConsent();
       expect(daemon.getOffMachineConsentState().consented).toBe(true);
       expect(daemon.getOffMachineConsentState().consentedTargets.length).toBeGreaterThan(0);
 

@@ -170,6 +170,8 @@ export interface BrainDeps {
   onOffMachineConsentGranted?: (targetKey: string) => void;
   /** Called whenever Brain clears per-session off-machine consent (e.g. clear/newConversation). */
   onOffMachineConsentCleared?: () => void;
+  /** Called when a turn's own model override starts or ends, so the route shown is current. */
+  onRouteChanged?: () => void;
   /** Optional exclusion policy enforced before off-machine requests & tool steps. */
   exclusionPolicy?: ExclusionPolicy;
   /** Optional data routing policy enforced before off-machine requests & tool steps. */
@@ -227,10 +229,15 @@ export interface SendOptions {
   taskId?: string;
   /** When true, runs this turn in zero-side-effect dry-run mode (F6.5). */
   dryRun?: boolean;
-  /** Explicit per-session consent to send prompts to the off-machine route for this session. */
+  /**
+   * Explicit consent to send this message's turn to its off-machine route. It covers this
+   * turn only; consent for the rest of the session is given at the prompt ("allow-session").
+   */
   cloudConsent?: boolean;
   /** Explicit consent to transfer sanitized prior conversation history when switching to off-machine. */
   allowHistoryTransfer?: boolean;
+  /** Use this model for this message's turn only; the task's own binding is back afterwards. */
+  modelOverride?: TurnModelOverride;
 }
 
 interface QueuedMessage {
@@ -253,6 +260,14 @@ interface QueuedMessage {
   dryRun?: boolean;
   cloudConsent?: boolean;
   allowHistoryTransfer?: boolean;
+  /** A one-off model for this message's turn only (`--model`). */
+  modelOverride?: TurnModelOverride;
+}
+
+/** A model to use for one turn instead of the task's binding. */
+export interface TurnModelOverride {
+  provider: ProviderKind;
+  modelId: string;
 }
 
 /**
@@ -705,6 +720,7 @@ export class Brain {
       ...(options.allowHistoryTransfer !== undefined
         ? { allowHistoryTransfer: options.allowHistoryTransfer }
         : {}),
+      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
     });
     return true;
   }
@@ -1128,7 +1144,13 @@ export class Brain {
       ...(message.correction ? { correction: true } : {}),
     });
 
+    let endModelOverride: (() => void) | null = null;
     try {
+      // A one-off model is bound for this message's turn alone and taken off again in
+      // `finally`, before the next message in line starts: that one uses the task's own model.
+      if (message.modelOverride) {
+        endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
+      }
       if (!this.historyLoaded) {
         this.historyLoaded = true;
         // What old tool calls returned is not needed word for word after a restart.
@@ -1347,10 +1369,9 @@ export class Brain {
       }): Promise<void> => {
         if (loc.scope === "local-gguf" || loc.scope === "local-loopback") return;
         const consentKey = offMachineConsentKey(loc);
-        if (message.cloudConsent === true) {
-          this.grantOffMachineConsent(consentKey);
-          turnConsentedTargets.add(consentKey);
-        }
+        // Consent sent with the message covers this turn; only "allow-session" at the
+        // prompt (or the consent RPC) covers the turns after it.
+        if (message.cloudConsent === true) turnConsentedTargets.add(consentKey);
         if (
           !this.offMachineConsentedTargets.has(consentKey) &&
           !turnConsentedTargets.has(consentKey)
@@ -1964,9 +1985,28 @@ export class Brain {
           console.warn("[brain] could not put the notifications out of mind:", error);
         }
       }
+      if (endModelOverride) {
+        try {
+          endModelOverride();
+        } catch (error) {
+          console.warn("[brain] could not put the task's own model back:", error);
+        }
+      }
       this.turnDryRun = false;
       this.finishReply(turnDryRun);
     }
+  }
+
+  /** Binds `override` to `taskId` and returns what puts the previous binding back. */
+  private beginTurnModelOverride(taskId: string, override: TurnModelOverride): () => void {
+    const { engine } = this.deps;
+    const previous = engine.getDirectTaskBinding(taskId);
+    engine.bindTaskModel({ taskId, provider: override.provider, modelId: override.modelId });
+    this.deps.onRouteChanged?.();
+    return () => {
+      engine.restoreDirectTaskBinding(taskId, previous);
+      this.deps.onRouteChanged?.();
+    };
   }
 
   private openReply(): void {
