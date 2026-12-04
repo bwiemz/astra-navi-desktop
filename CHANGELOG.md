@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed — External review fixes (2026-12-04)
+
 Things that behave differently after upgrading:
+
 - **`offline.autoDetect` is turned off once.** It was on by default, and it sends a HEAD request to a configured provider every minute. A one-time migration (marker `offline.autoDetectDefaultOff`) switches it off. Switch it back on in Settings if you want it.
 - **Plain files left beside encrypted data are refused.** Start once with `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS=1` to take them in as untrusted imported notes; leftover owner rules also need `ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES=1`.
 - **`ASTRA_NAVI_PASSPHRASE` takes precedence over Linux's `basic_text` keyring.** Recovery keys are made on demand with `astra recovery-key new` or in Settings; you are reminded until you save one.
@@ -16,7 +18,9 @@ Things that behave differently after upgrading:
 - **The bundled plugins are signed with a new release key.** The old private key was never kept. The new one lives outside the repository.
 
 ### Fixed — External review fixes (2026-12-04)
-Each fix comes with a test through the real `AstraDaemon` that failed before it.
+
+Each fix has a regression test that failed before the fix.
+
 - **Plaintext at rest:** the journal, traces, the cost audit, reminders, agenda, missions and their step outputs, routines, the offline outbox and compiled skills are sealed. Connector item ids are keyed. `ActionLog` and `CostAuditLog` use a keyed HMAC chain. A cost audit built without her key now joins the keyed chain or is refused. What stays readable on disk is listed in `PRIVACY.md`.
 - **Cloud routing:**
   - Consent is per model and covers one turn, or the session if you choose.
