@@ -9,6 +9,7 @@ import {
   Notification,
   powerMonitor,
   protocol,
+  safeStorage,
   screen,
   session,
 } from "electron";
@@ -19,7 +20,14 @@ import type { AgendaWatch } from "../core/agendaWatch.ts";
 import type { Brain } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
+import {
+  EncryptedStore,
+  KeyUnavailableError,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
+import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
+import type { LocalSecretBackendProbe } from "../core/secrets.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
@@ -72,6 +80,10 @@ import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createReports } from "./reports.ts";
+import {
+  createElectronSafeStorageKeyring,
+  probeElectronSafeStorage,
+} from "./safeStorageKeyring.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
@@ -173,6 +185,11 @@ let clickThrough = false;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
+let lockedEncryptionError: KeyUnavailableError | null = null;
+let recoveryKeyringCtx: {
+  keyring: KeyringSecretBackend;
+  secretBackend: LocalSecretBackendProbe;
+} | null = null;
 
 function gameOnCard(): Promise<string | null> {
   const adapter = daemon?.getPlatformAdapter();
@@ -683,6 +700,74 @@ const settings = createSettingsController({
     app.relaunch();
     app.exit(0);
   },
+  encryptedStore: () => daemon?.getEncryptedStore() ?? null,
+  encryptionLockState: () =>
+    lockedEncryptionError
+      ? {
+          locked: true,
+          reason: lockedEncryptionError.reason,
+          message: lockedEncryptionError.message,
+          existingCiphertextFiles: [...lockedEncryptionError.existingCiphertextFiles],
+          dataDir: lockedEncryptionError.dataDir,
+        }
+      : null,
+  recoveryTargetKeyring: () => recoveryKeyringCtx,
+  retryUnlockEncryption: async () => {
+    const targetDir = lockedEncryptionError?.dataDir || dataDir();
+    const keystoreDir = join(app.getPath("userData"), "keystore");
+    const freshBackend = probeElectronSafeStorage(safeStorage);
+    const freshKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
+    recoveryKeyringCtx = { keyring: freshKeyring, secretBackend: freshBackend };
+    try {
+      const candidate = new EncryptedStore({
+        dataDir: targetDir,
+        keyring: freshKeyring,
+        secretBackend: freshBackend,
+      });
+      candidate.verifyKeyAccess();
+      lockedEncryptionError = null;
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  },
+  recoverEncryptionAccess: async (input) => {
+    const targetDir = lockedEncryptionError?.dataDir || dataDir();
+    const keystoreDir = join(app.getPath("userData"), "keystore");
+    const freshBackend = probeElectronSafeStorage(safeStorage);
+    const freshKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
+    recoveryKeyringCtx = { keyring: freshKeyring, secretBackend: freshBackend };
+    try {
+      const recovered = await recoverEncryptedStoreAccess({
+        dataDir: targetDir,
+        recoveryKey: input.recoveryKey,
+        recoveryPassphrase: input.recoveryPassphrase,
+        keyring: freshKeyring,
+        secretBackend: freshBackend,
+      });
+      lockedEncryptionError = null;
+      return {
+        ok: true,
+        method: recovered.method,
+        reboundToKeyring: recovered.reboundToKeyring,
+      };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  },
+  quarantineLockedData: async (confirmText) => {
+    if (confirmText.trim() !== "RESET") {
+      return { ok: false, error: 'Type "RESET" to confirm moving locked data to quarantine.' };
+    }
+    const targetDir = lockedEncryptionError?.dataDir || dataDir();
+    try {
+      const res = await quarantineLockedDataDir(targetDir, { confirmQuarantine: true });
+      lockedEncryptionError = null;
+      return { ok: true, quarantineDir: res.quarantineDir, movedFiles: res.movedFiles };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  },
   showAvatarWindow: () => showWindow(false),
   importModel,
   loadCharacterBundle: loadAndBindCharacterBundle,
@@ -965,7 +1050,9 @@ async function main(): Promise<void> {
     return;
   }
   app.on("second-instance", () => showWindow(true));
-  app.on("window-all-closed", () => undefined);
+  app.on("window-all-closed", () => {
+    if (lockedEncryptionError && !quitting) app.quit();
+  });
   app.on("before-quit", () => {
     quitting = true;
   });
@@ -998,11 +1085,18 @@ async function main(): Promise<void> {
     isQuitting: () => quitting,
   });
 
+  const keystoreDir = join(app.getPath("userData"), "keystore");
+  const safeStorageBackend = probeElectronSafeStorage(safeStorage);
+  const safeStorageKeyring = createElectronSafeStorageKeyring(safeStorage, keystoreDir);
+  recoveryKeyringCtx = { keyring: safeStorageKeyring, secretBackend: safeStorageBackend };
+
   daemon = new AstraDaemon({
     appRoot: app.getAppPath(),
     appName: app.getName(),
     bundledRoot: resolveBundledRoot(app.getAppPath()),
     config,
+    keyring: safeStorageKeyring,
+    secretBackend: safeStorageBackend,
     companionOverlay: linuxDesktopEnv?.isKdeWayland ? createLinuxCompanionOverlay() : undefined,
     engineOverrides: {
       lean: config.value.leanMemory,
@@ -1132,6 +1226,14 @@ async function main(): Promise<void> {
   try {
     await daemon.start();
   } catch (error) {
+    if (error instanceof KeyUnavailableError) {
+      lockedEncryptionError = error;
+      registerProtocol();
+      restrictPermissions();
+      settings.registerSettingsIpc();
+      settings.openSettings();
+      return;
+    }
     dialog.showErrorBox(
       "Astra Navi could not start",
       error instanceof Error ? error.message : String(error),

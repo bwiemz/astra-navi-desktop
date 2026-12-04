@@ -6,6 +6,7 @@ import type { ShownTrace } from "../core/trace.ts";
 import type {
   BootstrapStatusView,
   DiskSpaceCheckView,
+  EncryptionRecoveryStatusView,
   HardwareRecommendationView,
   MachineFound,
   McpServerAddRequest,
@@ -141,10 +142,41 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:export-support-bundle") as Promise<SupportBundleResultView>,
   checkUpdates: () => ipcRenderer.invoke("settings:check-updates") as Promise<UpdateCheckResult>,
   clearSafeMode: () => ipcRenderer.invoke("settings:clear-safe-mode") as Promise<SettingsView>,
-  exportProfileBackup: () =>
-    ipcRenderer.invoke("settings:export-profile") as Promise<ProfileBackupActionResult>,
-  importProfileBackup: () =>
-    ipcRenderer.invoke("settings:import-profile") as Promise<ProfileRestoreActionResult>,
+  exportProfileBackup: (input) =>
+    ipcRenderer.invoke("settings:export-profile", input) as Promise<ProfileBackupActionResult>,
+  importProfileBackup: (input) =>
+    ipcRenderer.invoke("settings:import-profile", input) as Promise<ProfileRestoreActionResult>,
+  getEncryptionStatus: () =>
+    ipcRenderer.invoke("settings:encryption-status") as Promise<EncryptionRecoveryStatusView>,
+  retryKeyringUnlock: () =>
+    ipcRenderer.invoke("settings:retry-keyring-unlock") as Promise<
+      | { ok: true; status: EncryptionRecoveryStatusView }
+      | { ok: false; error: string; status: EncryptionRecoveryStatusView }
+    >,
+  recoverEncryption: (input) =>
+    ipcRenderer.invoke("settings:recover-encryption", input) as Promise<
+      | {
+          ok: true;
+          method: "recovery-key" | "recovery-envelope" | "passphrase";
+          reboundToKeyring: boolean;
+          status: EncryptionRecoveryStatusView;
+        }
+      | { ok: false; error: string }
+    >,
+  quarantineLockedData: (input) =>
+    ipcRenderer.invoke("settings:quarantine-locked-data", input) as Promise<
+      | { ok: true; quarantineDir: string | null; movedFiles: string[] }
+      | { ok: false; error: string }
+    >,
+  revealRecoveryKey: () =>
+    ipcRenderer.invoke("settings:reveal-recovery-key") as Promise<
+      { ok: true; recoveryKey: string } | { ok: false; error: string }
+    >,
+  setRecoveryPassphrase: (input) =>
+    ipcRenderer.invoke("settings:set-recovery-passphrase", input) as Promise<
+      | { ok: true; status: EncryptionRecoveryStatusView }
+      | { ok: false; error: string }
+    >,
   checkDiskSpace: (tier: string) =>
     ipcRenderer.invoke("settings:disk-space", tier) as Promise<DiskSpaceCheckView>,
   downloadStatus: () =>

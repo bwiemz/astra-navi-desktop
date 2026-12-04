@@ -583,7 +583,9 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
         ),
       ),
     );
-    await expect(importProfileBackup(zipSlipArchive, targetDir)).rejects.toThrow(/Unsafe or unsupported/i);
+    await expect(
+      importProfileBackup(zipSlipArchive, targetDir, { allowUnencryptedLegacy: true }),
+    ).rejects.toThrow(/Unsafe or unsupported/i);
 
     const dupArchive = join(dir, "dup.anprof");
     const cfgBytes = Buffer.from("{}");
@@ -604,14 +606,16 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
         ),
       ),
     );
-    await expect(importProfileBackup(dupArchive, targetDir)).rejects.toThrow(/Duplicate entry/i);
+    await expect(
+      importProfileBackup(dupArchive, targetDir, { allowUnencryptedLegacy: true }),
+    ).rejects.toThrow(/Duplicate entry/i);
 
     // Gzip bomb (>128 MiB uncompressed)
     const bombArchive = join(dir, "bomb.anprof");
     await writeFile(bombArchive, gzipSync(Buffer.alloc(130 * 1024 * 1024, 0x20)));
     await expect(importProfileBackup(bombArchive, targetDir)).rejects.toThrow(/decompress/i);
 
-    // Symlink target destination refused
+    // Unencrypted ASTRANAVI_PROFILE_V1 is rejected by default & symlink target destination refused
     const okArchive = join(dir, "ok.anprof");
     await writeFile(
       okArchive,
@@ -626,8 +630,11 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
         ),
       ),
     );
+    await expect(importProfileBackup(okArchive, targetDir)).rejects.toThrow(/Unencrypted/i);
     await symlink(join(dir, "outside.json"), join(targetDir, "config.json"));
-    await expect(importProfileBackup(okArchive, targetDir)).rejects.toThrow(/symlink/i);
+    await expect(
+      importProfileBackup(okArchive, targetDir, { allowUnencryptedLegacy: true }),
+    ).rejects.toThrow(/symlink/i);
   });
 
   it("5. QR pairing & mDNS enforce full 64-hex HTTPS pinning, LAN IPv4 filtering & loop-safe packet parsing", () => {

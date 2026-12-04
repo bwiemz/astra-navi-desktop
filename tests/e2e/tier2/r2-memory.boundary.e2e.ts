@@ -144,8 +144,15 @@ interface RecallModuleLike extends Record<string, unknown> {
 
 interface ProfileBackupModuleLike extends Record<string, unknown> {
   PROFILE_BACKUP_MAGIC: string;
-  inspectProfileBackup(archivePath: string): Promise<Record<string, unknown>>;
-  importProfileBackup(archivePath: string, targetDataDir: string): Promise<Record<string, unknown>>;
+  inspectProfileBackup(
+    archivePath: string,
+    options?: { passphrase?: string; allowUnencryptedLegacy?: boolean },
+  ): Promise<Record<string, unknown>>;
+  importProfileBackup(
+    archivePath: string,
+    targetDataDir: string,
+    options?: { passphrase?: string; allowUnencryptedLegacy?: boolean },
+  ): Promise<Record<string, unknown>>;
 }
 
 interface VaultRagIndexLike {
@@ -548,9 +555,9 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
           ),
         ),
       );
-      await expect(backupMod.importProfileBackup(zipSlipArc, targetDir)).rejects.toThrow(
-        /Unsafe or unsupported/i,
-      );
+      await expect(
+        backupMod.importProfileBackup(zipSlipArc, targetDir, { allowUnencryptedLegacy: true }),
+      ).rejects.toThrow(/Unsafe or unsupported/i);
 
       // Tampered SHA-256
       const badHashArc = join(sb.tmpDir, "tampered.astrabackup");
@@ -576,8 +583,11 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
         ),
       );
       await expect(backupMod.importProfileBackup(badHashArc, targetDir)).rejects.toThrow(
-        /Integrity check failed/i,
+        /Unencrypted profile backup/i,
       );
+      await expect(
+        backupMod.importProfileBackup(badHashArc, targetDir, { allowUnencryptedLegacy: true }),
+      ).rejects.toThrow(/Integrity check failed/i);
 
       // Uncompressed > 128 MiB gzip bomb
       const bombBuf = Buffer.alloc(129 * 1024 * 1024, 0x41);
@@ -1880,9 +1890,9 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
           ),
         ),
       );
-      await expect(backupMod.importProfileBackup(badNamePath, targetDir)).rejects.toThrow(
-        /Unsafe or unsupported/i,
-      );
+      await expect(
+        backupMod.importProfileBackup(badNamePath, targetDir, { allowUnencryptedLegacy: true }),
+      ).rejects.toThrow(/Unsafe or unsupported/i);
 
       // Duplicate entries
       const memBuf = Buffer.from('{"version":1,"memories":[]}', "utf8");
@@ -1906,7 +1916,9 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
           ),
         ),
       );
-      await expect(backupMod.inspectProfileBackup(dupPath)).rejects.toThrow(/Duplicate entry/i);
+      await expect(
+        backupMod.inspectProfileBackup(dupPath, { allowUnencryptedLegacy: true }),
+      ).rejects.toThrow(/Duplicate entry/i);
 
       // Corrupted non-gzip bytes
       const rawCorrupt = join(sb.tmpDir, "corrupt.astrabackup");

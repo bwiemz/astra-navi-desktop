@@ -196,13 +196,17 @@ interface ProfileBackupModuleLike extends Record<string, unknown> {
   exportProfileBackup(
     sourceDataDir: string,
     archivePath: string,
+    options?: { passphrase?: string; allowUnencryptedLegacy?: boolean },
   ): Promise<{
     version: number;
     exportedAt: string;
     files: { name: string; bytes: number; sha256: string }[];
     totalBytes: number;
   }>;
-  inspectProfileBackup(archivePath: string): Promise<{
+  inspectProfileBackup(
+    archivePath: string,
+    options?: { passphrase?: string; allowUnencryptedLegacy?: boolean },
+  ): Promise<{
     version: number;
     exportedAt: string;
     files: { name: string; bytes: number; sha256: string }[];
@@ -211,6 +215,7 @@ interface ProfileBackupModuleLike extends Record<string, unknown> {
   importProfileBackup(
     archivePath: string,
     targetDataDir: string,
+    options?: { passphrase?: string; allowUnencryptedLegacy?: boolean },
   ): Promise<{
     restoredFiles: string[];
     backupSnapshotDir: string | null;
@@ -814,13 +819,18 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       );
 
       const archivePath = join(sb.tmpDir, "profile.astrabackup");
-      const summary = await backupMod.exportProfileBackup(sb.dataDir, archivePath);
+      const passphrase = "e2e-profile-backup-pass-1";
+      await expect(backupMod.exportProfileBackup(sb.dataDir, archivePath)).rejects.toThrow(
+        /passphrase/i,
+      );
+      const summary = await backupMod.exportProfileBackup(sb.dataDir, archivePath, { passphrase });
       expect(summary.files.map((f) => f.name)).toEqual(
         expect.arrayContaining(["memory.json", "her.db"]),
       );
       await assertFileMode(archivePath, 0o600);
 
-      const inspected = await backupMod.inspectProfileBackup(archivePath);
+      await expect(backupMod.inspectProfileBackup(archivePath)).rejects.toThrow(/passphrase/i);
+      const inspected = await backupMod.inspectProfileBackup(archivePath, { passphrase });
       expect(inspected.files.length).toBe(summary.files.length);
       for (const fileEntry of inspected.files) {
         expect(fileEntry.sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -828,7 +838,9 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
 
       // Seed an existing config.json in targetDataDir to verify pre-restore-backups snapshot creation
       await writeFile(join(targetSb.dataDir, "config.json"), '{"old":true}', { mode: 0o600 });
-      const restoreRes = await backupMod.importProfileBackup(archivePath, targetSb.dataDir);
+      const restoreRes = await backupMod.importProfileBackup(archivePath, targetSb.dataDir, {
+        passphrase,
+      });
       expect(restoreRes.restoredFiles).toEqual(expect.arrayContaining(["memory.json", "her.db"]));
       expect(restoreRes.backupSnapshotDir).not.toBeNull();
       await assertFileMode(join(targetSb.dataDir, "memory.json"), 0o600);
@@ -2216,8 +2228,9 @@ describe("R2 Owned Memory — Tier 1 Feature Coverage", () => {
       store1.close();
 
       const archivePath = join(sb1.tmpDir, "roundtrip.astrabackup");
-      await backupMod.exportProfileBackup(sb1.dataDir, archivePath);
-      await backupMod.importProfileBackup(archivePath, sb2.dataDir);
+      const passphrase = "e2e-profile-backup-pass-2";
+      await backupMod.exportProfileBackup(sb1.dataDir, archivePath, { passphrase });
+      await backupMod.importProfileBackup(archivePath, sb2.dataDir, { passphrase });
 
       const store2 = await openTestStore(sb2);
       const mem2 = new memMod.MemoryStore(join(sb2.dataDir, "memory.json"), store2);

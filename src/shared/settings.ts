@@ -14,6 +14,7 @@ import type { UpdateCheckResult } from "./edition.ts";
 export interface ProfileBackupSummary {
   version: 1;
   exportedAt: string;
+  storeKeyMode?: "raw" | "backup-passphrase";
   files: { name: string; bytes: number; sha256: string }[];
   totalBytes: number;
 }
@@ -22,6 +23,19 @@ export interface ProfileRestoreResult {
   restoredFiles: string[];
   backupSnapshotDir: string | null;
   exportedAt: string;
+}
+
+export interface EncryptionRecoveryStatusView {
+  locked: boolean;
+  available: boolean;
+  mode: "passphrase" | "raw-key" | "os-keyring" | "unavailable";
+  reason: string | null;
+  ciphertextDetected: boolean;
+  existingCiphertextFiles: string[];
+  recoveryEnvelopeConfigured: boolean;
+  canRevealRecoveryKey: boolean;
+  canSetRecoveryPassphrase: boolean;
+  message: string | null;
 }
 
 export const TIER10_KEYS = [
@@ -143,6 +157,8 @@ export interface SettingsView {
   desktopSessionNotice?: string | null;
   /** Optional local service availability reported by the cross-platform bootstrapper. */
   bootstrapStatus?: BootstrapStatusView;
+  /** At-rest encryption and key-recovery status metadata (never includes secret keys). */
+  encryption?: EncryptionRecoveryStatusView;
   /** Default-off Tier 10 experimental capability switches. */
   tier10: Tier10Settings;
 }
@@ -529,8 +545,34 @@ export interface SettingsBridge {
   exportSupportBundle(): Promise<SupportBundleResultView>;
   checkUpdates(): Promise<UpdateCheckResult>;
   clearSafeMode(): Promise<SettingsView>;
-  exportProfileBackup(): Promise<ProfileBackupActionResult>;
-  importProfileBackup(): Promise<ProfileRestoreActionResult>;
+  exportProfileBackup(input: { passphrase: string }): Promise<ProfileBackupActionResult>;
+  importProfileBackup(input: { passphrase: string }): Promise<ProfileRestoreActionResult>;
+  getEncryptionStatus(): Promise<EncryptionRecoveryStatusView>;
+  retryKeyringUnlock(): Promise<
+    | { ok: true; status: EncryptionRecoveryStatusView }
+    | { ok: false; error: string; status: EncryptionRecoveryStatusView }
+  >;
+  recoverEncryption(input: {
+    recoveryKey?: string;
+    recoveryPassphrase?: string;
+  }): Promise<
+    | {
+        ok: true;
+        method: "recovery-key" | "recovery-envelope" | "passphrase";
+        reboundToKeyring: boolean;
+        status: EncryptionRecoveryStatusView;
+      }
+    | { ok: false; error: string }
+  >;
+  quarantineLockedData(input: { confirmText: string }): Promise<
+    | { ok: true; quarantineDir: string | null; movedFiles: string[] }
+    | { ok: false; error: string }
+  >;
+  revealRecoveryKey(): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
+  setRecoveryPassphrase(input: { passphrase: string }): Promise<
+    | { ok: true; status: EncryptionRecoveryStatusView }
+    | { ok: false; error: string }
+  >;
   checkDiskSpace(tier: string): Promise<DiskSpaceCheckView>;
   downloadStatus(): Promise<ModelDownloadStatusView>;
   pauseBrainDownload(): Promise<ModelDownloadStatusView>;

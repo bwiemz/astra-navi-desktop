@@ -1,3 +1,10 @@
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import type { EncryptedStoreOptions, KeyringSecretBackend } from "./encryptedStore.ts";
+
 export const PRIVATE_KEY_BLOCK_RE =
   /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
 export const PRIVATE_KEY_HEADER_RE =
@@ -76,5 +83,414 @@ export function resolveLocalSecretBackend(
     degraded: true,
     notice:
       "No Linux Secret Service daemon (gnome-keyring / KWallet) detected; cleanly using 0600 owner-only key file.",
+  };
+}
+
+const KEY_LENGTH = 32;
+
+export interface OsKeyringProbeResult {
+  available: boolean;
+  backendName: "secret-tool" | "kwallet-query" | "macos-keychain" | "windows-dpapi" | "none";
+  keyring?: KeyringSecretBackend;
+  probe: LocalSecretBackendProbe;
+}
+
+export interface CreateOsKeyringOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  commandExists?: (cmd: string) => boolean;
+  fileExists?: (path: string) => boolean;
+  execSyncImpl?: (
+    file: string,
+    args: readonly string[],
+    options: ExecFileSyncOptionsWithStringEncoding,
+  ) => string;
+}
+
+function defaultCommandExists(cmd: string, env: NodeJS.ProcessEnv, fileExists: (p: string) => boolean): boolean {
+  const pathRaw = env["PATH"] ?? "";
+  for (const dir of pathRaw.split(delimiter)) {
+    if (!dir) continue;
+    if (fileExists(join(dir, cmd))) return true;
+  }
+  return false;
+}
+
+function hashKeyAccount(keyId: string): string {
+  const digest = createHash("sha256").update(keyId, "utf8").digest("hex").slice(0, 32);
+  return `astra-navi-${digest}`;
+}
+
+function decodeBase64Key(raw: string): Buffer {
+  const buf = Buffer.from(raw.trim(), "base64");
+  if (buf.length !== KEY_LENGTH) {
+    throw new Error(`OS keyring entry decoded to invalid length (${buf.length} bytes).`);
+  }
+  return buf;
+}
+
+function extractExecErrorInfo(error: unknown): { status: number | null; stderr: string; stdout: string } {
+  const rec = error as { status?: unknown; stderr?: unknown; stdout?: unknown; message?: unknown };
+  const status = typeof rec.status === "number" ? rec.status : null;
+  const stderr =
+    typeof rec.stderr === "string"
+      ? rec.stderr
+      : Buffer.isBuffer(rec.stderr)
+        ? rec.stderr.toString("utf8")
+        : "";
+  const stdout =
+    typeof rec.stdout === "string"
+      ? rec.stdout
+      : Buffer.isBuffer(rec.stdout)
+        ? rec.stdout.toString("utf8")
+        : "";
+  return { status, stderr: stderr.trim(), stdout: stdout.trim() };
+}
+
+/**
+ * Creates a headless Node/CLI OS keychain backend (`secret-tool` / `kwallet-query` on Linux
+ * when D-Bus session is active, `security` on macOS, DPAPI `CurrentUser` on Windows).
+ * Returns `{ available: false }` when no OS credential service is reachable.
+ */
+export function createOsKeyringBackend(options: CreateOsKeyringOptions = {}): OsKeyringProbeResult {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const fileExists = options.fileExists ?? existsSync;
+  const cmdExists = options.commandExists ?? ((cmd: string) => defaultCommandExists(cmd, env, fileExists));
+  const runSync =
+    options.execSyncImpl ??
+    ((file: string, args: readonly string[], execOpts: ExecFileSyncOptionsWithStringEncoding) =>
+      execFileSync(file, [...args], execOpts));
+
+  if (platform === "linux") {
+    const hasDbus = Boolean(env["DBUS_SESSION_BUS_ADDRESS"]?.trim());
+    if (!hasDbus) {
+      return {
+        available: false,
+        backendName: "none",
+        probe: { platform, safeStorageAvailable: false, hasSecretService: false },
+      };
+    }
+
+    if (cmdExists("secret-tool")) {
+      const keyring: KeyringSecretBackend = {
+        getSecret(keyId: string): Buffer | null {
+          const account = hashKeyAccount(keyId);
+          try {
+            const out = runSync(
+              "secret-tool",
+              ["lookup", "application", "astra-navi", "key-id", account],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env },
+            );
+            if (!out.trim()) return null;
+            return decodeBase64Key(out);
+          } catch (error) {
+            const info = extractExecErrorInfo(error);
+            if (info.status === 1 && info.stderr === "" && info.stdout === "") {
+              return null;
+            }
+            throw new Error(
+              `Linux Secret Service lookup failed (${info.stderr || (error instanceof Error ? error.message : String(error))}).`,
+              { cause: error },
+            );
+          }
+        },
+        setSecret(keyId: string, secret: Buffer): void {
+          if (secret.length !== KEY_LENGTH) {
+            throw new Error(`OS keyring secret must be ${KEY_LENGTH} bytes.`);
+          }
+          const account = hashKeyAccount(keyId);
+          runSync(
+            "secret-tool",
+            ["store", "--label=Astra Navi Key", "application", "astra-navi", "key-id", account],
+            {
+              encoding: "utf8",
+              input: secret.toString("base64"),
+              stdio: ["pipe", "ignore", "pipe"],
+              timeout: 5000,
+              env,
+            },
+          );
+        },
+      };
+      return {
+        available: true,
+        backendName: "secret-tool",
+        keyring,
+        probe: { platform, safeStorageAvailable: true, hasSecretService: true },
+      };
+    }
+
+    if (cmdExists("kwallet-query")) {
+      const keyring: KeyringSecretBackend = {
+        getSecret(keyId: string): Buffer | null {
+          const account = hashKeyAccount(keyId);
+          try {
+            const out = runSync(
+              "kwallet-query",
+              ["-r", account, "kdewallet", "-f", "astra-navi"],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env },
+            );
+            if (!out.trim()) return null;
+            return decodeBase64Key(out);
+          } catch (error) {
+            const info = extractExecErrorInfo(error);
+            const combined = `${info.stderr} ${info.stdout}`.toLowerCase();
+            if (
+              info.status === 1 &&
+              (combined === " " ||
+                combined.includes("failed to read") ||
+                combined.includes("does not exist"))
+            ) {
+              return null;
+            }
+            throw new Error(
+              `KWallet lookup failed (${info.stderr || (error instanceof Error ? error.message : String(error))}).`,
+              { cause: error },
+            );
+          }
+        },
+        setSecret(keyId: string, secret: Buffer): void {
+          if (secret.length !== KEY_LENGTH) {
+            throw new Error(`OS keyring secret must be ${KEY_LENGTH} bytes.`);
+          }
+          const account = hashKeyAccount(keyId);
+          runSync("kwallet-query", ["-w", account, "kdewallet", "-f", "astra-navi"], {
+            encoding: "utf8",
+            input: secret.toString("base64"),
+            stdio: ["pipe", "ignore", "pipe"],
+            timeout: 5000,
+            env,
+          });
+        },
+      };
+      return {
+        available: true,
+        backendName: "kwallet-query",
+        keyring,
+        probe: { platform, safeStorageAvailable: true, hasSecretService: true },
+      };
+    }
+
+    return {
+      available: false,
+      backendName: "none",
+      probe: { platform, safeStorageAvailable: false, hasSecretService: false },
+    };
+  }
+
+  if (platform === "darwin") {
+    const securityBin = fileExists("/usr/bin/security") ? "/usr/bin/security" : "security";
+    if (!fileExists("/usr/bin/security") && !cmdExists("security")) {
+      return {
+        available: false,
+        backendName: "none",
+        probe: { platform, safeStorageAvailable: false },
+      };
+    }
+    const keyring: KeyringSecretBackend = {
+      getSecret(keyId: string): Buffer | null {
+        const account = hashKeyAccount(keyId);
+        try {
+          const out = runSync(
+            securityBin,
+            ["find-generic-password", "-s", "astra-navi", "-a", account, "-w"],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env },
+          );
+          if (!out.trim()) return null;
+          return decodeBase64Key(out);
+        } catch (error) {
+          const info = extractExecErrorInfo(error);
+          if (
+            info.status === 44 ||
+            /could not be found in the keychain/i.test(info.stderr)
+          ) {
+            return null;
+          }
+          throw new Error(
+            `macOS Keychain lookup failed (${info.stderr || (error instanceof Error ? error.message : String(error))}).`,
+            { cause: error },
+          );
+        }
+      },
+      setSecret(keyId: string, secret: Buffer): void {
+        if (secret.length !== KEY_LENGTH) {
+          throw new Error(`OS keyring secret must be ${KEY_LENGTH} bytes.`);
+        }
+        const account = hashKeyAccount(keyId);
+        const secretB64 = secret.toString("base64");
+        runSync(securityBin, ["-i"], {
+          encoding: "utf8",
+          input: `add-generic-password -U -s astra-navi -a ${account} -w ${secretB64}\n`,
+          stdio: ["pipe", "ignore", "pipe"],
+          timeout: 5000,
+          env,
+        });
+      },
+    };
+    return {
+      available: true,
+      backendName: "macos-keychain",
+      keyring,
+      probe: { platform, safeStorageAvailable: true },
+    };
+  }
+
+  if (platform === "win32") {
+    const systemRoot = env["SystemRoot"]?.trim() || "C:\\Windows";
+    const psDefault = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const psBin = fileExists(psDefault)
+      ? psDefault
+      : cmdExists("powershell.exe")
+        ? "powershell.exe"
+        : null;
+    if (!psBin) {
+      return {
+        available: false,
+        backendName: "none",
+        probe: { platform, safeStorageAvailable: false },
+      };
+    }
+    const localAppData = env["LOCALAPPDATA"]?.trim() || join(homedir(), "AppData", "Local");
+    const keystoreDir = join(localAppData, "astra-navi", "keystore");
+
+    const keyring: KeyringSecretBackend = {
+      getSecret(keyId: string): Buffer | null {
+        const blobPath = join(keystoreDir, `${hashKeyAccount(keyId)}.dpapi`);
+        if (!fileExists(blobPath)) return null;
+        const pathB64 = Buffer.from(blobPath, "utf8").toString("base64");
+        const script = [
+          "$ErrorActionPreference = 'Stop'",
+          "Add-Type -AssemblyName System.Security",
+          `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}'))`,
+          "$enc = [System.IO.File]::ReadAllBytes($p)",
+          "$dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+          "[System.Console]::Out.Write([System.Convert]::ToBase64String($dec))",
+        ].join("\n");
+        const out = runSync(psBin, ["-NoProfile", "-NonInteractive", "-Command", "-"], {
+          encoding: "utf8",
+          input: script,
+          stdio: ["pipe", "pipe", "pipe"],
+          timeout: 10_000,
+          env,
+        });
+        return decodeBase64Key(out);
+      },
+      setSecret(keyId: string, secret: Buffer): void {
+        if (secret.length !== KEY_LENGTH) {
+          throw new Error(`OS keyring secret must be ${KEY_LENGTH} bytes.`);
+        }
+        mkdirSync(keystoreDir, { recursive: true, mode: 0o700 });
+        const blobPath = join(keystoreDir, `${hashKeyAccount(keyId)}.dpapi`);
+        const pathB64 = Buffer.from(blobPath, "utf8").toString("base64");
+        const secretB64 = secret.toString("base64");
+        const script = [
+          "$ErrorActionPreference = 'Stop'",
+          "Add-Type -AssemblyName System.Security",
+          `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}'))`,
+          `$raw = [System.Convert]::FromBase64String('${secretB64}')`,
+          "$enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+          "$tmp = \"$p.\" + [System.Guid]::NewGuid().ToString('N') + '.tmp'",
+          "[System.IO.File]::WriteAllBytes($tmp, $enc)",
+          "Move-Item -LiteralPath $tmp -Destination $p -Force",
+        ].join("\n");
+        runSync(psBin, ["-NoProfile", "-NonInteractive", "-Command", "-"], {
+          encoding: "utf8",
+          input: script,
+          stdio: ["pipe", "ignore", "pipe"],
+          timeout: 10_000,
+          env,
+        });
+      },
+    };
+    return {
+      available: true,
+      backendName: "windows-dpapi",
+      keyring,
+      probe: { platform, safeStorageAvailable: true },
+    };
+  }
+
+  return {
+    available: false,
+    backendName: "none",
+    probe: { platform, safeStorageAvailable: false, hasSecretService: false },
+  };
+}
+
+export interface ResolveDefaultEncryptedStoreInput {
+  dataDir: string;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
+  env?: NodeJS.ProcessEnv;
+  osKeyringFactory?: () => OsKeyringProbeResult;
+}
+
+/**
+ * Resolves `EncryptedStoreOptions` for runtime entry points (`AstraDaemon`, `LocalApiServer`,
+ * `McpServer`) from an explicit passphrase, Electron `safeStorage` / injected keyring,
+ * `ASTRA_NAVI_PASSPHRASE`, or the headless OS keychain. Never defaults to sibling `.memory.key`
+ * and never falls back to a static key.
+ */
+export function resolveDefaultEncryptedStoreOptions(
+  options: ResolveDefaultEncryptedStoreInput,
+): EncryptedStoreOptions {
+  const env = options.env ?? process.env;
+  const envPassphrase = env["ASTRA_NAVI_PASSPHRASE"];
+  const validEnvPassphrase =
+    typeof envPassphrase === "string" && envPassphrase.trim().length > 0 ? envPassphrase : undefined;
+
+  if (options.passphrase !== undefined) {
+    return {
+      dataDir: options.dataDir,
+      passphrase: options.passphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
+
+  if (options.keyring) {
+    const probe = options.secretBackend ?? {
+      platform: process.platform,
+      safeStorageAvailable: true,
+      hasSecretService: true,
+    };
+    return {
+      dataDir: options.dataDir,
+      keyring: options.keyring,
+      secretBackend: probe,
+    };
+  }
+
+  if (
+    options.secretBackend !== undefined &&
+    resolveLocalSecretBackend(options.secretBackend).backend !== "os-keyring"
+  ) {
+    return {
+      dataDir: options.dataDir,
+      secretBackend: options.secretBackend,
+    };
+  }
+
+  if (validEnvPassphrase) {
+    return {
+      dataDir: options.dataDir,
+      passphrase: validEnvPassphrase,
+      ...(options.secretBackend ? { secretBackend: options.secretBackend } : {}),
+    };
+  }
+
+  const osProbe = (options.osKeyringFactory ?? (() => createOsKeyringBackend({ env })))();
+  if (osProbe.available && osProbe.keyring) {
+    return {
+      dataDir: options.dataDir,
+      keyring: osProbe.keyring,
+      secretBackend: osProbe.probe,
+    };
+  }
+
+  return {
+    dataDir: options.dataDir,
+    secretBackend: options.secretBackend ?? osProbe.probe,
   };
 }

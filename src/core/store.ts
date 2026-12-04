@@ -1,7 +1,14 @@
-import { chmodSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  createSqlitePreMigrationBackupSync,
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  migrateStorePlaintextToSealedSync,
+  probeSqliteMigrationNeedSync,
+} from "./encryptedStore.ts";
+import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 
 /**
  * Her records in one database file on this computer: the conversations word for word
@@ -237,13 +244,55 @@ export class HerStore {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private readonly encryptedStoreRef: EncryptedStore | null;
+  private txDepth = 0;
   private closed = false;
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
     this.filePath = file;
-    this.encryptedStoreRef = options.encryptedStore ?? null;
     const onDisk = file !== ":memory:";
+    if (onDisk) {
+      for (const [candidate, label] of [
+        [file, "SQLite database"],
+        [`${file}-wal`, "WAL file"],
+        [`${file}-shm`, "SHM file"],
+      ] as const) {
+        try {
+          const st = lstatSync(candidate);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Refused symlink ${label} "${basename(candidate)}".`);
+          }
+          if (!st.isFile()) {
+            throw new Error(`Refused non-regular ${label} "${basename(candidate)}".`);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+    }
+    let resolvedEncryptedStore = options.encryptedStore ?? null;
+    if (
+      !resolvedEncryptedStore &&
+      onDisk &&
+      detectExistingCiphertextSync(dirname(file)).length > 0
+    ) {
+      resolvedEncryptedStore = new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({ dataDir: dirname(file) }),
+      );
+    }
+    this.encryptedStoreRef = resolvedEncryptedStore;
+    this.encryptedStoreRef?.verifyKeyAccess();
+    if (onDisk && existsSync(file)) {
+      const probe = probeSqliteMigrationNeedSync(file, LAYOUT_VERSION, this.encryptedStoreRef);
+      if (probe.foundVersion > LAYOUT_VERSION) {
+        throw new StoreFromTheFuture(probe.foundVersion);
+      }
+      if (probe.needsSchemaUpgrade || probe.needsSealMigration) {
+        createSqlitePreMigrationBackupSync(file, probe.foundVersion, this.encryptedStoreRef);
+      }
+    }
     if (onDisk) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     }
@@ -257,11 +306,50 @@ export class HerStore {
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
+      this.migratePlaintextToSealedIfNeeded();
+      if (onDisk && this.encryptedStoreRef) {
+        let walSize = 0;
+        try {
+          walSize = lstatSync(`${file}-wal`).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        if (walSize > 0) {
+          const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+            | { busy?: number }
+            | undefined;
+          if (Number(ckpt?.busy ?? 0) !== 0) {
+            throw new Error(
+              `HerStore open WAL checkpoint was blocked by a busy reader on "${basename(file)}-wal".`,
+            );
+          }
+          try {
+            const remainingWalSize = lstatSync(`${file}-wal`).size;
+            if (remainingWalSize > 0) {
+              throw new Error(
+                `HerStore open WAL checkpoint failed to truncate "${basename(file)}-wal" (${remainingWalSize} bytes remain).`,
+              );
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw error;
+            }
+          }
+        }
+      }
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  /** Seals any remaining plaintext SQLite rows/FTS5 tables and vacuums when `EncryptedStore` is active. */
+  migratePlaintextToSealedIfNeeded(): boolean {
+    if (this.closed || !this.encryptedStoreRef) return false;
+    return migrateStorePlaintextToSealedSync(this, this.db, this.encryptedStoreRef);
   }
 
   private bringUpToDate(): void {
@@ -271,6 +359,7 @@ export class HerStore {
       const step = LAYOUT[version];
       if (step === undefined) break;
       this.db.exec("BEGIN IMMEDIATE");
+      this.txDepth += 1;
       try {
         this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
@@ -278,6 +367,8 @@ export class HerStore {
       } catch (error) {
         this.db.exec("ROLLBACK");
         throw error;
+      } finally {
+        this.txDepth = Math.max(0, this.txDepth - 1);
       }
     }
   }
@@ -309,14 +400,28 @@ export class HerStore {
 
   /** Does all of `work` or none of it. */
   together<Result>(work: () => Result): Result {
-    this.db.exec("BEGIN IMMEDIATE");
+    const nested = this.txDepth > 0;
+    const savepoint = nested ? `sp_${this.txDepth}` : null;
+    this.db.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    this.txDepth += 1;
     try {
       const result = work();
-      this.db.exec("COMMIT");
+      this.db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        if (savepoint) {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } else {
+          this.db.exec("ROLLBACK");
+        }
+      } catch {
+        // ignore rollback error if SQLite already rolled back
+      }
       throw error;
+    } finally {
+      this.txDepth = Math.max(0, this.txDepth - 1);
     }
   }
 
@@ -346,14 +451,37 @@ export class HerStore {
     }
   }
 
-  /** Reclaims unused pages during idle/nightly hygiene without failing when closed or busy. */
-  vacuum(): void {
-    if (this.closed) return;
+  /**
+   * Reclaims unused pages and truncates the WAL to zero bytes.
+   * When `options.strict` is true, throws if closed, inside a transaction, or if the
+   * trailing WAL checkpoint reports a busy reader.
+   */
+  vacuum(options?: { strict?: boolean }): boolean {
+    const strict = options?.strict === true;
+    if (this.closed) {
+      if (strict) throw new Error("Cannot VACUUM a closed HerStore.");
+      return false;
+    }
+    if (this.txDepth > 0) {
+      if (strict) throw new Error("Cannot VACUUM inside an active HerStore transaction.");
+      return false;
+    }
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       this.db.exec("VACUUM");
-    } catch {
-      // Skipped cleanly when in-memory/busy.
+      const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+        | { busy?: number }
+        | undefined;
+      if (this.filePath !== ":memory:" && Number(ckpt?.busy ?? 0) !== 0) {
+        if (strict) {
+          throw new Error("HerStore.vacuum() trailing WAL checkpoint was blocked by a busy reader.");
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (strict) throw error;
+      return false;
     }
   }
 

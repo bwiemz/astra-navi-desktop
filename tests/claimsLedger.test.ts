@@ -242,7 +242,7 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
     }
   });
 
-  it("ensures M2–M5 unimplemented capabilities are marked planned/downgraded (never verified in M1)", () => {
+  it("ensures M3–M5 unimplemented capabilities remain marked planned/downgraded while M2 is verified", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
@@ -251,20 +251,6 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       expectedStatus: string;
       matcher: (row: ClaimRow) => boolean;
     }> = [
-      {
-        label: "M2 EncryptedStore default daemon/safeStorage wiring & VACUUM",
-        expectedStatus: "planned (M2)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/encryptedStore.ts") &&
-          r.summary.includes("EncryptedStore"),
-      },
-      {
-        label: "M2 passphrase-encrypted .anprof Settings export & key-loss recovery",
-        expectedStatus: "planned (M2)",
-        matcher: (r) =>
-          r.codeLocations.includes("src/core/profileBackup.ts") &&
-          r.summary.toLowerCase().includes("passphrase"),
-      },
       {
         label: "M3 LocalApiServer strictly read-only & McpServer opt-in hardening",
         expectedStatus: "planned (M3)",
@@ -337,18 +323,18 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       const matching = rows.filter(bucket.matcher);
       expect(matching.length, `Missing ledger row for ${bucket.label}`).toBeGreaterThan(0);
       for (const row of matching) {
-        expect(row.status, `${row.id} (${bucket.label}) must not be verified in M1`).toBe(
+        expect(row.status, `${row.id} (${bucket.label}) must remain ${bucket.expectedStatus}`).toBe(
           bucket.expectedStatus,
         );
       }
     }
   });
 
-  it("ensures every M1 F01–F08b fix has a verified claim in docs/CLAIMS.md", () => {
+  it("ensures every M1 F01–F08b and M2 F10–F12 fix has a verified claim in docs/CLAIMS.md", () => {
     const markdown = readFileSync(ledgerPath, "utf8");
     const { rows } = parseClaimsLedger(markdown);
 
-    const requiredM1Checks: Array<{ label: string; testFile: string }> = [
+    const requiredVerifiedChecks: Array<{ label: string; testFile: string }> = [
       { label: "F01 cross-OS sensitive paths", testFile: "tests/permissions.test.ts" },
       { label: "F01 startup folder write blocks & F04 grants", testFile: "tests/capabilityGrants.test.ts" },
       { label: "F02 workspace undo safety", testFile: "tests/snapshotUndo.test.ts" },
@@ -359,13 +345,18 @@ describe("docs/CLAIMS.md Claims Ledger Integrity (F09)", () => {
       { label: "F05b support bundle key scrubbing", testFile: "tests/supportBundle.test.ts" },
       { label: "F07 Electron security baseline", testFile: "tests/electronSecurityBaseline.test.ts" },
       { label: "F08b default boot baseline", testFile: "tests/defaultBoot.test.ts" },
+      { label: "F10 EncryptedStore daemon & safeStorage wiring", testFile: "tests/m2EncryptionWiring.test.ts" },
+      { label: "F10 safeStorage keyring adapters", testFile: "tests/safeStorageKeyring.test.ts" },
+      { label: "F11 safe DB migrations, VACUUM & plaintext canary", testFile: "tests/plaintextCanary.test.ts" },
+      { label: "F12 passphrase .anprof & key-loss recovery", testFile: "tests/profileBackupAndRecovery.test.ts" },
+      { label: "F12 Settings IPC backup & recovery handlers", testFile: "tests/settingsIpcHandlers.test.ts" },
     ];
 
-    for (const check of requiredM1Checks) {
+    for (const check of requiredVerifiedChecks) {
       const hasVerifiedRow = rows.some(
         (r) => r.status === "verified" && r.provingTests.includes(`\`${check.testFile}\``),
       );
-      expect(hasVerifiedRow, `Missing verified M1 claim for ${check.label}`).toBe(true);
+      expect(hasVerifiedRow, `Missing verified claim for ${check.label}`).toBe(true);
     }
   });
 });

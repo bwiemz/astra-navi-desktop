@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,16 @@ hfEnv.allowRemoteModels = false;
 const rawCallerDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
 const hasCallerDataDir = typeof rawCallerDataDir === "string" && rawCallerDataDir.length > 0;
 const callerDataDir = hasCallerDataDir ? rawCallerDataDir : undefined;
+
+const rawCallerPassphrase = process.env["ASTRA_NAVI_PASSPHRASE"];
+const hasCallerPassphrase = typeof rawCallerPassphrase === "string" && rawCallerPassphrase.length > 0;
+const ownedPassphrase = hasCallerPassphrase
+  ? rawCallerPassphrase
+  : randomBytes(32).toString("hex");
+
+if (!hasCallerPassphrase) {
+  process.env["ASTRA_NAVI_PASSPHRASE"] = ownedPassphrase;
+}
 
 let ownedTempDir: string | null = hasCallerDataDir
   ? null
@@ -32,6 +43,7 @@ function applyIsolatedDataDir(): void {
   } else {
     process.env["ASTRA_NAVI_DATA_DIR"] = ensureOwnedTempDir();
   }
+  process.env["ASTRA_NAVI_PASSPHRASE"] = ownedPassphrase;
 }
 
 beforeAll(() => {
@@ -54,5 +66,12 @@ afterAll(() => {
     delete process.env["ASTRA_NAVI_DATA_DIR"];
   } else {
     process.env["ASTRA_NAVI_DATA_DIR"] = rawCallerDataDir;
+  }
+  if (hasCallerPassphrase) {
+    process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
+  } else if (rawCallerPassphrase === undefined) {
+    delete process.env["ASTRA_NAVI_PASSPHRASE"];
+  } else {
+    process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
   }
 });

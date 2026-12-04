@@ -125,3 +125,48 @@ export const SettingsPatchSchema = z
   })
   .partial()
   .strict();
+
+export const ProfileBackupPassphraseSchema = z
+  .object({
+    passphrase: z
+      .string()
+      .min(1)
+      .max(512)
+      .refine(
+        (value) => value.trim().length > 0,
+        "Profile backup passphrase cannot be empty or whitespace-only.",
+      ),
+  })
+  .strict();
+
+export const RecoverEncryptionSchema = z
+  .object({
+    recoveryKey: z.string().max(256).optional(),
+    recoveryPassphrase: z.string().max(512).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      (typeof value.recoveryKey === "string" && value.recoveryKey.trim().length > 0) ||
+      (typeof value.recoveryPassphrase === "string" && value.recoveryPassphrase.trim().length > 0),
+    "Provide a recovery key or recovery passphrase.",
+  );
+
+export const QuarantineLockedDataSchema = z
+  .object({
+    confirmText: z.string().max(32),
+  })
+  .strict();
+
+export const RecoveryPassphraseSchema = z
+  .object({
+    passphrase: z
+      .string()
+      .min(1)
+      .max(512)
+      .refine(
+        (value) => value.trim().length > 0,
+        "Recovery passphrase cannot be empty or whitespace-only.",
+      ),
+  })
+  .strict();

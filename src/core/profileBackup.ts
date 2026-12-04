@@ -9,21 +9,34 @@ import {
 import {
   chmod,
   constants as fsConstants,
-  copyFile,
   lstat,
   mkdir,
+  mkdtemp,
   open,
-  readFile,
+  readdir,
   realpath,
   rename,
   rm,
-  stat,
 } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
 import type { ProfileBackupSummary, ProfileRestoreResult } from "../shared/settings.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  KeyUnavailableError,
+  type KeyringSecretBackend,
+} from "./encryptedStore.ts";
+import {
+  isRecoveryEnvelopeTarget,
+  quarantineLockedDataDir,
+  type QuarantineLockedDataDirResult,
+} from "./keyRecovery.ts";
 import { isInside } from "./riskRules.ts";
+import { resolveLocalSecretBackend, type LocalSecretBackendProbe } from "./secrets.ts";
 
 export type { ProfileBackupSummary, ProfileRestoreResult };
 
@@ -34,9 +47,17 @@ export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
+const PORTABLE_ENCRYPTED_FILES = new Set(["memory.enc", "conversations.enc", "her.db"]);
 
 export interface ProfileBackupCryptoOptions {
   passphrase?: string;
+  allowUnencryptedLegacy?: boolean;
+  encryptedStore?: EncryptedStore;
+  targetEncryptedStore?: EncryptedStore;
+  lockedRecoveryKeyring?: {
+    keyring: KeyringSecretBackend;
+    secretBackend?: LocalSecretBackendProbe;
+  };
 }
 
 export const PROFILE_STATE_FILES = [
@@ -77,8 +98,16 @@ const ProfileBackupSchema = z.object({
   magic: z.literal(PROFILE_BACKUP_MAGIC),
   version: z.literal(1),
   exportedAt: z.string().min(1).max(64),
+  storeKeyMode: z.enum(["raw", "backup-passphrase"]).optional(),
   files: z.array(BackupFileSchema).max(32),
 });
+
+function requireNonEmptyPassphrase(passphrase: unknown, message: string): string {
+  if (typeof passphrase !== "string" || passphrase.trim().length === 0) {
+    throw new Error(message);
+  }
+  return passphrase;
+}
 
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -104,18 +133,45 @@ async function assertNotSymlinkIfExists(path: string, label: string): Promise<vo
   }
 }
 
-async function readArchiveBounded(archivePath: string): Promise<Buffer> {
-  await assertNotSymlinkIfExists(archivePath, "profile archive");
-  const st = await stat(archivePath);
+async function readRegularFileBounded(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refused symlink ${label}: "${basename(filePath)}".`);
+  }
   if (!st.isFile()) {
-    throw new Error("Profile archive path is not a regular file.");
+    throw new Error(`Refused non-regular ${label}: "${basename(filePath)}".`);
   }
-  if (st.size > MAX_ARCHIVE_COMPRESSED_BYTES) {
-    throw new Error(
-      `Profile archive (${st.size} bytes) exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} byte compressed limit.`,
-    );
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow | nonBlock);
+  try {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile()) {
+      throw new Error(`Refused non-regular ${label}: "${basename(filePath)}".`);
+    }
+    if (fdStat.size > maxBytes) {
+      throw new Error(
+        `${label} "${basename(filePath)}" (${fdStat.size} bytes) exceeds ${maxBytes} byte limit.`,
+      );
+    }
+    const buf = await handle.readFile();
+    if (buf.length > maxBytes) {
+      throw new Error(
+        `${label} "${basename(filePath)}" (${buf.length} bytes) exceeds ${maxBytes} byte limit.`,
+      );
+    }
+    return buf;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
-  return readFile(archivePath);
+}
+
+async function readArchiveBounded(archivePath: string): Promise<Buffer> {
+  return readRegularFileBounded(archivePath, MAX_ARCHIVE_COMPRESSED_BYTES, "profile archive");
 }
 
 async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<void> {
@@ -142,12 +198,13 @@ async function writeAtomicPrivate(targetPath: string, bytes: Buffer): Promise<vo
 }
 
 function encryptBackupJson(plainJson: string, passphrase: string): string {
-  if (!passphrase) {
-    throw new Error("Profile backup passphrase cannot be empty.");
-  }
+  const validPassphrase = requireNonEmptyPassphrase(
+    passphrase,
+    "Profile backup passphrase cannot be empty or whitespace-only.",
+  );
   const salt = randomBytes(32);
   const iv = randomBytes(12);
-  const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
+  const key = scryptSync(validPassphrase, salt, 32, SCRYPT_PARAMS);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(PROFILE_BACKUP_ENC_MAGIC, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(plainJson, "utf8"), cipher.final()]);
@@ -167,9 +224,10 @@ function decryptBackupJson(
   enc: z.infer<typeof EncryptedProfileSchema>,
   passphrase: string | undefined,
 ): unknown {
-  if (!passphrase) {
-    throw new Error("Encrypted profile backup requires a passphrase.");
-  }
+  const validPassphrase = requireNonEmptyPassphrase(
+    passphrase,
+    "Encrypted profile backup requires a non-empty passphrase.",
+  );
   const salt = Buffer.from(enc.salt, "base64");
   const iv = Buffer.from(enc.iv, "base64");
   const tag = Buffer.from(enc.tag, "base64");
@@ -177,7 +235,7 @@ function decryptBackupJson(
   if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
     throw new Error("Invalid encrypted profile backup parameters.");
   }
-  const key = scryptSync(passphrase, salt, 32, SCRYPT_PARAMS);
+  const key = scryptSync(validPassphrase, salt, 32, SCRYPT_PARAMS);
   const decipher = createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAAD(Buffer.from(PROFILE_BACKUP_ENC_MAGIC, "utf8"));
   decipher.setAuthTag(tag);
@@ -185,35 +243,118 @@ function decryptBackupJson(
   return JSON.parse(plain);
 }
 
+async function assertSqliteFilesSafe(dataDir: string): Promise<void> {
+  for (const [name, label] of [
+    ["her.db", "SQLite database"],
+    ["her.db-wal", "SQLite WAL file"],
+    ["her.db-shm", "SQLite SHM file"],
+  ] as const) {
+    const candidate = join(dataDir, name);
+    try {
+      const st = await lstat(candidate);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlink ${label}: "${name}".`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`Refused non-regular ${label}: "${name}".`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+}
+
+async function readConsolidatedHerDb(sourceDataDir: string): Promise<Buffer | null> {
+  const dbPath = join(sourceDataDir, "her.db");
+  let dbBytes: Buffer;
+  try {
+    dbBytes = await readRegularFileBounded(dbPath, MAX_SINGLE_FILE_BYTES, "state file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+
+  const walPath = join(sourceDataDir, "her.db-wal");
+  let walBytes: Buffer | null = null;
+  try {
+    const candidateWal = await readRegularFileBounded(
+      walPath,
+      MAX_SINGLE_FILE_BYTES,
+      "SQLite WAL file",
+    );
+    if (candidateWal.length > 0) {
+      walBytes = candidateWal;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  if (!walBytes) {
+    return dbBytes;
+  }
+
+  const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-wal-"));
+  let tmpDb: DatabaseSync | null = null;
+  try {
+    await chmod(stageDir, 0o700);
+    const tmpDbPath = join(stageDir, "her.db");
+    await writeAtomicPrivate(tmpDbPath, dbBytes);
+    await writeAtomicPrivate(`${tmpDbPath}-wal`, walBytes);
+    tmpDb = new DatabaseSync(tmpDbPath);
+    tmpDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    tmpDb.close();
+    tmpDb = null;
+    return await readRegularFileBounded(tmpDbPath, MAX_SINGLE_FILE_BYTES, "consolidated SQLite DB");
+  } finally {
+    if (tmpDb) {
+      try {
+        tmpDb.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /**
  * Bundles user companion state (config, memory, standing orders, agenda, reminders,
- * missions, routines, play log, and SQLite DB) into one gzipped, SHA-256 verified archive.
+ * missions, routines, play log, and SQLite DB) into one mandatory passphrase-encrypted,
+ * gzipped, SHA-256 verified archive.
  */
 export async function exportProfileBackup(
   sourceDataDir: string,
   archivePath: string,
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileBackupSummary> {
-  if (options.passphrase !== undefined && options.passphrase.length === 0) {
-    throw new Error("Profile backup passphrase cannot be empty.");
-  }
+  const passphrase = requireNonEmptyPassphrase(
+    options.passphrase,
+    "Profile backup passphrase is required and cannot be empty or whitespace-only.",
+  );
   await assertNotSymlinkIfExists(sourceDataDir, "source data directory");
+  await assertSqliteFilesSafe(sourceDataDir);
+
+  if (options.encryptedStore) {
+    options.encryptedStore.verifyKeyAccess();
+  }
+
   const packed: z.infer<typeof BackupFileSchema>[] = [];
   let totalBytes = 0;
 
   for (const name of PROFILE_STATE_FILES) {
     const full = join(sourceDataDir, name);
-    await assertNotSymlinkIfExists(full, "state file");
     let raw: Buffer;
-    try {
-      const st = await lstat(full);
-      if (!st.isFile() || st.size > MAX_SINGLE_FILE_BYTES) {
-        throw new Error(`State file "${name}" exceeds safe export limits.`);
+    if (name === "her.db") {
+      const consolidated = await readConsolidatedHerDb(sourceDataDir);
+      if (consolidated === null) continue;
+      raw = consolidated;
+    } else {
+      try {
+        raw = await readRegularFileBounded(full, MAX_SINGLE_FILE_BYTES, "state file");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
       }
-      raw = await readFile(full);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
     }
     totalBytes += raw.length;
     if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
@@ -227,24 +368,62 @@ export async function exportProfileBackup(
     });
   }
 
+  if (options.encryptedStore) {
+    const resealTargets = packed.filter((entry) => PORTABLE_ENCRYPTED_FILES.has(entry.name));
+    if (resealTargets.length > 0) {
+      const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-export-"));
+      try {
+        await chmod(stageDir, 0o700);
+        for (const entry of resealTargets) {
+          await writeAtomicPrivate(join(stageDir, entry.name), Buffer.from(entry.dataBase64, "base64"));
+        }
+        const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
+        await stageEnc.rotateKey(passphrase);
+
+        totalBytes = 0;
+        for (const entry of packed) {
+          if (PORTABLE_ENCRYPTED_FILES.has(entry.name)) {
+            const resealed = await readRegularFileBounded(
+              join(stageDir, entry.name),
+              MAX_SINGLE_FILE_BYTES,
+              "staged encrypted file",
+            );
+            entry.bytes = resealed.length;
+            entry.sha256 = sha256Hex(resealed);
+            entry.dataBase64 = resealed.toString("base64");
+          }
+          totalBytes += entry.bytes;
+          if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+            throw new Error("Total exported profile size exceeds safe archive limit.");
+          }
+        }
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  const storeKeyMode: "raw" | "backup-passphrase" = options.encryptedStore
+    ? "backup-passphrase"
+    : "raw";
   const exportedAt = new Date().toISOString();
   const payload = {
     magic: PROFILE_BACKUP_MAGIC,
     version: 1 as const,
     exportedAt,
+    storeKeyMode,
     files: packed,
   };
-  const jsonText = options.passphrase
-    ? encryptBackupJson(JSON.stringify(payload), options.passphrase)
-    : JSON.stringify(payload);
+  const jsonText = encryptBackupJson(JSON.stringify(payload), passphrase);
   const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
 
-  await mkdir(join(archivePath, ".."), { recursive: true, mode: 0o700 });
+  await mkdir(dirname(archivePath), { recursive: true, mode: 0o700 });
   await writeAtomicPrivate(archivePath, compressed);
 
   return {
     version: 1,
     exportedAt,
+    storeKeyMode,
     files: packed.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
     totalBytes,
   };
@@ -256,6 +435,7 @@ function parseAndVerifyArchive(
 ): {
   summary: ProfileBackupSummary;
   decodedFiles: { name: string; bytes: Buffer }[];
+  storeKeyMode: "raw" | "backup-passphrase";
 } {
   if (rawGzip.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
     throw new Error(
@@ -281,6 +461,13 @@ function parseAndVerifyArchive(
   const encCheck = EncryptedProfileSchema.safeParse(rawJson);
   if (encCheck.success) {
     rawJson = decryptBackupJson(encCheck.data, options.passphrase);
+  } else {
+    const legacyCheck = ProfileBackupSchema.safeParse(rawJson);
+    if (legacyCheck.success && options.allowUnencryptedLegacy !== true) {
+      throw new Error(
+        "Unencrypted profile backups (ASTRANAVI_PROFILE_V1) are rejected by default; pass allowUnencryptedLegacy: true only for legacy v1.0 migration.",
+      );
+    }
   }
 
   const parsed = ProfileBackupSchema.safeParse(rawJson);
@@ -328,14 +515,17 @@ function parseAndVerifyArchive(
     summaryFiles.push({ name: entry.name, bytes: bytes.length, sha256: entry.sha256 });
   }
 
+  const storeKeyMode = parsed.data.storeKeyMode ?? "raw";
   return {
     summary: {
       version: 1,
       exportedAt: parsed.data.exportedAt,
+      storeKeyMode,
       files: summaryFiles,
       totalBytes,
     },
     decodedFiles,
+    storeKeyMode,
   };
 }
 
@@ -347,10 +537,251 @@ export async function inspectProfileBackup(
   return parseAndVerifyArchive(rawGzip, options).summary;
 }
 
+async function preflightRestoreTargetDir(
+  targetDataDir: string,
+  decodedFiles: readonly { name: string; bytes: Buffer }[],
+  isLockedRecovery: boolean,
+): Promise<void> {
+  await assertNotSymlinkIfExists(targetDataDir, "target data directory");
+  let dirStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    dirStat = await lstat(targetDataDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Target data path is not a directory: "${basename(targetDataDir)}".`);
+  }
+
+  const realTargetDir = await realpath(targetDataDir);
+  const backupsRoot = join(realTargetDir, "pre-restore-backups");
+  await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
+  try {
+    const bkpSt = await lstat(backupsRoot);
+    if (!bkpSt.isDirectory()) {
+      throw new Error('Refused unsafe "pre-restore-backups" directory.');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  if (isLockedRecovery) {
+    const quarantineRoot = join(realTargetDir, "quarantined-locked");
+    await assertNotSymlinkIfExists(quarantineRoot, "quarantined-locked directory");
+    try {
+      const qSt = await lstat(quarantineRoot);
+      if (!qSt.isDirectory()) {
+        throw new Error('Refused unsafe "quarantined-locked" directory.');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+
+    const entries = await readdir(realTargetDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!isRecoveryEnvelopeTarget(entry.name)) continue;
+      const candidate = join(realTargetDir, entry.name);
+      const st = await lstat(candidate);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refused symlink target "${entry.name}".`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`Refused non-regular file "${entry.name}".`);
+      }
+    }
+  }
+
+  for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
+    const existing = resolve(realTargetDir, name);
+    if (!isInside(existing, realTargetDir)) {
+      throw new Error(`Unsafe restore path "${name}".`);
+    }
+    await assertNotSymlinkIfExists(existing, "existing state file");
+    if (isLockedRecovery && isRecoveryEnvelopeTarget(name)) {
+      try {
+        const st = await lstat(existing);
+        if (!st.isFile()) {
+          throw new Error(`Refused non-regular existing state file: "${name}".`);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    } else {
+      try {
+        await readRegularFileBounded(existing, MAX_SINGLE_FILE_BYTES, "existing state file");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+
+  for (const file of decodedFiles) {
+    const dest = resolve(realTargetDir, file.name);
+    if (!isInside(dest, realTargetDir)) {
+      throw new Error(`Refused Zip-Slip restore outside target dir: "${file.name}".`);
+    }
+    await assertNotSymlinkIfExists(dest, "restore destination");
+  }
+
+  for (const sidecar of ["her.db-wal", "her.db-shm", "memory.json"]) {
+    const sidecarPath = resolve(realTargetDir, sidecar);
+    await assertNotSymlinkIfExists(sidecarPath, "stale restore sidecar");
+  }
+}
+
+async function prepareLockedRecoveryImport(
+  targetDataDir: string,
+  decodedFiles: { name: string; bytes: Buffer }[],
+  storeKeyMode: "raw" | "backup-passphrase",
+  options: ProfileBackupCryptoOptions,
+): Promise<void> {
+  const lr = options.lockedRecoveryKeyring;
+  if (!lr) return;
+
+  const resolvedTargetDir = resolve(targetDataDir);
+  const existingCiphertextFiles = detectExistingCiphertextSync(resolvedTargetDir);
+  const backendRes = resolveLocalSecretBackend(
+    lr.secretBackend ?? {
+      platform: process.platform,
+      safeStorageAvailable: Boolean(lr.keyring),
+      hasSecretService: Boolean(lr.keyring),
+    },
+  );
+  if (backendRes.backend !== "os-keyring") {
+    throw new KeyUnavailableError({
+      reason: "keyring_unavailable",
+      dataDir: resolvedTargetDir,
+      existingCiphertextFiles,
+    });
+  }
+
+  const probeStore = new EncryptedStore({
+    dataDir: resolvedTargetDir,
+    keyring: lr.keyring,
+    secretBackend: lr.secretBackend,
+  });
+  const targetKeyringId = probeStore.getKeyringId();
+
+  let existingKey: Buffer | null;
+  try {
+    existingKey = lr.keyring.getSecret(targetKeyringId);
+  } catch (error) {
+    throw new KeyUnavailableError({
+      reason: "keyring_locked",
+      dataDir: resolvedTargetDir,
+      existingCiphertextFiles,
+      cause: error,
+    });
+  }
+  if (existingKey !== null && existingKey.length !== 32) {
+    existingKey = null;
+  }
+
+  const hasEncryptedPayload = decodedFiles.some((f) => PORTABLE_ENCRYPTED_FILES.has(f.name));
+
+  if (storeKeyMode === "raw") {
+    if (hasEncryptedPayload) {
+      const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-raw-check-"));
+      try {
+        await chmod(stageDir, 0o700);
+        for (const file of decodedFiles) {
+          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+            await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
+          }
+        }
+        const archiveCiphertext = detectExistingCiphertextSync(stageDir);
+        if (archiveCiphertext.length > 0) {
+          if (!existingKey) {
+            throw new KeyUnavailableError({
+              reason: "key_missing_for_existing_ciphertext",
+              dataDir: resolvedTargetDir,
+              existingCiphertextFiles: archiveCiphertext,
+              message:
+                "Cannot restore a raw encrypted backup while storage is locked unless the OS keyring already holds its master key. Export a portable passphrase-encrypted .anprof backup or recover your existing key first.",
+            });
+          }
+          const stageVerifier = new EncryptedStore({ dataDir: stageDir, key: existingKey });
+          stageVerifier.verifyKeyAccess();
+        }
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    if (!existingKey) {
+      const freshKey = randomBytes(32);
+      try {
+        lr.keyring.setSecret(targetKeyringId, freshKey);
+        const roundTrip = lr.keyring.getSecret(targetKeyringId);
+        if (!roundTrip || roundTrip.length !== 32 || !timingSafeEqual(roundTrip, freshKey)) {
+          throw new Error("OS keyring failed round-trip verification.");
+        }
+      } catch (error) {
+        throw new KeyUnavailableError({
+          reason: "keyring_locked",
+          dataDir: resolvedTargetDir,
+          existingCiphertextFiles,
+          cause: error,
+        });
+      }
+    }
+    return;
+  }
+
+  const backupPassphrase = requireNonEmptyPassphrase(
+    options.passphrase,
+    "Encrypted profile backup requires a non-empty passphrase.",
+  );
+  const targetKey = existingKey ? Buffer.from(existingKey) : randomBytes(32);
+
+  if (hasEncryptedPayload) {
+    const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
+    try {
+      await chmod(stageDir, 0o700);
+      for (const file of decodedFiles) {
+        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+          await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
+        }
+      }
+      const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
+      stageEnc.verifyKeyAccess();
+      await stageEnc.rotateKey(targetKey);
+      for (const file of decodedFiles) {
+        if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+          file.bytes = await readRegularFileBounded(
+            join(stageDir, file.name),
+            MAX_SINGLE_FILE_BYTES,
+            "re-sealed restore file",
+          );
+        }
+      }
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  try {
+    lr.keyring.setSecret(targetKeyringId, targetKey);
+    const roundTrip = lr.keyring.getSecret(targetKeyringId);
+    if (!roundTrip || roundTrip.length !== 32 || !timingSafeEqual(roundTrip, targetKey)) {
+      throw new Error("OS keyring failed round-trip verification.");
+    }
+  } catch (error) {
+    throw new KeyUnavailableError({
+      reason: "keyring_locked",
+      dataDir: resolvedTargetDir,
+      existingCiphertextFiles,
+      cause: error,
+    });
+  }
+}
+
 /**
  * Validates archive magic, bounded gzip output, schema, filenames, duplicates, and per-file
  * SHA-256 BEFORE modifying any state, guards against symlinks/traversal, snapshots existing
- * files into `pre-restore-backups/<timestamp>`, and atomically restores.
+ * files into `pre-restore-backups/<timestamp>`, and atomically restores with rollback on failure.
  */
 export async function importProfileBackup(
   archivePath: string,
@@ -358,55 +789,162 @@ export async function importProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileRestoreResult> {
   const rawGzip = await readArchiveBounded(archivePath);
-  const { summary, decodedFiles } = parseAndVerifyArchive(rawGzip, options);
+  const { summary, decodedFiles, storeKeyMode } = parseAndVerifyArchive(rawGzip, options);
 
-  await assertNotSymlinkIfExists(targetDataDir, "target data directory");
-  await mkdir(targetDataDir, { recursive: true, mode: 0o700 });
-  const realTargetDir = await realpath(targetDataDir);
+  await preflightRestoreTargetDir(
+    targetDataDir,
+    decodedFiles,
+    Boolean(options.lockedRecoveryKeyring),
+  );
 
-  const backupsRoot = join(realTargetDir, "pre-restore-backups");
-  await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const snapshotDir = join(backupsRoot, stamp);
-  let snapshotCreated = false;
-
-  for (const name of PROFILE_STATE_FILES) {
-    const existing = resolve(realTargetDir, name);
-    if (!isInside(existing, realTargetDir)) {
-      throw new Error(`Unsafe restore path "${name}".`);
-    }
-    await assertNotSymlinkIfExists(existing, "existing state file");
-    try {
-      const st = await lstat(existing);
-      if (!st.isFile()) continue;
-      if (!snapshotCreated) {
-        await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
-        snapshotCreated = true;
+  if (options.lockedRecoveryKeyring) {
+    await prepareLockedRecoveryImport(targetDataDir, decodedFiles, storeKeyMode, options);
+  } else if (options.targetEncryptedStore) {
+    options.targetEncryptedStore.verifyKeyAccess();
+    const targetMaterial = options.targetEncryptedStore.getStagingKeyMaterial();
+    if (
+      storeKeyMode === "backup-passphrase" &&
+      decodedFiles.some((f) => PORTABLE_ENCRYPTED_FILES.has(f.name))
+    ) {
+      const backupPassphrase = requireNonEmptyPassphrase(
+        options.passphrase,
+        "Encrypted profile backup requires a non-empty passphrase.",
+      );
+      const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-import-"));
+      try {
+        await chmod(stageDir, 0o700);
+        for (const file of decodedFiles) {
+          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+            await writeAtomicPrivate(join(stageDir, file.name), file.bytes);
+          }
+        }
+        const stageEnc = new EncryptedStore({ dataDir: stageDir, passphrase: backupPassphrase });
+        stageEnc.verifyKeyAccess();
+        await stageEnc.rotateKey(
+          targetMaterial.mode === "passphrase" ? targetMaterial.passphrase : targetMaterial.key,
+        );
+        for (const file of decodedFiles) {
+          if (PORTABLE_ENCRYPTED_FILES.has(file.name)) {
+            file.bytes = await readRegularFileBounded(
+              join(stageDir, file.name),
+              MAX_SINGLE_FILE_BYTES,
+              "re-sealed restore file",
+            );
+          }
+        }
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
       }
-      const dest = join(snapshotDir, name);
-      await assertNotSymlinkIfExists(dest, "snapshot destination");
-      await copyFile(existing, dest);
-      await chmod(dest, 0o600).catch(() => undefined);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
 
-  const restoredFiles: string[] = [];
-  for (const file of decodedFiles) {
-    const dest = resolve(realTargetDir, file.name);
-    if (!isInside(dest, realTargetDir)) {
-      throw new Error(`Refused Zip-Slip restore outside target dir: "${file.name}".`);
-    }
-    await assertNotSymlinkIfExists(dest, "restore destination");
-    await writeAtomicPrivate(dest, file.bytes);
-    restoredFiles.push(file.name);
+  let quarantineRes: QuarantineLockedDataDirResult | null = null;
+  if (options.lockedRecoveryKeyring) {
+    quarantineRes = await quarantineLockedDataDir(targetDataDir, { confirmQuarantine: true });
   }
 
-  return {
-    restoredFiles,
-    backupSnapshotDir: snapshotCreated ? snapshotDir : null,
-    exportedAt: summary.exportedAt,
-  };
+  let realTargetDir: string | null = null;
+  const originals = new Map<string, Buffer>();
+  const committedNames: string[] = [];
+
+  try {
+    await assertNotSymlinkIfExists(targetDataDir, "target data directory");
+    await mkdir(targetDataDir, { recursive: true, mode: 0o700 });
+    realTargetDir = await realpath(targetDataDir);
+
+    const backupsRoot = join(realTargetDir, "pre-restore-backups");
+    await assertNotSymlinkIfExists(backupsRoot, "pre-restore-backups directory");
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const snapshotDir = join(backupsRoot, stamp);
+    let snapshotCreated = false;
+
+    for (const name of [...PROFILE_STATE_FILES, "her.db-wal", "her.db-shm"]) {
+      const existing = resolve(realTargetDir, name);
+      if (!isInside(existing, realTargetDir)) {
+        throw new Error(`Unsafe restore path "${name}".`);
+      }
+      await assertNotSymlinkIfExists(existing, "existing state file");
+      try {
+        const bytes = await readRegularFileBounded(
+          existing,
+          MAX_SINGLE_FILE_BYTES,
+          "existing state file",
+        );
+        if (!snapshotCreated) {
+          await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+          snapshotCreated = true;
+        }
+        const dest = join(snapshotDir, name);
+        await writeAtomicPrivate(dest, bytes);
+        originals.set(name, bytes);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+
+    // Validate all destination paths and symlink safety before writing any target file.
+    for (const file of decodedFiles) {
+      const dest = resolve(realTargetDir, file.name);
+      if (!isInside(dest, realTargetDir)) {
+        throw new Error(`Refused Zip-Slip restore outside target dir: "${file.name}".`);
+      }
+      await assertNotSymlinkIfExists(dest, "restore destination");
+    }
+
+    const restoredFiles: string[] = [];
+    for (const file of decodedFiles) {
+      const dest = resolve(realTargetDir, file.name);
+      await writeAtomicPrivate(dest, file.bytes);
+      committedNames.push(file.name);
+      restoredFiles.push(file.name);
+    }
+
+    const restoredSet = new Set(restoredFiles);
+    if (restoredSet.has("her.db")) {
+      for (const sidecar of ["her.db-wal", "her.db-shm"]) {
+        const sidecarPath = resolve(realTargetDir, sidecar);
+        await assertNotSymlinkIfExists(sidecarPath, "stale SQLite sidecar");
+        await rm(sidecarPath, { force: true });
+      }
+    }
+    if (restoredSet.has("memory.enc")) {
+      const legacyMemoryPath = resolve(realTargetDir, "memory.json");
+      await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
+      await rm(legacyMemoryPath, { force: true });
+    }
+
+    return {
+      restoredFiles,
+      backupSnapshotDir: snapshotCreated ? snapshotDir : null,
+      exportedAt: summary.exportedAt,
+    };
+  } catch (error) {
+    if (realTargetDir) {
+      for (const name of committedNames) {
+        const dest = resolve(realTargetDir, name);
+        const prev = originals.get(name);
+        if (prev) {
+          await writeAtomicPrivate(dest, prev).catch(() => undefined);
+        } else {
+          await rm(dest, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+    if (quarantineRes?.quarantineDir && quarantineRes.movedFiles.length > 0) {
+      const restoreRoot = realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      for (const name of quarantineRes.movedFiles) {
+        await rename(join(quarantineRes.quarantineDir, name), join(restoreRoot, name)).catch(
+          () => undefined,
+        );
+      }
+      await rm(quarantineRes.quarantineDir, { recursive: true, force: true }).catch(() => undefined);
+      const qParent = dirname(quarantineRes.quarantineDir);
+      const remaining = await readdir(qParent).catch(() => null);
+      if (remaining && remaining.length === 0) {
+        await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    throw error;
+  }
 }

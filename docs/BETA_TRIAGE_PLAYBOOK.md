@@ -1,6 +1,6 @@
 # Astra Navi Beta Triage & Support Playbook
 
-Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS, and upgrade issues on `main` (v1.0.0-rc.1 + M1 live fixes; M2–M5 R1–R8 wiring planned per [`docs/CLAIMS.md`](CLAIMS.md)).
+Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS, and upgrade issues on `main` (v1.0.0-rc.1 + M1–M2 live fixes; M3–M5 R1–R8 wiring planned per [`docs/CLAIMS.md`](CLAIMS.md)).
 
 ---
 
@@ -8,7 +8,7 @@ Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS
 
 | Branch | Status | Rule |
 |---|---|---|
-| `main` | Active integrated release line (M1 complete after PR #1; M2–M5 subsystems disabled/planned per `docs/CLAIMS.md`) | Every PR/fix must pass `npm run check`, `npm run test:e2e`, `npm run eval -- --fuzz`, and `npm run eval -- --audit` before merging. |
+| `main` | Active integrated release line (M1–M2 complete; M3–M5 subsystems disabled/planned per `docs/CLAIMS.md`) | Every PR/fix must pass `npm run check`, `npm run test:e2e`, `npm run eval -- --fuzz`, and `npm run eval -- --audit` before merging. |
 | `experimental` | Historical Waves 1–3 staging branch (merged into `main` in `b114d37`) | Retained for archival reference; new work targets `main` directly or short-lived feature branches. |
 
 ---
@@ -71,5 +71,5 @@ Operational runbook for triaging desktop, daemon, mobile station, Windows, macOS
     ```
 - **Step 3 — Profile, Daemon IPC & DB Upgrade Issues (`v1.0 -> current`):**
   - Check headless daemon health and socket/pipe connectivity via `node src/cli/index.ts health --json` and `node src/cli/index.ts status --json` (on macOS/Linux, socket paths over 96/100 bytes auto-hash under `/tmp/astranavi-ipc-<uid>/` with `0o700` dir ownership verification; on Windows, filesystem `.sock` paths auto-map to user-SID-scoped `\\.\pipe\astranavi-daemon-<hash>-<sid>` with server owner SID verification).
-  - Confirm `her.db` `PRAGMA user_version` (`3` on `v1.0`, `4` on hash-chained `actions`, `5` on the current bi-temporal `her.db` schema) and verify backup integrity with `inspectProfileBackup()` (`ASTRANAVI_PROFILE_V1`, `src/core/profileBackup.ts`).
+  - Confirm `her.db` `PRAGMA user_version` (`3` on `v1.0`, `4` on hash-chained `actions`, `5` on the current bi-temporal `her.db` schema) and verify backup integrity with `inspectProfileBackup({ passphrase })` (`ASTRANAVI_PROFILE_ENC_V1`, or `{ allowUnencryptedLegacy: true }` for legacy `ASTRANAVI_PROFILE_V1` fixtures in `src/core/profileBackup.ts`). If `KeyUnavailableError` locks startup, recover via `ASTRA_NAVI_PASSPHRASE` or the Settings UI Key Recovery panel (`ANRK1-...` recovery key, `recovery-envelope.json`, `.anprof` restore, or confirmed `quarantined-locked/` reset).
   - Failed SQLite migrations roll back cleanly inside the upgrade transaction without touching pre-existing v1.0 JSON/SQLite rows (`tests/upgradeMigration.test.ts`).

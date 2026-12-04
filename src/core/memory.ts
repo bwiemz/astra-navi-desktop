@@ -1,11 +1,16 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  createEncryptedPreMigrationBackup,
+  EncryptedStore,
+  readFileNoFollow,
+} from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
-import { withoutSecrets } from "./secrets.ts";
+import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -722,14 +727,16 @@ interface SqlEdgeRow {
   weight: number;
 }
 
-function rowToEdge(row: SqlEdgeRow): BiTemporalEdge {
+function rowToEdge(row: SqlEdgeRow, enc: EncryptedStore | null = null): BiTemporalEdge {
+  const unseal = (val: string, ctx: string): string =>
+    enc && enc.isSealedField(val) ? enc.unsealField(val, ctx) : val;
   return {
     id: row.id,
-    sourceEntity: row.source_entity,
-    relation: row.relation,
-    targetEntity: row.target_entity,
+    sourceEntity: unseal(row.source_entity, `edge:${row.id}:source`),
+    relation: unseal(row.relation, `edge:${row.id}:relation`),
+    targetEntity: unseal(row.target_entity, `edge:${row.id}:target`),
     factId: row.fact_id,
-    namespace: row.namespace,
+    namespace: row.namespace ? unseal(row.namespace, `edge:${row.id}:namespace`) : "",
     provenanceClass: (PROVENANCE_CLASSES.includes(row.provenance_class as ProvenanceClass)
       ? row.provenance_class
       : "owner_direct") as ProvenanceClass,
@@ -759,6 +766,8 @@ export class MemoryStore {
   private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners: (() => void)[] = [];
+  private loaded = false;
+  private loadError: unknown = null;
 
   constructor(file: string, db?: HerStore, options: MemoryStoreOptions = {}) {
     this.file = file;
@@ -787,6 +796,38 @@ export class MemoryStore {
     return base.endsWith(".enc") ? base : `${base.replace(/\.json$/i, "")}.enc`;
   }
 
+  private encryptedFilePath(): string {
+    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+    return join(dir, this.encryptedEntryName());
+  }
+
+  private assertWritable(): void {
+    if (this.loadError !== null) {
+      if (
+        this.loadError instanceof Error &&
+        (this.loadError as { code?: unknown }).code === "KEY_UNAVAILABLE"
+      ) {
+        throw this.loadError;
+      }
+      const detail =
+        this.loadError instanceof Error ? this.loadError.message : String(this.loadError);
+      throw new Error(`Refusing to write MemoryStore after failed load(): ${detail}`, {
+        cause: this.loadError,
+      });
+    }
+    const encPath = this.encryptedFilePath();
+    if (!this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to write MemoryStore while encrypted memory "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+      );
+    }
+    if (!this.loaded && this.encryptedStore && existsSync(encPath)) {
+      throw new Error(
+        `Refusing to overwrite existing encrypted memory "${this.encryptedEntryName()}" before load() has succeeded.`,
+      );
+    }
+  }
+
   /** Attaches (or swaps) the Layout v5 SQLite store and synchronizes active graph state. */
   attachStore(db: HerStore): void {
     this.db = db;
@@ -806,36 +847,123 @@ export class MemoryStore {
   }
 
   async load(): Promise<void> {
-    if (this.encryptedStore) {
-      const encName = this.encryptedEntryName();
+    if (
+      !this.encryptedStore &&
+      !this.db?.getEncryptedStore() &&
+      existsSync(join(dirname(this.file), this.encryptedEntryName()))
+    ) {
       try {
-        const rawBuf = await this.encryptedStore.readEncrypted(encName);
-        const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
+        this.encryptedStore = new EncryptedStore(
+          resolveDefaultEncryptedStoreOptions({ dataDir: dirname(this.file) }),
+        );
+        if (this.db) {
+          this.encryptedStore.registerAttachedStore(this.db);
+        }
+      } catch (error) {
+        this.loaded = false;
+        this.loadError = error;
+        throw error;
+      }
+    }
+
+    if (this.encryptedStore) {
+      try {
+        this.encryptedStore.verifyKeyAccess();
+        const encName = this.encryptedEntryName();
+        try {
+          const rawBuf = await this.encryptedStore.readEncrypted(encName);
+          const parsed = FileSchema.safeParse(JSON.parse(rawBuf.toString("utf8")));
+          if (!parsed.success) {
+            throw new Error(
+              `Encrypted memory file ${encName} is not in the expected format: ${parsed.error.message}`,
+            );
+          }
+          this.memories = parsed.data.memories;
+          this.rules = parsed.data.ownerRules ?? [];
+          this.edges = parsed.data.edges ?? [];
+          this.syncToStore();
+          if (encName !== basename(this.file)) {
+            try {
+              await createEncryptedPreMigrationBackup("memory", this.file, this.encryptedStore);
+              await rm(this.file, { force: true });
+            } catch (cleanupError) {
+              if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw cleanupError;
+              }
+            }
+          }
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        // Backward-compatible migration from legacy plaintext memory.json
+        let legacyRaw: string;
+        try {
+          const { sourceBytes } = await createEncryptedPreMigrationBackup(
+            "memory",
+            this.file,
+            this.encryptedStore,
+          );
+          legacyRaw = sourceBytes.toString("utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            this.loaded = true;
+            this.loadError = null;
+            return;
+          }
+          throw error;
+        }
+        const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
         if (!parsed.success) {
           throw new Error(
-            `Encrypted memory file ${encName} is not in the expected format: ${parsed.error.message}`,
+            `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
           );
         }
         this.memories = parsed.data.memories;
         this.rules = parsed.data.ownerRules ?? [];
         this.edges = parsed.data.edges ?? [];
         this.syncToStore();
+        this.loaded = true;
+        this.loadError = null;
+        await this.persist();
+        const verifiedBuf = await this.encryptedStore.readEncrypted(encName);
+        const verifiedParsed = FileSchema.safeParse(JSON.parse(verifiedBuf.toString("utf8")));
+        if (!verifiedParsed.success) {
+          throw new Error(
+            `Encrypted memory verification failed for ${encName}: ${verifiedParsed.error.message}`,
+          );
+        }
+        this.db?.vacuum({ strict: true });
+        if (encName !== basename(this.file)) {
+          await rm(this.file, { force: true });
+        }
         return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw error;
-        }
-      }
-      // Backward-compatible migration from legacy plaintext memory.json
-      let legacyRaw: string;
-      try {
-        legacyRaw = await readFile(this.file, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        this.loaded = false;
+        this.loadError = error;
         throw error;
       }
-      const parsed = FileSchema.safeParse(JSON.parse(legacyRaw));
+    }
+
+    try {
+      let raw: string;
+      try {
+        raw = (await readFileNoFollow(this.file)).toString("utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.loaded = true;
+          this.loadError = null;
+          return;
+        }
+        throw error;
+      }
+      const parsed = FileSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
+        // Never silently start empty over an unreadable file: the next save would erase it.
         throw new Error(
           `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
         );
@@ -844,31 +972,13 @@ export class MemoryStore {
       this.rules = parsed.data.ownerRules ?? [];
       this.edges = parsed.data.edges ?? [];
       this.syncToStore();
-      await this.persist();
-      if (this.encryptedEntryName() !== basename(this.file)) {
-        await rm(this.file, { force: true }).catch(() => undefined);
-      }
-      return;
-    }
-
-    let raw: string;
-    try {
-      raw = await readFile(this.file, "utf8");
+      this.loaded = true;
+      this.loadError = null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      this.loaded = false;
+      this.loadError = error;
       throw error;
     }
-    const parsed = FileSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) {
-      // Never silently start empty over an unreadable file: the next save would erase it.
-      throw new Error(
-        `Memory file ${this.file} is not in the expected format: ${parsed.error.message}`,
-      );
-    }
-    this.memories = parsed.data.memories;
-    this.rules = parsed.data.ownerRules ?? [];
-    this.edges = parsed.data.edges ?? [];
-    this.syncToStore();
   }
 
   /** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
@@ -887,13 +997,15 @@ export class MemoryStore {
         this.upsertEdgeRow(db, edge);
       }
       if (hasOwnerRules) {
+        const enc = this.encryptedStore;
         db.run("DELETE FROM owner_rules");
         for (const rule of this.rules) {
+          const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
             `INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by)
              VALUES (?, ?, ?, ?, ?)`,
             rule.id,
-            rule.text,
+            storedText,
             rule.createdAt,
             rule.updatedAt,
             rule.authoredBy,
@@ -915,6 +1027,10 @@ export class MemoryStore {
     const storedField = enc && memory.field ? enc.sealField(memory.field, `fact:${memory.id}:field`) : (memory.field ?? "");
     const storedValue = enc && memory.value ? enc.sealField(memory.value, `fact:${memory.id}:value`) : (memory.value ?? "");
     const storedText = enc ? enc.sealField(memory.text, `fact:${memory.id}:text`) : memory.text;
+    const storedQuarantineReason =
+      enc && memory.quarantineReason
+        ? enc.sealField(memory.quarantineReason, `fact:${memory.id}:quarantine_reason`)
+        : (memory.quarantineReason ?? null);
     db.run(
       `INSERT OR REPLACE INTO memory_facts (
         id, kind, subject, field, value, text, namespace, provenance_class,
@@ -936,7 +1052,7 @@ export class MemoryStore {
       memory.ingestedAt ?? memory.createdAt,
       memory.invalidatedByEpisodeId ?? null,
       memory.quarantined ? 1 : 0,
-      memory.quarantineReason ?? null,
+      storedQuarantineReason,
       1.0,
       memory.hits,
     );
@@ -965,6 +1081,20 @@ export class MemoryStore {
   }
 
   private upsertEdgeRow(db: HerStore, edge: BiTemporalEdge): void {
+    const enc = this.encryptedStore;
+    const storedSource = enc
+      ? enc.sealField(edge.sourceEntity, `edge:${edge.id}:source`)
+      : edge.sourceEntity;
+    const storedRelation = enc
+      ? enc.sealField(edge.relation, `edge:${edge.id}:relation`)
+      : edge.relation;
+    const storedTarget = enc
+      ? enc.sealField(edge.targetEntity, `edge:${edge.id}:target`)
+      : edge.targetEntity;
+    const storedNamespace =
+      enc && edge.namespace
+        ? enc.sealField(edge.namespace, `edge:${edge.id}:namespace`)
+        : edge.namespace;
     db.run(
       `INSERT OR REPLACE INTO memory_edges (
         id, source_entity, relation, target_entity, fact_id, namespace,
@@ -972,11 +1102,11 @@ export class MemoryStore {
         invalidated_by_episode_id, quarantined, weight
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       edge.id,
-      edge.sourceEntity,
-      edge.relation,
-      edge.targetEntity,
+      storedSource,
+      storedRelation,
+      storedTarget,
       edge.factId,
-      edge.namespace,
+      storedNamespace,
       edge.provenanceClass,
       edge.sourceTurnId,
       edge.validFrom,
@@ -1006,7 +1136,7 @@ export class MemoryStore {
         if (hasVectors) db.run("DELETE FROM memory_vectors WHERE id = ?", id);
       }
     });
-    db.settle();
+    db.vacuum();
   }
 
   private scoped(namespace?: string, options: AllMemoriesOptions = {}): Memory[] {
@@ -1066,6 +1196,7 @@ export class MemoryStore {
 
   /** Adds a human-authored immutable Owner Rule. Tools, learners, and dreamers are always rejected. */
   async addOwnerRule(text: string, authority: OwnerRuleAuthority): Promise<OwnerRule> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const cleaned = oneLine(text);
     if (cleaned.length === 0) throw new Error("An Owner Rule needs some text.");
@@ -1081,10 +1212,12 @@ export class MemoryStore {
     this.rules.push(rule);
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
+      const enc = this.encryptedStore;
+      const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
       db.run(
         "INSERT OR REPLACE INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
         rule.id,
-        rule.text,
+        storedText,
         rule.createdAt,
         rule.updatedAt,
         rule.authoredBy,
@@ -1099,6 +1232,7 @@ export class MemoryStore {
     texts: readonly string[],
     authority: OwnerRuleAuthority,
   ): Promise<readonly OwnerRule[]> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const now = new Date().toISOString();
     const next: OwnerRule[] = [];
@@ -1117,19 +1251,22 @@ export class MemoryStore {
     this.rules = next;
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
+      const enc = this.encryptedStore;
       db.together(() => {
         db.run("DELETE FROM owner_rules");
         for (const rule of next) {
+          const storedText = enc ? enc.sealField(rule.text, `owner_rule:${rule.id}:text`) : rule.text;
           db.run(
             "INSERT INTO owner_rules (id, text, created_at, updated_at, authored_by) VALUES (?, ?, ?, ?, ?)",
             rule.id,
-            rule.text,
+            storedText,
             rule.createdAt,
             rule.updatedAt,
             rule.authoredBy,
           );
         }
       });
+      db.vacuum();
     }
     await this.persist();
     return this.ownerRules();
@@ -1137,6 +1274,7 @@ export class MemoryStore {
 
   /** Removes an Owner Rule by ID (strictly requires human_owner authority on untainted turn). */
   async removeOwnerRule(id: string, authority: OwnerRuleAuthority): Promise<boolean> {
+    this.assertWritable();
     assertOwnerRuleAuthority(authority);
     const before = this.rules.length;
     this.rules = this.rules.filter((rule) => rule.id !== id);
@@ -1144,7 +1282,7 @@ export class MemoryStore {
     const db = this.graphDb();
     if (db && db.hasTable("owner_rules")) {
       db.run("DELETE FROM owner_rules WHERE id = ?", id);
-      db.settle();
+      db.vacuum();
     }
     await this.persist();
     return true;
@@ -1156,6 +1294,7 @@ export class MemoryStore {
   }
 
   async save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }> {
+    this.assertWritable();
     const provenanceClass = assertMemoryWriteAllowed({
       text: input.text,
       points: input.points,
@@ -1301,6 +1440,7 @@ export class MemoryStore {
     namespace?: string;
     at?: string;
   }): Promise<Memory> {
+    this.assertWritable();
     const text = oneLine(input.text);
     if (text.length === 0) throw new Error("A memory needs some text.");
     const now = input.at ?? new Date().toISOString();
@@ -1338,6 +1478,7 @@ export class MemoryStore {
     mutation: TypedPreferenceMutation,
     options: { episodic?: EpisodeRecorder } = {},
   ): Promise<PreferenceMutationResult> {
+    this.assertWritable();
     const subject = normalizeEntity(mutation.subject);
     const field = normalizeField(mutation.field);
     const value = oneLine(mutation.value).slice(0, 300);
@@ -1472,26 +1613,37 @@ export class MemoryStore {
     } else if (episodeId === null) {
       const db = this.graphDb();
       if (db && db.hasTable("episodes")) {
-        episodeId = db.run(
-          `INSERT INTO episodes (
-             at, kind, context_bucket, active_app, mode, summary, action_key,
-             source_turn_id, provenance_class, valid_from, ingested_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          at,
-          "memory_mutation",
-          mutation.source_event.contextBucket ?? "memory:mutation:general",
-          mutation.source_event.activeApp ?? "memory_graph",
-          mutation.source_event.mode ?? "active",
-          (mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`).slice(
-            0,
-            300,
-          ),
-          `${subject}.${field}`,
-          mutation.source_event.turnId ?? null,
-          provenanceClass,
-          at,
-          ingestedAt,
-        );
+        const enc = this.encryptedStore ?? db.getEncryptedStore();
+        const plainSummary = (
+          mutation.source_event.summary ?? `Updated ${subject}.${field} to "${value}"`
+        ).slice(0, 300);
+        episodeId = db.together(() => {
+          const id = db.run(
+            `INSERT INTO episodes (
+               at, kind, context_bucket, active_app, mode, summary, action_key,
+               source_turn_id, provenance_class, valid_from, ingested_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            at,
+            "memory_mutation",
+            mutation.source_event.contextBucket ?? "memory:mutation:general",
+            mutation.source_event.activeApp ?? "memory_graph",
+            mutation.source_event.mode ?? "active",
+            enc ? "" : plainSummary,
+            `${subject}.${field}`,
+            mutation.source_event.turnId ?? null,
+            provenanceClass,
+            at,
+            ingestedAt,
+          );
+          if (enc) {
+            db.run(
+              "UPDATE episodes SET summary = ? WHERE id = ?",
+              enc.sealField(plainSummary, `ep:${id}:summary`),
+              id,
+            );
+          }
+          return id;
+        });
       }
     }
 
@@ -1629,6 +1781,7 @@ export class MemoryStore {
 
   /** Adds a bi-temporal entity-graph edge enforcing taint, provenance, and ExclusionPolicy contracts. */
   async addGraphEdge(input: AddGraphEdgeInput): Promise<BiTemporalEdge> {
+    this.assertWritable();
     const sourceEntity = normalizeEntity(input.sourceEntity);
     const relation = normalizeField(input.relation);
     const targetEntity = normalizeEntity(input.targetEntity);
@@ -1698,6 +1851,7 @@ export class MemoryStore {
       ownerConfirmed?: boolean;
     } = {},
   ): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -1745,6 +1899,7 @@ export class MemoryStore {
 
   /** Selectively quarantines a memory and its edges, immediately dropping it from active search. */
   async quarantine(id: string, reason: string, options: { at?: string } = {}): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError("OWNER_RULES_IMMUTABLE", "Owner Rules cannot be quarantined.");
     }
@@ -1777,6 +1932,7 @@ export class MemoryStore {
 
   /** Selectively quarantines every fact & edge originating from a compromised turn ID. */
   async quarantineByTurn(sourceTurnId: string, reason: string): Promise<string[]> {
+    this.assertWritable();
     const ids: string[] = [];
     for (const memory of this.memories) {
       if (memory.sourceTurnId === sourceTurnId && memory.quarantined !== true) {
@@ -1819,6 +1975,7 @@ export class MemoryStore {
       promoteToOwnerDirect?: boolean;
     },
   ): Promise<boolean> {
+    this.assertWritable();
     if (authority.ownerConfirmed !== true || authority.readOutsideText === true) {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
@@ -1941,7 +2098,7 @@ export class MemoryStore {
                     invalidated_by_episode_id, quarantined, weight
              FROM memory_edges`,
           )
-          .map(rowToEdge)
+          .map((row) => rowToEdge(row, this.encryptedStore))
       : this.edges.map((e) => ({ ...e }));
 
     return raw.filter((edge) => {
@@ -2082,6 +2239,7 @@ export class MemoryStore {
       autonomous?: boolean;
     } = {},
   ): Promise<{ memory: Memory; created: boolean }> {
+    this.assertWritable();
     const provenanceClass = assertMemoryWriteAllowed({
       text: title,
       points,
@@ -2215,6 +2373,7 @@ export class MemoryStore {
       ownerConfirmed?: boolean;
     } = {},
   ): Promise<Memory | null> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2283,6 +2442,7 @@ export class MemoryStore {
 
   /** Marks or unmarks a stored note as pinned without rewriting its creation time. */
   async pin(id: string, pinned: boolean): Promise<Memory | null> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2299,6 +2459,7 @@ export class MemoryStore {
   }
 
   async forget(id: string): Promise<boolean> {
+    this.assertWritable();
     if (this.rules.some((r) => r.id === id)) {
       throw new MemoryContractError(
         "OWNER_RULES_IMMUTABLE",
@@ -2315,6 +2476,7 @@ export class MemoryStore {
   }
 
   async forgetIds(ids: readonly string[]): Promise<number> {
+    this.assertWritable();
     if (ids.length === 0) return 0;
     for (const id of ids) {
       if (this.rules.some((r) => r.id === id)) {
@@ -2338,6 +2500,7 @@ export class MemoryStore {
 
   /** Removes memories newly created on or after `sinceIso` and returns their IDs. */
   async forgetCreatedSince(sinceIso: string): Promise<string[]> {
+    this.assertWritable();
     const cutoff = Date.parse(sinceIso);
     if (!Number.isFinite(cutoff)) return [];
     const removedIds: string[] = [];
@@ -2474,6 +2637,7 @@ export class MemoryStore {
     record: Memory,
     options: { allowOverwriteProtected?: boolean } = {},
   ): Promise<Memory> {
+    this.assertWritable();
     const poison = detectMemoryPoisoning(record.text, [
       ...record.points,
       ...(record.reason ? [record.reason] : []),
@@ -2579,6 +2743,7 @@ export class MemoryStore {
 
   /** Restores a bi-temporal graph edge during bundle import without bypassing taint or exclusion checks. */
   async restoreEdgeRecord(edge: BiTemporalEdge): Promise<BiTemporalEdge> {
+    this.assertWritable();
     if (edge.provenanceClass === "outside_tainted" || edge.quarantined) {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
@@ -2606,6 +2771,7 @@ export class MemoryStore {
   }
 
   private persist(): Promise<void> {
+    this.assertWritable();
     const payload = JSON.stringify(
       {
         version: 1,
@@ -2623,7 +2789,13 @@ export class MemoryStore {
       .then(async () => {
         if (enc) {
           await enc.writeEncrypted(encName, payload);
+          this.loaded = true;
           return;
+        }
+        if (existsSync(this.encryptedFilePath())) {
+          throw new Error(
+            `Refusing to write MemoryStore while encrypted memory "${encName}" exists on disk without an EncryptedStore.`,
+          );
         }
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
         const tmp = `${this.file}.${randomBytes(4).toString("hex")}.tmp`;
@@ -2631,6 +2803,7 @@ export class MemoryStore {
           await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
           await chmod(tmp, 0o600).catch(() => undefined);
           await rename(tmp, this.file);
+          this.loaded = true;
         } catch (error) {
           await rm(tmp, { force: true }).catch(() => undefined);
           throw error;

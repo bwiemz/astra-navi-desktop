@@ -30,6 +30,54 @@
       <button id="clear-safe-mode" type="button">Clear Safe Mode &amp; Resume Hooks</button>
     </div>
 
+    <div id="encryption-recovery-banner" class="banner encryption-recovery-banner" role="alert" hidden>
+      <div class="enc-recovery-head">
+        <strong>Encrypted storage is locked</strong>
+        <p id="enc-lock-reason" class="why"></p>
+        <p id="enc-lock-files" class="why mcp-target"></p>
+      </div>
+      <div class="enc-recovery-actions">
+        <button id="enc-retry-unlock" type="button">Retry OS Keyring Unlock</button>
+        <button id="enc-recovery-restore-backup" type="button" class="quiet">
+          Restore Encrypted .anprof Backup…
+        </button>
+      </div>
+      <form id="enc-recovery-form" class="enc-recovery-form" autocomplete="off">
+        <select id="enc-recovery-kind" aria-label="Recovery credential type">
+          <option value="passphrase">Recovery Passphrase</option>
+          <option value="key">Recovery Key (ANRK1-…)</option>
+        </select>
+        <input
+          id="enc-recovery-secret"
+          type="password"
+          maxlength="512"
+          placeholder="Enter recovery passphrase or ANRK1-… recovery key"
+          autocomplete="off"
+        />
+        <button id="enc-recovery-submit" type="submit">Unlock &amp; Re-bind Key</button>
+      </form>
+      <p id="enc-recovery-status" class="why" role="status" aria-live="polite"></p>
+      <details id="enc-quarantine-details" class="enc-quarantine-details">
+        <summary>Quarantine Locked Data &amp; Start Fresh</summary>
+        <p class="why">
+          Moves locked encrypted files into <code>quarantined-locked/</code> (nothing is deleted) so
+          you can start with a fresh keyring key. Type <code>RESET</code> to confirm.
+        </p>
+        <div class="enc-quarantine-row">
+          <input
+            id="enc-quarantine-confirm"
+            type="text"
+            maxlength="16"
+            placeholder="Type RESET to confirm"
+            autocomplete="off"
+          />
+          <button id="enc-quarantine-submit" type="button" class="danger">
+            Quarantine Locked Data &amp; Restart
+          </button>
+        </div>
+      </details>
+    </div>
+
     <div id="download-banner" class="banner download-banner" role="status" aria-live="polite" hidden>
       <div class="download-banner-info">
         <strong id="banner-dl-title">Downloading local AI brain…</strong>
@@ -1047,6 +1095,33 @@
           <button id="check-updates" type="button">Check for Updates</button>
           <span id="update-status" class="why" role="status" aria-live="polite"></span>
         </div>
+        <div id="encryption-panel" class="row">
+          <span class="what">Encryption &amp; key recovery</span>
+          <div class="enc-status-wrap">
+            <span id="enc-status-badge" class="mcp-badge mcp-badge-ok">AES-256-GCM Active</span>
+            <button id="enc-reveal-key" type="button" class="quiet">View Recovery Key…</button>
+          </div>
+          <span id="enc-status-note" class="why">
+            Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM
+            via your OS keyring. Back up your recovery key or set a recovery passphrase in case OS
+            keychain access is ever lost.
+          </span>
+          <div id="enc-recovery-key-box" class="enc-key-box" hidden>
+            <code id="enc-recovery-key-value" class="firewall-cmd"></code>
+            <button id="enc-hide-key" type="button" class="quiet">Hide Key</button>
+          </div>
+          <form id="enc-set-passphrase-form" class="enc-passphrase-form" autocomplete="off">
+            <input
+              id="enc-recovery-passphrase"
+              type="password"
+              maxlength="512"
+              placeholder="Set or update recovery passphrase"
+              autocomplete="off"
+            />
+            <button id="enc-set-passphrase-btn" type="submit">Save Recovery Passphrase</button>
+            <span id="enc-passphrase-status" class="why" role="status" aria-live="polite"></span>
+          </form>
+        </div>
         <div class="row">
           <span class="what">Profile backup</span>
           <div class="backup-actions">
@@ -1054,10 +1129,41 @@
             <button id="import-profile" type="button" class="quiet">Restore Profile Backup…</button>
           </div>
           <span id="profile-status" class="why" role="status" aria-live="polite"
-            >SHA-256 verified archive of your settings, memory, standing orders, agenda, missions,
-            and SQLite store.</span
+            >Passphrase-encrypted (AES-256-GCM) and SHA-256 verified <code>.anprof</code> archive
+            of your settings, memory, standing orders, agenda, missions, and SQLite store.</span
           >
         </div>
+        <dialog id="profile-passphrase-dialog" class="passphrase-dialog" aria-labelledby="passphrase-dialog-title">
+          <form id="profile-passphrase-form" method="dialog" autocomplete="off">
+            <h3 id="passphrase-dialog-title">Profile Backup Passphrase</h3>
+            <p id="passphrase-dialog-hint" class="why"></p>
+            <label class="hotkey-field">
+              <span class="why">Passphrase</span>
+              <input
+                id="profile-passphrase-input"
+                type="password"
+                maxlength="512"
+                placeholder="Enter backup passphrase"
+                autocomplete="off"
+              />
+            </label>
+            <label id="profile-passphrase-confirm-wrap" class="hotkey-field">
+              <span class="why">Confirm passphrase</span>
+              <input
+                id="profile-passphrase-confirm"
+                type="password"
+                maxlength="512"
+                placeholder="Re-enter backup passphrase"
+                autocomplete="off"
+              />
+            </label>
+            <p id="profile-passphrase-error" class="why disk-warn" role="alert" hidden></p>
+            <div class="backup-actions">
+              <button id="profile-passphrase-submit" type="submit">Continue</button>
+              <button id="profile-passphrase-cancel" type="button" class="quiet">Cancel</button>
+            </div>
+          </form>
+        </dialog>
         <div class="row">
           <span class="what">Support diagnostics</span>
           <button id="export-support-bundle" type="button">Export Support Bundle (Redacted)</button>

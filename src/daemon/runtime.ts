@@ -23,6 +23,7 @@ import {
 } from "../core/dataRoutingPolicy.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
+import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
@@ -111,6 +112,10 @@ import { ResearchDesk, researchReport } from "../core/research.ts";
 import { describeRoutine, RoutineWatch } from "../core/routines.ts";
 import { StartupGuard, type BootStartStatus } from "../core/safeMode.ts";
 import { SearchBudget } from "../core/searchBudget.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  type LocalSecretBackendProbe,
+} from "../core/secrets.ts";
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import { CompiledSkillStore } from "../core/skillCompiler.ts";
@@ -181,6 +186,7 @@ function isValidOpenAiPreset(value: string): value is OpenAiServerPreset {
 export interface DaemonSubsystemContext {
   daemon: AstraDaemon;
   config: ConfigStore;
+  encryptedStore?: EncryptedStore;
   store: HerStore;
   memory: MemoryStore;
   recall: Recall;
@@ -255,6 +261,10 @@ export interface AstraDaemonOptions {
   socketPath?: string;
   tokenFile?: string;
   principal?: string;
+  encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  encryptionPassphrase?: string;
   startIpcServer?: boolean;
   skipBackgroundTimers?: boolean;
   companionOverlay?: PlatformCompanionOverlay;
@@ -323,6 +333,7 @@ export class AstraDaemon {
   private startupGuard: StartupGuard | null = null;
   private safeModeBoot: BootStartStatus = { safeMode: false, consecutiveCrashes: 0, reason: null };
   private environment: EnvironmentFacts | null = null;
+  private encryptedStore: EncryptedStore | null = null;
   private memoryStore: MemoryStore | null = null;
   private store: HerStore | null = null;
   private episodicGraph: EpisodicGraph | null = null;
@@ -403,6 +414,9 @@ export class AstraDaemon {
   }
   getEngine(): LocalEngine | null {
     return this.engine;
+  }
+  getEncryptedStore(): EncryptedStore | null {
+    return this.encryptedStore;
   }
   getMemoryStore(): MemoryStore | null {
     return this.memoryStore;
@@ -554,6 +568,7 @@ export class AstraDaemon {
     return {
       daemon: this,
       config: this.config,
+      encryptedStore: this.encryptedStore ?? undefined,
       store: this.store,
       memory: this.memoryStore,
       recall: this.recall,
@@ -764,7 +779,22 @@ export class AstraDaemon {
   async start(): Promise<void> {
     if (this.started) return;
     this.startedAtMs = Date.now();
+
+    const encryptedStore =
+      this.options.encryptedStore ??
+      new EncryptedStore(
+        resolveDefaultEncryptedStoreOptions({
+          dataDir: this.dataPath,
+          keyring: this.options.keyring,
+          secretBackend: this.options.secretBackend,
+          passphrase: this.options.encryptionPassphrase,
+        }),
+      );
+    encryptedStore.verifyKeyAccess();
+    this.encryptedStore = encryptedStore;
+
     await this.config.load();
+
     this.startupGuard = new StartupGuard(this.dataPath, 2);
     this.safeModeBoot = await this.startupGuard.recordBootStart();
     if (this.safeModeBoot.safeMode && this.safeModeBoot.reason) {
@@ -778,13 +808,21 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const memory = new MemoryStore(memoryFile(this.dataPath));
-    await memory.load();
-    this.memoryStore = memory;
-
-    const store = new HerStore(storeFile(this.dataPath));
+    const store = new HerStore(storeFile(this.dataPath), { encryptedStore });
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
+
+    const memory = new MemoryStore(memoryFile(this.dataPath), store, { encryptedStore });
+    try {
+      await memory.load();
+    } catch (error) {
+      this.episodicGraph = null;
+      store.close();
+      this.store = null;
+      this.encryptedStore = null;
+      throw error;
+    }
+    this.memoryStore = memory;
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
@@ -906,8 +944,18 @@ export class AstraDaemon {
       this.recall.embedder,
       undefined,
       store,
+      { encryptedStore },
     );
-    await this.archive.load();
+    try {
+      await this.archive.load();
+    } catch (error) {
+      this.episodicGraph = null;
+      this.memoryStore = null;
+      store.close();
+      this.store = null;
+      this.encryptedStore = null;
+      throw error;
+    }
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
     await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
@@ -1271,6 +1319,7 @@ export class AstraDaemon {
           : undefined;
       registerMemorySubsystem(this, {
         exclusionPolicy,
+        encryptedStore: this.encryptedStore ?? undefined,
         ...(vaultRag ? { vaultRag } : {}),
       });
     }
@@ -2296,6 +2345,7 @@ export class AstraDaemon {
       await closingBrain?.dispose().catch(() => undefined);
       this.store?.close();
       this.store = null;
+      this.encryptedStore = null;
     })();
 
     await Promise.race([

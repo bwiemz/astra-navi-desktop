@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  type KeyringSecretBackend,
+} from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeContext, type EpisodeKind, type EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { describeLearned, inspectMemoryItem } from "./learned.ts";
@@ -21,7 +25,11 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
-import { withoutSecrets } from "./secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  withoutSecrets,
+  type LocalSecretBackendProbe,
+} from "./secrets.ts";
 import { HerStore } from "./store.ts";
 import type { MemorySyncBridge } from "./sync/memorySyncBridge.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
@@ -38,6 +46,9 @@ export interface ExportMemoryBundleOptions {
   episodicGraph?: EpisodicGraph;
   exclusionPolicy?: ExclusionPolicy;
   encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   includeInvalidated?: boolean;
 }
 
@@ -48,6 +59,9 @@ export interface ImportMemoryBundleOptions {
   memoryStore?: MemoryStore;
   episodicGraph?: EpisodicGraph;
   encryptedStore?: EncryptedStore;
+  keyring?: KeyringSecretBackend;
+  secretBackend?: LocalSecretBackendProbe;
+  passphrase?: string;
   exclusionPolicy?: ExclusionPolicy;
   preserveProvenance?: boolean;
 }
@@ -180,18 +194,35 @@ export async function exportMemoryBundle(
   const dbPath = join(dataDir, "her.db");
   const memPath = join(dataDir, "memory.json");
 
+  let resolvedEncryptedStore =
+    options.store?.getEncryptedStore() ??
+    options.memoryStore?.getEncryptedStore() ??
+    options.encryptedStore ??
+    undefined;
+  if (!resolvedEncryptedStore && detectExistingCiphertextSync(dataDir).length > 0) {
+    resolvedEncryptedStore = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir,
+        keyring: options.keyring,
+        secretBackend: options.secretBackend,
+        passphrase: options.passphrase,
+      }),
+    );
+  }
+  resolvedEncryptedStore?.verifyKeyAccess();
+
   let localStore: HerStore | null = null;
   const store =
     options.store ??
     (existsSync(dbPath)
-      ? (localStore = new HerStore(dbPath, { encryptedStore: options.encryptedStore }))
+      ? (localStore = new HerStore(dbPath, { encryptedStore: resolvedEncryptedStore }))
       : undefined);
 
   try {
     let memoryStore = options.memoryStore;
     if (!memoryStore) {
       memoryStore = new MemoryStore(memPath, store, {
-        encryptedStore: options.encryptedStore,
+        encryptedStore: resolvedEncryptedStore,
       });
       await memoryStore.load();
     }
@@ -575,16 +606,34 @@ export async function importMemoryBundle(
   const dataDir = resolve(options.dataDir);
   const dbPath = join(dataDir, "her.db");
   const memPath = join(dataDir, "memory.json");
+
+  let resolvedEncryptedStore =
+    options.store?.getEncryptedStore() ??
+    options.memoryStore?.getEncryptedStore() ??
+    options.encryptedStore ??
+    undefined;
+  if (!resolvedEncryptedStore && !options.store && !options.memoryStore) {
+    resolvedEncryptedStore = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir,
+        keyring: options.keyring,
+        secretBackend: options.secretBackend,
+        passphrase: options.passphrase,
+      }),
+    );
+  }
+  resolvedEncryptedStore?.verifyKeyAccess();
+
   let localStore: HerStore | null = null;
   const store =
     options.store ??
-    (localStore = new HerStore(dbPath, { encryptedStore: options.encryptedStore }));
+    (localStore = new HerStore(dbPath, { encryptedStore: resolvedEncryptedStore }));
 
   try {
     let memoryStore = options.memoryStore;
     if (!memoryStore) {
       memoryStore = new MemoryStore(memPath, store, {
-        encryptedStore: options.encryptedStore,
+        encryptedStore: resolvedEncryptedStore,
         exclusionPolicy: options.exclusionPolicy,
       });
       await memoryStore.load();
@@ -844,7 +893,11 @@ export function registerMemorySubsystem(
           memoryStore: memory,
           episodicGraph: getEpisodic(daemon, store),
           exclusionPolicy: deps.exclusionPolicy,
-          encryptedStore: deps.encryptedStore,
+          encryptedStore:
+            store.getEncryptedStore() ??
+            memory.getEncryptedStore() ??
+            deps.encryptedStore ??
+            undefined,
         });
       },
 

@@ -1135,3 +1135,91 @@ textarea:focus-visible {
   gap: 4px;
   font-size: 13px;
 }
+
+.encryption-recovery-banner {
+  width: 100%;
+  max-width: var(--page-max);
+  margin: 0 auto 16px;
+  padding: 16px 18px;
+  background: #ffe9ed;
+  border: 2.5px solid #a11a3b;
+  border-radius: 14px;
+  box-shadow: var(--drop);
+  display: grid;
+  gap: 10px;
+}
+
+.encryption-recovery-banner[hidden] {
+  display: none;
+}
+
+.enc-recovery-head {
+  display: grid;
+  gap: 4px;
+}
+
+.enc-recovery-actions,
+.enc-recovery-form,
+.enc-quarantine-row,
+.enc-status-wrap,
+.enc-key-box,
+.enc-passphrase-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.enc-recovery-actions button,
+.enc-recovery-form select,
+.enc-recovery-form button,
+.enc-quarantine-row button,
+.enc-status-wrap button,
+.enc-key-box button,
+.enc-passphrase-form button {
+  width: auto;
+  flex: none;
+}
+
+.enc-recovery-form input,
+.enc-quarantine-row input,
+.enc-passphrase-form input {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+
+.enc-key-box,
+.enc-passphrase-form {
+  grid-column: 1 / -1;
+}
+
+.enc-key-box[hidden],
+#profile-passphrase-confirm-wrap[hidden],
+#profile-passphrase-error[hidden] {
+  display: none;
+}
+
+.passphrase-dialog {
+  max-width: 440px;
+  width: calc(100% - 32px);
+  padding: 18px;
+  background: var(--paper);
+  color: var(--ink);
+  border: var(--outline);
+  border-radius: 14px;
+  box-shadow: var(--drop);
+}
+
+.passphrase-dialog::backdrop {
+  background: rgb(27 31 59 / 45%);
+}
+
+.passphrase-dialog form {
+  display: grid;
+  gap: 10px;
+}
+
+.passphrase-dialog h3 {
+  margin: 0;
+  font-size: 17px;
+}

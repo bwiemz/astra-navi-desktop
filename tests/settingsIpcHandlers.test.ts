@@ -1,7 +1,9 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dialog } from "electron";
 
 type IpcHandler = (event: { sender: unknown }, ...args: unknown[]) => unknown;
 
@@ -68,6 +70,12 @@ vi.mock("electron", () => {
 });
 
 import { ConfigStore } from "../src/core/config.ts";
+import {
+  detectExistingCiphertextSync,
+  EncryptedStore,
+  type KeyringSecretBackend,
+} from "../src/core/encryptedStore.ts";
+import { hasRecoveryEnvelope } from "../src/core/keyRecovery.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { createMissionControlIpc } from "../src/main/missionControlIpc.ts";
@@ -456,5 +464,450 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(bundleText).not.toContain("custom-anthropic-gw.example");
     expect(bundleText).not.toContain("custom-gemini-gw.example");
     expect(bundleText).not.toContain("secret-calendar-slug.ics");
+  });
+
+  it("enforces mandatory .anprof passphrases, sender isolation, and full key-recovery & quarantine IPC flows (F12)", async () => {
+    const dir = await makeTempDir("astra-settings-enc-ipc-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dir;
+
+    const keyringMap = new Map<string, Buffer>();
+    const keyring: KeyringSecretBackend = {
+      getSecret: (id) => {
+        const val = keyringMap.get(id);
+        return val ? Buffer.from(val) : null;
+      },
+      setSecret: (id, secret) => {
+        keyringMap.set(id, Buffer.from(secret));
+      },
+    };
+    const probe = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
+
+    const enc = new EncryptedStore({ dataDir: dir, keyring, secretBackend: probe });
+    enc.verifyKeyAccess();
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"), undefined, { encryptedStore: enc });
+    await memory.load();
+    await memory.save({ kind: "fact", text: "Settings IPC recovery secret", pinned: true });
+
+    let lockedState: {
+      locked: boolean;
+      reason: string | null;
+      message: string | null;
+      existingCiphertextFiles: string[];
+      dataDir: string;
+    } | null = null;
+    let activeEnc: EncryptedStore | null = enc;
+    let beforeRestoreCalls = 0;
+    let relaunchCalls = 0;
+
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => memory,
+      archive: () => null,
+      traces: new TraceKeeper(10),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      encryptedStore: () => activeEnc,
+      encryptionLockState: () => lockedState,
+      recoveryTargetKeyring: () => ({ keyring, secretBackend: probe }),
+      beforeProfileRestore: async () => {
+        beforeRestoreCalls += 1;
+      },
+      relaunchAfterRestore: () => {
+        relaunchCalls += 1;
+      },
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    controller.openSettings();
+    controller.registerSettingsIpc();
+
+    const validEvent = { sender: mockWebContents };
+    const attackerEvent = { sender: { id: 999 } };
+
+    const requireHandler = (name: string): IpcHandler => {
+      const h = invokeHandlers.get(name);
+      if (!h) throw new Error(`Expected IPC handler "${name}"`);
+      return h;
+    };
+    const loadHandler = requireHandler("settings:load");
+    const encStatusHandler = requireHandler("settings:encryption-status");
+    const revealKeyHandler = requireHandler("settings:reveal-recovery-key");
+    const setRecPassHandler = requireHandler("settings:set-recovery-passphrase");
+    const recoverHandler = requireHandler("settings:recover-encryption");
+    const quarantineHandler = requireHandler("settings:quarantine-locked-data");
+    const exportProfileHandler = requireHandler("settings:export-profile");
+    const importProfileHandler = requireHandler("settings:import-profile");
+
+    // 1. Unauthorized sender rejected on all new recovery/backup handlers
+    for (const h of [
+      encStatusHandler,
+      revealKeyHandler,
+      setRecPassHandler,
+      recoverHandler,
+      quarantineHandler,
+      exportProfileHandler,
+      importProfileHandler,
+    ]) {
+      await expect(Promise.resolve().then(() => h(attackerEvent, {}))).rejects.toThrow(
+        /Not allowed from here/i,
+      );
+    }
+
+    // 2. settings:load exposes encryption metadata but NEVER raw recovery key
+    const view = (await loadHandler(validEvent)) as SettingsView;
+    expect(view.encryption?.locked).toBe(false);
+    expect(view.encryption?.mode).toBe("os-keyring");
+    expect(view.encryption?.canRevealRecoveryKey).toBe(true);
+    expect(JSON.stringify(view)).not.toContain("ANRK1-");
+
+    // 3. Reveal recovery key & set recovery passphrase while unlocked
+    const revealed = revealKeyHandler(validEvent) as { ok: boolean; recoveryKey?: string };
+    expect(revealed.ok).toBe(true);
+    expect(revealed.recoveryKey).toMatch(/^ANRK1-/);
+    expect(JSON.stringify(await loadHandler(validEvent))).not.toContain(revealed.recoveryKey ?? "");
+
+    const badSetPass = (await setRecPassHandler(validEvent, { passphrase: "   " })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(badSetPass.ok).toBe(false);
+    const goodSetPass = (await setRecPassHandler(validEvent, {
+      passphrase: "ipc-recovery-pass",
+    })) as { ok: boolean };
+    expect(goodSetPass.ok).toBe(true);
+    expect(hasRecoveryEnvelope(dir)).toBe(true);
+
+    // 4. settings:export-profile rejects missing/whitespace passphrase BEFORE showSaveDialog
+    const saveSpy = vi.mocked(dialog.showSaveDialog);
+    const openSpy = vi.mocked(dialog.showOpenDialog);
+    const msgSpy = vi.mocked(dialog.showMessageBox);
+    saveSpy.mockClear();
+    openSpy.mockClear();
+    msgSpy.mockClear();
+
+    const emptyExp = (await exportProfileHandler(validEvent, { passphrase: "   " })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(emptyExp.ok).toBe(false);
+    expect(emptyExp.error).toMatch(/passphrase/i);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    const backupOut = join(dir, "..", "ipc-exported.anprof");
+    saveSpy.mockResolvedValueOnce({ canceled: false, filePath: backupOut });
+    const okExp = (await exportProfileHandler(validEvent, {
+      passphrase: "ipc-backup-pass",
+    })) as { ok: boolean; path?: string };
+    expect(okExp.ok).toBe(true);
+    expect(existsSync(backupOut)).toBe(true);
+
+    // 5. settings:import-profile rejects wrong passphrase BEFORE confirmation or beforeProfileRestore
+    openSpy.mockResolvedValue({ canceled: false, filePaths: [backupOut] });
+    const badImp = (await importProfileHandler(validEvent, {
+      passphrase: "wrong-backup-pass",
+    })) as { ok: boolean; error?: string };
+    expect(badImp.ok).toBe(false);
+    expect(msgSpy).not.toHaveBeenCalled();
+    expect(beforeRestoreCalls).toBe(0);
+
+    // 6. Simulate locked state (key lost from keyring) -> recover via recovery passphrase, then quarantine
+    keyringMap.clear();
+    activeEnc = null;
+    lockedState = {
+      locked: true,
+      reason: "key_missing_for_existing_ciphertext",
+      message: "Key missing.",
+      existingCiphertextFiles: detectExistingCiphertextSync(dir),
+      dataDir: dir,
+    };
+
+    const lockedReveal = revealKeyHandler(validEvent) as { ok: boolean };
+    expect(lockedReveal.ok).toBe(false);
+
+    const wrongRec = (await recoverHandler(validEvent, {
+      recoveryPassphrase: "wrong-ipc-recovery-pass",
+    })) as { ok: boolean };
+    expect(wrongRec.ok).toBe(false);
+    expect(keyringMap.size).toBe(0);
+
+    const okRec = (await recoverHandler(validEvent, {
+      recoveryPassphrase: "ipc-recovery-pass",
+    })) as { ok: boolean; method?: string; reboundToKeyring?: boolean };
+    expect(okRec.ok).toBe(true);
+    expect(okRec.method).toBe("recovery-envelope");
+    expect(okRec.reboundToKeyring).toBe(true);
+    expect(keyringMap.size).toBe(1);
+
+    // Quarantine requires exact "RESET"
+    const badQuar = (await quarantineHandler(validEvent, { confirmText: "reset" })) as {
+      ok: boolean;
+    };
+    expect(badQuar.ok).toBe(false);
+    const okQuar = (await quarantineHandler(validEvent, { confirmText: "RESET" })) as {
+      ok: boolean;
+      quarantineDir?: string | null;
+      movedFiles?: string[];
+    };
+    expect(okQuar.ok).toBe(true);
+    expect(okQuar.quarantineDir).toBeTruthy();
+    expect(detectExistingCiphertextSync(dir)).toEqual([]);
+
+    await rm(backupOut, { force: true });
+    expect(relaunchCalls).toBeGreaterThanOrEqual(0);
+  });
+
+  it("refuses locked-boot settings:import-profile without quarantining when OS keyring is unavailable, target has symlink trap, keyring write fails, or archive is raw encrypted, and succeeds cleanly on valid portable .anprof", async () => {
+    const root = await makeTempDir("astra-ipc-locked-import-");
+    const sourceDir = join(root, "source");
+    const lockedDir = join(root, "locked-target");
+    await mkdir(sourceDir, { recursive: true });
+    await mkdir(lockedDir, { recursive: true });
+
+    const { ConfigStore } = await import("../src/core/config.ts");
+    const {
+      detectExistingCiphertextSync,
+      EncryptedStore,
+    } = await import("../src/core/encryptedStore.ts");
+    const { hasRecoveryEnvelope } = await import("../src/core/keyRecovery.ts");
+    const { MemoryStore } = await import("../src/core/memory.ts");
+    const { exportProfileBackup } = await import("../src/core/profileBackup.ts");
+    const { HerStore } = await import("../src/core/store.ts");
+    const { TraceKeeper } = await import("../src/core/trace.ts");
+    const { createSettingsController } = await import("../src/main/settingsIpc.ts");
+
+    // Seed portable backup from sourceDir
+    const sourceKeyringMap = new Map<string, Buffer>();
+    const sourceKeyring = {
+      getSecret: (id: string) => {
+        const v = sourceKeyringMap.get(id);
+        return v ? Buffer.from(v) : null;
+      },
+      setSecret: (id: string, secret: Buffer) => {
+        sourceKeyringMap.set(id, Buffer.from(secret));
+      },
+    };
+    const sourceEnc = new EncryptedStore({
+      dataDir: sourceDir,
+      keyring: sourceKeyring,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+    });
+    const sourceDb = new HerStore(join(sourceDir, "her.db"), { encryptedStore: sourceEnc });
+    const sourceMem = new MemoryStore(join(sourceDir, "memory.json"), sourceDb, {
+      encryptedStore: sourceEnc,
+    });
+    await sourceMem.load();
+    await sourceMem.save({ kind: "fact", text: "Restored portable memory from backup", pinned: true });
+    sourceDb.close();
+
+    const portableAnprof = join(root, "portable.anprof");
+    await exportProfileBackup(sourceDir, portableAnprof, {
+      passphrase: "portable-pass",
+      encryptedStore: sourceEnc,
+    });
+
+    const rawAnprof = join(root, "raw-encrypted.anprof");
+    await exportProfileBackup(sourceDir, rawAnprof, {
+      passphrase: "raw-pass",
+    });
+
+    // Seed lockedDir with encrypted data + recovery-envelope.json, then clear its keyring
+    const targetKeyringMap = new Map<string, Buffer>();
+    let failSetSecret = false;
+    const targetKeyring = {
+      getSecret: (id: string) => {
+        const v = targetKeyringMap.get(id);
+        return v ? Buffer.from(v) : null;
+      },
+      setSecret: (id: string, secret: Buffer) => {
+        if (failSetSecret) throw new Error("Keyring write locked");
+        targetKeyringMap.set(id, Buffer.from(secret));
+      },
+    };
+    const lockedSeedEnc = new EncryptedStore({
+      dataDir: lockedDir,
+      keyring: targetKeyring,
+      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
+    });
+    const lockedDb = new HerStore(join(lockedDir, "her.db"), { encryptedStore: lockedSeedEnc });
+    const lockedMem = new MemoryStore(join(lockedDir, "memory.json"), lockedDb, {
+      encryptedStore: lockedSeedEnc,
+    });
+    await lockedMem.load();
+    await lockedMem.save({ kind: "fact", text: "Old locked memory", pinned: true });
+    await lockedSeedEnc.createRecoveryEnvelope("old-recovery-pass");
+    lockedDb.close();
+    targetKeyringMap.clear();
+
+    const config = new ConfigStore(join(lockedDir, "config.json"));
+    await config.load();
+    await config.update({ brain: "small" });
+
+    let currentProbe = {
+      platform: "linux" as const,
+      safeStorageAvailable: false,
+      hasSecretService: false,
+    };
+
+    const controller = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config,
+      engine: () => null,
+      memoryStore: () => null,
+      archive: () => null,
+      traces: new TraceKeeper(10),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice: async () => undefined,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      encryptedStore: () => null,
+      encryptionLockState: () => ({
+        locked: true,
+        reason: "keyring_unavailable",
+        message: "Keyring unavailable.",
+        existingCiphertextFiles: detectExistingCiphertextSync(lockedDir),
+        dataDir: lockedDir,
+      }),
+      recoveryTargetKeyring: () => ({ keyring: targetKeyring, secretBackend: currentProbe }),
+      relaunchAfterRestore: () => undefined,
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+
+    controller.openSettings();
+    controller.registerSettingsIpc();
+
+    const validEvent = { sender: mockWebContents };
+    const importProfileHandler = invokeHandlers.get("settings:import-profile");
+    expect(importProfileHandler).toBeDefined();
+    if (!importProfileHandler) return;
+
+    const openSpy = vi.mocked(dialog.showOpenDialog);
+    const msgSpy = vi.mocked(dialog.showMessageBox);
+    msgSpy.mockResolvedValue({ response: 0, checkboxChecked: false });
+
+    // IPC-3: Unavailable OS keyring -> fails closed with ZERO mutations and NO quarantined-locked/
+    openSpy.mockResolvedValueOnce({ canceled: false, filePaths: [portableAnprof] });
+    const ipc3 = (await importProfileHandler(validEvent, { passphrase: "portable-pass" })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(ipc3.ok).toBe(false);
+    expect(existsSync(join(lockedDir, "memory.enc"))).toBe(true);
+    expect(existsSync(join(lockedDir, "her.db"))).toBe(true);
+    expect(hasRecoveryEnvelope(lockedDir)).toBe(true);
+    expect(existsSync(join(lockedDir, "quarantined-locked"))).toBe(false);
+    expect(targetKeyringMap.size).toBe(0);
+
+    // IPC-4: Usable OS keyring + symlink trap on config.json -> fails closed with ZERO mutations and NO quarantined-locked/
+    currentProbe = { platform: "linux", safeStorageAvailable: true, hasSecretService: true };
+    if (process.platform !== "win32") {
+      const cfgBackup = await readFile(join(lockedDir, "config.json"));
+      const outside = join(root, "outside-config.json");
+      await writeFile(outside, cfgBackup);
+      await rm(join(lockedDir, "config.json"));
+      await symlink(outside, join(lockedDir, "config.json"));
+
+      openSpy.mockResolvedValueOnce({ canceled: false, filePaths: [portableAnprof] });
+      const ipc4 = (await importProfileHandler(validEvent, { passphrase: "portable-pass" })) as {
+        ok: boolean;
+        error?: string;
+      };
+      expect(ipc4.ok).toBe(false);
+      expect(ipc4.error).toMatch(/symlink|Unsafe restore path/i);
+      expect(existsSync(join(lockedDir, "memory.enc"))).toBe(true);
+      expect(existsSync(join(lockedDir, "her.db"))).toBe(true);
+      expect(hasRecoveryEnvelope(lockedDir)).toBe(true);
+      expect(existsSync(join(lockedDir, "quarantined-locked"))).toBe(false);
+      expect(targetKeyringMap.size).toBe(0);
+
+      await rm(join(lockedDir, "config.json"));
+      await writeFile(join(lockedDir, "config.json"), cfgBackup);
+    }
+
+    // Raw encrypted .anprof during locked boot without original keyring key -> rejected without quarantine
+    openSpy.mockResolvedValueOnce({ canceled: false, filePaths: [rawAnprof] });
+    const rawLocked = (await importProfileHandler(validEvent, { passphrase: "raw-pass" })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(rawLocked.ok).toBe(false);
+    expect(rawLocked.error).toMatch(/raw encrypted/i);
+    expect(existsSync(join(lockedDir, "memory.enc"))).toBe(true);
+    expect(existsSync(join(lockedDir, "her.db"))).toBe(true);
+    expect(hasRecoveryEnvelope(lockedDir)).toBe(true);
+    expect(existsSync(join(lockedDir, "quarantined-locked"))).toBe(false);
+
+    // Keyring write failure during setSecret() -> fails closed without quarantine
+    failSetSecret = true;
+    openSpy.mockResolvedValueOnce({ canceled: false, filePaths: [portableAnprof] });
+    const writeFail = (await importProfileHandler(validEvent, { passphrase: "portable-pass" })) as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(writeFail.ok).toBe(false);
+    expect(existsSync(join(lockedDir, "memory.enc"))).toBe(true);
+    expect(existsSync(join(lockedDir, "her.db"))).toBe(true);
+    expect(hasRecoveryEnvelope(lockedDir)).toBe(true);
+    expect(existsSync(join(lockedDir, "quarantined-locked"))).toBe(false);
+    failSetSecret = false;
+
+    // Valid locked-boot portable .anprof restore -> quarantines old locked files and re-seals under new OS keyring
+    openSpy.mockResolvedValueOnce({ canceled: false, filePaths: [portableAnprof] });
+    const okRestore = (await importProfileHandler(validEvent, { passphrase: "portable-pass" })) as {
+      ok: boolean;
+      result?: { restoredFiles: string[] };
+    };
+    expect(okRestore.ok).toBe(true);
+    expect(okRestore.result?.restoredFiles).toContain("memory.enc");
+    expect(existsSync(join(lockedDir, "quarantined-locked"))).toBe(true);
+    expect(hasRecoveryEnvelope(lockedDir)).toBe(false);
+    expect(targetKeyringMap.size).toBe(1);
+
+    const unlockedEnc = new EncryptedStore({
+      dataDir: lockedDir,
+      keyring: targetKeyring,
+      secretBackend: currentProbe,
+    });
+    unlockedEnc.verifyKeyAccess();
+    const restoredDb = new HerStore(join(lockedDir, "her.db"), { encryptedStore: unlockedEnc });
+    const restoredMem = new MemoryStore(join(lockedDir, "memory.json"), restoredDb, {
+      encryptedStore: unlockedEnc,
+    });
+    await restoredMem.load();
+    expect(restoredMem.all().some((m) => m.text === "Restored portable memory from backup")).toBe(
+      true,
+    );
+    restoredDb.close();
   });
 });
