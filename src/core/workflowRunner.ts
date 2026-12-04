@@ -1147,7 +1147,7 @@ async function evaluateCheck(
           : null;
       const selectorStr =
         typeof check.selector === "string" ? check.selector : JSON.stringify(check.selector);
-      const resolver = deps.semanticResolver ?? new SemanticResolver(true);
+      const resolver = deps.semanticResolver ?? new SemanticResolver();
       let failureReason: string | undefined;
 
       const verifyWithHook = async (): Promise<{ ok: boolean } | null> => {

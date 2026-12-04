@@ -460,7 +460,7 @@ export function createHandsTools(
               services.visualGrounder,
           );
           const resolver = hasStructuredRouting
-            ? (services.semanticResolver ?? new SemanticResolver(true))
+            ? (services.semanticResolver ?? new SemanticResolver())
             : null;
 
           switch (step.action) {

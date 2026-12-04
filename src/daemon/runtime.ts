@@ -2500,7 +2500,7 @@ export class AstraDaemon {
 
     await this.uiBridge.rereadStationAccount?.();
 
-    this.semanticResolver = new SemanticResolver(this.config.value.tier10.semanticBridges);
+    this.semanticResolver = new SemanticResolver();
 
     // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
     // Station, and one a phone leaves is the one `continuity.claim` finds.

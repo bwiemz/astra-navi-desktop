@@ -16,26 +16,7 @@ import {
   parseKWinTopology,
   parsePipeWireDump,
   PipeWireAudioBridge,
-  SemanticResolver,
 } from "../src/core/semanticBridge.ts";
-
-describe("SemanticResolver & 4-tier priority ladder", () => {
-  it("skips semantic-bridge when default-off, falling back to AT-SPI -> SoM -> raw input", async () => {
-    const resolver = new SemanticResolver();
-    expect(resolver.enabled).toBe(false);
-
-    const semantic = vi.fn(async () => "from-bridge");
-    const atSpi = vi.fn(async () => "from-atspi");
-
-    const disabledRes = await resolver.resolve({ semanticBridge: semantic, atSpi });
-    expect(semantic).not.toHaveBeenCalled();
-    expect(disabledRes).toEqual({ ok: true, tierUsed: "at-spi", result: "from-atspi" });
-
-    resolver.enabled = true;
-    const enabledRes = await resolver.resolve({ semanticBridge: semantic, atSpi });
-    expect(enabledRes).toEqual({ ok: true, tierUsed: "semantic-bridge", result: "from-bridge" });
-  });
-});
 
 describe("Semantic bridges: PipeWire, LSP, Browser DOM, KWin", () => {
   it("parses PipeWire graph and invokes clamped wpctl volume adjustments", async () => {

@@ -361,14 +361,16 @@ export const ConfigSchema = z.object({
         .default([]),
     })
     .prefault({}),
-  /** Tier 10 experimental capabilities: strictly default-off until opted in. */
+  /**
+   * Tier 10 experimental capabilities: strictly default-off until opted in. An older config may
+   * still hold `semanticBridges`, a switch that changed nothing; it is dropped on load.
+   */
   tier10: z
     .object({
       workerMesh: z.boolean().default(false),
       modelCascade: z.boolean().default(false),
       loraSubAgents: z.boolean().default(false),
       predictivePrewarm: z.boolean().default(false),
-      semanticBridges: z.boolean().default(false),
       pushEvents: z.boolean().default(false),
       hardwareTelemetry: z.boolean().default(false),
       sessionContinuity: z.boolean().default(false),

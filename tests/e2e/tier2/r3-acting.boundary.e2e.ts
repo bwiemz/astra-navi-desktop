@@ -16,14 +16,6 @@ import {
 } from "../harness.ts";
 
 interface SemanticResolverLike {
-  resolve<T>(handlers: {
-    semanticBridge?: () => Promise<T | null>;
-    atSpi?: () => Promise<T | null>;
-    somOcr?: () => Promise<T | null>;
-    rawInput?: () => Promise<T | null>;
-  }): Promise<
-    { ok: true; tierUsed: string; result: T } | { ok: false; tierUsed: null; reason: string }
-  >;
   resolveTarget?: (query: Record<string, unknown>) => Promise<{
     ok?: boolean;
     tier?: string;
@@ -35,7 +27,7 @@ interface SemanticResolverLike {
 
 interface SemanticBridgeModuleLike extends Record<string, unknown> {
   SemanticResolver: {
-    new (enabled?: boolean): SemanticResolverLike;
+    new (): SemanticResolverLike;
     prototype: Record<string, unknown>;
   };
   NativeBrowserDomClient: new (options: {
@@ -262,26 +254,8 @@ describe("R3 Tier 2 — Seeing and Acting Boundaries & Negative Cases", () => {
       );
     });
 
-    it("[LIVE] SemanticResolver fails cleanly when all tiers return null or throw, and ToolRouter ignores 2-char MCP server IDs", async () => {
-      await makeSandbox("f31b-resolver-fail");
-      const sbMod = await probeContractTarget<SemanticBridgeModuleLike>(
-        CONTRACT_TARGETS.semanticBridge,
-      );
-      const resolver = new sbMod.SemanticResolver(true);
-      const res = await resolver.resolve({
-        semanticBridge: async () => null,
-        atSpi: async () => {
-          throw new Error("a11y down");
-        },
-        somOcr: async () => null,
-        rawInput: async () => null,
-      });
-      expect(res).toEqual({
-        ok: false,
-        tierUsed: null,
-        reason: "a11y down",
-      });
-
+    it("[LIVE] ToolRouter ignores 2-char MCP server IDs", async () => {
+      await makeSandbox("f31b-router-short-mcp-id");
       const routerMod = await probeTargetModule<ToolRouterModuleLike>(
         "src/core/toolRouter.ts",
         "ToolRouter",
@@ -329,7 +303,7 @@ describe("R3 Tier 2 — Seeing and Acting Boundaries & Negative Cases", () => {
         ["resolveTarget"],
       );
 
-      const resolver = new mod.SemanticResolver(true);
+      const resolver = new mod.SemanticResolver();
       let res:
         | {
             ok?: boolean;

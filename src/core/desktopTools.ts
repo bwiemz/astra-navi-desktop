@@ -402,7 +402,7 @@ export function createDesktopTools(
                   return runScreenshotFallback();
                 }
 
-                const resolver = services.semanticResolver ?? new SemanticResolver(true);
+                const resolver = services.semanticResolver ?? new SemanticResolver();
                 const pixelOnly = requiresPixelInspection(input.question);
                 let cachedChosen: WindowDetail | null | undefined;
                 const resolveChosenWindow = async (): Promise<WindowDetail | null> => {
@@ -648,7 +648,7 @@ export function createDesktopTools(
             (services.pipeWire || services.semanticResolver) &&
             (input.action === "get_volume" || input.action === "set_volume")
           ) {
-            const resolver = services.semanticResolver ?? new SemanticResolver(true);
+            const resolver = services.semanticResolver ?? new SemanticResolver();
             const res = await resolver.resolveTarget<string>({
               action: "audio",
               target: input.action,
