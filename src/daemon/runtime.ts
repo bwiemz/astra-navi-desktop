@@ -2901,11 +2901,13 @@ export class AstraDaemon {
       }
     }
 
+    // Started before the background services: the idle dreaming and connectivity timers
+    // start only on a started daemon, so with this after them, ones the user turned on in an
+    // earlier session never ran after a restart.
+    this.started = true;
     if (!this.options.skipBackgroundTimers) {
       this.scheduleBackgroundServices();
     }
-
-    this.started = true;
   }
 
   private scheduleBackgroundServices(): void {

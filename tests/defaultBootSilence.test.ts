@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore } from "../src/core/config.ts";
 import type { NetworkInterfacesProvider } from "../src/core/offlineCoordinator.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
@@ -132,5 +133,53 @@ describe("a fresh daemon with its timers running", () => {
     }
     expect(daemon.getDreamingStatus().lastCheckedAt).not.toBeNull();
     expect(sent).toEqual([]);
+  }, 60_000);
+
+  it("after a restart, keeps running the idle dreaming pass and the connectivity check the user turned on", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "astra-boot-restart-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    // Turned on in an earlier session: saved in config.json, as Settings saves it.
+    const saved = new ConfigStore(join(dataDir, "config.json"));
+    await saved.load();
+    await saved.update({
+      tier10: { ...saved.value.tier10, nightlyHygiene: true },
+      offline: { ...saved.value.offline, autoDetect: true },
+      providers: {
+        ...saved.value.providers,
+        openai: {
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-test-boot-restart-0123456789",
+        },
+      },
+    });
+
+    const probes: string[] = [];
+    const answer = (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
+      probes.push(
+        `${init?.method ?? "GET"} ${input instanceof Request ? input.url : String(input)}`,
+      );
+      return Promise.resolve(new Response(null, { status: 200 }));
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      encryptionPassphrase: "boot-restart-passphrase",
+      fetchImpl: answer,
+      networkInterfaces: WIRED_NETWORK,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    expect(daemon.getDreamingStatus().enabled).toBe(true);
+
+    await letMinutesPass(11);
+    for (let tries = 0; tries < 40 && daemon.getDreamingStatus().running; tries += 1) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    }
+
+    expect(daemon.getDreamingStatus().lastCheckedAt).not.toBeNull();
+    expect(probes).toContain("HEAD https://api.openai.com/v1");
   }, 60_000);
 });
