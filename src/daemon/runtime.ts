@@ -53,6 +53,7 @@ import {
   ScreenTimelineConnector,
   requireSingleConnectorKind,
   type ConnectorKind,
+  type ActiveWindowInfo,
   type ConnectorOptInState,
   type ConnectorPurgeResult,
 } from "../core/memoryConnectors/index.ts";
@@ -341,6 +342,8 @@ export interface AstraDaemonOptions {
   networkInterfaces?: NetworkInterfacesProvider;
   syncNodeId?: string;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
+  /** Replaces the desktop's window list for the screen timeline observer (tests). */
+  activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   engineOverrides?: {
     lean: boolean;
     gameOnCard?: () => Promise<string | null>;
@@ -2391,6 +2394,17 @@ export class AstraDaemon {
       encryptedStore: encryptedStore ?? undefined,
       exclusionPolicy,
       enabled: screenTimelineEnabled,
+      // Only consulted while the user has turned the connector on; never during a game.
+      observer: {
+        readActiveWindow: async () => {
+          if (this.options.activeWindowProbe) return this.options.activeWindowProbe();
+          const layout = await this.platformAdapter?.windowManager.layout();
+          const focused = layout?.windows.find((w) => w.active && !w.minimized);
+          return focused ? { app: focused.app, title: focused.title } : null;
+        },
+        isGameActive: () => (this.gameWatch?.current()?.game ?? null) !== null,
+        autoPoll: this.options.skipBackgroundTimers !== true,
+      },
     });
     if (screenTimelineEnabled) {
       await this.screenTimeline.start();

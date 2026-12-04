@@ -43,9 +43,13 @@ export {
 export { CalendarConnector, type CalendarConnectorOptions } from "./calendar.ts";
 export { TranscriptConnector, type TranscriptConnectorOptions } from "./transcripts.ts";
 export {
+  SCREEN_TIMELINE_INTERVAL_MS,
   ScreenTimelineConnector,
+  type ActiveWindowInfo,
+  type ObserveOutcome,
   type ScreenTimelineConnectorOptions,
   type ScreenTimelineEntry,
+  type ScreenTimelineObserver,
 } from "./screenTimeline.ts";
 export { registerMemorySubsystem, type MemorySubsystemDeps } from "../memoryExport.ts";
 
