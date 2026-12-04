@@ -2610,12 +2610,11 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     ).toBe(true);
 
     // 3. EncryptedStore + MemoryDreamer (refuses during Game Mode F05, consolidates local-only while skipping outside_tainted F18)
-    const ringA = makeMemoryKeyring();
-    const encA = new EncryptedStore({
-      dataDir: envA.dataDir,
-      secretBackend: { platform: "linux", safeStorageAvailable: true, hasSecretService: true },
-      keyring: ringA.keyring,
-    });
+    // Opened as the daemon above opened it: it set this folder up with the test passphrase
+    // and has sealed files in it, so a store on a fresh keyring is rightly refused here.
+    const passphraseA = process.env["ASTRA_NAVI_PASSPHRASE"];
+    if (!passphraseA) throw new Error("tests/setup.ts sets ASTRA_NAVI_PASSPHRASE for every test.");
+    const encA = new EncryptedStore({ dataDir: envA.dataDir, passphrase: passphraseA });
     const storeA = new HerStore(join(envA.dataDir, "her.db"), { encryptedStore: encA });
     envA.onDispose(() => {
       if (storeA.isOpen) storeA.close();

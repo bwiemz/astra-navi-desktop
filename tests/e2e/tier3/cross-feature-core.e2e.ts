@@ -499,6 +499,7 @@ interface AstraDaemonLike {
   getMemoryStore(): MemoryExtendedLike | null;
   getEpisodicGraph(): EpisodicGraphLike | null;
   getActionLog(): ActionLogLike | null;
+  getOfflineCoordinator(): OfflineCoordinatorLike | null;
 }
 
 interface DaemonRuntimeModuleLike extends Record<string, unknown> {
@@ -2255,21 +2256,23 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     sb.onDispose(closeC1);
     await c1.connect();
     await c1.call("offline.setForced", { forced: true, reason: "offline test" });
-    const offlineMod =
-      await probeContractTarget<OfflineCoordinatorModuleLike>("offlineCoordinator");
-    const outboxCoord = new offlineMod.OfflineCoordinator({
-      outboxFile: join(sb.dataDir, "offline-outbox.json"),
-    });
-    await outboxCoord.enqueueDeferredJob({
+    // Queued through the daemon's own coordinator: its outbox is sealed with her key, so a
+    // coordinator built here without the key could neither read nor add to it.
+    const outbox1 = d1.getOfflineCoordinator();
+    if (!outbox1) throw new Error("The daemon did not start its offline coordinator.");
+    await outbox1.enqueueDeferredJob({
       kind: "cloud_sync",
       payload: { seq: 1 },
       idempotencyKey: "c18-sync-1",
     });
-    const skippedRes = await c1.call<{ skippedOffline: boolean; replayed: number }>(
-      "offline.replayOutbox",
-    );
+    const skippedRes = await c1.call<{
+      skippedOffline: boolean;
+      replayed: number;
+      remaining: number;
+    }>("offline.replayOutbox");
     expect(skippedRes.skippedOffline).toBe(true);
     expect(skippedRes.replayed).toBe(0);
+    expect(skippedRes.remaining).toBe(1);
     await closeC1();
     await stopD1();
 
@@ -2306,13 +2309,30 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     expect(auditAfter.chain.ok).toBe(true);
     expect(auditAfter.entries).toHaveLength(1);
 
+    // The job queued before the restart is back in the daemon's outbox.
+    const stateAfter = await c2.call<{ queuedJobs: number }>("offline.getState");
+    expect(stateAfter.queuedJobs).toBe(1);
     await c2.call("offline.setForced", { forced: false });
-    const replayedOutbox = new offlineMod.OfflineCoordinator({
-      outboxFile: join(sb.dataDir, "offline-outbox.json"),
+    // The daemon's own replay keeps a cloud sync it has no paired peer for, rather than drop it.
+    const keptRes = await c2.call<{
+      skippedOffline: boolean;
+      replayed: number;
+      remaining: number;
+    }>("offline.replayOutbox");
+    expect(keptRes).toMatchObject({ skippedOffline: false, replayed: 0, remaining: 1 });
+    // Drained through the daemon's coordinator, with a handler standing in for the peer.
+    const outbox2 = d2.getOfflineCoordinator();
+    if (!outbox2) throw new Error("The daemon did not start its offline coordinator.");
+    const drained: unknown[] = [];
+    const drainRes = await outbox2.replayOutbox(async (job) => {
+      drained.push({ kind: job.kind, payload: job.payload });
+      return true;
     });
-    const drainRes = await replayedOutbox.replayOutbox(async () => true);
+    expect(drained).toEqual([{ kind: "cloud_sync", payload: { seq: 1 } }]);
     expect(drainRes.replayed).toBe(1);
     expect(drainRes.remaining).toBe(0);
+    const stateDrained = await c2.call<{ queuedJobs: number }>("offline.getState");
+    expect(stateDrained.queuedJobs).toBe(0);
   });
 
   it("C19 [R2xR6]: SnapshotUndoManager refuses ~/.ssh and dataDir and the sync identity key bytes never reach the action log", async () => {

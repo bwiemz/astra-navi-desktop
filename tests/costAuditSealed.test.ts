@@ -100,6 +100,38 @@ describe("CostAuditLog with an EncryptedStore", () => {
     expect(again.verifyChain().ok).toBe(true);
   });
 
+  it("is keyed with a sealed store's own key when it is given only the store", async () => {
+    const dir = await tempDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const file = join(dir, "cost-audit.jsonl");
+    // A caller that passes her store but forgets its key.
+    const log = new CostAuditLog({ file, store: open(dir, enc) });
+    await log.load();
+    log.record(seen);
+    await log.flush();
+    expect(existsSync(file)).toBe(false);
+    expect(log.query()[0]?.entryHash).toMatch(/^hm1:[0-9a-f]{64}$/);
+
+    // The daemon's own log, with the key, vouches for the entry.
+    const keyed = new CostAuditLog({ file, store: open(dir, enc), encryptedStore: enc });
+    await keyed.load();
+    expect(keyed.query().map((entry) => entry.seenSummary)).toEqual([SUMMARY]);
+    expect(keyed.verifyChain().ok).toBe(true);
+    expect(leaks(dir)).toEqual([]);
+  });
+
+  it("refuses to be handed to a sealed store with a plain store of its own", async () => {
+    const dir = await tempDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const sealed = open(dir, enc);
+    const own = new HerStore(":memory:");
+    cleanups.push(() => {
+      if (own.isOpen) own.close();
+    });
+    const log = new CostAuditLog({ store: own });
+    expect(() => log.useDaemonStore(sealed, enc)).toThrow(/without her key/);
+  });
+
   it("catches a sealed value moved to another entry, and an edited one", async () => {
     const dir = await tempDir();
     const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });

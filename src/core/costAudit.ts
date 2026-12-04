@@ -444,8 +444,10 @@ function rowToAuditEntry(row: CostAuditRow, enc: EncryptedStore | null): CostAud
  */
 export class CostAuditLog {
   private readonly file: string | null;
-  private readonly store: HerStore | null;
-  private readonly enc: EncryptedStore | null;
+  private store: HerStore | null;
+  private enc: EncryptedStore | null;
+  /** Set by the first `record()`: from then on the log keeps the store it has. */
+  private recorded = false;
   private readonly limit: number;
   private readonly now: () => Date;
   private entries: CostAuditEntry[] = [];
@@ -457,9 +459,43 @@ export class CostAuditLog {
   constructor(options: CostAuditLogOptions = {}) {
     this.file = options.file ?? null;
     this.store = options.store ?? null;
-    this.enc = options.encryptedStore ?? null;
+    // On a sealed her.db the log is keyed with that store's key even when none is passed:
+    // without it, it would write plain rows a keyed log reports as not hers, and a plain copy.
+    this.enc = options.encryptedStore ?? options.store?.getEncryptedStore() ?? null;
     this.limit = options.limit ?? DEFAULT_LIMIT;
     this.now = options.now ?? (() => new Date());
+  }
+
+  /**
+   * Gives a log made without a store (handed to `registerSafetySubsystem` by its caller) the
+   * daemon's store and key; the daemon loads it again afterwards. Kept as it was, it would
+   * write what she saw to a plain file beside her sealed records, and chain it where the
+   * daemon's audit cannot vouch for it. Refused when that cannot be put right: the log has
+   * already recorded without her store (its chain starts from a head her.db does not hold),
+   * or it brings a store of its own without the key that seals hers.
+   */
+  useDaemonStore(store: HerStore | null, enc: EncryptedStore | null): void {
+    if (store === null) return;
+    const key = enc ?? store.getEncryptedStore();
+    if (this.store !== null) {
+      if (this.enc === null && key !== null) {
+        throw new Error(
+          "A cost audit without her key cannot be handed to a daemon that seals her records.",
+        );
+      }
+      return;
+    }
+    if (this.recorded) {
+      throw new Error(
+        "A cost audit that recorded without her store cannot be given it afterwards.",
+      );
+    }
+    this.store = store;
+    this.enc = key;
+    // What it loaded without the store is read again from her.db.
+    this.entries = [];
+    this.chainSeq = 0;
+    this.chainHeadHash = GENESIS_HASH;
   }
 
   /** The plain JSON-lines copy: only kept when nothing seals the log. */
@@ -678,6 +714,7 @@ export class CostAuditLog {
   }
 
   record(input: CostAuditInput): CostAuditEntry {
+    this.recorded = true;
     const seq = this.chainSeq + 1;
     const prevHash = this.chainHeadHash;
     const inputTokens = Math.max(0, Math.round(input.inputTokens ?? 0));
@@ -972,6 +1009,9 @@ export function registerSafetySubsystem(
         store: ctx.store,
         ...(ctx.encryptedStore ? { encryptedStore: ctx.encryptedStore } : {}),
       });
+    } else {
+      // One handed in without her store is given it, and its key (see `useDaemonStore`).
+      costAudit.useDaemonStore(ctx.store, ctx.encryptedStore ?? null);
     }
     if (!quarantinedReader) {
       const daemonEnv = ctx.daemon.getEnvironment();
