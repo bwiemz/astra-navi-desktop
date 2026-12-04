@@ -2601,6 +2601,11 @@ export class AstraDaemon {
       screenTimeline: this.screenTimeline,
       onStateChanged: (states) => this.persistConnectorStatesToConfig(states),
     });
+    try {
+      this.connectorManager.keyItemIds();
+    } catch (error) {
+      console.warn("[connectors] item ids could not be keyed; trying again next start:", error);
+    }
 
     await this.syncPluginsFromConfig();
 

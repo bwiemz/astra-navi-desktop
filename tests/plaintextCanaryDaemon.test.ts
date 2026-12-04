@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { buildContextBucket } from "../src/core/episodic.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
+import { EmailConnector } from "../src/core/memoryConnectors/index.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import type { RoutineWatch } from "../src/core/routines.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -141,6 +142,9 @@ const AGENDA_ENTRY = "CanaryAgendaBiopsyTapir";
 const MISSION = "CanaryMissionTitleQuokka";
 const ROUTINE = "CanaryRoutinePayslipNarwhal";
 const OUTBOX_URL = "https://example.invalid/CanaryOutboxClinicDingo";
+// An email an opted-in connector brought in.
+const CONNECTOR_SUBJECT = "CanaryConnectorSubjectMink";
+const CONNECTOR_BODY = "CanaryConnectorBodyLemur";
 const SECRETS = {
   openai: "sk-CanaryOpenAiKey8856",
   anthropic: "sk-ant-CanaryAnthropicKey9967",
@@ -410,6 +414,35 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       payload: { url: OUTBOX_URL },
     });
 
+    // An email a connector brought in. Its id as the connector names it is a plain hash of the
+    // file's path, its time and its text: on disk it would let a guess at those be confirmed.
+    const emlPath = join(root, "connector-src", "canary.eml");
+    await mkdir(join(root, "connector-src"), { recursive: true });
+    await writeFile(
+      emlPath,
+      `From: canary@local.test\r\nSubject: ${CONNECTOR_SUBJECT}\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\nThe ${CONNECTOR_BODY} is here.`,
+    );
+    const rpc = (name: string, params: Record<string, unknown>): Promise<unknown> => {
+      const handler = daemon.getRegisteredRpcHandler(name);
+      if (!handler) throw new Error(`${name} is not registered`);
+      return Promise.resolve(handler(params, { emitEvent: () => undefined }));
+    };
+    await rpc("connectors.enable", {
+      kind: "email",
+      scopePromptConfirmed: true,
+      sources: [emlPath],
+    });
+    await rpc("connectors.ingest", { kind: "email" });
+    const plainItemIds = (await new EmailConnector({ sources: [emlPath] }).ingest()).records.map(
+      (record) => record.id,
+    );
+    expect(plainItemIds).toHaveLength(1);
+    const found = (await rpc("connectors.search", { query: CONNECTOR_BODY })) as {
+      results: { id: string }[];
+    };
+    expect(found.results.map((item) => item.id)).not.toContain(plainItemIds[0]);
+    expect(found.results).toHaveLength(1);
+
     await daemon.getTraceFile().whenWritten();
     await daemon.getTrainingSink().whenWritten();
     await new Promise((r) => setTimeout(r, 50));
@@ -436,6 +469,11 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       MISSION,
       ROUTINE,
       "CanaryOutboxClinicDingo",
+      CONNECTOR_SUBJECT,
+      CONNECTOR_BODY,
+      ...plainItemIds,
+      // The hash part alone, wherever it might be kept.
+      ...plainItemIds.map((id) => id.slice(id.lastIndexOf("-") + 1)),
       ...Object.values(SECRETS),
       // Unsalted digests of what she noted would let a guess be confirmed.
       hex("sha1", REMEMBERED),
@@ -543,6 +581,13 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     expect(
       (await again.getOfflineCoordinator()?.listOutbox())?.map((job) => job.payload["url"]),
     ).toEqual([OUTBOX_URL]);
+    // The email is found again under the same keyed id.
+    expect(
+      again
+        .getConnectorManager()
+        ?.search(CONNECTOR_BODY)
+        .map((item) => item.id),
+    ).toEqual(found.results.map((item) => item.id));
     const episode = again.getEpisodicGraph()?.getEpisode(episodeId);
     expect(episode?.activeApp).toBe(EPISODE_APP);
     expect(episode?.actionKey).toBe(EPISODE_ACTION_KEY);
