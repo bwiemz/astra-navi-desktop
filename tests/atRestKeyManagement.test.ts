@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { copyFile, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,12 +11,13 @@ import {
   ACCEPT_UNSEALED_ROWS_ENV,
   EncryptedStore,
   KEY_SLOTS_FILE,
+  KEY_UPGRADE_LOCK_FILE,
   KeyUnavailableError,
   parseRecoveryKey,
   UnsealedFileRefusedError,
   UnsealedRowsRefusedError,
 } from "../src/core/encryptedStore.ts";
-import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
+import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { LEFTOVER_IMPORT_TAG, MemoryStore } from "../src/core/memory.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -799,6 +801,85 @@ describe("At-rest key management", () => {
     }
   });
 
+  it("two processes starting at once on a pre-key-slot passphrase store upgrade it once, losing nothing", async () => {
+    const passphrase = "concurrent-upgrade-passphrase";
+    const dataDir = await makeTempDir("astra-upgrade-concurrent-");
+    const workspace = await makeTempDir("astra-upgrade-concurrent-ws-");
+
+    // A passphrase store from before key slots, as the previous release left it.
+    const seedEnc = new EncryptedStore({ dataDir, passphrase });
+    const seedDb = new HerStore(join(dataDir, "her.db"), { encryptedStore: seedEnc });
+    const seedMemory = new MemoryStore(join(dataDir, "memory.json"), seedDb, {
+      encryptedStore: seedEnc,
+    });
+    await seedMemory.load();
+    const facts = ["Concurrent fact one", "Concurrent fact two", "Concurrent fact three"];
+    for (const text of facts) await seedMemory.save({ kind: "fact", text });
+    await seedEnc.writeEncrypted("notes.enc", "a sealed side file");
+    await seedEnc.rotateKey(passphrase, { store: seedDb });
+    seedDb.close();
+    await rm(join(dataDir, KEY_SLOTS_FILE));
+
+    // First launch after the update: the app and the CLI start on it at the same moment.
+    const passphraseDaemon = (): AstraDaemon => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: workspace,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: passphrase,
+      });
+      daemons.push(daemon);
+      return daemon;
+    };
+    const first = passphraseDaemon();
+    const second = passphraseDaemon();
+    await Promise.all([first.start(), second.start()]);
+    await stopDaemon(first);
+    await stopDaemon(second);
+
+    // Every file opens under the one key the slots hold.
+    const reopened = new EncryptedStore({ dataDir, passphrase });
+    expect((await reopened.readEncrypted("notes.enc")).toString("utf8")).toBe("a sealed side file");
+    const later = passphraseDaemon();
+    await later.start();
+    expect(
+      later
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toEqual(expect.arrayContaining(facts));
+    await stopDaemon(later);
+    const memoryEnvelope = JSON.parse(await readFile(join(dataDir, "memory.enc"), "utf8")) as {
+      kdf?: string;
+    };
+    expect(memoryEnvelope.kdf).toBe("hkdf");
+    expect(await readdir(dataDir)).not.toContain(KEY_UPGRADE_LOCK_FILE);
+  });
+
+  it("an upgrade lock left by a process that is gone does not block the upgrade", async () => {
+    const passphrase = "abandoned-lock-passphrase";
+    const dataDir = await makeTempDir("astra-upgrade-abandoned-lock-");
+    const seed = new EncryptedStore({ dataDir, passphrase });
+    await seed.writeEncrypted("notes.enc", "sealed before key slots");
+    await seed.rotateKey(passphrase);
+    await rm(join(dataDir, KEY_SLOTS_FILE));
+
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+    await writeFile(
+      join(dataDir, KEY_UPGRADE_LOCK_FILE),
+      JSON.stringify({ pid: gone, token: "crashed", at: "2026-11-01T00:00:00.000Z" }),
+      { mode: 0o600 },
+    );
+    const store = new EncryptedStore({ dataDir, passphrase });
+    expect(await store.upgradeLegacyKeyMaterial()).toBe(true);
+    expect(await readdir(dataDir)).not.toContain(KEY_UPGRADE_LOCK_FILE);
+    const reopened = new EncryptedStore({ dataDir, passphrase });
+    expect((await reopened.readEncrypted("notes.enc")).toString("utf8")).toBe(
+      "sealed before key slots",
+    );
+  });
+
   it("a stale keyring entry for the same path never replaces a passphrase store's key slots", async () => {
     const dataDir = await makeTempDir("astra-stale-keyring-");
     const workspace = await makeTempDir("astra-stale-keyring-ws-");
@@ -838,6 +919,63 @@ describe("At-rest key management", () => {
         ?.all()
         .map((m) => m.text),
     ).toContain("Stale keyring canary");
+  });
+
+  it("start fresh after a forgotten passphrase: a new passphrase boots, and the quarantined data still opens with the old one", async () => {
+    const dataDir = await makeTempDir("astra-start-fresh-");
+    const workspace = await makeTempDir("astra-start-fresh-ws-");
+    const passphraseDaemon = (passphrase: string): AstraDaemon => {
+      const daemon = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: workspace,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: passphrase,
+      });
+      daemons.push(daemon);
+      return daemon;
+    };
+
+    const first = passphraseDaemon("forgotten-passphrase");
+    await first.start();
+    await first.getMemoryStore()?.save({ kind: "fact", text: "Quarantined fact" });
+    await stopDaemon(first);
+
+    // The new passphrase does not open the old data, which is left as it was.
+    const locked = passphraseDaemon("new-passphrase");
+    await expect(locked.start()).rejects.toThrow(KeyUnavailableError);
+    await stopDaemon(locked);
+
+    // "Start fresh": the locked data is moved aside.
+    const { quarantineDir } = await quarantineLockedDataDir(dataDir, { confirmQuarantine: true });
+    if (quarantineDir === null) throw new Error("nothing was quarantined");
+
+    const fresh = passphraseDaemon("new-passphrase");
+    await fresh.start();
+    expect(fresh.getMemoryStore()?.all()).toEqual([]);
+    await fresh.getMemoryStore()?.save({ kind: "fact", text: "Fresh fact" });
+    await stopDaemon(fresh);
+
+    const again = passphraseDaemon("new-passphrase");
+    await again.start();
+    expect(
+      again
+        .getMemoryStore()
+        ?.all()
+        .map((m) => m.text),
+    ).toEqual(["Fresh fact"]);
+    await stopDaemon(again);
+
+    // Nothing was lost: the quarantined copy still opens with the old passphrase.
+    const quarantined = new EncryptedStore({
+      dataDir: quarantineDir,
+      passphrase: "forgotten-passphrase",
+    });
+    const quarantinedMemory = new MemoryStore(join(quarantineDir, "memory.json"), undefined, {
+      encryptedStore: quarantined,
+    });
+    await quarantinedMemory.load();
+    expect(quarantinedMemory.all().map((m) => m.text)).toContain("Quarantined fact");
   });
 
   it("two processes setting up the same new data dir end up with one key", async () => {
