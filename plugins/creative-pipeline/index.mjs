@@ -245,8 +245,9 @@ function isInside(path, folder) {
 	const f = normalizeComparePath(folder);
 	return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
 }
+/** Why queue_render / render_progress cannot do what their names say. */
+const RENDER_QUEUE_UNAVAILABLE = "Not implemented: this plugin cannot start Blender, ComfyUI or FFmpeg (plugins may not start processes) and keeps no render queue between calls. It can only check that an output folder is allowed (creative.validate_output_path).";
 function createCreativePipelinePlugin(deps) {
-	const jobs = /* @__PURE__ */ new Map();
 	function validateOutputDir(dirPath) {
 		const clean = dirPath.trim();
 		if (!clean || clean.includes("\0")) return {
@@ -291,35 +292,23 @@ function createCreativePipelinePlugin(deps) {
 		async handleTool(toolName, args) {
 			switch (toolName.replace(/^plugin:/, "")) {
 				case "creative.validate_output_path": return validateOutputDir(typeof args["outputDir"] === "string" ? args["outputDir"] : "");
-				case "creative.render_progress": {
-					const jobId = typeof args["jobId"] === "string" ? args["jobId"].trim() : "";
-					if (!jobId) return {
-						jobs: [...jobs.values()],
-						outsideText: true
-					};
-					return {
-						job: jobs.get(jobId) ?? null,
-						outsideText: true
-					};
-				}
+				case "creative.render_progress": return {
+					ok: false,
+					reason: RENDER_QUEUE_UNAVAILABLE
+				};
 				case "creative.queue_render": {
 					const jobId = typeof args["jobId"] === "string" ? args["jobId"].trim() : `job-${Date.now()}`;
 					const toolRaw = typeof args["tool"] === "string" ? args["tool"].trim() : "blender";
 					const tool = toolRaw === "comfyui" || toolRaw === "ffmpeg" ? toolRaw : "blender";
 					const check = validateOutputDir(typeof args["outputDir"] === "string" ? args["outputDir"] : "");
 					if (!check.ok) throw new Error(check.reason);
-					const status = {
+					return {
+						ok: false,
 						jobId,
 						tool,
-						currentFrame: 0,
-						totalFrames: Math.max(1, Math.round(typeof args["totalFrames"] === "number" ? args["totalFrames"] : 240)),
 						outputDir: check.resolved,
-						state: "queued"
-					};
-					jobs.set(jobId, status);
-					return {
-						ok: true,
-						job: status
+						outputDirAllowed: true,
+						reason: RENDER_QUEUE_UNAVAILABLE
 					};
 				}
 				default: throw new Error(`Unknown plugin tool "${toolName}".`);
@@ -333,4 +322,4 @@ async function execute(input = {}, context = {}) {
 	const contextRoots = Array.isArray(context.approvedRenderRoots) ? context.approvedRenderRoots.filter((v) => typeof v === "string" && v.trim().length > 0) : [];
 	return createCreativePipelinePlugin({ approvedRenderRoots: contextRoots.length > 0 ? contextRoots : typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? [context.workspaceDir.trim()] : [process.cwd()] }).handleTool(rawAction, args);
 }
-export { createCreativePipelinePlugin, execute as default, execute };
+export { RENDER_QUEUE_UNAVAILABLE, createCreativePipelinePlugin, execute as default, execute };

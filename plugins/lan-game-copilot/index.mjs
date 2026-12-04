@@ -728,13 +728,13 @@ function createLanGameCopilotPlugin(deps = {}) {
 				case "game.telemetry_snapshot": {
 					const host = assertLanHost(typeof args["host"] === "string" ? args["host"] : "127.0.0.1");
 					const game = typeof args["game"] === "string" && args["game"].trim() ? args["game"].trim() : "local-game";
-					const snap = deps.fetchTelemetry ? await deps.fetchTelemetry(host, game) : {
-						game,
+					if (!deps.fetchTelemetry) return {
+						ok: false,
 						host,
-						playersOnline: 0,
-						tickRateHz: game.toLowerCase() === "factorio" ? 60 : 20,
-						statusLine: "standby"
+						game,
+						reason: "Not configured: no telemetry source is connected for this game. Use game.official_telemetry for games with an official local status endpoint."
 					};
+					const snap = await deps.fetchTelemetry(host, game);
 					return {
 						...snap,
 						readOnly: true,
@@ -748,6 +748,10 @@ function createLanGameCopilotPlugin(deps = {}) {
 					};
 				}
 				case "game.match_timer": {
+					if (!deps.persistentTimers) return {
+						ok: false,
+						reason: "Not implemented: each plugin call runs in a fresh sandbox, so a timer started here would be gone by the next call. Use Astra's own reminders instead."
+					};
 					const label = typeof args["label"] === "string" ? args["label"].trim() : "objective";
 					if ((typeof args["action"] === "string" ? args["action"].trim() : "read") === "start") {
 						const secRaw = typeof args["durationSec"] === "number" ? args["durationSec"] : 180;
@@ -783,6 +787,10 @@ function createLanGameCopilotPlugin(deps = {}) {
 				case "game.overlay_note": {
 					const text = typeof args["text"] === "string" ? args["text"].replace(/\s+/g, " ").trim().slice(0, 160) : "";
 					if (!text) throw new Error("game.overlay_note requires non-empty `text`.");
+					if (!deps.persistentTimers) return {
+						ok: false,
+						reason: "Not implemented: there is no game overlay connected to this plugin, and notes kept here would be gone by the next call."
+					};
 					notes.push(text);
 					if (notes.length > 10) notes.shift();
 					return {

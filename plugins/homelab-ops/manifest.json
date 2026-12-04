@@ -12,6 +12,7 @@
   "entry": "index.mjs",
   "permissions": [
     "read_workspace",
+    "connect_mcp",
     "register_tool"
   ],
   "tools": [
@@ -82,6 +83,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "e21120589aa4658a35303d873024f362b62584876f881e8ef9917aca266d05cd",
+  "sha256": "89e01ec7fdf43025cc4762120e2fe3dfef9780085df16287d4cf6be47a1ea05b",
   "evalCasesCount": 5
 }
