@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
 import {
   buildBwrapArgs,
+  buildBwrapNodeProbeEnv,
   probeBwrapAvailable,
   runBwrapCommand,
   type SandboxExtraBind,
@@ -143,7 +144,7 @@ export function probeBwrapNodeAllowsNet(
     runExecFile(
       "node",
       ["--permission", "--allow-net", "-e", ""],
-      { env: { PATH: "/usr/bin:/bin" }, timeout: BWRAP_ALLOW_NET_PROBE_TIMEOUT_MS },
+      { env: buildBwrapNodeProbeEnv(), timeout: BWRAP_ALLOW_NET_PROBE_TIMEOUT_MS },
       (error, _stdout, stderr) => {
         if (!error) {
           finish(true, true);

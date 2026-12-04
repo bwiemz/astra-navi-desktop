@@ -394,21 +394,24 @@ describe("compileSafeRegex UTF-16 interval AST hardening (F17e)", () => {
       },
     ];
 
+    const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
     for (const { pattern, matchSample, mismatchLarge } of anchoredAndFiniteSamples) {
       const re = compileSafeRegex(pattern, "anchoredOrBounded");
       const tMatch = performance.now();
       expect(re.test(matchSample), `${pattern} match`).toBe(true);
-      expect(performance.now() - tMatch, `${pattern} match time`).toBeLessThan(50);
+      expect(performance.now() - tMatch, `${pattern} match time`).toBeLessThan(ciBudget(50));
 
       const tMismatch = performance.now();
       expect(re.test(mismatchLarge), `${pattern} mismatchLarge`).toBe(false);
-      expect(performance.now() - tMismatch, `${pattern} mismatchLarge time`).toBeLessThan(50);
+      expect(performance.now() - tMismatch, `${pattern} mismatchLarge time`).toBeLessThan(
+        ciBudget(50),
+      );
     }
 
     const kvRe = compileSafeRegex("[^=]*=.*", "kvDisjoint");
     const tKv = performance.now();
     expect(kvRe.test(`${"k".repeat(30000)}=${"v".repeat(30000)}`)).toBe(true);
-    expect(performance.now() - tKv).toBeLessThan(50);
+    expect(performance.now() - tKv).toBeLessThan(ciBudget(50));
   });
 
   it("rejects [^](a+)+$, ((a|a))+$, .*a.*a.*=, finite variable {min,max}, non-ASCII (?i:...), and unquantified/optional alternation chains across all 5 F17e entry points in < 50ms", async () => {

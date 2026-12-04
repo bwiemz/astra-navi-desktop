@@ -233,4 +233,19 @@ describe("Ephemeral Rootless Micro-Sandboxes (Tier 10 §5.3)", () => {
     expect(nodeArgs).toContain("--max-old-space-size=256");
     expect(nodeArgs.slice(-2)).toEqual(["node", "/work/__script__.mjs"]);
   });
+
+  it("mounts non-system host Node binaries read-only at /run/astra-node/node without exposing parent dirs", () => {
+    const customNode = "/opt/hostedtoolcache/node/24.11.1/x64/bin/node";
+    const nodeArgs = buildBwrapArgs({
+      runtime: "node",
+      scratchDir: "/tmp/scratch-node",
+      scriptFilename: "__script__.mjs",
+      inputMounts: [],
+      roSystemDirs: ["/usr", "/lib"],
+      nodeBinaryPath: customNode,
+    });
+    expect(nodeArgs.join(" ")).toContain(`--dir /run/astra-node --ro-bind ${customNode} /run/astra-node/node`);
+    expect(nodeArgs.join(" ")).toContain("--setenv PATH /run/astra-node:/usr/bin:/bin");
+    expect(nodeArgs.slice(-2)).toEqual(["node", "/work/__script__.mjs"]);
+  });
 });

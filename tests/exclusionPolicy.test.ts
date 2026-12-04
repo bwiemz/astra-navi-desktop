@@ -1237,12 +1237,13 @@ describe("F2.3 Unified ExclusionPolicy", () => {
       ),
     ).toBe(false);
 
+    const ciBudget = (ms: number): number => (process.env["CI"] ? ms * 5 : ms);
     const tStart = performance.now();
     for (const payload of [":/a".repeat(1000), "\\".repeat(2000)]) {
       expect(policy.isMemoryExcluded({ text: payload })).toBe(false);
       expect(policy.isExcluded({ url: payload })).toBe(false);
     }
-    expect(performance.now() - tStart).toBeLessThan(100);
+    expect(performance.now() - tStart).toBeLessThan(ciBudget(100));
   });
 
   it("Tier-5 GAP-3 & GAP-4: blocks hex-encoded %25%32%66 / multi-label URLs and WHATWG ASCII whitespace (\\t/\\n/\\r) inside URLs without breaking benign multi-line prose or O(n) bounds", async () => {

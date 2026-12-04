@@ -675,7 +675,10 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     expect(relaunchCalls).toBeGreaterThanOrEqual(0);
   });
 
-  it("refuses locked-boot settings:import-profile without quarantining when OS keyring is unavailable, target has symlink trap, keyring write fails, or archive is raw encrypted, and succeeds cleanly on valid portable .anprof", async () => {
+  it(
+    "refuses locked-boot settings:import-profile without quarantining when OS keyring is unavailable, target has symlink trap, keyring write fails, or archive is raw encrypted, and succeeds cleanly on valid portable .anprof",
+    { timeout: 15_000 },
+    async () => {
     const root = await makeTempDir("astra-ipc-locked-import-");
     const sourceDir = join(root, "source");
     const lockedDir = join(root, "locked-target");

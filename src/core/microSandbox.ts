@@ -1,8 +1,8 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveToolPath, type PolicyContext } from "./permissions.ts";
 import { isPrivatePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -93,10 +93,37 @@ export interface MicroSandboxDeps {
 
 const DEFAULT_SYSTEM_RO_DIRS = ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"];
 const CLEAN_BWRAP_HOST_PATH = "/usr/local/bin:/usr/bin:/bin";
+const BWRAP_MOUNTED_NODE_DIR = "/run/astra-node";
+const BWRAP_MOUNTED_NODE_PATH = `${BWRAP_MOUNTED_NODE_DIR}/node`;
 
 /** Minimal scrubbed environment for spawning `bwrap` so host secrets are never inherited. */
 export function buildCleanBwrapHostEnv(): Record<string, string> {
   return { PATH: CLEAN_BWRAP_HOST_PATH };
+}
+
+/**
+ * Resolves the host `node` binary path when it lives outside `/usr/bin` and `/bin`
+ * (e.g., GitHub Actions `/opt/hostedtoolcache`, `nvm`, `fnm`, `volta`, or Homebrew).
+ * Never returns non-Node binaries such as Electron.
+ */
+export function resolveHostNodeForBwrap(execPath = process.execPath): string | null {
+  if (process.platform !== "linux" || !execPath || !isAbsolute(execPath)) return null;
+  let resolved: string;
+  try {
+    resolved = realpathSync(execPath);
+  } catch {
+    resolved = execPath;
+  }
+  if (!isAbsolute(resolved) || !existsSync(resolved)) return null;
+  if (!/^node(?:\d.*)?$/.test(basename(resolved))) return null;
+  if (resolved === "/usr/bin/node" || resolved === "/bin/node") return null;
+  return resolved;
+}
+
+/** Minimal scrubbed environment for probing the same Node binary that `bwrap` executes. */
+export function buildBwrapNodeProbeEnv(execPath = process.execPath): Record<string, string> {
+  const hostNode = resolveHostNodeForBwrap(execPath);
+  return { PATH: hostNode ? `${dirname(hostNode)}:/usr/bin:/bin` : "/usr/bin:/bin" };
 }
 
 function clipOutput(text: string, maxChars = MAX_OUTPUT_CHARS): string {
@@ -148,12 +175,22 @@ export function buildBwrapArgs(options: {
   memoryMb?: number;
   usePrlimit?: boolean;
   roSystemDirs?: readonly string[];
+  /** Explicit host Node binary path to bind read-only at `/run/astra-node/node` when outside `/usr/bin:/bin`. */
+  nodeBinaryPath?: string | null;
 }): string[] {
   const { cpuSeconds, memoryMb } = clampLimits(options);
   const roDirs =
     options.roSystemDirs ?? DEFAULT_SYSTEM_RO_DIRS.filter((dir) => existsSync(dir));
   const usePrlimit = options.usePrlimit ?? true;
   const memBytes = memoryMb * 1024 * 1024;
+  const extraNodePath =
+    options.runtime === "node"
+      ? options.nodeBinaryPath !== undefined
+        ? options.nodeBinaryPath
+        : options.roSystemDirs === undefined
+          ? resolveHostNodeForBwrap()
+          : null
+      : null;
 
   const args: string[] = [
     "--unshare-all",
@@ -172,6 +209,10 @@ export function buildBwrapArgs(options: {
     args.push("--ro-bind", dir, dir);
   }
 
+  if (extraNodePath) {
+    args.push("--dir", BWRAP_MOUNTED_NODE_DIR, "--ro-bind", extraNodePath, BWRAP_MOUNTED_NODE_PATH);
+  }
+
   args.push("--dir", "/inputs");
   for (const mount of options.inputMounts) {
     args.push("--ro-bind", mount.hostPath, mount.containerPath);
@@ -186,7 +227,7 @@ export function buildBwrapArgs(options: {
     "--clearenv",
     "--setenv",
     "PATH",
-    "/usr/bin:/bin",
+    extraNodePath ? `${BWRAP_MOUNTED_NODE_DIR}:/usr/bin:/bin` : "/usr/bin:/bin",
     "--setenv",
     "HOME",
     "/work",

@@ -10,7 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CostAuditLog } from "../src/core/costAudit.ts";
-import { buildCleanBwrapHostEnv, probeBwrapAvailable } from "../src/core/microSandbox.ts";
+import {
+  buildBwrapNodeProbeEnv,
+  buildCleanBwrapHostEnv,
+  probeBwrapAvailable,
+  resolveHostNodeForBwrap,
+} from "../src/core/microSandbox.ts";
 import {
   PluginSandbox,
   probeBwrapNodeAllowsNet,
@@ -1042,12 +1047,12 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
       }, 10);
     });
 
-    // 1. Timeout kill -> returns false, does not cache, preserves PATH and >= 8000ms timeout
+    // 1. Timeout kill -> returns false, does not cache, preserves scrubbed PATH and >= 8000ms timeout
     expect(await probeBwrapNodeAllowsNet(mockExec)).toBe(false);
     expect(observedCalls[0]).toEqual({
       file: "node",
       args: ["--permission", "--allow-net", "-e", ""],
-      env: { PATH: "/usr/bin:/bin" },
+      env: buildBwrapNodeProbeEnv(),
       timeout: 8_000,
     });
 
@@ -1111,12 +1116,14 @@ describe("Signed Sandboxed Plugins (F8.3)", () => {
     expect(currentInvocations).toBe(1);
 
     resetBwrapNodeAllowsNetCacheForTest();
-    if (existsSync("/usr/bin/node")) {
+    const bwrapNode =
+      resolveHostNodeForBwrap() ?? (existsSync("/usr/bin/node") ? "/usr/bin/node" : null);
+    if (bwrapNode) {
       const directResult = await new Promise<boolean>((resolveDirect) => {
         execFile(
-          "/usr/bin/node",
+          bwrapNode,
           ["--permission", "--allow-net", "-e", ""],
-          { env: { PATH: "/usr/bin:/bin" }, timeout: 8_000 },
+          { env: buildBwrapNodeProbeEnv(), timeout: 8_000 },
           (error) => {
             resolveDirect(!error);
           },

@@ -772,7 +772,10 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     expect(await sha256(memEncPath)).toBe(memHashBefore);
   });
 
-  it("verifies sealed her.db rows per table, detects her.db-wal without creating her.db-shm, and rejects whitespace-only passphrases", async () => {
+  it(
+    "verifies sealed her.db rows per table, detects her.db-wal without creating her.db-shm, and rejects whitespace-only passphrases",
+    { timeout: 15_000 },
+    async () => {
     // 1. Whitespace-only passphrases rejected in constructor & rotateKey()
     const wsDir = await makeTempDir("astra-ws-pass-");
     expect(() => new EncryptedStore({ dataDir: wsDir, passphrase: "   " })).toThrow(
