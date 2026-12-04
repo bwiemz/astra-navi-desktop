@@ -241,11 +241,6 @@ export const EXPERIMENTAL_OPTION_DESCRIPTIONS: Record<
     summary: "Keeps your preferred local model warm before you finish typing.",
     riskTier: "low",
   },
-  semanticBridges: {
-    title: "Cross-Source Memory Bridges",
-    summary: "Links related notes between calendar events, reminders, and project facts.",
-    riskTier: "low",
-  },
   pushEvents: {
     title: "Instant Push Event Bus",
     summary: "Reacts immediately to local file changes, Home Assistant MQTT alerts, or webhooks.",

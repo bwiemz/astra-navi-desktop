@@ -56,7 +56,6 @@ export const TIER10_KEYS = [
   "modelCascade",
   "loraSubAgents",
   "predictivePrewarm",
-  "semanticBridges",
   "pushEvents",
   "hardwareTelemetry",
   "sessionContinuity",
@@ -840,7 +839,6 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
         wyoming: { enabled: false },
       },
       tier10: {
-        semanticBridges: false,
         signedPlugins: false,
         workerMesh: false,
         stationFederation: false,

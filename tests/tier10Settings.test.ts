@@ -9,14 +9,14 @@ import { TIER10_KEYS } from "../src/shared/settings.ts";
 const ROOT = join(import.meta.dirname, "..");
 
 describe("Tier 10 Settings Schema, Config Synchronization & UI Integration", () => {
-  it("keeps all 21 Tier 10 switches default-off and synchronized across config, schema, and shared settings", async () => {
+  it("keeps all 20 Tier 10 switches default-off and synchronized across config, schema, and shared settings", async () => {
     const cfg = new ConfigStore(join(tmpdir(), "ai-chan-nonexistent-t10-settings.json")).value;
     expect(cfg.characterBundle).toBeNull();
 
     const configKeys = Object.keys(cfg.tier10).sort();
     const sharedKeys = [...TIER10_KEYS].sort();
     expect(configKeys).toEqual(sharedKeys);
-    expect(TIER10_KEYS).toHaveLength(21);
+    expect(TIER10_KEYS).toHaveLength(20);
 
     for (const key of TIER10_KEYS) {
       expect(cfg.tier10[key]).toBe(false);

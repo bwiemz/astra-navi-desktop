@@ -178,7 +178,7 @@ export function renderWorkbenchPolicyPanel(
     el(
       "p",
       "muted",
-      "All flags default off. Wired runtime flags (such as signedPlugins, nightlyHygiene, modelCascade, semanticBridges, and sessionContinuity) take effect when enabled and are audited by ruleAudit; preference-only flags persist configuration safely off by default.",
+      "All flags default off. Some (such as signedPlugins, nightlyHygiene, modelCascade and sessionContinuity) change what the app does when switched on; the others only keep the preference, off by default.",
     ),
   );
   const expGrid = el("div", "option-grid");

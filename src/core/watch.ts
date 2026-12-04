@@ -51,6 +51,11 @@ export interface WatchNotice {
   title: string;
   /** The line on screen that looks like trouble. */
   line: string;
+  /**
+   * True when `line` was read off a picture of the window, so it is whatever the window
+   * showed; false when it is her own words about a window the window manager reported.
+   */
+  readOffScreen: boolean;
 }
 
 export interface WatchDeps {
@@ -310,7 +315,7 @@ export class ScreenWatch {
     this.readEvery = READ_EVERY_MS;
     this.readingNow?.abort();
     this.planRead(SETTLE_MS);
-    if (CRASH_HANDLERS.test(seen.app)) this.notice(seen, "A crash reporter has opened.");
+    if (CRASH_HANDLERS.test(seen.app)) this.notice(seen, "A crash reporter has opened.", false);
   }
 
   private settleTitle(): void {
@@ -389,14 +394,14 @@ export class ScreenWatch {
   private lookForTrouble(front: WindowSeen, text: string): void {
     if (!isSmall(front)) return; // a full window always has the word "error" in it somewhere
     const line = troubleLine(text);
-    if (line) this.notice(front, line);
+    if (line) this.notice(front, line, true);
   }
 
-  private notice(seen: WindowSeen, line: string): void {
+  private notice(seen: WindowSeen, line: string, readOffScreen: boolean): void {
     if (this.noticed.has(seen.id)) return;
     this.noticed.add(seen.id);
     if (this.noticed.size > 200) this.noticed.delete(this.noticed.values().next().value ?? "");
-    this.deps.onNotice?.({ app: seen.app, title: seen.title, line });
+    this.deps.onNotice?.({ app: seen.app, title: seen.title, line, readOffScreen });
   }
 
   /**

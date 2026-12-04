@@ -16,6 +16,9 @@ Things that behave differently after upgrading:
 - **Listeners refuse weak tokens.** A token needs at least 32 characters and about 128 bits. The daemon refuses MCP over stdio. A2A peers each get their own token at enrollment.
 - **Imported workflows never replace an existing one.** A taken id or slug is renamed `<id>-import-<hash>`.
 - **The bundled plugins are signed with a new release key.** The old private key was never kept. The new one lives outside the repository.
+- **The recall model waits for your yes.** Until you allow it (`astra models recall download`, the `model.recall.allow` RPC, or Settings -> Her memory), recall matches words only and nothing is downloaded for it.
+- **The Workbench's "Cross-Source Memory Bridges" switch (`tier10.semanticBridges`) is removed.** It changed nothing; an older `config.json` that sets it still loads, and the key is dropped.
+- **`borrow_phone_camera` says at once that it cannot take a picture** and asks you nothing; there is no camera transport yet.
 
 ### Fixed — External review fixes (2026-12-04)
 
@@ -48,6 +51,9 @@ Each fix has a regression test that failed before the fix.
   - Linked files in an import are refused.
   - `connectors forget` removes notes saved from that item.
 - **Bundled plugins:** actions that did nothing no longer report success. Network access goes only to declared or configured destinations, through a host-side broker.
+- **Seen on screen:** reading the screen to find words to click, the click grounder's picture of a window, a workflow step that looked at the screen, and trouble her screen watch read off a window now all count as having seen the screen, as `look_at_screen` did, so later web searches and outside actions ask first. When several notices are told together, every window they came from is checked.
+- **MCP:** a server whose tools changed can be approved after you see the whole change (`astra mcp pending`, `astra mcp approve <id> --fingerprint <f>`, or Settings). A damaged pin file no longer stops her from starting; MCP is refused until `astra mcp reset-pins --yes`. Server entries the hub would drop are refused when saved.
+- **Phone outboxes:** an item the station refuses for good is dropped with a notice saying which and why, instead of holding up everything behind it.
 
 ### Added & Hardened — Milestone M5 (`F18`–`F19`, Opt-In Connectors, RAM-Only Screen Timeline, Local Idle Dreaming, Migration/`SKILL.md`, Sync & Offline Auto-Detect)
 - **Default-Off Opt-In Connectors, Scope Prompts, Isolation & RAM-Only Screen Timeline (`F18a`, `F18b`, `F18c`):**

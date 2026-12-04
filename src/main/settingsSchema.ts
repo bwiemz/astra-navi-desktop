@@ -153,7 +153,6 @@ export const SettingsPatchSchema = z
         modelCascade: z.boolean(),
         loraSubAgents: z.boolean(),
         predictivePrewarm: z.boolean(),
-        semanticBridges: z.boolean(),
         pushEvents: z.boolean(),
         hardwareTelemetry: z.boolean(),
         sessionContinuity: z.boolean(),

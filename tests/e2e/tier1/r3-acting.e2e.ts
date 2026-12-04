@@ -23,15 +23,6 @@ import {
 } from "../harness.ts";
 
 interface SemanticResolverLike {
-  enabled: boolean;
-  resolve<T>(handlers: {
-    semanticBridge?: () => Promise<T | null>;
-    atSpi?: () => Promise<T | null>;
-    somOcr?: () => Promise<T | null>;
-    rawInput?: () => Promise<T | null>;
-  }): Promise<
-    { ok: true; tierUsed: string; result: T } | { ok: false; tierUsed: null; reason: string }
-  >;
   resolveTarget?: (query: Record<string, unknown>) => Promise<{
     tier: string;
     target: unknown;
@@ -76,7 +67,7 @@ interface EditorLspBridgeLike {
 
 interface SemanticBridgeModuleLike extends Record<string, unknown> {
   SemanticResolver: {
-    new (enabled?: boolean): SemanticResolverLike;
+    new (): SemanticResolverLike;
     prototype: Record<string, unknown>;
   };
   McpSemanticBridge: new (
@@ -286,97 +277,6 @@ afterEach(async () => {
 
 describe("R3 Tier 1 — Seeing and Acting", () => {
   describe("F3.1 Priority UI Inspection & Action Routing", () => {
-    it("[LIVE] SemanticResolver v1 enforces strict 4-tier ladder (semantic-bridge -> at-spi -> som-ocr -> raw-input) and stops at highest passing tier", async () => {
-      await makeSandbox("f31-resolver-v1");
-      const mod = await probeContractTarget<SemanticBridgeModuleLike>(
-        CONTRACT_TARGETS.semanticBridge,
-      );
-
-      const disabledResolver = new mod.SemanticResolver(false);
-      let bridgeCalls = 0;
-      let atSpiCalls = 0;
-      let somCalls = 0;
-      let rawCalls = 0;
-
-      const atSpiRes = await disabledResolver.resolve({
-        semanticBridge: async () => {
-          bridgeCalls += 1;
-          return "from-bridge";
-        },
-        atSpi: async () => {
-          atSpiCalls += 1;
-          return "from-a11y";
-        },
-        somOcr: async () => {
-          somCalls += 1;
-          return "from-som";
-        },
-        rawInput: async () => {
-          rawCalls += 1;
-          return "from-raw";
-        },
-      });
-      expect(atSpiRes).toEqual({ ok: true, tierUsed: "at-spi", result: "from-a11y" });
-      if (atSpiRes.ok) {
-        assertValidResolutionTier(atSpiRes.tierUsed, "v1_semantic_bridge");
-      }
-      expect(bridgeCalls).toBe(0);
-      expect(atSpiCalls).toBe(1);
-      expect(somCalls).toBe(0);
-      expect(rawCalls).toBe(0);
-
-      const enabledResolver = new mod.SemanticResolver(true);
-      bridgeCalls = 0;
-      atSpiCalls = 0;
-      somCalls = 0;
-      rawCalls = 0;
-
-      const bridgeWin = await enabledResolver.resolve({
-        semanticBridge: async () => {
-          bridgeCalls += 1;
-          return "bridge-win";
-        },
-        atSpi: async () => {
-          atSpiCalls += 1;
-          return "a11y";
-        },
-        somOcr: async () => {
-          somCalls += 1;
-          return "som";
-        },
-        rawInput: async () => {
-          rawCalls += 1;
-          return "raw";
-        },
-      });
-      expect(bridgeWin).toEqual({ ok: true, tierUsed: "semantic-bridge", result: "bridge-win" });
-      if (bridgeWin.ok) {
-        assertValidResolutionTier(bridgeWin.tierUsed, "v1_semantic_bridge");
-      }
-      expect(bridgeCalls).toBe(1);
-      expect(atSpiCalls).toBe(0);
-      expect(somCalls).toBe(0);
-      expect(rawCalls).toBe(0);
-
-      const somFallback = await enabledResolver.resolve({
-        semanticBridge: async () => null,
-        atSpi: async () => null,
-        somOcr: async () => "som-hit",
-        rawInput: async () => "raw-hit",
-      });
-      expect(somFallback).toEqual({ ok: true, tierUsed: "som-ocr", result: "som-hit" });
-
-      const rawFallback = await enabledResolver.resolve({
-        semanticBridge: async () => null,
-        atSpi: async () => null,
-        somOcr: async () => {
-          throw new Error("ocr unavailable");
-        },
-        rawInput: async () => "raw-last-resort",
-      });
-      expect(rawFallback).toEqual({ ok: true, tierUsed: "raw-input", result: "raw-last-resort" });
-    });
-
     it("[LIVE] McpSemanticBridge routes structured MCP tool calls over live McpHub + stdio filesystem server", async () => {
       const sb = await makeSandbox("f31-mcp-bridge");
       const mockMcp = await probeTargetModule<MockMcpModuleLike>("evals/mockMcp.ts", "MockMcp", [
@@ -684,7 +584,7 @@ describe("R3 Tier 1 — Seeing and Acting", () => {
         ["resolveTarget"],
       );
 
-      const resolver = new mod.SemanticResolver(true);
+      const resolver = new mod.SemanticResolver();
       const res = await resolver.resolveTarget?.({
         action: "click",
         target: "Save",

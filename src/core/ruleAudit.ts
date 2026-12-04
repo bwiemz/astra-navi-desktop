@@ -31,7 +31,6 @@ export type RuleAuditCode =
   | "WATCH_PRIVILEGE_CHAIN"
   | "SKIP_LIST_OVERBROAD"
   | "COMPILED_SKILL_UNVERIFIED_ACTIVE"
-  | "STATION_EXPOSED_BRIDGES"
   | "OPERATE_FORBIDDEN_BYPASS"
   | "FLEET_REMOTE_WRITE_CHAIN";
 
@@ -385,22 +384,6 @@ export function auditSecurityRules(input: RuleAuditInput): RuleAuditReport {
   auditSkipLists(input.config.notices.skip, input.watchSkip ?? [], findings);
   auditOperateTargets(input.operateTargets ?? [], findings);
   auditFleetPolicies(input.fleetPolicies ?? [], watchedScripts, findings);
-
-  if (
-    input.config.devices.station &&
-    input.config.tier10.pushEvents &&
-    input.config.tier10.semanticBridges
-  ) {
-    findings.push({
-      code: "STATION_EXPOSED_BRIDGES",
-      severity: "info",
-      subject: "tier10:bridges",
-      message:
-        "Station remote access, push events, and semantic bridges are simultaneously enabled; review paired devices and allowed webhook origins regularly.",
-      remediation:
-        "Verify paired client certificates and keep semantic bridge allowlists restricted to trusted local apps.",
-    });
-  }
 
   const counts: Record<RuleAuditSeverity, number> = {
     critical: findings.filter((f) => f.severity === "critical").length,

@@ -7,7 +7,14 @@ import {
   type ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
-import { createTools, createPluginTools, type PluginToolExecutor, type ToolHost, type WebAccess } from "./agentTools.ts";
+import {
+  createTools,
+  createPluginTools,
+  noteScreenSeen,
+  type PluginToolExecutor,
+  type ToolHost,
+  type WebAccess,
+} from "./agentTools.ts";
 import type { PluginRegistry } from "./pluginSdk.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
@@ -57,7 +64,11 @@ import {
 } from "./openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import type { QuarantinedReader } from "./quarantinedReader.ts";
-import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
+import {
+  sanitizeVisualText,
+  type PermissionRiskLevel,
+  type VisualCaptureTarget,
+} from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
@@ -295,6 +306,8 @@ interface QueuedMessage {
   lookup?: boolean;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
+  /** Announcement carrying text read off pictures of these windows (her screen watch). */
+  seenOnScreen?: readonly VisualCaptureTarget[];
   taskId?: string;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -816,16 +829,39 @@ export class Brain {
    * Tells her that something happened (a reminder came due, a job finished) so she can
    * tell the user in her own words. This is how she comes to speak first.
    */
-  announce(text: string, options: { outsideText?: boolean } = {}): void {
+  announce(
+    text: string,
+    options: { outsideText?: boolean; seenOnScreen?: readonly VisualCaptureTarget[] } = {},
+  ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
     if (options.outsideText) this.readOutsideText = true;
+    if (options.seenOnScreen) this.latchScreenSeen(options.seenOnScreen);
     this.enqueue({
       text: trimmed,
       spoken: false,
       event: true,
       ...(options.outsideText ? { outsideText: true } : {}),
+      ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
     });
+  }
+
+  /**
+   * Text read off pictures of these windows is reaching her: unless every one of them is on
+   * the safe-window allowlist, it latches her visual taint as a look at the screen does.
+   */
+  private latchScreenSeen(windows: readonly VisualCaptureTarget[]): void {
+    const latch = {
+      noteOutsideText: () => {
+        this.readOutsideText = true;
+      },
+      noteVisualTaint: (target: VisualCaptureTarget) => {
+        this.visualTaint = { source: target.app ?? target.source };
+      },
+    };
+    for (const seen of windows) {
+      noteScreenSeen(latch, seen, this.deps.desktop?.safeWindowAllowlist);
+    }
   }
 
   private enqueue(message: QueuedMessage): void {
@@ -1287,6 +1323,9 @@ export class Brain {
       await this.loadSavedConversationOnce();
       await mkdir(deps.environment.workspace, { recursive: true });
       let effectiveMessageText = message.text;
+      // Latched again here: a new conversation may have begun since it was announced, and
+      // this turn puts the text into whichever conversation is current.
+      if (message.seenOnScreen) this.latchScreenSeen(message.seenOnScreen);
       if (message.outsideText && this.quarantinedReader) {
         this.readOutsideText = true;
         // Runs before this turn's off-machine consent is asked for, so it must never leave
@@ -1606,10 +1645,6 @@ export class Brain {
                       ...(deps.semanticResolver && !deps.desktop.semanticResolver
                         ? { semanticResolver: deps.semanticResolver }
                         : {}),
-                      onVisualTaint: (event) => {
-                        this.visualTaint = { source: event.app ?? event.source };
-                        deps.desktop?.onVisualTaint?.(event);
-                      },
                     })
                   : {}),
                 ...(deps.hands && deps.config.value.hands.inPrograms
@@ -2615,6 +2650,7 @@ export class Brain {
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
@@ -2667,6 +2703,8 @@ export class Brain {
                 approveStep: makeApproveStep(wf.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                // A step that pictured the screen latches her too: its output comes back here.
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
@@ -2785,6 +2823,12 @@ export class Brain {
       learnAddresses: (urls) => urls.forEach((url) => this.learnAddress(url)),
       noteOutsideText: () => {
         this.readOutsideText = true;
+      },
+      // Every tool that pictures the screen (looking, finding words to click, grounding a
+      // click, a workflow step that does either) latches here, through `noteScreenSeen`.
+      noteVisualTaint: (seen) => {
+        this.readOutsideText = true;
+        this.visualTaint = { source: seen.app ?? seen.source };
       },
       noteLocalOnly: (sources) => {
         this.turnReadLocalOnly = true;
