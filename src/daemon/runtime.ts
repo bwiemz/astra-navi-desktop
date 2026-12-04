@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { ActionLog } from "../core/actionLog.ts";
+import type { AgentQueueManager } from "../core/agentQueue.ts";
+import { type PluginToolExecutor } from "../core/agentTools.ts";
 import { Agenda } from "../core/agenda.ts";
 import { briefingLines } from "../core/agendaTools.ts";
 import { AgendaWatch } from "../core/agendaWatch.ts";
@@ -32,6 +34,7 @@ import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { HybridPipeline } from "../core/hybridPipeline.ts";
+import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
@@ -66,7 +69,20 @@ import {
   type OpenAiServerPreset,
 } from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
-import { buildActionPreview } from "../core/permissions.ts";
+import { buildActionPreview, type PolicyContext } from "../core/permissions.ts";
+import { PluginSandbox, type PluginSandboxResult } from "../core/pluginSandbox.ts";
+import {
+  PluginRegistry,
+  type PluginPermissionScope,
+  type PluginToolSpec,
+} from "../core/pluginSdk.ts";
+import {
+  checkPluginPlatformSupport,
+  DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  loadAndVerifyAllPlugins,
+  loadAndVerifyPluginDirectory,
+  type LoadedVerifiedPlugin,
+} from "../core/pluginSigning.ts";
 import {
   actionsFile,
   agendaFile,
@@ -138,7 +154,11 @@ import { TrainingSink } from "../core/trainingExport.ts";
 import { VaultRagIndex } from "../core/vaultRag.ts";
 import { LlamaVisionSidecar } from "../core/visionSidecar.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
-import { registerWorkspaceWorkflowSubsystem } from "../core/workflowRunner.ts";
+import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
+import {
+  registerWorkspaceWorkflowSubsystem,
+  type WorkflowRunner,
+} from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
 import type { BrainEvent, PermissionDecision } from "../shared/ipc.ts";
 import {
@@ -262,6 +282,12 @@ export interface AstraDaemonOptions {
   config?: ConfigStore;
   dataDirOverride?: string;
   workspaceDirOverride?: string;
+  pluginsDir?: string;
+  pluginSandboxOptions?: {
+    platform?: NodeJS.Platform;
+    probeBwrap?: () => Promise<boolean>;
+    trustedPublicKeysPem?: readonly string[];
+  };
   socketPath?: string;
   tokenFile?: string;
   principal?: string;
@@ -378,6 +404,18 @@ export class AstraDaemon {
   private spatialBinder: SpatialContextBinder | null = null;
   private safetyHandle: SafetySubsystemHandle | null = null;
   private ecosystemHandle: EcosystemSubsystemHandle | null = null;
+  private agentQueue: AgentQueueManager | null = null;
+  private workspaceManager: IsolatedWorkspaceManager | null = null;
+  private workflowRecorder: WorkflowRecorder | null = null;
+  private workflowRunner: WorkflowRunner | null = null;
+  private pluginRegistry: PluginRegistry | null = null;
+  private pluginSandbox: PluginSandbox | null = null;
+  private readonly verifiedPlugins = new Map<
+    string,
+    Extract<LoadedVerifiedPlugin, { ok: true }>
+  >();
+  private readonly pluginVerificationErrors = new Map<string, string>();
+  private readonly pluginExecutors = new Map<string, PluginToolExecutor>();
   private ipcServer: DaemonIpcServer | null = null;
   private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
@@ -552,6 +590,392 @@ export class AstraDaemon {
   getEcosystemHandle(): EcosystemSubsystemHandle | null {
     return this.ecosystemHandle;
   }
+  getUiBridge(): DaemonUiBridge {
+    return this.uiBridge;
+  }
+  getAgentQueue(): AgentQueueManager | null {
+    return this.agentQueue;
+  }
+  getWorkspaceManager(): IsolatedWorkspaceManager | null {
+    return this.workspaceManager;
+  }
+  getWorkflowRecorder(): WorkflowRecorder | null {
+    return this.workflowRecorder;
+  }
+  getWorkflowRunner(): WorkflowRunner | null {
+    return this.workflowRunner;
+  }
+  setWorkspaceWorkflowHandles(
+    handles: {
+      workspaces: IsolatedWorkspaceManager;
+      agentQueue: AgentQueueManager;
+      recorder: WorkflowRecorder;
+      runner: WorkflowRunner;
+    } | null,
+  ): void {
+    this.workspaceManager = handles?.workspaces ?? null;
+    this.agentQueue = handles?.agentQueue ?? null;
+    this.workflowRecorder = handles?.recorder ?? null;
+    this.workflowRunner = handles?.runner ?? null;
+  }
+  async pauseActiveQueueJobs(reason = "hands-off enabled"): Promise<number> {
+    if (!this.agentQueue) return 0;
+    let paused = 0;
+    for (const job of this.agentQueue.listSync()) {
+      if (job.state === "running" || job.state === "queued") {
+        try {
+          await this.agentQueue.pause(job.id);
+          paused += 1;
+        } catch {
+          // ignore concurrent state transitions
+        }
+      }
+    }
+    if (paused > 0) {
+      this.actions?.add({
+        at: new Date().toISOString(),
+        tool: "queue",
+        detail: `Paused ${paused} agent queue job(s): ${reason}`,
+        outcome: "done",
+        asked: false,
+        by: "system",
+      });
+    }
+    return paused;
+  }
+  async setHandsOff(off: boolean): Promise<void> {
+    await this.config.update({ handsOff: off });
+    if (!off) return;
+    this.brain?.interrupt();
+    await this.research?.stopAll();
+    await this.missions?.stopAll();
+    await this.pauseActiveQueueJobs("hands-off enabled");
+  }
+  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+    if (this.config.value.handsOff) {
+      throw new Error("Queued task refused: hands-off mode is enabled.");
+    }
+    if (signal?.aborted) {
+      throw new Error("Queued task aborted.");
+    }
+    if (!this.brain) {
+      throw new Error("Brain is not initialized.");
+    }
+    const cleanTask = task.trim();
+    if (!cleanTask) {
+      throw new Error("Queued task requires non-empty instructions.");
+    }
+    const taskId = jobId ? `queue:${jobId}` : "queue";
+    const resolved = this.modelRouter?.resolveForTask(taskId);
+    const usesLocalGguf = !resolved || resolved.binding.provider === "local-llama";
+    const hasLocalModel = this.engine ? await this.engine.isDownloaded().catch(() => false) : false;
+    if (
+      usesLocalGguf &&
+      !hasLocalModel &&
+      this.config.value.inference.provider !== "openai-compatible" &&
+      !this.config.value.providers.openai.enabled &&
+      !this.config.value.providers.anthropic.enabled &&
+      !this.config.value.providers.gemini.enabled
+    ) {
+      throw new Error("No model provider available to execute queued task.");
+    }
+    const res = await this.sendChat({
+      taskId,
+      text: cleanTask,
+    });
+    return res.reply;
+  }
+  getPluginRegistry(): PluginRegistry | null {
+    return this.pluginRegistry;
+  }
+  getPluginExecutors(): ReadonlyMap<string, PluginToolExecutor> {
+    return this.pluginExecutors;
+  }
+  getPluginSandbox(): PluginSandbox | null {
+    return this.pluginSandbox;
+  }
+  getPluginsDir(): string {
+    return this.options.pluginsDir ?? join(this.bundledRoot, "plugins");
+  }
+  private getPluginPolicyContext(): PolicyContext {
+    return {
+      workspace: this.getWorkspaceDir(),
+      home: this.environment?.home ?? homedir(),
+      privateDirs: [this.dataPath],
+      handsOff: this.config.value.handsOff,
+      sight: this.sight ?? undefined,
+    };
+  }
+  async syncPluginsFromConfig(): Promise<void> {
+    const trustedKeys =
+      this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+    const cfg = this.config.value;
+    const pluginsEnabled = cfg.tier10.signedPlugins === true;
+    const approvedIds = new Set(cfg.wave2.enabledPlugins);
+    const pluginsDir = this.getPluginsDir();
+
+    if (!this.pluginRegistry) {
+      this.pluginRegistry = new PluginRegistry({
+        enabled: pluginsEnabled,
+        trustedPublicKeysPem: trustedKeys,
+      });
+    } else {
+      this.pluginRegistry.enabled = pluginsEnabled;
+    }
+
+    if (!this.pluginSandbox) {
+      this.pluginSandbox = new PluginSandbox({
+        trustedPublicKeysPem: trustedKeys,
+        workspaceDir: this.getWorkspaceDir(),
+        homeDir: this.environment?.home ?? homedir(),
+        pluginsDir,
+        costAudit: () => this.safetyHandle?.costAudit ?? undefined,
+        policyContext: this.getPluginPolicyContext(),
+        ...(this.options.pluginSandboxOptions?.platform !== undefined
+          ? { platform: this.options.pluginSandboxOptions.platform }
+          : {}),
+        ...(this.options.pluginSandboxOptions?.probeBwrap !== undefined
+          ? { probeBwrap: this.options.pluginSandboxOptions.probeBwrap }
+          : {}),
+      });
+    }
+
+    for (const existing of this.pluginRegistry.list()) {
+      this.pluginRegistry.revokePlugin(existing.id);
+    }
+    this.verifiedPlugins.clear();
+    this.pluginVerificationErrors.clear();
+    this.pluginExecutors.clear();
+
+    if (!pluginsEnabled) {
+      return;
+    }
+
+    const platformSupport = await checkPluginPlatformSupport({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+    });
+    const evalCtx = this.getPluginPolicyContext();
+    const discovered = await loadAndVerifyAllPlugins(pluginsDir, {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: evalCtx,
+    });
+
+    for (const item of discovered) {
+      if (!item.ok) {
+        this.pluginVerificationErrors.set(item.id, item.reason);
+        continue;
+      }
+      this.verifiedPlugins.set(item.id, item);
+      const shouldApprove = platformSupport.ok && approvedIds.has(item.id);
+      const regRes = await this.pluginRegistry.register({
+        manifest: item.manifest,
+        signature: item.signature,
+        entryBytes: item.entryBytes,
+        evalContext: evalCtx,
+        approvedByUser: shouldApprove,
+      });
+      if (!regRes.ok) {
+        this.pluginVerificationErrors.set(item.id, regRes.reason);
+        continue;
+      }
+      if (!platformSupport.ok && approvedIds.has(item.id)) {
+        this.pluginVerificationErrors.set(item.id, platformSupport.reason);
+      }
+      if (shouldApprove) {
+        for (const spec of item.manifest.tools ?? []) {
+          this.pluginExecutors.set(spec.name, async (toolName, input) => {
+            const execRes = await this.executeApprovedPluginTool(item.id, toolName, input);
+            if (!execRes.ok) {
+              throw new Error(execRes.error || execRes.reason || `Plugin "${item.id}" failed.`);
+            }
+            return JSON.stringify(execRes.result ?? execRes.output ?? {});
+          });
+        }
+      }
+    }
+  }
+  async listPlugins(): Promise<
+    Array<{
+      id: string;
+      name: string;
+      version: string;
+      description: string;
+      defaultEnabled: boolean;
+      signedPluginsEnabled: boolean;
+      approved: boolean;
+      verifiedSignature: boolean;
+      platformSupported: boolean;
+      bwrapAvailable: boolean;
+      permissions: PluginPermissionScope[];
+      tools: PluginToolSpec[];
+      error?: string;
+    }>
+  > {
+    const trustedKeys =
+      this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+    const platform = this.options.pluginSandboxOptions?.platform ?? process.platform;
+    const platformSupported = platform === "linux";
+    const platformCheck = await checkPluginPlatformSupport({
+      platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+    });
+    const bwrapAvailable = platformCheck.ok;
+    const signedPluginsEnabled = this.config.value.tier10.signedPlugins === true;
+    const approvedSet = new Set(this.config.value.wave2.enabledPlugins);
+    const items = await loadAndVerifyAllPlugins(this.getPluginsDir(), {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    return items.map((item) => {
+      if (!item.ok) {
+        return {
+          id: item.id,
+          name: item.id,
+          version: "0.0.0",
+          description: "Unverified or tampered plugin bundle.",
+          defaultEnabled: false,
+          signedPluginsEnabled,
+          approved: false,
+          verifiedSignature: false,
+          platformSupported,
+          bwrapAvailable,
+          permissions: [],
+          tools: [],
+          error: item.reason,
+        };
+      }
+      const isApproved =
+        signedPluginsEnabled &&
+        platformCheck.ok &&
+        approvedSet.has(item.id) &&
+        Boolean(this.pluginRegistry?.isPluginApproved(item.id));
+      return {
+        id: item.manifest.id,
+        name: item.manifest.name,
+        version: item.manifest.version,
+        description: item.manifest.description,
+        defaultEnabled: item.manifest.defaultEnabled ?? false,
+        signedPluginsEnabled,
+        approved: isApproved,
+        verifiedSignature: true,
+        platformSupported,
+        bwrapAvailable,
+        permissions: [...item.manifest.permissions],
+        tools: [...(item.manifest.tools ?? [])],
+        ...(!platformCheck.ok ? { error: platformCheck.reason } : {}),
+      };
+    });
+  }
+  async approvePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
+    const cleanId = pluginId.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleanId)) {
+      return { ok: false, message: `Invalid plugin identifier "${pluginId}".` };
+    }
+    const platformCheck = await checkPluginPlatformSupport({
+      platform: this.options.pluginSandboxOptions?.platform,
+      probeBwrap: this.options.pluginSandboxOptions?.probeBwrap,
+    });
+    if (!platformCheck.ok) {
+      return { ok: false, message: platformCheck.reason };
+    }
+    const trustedKeys =
+      this.options.pluginSandboxOptions?.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+    const pluginDir = join(this.getPluginsDir(), cleanId);
+    const verified = await loadAndVerifyPluginDirectory(pluginDir, {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: this.getPluginPolicyContext(),
+    });
+    if (!verified.ok) {
+      return { ok: false, message: verified.reason };
+    }
+    const nextEnabled = [...new Set([...this.config.value.wave2.enabledPlugins, verified.id])].sort();
+    await this.config.update({
+      tier10: { ...this.config.value.tier10, signedPlugins: true },
+      wave2: { ...this.config.value.wave2, enabledPlugins: nextEnabled },
+    });
+    await this.syncPluginsFromConfig();
+    return {
+      ok: true,
+      message: `Approved verified plugin "${verified.id}" (scopes: ${verified.manifest.permissions.join(", ")}).`,
+    };
+  }
+  async revokePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
+    const cleanId = pluginId.trim();
+    const nextEnabled = this.config.value.wave2.enabledPlugins.filter((id) => id !== cleanId);
+    await this.config.update({
+      wave2: { ...this.config.value.wave2, enabledPlugins: nextEnabled },
+    });
+    await this.syncPluginsFromConfig();
+    return {
+      ok: true,
+      message: `Revoked approval for plugin "${cleanId}".`,
+    };
+  }
+  private async executeApprovedPluginTool(
+    pluginId: string,
+    toolName: string,
+    input: Record<string, unknown>,
+    taskId?: string,
+  ): Promise<PluginSandboxResult> {
+    if (this.config.value.tier10.signedPlugins !== true || !this.pluginRegistry?.enabled) {
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        isolated: false,
+        sandboxBackend: "none",
+        reason: "Signed plugins are disabled.",
+        error: "Signed plugins are disabled.",
+      };
+    }
+    if (!this.pluginRegistry.isPluginApproved(pluginId)) {
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        isolated: false,
+        sandboxBackend: "none",
+        reason: `Plugin "${pluginId}" is not explicitly approved.`,
+        error: `Plugin "${pluginId}" is not explicitly approved.`,
+      };
+    }
+    const verified = this.verifiedPlugins.get(pluginId);
+    if (!verified || !this.pluginSandbox) {
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        isolated: false,
+        sandboxBackend: "none",
+        reason: `Plugin "${pluginId}" is not loaded or verified.`,
+        error: `Plugin "${pluginId}" is not loaded or verified.`,
+      };
+    }
+    const policyCtx = this.getPluginPolicyContext();
+    if (policyCtx.handsOff) {
+      return {
+        ok: false,
+        blocked: true,
+        timedOut: false,
+        isolated: false,
+        sandboxBackend: "none",
+        reason: `Hands-off mode blocks plugin execution ("${pluginId}").`,
+        error: `Hands-off mode blocks plugin execution ("${pluginId}").`,
+      };
+    }
+    return this.pluginSandbox.execute({
+      manifest: verified.manifest,
+      signature: verified.signature,
+      entryBytes: verified.entryBytes,
+      entryPath: verified.entryPath,
+      action: toolName,
+      input,
+      taskId,
+      trustMode: "bundled",
+      evalContext: policyCtx,
+    });
+  }
   async syncListenersFromConfig(): Promise<void> {
     if (!this.ecosystemHandle) return;
     await this.ecosystemHandle.syncFromConfig(this.config.value);
@@ -672,7 +1096,10 @@ export class AstraDaemon {
   }
 
   getRegisteredRpcHandler(method: string): DaemonRpcHandler | undefined {
-    return this.rpcTable.get(method);
+    const subHandler = this.rpcTable.get(method);
+    if (subHandler) return subHandler;
+    const core = this.buildCoreRpcHandlers();
+    return Object.prototype.hasOwnProperty.call(core, method) ? core[method] : undefined;
   }
 
   private registerProvidersFromConfig(cfg: Config): void {
@@ -856,6 +1283,9 @@ export class AstraDaemon {
     }
 
     this.config.onChange = () => {
+      if (this.config.value.handsOff) {
+        void this.pauseActiveQueueJobs("hands-off enabled");
+      }
       this.uiBridge.onPresenceChanged?.();
     };
     if (!this.config.value.firstMetAt) {
@@ -1238,6 +1668,8 @@ export class AstraDaemon {
 
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
 
+    await this.syncPluginsFromConfig();
+
     this.brain = new Brain({
       config: this.config,
       memory,
@@ -1247,6 +1679,8 @@ export class AstraDaemon {
       actions: this.actions,
       principal: localPrincipal,
       privateDirs: [this.dataPath],
+      pluginRegistry: this.pluginRegistry ?? undefined,
+      pluginExecutors: this.pluginExecutors,
       desktop: {
         sight: this.sight,
         hands: this.reach.hands,
@@ -1271,6 +1705,8 @@ export class AstraDaemon {
       engine: this.engine,
       historyFile: historyFile(this.dataPath),
       compiledSkills: this.compiledSkills ?? undefined,
+      workflowRecorder: () => this.workflowRecorder ?? undefined,
+      workflowRunner: () => this.workflowRunner ?? undefined,
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {
@@ -1398,7 +1834,9 @@ export class AstraDaemon {
       });
     }
     if (!this.subsystems.has("ecosystem")) {
-      this.ecosystemHandle = registerEcosystemSubsystem(this, {});
+      this.ecosystemHandle = registerEcosystemSubsystem(this, {
+        pluginSandbox: this.pluginSandbox ?? undefined,
+      });
     }
 
     // Start registered subsystems in order with error isolation.
@@ -1863,7 +2301,8 @@ export class AstraDaemon {
       activeTasks:
         (this.missions?.running ?? 0) +
         (this.research?.busy ? 1 : 0) +
-        (this.board?.list().filter((m) => m.state === "running").length ?? 0),
+        (this.board?.list().filter((m) => m.state === "running").length ?? 0) +
+        (this.agentQueue?.listSync().filter((j) => j.state === "running").length ?? 0),
       memoryCount: this.memoryStore?.all().length ?? 0,
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
@@ -2329,6 +2768,73 @@ export class AstraDaemon {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
       },
+      "plugins.list": () => this.listPlugins(),
+      "plugins.approve": (params) => {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
+        return this.approvePlugin(pluginId);
+      },
+      "plugins.revoke": (params) => {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";
+        return this.revokePlugin(pluginId);
+      },
+      "plugins.execute": async (params) => {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"].trim() : "";
+        const toolName = typeof params["toolName"] === "string" ? params["toolName"].trim() : "";
+        const input =
+          typeof params["input"] === "object" &&
+          params["input"] !== null &&
+          !Array.isArray(params["input"])
+            ? (params["input"] as Record<string, unknown>)
+            : {};
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() : undefined;
+        const approved = params["approved"] === true;
+        if (!pluginId || !toolName) {
+          throw new Error('plugins.execute requires "pluginId" and "toolName".');
+        }
+        if (!this.pluginRegistry || !this.pluginRegistry.enabled) {
+          return {
+            ok: false,
+            blocked: true,
+            timedOut: false,
+            isolated: false,
+            sandboxBackend: "none",
+            reason: "Signed plugins are disabled.",
+          };
+        }
+        const verified = this.verifiedPlugins.get(pluginId);
+        const toolSpec = verified?.manifest.tools?.find((t) => t.name === toolName);
+        if (!verified || !toolSpec) {
+          return {
+            ok: false,
+            blocked: true,
+            timedOut: false,
+            isolated: false,
+            sandboxBackend: "none",
+            reason: `Plugin "${pluginId}" or tool "${toolName}" is not verified/declared.`,
+          };
+        }
+        const auth = await this.pluginRegistry.authorizeToolCall(
+          pluginId,
+          toolSpec.requiredScope,
+          toolName,
+          input,
+          this.getPluginPolicyContext(),
+        );
+        const canRun =
+          auth.allowed ||
+          (approved && auth.verdict?.decision === "ask" && !this.getPluginPolicyContext().handsOff);
+        if (!canRun) {
+          return {
+            ok: false,
+            blocked: true,
+            timedOut: false,
+            isolated: false,
+            sandboxBackend: "none",
+            reason: auth.reason ?? `Plugin tool "${toolName}" blocked by policy.`,
+          };
+        }
+        return this.executeApprovedPluginTool(pluginId, toolName, input, taskId);
+      },
     };
   }
 
@@ -2398,6 +2904,12 @@ export class AstraDaemon {
       this.spatialBinder = null;
       this.semanticResolver = null;
       await closingBrain?.dispose().catch(() => undefined);
+      await this.pluginSandbox?.dispose().catch(() => undefined);
+      this.pluginSandbox = null;
+      this.pluginRegistry = null;
+      this.verifiedPlugins.clear();
+      this.pluginVerificationErrors.clear();
+      this.pluginExecutors.clear();
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;

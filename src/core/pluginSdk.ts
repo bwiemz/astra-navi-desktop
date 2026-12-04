@@ -2,6 +2,7 @@ import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
 import { validateMcpHttpUrl } from "./mcpClient.ts";
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
+import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginSigning.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
 /**
@@ -343,7 +344,7 @@ export class PluginRegistry {
 
   constructor(options: { enabled?: boolean; trustedPublicKeysPem?: readonly string[] } = {}) {
     this.enabled = options.enabled ?? false;
-    this.trustedKeys = [...(options.trustedPublicKeysPem ?? [])];
+    this.trustedKeys = [...(options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM)];
   }
 
   list(): readonly PluginManifest[] {

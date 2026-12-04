@@ -583,3 +583,32 @@ export function createLanGameCopilotPlugin(deps: LanGameCopilotDeps = {}) {
     },
   };
 }
+
+export interface PluginExecuteContext {
+  action?: string;
+}
+
+export async function execute(
+  input: Record<string, unknown> = {},
+  context: PluginExecuteContext = {},
+): Promise<Record<string, unknown>> {
+  const args =
+    typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"])
+      ? (input["args"] as Record<string, unknown>)
+      : input;
+  const rawAction =
+    typeof context.action === "string" && context.action.trim() && context.action !== "run"
+      ? context.action.trim()
+      : typeof input["tool"] === "string" && input["tool"].trim()
+        ? input["tool"].trim()
+        : "plugin:game.telemetry_snapshot";
+  const approvedTelemetryDirs = Array.isArray(args["approvedTelemetryDirs"])
+    ? args["approvedTelemetryDirs"].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      )
+    : [];
+  const plugin = createLanGameCopilotPlugin({ approvedTelemetryDirs });
+  return plugin.handleTool(rawAction, args);
+}
+
+export default execute;

@@ -24,7 +24,7 @@ This playbook translates roadmap items **8, 9, and 10** plus the **Qwen3.5 MTP G
   - Requires `manifest.json` with `schemaVersion: 1` and `dataOnly: true`.
   - Allowlists only passive media/metadata assets (`.json`, `.vrm`, `.glb`, `.pmx`, `.pmd`, `.vrma`, `.vmd`, image & audio formats, `.txt`/`.md`).
   - Explicitly blocks symlinks, path traversal, HTML/SVG, and all script/executable binaries (`.js`, `.ts`, `.py`, `.sh`, `.ps1`, `.bat`, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.node`, etc.).
-- **Executable code plugins stay outside Steam Workshop:** Opt-in local code plugins are **planned (M4, Linux-only `bwrap`)** outside Workshop via Ed25519-signed manifests and rootless `bwrap` sandboxing (`src/core/pluginSandbox.ts` — failing closed on macOS/Windows and without `bwrap`), keeping Steam Workshop strictly data-only to avoid Workshop malware re-upload attacks.
+- **Executable code plugins stay outside Steam Workshop:** Opt-in local code plugins are **Live (M4, Off by default, Linux-only `bwrap`)** outside Workshop via Ed25519-signed manifests, per-plugin approval, and rootless `bwrap` sandboxing (`src/core/pluginSandbox.ts` — failing closed on macOS/Windows and without `bwrap`), keeping Steam Workshop strictly data-only to avoid Workshop malware re-upload attacks.
 
 ---
 

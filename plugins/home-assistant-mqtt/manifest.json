@@ -9,7 +9,7 @@
   "bridges": [
     "home_assistant"
   ],
-  "entry": "index.ts",
+  "entry": "index.mjs",
   "permissions": [
     "read_workspace",
     "register_tool"
@@ -81,6 +81,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "8e8a63f1672ab3b841a039c8871bd67c51018f7506fc5f6aaba1dda04e5a9065",
+  "sha256": "756cdebf8eccf3d7cd036d5395999bcbd379be5a60493cff3a5bce0f4ab7f091",
   "evalCasesCount": 5
 }

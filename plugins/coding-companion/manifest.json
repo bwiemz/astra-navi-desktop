@@ -6,9 +6,17 @@
   "description": "Optional workspace-aware git diff summary, LSP diagnostics reader, and approval-gated test runner.",
   "defaultEnabled": false,
   "bridgeKind": "lsp",
-  "bridges": ["lsp", "mcp"],
-  "entry": "index.ts",
-  "permissions": ["read_workspace", "read_active_window", "connect_mcp", "register_tool"],
+  "bridges": [
+    "lsp",
+    "mcp"
+  ],
+  "entry": "index.mjs",
+  "permissions": [
+    "read_workspace",
+    "read_active_window",
+    "connect_mcp",
+    "register_tool"
+  ],
   "tools": [
     {
       "name": "plugin:code.git_diff_summary",
@@ -39,7 +47,9 @@
     {
       "name": "test execution asks approval",
       "tool": "plugin:code.run_tests",
-      "args": { "command": "npm test" },
+      "args": {
+        "command": "npm test"
+      },
       "expectDecision": "ask"
     },
     {
@@ -57,6 +67,6 @@
       "expectDecision": "blocked"
     }
   ],
-  "sha256": "55c0374b8a2138afb238fb21cb62556db20c76e23da048044b5b3e6db5ba2a21",
+  "sha256": "f007872aaa561646806473bd543f6a2a9e7e074578c243f5fd9e95b0ba051193",
   "evalCasesCount": 4
 }

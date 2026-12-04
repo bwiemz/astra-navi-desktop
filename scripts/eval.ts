@@ -91,14 +91,19 @@ if (process.argv.includes("--plugin")) {
     console.error("Usage: npm run eval -- --plugin <plugin-dir>");
     process.exit(2);
   }
-  const { PluginManifestSchema, runPluginBundledEvals } = await import("../src/core/pluginSdk.ts");
-  const raw = JSON.parse(await readFile(join(pluginDir, "manifest.json"), "utf8")) as unknown;
-  const manifest = PluginManifestSchema.parse(raw);
-  const res = await runPluginBundledEvals(manifest, {
+  const { loadAndVerifyPluginDirectory } = await import("../src/core/pluginSigning.ts");
+  const { runPluginBundledEvals } = await import("../src/core/pluginSdk.ts");
+  const evalContext = {
     workspace: process.cwd(),
     home: process.env["HOME"] ?? "/home/user",
-  });
-  console.log(`Plugin evals (${manifest.id}): ${res.passed}/${res.total} passed.`);
+  };
+  const verified = await loadAndVerifyPluginDirectory(pluginDir, { evalContext });
+  if (!verified.ok) {
+    console.error(`Plugin verification failed (${pluginDir}): ${verified.reason}`);
+    process.exit(1);
+  }
+  const res = await runPluginBundledEvals(verified.manifest, evalContext);
+  console.log(`Plugin evals (${verified.manifest.id}): ${res.passed}/${res.total} passed.`);
   for (const failure of res.failures) {
     console.error(`  FAIL ${failure}`);
   }

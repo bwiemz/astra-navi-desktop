@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createHash,
   generateKeyPairSync,
@@ -15,20 +16,41 @@ import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
 } from "./agentQueue.ts";
+import { createTools, type ToolHost } from "./agentTools.ts";
 import {
   arePathsAllowedByGlobs,
   extractPolicyRequestPaths,
 } from "./capabilityGrants.ts";
+import { desktopLayout } from "./desktop.ts";
+import { createDesktopTools } from "./desktopTools.ts";
+import type { Fleet, Machine } from "./fleet.ts";
+import { createFleetTools } from "./fleetTools.ts";
+import { createHandsTools } from "./handsTools.ts";
 import {
   IsolatedWorkspaceManager,
   WorkspaceInputEventSchema,
   WorkspaceMountSpecSchema,
 } from "./isolatedWorkspace.ts";
+import { searchEverywhere } from "./knowledge.ts";
+import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
-import { TOOLS, toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
+import { deckLogFile } from "./paths.ts";
+import {
+  changesSomething,
+  TOOLS,
+  toolVerdict,
+  type PolicyContext,
+  type Verdict,
+} from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import { isDarwinRootSystemSymlink } from "./riskRules.ts";
+import { createPhoneTools } from "./phoneTools.ts";
+import {
+  isDarwinRootSystemSymlink,
+  isPrivatePath,
+  isSensitivePath,
+  resolvePath,
+} from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   SemanticResolver,
@@ -37,9 +59,11 @@ import {
   type NativeBrowserDomClient,
   type PipeWireAudioBridge,
 } from "./semanticBridge.ts";
+import { createShipTools } from "./shipTools.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
 import { hasUnseen } from "./unseen.ts";
 import { sanitizeVisionOutput } from "./visionSidecar.ts";
+import { readWebPage } from "./web.ts";
 import {
   compileSafeRegex,
   computeWorkflowDigest,
@@ -99,6 +123,8 @@ export type WorkflowStepExecutor = (ctx: {
   renderedArgs: Record<string, string | number | boolean>;
   params: Readonly<Record<string, unknown>>;
   dryRun: boolean;
+  policyContext?: PolicyContext;
+  onOutsideText?: () => void;
 }) => Promise<{ ok: boolean; output?: string; error?: string }>;
 
 export interface WorkflowWindowInfo {
@@ -134,12 +160,26 @@ export interface WorkflowCheckDeps {
   ) => Promise<boolean | { ok: boolean; reason?: string }>;
 }
 
+export interface StepApprovalContext {
+  workflow: WorkflowSpec;
+  stepIndex: number;
+  step: WorkflowStep;
+  toolName: string;
+  renderedArgs: Record<string, string | number | boolean>;
+  renderedCommand?: string;
+  renderedAction?: string;
+  verdict: Verdict;
+}
+
+export type StepApprovalFn = (ctx: StepApprovalContext) => Promise<boolean> | boolean;
+
 export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   dataDir?: string;
   workspaceDir?: string;
   recorder?: WorkflowRecorder;
   policyContext?: () => PolicyContext;
   stepExecutor?: WorkflowStepExecutor;
+  approveStep?: StepApprovalFn;
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   endpointUrl?: string;
@@ -153,14 +193,16 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
 }
 
 export interface ExecuteWorkflowOptions {
+  approveStep?: StepApprovalFn;
   repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
   maxRepairAttempts?: number;
   dryRun?: boolean;
-  callerApproved?: boolean;
   enforcedPathGlobs?: readonly string[];
   enforcedHome?: string;
   enforcedWorkspace?: string;
+  policyContext?: PolicyContext | (() => PolicyContext);
+  onOutsideText?: () => void;
 }
 
 export const AstraWorkflowBundleSchema = z.object({
@@ -185,6 +227,173 @@ function normalizeDigestHex(digest: string): string {
 }
 
 const OPERATE_ACTION_SET: ReadonlySet<string> = new Set(OPERATE_ACTIONS);
+
+function normalizeOperateStepInput(
+  step: WorkflowStep,
+  renderedArgs: Readonly<Record<string, unknown>>,
+  action: string,
+): Record<string, unknown> {
+  const selStr = typeof step.selector === "string" ? step.selector.trim() : "";
+  const selObj: Record<string, unknown> =
+    typeof step.selector === "object" && step.selector !== null
+      ? (step.selector as Record<string, unknown>)
+      : {};
+
+  const pickStr = (...candidates: unknown[]): string | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim().length > 0) {
+        return c.trim();
+      }
+    }
+    return undefined;
+  };
+  const pickRawStr = (...candidates: unknown[]): string | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.length > 0) {
+        return c;
+      }
+    }
+    return undefined;
+  };
+  const pickNum = (...candidates: unknown[]): number | undefined => {
+    for (const c of candidates) {
+      if (typeof c === "number" && Number.isFinite(c)) {
+        return Math.trunc(c);
+      }
+    }
+    return undefined;
+  };
+
+  const windowFromSel = selStr.startsWith("win:") ? selStr.slice(4).trim() : undefined;
+  const nameFromSel =
+    selStr && !selStr.startsWith("win:") && !selStr.startsWith("mcp:") ? selStr : undefined;
+
+  const windowVal = pickStr(
+    renderedArgs["window"],
+    selObj["window"],
+    selObj["app"],
+    selObj["title"],
+    windowFromSel,
+  );
+  const nameVal = pickStr(
+    renderedArgs["name"],
+    selObj["name"],
+    selObj["label"],
+    selObj["text"],
+    selObj["targetId"],
+    selObj["id"],
+    renderedArgs["targetId"],
+    nameFromSel,
+  );
+  const whichVal = pickNum(renderedArgs["which"], selObj["which"]);
+  const keysVal = pickStr(renderedArgs["keys"], selObj["keys"]);
+  const amountVal = pickNum(renderedArgs["amount"], selObj["amount"]);
+  const howVal = pickStr(renderedArgs["how"], selObj["how"]);
+
+  let textVal = pickRawStr(renderedArgs["text"]);
+  if (textVal === undefined && (action === "fill" || action === "type")) {
+    const metadataKeys = new Set([
+      "action",
+      "window",
+      "name",
+      "which",
+      "keys",
+      "amount",
+      "how",
+      "targetId",
+      "x",
+      "y",
+      "value",
+    ]);
+    if (textVal === undefined) {
+      for (const [k, v] of Object.entries(renderedArgs)) {
+        if (metadataKeys.has(k)) continue;
+        if (typeof v === "string" && v.length > 0) {
+          textVal = v;
+          break;
+        }
+        if (typeof v === "number" || typeof v === "boolean") {
+          textVal = String(v);
+          break;
+        }
+      }
+    }
+    if (textVal === undefined) {
+      textVal = pickRawStr(renderedArgs["value"], selObj["value"]);
+    }
+  }
+
+  return {
+    action,
+    ...(windowVal !== undefined ? { window: windowVal } : {}),
+    ...(nameVal !== undefined ? { name: nameVal } : {}),
+    ...(whichVal !== undefined ? { which: whichVal } : {}),
+    ...(textVal !== undefined ? { text: textVal } : {}),
+    ...(keysVal !== undefined ? { keys: keysVal } : {}),
+    ...(amountVal !== undefined ? { amount: amountVal } : {}),
+    ...(howVal !== undefined ? { how: howVal } : {}),
+  };
+}
+
+function mergeStringArrayUnion(
+  a?: readonly string[],
+  b?: readonly string[],
+): string[] | undefined {
+  if (!a && !b) return undefined;
+  return [...new Set([...(a ?? []), ...(b ?? [])])];
+}
+
+function mergePolicyContext(
+  base: PolicyContext,
+  override?: PolicyContext,
+  extraReadOutsideText = false,
+  fallbackWorkspace?: string,
+): PolicyContext {
+  const handsOff = Boolean(base.handsOff || override?.handsOff);
+  const readOutsideText = Boolean(
+    base.readOutsideText || override?.readOutsideText || extraReadOutsideText,
+  );
+  const visualTaint = Boolean(base.visualTaint || override?.visualTaint);
+  const away = Boolean(base.away || override?.away);
+  const mcpSchemasOffered = Boolean(base.mcpSchemasOffered || override?.mcpSchemasOffered);
+  const maySeeScreen = away
+    ? false
+    : override?.maySeeScreen !== undefined && base.maySeeScreen !== undefined
+      ? base.maySeeScreen && override.maySeeScreen
+      : (override?.maySeeScreen ?? base.maySeeScreen);
+  const privateDirs = mergeStringArrayUnion(base.privateDirs, override?.privateDirs);
+  const protectedFiles = mergeStringArrayUnion(base.protectedFiles, override?.protectedFiles);
+  const ownApps = mergeStringArrayUnion(base.ownApps, override?.ownApps);
+  const isKnownAddress =
+    base.isKnownAddress && override?.isKnownAddress
+      ? (url: string) => Boolean(base.isKnownAddress?.(url) && override.isKnownAddress?.(url))
+      : (override?.isKnownAddress ?? base.isKnownAddress);
+  const sight =
+    base.sight && override?.sight
+      ? {
+          isVisuallyTainted: () =>
+            Boolean(base.sight?.isVisuallyTainted() || override.sight?.isVisuallyTainted()),
+        }
+      : (override?.sight ?? base.sight);
+
+  return {
+    ...base,
+    ...override,
+    workspace: base.workspace || override?.workspace || fallbackWorkspace || "",
+    home: override?.home ?? base.home,
+    handsOff,
+    readOutsideText,
+    visualTaint,
+    away,
+    mcpSchemasOffered,
+    ...(maySeeScreen !== undefined ? { maySeeScreen } : {}),
+    ...(privateDirs ? { privateDirs } : {}),
+    ...(protectedFiles ? { protectedFiles } : {}),
+    ...(ownApps ? { ownApps } : {}),
+    ...(isKnownAddress ? { isKnownAddress } : {}),
+    ...(sight ? { sight } : {}),
+  };
+}
 
 const FORBIDDEN_SECRET_KEYS = new Set([
   "token",
@@ -246,12 +455,40 @@ function scrubValueForExport(value: unknown, keyName?: string): unknown {
   return value;
 }
 
-function restoreImportedDigests(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(restoreImportedDigests);
+function assertNoForbiddenKeys(value: unknown, path = "bundle"): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertNoForbiddenKeys(item, `${path}[${idx}]`));
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    const rec = value as Record<string, unknown>;
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
+      assertNoForbiddenKeys(rec[k], `${path}.${k}`);
+    }
+  }
+}
+
+function restoreImportedDigests(value: unknown, path = "workflow"): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => restoreImportedDigests(item, `${path}[${idx}]`));
+  }
   if (typeof value === "object" && value !== null) {
     const rec = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
+      const v = rec[k];
       if (
         k === "digest" &&
         typeof v === "string" &&
@@ -259,7 +496,7 @@ function restoreImportedDigests(value: unknown): unknown {
       ) {
         out[k] = normalizeDigestHex(v);
       } else {
-        out[k] = restoreImportedDigests(v);
+        out[k] = restoreImportedDigests(v, `${path}.${k}`);
       }
     }
     return out;
@@ -302,14 +539,21 @@ function assertBundleClean(value: unknown, path = "workflow", keyName?: string):
     return;
   }
   if (typeof value === "object" && value !== null) {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const rec = value as Record<string, unknown>;
+    for (const k of Object.getOwnPropertyNames(rec)) {
+      if (FORBIDDEN_PARAM_NAMES.has(k)) {
+        throw new MemoryContractError(
+          "POISON_PAYLOAD_BLOCKED",
+          `Imported workflow ${path} contains forbidden prototype key "${k}".`,
+        );
+      }
       if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
         throw new MemoryContractError(
           "POISON_PAYLOAD_BLOCKED",
           `Imported workflow contains forbidden secret field "${k}".`,
         );
       }
-      assertBundleClean(v, `${path}.${k}`, k);
+      assertBundleClean(rec[k], `${path}.${k}`, k);
     }
   }
 }
@@ -349,6 +593,40 @@ function validateAndSubstituteArgs(
   return rendered;
 }
 
+function validateWorkflowPatterns(spec: WorkflowSpec): void {
+  for (const step of spec.steps) {
+    if (step.expectedOutputPattern) {
+      compileSafeRegex(step.expectedOutputPattern, `step "${step.id}" expectedOutputPattern`);
+    }
+  }
+  for (const rev of spec.revisions) {
+    for (const step of rev.steps) {
+      if (step.expectedOutputPattern) {
+        compileSafeRegex(
+          step.expectedOutputPattern,
+          `revision ${rev.version} step "${step.id}" expectedOutputPattern`,
+        );
+      }
+    }
+  }
+  for (const param of spec.params) {
+    if (param.pattern) {
+      compileSafeRegex(param.pattern, `parameter "${param.name}"`);
+    }
+  }
+  const schemaProps = (spec.paramsSchema as { properties?: Record<string, unknown> })?.properties;
+  if (schemaProps && typeof schemaProps === "object" && !Array.isArray(schemaProps)) {
+    for (const [k, rawProp] of Object.entries(schemaProps)) {
+      if (typeof rawProp === "object" && rawProp !== null) {
+        const pattern = (rawProp as Record<string, unknown>)["pattern"];
+        if (typeof pattern === "string") {
+          compileSafeRegex(pattern, `paramsSchema.properties.${k}.pattern`);
+        }
+      }
+    }
+  }
+}
+
 function validateWorkflowParams(
   workflow: WorkflowSpec,
   params: Readonly<Record<string, unknown>>,
@@ -365,6 +643,9 @@ function validateWorkflowParams(
     if (FORBIDDEN_PARAM_NAMES.has(p.name)) {
       throw new Error(`Forbidden workflow parameter name "${p.name}".`);
     }
+    const compiledParamRegex = p.pattern
+      ? compileSafeRegex(p.pattern, `parameter "${p.name}"`)
+      : null;
     const rawVal = Object.hasOwn(params, p.name) ? params[p.name] : undefined;
     const val = rawVal !== undefined ? rawVal : p.defaultValue;
     if (val === undefined) {
@@ -378,7 +659,7 @@ function validateWorkflowParams(
       if (hasUnseen(val)) {
         throw new Error(`Workflow parameter "${p.name}" contains invisible characters.`);
       }
-      if (p.pattern && !compileSafeRegex(p.pattern, `parameter "${p.name}"`).test(val)) {
+      if (compiledParamRegex && !compiledParamRegex.test(val)) {
         throw new Error(`Workflow parameter "${p.name}" failed format validation.`);
       }
     } else if (p.type === "number") {
@@ -413,6 +694,10 @@ function validateWorkflowParams(
       if (FORBIDDEN_PARAM_NAMES.has(k)) {
         throw new Error(`Forbidden workflow parameter name "${k}".`);
       }
+      const compiledSchemaRegex =
+        typeof prop?.pattern === "string"
+          ? compileSafeRegex(prop.pattern, `parameter "${k}"`)
+          : null;
       const val = Object.hasOwn(params, k) ? params[k] : undefined;
       if (val === undefined) continue;
       if (prop?.type === "string" && typeof val !== "string") {
@@ -428,10 +713,7 @@ function validateWorkflowParams(
         if (hasUnseen(val)) {
           throw new Error(`Workflow parameter "${k}" contains invisible characters.`);
         }
-        if (
-          typeof prop?.pattern === "string" &&
-          !compileSafeRegex(prop.pattern, `parameter "${k}"`).test(val)
-        ) {
+        if (compiledSchemaRegex && !compiledSchemaRegex.test(val)) {
           throw new Error(`Workflow parameter "${k}" failed format validation.`);
         }
       }
@@ -462,17 +744,55 @@ async function resolveWindowList(
   return null;
 }
 
+const SECRET_ENV_VAR_RE = /(KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|PRIVATE)/i;
+
+async function assertSafeCheckTarget(
+  check: WorkflowPreCheck,
+  policy: PolicyContext,
+  label: "preCheck" | "postCheck",
+): Promise<{ ok: true; resolvedPath?: string } | { ok: false; reason: string }> {
+  if (check.kind === "file_exists" || check.kind === "file_contains") {
+    const resolved = await resolvePath(check.path, policy);
+    if (
+      isSensitivePath(check.path) ||
+      isSensitivePath(resolved) ||
+      isPrivatePath(check.path, policy) ||
+      isPrivatePath(resolved, policy)
+    ) {
+      return {
+        ok: false,
+        reason: `Permission gate blocked ${label}: "${check.path}" targets a sensitive or private path.`,
+      };
+    }
+    return { ok: true, resolvedPath: resolved };
+  }
+  if (check.kind === "env_var" && SECRET_ENV_VAR_RE.test(check.name)) {
+    return {
+      ok: false,
+      reason: `Permission gate blocked ${label}: env_var "${check.name}" targets a sensitive environment variable.`,
+    };
+  }
+  return { ok: true };
+}
+
 async function evaluateCheck(
   check: WorkflowPreCheck,
   deps: WorkflowCheckDeps,
+  policy: PolicyContext,
+  label: "preCheck" | "postCheck" = "preCheck",
 ): Promise<{ ok: boolean; reason?: string }> {
+  const safeTarget = await assertSafeCheckTarget(check, policy, label);
+  if (!safeTarget.ok) {
+    return { ok: false, reason: safeTarget.reason };
+  }
   switch (check.kind) {
     case "always_pass":
       return { ok: true };
     case "file_exists": {
+      const targetPath = safeTarget.resolvedPath ?? check.path;
       let exists: boolean;
       try {
-        await access(check.path);
+        await access(targetPath);
         exists = true;
       } catch {
         exists = false;
@@ -484,8 +804,9 @@ async function evaluateCheck(
       };
     }
     case "file_contains": {
+      const targetPath = safeTarget.resolvedPath ?? check.path;
       try {
-        const content = await readFile(check.path, "utf8");
+        const content = await readFile(targetPath, "utf8");
         if (content.includes(check.pattern)) return { ok: true };
         return {
           ok: false,
@@ -794,6 +1115,7 @@ export class WorkflowRunner {
   private readonly checkDeps: WorkflowCheckDeps;
   private readonly policyContext: () => PolicyContext;
   private readonly stepExecutor: WorkflowStepExecutor;
+  private readonly approveStep?: StepApprovalFn;
   private readonly repairModel?: RepairModelFn;
   private readonly approveRepair?: RepairApprovalFn;
   private readonly endpointUrl?: string;
@@ -880,6 +1202,7 @@ export class WorkflowRunner {
           dryRun,
         }),
       }));
+    this.approveStep = options.approveStep;
     this.repairModel = options.repairModel;
     this.approveRepair = options.approveRepair;
     this.endpointUrl = options.endpointUrl;
@@ -1104,11 +1427,12 @@ export class WorkflowRunner {
   private async runSingleStep(
     workflow: WorkflowSpec,
     step: WorkflowStep,
-    _index: number,
+    stepIndex: number,
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
     repairApprovalContext?: { originalStep: WorkflowStep },
-  ): Promise<{ ok: boolean; output?: string; reason?: string }> {
+    turnState?: { readonly outsideText: boolean; noteOutsideText: () => void },
+  ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
     const renderedArgs = validateAndSubstituteArgs(step, params);
     const renderedAction = step.action
       ? substituteTemplateString(step.action, step.id, params)
@@ -1116,7 +1440,19 @@ export class WorkflowRunner {
     const renderedCommand = step.command
       ? substituteTemplateString(step.command, step.id, params)
       : undefined;
-    const policy = this.policyContext();
+    const basePolicy = this.policyContext();
+    const overridePolicy =
+      typeof options.policyContext === "function"
+        ? options.policyContext()
+        : options.policyContext;
+    const isImportedWorkflow =
+      workflow.imported === true || workflow.provenanceClass === "imported";
+    const policy = mergePolicyContext(
+      basePolicy,
+      overridePolicy,
+      isImportedWorkflow || Boolean(turnState?.outsideText),
+      this.workspaceDir,
+    );
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
         renderedArgs,
@@ -1135,29 +1471,86 @@ export class WorkflowRunner {
       ) {
         return {
           ok: false,
+          nonRepairable: true,
           reason: `Permission gate blocked step "${step.id}": CapabilityGrant pathGlobs do not permit step paths.`,
         };
       }
     }
-    if (step.preCheck) {
-      const checkRes = await evaluateCheck(step.preCheck, this.checkDeps);
-      if (!checkRes.ok) {
-        return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
+
+    const argAction =
+      typeof renderedArgs["action"] === "string" && renderedArgs["action"].length > 0
+        ? renderedArgs["action"]
+        : undefined;
+    const argCommand =
+      typeof renderedArgs["command"] === "string" && renderedArgs["command"].trim().length > 0
+        ? renderedArgs["command"]
+        : undefined;
+
+    if (policy.handsOff === true) {
+      const effectiveOperateAction =
+        renderedAction && OPERATE_ACTION_SET.has(renderedAction)
+          ? renderedAction
+          : argAction && OPERATE_ACTION_SET.has(argAction)
+            ? argAction
+            : undefined;
+      const toolInputForChange =
+        step.tool === TOOLS.operate && effectiveOperateAction
+          ? normalizeOperateStepInput(step, renderedArgs, effectiveOperateAction)
+          : renderedAction && !argAction
+            ? { ...renderedArgs, action: renderedAction }
+            : renderedArgs;
+      const blockedByHandsOff =
+        step.tool === TOOLS.runCommand ||
+        step.tool === TOOLS.startMission ||
+        step.tool === TOOLS.planMission ||
+        step.tool === TOOLS.keepWatch ||
+        Boolean(renderedCommand?.trim()) ||
+        Boolean(argCommand) ||
+        (step.tool ? changesSomething(step.tool, toolInputForChange) : false) ||
+        (renderedAction !== undefined &&
+          OPERATE_ACTION_SET.has(renderedAction) &&
+          renderedAction !== "controls") ||
+        (!step.tool?.startsWith("mcp:") &&
+          !step.tool?.startsWith("plugin:") &&
+          argAction !== undefined &&
+          OPERATE_ACTION_SET.has(argAction) &&
+          argAction !== "controls");
+      if (blockedByHandsOff) {
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": blocked by handsOff mode.`,
+        };
       }
     }
 
-    const verdictDenied = async (verdict: Verdict): Promise<string | null> => {
+    if (step.preCheck) {
+      const safePre = await assertSafeCheckTarget(step.preCheck, policy, "preCheck");
+      if (!safePre.ok) {
+        return { ok: false, nonRepairable: true, reason: safePre.reason };
+      }
+    }
+    if (step.postCheck) {
+      const safePost = await assertSafeCheckTarget(step.postCheck, policy, "postCheck");
+      if (!safePost.ok) {
+        return { ok: false, nonRepairable: true, reason: safePost.reason };
+      }
+    }
+
+    const approveStepFn = options.approveStep ?? this.approveStep;
+    const approveRepairFn = options.approveRepair ?? this.approveRepair;
+
+    const verdictDenied = async (verdict: Verdict, toolName: string): Promise<string | null> => {
       const decision: string = verdict.decision;
       if (decision === "blocked") {
         return "reason" in verdict ? verdict.reason : "blocked";
       }
       if (verdict.decision === "ask") {
         if (repairApprovalContext) {
-          const approveFn = options.approveRepair ?? this.approveRepair;
-          if (!approveFn) {
+          if (!approveRepairFn) {
             return verdict.reason;
           }
-          const approved = await approveFn({
+          const approved = await approveRepairFn({
             workflow,
             originalStep: repairApprovalContext.originalStep,
             patchedStep: step,
@@ -1168,57 +1561,87 @@ export class WorkflowRunner {
           }
           return null;
         }
-        if (!options.callerApproved) {
+        if (!approveStepFn) {
           return verdict.reason;
         }
+        const approved = await approveStepFn({
+          workflow,
+          stepIndex,
+          step,
+          toolName,
+          renderedArgs,
+          ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+          ...(renderedAction !== undefined ? { renderedAction } : {}),
+          verdict,
+        });
+        if (!approved) {
+          return verdict.reason;
+        }
+        return null;
       }
       return null;
     };
-
-    const argAction =
-      typeof renderedArgs["action"] === "string" && renderedArgs["action"].length > 0
-        ? renderedArgs["action"]
-        : undefined;
 
     if (step.tool) {
       const isExtTool = step.tool.startsWith("mcp:") || step.tool.startsWith("plugin:");
       if (!isExtTool && renderedAction !== undefined) {
         if (!argAction) {
-          const verdict = await toolVerdict(
-            step.tool,
-            { ...renderedArgs, action: renderedAction },
-            policy,
-          );
-          const deniedReason = await verdictDenied(verdict);
+          const inputForTool =
+            step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
+              ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
+              : { ...renderedArgs, action: renderedAction };
+          const verdict = await toolVerdict(step.tool, inputForTool, policy);
+          const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
-            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+            return {
+              ok: false,
+              nonRepairable: true,
+              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+            };
           }
         } else {
-          const verdict = await toolVerdict(step.tool, renderedArgs, policy);
-          const deniedReason = await verdictDenied(verdict);
+          const inputForTool =
+            step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(argAction)
+              ? normalizeOperateStepInput(step, renderedArgs, argAction)
+              : renderedArgs;
+          const verdict = await toolVerdict(step.tool, inputForTool, policy);
+          const deniedReason = await verdictDenied(verdict, step.tool);
           if (deniedReason !== null) {
-            return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+            return {
+              ok: false,
+              nonRepairable: true,
+              reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+            };
           }
           if (argAction !== renderedAction) {
-            const actionVerdict = await toolVerdict(
-              step.tool,
-              { ...renderedArgs, action: renderedAction },
-              policy,
-            );
-            const actionDenied = await verdictDenied(actionVerdict);
+            const actionInputForTool =
+              step.tool === TOOLS.operate && OPERATE_ACTION_SET.has(renderedAction)
+                ? normalizeOperateStepInput(step, renderedArgs, renderedAction)
+                : { ...renderedArgs, action: renderedAction };
+            const actionVerdict = await toolVerdict(step.tool, actionInputForTool, policy);
+            const actionDenied = await verdictDenied(actionVerdict, step.tool);
             if (actionDenied !== null) {
               return {
                 ok: false,
+                nonRepairable: true,
                 reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
               };
             }
           }
         }
       } else {
-        const verdict = await toolVerdict(step.tool, renderedArgs, policy);
-        const deniedReason = await verdictDenied(verdict);
+        const inputForTool =
+          step.tool === TOOLS.operate && argAction && OPERATE_ACTION_SET.has(argAction)
+            ? normalizeOperateStepInput(step, renderedArgs, argAction)
+            : renderedArgs;
+        const verdict = await toolVerdict(step.tool, inputForTool, policy);
+        const deniedReason = await verdictDenied(verdict, step.tool);
         if (deniedReason !== null) {
-          return { ok: false, reason: `Permission gate blocked step "${step.id}": ${deniedReason}` };
+          return {
+            ok: false,
+            nonRepairable: true,
+            reason: `Permission gate blocked step "${step.id}": ${deniedReason}`,
+          };
         }
       }
     }
@@ -1227,24 +1650,30 @@ export class WorkflowRunner {
       if (renderedAction && OPERATE_ACTION_SET.has(renderedAction)) {
         const actionVerdict = await toolVerdict(
           TOOLS.operate,
-          { ...renderedArgs, action: renderedAction },
+          normalizeOperateStepInput(step, renderedArgs, renderedAction),
           policy,
         );
-        const actionDenied = await verdictDenied(actionVerdict);
+        const actionDenied = await verdictDenied(actionVerdict, TOOLS.operate);
         if (actionDenied !== null) {
           return {
             ok: false,
+            nonRepairable: true,
             reason: `Permission gate blocked step "${step.id}": ${actionDenied}`,
           };
         }
       }
       if (!step.tool?.startsWith("mcp:") && !step.tool?.startsWith("plugin:")) {
         if (argAction && argAction !== renderedAction && OPERATE_ACTION_SET.has(argAction)) {
-          const argVerdict = await toolVerdict(TOOLS.operate, renderedArgs, policy);
-          const argDenied = await verdictDenied(argVerdict);
+          const argVerdict = await toolVerdict(
+            TOOLS.operate,
+            normalizeOperateStepInput(step, renderedArgs, argAction),
+            policy,
+          );
+          const argDenied = await verdictDenied(argVerdict, TOOLS.operate);
           if (argDenied !== null) {
             return {
               ok: false,
+              nonRepairable: true,
               reason: `Permission gate blocked step "${step.id}": ${argDenied}`,
             };
           }
@@ -1258,9 +1687,13 @@ export class WorkflowRunner {
         { command: renderedCommand },
         policy,
       );
-      const cmdDenied = await verdictDenied(cmdVerdict);
+      const cmdDenied = await verdictDenied(cmdVerdict, TOOLS.runCommand);
       if (cmdDenied !== null) {
-        return { ok: false, reason: `Permission gate blocked step "${step.id}": ${cmdDenied}` };
+        return {
+          ok: false,
+          nonRepairable: true,
+          reason: `Permission gate blocked step "${step.id}": ${cmdDenied}`,
+        };
       }
     }
     const isCommandOrExtTool =
@@ -1270,23 +1703,27 @@ export class WorkflowRunner {
       Boolean(step.tool?.startsWith("mcp:")) ||
       Boolean(step.tool?.startsWith("plugin:"));
     if (!isCommandOrExtTool) {
-      const argCommand =
-        typeof renderedArgs["command"] === "string" && renderedArgs["command"].trim().length > 0
-          ? renderedArgs["command"]
-          : undefined;
       if (argCommand && argCommand !== renderedCommand) {
         const argCmdVerdict = await toolVerdict(
           TOOLS.runCommand,
           { command: argCommand },
           policy,
         );
-        const argCmdDenied = await verdictDenied(argCmdVerdict);
+        const argCmdDenied = await verdictDenied(argCmdVerdict, TOOLS.runCommand);
         if (argCmdDenied !== null) {
           return {
             ok: false,
+            nonRepairable: true,
             reason: `Permission gate blocked step "${step.id}": ${argCmdDenied}`,
           };
         }
+      }
+    }
+
+    if (step.preCheck) {
+      const checkRes = await evaluateCheck(step.preCheck, this.checkDeps, policy, "preCheck");
+      if (!checkRes.ok) {
+        return { ok: false, reason: checkRes.reason ?? "PreCheck failed." };
       }
     }
 
@@ -1296,6 +1733,8 @@ export class WorkflowRunner {
       renderedArgs,
       params,
       dryRun: Boolean(options.dryRun),
+      policyContext: policy,
+      onOutsideText: turnState?.noteOutsideText ?? options.onOutsideText,
     });
     if (!execRes.ok) {
       return { ok: false, reason: execRes.error ?? `Step "${step.id}" failed.` };
@@ -1320,7 +1759,7 @@ export class WorkflowRunner {
     }
 
     if (step.postCheck) {
-      const postRes = await evaluateCheck(step.postCheck, this.checkDeps);
+      const postRes = await evaluateCheck(step.postCheck, this.checkDeps, policy, "postCheck");
       if (!postRes.ok) {
         return { ok: false, reason: postRes.reason ?? "PostCheck failed." };
       }
@@ -1367,11 +1806,29 @@ export class WorkflowRunner {
     if (loaded.status !== "active") {
       throw new Error(`Workflow "${loaded.id}" is "${loaded.status}" and cannot execute.`);
     }
+    if (
+      loaded.untrusted === true ||
+      ((loaded.imported === true || loaded.provenanceClass === "imported") && !loaded.ratifiedAt)
+    ) {
+      throw new Error(
+        `Workflow "${loaded.id}" is untrusted/unratified and cannot execute until ratified.`,
+      );
+    }
     validateWorkflowParams(loaded, params);
 
     let activeWorkflow = structuredClone(loaded);
     let llmCalls = 0;
     let repairedAny = false;
+    let turnOutsideText = false;
+    const turnState = {
+      get outsideText(): boolean {
+        return turnOutsideText;
+      },
+      noteOutsideText: (): void => {
+        turnOutsideText = true;
+        options.onOutsideText?.();
+      },
+    };
     const stepResults: WorkflowStepExecutionResult[] = [];
     const hasRepair = Boolean(options.repairModel || this.repairModel || this.endpointUrl);
     const maxAttempts = Math.min(
@@ -1383,7 +1840,15 @@ export class WorkflowRunner {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
 
-      const firstTry = await this.runSingleStep(activeWorkflow, step, idx, params, options);
+      const firstTry = await this.runSingleStep(
+        activeWorkflow,
+        step,
+        idx,
+        params,
+        options,
+        undefined,
+        turnState,
+      );
       if (firstTry.ok) {
         stepResults.push({
           stepId: step.id,
@@ -1395,7 +1860,7 @@ export class WorkflowRunner {
         continue;
       }
 
-      if (!hasRepair) {
+      if (!hasRepair || firstTry.nonRepairable) {
         stepResults.push({
           stepId: step.id,
           index: idx,
@@ -1436,8 +1901,9 @@ export class WorkflowRunner {
             patchedStep,
             idx,
             params,
-            { ...options, callerApproved: false },
+            { ...options, approveStep: undefined },
             { originalStep: step },
+            turnState,
           );
           if (recheck.ok) {
             const nowIso = this.now().toISOString();
@@ -1654,6 +2120,8 @@ export class WorkflowRunner {
       throw new Error("Corrupted JSON in .astraworkflow.json bundle.");
     }
 
+    assertNoForbiddenKeys(parsedJson, "bundle");
+
     const bundle = AstraWorkflowBundleSchema.parse(parsedJson);
     assertBundleClean(bundle.workflow, "workflow");
 
@@ -1686,23 +2154,17 @@ export class WorkflowRunner {
       throw new Error("Workflow bundle Ed25519 signature verification failed.");
     }
 
-    const hasTrustedKeyRing = Boolean(
-      this.trustedPublicKeysPem && this.trustedPublicKeysPem.length > 0,
-    );
     const restoredWorkflow = restoreImportedDigests(bundle.workflow) as Record<string, unknown>;
-    const importedStatus =
-      restoredWorkflow["status"] === "revoked"
-        ? "revoked"
-        : hasTrustedKeyRing
-          ? restoredWorkflow["status"]
-          : "proposed";
     const validatedSpec = WorkflowSpecSchema.parse({
       ...restoredWorkflow,
-      status: importedStatus,
+      status: "proposed",
       imported: true,
       provenanceClass: "imported",
+      untrusted: true,
+      ratifiedAt: null,
       signature: bundle.signature,
     });
+    validateWorkflowPatterns(validatedSpec);
     if (this.dataDir) {
       await this.recorder.save(validatedSpec);
     }
@@ -1718,10 +2180,14 @@ export class WorkflowRunner {
       throw new Error(`Workflow "${workflowId}" is revoked and cannot be ratified.`);
     }
     assertBundleClean(existing, "workflow");
+    validateWorkflowPatterns(existing);
+    const nowIso = this.now().toISOString();
     const updated: WorkflowSpec = {
       ...existing,
       status: "active",
-      updatedAt: this.now().toISOString(),
+      untrusted: false,
+      ratifiedAt: nowIso,
+      updatedAt: nowIso,
     };
     await this.recorder.save(updated);
     return updated;
@@ -1733,6 +2199,412 @@ export interface WorkspaceWorkflowSubsystemDeps {
   agentQueue?: AgentQueueManager;
   recorder?: WorkflowRecorder;
   runner?: WorkflowRunner;
+  stepExecutor?: WorkflowStepExecutor;
+  approveStep?: StepApprovalFn;
+}
+
+const principalContextStore = new AsyncLocalStorage<{ principal?: string }>();
+
+const DAEMON_STEP_FAILED_RE =
+  /^(?:That failed:|Not done\.|The user said no|Too many steps|Refused\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/;
+
+function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
+  const cfg = daemon.getConfigStore().value;
+  const env = daemon.getEnvironment();
+  const fleet = daemon.getFleet();
+  const mcpHub = daemon.getMcpHub();
+  const safety = daemon.getSafetyHandle();
+  const adapter = daemon.getPlatformAdapter();
+  const reach = daemon.getReach();
+  const principal = principalContextStore.getStore()?.principal;
+  const workspace = daemon.getWorkspaceDir();
+  const home = env?.home ?? homedir();
+  const handsOff = cfg.handsOff;
+
+  return {
+    workspace,
+    home,
+    privateDirs: [daemon.getDataDir()],
+    handsOff,
+    sight: daemon.getSight() ?? undefined,
+    maySeeScreen: cfg.sight.withoutAsking,
+    userAddress: cfg.character.userAddress,
+    protectedFiles: [deckLogFile(workspace)],
+    ...(adapter
+      ? { windows: async () => (await adapter.windowManager.layout()).windows }
+      : reach
+        ? { windows: async () => (await desktopLayout(reach.handsServices.scriptDir)).windows }
+        : {}),
+    ownApps: reach?.handsServices.ownApps ?? ["Astra Navi", "astra-navi-desktop", "ai-chan-desktop"],
+    ...(fleet
+      ? {
+          findMachine: (name: string) => fleet.find(name) as Machine,
+          machines: () => fleet.machines(),
+        }
+      : {}),
+    ...(mcpHub
+      ? {
+          mcpPolicy: (toolName: string, input: unknown) =>
+            mcpHub.verdictForTool(
+              toolName,
+              {
+                workspace,
+                handsOff,
+                ...(principal ? { principal } : {}),
+                ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
+              },
+              typeof input === "object" && input !== null
+                ? (input as Record<string, unknown>)
+                : {},
+            ),
+        }
+      : {}),
+    ...(safety?.grantStore ? { capabilityGrants: safety.grantStore } : {}),
+    ...(principal ? { principal } : {}),
+  };
+}
+
+function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn {
+  return async (ctx) => {
+    const uiBridge = daemon.getUiBridge();
+    if (!uiBridge.onAskUserStep) {
+      return false;
+    }
+    const controller = new AbortController();
+    const detail =
+      ctx.renderedCommand ??
+      ctx.renderedAction ??
+      (Object.keys(ctx.renderedArgs).length > 0 ? JSON.stringify(ctx.renderedArgs) : ctx.toolName);
+    const verdictReason =
+      "reason" in ctx.verdict ? ctx.verdict.reason : "Step requires explicit approval.";
+    const verdictSensitive =
+      "sensitive" in ctx.verdict ? Boolean(ctx.verdict.sensitive) : false;
+    const answer = await uiBridge.onAskUserStep(
+      {
+        id: `wf-${ctx.workflow.id}-${ctx.step.id}-${ctx.stepIndex}`,
+        missionId: ctx.workflow.id,
+        mission: ctx.workflow.name,
+        step: ctx.stepIndex + 1,
+        steps: ctx.workflow.steps.length,
+        title: `Workflow step "${ctx.step.id}" (${ctx.toolName})`,
+        where: "here",
+        command: detail,
+        reason: verdictReason,
+        askedAt: new Date().toISOString(),
+      },
+      verdictSensitive,
+      controller.signal,
+    );
+    return answer === true;
+  };
+}
+
+/**
+ * Builds a real `WorkflowStepExecutor` backed by live `AstraDaemon` tools,
+ * `McpHub`, `PluginRegistry`/`PluginExecutors`, `CausalDryRunner`, `SnapshotUndoManager`,
+ * `CostAuditLog`, and `ActionLog`.
+ */
+export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowStepExecutor {
+  return async ({ workflow, step, renderedArgs, params, dryRun, policyContext, onOutsideText }) => {
+    let localOutsideText = false;
+    const policy = (): PolicyContext => {
+      const base = policyContext ?? buildDaemonPolicyContext(daemon);
+      return localOutsideText && !base.readOutsideText
+        ? { ...base, readOutsideText: true }
+        : base;
+    };
+    const toolName = step.tool;
+
+    if (toolName?.startsWith("mcp:")) {
+      const mcpHub = daemon.getMcpHub();
+      if (!mcpHub) {
+        return { ok: false, error: `MCP hub unavailable for step tool "${toolName}".` };
+      }
+      if (dryRun) {
+        return {
+          ok: true,
+          output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(renderedArgs)}) — zero external side effects.`,
+        };
+      }
+      const res = await mcpHub.callPrefixedTool(toolName, renderedArgs, {
+        policyContext: policy(),
+        callerApproved: true,
+      });
+      const text =
+        typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
+      return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+    }
+
+    if (toolName?.startsWith("plugin:")) {
+      const registry = daemon.getPluginRegistry();
+      const executors = daemon.getPluginExecutors();
+      if (!registry || !registry.enabled) {
+        return { ok: false, error: `Plugin runtime disabled for step tool "${toolName}".` };
+      }
+      const matched = registry
+        .listApprovedDeclaredTools()
+        .find(
+          (entry) =>
+            entry.spec.name === toolName ||
+            `plugin:${entry.pluginId}:${entry.spec.name}` === toolName,
+        );
+      if (!matched) {
+        return { ok: false, error: `Plugin tool "${toolName}" is not approved or registered.` };
+      }
+      if (!registry.hasPermission(matched.pluginId, matched.spec.requiredScope)) {
+        return {
+          ok: false,
+          error: `Plugin "${matched.pluginId}" lacks required permission scope "${matched.spec.requiredScope}".`,
+        };
+      }
+      const executor = executors.get(matched.spec.name) ?? executors.get(toolName);
+      if (!executor) {
+        return { ok: false, error: `Plugin executor missing for "${toolName}".` };
+      }
+      if (dryRun) {
+        return {
+          ok: true,
+          output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(renderedArgs)}) — zero external side effects.`,
+        };
+      }
+      const out = await executor(matched.spec.name, renderedArgs);
+      return { ok: true, output: out };
+    }
+
+    const memory = daemon.getMemoryStore();
+    if (!memory) {
+      return { ok: false, error: "Daemon memoryStore is not initialized." };
+    }
+    const cfg = daemon.getConfigStore().value;
+    const safety = daemon.getSafetyHandle();
+    const reach = daemon.getReach();
+    const fleet = daemon.getFleet();
+    const env = daemon.getEnvironment();
+    const offline = daemon.getOfflineCoordinator();
+    const searchBudget = daemon.getSearchBudget();
+    const snapshotUndo = safety?.snapshotUndo;
+    const costAudit = safety?.costAudit;
+    const sight = daemon.getSight();
+    const knownAddresses = new Set<string>();
+    let stepsCount = 0;
+
+    const host: ToolHost = {
+      policy: () => {
+        const eff = policy();
+        return {
+          ...eff,
+          isKnownAddress: (url) =>
+            knownAddresses.has(url) || Boolean(eff.isKnownAddress?.(url)),
+        };
+      },
+      memory,
+      recall: daemon.getRecall() ?? undefined,
+      archive: cfg.keepConversations ? (daemon.getArchive() ?? undefined) : undefined,
+      web: {
+        search: async (query, signal) => {
+          const guard = offline?.guardExternalWebCall("workflow_web_search");
+          if (guard && !guard.allowed) return [];
+          return searchEverywhere(
+            query,
+            {
+              language: cfg.language,
+              linux: env?.commands.has("pacman") ?? false,
+              searxngUrl: cfg.search.searxngUrl,
+              braveApiKey: cfg.search.braveApiKey,
+              mayAskBrave: () => searchBudget?.take() ?? true,
+            },
+            signal,
+          );
+        },
+        read: async (url, signal) => {
+          const guard = offline?.guardExternalWebCall(`workflow_read_web_page(${url})`);
+          if (guard && !guard.allowed) throw new Error(guard.reason);
+          return readWebPage(url, signal);
+        },
+      },
+      learnAddresses: (urls) => {
+        for (const u of urls) knownAddresses.add(u);
+      },
+      noteOutsideText: () => {
+        localOutsideText = true;
+        onOutsideText?.();
+      },
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      dryRun,
+      ...(safety?.dryRunner ? { dryRunner: safety.dryRunner } : {}),
+      // Deterministic workflow replay runs with llmCalls: 0 and does not feed raw outputs
+      // into an LLM prompt, so skip QuarantinedReader LLM summarization here.
+      ...(safety?.grantStore
+        ? { consumeGrant: (grantId: string) => safety.grantStore.consume(grantId) }
+        : {}),
+      ...(snapshotUndo
+        ? {
+            snapshotBeforeChange: async (req) => {
+              const snap = await snapshotUndo.capturePreChange({
+                tool: req.tool,
+                paths: req.paths,
+                ...(req.command ? { command: req.command } : {}),
+                ...(req.workspace ? { workspace: req.workspace } : {}),
+                reason: req.reason,
+              });
+              return { snapshotId: snap.snapshotId, ...(snap.partial ? { partial: true } : {}) };
+            },
+            snapshotAfterChange: async (snapshotId) => {
+              await snapshotUndo.recordPostChange(snapshotId);
+            },
+          }
+        : {}),
+      ...(costAudit ? { recordAuditEvent: (ev) => costAudit.record(ev) } : {}),
+      audit: (entry) => {
+        daemon.getActionLog()?.add({
+          at: new Date().toISOString(),
+          tool: entry.tool,
+          detail: entry.detail,
+          outcome: entry.outcome,
+          asked: entry.asked,
+          by: "system",
+          ...(entry.snapshotId ? { snapshotId: entry.snapshotId } : {}),
+          ...(entry.dryRun !== undefined ? { dryRun: entry.dryRun } : {}),
+        });
+      },
+      userAddress: () => cfg.character.userAddress,
+      // WorkflowRunner.runSingleStep() already evaluated toolVerdict + approveStep/approveRepair
+      // prior to invoking stepExecutor; return true here only for that pre-authorized step.
+      ask: async () => true,
+      step: () => {
+        stepsCount += 1;
+        return stepsCount;
+      },
+    };
+
+    const workspace = daemon.getWorkspaceDir();
+    const adapter = daemon.getPlatformAdapter() ?? undefined;
+    const antiCheatGuard = daemon.getAntiCheatGuard() ?? undefined;
+    const semanticResolver = daemon.getSemanticResolver() ?? undefined;
+    const reminders = daemon.getReminders();
+    const missions = daemon.getMissions();
+    const research = daemon.getResearch();
+    const hasPhoneLink = env?.commands.has("kdeconnect-cli") ?? false;
+
+    const toolMap = {
+      ...createTools(host),
+      ...createKnowledgeTools(host),
+      ...(sight && reach
+        ? createDesktopTools(host, {
+            sight,
+            hands: reach.hands,
+            adapter,
+            antiCheatGuard,
+            ownApps: ["Astra Navi"],
+            scriptDir: join(daemon.getDataDir(), "scratch"),
+            ...reach.desktopExtras,
+            ...(semanticResolver ? { semanticResolver } : {}),
+          })
+        : {}),
+      ...(reach
+        ? createHandsTools(host, {
+            ...reach.handsServices,
+            ...(adapter ? { adapter } : {}),
+            ...(semanticResolver ? { semanticResolver } : {}),
+          })
+        : {}),
+      ...(hasPhoneLink ? createPhoneTools(host) : {}),
+      ...(fleet && fleet.machines().length > 0 ? createFleetTools(host, fleet as Fleet) : {}),
+      ...(reminders && missions
+        ? createShipTools(host, {
+            reminders,
+            missions,
+            board: daemon.getMissionBoard() ?? undefined,
+            deckLogFile: deckLogFile(workspace),
+            research: research ?? undefined,
+            selfCheck: () => Promise.resolve({ lines: [], storage: [], freeBytes: null }),
+            orders: daemon.getStandingOrders() ?? undefined,
+            games: daemon.getGameWatch() ?? undefined,
+            agenda: daemon.getAgenda() ?? undefined,
+          })
+        : {}),
+    };
+
+    const invokeToolFn = async (
+      resolvedToolName: string,
+      input: Record<string, unknown>,
+    ): Promise<{ ok: boolean; output?: string; error?: string }> => {
+      const fn = (toolMap as Record<string, { handler?: (arg: unknown) => Promise<unknown> }>)[
+        resolvedToolName
+      ];
+      if (!fn || typeof fn.handler !== "function") {
+        return { ok: false, error: `Tool "${resolvedToolName}" is unavailable in daemon runtime.` };
+      }
+      const rawOut = await fn.handler(input);
+      const text = typeof rawOut === "string" ? rawOut : JSON.stringify(rawOut);
+      if (DAEMON_STEP_FAILED_RE.test(text)) {
+        return { ok: false, error: text };
+      }
+      return { ok: true, output: text };
+    };
+
+    const renderedAction = step.action
+      ? substituteTemplateString(step.action, step.id, params)
+      : undefined;
+    const renderedCommand = step.command
+      ? substituteTemplateString(step.command, step.id, params)
+      : undefined;
+
+    if (toolName) {
+      const input: Record<string, unknown> = { ...renderedArgs };
+      if (toolName === TOOLS.runCommand) {
+        if (typeof input["command"] !== "string" && renderedCommand) {
+          input["command"] = renderedCommand;
+        }
+        if (typeof input["why"] !== "string" || !input["why"].trim()) {
+          input["why"] = `workflow:${workflow.id}:${step.id}`;
+        }
+      } else if (toolName === TOOLS.operate) {
+        const actionStr =
+          typeof input["action"] === "string" && input["action"].trim()
+            ? input["action"].trim()
+            : renderedAction;
+        if (actionStr) {
+          const normalized = normalizeOperateStepInput(step, input, actionStr);
+          return invokeToolFn(TOOLS.operate, { ...normalized, ...input, action: actionStr });
+        }
+      } else if (renderedAction && typeof input["action"] !== "string") {
+        input["action"] = renderedAction;
+      }
+      return invokeToolFn(toolName, input);
+    }
+
+    if (renderedCommand && renderedCommand.trim().length > 0) {
+      return invokeToolFn(TOOLS.runCommand, {
+        ...renderedArgs,
+        command: renderedCommand,
+        why:
+          typeof renderedArgs["why"] === "string" && renderedArgs["why"].trim()
+            ? renderedArgs["why"]
+            : `workflow:${workflow.id}:${step.id}`,
+      });
+    }
+
+    const effectiveAction = renderedAction?.trim();
+    if (effectiveAction && OPERATE_ACTION_SET.has(effectiveAction)) {
+      const operateInput = normalizeOperateStepInput(step, renderedArgs, effectiveAction);
+      return invokeToolFn(TOOLS.operate, operateInput);
+    }
+    if (effectiveAction) {
+      return {
+        ok: false,
+        error: `Workflow step "${step.id}" cannot execute: unsupported action "${effectiveAction}" without a tool or command.`,
+      };
+    }
+
+    return {
+      ok: false,
+      error: `Workflow step "${step.id}" cannot execute: missing tool, command, or supported UI action.`,
+    };
+  };
 }
 
 const IdParamSchema = z.object({ id: z.string().min(1) });
@@ -1772,10 +2644,25 @@ export function registerWorkspaceWorkflowSubsystem(
   let recorder = deps.recorder ?? null;
   let runner = deps.runner ?? null;
 
+  const buildApproveStepForIds = (
+    approvedStepIds?: readonly string[],
+    override?: StepApprovalFn,
+  ): StepApprovalFn => {
+    const fallback = override ?? deps.approveStep ?? buildDaemonInteractiveApproveStep(daemon);
+    if (!approvedStepIds || approvedStepIds.length === 0) {
+      return fallback;
+    }
+    const allowedSet = new Set(approvedStepIds);
+    return async (ctx) => {
+      if (allowedSet.has(ctx.step.id)) return true;
+      return fallback(ctx);
+    };
+  };
+
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
     const dataDir = ctx?.dataDir ?? daemon.getDataDir();
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
-      if (!workspaces) {
+    if (!workspaces) {
       workspaces = new IsolatedWorkspaceManager({
         runtimeDir: join(dataDir, "workspaces"),
         workspaceDir,
@@ -1792,8 +2679,18 @@ export function registerWorkspaceWorkflowSubsystem(
       recorder = new WorkflowRecorder({ dataDir });
     }
     if (!runner) {
-      runner = new WorkflowRunner({ dataDir, workspaceDir, recorder });
+      runner = new WorkflowRunner({
+        dataDir,
+        workspaceDir,
+        recorder,
+        policyContext: () => buildDaemonPolicyContext(daemon),
+        platformAdapter: daemon.getPlatformAdapter() ?? undefined,
+        semanticResolver: daemon.getSemanticResolver() ?? undefined,
+        stepExecutor: deps.stepExecutor ?? createDaemonWorkflowStepExecutor(daemon),
+        approveStep: deps.approveStep ?? buildDaemonInteractiveApproveStep(daemon),
+      });
     }
+    daemon.setWorkspaceWorkflowHandles({ workspaces, agentQueue, recorder, runner });
     return { workspaces, agentQueue, recorder, runner };
   };
 
@@ -1826,16 +2723,26 @@ export function registerWorkspaceWorkflowSubsystem(
               stepCount: w.steps.length,
               updatedAt: w.updatedAt,
             })),
-          run: (workflowId, params) => ready.runner.execute(workflowId, params ?? {}),
+          run: (workflowId, params, options) =>
+            ready.runner.execute(workflowId, params ?? {}, {
+              ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+              approveStep: buildApproveStepForIds(
+                options?.approvedStepIds,
+                options?.approveStep as StepApprovalFn | undefined,
+              ),
+            }),
+          ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
           diff: (workflowId, fromVersion, toVersion) =>
             ready.runner.diff(workflowId, fromVersion, toVersion),
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
+        runTask: (task, signal, jobId) => daemon.runQueuedTask(task, signal, jobId),
       });
     },
     stop: async () => {
       setDefaultWorkspaceWorkflowRuntime(null);
+      daemon.setWorkspaceWorkflowHandles(null);
       await agentQueue?.dispose();
       await workspaces?.dispose();
     },
@@ -1896,19 +2803,58 @@ export function registerWorkspaceWorkflowSubsystem(
         const { agentQueue: q } = ensureReady();
         return { jobs: await q.list() };
       },
-      "queue.enqueue": async (params) => {
-        const { agentQueue: q } = ensureReady();
+      "queue.enqueue": async (params, rpcCtx) => {
+        const { agentQueue: q, runner: r } = ensureReady();
+        const workflowId =
+          typeof params["workflowId"] === "string" && params["workflowId"].trim()
+            ? params["workflowId"].trim()
+            : undefined;
+        const taskStr =
+          typeof params["task"] === "string" && params["task"].trim()
+            ? params["task"].trim()
+            : undefined;
+        const wfParams =
+          typeof params["params"] === "object" && params["params"] !== null && !Array.isArray(params["params"])
+            ? (params["params"] as Record<string, unknown>)
+            : {};
+        const dryRun = params["dryRun"] === true;
+        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+          ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
+          : undefined;
+        const principal = rpcCtx?.principal;
+
+        const run = workflowId
+          ? async ({ signal }: { job: unknown; signal: AbortSignal }) => {
+              if (signal.aborted || daemon.getConfigStore().value.handsOff) {
+                throw new Error("Queue job paused/aborted by hands-off or cancellation.");
+              }
+              const res = await principalContextStore.run({ principal }, () =>
+                r.execute(workflowId, wfParams, {
+                  dryRun,
+                  approveStep: buildApproveStepForIds(approvedStepIds),
+                }),
+              );
+              if (!res.ok) {
+                throw new Error(res.reason ?? `Workflow "${workflowId}" failed.`);
+              }
+              return res;
+            }
+          : taskStr
+            ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
+                daemon.runQueuedTask(taskStr, signal, job.id)
+            : undefined;
+
         return q.enqueue({
           ...(typeof params["id"] === "string" ? { id: params["id"] } : {}),
           title: String(params["title"] ?? ""),
-          ...(typeof params["task"] === "string" ? { task: params["task"] } : {}),
+          ...(taskStr ? { task: taskStr } : {}),
           ...(typeof params["priority"] === "number" ? { priority: params["priority"] } : {}),
           ...(typeof params["workspaceId"] === "string"
             ? { workspaceId: params["workspaceId"] }
             : {}),
-          ...(typeof params["workflowId"] === "string"
-            ? { workflowId: params["workflowId"] }
-            : {}),
+          ...(workflowId ? { workflowId } : {}),
+          ...(params["requiresApproval"] === true ? { requiresApproval: true } : {}),
+          ...(run ? { run } : {}),
         });
       },
       "queue.pause": async (params) => {
@@ -1946,16 +2892,32 @@ export function registerWorkspaceWorkflowSubsystem(
         await rec.save(spec);
         return spec;
       },
-      "workflow.run": async (params) => {
+      "workflow.run": async (params, rpcCtx) => {
         const { runner: r } = ensureReady();
         const parsed = WorkflowIdParamSchema.parse(params);
         const wfId = parsed.workflowId ?? parsed.id;
         if (!wfId) throw new Error("Missing workflowId.");
         const wfParams =
-          typeof params["params"] === "object" && params["params"] !== null
+          typeof params["params"] === "object" && params["params"] !== null && !Array.isArray(params["params"])
             ? (params["params"] as Record<string, unknown>)
             : {};
-        return r.execute(wfId, wfParams);
+        const dryRun = params["dryRun"] === true;
+        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+          ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
+          : undefined;
+        return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
+          r.execute(wfId, wfParams, {
+            dryRun,
+            approveStep: buildApproveStepForIds(approvedStepIds),
+          }),
+        );
+      },
+      "workflow.ratify": async (params) => {
+        const { runner: r } = ensureReady();
+        const parsed = WorkflowIdParamSchema.parse(params);
+        const wfId = parsed.workflowId ?? parsed.id;
+        if (!wfId) throw new Error("Missing workflowId.");
+        return r.ratifyWorkflow(wfId);
       },
       "workflow.diff": async (params) => {
         const { runner: r } = ensureReady();

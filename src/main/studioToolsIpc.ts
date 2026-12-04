@@ -44,6 +44,7 @@ export interface StudioToolsSnapshotDeps {
 
 export interface StudioToolsDeps extends StudioToolsSnapshotDeps {
   appOrigin: string;
+  onPluginsChanged?: () => Promise<void> | void;
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
 
@@ -435,6 +436,9 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
             [flag]: Boolean(enabled),
           },
         });
+        if (flag === "signedPlugins") {
+          await deps.onPluginsChanged?.();
+        }
         return {
           ok: true,
           message: `${EXPERIMENTAL_OPTION_DESCRIPTIONS[flag].title} ${enabled ? "enabled" : "disabled"}.`,

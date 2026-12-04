@@ -72,9 +72,9 @@ describe("Local Vault / Codebase RAG Plugin", () => {
 
     const manifestJson = JSON.parse(
       await readFile(join(import.meta.dirname, "../plugins/local-vault-rag/manifest.json"), "utf8"),
-    ) as { defaultEnabled: boolean; sha256: string };
+    ) as { defaultEnabled: boolean; entry: string; sha256: string };
     const entryBytes = await readFile(
-      join(import.meta.dirname, "../plugins/local-vault-rag/index.ts"),
+      join(import.meta.dirname, "../plugins/local-vault-rag", manifestJson.entry),
     );
     expect(manifestJson.defaultEnabled).toBe(false);
     expect(manifestJson.sha256).toBe(createHash("sha256").update(entryBytes).digest("hex"));

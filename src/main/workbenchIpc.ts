@@ -28,6 +28,7 @@ export interface WorkbenchDeps {
   dataDir(): string;
   workspaceDir: string;
   pluginsDir?: string;
+  onPluginsChanged?: () => Promise<void> | void;
   board(): MissionBoard | null;
   approvalDesk(): ApprovalDesk | null;
   memoryStore(): MemoryStore | null;
@@ -80,12 +81,14 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     orders: deps.orders,
     skills: deps.skills,
     traces: deps.traces,
+    onPluginsChanged: deps.onPluginsChanged,
     isAuthorizedSender: fromWorkbenchWindow,
   });
   const wave2Ipc = createWave2Ipc({
     config: deps.config,
     workspaceDir: deps.workspaceDir,
     pluginsDir: deps.pluginsDir,
+    onPluginsChanged: deps.onPluginsChanged,
     isAuthorizedSender: fromWorkbenchWindow,
   });
 

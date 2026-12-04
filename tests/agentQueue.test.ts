@@ -176,7 +176,8 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
     await expect(
       client.call("workflow.recordStep", {
         tier: "os_api",
-        selector: "btn:Save",
+        tool: "calculate",
+        args: { expression: "2 + 2" },
         preCheck: { kind: "always_pass" },
       }),
     ).resolves.toBeDefined();

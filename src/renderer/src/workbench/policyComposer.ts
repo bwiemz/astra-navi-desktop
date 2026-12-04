@@ -166,19 +166,19 @@ export function renderWorkbenchPolicyPanel(
   actRow.append(previewBtn, createBtn);
   builderCard.append(actRow, previewBox);
 
-  // 2. Experimental options card (preview-only staging flags — not connected to live chat runtime yet)
+  // 2. Experimental & opt-in feature flags (default-off)
   const expCard = el("div", "card");
   const expHead = el("div", "row-between");
   expHead.append(
-    el("h2", undefined, "Experimental Staging Flags (Preview Only)"),
-    el("span", "badge warn", "Not Wired to Chat Yet"),
+    el("h2", undefined, "Experimental & Opt-In Feature Flags (Default Off)"),
+    el("span", "badge warn", "Default Off — Opt-In"),
   );
   expCard.append(
     expHead,
     el(
       "p",
       "muted",
-      "Preview only: toggling these staging flags persists preferences for upcoming experimental modules, but does not activate new tools or change live chat behavior yet.",
+      "All flags default off. Runtime-wired flags (such as signedPlugins, modelCascade, semanticBridges, and sessionContinuity) take effect when enabled; remaining M5 staging flags persist preferences without activating unshipped modules.",
     ),
   );
   const expGrid = el("div", "option-grid");

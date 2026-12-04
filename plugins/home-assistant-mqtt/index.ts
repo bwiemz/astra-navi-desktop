@@ -132,3 +132,31 @@ export function createHomeAssistantMqttPlugin(deps: HomeAssistantPluginDeps = {}
     },
   };
 }
+
+export interface PluginExecuteContext {
+  action?: string;
+}
+
+export async function execute(
+  input: Record<string, unknown> = {},
+  context: PluginExecuteContext = {},
+): Promise<Record<string, unknown>> {
+  const args =
+    typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"])
+      ? (input["args"] as Record<string, unknown>)
+      : input;
+  const rawAction =
+    typeof context.action === "string" && context.action.trim() && context.action !== "run"
+      ? context.action.trim()
+      : typeof input["tool"] === "string" && input["tool"].trim()
+        ? input["tool"].trim()
+        : "plugin:ha.list_entities";
+  const brokerHost =
+    typeof args["host"] === "string" && args["host"].trim()
+      ? args["host"].trim()
+      : "192.168.50.10";
+  const plugin = createHomeAssistantMqttPlugin({ brokerHost });
+  return plugin.handleTool(rawAction, args);
+}
+
+export default execute;

@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
+import {
+  defineChatSessionFunction,
+  type ChatHistoryItem,
+  type ChatModelResponse,
+  type ChatSessionModelFunctions,
+} from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
-import { createTools, type ToolHost, type WebAccess } from "./agentTools.ts";
+import { createTools, createPluginTools, type PluginToolExecutor, type ToolHost, type WebAccess } from "./agentTools.ts";
+import type { PluginRegistry } from "./pluginSdk.ts";
 import type { ActionLog } from "./actionLog.ts";
 import type { ConversationArchive } from "./archive.ts";
 import {
@@ -42,7 +48,9 @@ import { sanitizeVisualText, type PermissionRiskLevel } from "./riskRules.ts";
 import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
-import { ToolRouter } from "./toolRouter.ts";
+import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
+import { WorkflowRecorder } from "./workflowRecorder.ts";
+import { WorkflowRunner } from "./workflowRunner.ts";
 import {
   hardenFunctionsForGrammar,
   StreamingJsonParamGuard,
@@ -115,6 +123,10 @@ export interface BrainDeps {
   fleet?: Fleet;
   /** External local/LAN Model Context Protocol (MCP) server hub. */
   mcp?: McpHub;
+  /** Signed, explicitly approved bundled/third-party plugin registry (F16b). */
+  pluginRegistry?: PluginRegistry;
+  /** Sandboxed tool executors keyed by declared `plugin:*` tool name. */
+  pluginExecutors?: ReadonlyMap<string, PluginToolExecutor>;
   /** Tells her which program the user is in, while she keeps watch. */
   screen?: { next(): string; reset(): void };
   /** The desktop's notifications, while the user lets her read them; null while not. */
@@ -135,6 +147,10 @@ export interface BrainDeps {
   dryRunMode?: boolean;
   /** Compiled skill store for selective ToolRouter workflow routing (R4). */
   compiledSkills?: CompiledSkillStore;
+  /** Workflow recorder providing ratified deterministic workflows for `workflow:*` tools. */
+  workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | undefined);
+  /** Workflow runner executing ratified `skill:*` and `workflow:*` tools. */
+  workflowRunner?: WorkflowRunner | (() => WorkflowRunner | undefined);
   /** Strict-priority semantic UI resolver (OS API -> connector/MCP -> accessibility -> screenshot). */
   semanticResolver?: SemanticResolver;
   /** Whether an interactive UI permission responder is attached for off-machine consent prompts. */
@@ -913,10 +929,30 @@ export class Brain {
     const hasWorkflowTools = allNames.some(
       (name) => name.startsWith("skill:") || name.startsWith("workflow:"),
     );
-    const compiledSkillDescriptors =
+    const rec = this.resolveWorkflowRecorder();
+    const compiledSkillDescriptors: CompiledWorkflowRouteDescriptor[] =
       deps.compiledSkills && (wanted || hasWorkflowTools)
         ? await deps.compiledSkills.toRouterDescriptors(deps.recall?.embedder ?? null)
         : [];
+    if (rec && (wanted || hasWorkflowTools)) {
+      const wfList = await rec.list();
+      for (const wf of wfList) {
+        if (
+          wf.status !== "active" ||
+          wf.untrusted === true ||
+          wf.provenanceClass === "outside_tainted" ||
+          (wf.imported === true && !wf.ratifiedAt)
+        ) {
+          continue;
+        }
+        compiledSkillDescriptors.push({
+          toolName: `workflow:${wf.slug}`,
+          name: wf.name,
+          description: wf.description || `Run deterministic workflow "${wf.name}"`,
+          sayings: [wf.name, wf.slug],
+        });
+      }
+    }
     if (!wanted && !hasMcp && !hasWorkflowTools) return all;
     this.router ??= new ToolRouter(deps.recall?.embedder ?? null);
     const toolDescriptions = Object.fromEntries(
@@ -1406,6 +1442,10 @@ export class Brain {
           : {
               ...builtInUsual,
               ...(deps.mcp ? createMcpTools(host, deps.mcp) : {}),
+              ...(deps.pluginRegistry && deps.pluginExecutors
+                ? createPluginTools(host, deps.pluginRegistry, deps.pluginExecutors)
+                : {}),
+              ...(await this.createSkillAndWorkflowTools(host, builtInUsual)),
             };
       const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
       const loopGuard = new ToolLoopGuard();
@@ -2090,6 +2130,188 @@ export class Brain {
           }
         : {}),
     };
+  }
+
+  private resolveWorkflowRecorder(): WorkflowRecorder | undefined {
+    const raw = this.deps.workflowRecorder;
+    return typeof raw === "function" ? raw() : raw;
+  }
+
+  private resolveWorkflowRunner(): WorkflowRunner | undefined {
+    const raw = this.deps.workflowRunner;
+    return typeof raw === "function" ? raw() : raw;
+  }
+
+  private async createSkillAndWorkflowTools(
+    host: ToolHost,
+    builtInTools: ChatSessionModelFunctions,
+  ): Promise<ChatSessionModelFunctions> {
+    const entries: [string, ChatSessionModelFunctions[string]][] = [];
+    const seen = new Set<string>();
+    const activeRunner = this.resolveWorkflowRunner();
+    const fallbackRunner =
+      activeRunner ??
+      new WorkflowRunner({
+        workspaceDir: this.deps.environment.workspace,
+        policyContext: () => host.policy(),
+        stepExecutor: async ({ step, renderedArgs }) => {
+          if (!step.tool) {
+            return {
+              ok: false,
+              error: `Skill step "${step.id}" cannot run without an attached WorkflowRunner.`,
+            };
+          }
+          const fn = builtInTools[step.tool] as
+            | { handler?: (arg: unknown) => Promise<unknown> }
+            | undefined;
+          if (!fn || typeof fn.handler !== "function") {
+            return { ok: false, error: `Tool "${step.tool}" is unavailable.` };
+          }
+          const out = await fn.handler(renderedArgs);
+          const text = typeof out === "string" ? out : JSON.stringify(out);
+          if (/^(?:That failed:|Not done\.|The user said no|Refused\b)/i.test(text)) {
+            return { ok: false, error: text };
+          }
+          return { ok: true, output: text };
+        },
+      });
+
+    const makeApproveStep =
+      (flowName: string) =>
+      async (ctx: {
+        stepIndex: number;
+        step: { id: string };
+        toolName: string;
+        renderedArgs: Record<string, string | number | boolean>;
+        renderedCommand?: string;
+        renderedAction?: string;
+        verdict: { decision: string; reason?: string; sensitive?: boolean };
+      }): Promise<boolean> => {
+        const detail =
+          ctx.renderedCommand ??
+          ctx.renderedAction ??
+          (Object.keys(ctx.renderedArgs).length > 0
+            ? JSON.stringify(ctx.renderedArgs)
+            : ctx.toolName);
+        return host.ask({
+          title: `Allow "${flowName}" step ${ctx.stepIndex + 1} (${ctx.toolName})`,
+          detail,
+          note: ctx.verdict.reason ?? null,
+          sensitive: Boolean(ctx.verdict.sensitive),
+          risk: ctx.verdict.sensitive ? "high-impact" : "modify",
+          rememberable: false,
+        });
+      };
+
+    if (this.deps.compiledSkills) {
+      const converter = new WorkflowRecorder();
+      for (const skill of this.deps.compiledSkills.list()) {
+        if (
+          skill.status !== "active" ||
+          skill.ratifiedAt === null ||
+          skill.provenanceClass === "outside_tainted" ||
+          skill.provenanceClass === "imported"
+        ) {
+          continue;
+        }
+        const toolKey = `skill:${skill.slug}`;
+        if (seen.has(toolKey)) continue;
+        seen.add(toolKey);
+        const properties: Record<string, Record<string, unknown>> = {};
+        const required: string[] = [];
+        for (const p of skill.params) {
+          properties[p.name] = {
+            type: p.type,
+            description: p.description,
+          };
+          if (p.required) required.push(p.name);
+        }
+        const schemaDef = {
+          type: "object",
+          properties,
+          ...(required.length > 0 ? { required } : {}),
+        };
+        const fn = defineChatSessionFunction({
+          description: skill.description || `Run compiled skill "${skill.name}"`,
+          params: { type: "object", properties: {} },
+          handler: async (input: Record<string, unknown>) => {
+            host.ran(toolKey);
+            host.activity(`Running skill ${skill.name}`);
+            try {
+              const spec = converter.fromCompiledSkill(skill);
+              const res = await fallbackRunner.execute(spec, input ?? {}, {
+                dryRun: Boolean(host.dryRun),
+                approveStep: makeApproveStep(skill.name),
+                policyContext: () => host.policy(),
+                onOutsideText: () => host.noteOutsideText(),
+              });
+              if (!res.ok) {
+                return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
+              }
+              return JSON.stringify(res);
+            } catch (err) {
+              return `That failed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          },
+        });
+        (fn as { params?: unknown }).params = schemaDef;
+        entries.push([toolKey, fn as ChatSessionModelFunctions[string]]);
+      }
+    }
+
+    const wfRec = this.resolveWorkflowRecorder();
+    if (wfRec && activeRunner) {
+      const workflows = await wfRec.list();
+      for (const wf of workflows) {
+        if (
+          wf.status !== "active" ||
+          wf.untrusted === true ||
+          wf.provenanceClass === "outside_tainted" ||
+          (wf.imported === true && !wf.ratifiedAt)
+        ) {
+          continue;
+        }
+        const candidateKey = `workflow:${wf.slug}`;
+        const toolKey = seen.has(candidateKey) ? `workflow:${wf.id}` : candidateKey;
+        if (seen.has(toolKey)) continue;
+        seen.add(toolKey);
+        const schemaObj =
+          wf.paramsSchema &&
+          typeof wf.paramsSchema === "object" &&
+          wf.paramsSchema["type"] === "object"
+            ? wf.paramsSchema
+            : { type: "object", properties: {}, required: [] };
+        const fn = defineChatSessionFunction({
+          description: wf.description || `Run workflow "${wf.name}"`,
+          params: { type: "object", properties: {} },
+          handler: async (input: Record<string, unknown>) => {
+            host.ran(toolKey);
+            host.activity(`Running workflow ${wf.name}`);
+            if (wf.imported === true || wf.provenanceClass === "imported") {
+              host.noteOutsideText();
+            }
+            try {
+              const res = await activeRunner.execute(wf.id, input ?? {}, {
+                dryRun: Boolean(host.dryRun),
+                approveStep: makeApproveStep(wf.name),
+                policyContext: () => host.policy(),
+                onOutsideText: () => host.noteOutsideText(),
+              });
+              if (!res.ok) {
+                return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
+              }
+              return JSON.stringify(res);
+            } catch (err) {
+              return `That failed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          },
+        });
+        (fn as { params?: unknown }).params = schemaObj;
+        entries.push([toolKey, fn as ChatSessionModelFunctions[string]]);
+      }
+    }
+
+    return Object.fromEntries(entries) as ChatSessionModelFunctions;
   }
 
   private toolHost(): ToolHost {

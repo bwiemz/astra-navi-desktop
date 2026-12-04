@@ -307,8 +307,9 @@ export const EXPERIMENTAL_OPTION_DESCRIPTIONS: Record<
     riskTier: "medium",
   },
   signedPlugins: {
-    title: "Signed Community Plugins",
-    summary: "Allows enabling opt-in sandboxed plugins whose SHA-256 signature matches their code.",
+    title: "Signed Linux Plugins (bwrap)",
+    summary:
+      "Allows enabling per-plugin approved, Ed25519 release-signed and SHA-256 verified plugins inside fail-closed Linux-only rootless bwrap sandboxes.",
     riskTier: "high",
   },
   nativeMultimodal: {

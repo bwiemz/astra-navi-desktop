@@ -1192,6 +1192,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       const runner = await createTestDryRunner(sb);
       const res = await runner.dryRunShellPipeline({
         targetDir,
+        isolatedOnly: false,
         steps: [{ title: "noop", command: "true" }],
         postConditions: [{ kind: "file_exists", path: "../outside.txt" }],
       });
@@ -1573,6 +1574,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       const runner = await createTestDryRunner(sb);
       const res = await runner.dryRunShellPipeline({
         targetDir,
+        isolatedOnly: false,
         steps: [
           { title: "Failing step", command: "exit 1", allowFailure: false },
           { title: "Should not run", command: "echo skipped > should-not-run.txt" },
@@ -1600,6 +1602,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
       const runner = await createTestDryRunner(sb, { maxFileBytes: 32 });
       const res = await runner.dryRunShellPipeline({
         targetDir,
+        isolatedOnly: false,
         steps: [{ title: "Write 100 bytes", command: "printf '%0100d' 0 > big.txt" }],
       });
       expect(res.ok).toBe(true);

@@ -10,6 +10,7 @@ export default tseslint.config(
       "node_modules/**",
       "src/renderer/public/**",
       "hands/win-hands-native/**",
+      "plugins/*/index.mjs",
     ],
   },
   js.configs.recommended,

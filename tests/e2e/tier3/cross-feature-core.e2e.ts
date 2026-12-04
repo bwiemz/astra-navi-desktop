@@ -1945,6 +1945,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     const dryRunner = await createTestDryRunner(sb);
     const sim = await dryRunner.dryRunShellPipeline({
       targetDir: sb.workspaceDir,
+      isolatedOnly: false,
       steps: [{ title: "Remove untouched.txt in clone", command: "rm -rf untouched.txt" }],
     });
     expect(sim.ok).toBe(true);

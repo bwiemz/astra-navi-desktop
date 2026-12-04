@@ -1157,6 +1157,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
       const runner = await createTestDryRunner(sb);
       const res = await runner.dryRunShellPipeline({
         targetDir,
+        isolatedOnly: false,
         steps: [
           { title: "Add file", command: "echo created > added.txt" },
           { title: "Modify file", command: "echo after-line > keep.txt" },
@@ -1514,6 +1515,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
       const runner = await createTestDryRunner(sb);
       const shellRes = await runner.dryRunShellPipeline({
         targetDir,
+        isolatedOnly: false,
         steps: [{ title: "Update state", command: "echo ready-42 > state.txt && rm obsolete.txt" }],
         postConditions: [
           { kind: "exit_zero" },

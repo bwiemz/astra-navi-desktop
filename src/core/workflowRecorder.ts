@@ -10,12 +10,15 @@ import {
   type ProvenanceClass,
 } from "./memory.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { compileSafeRegex } from "./safeRegex.ts";
 import {
   SkillParamSchema,
   type CompiledSkill,
   type SkillParam,
 } from "./skillCompiler.ts";
 import { hasUnseen } from "./unseen.ts";
+
+export { compileSafeRegex };
 
 export const WORKFLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
 
@@ -105,6 +108,8 @@ export const WorkflowSpecSchema = z.object({
   requiredCapabilities: z.array(z.string().min(1).max(80)).max(30),
   provenanceClass: z.enum(PROVENANCE_CLASSES).default("owner_direct"),
   imported: z.boolean().optional(),
+  untrusted: z.boolean().optional(),
+  ratifiedAt: z.string().nullable().optional(),
   signature: z.string().max(512).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -191,14 +196,19 @@ export const FORBIDDEN_PARAM_NAMES: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
-export function compileSafeRegex(pattern: string, label = "pattern"): RegExp {
-  try {
-    return new RegExp(pattern);
-  } catch (err) {
-    throw new Error(
-      `Invalid regular expression in ${label}: ${err instanceof Error ? err.message : String(err)}`,
-      { cause: err },
-    );
+function validateParamsSchemaPatterns(
+  paramsSchema: Record<string, unknown>,
+  label = "paramsSchema",
+): void {
+  const props = paramsSchema["properties"];
+  if (typeof props !== "object" || props === null || Array.isArray(props)) return;
+  for (const [k, rawProp] of Object.entries(props as Record<string, unknown>)) {
+    if (typeof rawProp === "object" && rawProp !== null) {
+      const pattern = (rawProp as Record<string, unknown>)["pattern"];
+      if (typeof pattern === "string") {
+        compileSafeRegex(pattern, `${label}.properties.${k}.pattern`);
+      }
+    }
   }
 }
 
@@ -405,6 +415,7 @@ export class WorkflowRecorder {
     const paramsSchema = options.paramsSchema
       ? structuredClone(options.paramsSchema)
       : { type: "object", properties: {}, required: [] as string[] };
+    validateParamsSchemaPatterns(paramsSchema, "workflow.paramsSchema");
     const capAllow =
       options.requiredCapabilities && options.requiredCapabilities.length > 0
         ? new Set(options.requiredCapabilities)
@@ -558,6 +569,8 @@ export class WorkflowRecorder {
       requiredCapabilities: [...requiredCapabilities],
     };
 
+    validateParamsSchemaPatterns(session.paramsSchema, "workflow.paramsSchema");
+    const isTainted = session.provenanceClass === "outside_tainted";
     const spec = WorkflowSpecSchema.parse({
       schemaVersion: 2,
       id: session.id,
@@ -565,7 +578,7 @@ export class WorkflowRecorder {
       name: session.name,
       description: session.description,
       mode: session.mode,
-      status: "active",
+      status: isTainted ? "proposed" : "active",
       version: 1,
       revisions: [initialRevision],
       preChecks: session.preChecks,
@@ -574,6 +587,8 @@ export class WorkflowRecorder {
       paramsSchema: session.paramsSchema,
       requiredCapabilities,
       provenanceClass: session.provenanceClass,
+      untrusted: isTainted,
+      ratifiedAt: isTainted ? null : nowIso,
       createdAt: session.startedAt,
       updatedAt: nowIso,
     });
@@ -603,17 +618,28 @@ export class WorkflowRecorder {
 
   fromCompiledSkill(skill: CompiledSkill): WorkflowSpec {
     const nowIso = this.now().toISOString();
-    const steps: WorkflowStep[] = skill.steps.map((s, idx) => ({
-      id: `step-${idx + 1}`,
-      tier: "os_api",
-      tool: s.tool,
-      args: structuredClone(s.argsTemplate),
-      ...(s.expectedOutputPattern ? { expectedOutputPattern: s.expectedOutputPattern } : {}),
-      capability: s.capability,
-    }));
+    const steps: WorkflowStep[] = skill.steps.map((s, idx) => {
+      if (s.expectedOutputPattern) {
+        compileSafeRegex(
+          s.expectedOutputPattern,
+          `compiledSkill "${skill.slug}" step ${idx + 1} expectedOutputPattern`,
+        );
+      }
+      return {
+        id: `step-${idx + 1}`,
+        tier: "os_api",
+        tool: s.tool,
+        args: structuredClone(s.argsTemplate),
+        ...(s.expectedOutputPattern ? { expectedOutputPattern: s.expectedOutputPattern } : {}),
+        capability: s.capability,
+      };
+    });
     const properties: Record<string, unknown> = {};
     const required: string[] = [];
     for (const p of skill.params) {
+      if (p.pattern) {
+        compileSafeRegex(p.pattern, `compiledSkill "${skill.slug}" parameter "${p.name}"`);
+      }
       properties[p.name] = { type: p.type, ...(p.pattern ? { pattern: p.pattern } : {}) };
       if (p.required) required.push(p.name);
     }
@@ -625,6 +651,8 @@ export class WorkflowRecorder {
       paramsSchema,
       requiredCapabilities: skill.requiredCapabilities,
     });
+    const prov = skill.provenanceClass ?? "owner_direct";
+    const isUntrustedProv = prov === "outside_tainted" || prov === "imported";
     return WorkflowSpecSchema.parse({
       schemaVersion: 2,
       id: skill.id,
@@ -632,7 +660,7 @@ export class WorkflowRecorder {
       name: skill.name,
       description: skill.description,
       mode: "agent_run",
-      status: skill.status,
+      status: isUntrustedProv ? "proposed" : skill.status,
       version: skill.version ?? 1,
       revisions: [
         {
@@ -651,7 +679,9 @@ export class WorkflowRecorder {
       params: structuredClone(skill.params),
       paramsSchema,
       requiredCapabilities: [...skill.requiredCapabilities],
-      provenanceClass: skill.provenanceClass ?? "owner_direct",
+      provenanceClass: prov,
+      untrusted: isUntrustedProv,
+      ratifiedAt: isUntrustedProv ? null : nowIso,
       createdAt: skill.createdAt || nowIso,
       updatedAt: skill.updatedAt || nowIso,
     });

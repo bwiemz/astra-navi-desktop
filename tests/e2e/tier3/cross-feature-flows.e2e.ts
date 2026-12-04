@@ -710,7 +710,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     });
 
     // First run on matching state -> 0 AI calls
-    const run1 = await runner.execute(wfV1.id, {}, { callerApproved: true });
+    const run1 = await runner.execute(wfV1.id, {}, { approveStep: () => true });
     expect(run1.ok).toBe(true);
     expect(run1.version).toBe(1);
     assertZeroAiCalls(run1);
@@ -719,7 +719,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     // Delete sentinel -> triggers AI repair -> v2 saved
     const { unlink } = await import("node:fs/promises");
     await unlink(sentinelPath);
-    const runRepaired = await runner.execute(wfV1.id, {}, { callerApproved: true });
+    const runRepaired = await runner.execute(wfV1.id, {}, { approveStep: () => true });
     expect(runRepaired.ok).toBe(true);
     expect(runRepaired.repaired).toBe(true);
     expect(runRepaired.llmCalls).toBe(1);
@@ -740,7 +740,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
           const execRes = await runner.execute(
             String(params["workflowId"]),
             {},
-            { callerApproved: true },
+            { approveStep: () => true },
           );
           return {
             ok: execRes.ok,
@@ -992,7 +992,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
         return { ok: true, output: `dispatched:${execTarget}` };
       },
     });
-    const execRes = await runner.execute(wf.id, {}, { callerApproved: true });
+    const execRes = await runner.execute(wf.id, {}, { approveStep: () => true });
     expect(execRes.ok).toBe(true);
     expect(preCheckCalls).toBeGreaterThanOrEqual(1);
     expect(dispatchedToWs).toEqual([`${ws.id}:${targetId}`]);
@@ -1828,8 +1828,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       },
     });
 
-    // Without callerApproved, permission gate blocks before stepExecutor runs
-    const blockedRes = await runner.execute(wf.id, {}, { callerApproved: false });
+    // Without approveStep, permission gate blocks before stepExecutor runs
+    const blockedRes = await runner.execute(wf.id, {}, {});
     expect(blockedRes.ok).toBe(false);
     expect(blockedRes.reason).toMatch(/permission gate|blocked/i);
     expect(executorCalls).toBe(0);
@@ -1843,7 +1843,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     expect(verdict.actionPreview?.irreversible).toBe(true);
 
     // Dry-run passes dryRun: true to stepExecutor without touching disk
-    const dryRes = await runner.execute(wf.id, {}, { callerApproved: true, dryRun: true });
+    const dryRes = await runner.execute(wf.id, {}, { approveStep: () => true, dryRun: true });
     expect(dryRes.ok).toBe(true);
     expect(seenDryFlags).toEqual([true]);
     await expect(stat(outsideTarget)).rejects.toThrow();
@@ -1887,6 +1887,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
       (await client.call<WorkspaceInfoLike>("workspace.handback", { id: ws.id })).control,
     ).toBe("agent_control");
 
+    await writeFile(join(sb.workspaceDir, "a.txt"), "hello from workspace fixture", "utf8");
     await client.call("workflow.recordStart", { name: "IPC Workflow" });
     await client.call("workflow.recordStep", {
       tier: "os_api",

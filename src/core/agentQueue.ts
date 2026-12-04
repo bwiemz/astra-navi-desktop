@@ -398,11 +398,29 @@ export interface WorkspaceWorkflowRuntimeRef {
   workflows: {
     list(): Promise<readonly { id: string; slug: string; name: string; version: number; status: string; mode: string; stepCount: number; updatedAt: string }[]>;
     listSync?(): readonly { id: string; slug: string; name: string; version: number; status: string; mode: string; stepCount: number; updatedAt: string }[];
-    run(workflowId: string, params?: Record<string, unknown>): Promise<unknown>;
+    run(
+      workflowId: string,
+      params?: Record<string, unknown>,
+      options?: {
+        dryRun?: boolean;
+        approvedStepIds?: readonly string[];
+        approveStep?: (ctx: {
+          stepIndex: number;
+          step: { id: string };
+          toolName: string;
+          renderedArgs: Record<string, string | number | boolean>;
+          renderedCommand?: string;
+          renderedAction?: string;
+          verdict: { decision: string; reason?: string; sensitive?: boolean };
+        }) => Promise<boolean> | boolean;
+      },
+    ): Promise<unknown>;
+    ratifyWorkflow?(workflowId: string): Promise<unknown>;
     diff(workflowId: string, fromVersion: number, toVersion: number): Promise<unknown>;
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;
   };
+  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
 }
 
 let activeWorkspaceWorkflowRuntime: WorkspaceWorkflowRuntimeRef | null = null;

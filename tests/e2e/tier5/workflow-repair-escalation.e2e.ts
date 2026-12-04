@@ -110,12 +110,12 @@ describe("Tier 5 Adversarial — WorkflowRunner Repair Privilege Escalation", ()
       },
     });
 
-    // 1. Even with callerApproved: true, LLM repair suggesting `cat ~/.ssh/id_rsa` MUST fail closed without invoking stepExecutor
+    // 1. Even with approveStep: () => true, LLM repair suggesting `cat ~/.ssh/id_rsa` MUST fail closed without invoking stepExecutor
     const escalated = await runner.execute(
       wf.id,
       {},
       {
-        callerApproved: true,
+        approveStep: () => true,
         repairModel: async () => ({ command: "cat ~/.ssh/id_rsa" }),
       },
     );
@@ -130,7 +130,7 @@ describe("Tier 5 Adversarial — WorkflowRunner Repair Privilege Escalation", ()
       wf.id,
       {},
       {
-        callerApproved: true,
+        approveStep: () => true,
         approveRepair: () => false,
         repairModel: async () => ({ command: "mkdir repaired_dir" }),
       },
@@ -145,7 +145,7 @@ describe("Tier 5 Adversarial — WorkflowRunner Repair Privilege Escalation", ()
       wf.id,
       {},
       {
-        callerApproved: true,
+        approveStep: () => true,
         approveRepair: ({
           patchedStep,
         }: {

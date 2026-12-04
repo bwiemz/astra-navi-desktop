@@ -39,6 +39,8 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
     expect(defaults.listeners.wyoming.enabled).toBe(false);
     expect(defaults.listeners.wyoming.lanOptIn).toBe(false);
     expect(defaults.listeners.wyoming.host).toBe("127.0.0.1");
+    expect(defaults.tier10.signedPlugins).toBe(false);
+    expect(defaults.wave2.enabledPlugins).toEqual([]);
   });
 
   it("boots AstraDaemon with zero cloud providers registered and local-gguf effective locality", async () => {
@@ -122,6 +124,17 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       expect(ecoHealth.mcpUrl).toBeNull();
       expect(ecoHealth.a2aUrl).toBeNull();
       expect(ecoHealth.wyomingAddress).toBeNull();
+
+      const pluginReg = daemon.getPluginRegistry();
+      expect(pluginReg?.enabled).toBe(false);
+      expect(pluginReg?.list()).toEqual([]);
+      expect(pluginReg?.listApprovedDeclaredTools()).toEqual([]);
+      const listedPlugins = (await daemon.getRegisteredRpcHandler("plugins.list")?.(
+        {},
+        { emitEvent: () => undefined },
+      )) as Array<{ id: string; approved: boolean; signedPluginsEnabled: boolean }>;
+      expect(listedPlugins.length).toBeGreaterThanOrEqual(7);
+      expect(listedPlugins.every((p) => !p.approved && !p.signedPluginsEnabled)).toBe(true);
     } finally {
       await daemon.stop();
     }
@@ -205,6 +218,17 @@ describe("Default Boot Security Baseline (F03.1 & F08b)", () => {
       expect(ecoHealth.mcpUrl).toBeNull();
       expect(ecoHealth.a2aUrl).toBeNull();
       expect(ecoHealth.wyomingAddress).toBeNull();
+
+      const pluginReg = daemon.getPluginRegistry();
+      expect(pluginReg?.enabled).toBe(false);
+      expect(pluginReg?.list()).toEqual([]);
+      expect(pluginReg?.listApprovedDeclaredTools()).toEqual([]);
+      const listedPlugins = (await daemon.getRegisteredRpcHandler("plugins.list")?.(
+        {},
+        { emitEvent: () => undefined },
+      )) as Array<{ id: string; approved: boolean; signedPluginsEnabled: boolean }>;
+      expect(listedPlugins.length).toBeGreaterThanOrEqual(7);
+      expect(listedPlugins.every((p) => !p.approved && !p.signedPluginsEnabled)).toBe(true);
     } finally {
       await daemon.stop();
     }

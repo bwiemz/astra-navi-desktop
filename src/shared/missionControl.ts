@@ -149,6 +149,43 @@ export interface MissionControlSnapshot {
   compiledSkills: CompiledSkillInspectorItem[];
   policyGraph: PolicyConflictGraph;
   recentTurns: ReplayTurnView[];
+  agentQueue?: Array<{
+    id: string;
+    title: string;
+    task: string;
+    priority: number;
+    state: string;
+    status: string;
+    workspaceId?: string;
+    workflowId?: string;
+    createdAt: string;
+    startedAt: string | null;
+    finishedAt: string | null;
+    error?: string;
+  }>;
+  workspaces?: Array<{
+    id: string;
+    name: string;
+    backend: string;
+    status: string;
+    state: string;
+    control: string;
+    display?: string;
+    waylandDisplay?: string;
+    width: number;
+    height: number;
+    updatedAt: string;
+  }>;
+  workflows?: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    version: number;
+    status: string;
+    mode: string;
+    stepCount: number;
+    updatedAt: string;
+  }>;
 }
 
 export type MissionControlAction = "approve" | "pause" | "resume" | "cancel" | "rollback";
@@ -156,6 +193,7 @@ export type MissionControlAction = "approve" | "pause" | "resume" | "cancel" | "
 export interface MissionControlActionResult {
   ok: boolean;
   message: string;
+  result?: unknown;
 }
 
 export interface ReplayInspectResult {

@@ -10,6 +10,11 @@ import { inspectMemoryItem } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import { PeerStateSyncEngine, syncWithLanPeer } from "../core/peerSync.ts";
 import { PluginManifestSchema, type PluginManifest } from "../core/pluginSdk.ts";
+import {
+  checkPluginPlatformSupport,
+  DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+  loadAndVerifyPluginDirectory,
+} from "../core/pluginSigning.ts";
 import { isBroadPath, isPrivatePath } from "../core/riskRules.ts";
 import type { HerStore } from "../core/store.ts";
 import { loadOrCreateUserSyncIdentity } from "../core/sync/memorySyncBridge.ts";
@@ -49,6 +54,10 @@ export interface Wave2IpcDeps {
   store?: HerStore;
   episodicGraph?: EpisodicGraph;
   exclusionPolicy?: ExclusionPolicy;
+  platform?: NodeJS.Platform;
+  probeBwrap?: () => Promise<boolean>;
+  trustedPublicKeysPem?: readonly string[];
+  onPluginsChanged?: () => Promise<void> | void;
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
 
@@ -144,26 +153,32 @@ function validateLanPeerInput(
   };
 }
 
-function loadBundledPluginManifests(pluginsDir: string): PluginManifest[] {
+interface DiscoveredPluginEntry {
+  dirPath: string;
+  manifest: PluginManifest;
+}
+
+function loadBundledPluginManifests(pluginsDir: string): DiscoveredPluginEntry[] {
   if (!existsSync(pluginsDir)) return [];
-  const manifests: PluginManifest[] = [];
+  const entries: DiscoveredPluginEntry[] = [];
   for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const manifestPath = join(pluginsDir, entry.name, "manifest.json");
+    const dirPath = join(pluginsDir, entry.name);
+    const manifestPath = join(dirPath, "manifest.json");
     if (!existsSync(manifestPath)) continue;
     try {
       const parsed = PluginManifestSchema.safeParse(
         JSON.parse(readFileSync(manifestPath, "utf8")) as unknown,
       );
-      if (parsed.success) manifests.push(parsed.data);
+      if (parsed.success) entries.push({ dirPath, manifest: parsed.data });
     } catch {
       // Skip unreadable/malformed plugin manifest cleanly
     }
   }
-  return manifests.sort((a, b) => {
-    const aw = WAVE2_PLUGIN_IDS.has(a.id) ? 0 : 1;
-    const bw = WAVE2_PLUGIN_IDS.has(b.id) ? 0 : 1;
-    return aw !== bw ? aw - bw : a.id.localeCompare(b.id);
+  return entries.sort((a, b) => {
+    const aw = WAVE2_PLUGIN_IDS.has(a.manifest.id) ? 0 : 1;
+    const bw = WAVE2_PLUGIN_IDS.has(b.manifest.id) ? 0 : 1;
+    return aw !== bw ? aw - bw : a.manifest.id.localeCompare(b.manifest.id);
   });
 }
 
@@ -186,7 +201,17 @@ function createSyncEngine(deps: Wave2IpcDeps): PeerStateSyncEngine {
 
 /** Builds a serializable snapshot of Wave 2 Vault RAG roots, LAN Sync peers, and opt-in plugins. */
 export async function buildWave2Snapshot(
-  deps: Pick<Wave2IpcDeps, "config" | "workspaceDir" | "dataDir" | "pluginsDir" | "localNodeId">,
+  deps: Pick<
+    Wave2IpcDeps,
+    | "config"
+    | "workspaceDir"
+    | "dataDir"
+    | "pluginsDir"
+    | "localNodeId"
+    | "platform"
+    | "probeBwrap"
+    | "trustedPublicKeysPem"
+  >,
   syncEngine?: PeerStateSyncEngine,
   now = new Date(),
 ): Promise<Wave2Snapshot> {
@@ -243,23 +268,58 @@ export async function buildWave2Snapshot(
   });
 
   const enabledSet = new Set(wave2.enabledPlugins);
-  const plugins: Wave2PluginView[] = loadBundledPluginManifests(pluginsDir).map((manifest) => ({
-    id: manifest.id,
-    name: manifest.name,
-    version: manifest.version,
-    description: manifest.description,
-    defaultEnabled: manifest.defaultEnabled ?? false,
-    enabled: enabledSet.has(manifest.id),
-    isWave2: WAVE2_PLUGIN_IDS.has(manifest.id),
-    permissions: [...manifest.permissions],
-    tools: (manifest.tools ?? []).map((t) => ({
-      name: t.name,
-      description: t.description,
-      requiredScope: t.requiredScope,
-      readOnly: t.readOnly,
-      ...(t.endpointHost ? { endpointHost: t.endpointHost } : {}),
-    })),
-  }));
+  const signedPluginsEnabled = cfg.tier10.signedPlugins === true;
+  const platform = deps.platform ?? process.platform;
+  const platformSupported = platform === "linux";
+  const platformCheck = await checkPluginPlatformSupport({
+    platform,
+    probeBwrap: deps.probeBwrap,
+  });
+  const bwrapAvailable = platformCheck.ok;
+  const trustedKeys = deps.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM;
+  const evalCtx = { workspace: deps.workspaceDir, home: homedir() };
+
+  const discovered = loadBundledPluginManifests(pluginsDir);
+  const plugins: Wave2PluginView[] = [];
+  for (const { dirPath, manifest } of discovered) {
+    const verified = await loadAndVerifyPluginDirectory(dirPath, {
+      trustedPublicKeysPem: trustedKeys,
+      evalContext: evalCtx,
+    });
+    const verifiedSignature = verified.ok;
+    const isApproved = signedPluginsEnabled && enabledSet.has(manifest.id);
+    const verificationError = !verified.ok
+      ? verified.reason
+      : !platformCheck.ok
+        ? platformCheck.reason
+        : enabledSet.has(manifest.id) && !signedPluginsEnabled
+          ? "Global signedPlugins flag (tier10.signedPlugins) is disabled."
+          : undefined;
+    const isEnabled = isApproved && verifiedSignature && platformCheck.ok;
+    plugins.push({
+      id: manifest.id,
+      name: manifest.name,
+      version: manifest.version,
+      description: manifest.description,
+      defaultEnabled: manifest.defaultEnabled ?? false,
+      enabled: isEnabled,
+      approved: isApproved,
+      signedPluginsEnabled,
+      verifiedSignature,
+      platformSupported,
+      bwrapAvailable,
+      ...(verificationError ? { verificationError } : {}),
+      isWave2: WAVE2_PLUGIN_IDS.has(manifest.id),
+      permissions: [...manifest.permissions],
+      tools: (manifest.tools ?? []).map((t) => ({
+        name: t.name,
+        description: t.description,
+        requiredScope: t.requiredScope,
+        readOnly: t.readOnly,
+        ...(t.endpointHost ? { endpointHost: t.endpointHost } : {}),
+      })),
+    });
+  }
 
   return {
     generatedAt: now.toISOString(),
@@ -488,19 +548,42 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
         }
         const cleanId = String(pluginId ?? "").trim();
         const available = loadBundledPluginManifests(pluginsDir);
-        const manifest = available.find((m) => m.id === cleanId);
-        if (!manifest) {
+        const found = available.find((item) => item.manifest.id === cleanId);
+        if (!found) {
           return { ok: false, message: `Unknown plugin "${cleanId}".` };
+        }
+        if (enabled) {
+          const platformCheck = await checkPluginPlatformSupport({
+            platform: deps.platform,
+            probeBwrap: deps.probeBwrap,
+          });
+          if (!platformCheck.ok) {
+            return { ok: false, message: platformCheck.reason };
+          }
+          const verified = await loadAndVerifyPluginDirectory(found.dirPath, {
+            trustedPublicKeysPem: deps.trustedPublicKeysPem ?? DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
+            evalContext: { workspace: deps.workspaceDir, home: homedir() },
+          });
+          if (!verified.ok) {
+            return {
+              ok: false,
+              message: `Refused plugin "${cleanId}": ${verified.reason}`,
+            };
+          }
         }
         const nextSet = new Set(deps.config.value.wave2.enabledPlugins);
         if (enabled) nextSet.add(cleanId);
         else nextSet.delete(cleanId);
         await deps.config.update({
+          ...(enabled
+            ? { tier10: { ...deps.config.value.tier10, signedPlugins: true } }
+            : {}),
           wave2: { ...deps.config.value.wave2, enabledPlugins: [...nextSet].sort() },
         });
+        await deps.onPluginsChanged?.();
         return {
           ok: true,
-          message: `Plugin "${manifest.name}" (${cleanId}) ${enabled ? "enabled (opt-in)" : "disabled"} — scopes: ${manifest.permissions.join(", ")}.`,
+          message: `Plugin "${found.manifest.name}" (${cleanId}) ${enabled ? "approved (opt-in)" : "revoked"} — scopes: ${found.manifest.permissions.join(", ")}.`,
         };
       },
     );

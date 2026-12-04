@@ -28,6 +28,7 @@ import {
   type ParsedShellSegment,
 } from "./shellSnapshotTargets.ts";
 import { compareText } from "./textDiff.ts";
+import { compileSafeRegex } from "./safeRegex.ts";
 
 /**
  * Copy-on-Write Causal Dry-Run Engine (Tier 10 §5.1).
@@ -2203,13 +2204,23 @@ async function evaluatePostConditions(
         break;
       }
       case "output_matches": {
-        const matched = new RegExp(condition.pattern).test(combinedOutput);
+        let matched = false;
+        let regexError: string | undefined;
+        try {
+          matched = compileSafeRegex(condition.pattern, "postCondition.output_matches").test(
+            combinedOutput,
+          );
+        } catch (err) {
+          regexError = err instanceof Error ? err.message : String(err);
+        }
         results.push({
           condition,
-          passed: matched,
-          detail: matched
-            ? `Output matched /${condition.pattern}/.`
-            : `Output did not match /${condition.pattern}/.`,
+          passed: regexError === undefined && matched,
+          detail:
+            regexError ??
+            (matched
+              ? `Output matched /${condition.pattern}/.`
+              : `Output did not match /${condition.pattern}/.`),
         });
         break;
       }
@@ -2251,13 +2262,23 @@ async function evaluatePostConditions(
             });
           } else {
             const text = await readFile(candidate, "utf8").catch(() => "");
-            const matched = new RegExp(condition.pattern).test(text);
+            let matched = false;
+            let regexError: string | undefined;
+            try {
+              matched = compileSafeRegex(condition.pattern, "postCondition.file_contains").test(
+                text,
+              );
+            } catch (err) {
+              regexError = err instanceof Error ? err.message : String(err);
+            }
             results.push({
               condition,
-              passed: matched,
-              detail: matched
-                ? `"${condition.path}" matched /${condition.pattern}/.`
-                : `"${condition.path}" did not match /${condition.pattern}/.`,
+              passed: regexError === undefined && matched,
+              detail:
+                regexError ??
+                (matched
+                  ? `"${condition.path}" matched /${condition.pattern}/.`
+                  : `"${condition.path}" did not match /${condition.pattern}/.`),
             });
           }
         }
@@ -2380,7 +2401,8 @@ export class CausalDryRunner {
     const usingCustomRunShell = Boolean(this.deps.runShell);
     const bwrapOk = usingCustomRunShell ? false : await this.canUseBwrap();
 
-    if (request.isolatedOnly === true) {
+    const isolatedOnly = request.isolatedOnly ?? true;
+    if (isolatedOnly) {
       let unsafeReason: string | undefined;
       for (const step of request.steps) {
         const safety = await assessDryRunCommandSafety(
@@ -2402,10 +2424,10 @@ export class CausalDryRunner {
           index,
           title: step.title,
           command: step.command,
-          exitCode: 0,
+          exitCode: null,
           output: `Dry-run simulated without live execution (${reason}).`,
           timedOut: false,
-          ok: true,
+          ok: false,
         }));
         const postConditions = (request.postConditions ?? []).map((condition) => ({
           condition,
@@ -2418,11 +2440,12 @@ export class CausalDryRunner {
           targetDir: resolvedTarget,
           startedAt,
           finishedAt: this.nowIso(),
-          ok: postConditions.length === 0,
+          ok: false,
+          abortedReason: reason,
           steps: outcomes,
           postConditions,
           diffs: [],
-          summary: `Dry-run (shell, non-executing): Simulated ${request.steps.length} step(s) in ${resolvedTarget} with zero host/network/external side effects (${reason}).`,
+          summary: `Dry-run (shell, non-executing): Failed closed — refused ${request.steps.length} step(s) in ${resolvedTarget} with zero host/network/external side effects (${reason}).`,
         };
       }
     }

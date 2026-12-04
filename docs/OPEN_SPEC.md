@@ -5,7 +5,7 @@ This specification defines the open protocols, security invariants, schemas, and
 > **Implementation Status (`docs/CLAIMS.md`):**
 > - **Live (M1):** §1.1 Inbound `McpHub` (`src/core/mcpClient.ts`) and §4 Open Memory Format `astra.memory.v1` (`src/core/memoryExport.ts`).
 > - **Live (M3 — Off by default):** §1.2 Outbound `McpServer` (`src/core/mcpServer.ts`, loopback `127.0.0.1:47823`), §2 `A2aTransport` / `A2aPolicyEngine` (`src/core/a2aTransport.ts`, `src/core/a2aPolicyEngine.ts`, default `127.0.0.1:47824`, explicit `lanOptIn`, HTTPS + mandatory mTLS + bearer auth), §5 Strictly Read-Only `LocalApiServer` (`src/core/localApiServer.ts`, loopback `127.0.0.1:47822`, mutating routes disabled), and §6 `WyomingBridgeServer` (`plugins/home-assistant-mqtt/wyoming.ts`, default `127.0.0.1:10700`, explicit `lanOptIn`, pre-auth handshake).
-> - **Planned (M4 — disabled/unwired):** §3 `PluginSandbox` & bundled plugins (hardened in M4 as **Linux-only `bwrap`**, failing closed on macOS/Windows and without `bwrap`, removing `worker_threads` fallback).
+> - **Live (M4 — Off by default, Linux-only `bwrap`):** §3 `PluginSandbox` & 7 bundled plugins (`defaultEnabled: false`, per-plugin approval, decoupled from `../../src`, Ed25519 release-signed, env/signal isolated inside rootless `bwrap`, failing closed on macOS/Windows and without `bwrap`).
 
 ## 1. Two-Way Model Context Protocol (MCP `2026-07-28`)
 
@@ -42,12 +42,12 @@ This specification defines the open protocols, security invariants, schemas, and
   - **Bind Policy & Pre-Transmit SSRF Protection**: Loopback by default; private LAN binding & inbound private-LAN client IPs require explicit `lanOptIn: true` (unspecified/link-local/metadata/multicast always rejected; public IPs rejected unless `allowPublicRelay: true`). `validateA2aPeerUrl` and `resolveAndValidatePeerIp` block `http:`, `0.0.0.0`, `169.254.169.254`, special-use/transition IPv6, DNS rebinding, and 3xx redirects, verifying pinned `certDerSha256` on `secureConnect` before writing HTTP bytes.
   - **Caps & Timeouts**: `128 KiB` inbound payload / outbound response caps (`413`/`502`), `120/min` post-auth (`max(2*rate, 60)/min` pre-auth) rate limits (`429`), `10s` header / `15s` request timeouts (`408`), and `64` `maxConnections`.
 
-## 3. Signed, Sandboxed Plugins (`PluginSdk`, `PluginSandbox`, `MicroSandbox`) — Planned (M4, Linux-Only `bwrap`)
+## 3. Signed, Sandboxed Plugins (`PluginSdk`, `PluginSandbox`, `MicroSandbox`) — Live (M4, Off by Default, Linux-Only `bwrap`)
 
-- **Manifest & Signatures**: Third-party plugins require valid `PluginManifestSchema` (`defaultEnabled: false`, safe relative `entry`, declared `PLUGIN_PERMISSION_SCOPES`, private-LAN `endpointHost`), SHA-256 entry verification, and mandatory Ed25519 signature (`verifyThirdPartyPlugin`).
+- **Manifest & Signatures**: Bundled and third-party plugins require valid `PluginManifestSchema` (`defaultEnabled: false`, safe relative `entry`, declared `PLUGIN_PERMISSION_SCOPES`, private-LAN `endpointHost`), SHA-256 entry verification, mandatory Ed25519 signature (`verifyThirdPartyPlugin`, `loadAndVerifyPluginDirectory`), and explicit per-plugin approval (`wave2.enabledPlugins` + `tier10.signedPlugins`). Bundled plugins build cleanly without `../../src` runtime imports.
 - **Process/Namespace Isolation (`PluginSandbox`)**:
-  - **Linux-only rootless bubblewrap (`bwrap`):** `--unshare-all`, `--unshare-net` (unless `read_web` or `connect_mcp` is declared), `--ro-bind` / `--bind` strictly limited to `workspaceDir` when `read_workspace` / `write_workspace` is declared (never binding `homeDir` or `~/.ssh`), Node `--permission` FS flags, env/signal isolation, Node 24 `prlimit` (`--cpu`, `--data`, `--as` sized for V8 `CodeRange` + `NODE_OPTIONS=--max-old-space-size`), and `SIGKILL` wall-clock timeout.
-  - **Fail-closed on missing `bwrap` or non-Linux OS:** M4 declares plugins Linux-only and fails closed when `bwrap` is unavailable or on macOS/Windows (removing any in-process `worker_threads` fallback claiming isolation).
+  - **Linux-only rootless bubblewrap (`bwrap`):** `--unshare-all`, `--unshare-net` (unless `read_web` or `connect_mcp` is declared), `--ro-bind` / `--bind` strictly limited to `workspaceDir` when `read_workspace` / `write_workspace` is declared (never binding `homeDir` or `~/.ssh`), Node `--permission` FS flags, `--clearenv` host env/secret scrubbing & process-group/signal isolation, Node 24 `prlimit` (`--cpu`, `--data`, `--as` sized for V8 `CodeRange` + `NODE_OPTIONS=--max-old-space-size`), and `SIGKILL` wall-clock timeout.
+  - **Fail-closed on missing `bwrap` or non-Linux OS:** Plugins are Linux-only and fail closed when `bwrap` is unavailable or on macOS/Windows (all in-process fallbacks are removed).
   - Output strings are scrubbed via `withoutSecrets()` and disclosures are logged to `CostAuditLog`.
 
 ## 4. Open Memory Format (`astra.memory.v1`)

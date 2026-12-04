@@ -8,7 +8,10 @@ import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
 import type { ActionLog } from "./actionLog.ts";
-import type { AgentQueueManager } from "./agentQueue.ts";
+import {
+  getDefaultWorkspaceWorkflowRuntime,
+  type AgentQueueManager,
+} from "./agentQueue.ts";
 import { canonicalizeGrantPathSync, type CapabilityGrantStore } from "./capabilityGrants.ts";
 import type { Config } from "./config.ts";
 import type { CostAuditLog } from "./costAudit.ts";
@@ -81,8 +84,8 @@ export interface LocalApiServerOptions {
   policyContext?: PolicyContext | (() => PolicyContext);
   actionLog?: ActionLog;
   costAudit?: CostAuditLog;
-  agentQueue?: AgentQueueManager;
-  workflowRecorder?: WorkflowRecorder;
+  agentQueue?: AgentQueueManager | (() => AgentQueueManager | null | undefined);
+  workflowRecorder?: WorkflowRecorder | (() => WorkflowRecorder | null | undefined);
   workflowRunner?: WorkflowRunner;
   mcpHub?: McpHub;
   mcpServer?: McpServer | (() => McpServer | null | undefined);
@@ -907,8 +910,12 @@ export class LocalApiServer {
     if (method === "GET" && pathname === "/v1/tasks") {
       const ctx = requireActiveReadAccess("read:tasks");
       if (!ctx) return;
-      const tasks = (this.options.agentQueue ? this.options.agentQueue.listSync() : []).filter(
-        (job) => this.isRecordPayloadAllowed(job, ctx),
+      const queueMgr =
+        typeof this.options.agentQueue === "function"
+          ? this.options.agentQueue()
+          : this.options.agentQueue;
+      const tasks = (queueMgr ? queueMgr.listSync() : []).filter((job) =>
+        this.isRecordPayloadAllowed(job, ctx),
       );
       this.sendJson(res, 200, { tasks });
       return;
@@ -917,9 +924,11 @@ export class LocalApiServer {
     if (method === "GET" && pathname === "/v1/workflows") {
       const ctx = requireActiveReadAccess("read:workflows");
       if (!ctx) return;
-      const workflows = this.options.workflowRecorder
-        ? await this.options.workflowRecorder.list()
-        : [];
+      const wfRecorder =
+        typeof this.options.workflowRecorder === "function"
+          ? this.options.workflowRecorder()
+          : this.options.workflowRecorder;
+      const workflows = wfRecorder ? await wfRecorder.list() : [];
       this.sendJson(res, 200, {
         workflows: workflows
           .filter(
@@ -1465,6 +1474,9 @@ export function registerEcosystemSubsystem(
               mcpServer: () => mcpServer,
               a2aPolicy: deps.a2aPolicy,
               a2aTransport: () => a2aTransport,
+              agentQueue: () =>
+                ctx.daemon.getAgentQueue() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue,
+              workflowRecorder: () => ctx.daemon.getWorkflowRecorder() ?? undefined,
               eventBus,
               policyContext: livePolicyContext(ctx),
             });
@@ -1575,6 +1587,12 @@ export function registerEcosystemSubsystem(
           mcpServer: () => mcpServer,
           a2aPolicy: deps.a2aPolicy,
           a2aTransport: () => a2aTransport,
+          agentQueue:
+            deps.localApiOptions?.agentQueue ??
+            (() => ctx.daemon.getAgentQueue() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue),
+          workflowRecorder:
+            deps.localApiOptions?.workflowRecorder ??
+            (() => ctx.daemon.getWorkflowRecorder() ?? undefined),
           eventBus,
           policyContext: livePolicyContext(ctx),
         });

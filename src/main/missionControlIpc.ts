@@ -116,6 +116,7 @@ export interface MissionControlRuntimeBridge {
   agentQueue?: AgentQueueManager | null;
   workspaces?: IsolatedWorkspaceManager | null;
   workflows?: WorkspaceWorkflowRuntimeRef["workflows"] | null;
+  runTask?: ((task: string, signal: AbortSignal, jobId: string) => Promise<string>) | null;
 }
 
 let attachedRuntime: MissionControlRuntimeBridge | null = null;
@@ -204,6 +205,7 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   workspaceDir: string;
   recall(): Recall | null;
   brain(): Brain | null;
+  runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
@@ -543,6 +545,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       attachedRuntime?.workflows ??
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
       null;
+    const resolveTaskRunner = ():
+      | ((task: string, signal: AbortSignal, jobId: string) => Promise<string>)
+      | null =>
+      deps.runTask ??
+      attachedRuntime?.runTask ??
+      getDefaultWorkspaceWorkflowRuntime()?.runTask ??
+      null;
 
     ipcMain.handle("mc:snapshot", (event): MissionControlM4Snapshot => {
       if (!fromMissionControlWindow(event)) {
@@ -605,9 +614,18 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               await q.cancel(id);
               return { ok: true, message: `Cancelled queue job ${id}.` };
             }
-            if (sub === "enqueue") {
-              const job = await q.enqueue({ title: id });
-              return { ok: true, message: `Enqueued job ${job.id}.` };
+            if (sub === "enqueue" || sub.startsWith("enqueue:")) {
+              const prioRaw = sub.startsWith("enqueue:")
+                ? Number(sub.slice("enqueue:".length))
+                : undefined;
+              const priority =
+                prioRaw !== undefined && Number.isFinite(prioRaw) ? prioRaw : undefined;
+              const job = await q.enqueue({
+                ...(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) ? { id } : {}),
+                title: id,
+                ...(priority !== undefined ? { priority } : {}),
+              });
+              return { ok: true, message: `Enqueued job ${job.id}.`, result: job };
             }
             return { ok: false, message: `Unknown queue action "${sub}".` };
           } catch (error) {
@@ -661,11 +679,28 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 message: res?.ok
                   ? `Workflow ${id} completed (llmCalls=${String(res.llmCalls ?? 0)}).`
                   : (res?.reason ?? `Workflow ${id} failed.`),
+                result: res,
               };
             }
+            if (sub === "ratify") {
+              if (!wf.ratifyWorkflow) {
+                return { ok: false, message: "Workflow ratification unavailable." };
+              }
+              const spec = await wf.ratifyWorkflow(id);
+              try {
+                cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+              } catch {
+                // ignore refresh failure
+              }
+              return { ok: true, message: `Ratified workflow ${id}.`, result: spec };
+            }
             if (sub === "export") {
-              await wf.exportWorkflow(id);
-              return { ok: true, message: `Exported signed bundle for ${id}.` };
+              const bundleJson = await wf.exportWorkflow(id);
+              return {
+                ok: true,
+                message: `Exported signed bundle for ${id}.`,
+                result: bundleJson,
+              };
             }
             return { ok: false, message: `Unknown workflow action "${sub}".` };
           } catch (error) {
@@ -864,8 +899,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           action: "enqueue" | "pause" | "resume" | "cancel";
           id?: string;
           title?: string;
+          task?: string;
+          workflowId?: string;
+          params?: Record<string, unknown>;
           priority?: number;
           workspaceId?: string;
+          dryRun?: boolean;
+          approvedStepIds?: string[];
         },
       ): Promise<{ ok: boolean; message: string; job?: unknown }> => {
         if (!fromMissionControlWindow(event)) {
@@ -875,11 +915,46 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         if (!q) return { ok: false, message: "Agent queue unavailable." };
         try {
           if (req.action === "enqueue") {
+            const wfRt = resolveWorkflowRt();
+            const workflowId = req.workflowId?.trim();
+            const taskStr = req.task?.trim();
+            if (workflowId && !wfRt) {
+              return {
+                ok: false,
+                message: `Workflow runtime unavailable for "${workflowId}".`,
+              };
+            }
+            const taskRunner = taskStr && !workflowId ? resolveTaskRunner() : null;
+            if (taskStr && !workflowId && !taskRunner) {
+              return {
+                ok: false,
+                message: "Task runner unavailable for queued task.",
+              };
+            }
+            const run =
+              workflowId && wfRt
+                ? async () => {
+                    const res = (await wfRt.run(workflowId, req.params ?? {}, {
+                      ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
+                      ...(req.approvedStepIds ? { approvedStepIds: req.approvedStepIds } : {}),
+                    })) as { ok?: boolean; reason?: string };
+                    if (res && res.ok === false) {
+                      throw new Error(res.reason ?? `Workflow "${workflowId}" failed.`);
+                    }
+                    return res;
+                  }
+                : taskStr && taskRunner
+                  ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
+                      taskRunner(taskStr, signal, job.id)
+                  : undefined;
             const job = await q.enqueue({
               ...(req.id ? { id: req.id } : {}),
               title: req.title ?? "",
+              ...(taskStr ? { task: taskStr } : {}),
+              ...(workflowId ? { workflowId } : {}),
               ...(req.priority !== undefined ? { priority: req.priority } : {}),
               ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
+              ...(run ? { run } : {}),
             });
             return { ok: true, message: `Enqueued ${job.id}.`, job };
           }
@@ -1008,12 +1083,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (
         event,
         req: {
-          action: "run" | "diff" | "export" | "import";
+          action: "run" | "diff" | "export" | "import" | "ratify";
           id?: string;
           params?: Record<string, unknown>;
           fromVersion?: number;
           toVersion?: number;
           rawOrPath?: string;
+          dryRun?: boolean;
+          approvedStepIds?: string[];
         },
       ): Promise<{ ok: boolean; result?: unknown; message: string }> => {
         if (!fromMissionControlWindow(event)) {
@@ -1024,13 +1101,36 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         try {
           if (req.action === "run") {
             if (!req.id) return { ok: false, message: "Missing workflow id." };
-            const result = await wf.run(req.id, req.params ?? {});
+            const result = (await wf.run(req.id, req.params ?? {}, {
+              ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
+              ...(req.approvedStepIds ? { approvedStepIds: req.approvedStepIds } : {}),
+            })) as { ok?: boolean; reason?: string } | undefined;
             try {
               cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
             } catch {
               // ignore refresh failure
             }
-            return { ok: true, result, message: `Executed workflow ${req.id}.` };
+            const ok = result?.ok !== false;
+            return {
+              ok,
+              result,
+              message: ok
+                ? `Executed workflow ${req.id}.`
+                : (result?.reason ?? `Workflow ${req.id} failed.`),
+            };
+          }
+          if (req.action === "ratify") {
+            if (!req.id) return { ok: false, message: "Missing workflow id." };
+            if (!wf.ratifyWorkflow) {
+              return { ok: false, message: "Workflow ratification unavailable." };
+            }
+            const spec = await wf.ratifyWorkflow(req.id);
+            try {
+              cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
+            } catch {
+              // ignore refresh failure
+            }
+            return { ok: true, result: spec, message: `Ratified workflow ${req.id}.` };
           }
           if (req.action === "diff") {
             if (!req.id) return { ok: false, message: "Missing workflow id." };

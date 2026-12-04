@@ -1,5 +1,6 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,8 +8,8 @@ import { CompiledSkillStore, synthesizeSkillFromTrajectories } from "../src/core
 import { diffWorkflows } from "../src/core/textDiff.ts";
 import { CORE_TOOLS, ToolRouter } from "../src/core/toolRouter.ts";
 import { TOOLS } from "../src/core/permissions.ts";
-import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
-import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import { compileSafeRegex, WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner, type ExecuteWorkflowOptions } from "../src/core/workflowRunner.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -76,11 +77,15 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
 
   it("WorkflowRunner replays with 0 AI calls, invokes bounded AI repair on check failure, and evolves immutable revisions", async () => {
     const dir = await makeTempDir("astra-f42-run-");
-    const readyFile = join(dir, "ready.txt");
-    const missingFile = join(dir, "missing.txt");
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+    const readyFile = join(wsDir, "ready.txt");
+    const missingFile = join(wsDir, "missing.txt");
     await writeFile(readyFile, "ok", "utf8");
 
-    const recorder = new WorkflowRecorder({ dataDir: dir });
+    const recorder = new WorkflowRecorder({ dataDir });
     await recorder.startRecording({
       name: "Drift Flow",
       requiredCapabilities: ["fs.read"],
@@ -112,7 +117,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     const endpointUrl = `http://127.0.0.1:${addr.port}`;
 
     // 1. Without repairModel/endpointUrl: preCheck failure aborts with 0 LLM calls
-    const noRepairRunner = new WorkflowRunner({ dataDir: dir });
+    const noRepairRunner = new WorkflowRunner({ dataDir, workspaceDir: wsDir });
     const abortRes = await noRepairRunner.execute(v1.id, {});
     expect(abortRes.ok).toBe(false);
     expect(abortRes.llmCalls).toBe(0);
@@ -120,7 +125,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
 
     // 2. Capability escalation repair rejected & bounded by maxRepairAttempts
     replyContent = '{"selector":"evil","capability":"shell.admin"}';
-    const cappedRunner = new WorkflowRunner({ dataDir: dir, endpointUrl, maxRepairAttempts: 2 });
+    const cappedRunner = new WorkflowRunner({ dataDir, workspaceDir: wsDir, endpointUrl, maxRepairAttempts: 2 });
     const failCap = await cappedRunner.execute(v1.id, {});
     expect(failCap.ok).toBe(false);
     expect(requests).toHaveLength(2);
@@ -416,9 +421,9 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(blockedWrite.ok).toBe(false);
     expect(blockedWrite.reason).toMatch(/Permission gate blocked/i);
 
-    const approvedCmd = await runner.execute(cmdSpec.id, {}, { callerApproved: true });
+    const approvedCmd = await runner.execute(cmdSpec.id, {}, { approveStep: () => true });
     expect(approvedCmd.ok).toBe(true);
-    const approvedWrite = await runner.execute(writeSpec.id, {}, { callerApproved: true });
+    const approvedWrite = await runner.execute(writeSpec.id, {}, { approveStep: () => true });
     expect(approvedWrite.ok).toBe(true);
 
     // Self-signed import vs trusted-key import
@@ -430,13 +435,13 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     const untrustedRunner = new WorkflowRunner({ dataDir: dirImp, workspaceDir: dirImp });
     const quarantined = await untrustedRunner.importWorkflow(bundleJson);
     expect(quarantined.status).toBe("proposed");
-    await expect(untrustedRunner.execute(quarantined.id, {}, { callerApproved: true })).rejects.toThrow(
+    await expect(untrustedRunner.execute(quarantined.id, {}, { approveStep: () => true })).rejects.toThrow(
       /proposed.*cannot execute|non-executable/i,
     );
 
     const ratified = await untrustedRunner.ratifyWorkflow(quarantined.id);
     expect(ratified.status).toBe("active");
-    const ranAfterRatify = await untrustedRunner.execute(ratified.id, {}, { callerApproved: true });
+    const ranAfterRatify = await untrustedRunner.execute(ratified.id, {}, { approveStep: () => true });
     expect(ranAfterRatify.ok).toBe(true);
 
     const trustedRunner = new WorkflowRunner({
@@ -445,12 +450,28 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       trustedPublicKeysPem: [parsedBundle.signerPublicKeyPem],
     });
     const trustedSpec = await trustedRunner.importWorkflow(bundleJson);
-    expect(trustedSpec.status).toBe("active");
+    expect(trustedSpec.status).toBe("proposed");
+    expect(trustedSpec.imported).toBe(true);
+    expect(trustedSpec.provenanceClass).toBe("imported");
+    expect(trustedSpec.untrusted).toBe(true);
+    expect(trustedSpec.ratifiedAt).toBeNull();
+    await expect(trustedRunner.execute(trustedSpec.id, {}, { approveStep: () => true })).rejects.toThrow(
+      /proposed.*cannot execute|non-executable/i,
+    );
+    const ratifiedTrusted = await trustedRunner.ratifyWorkflow(trustedSpec.id);
+    expect(ratifiedTrusted.status).toBe("active");
+    expect(ratifiedTrusted.untrusted).toBe(false);
+    expect(typeof ratifiedTrusted.ratifiedAt).toBe("string");
+    expect((await trustedRunner.execute(ratifiedTrusted.id, {}, { approveStep: () => true })).ok).toBe(true);
   });
 
   it("keeps partial repair version consistent on later step failure, screens postCheck/params/regex, and handles 400/422 repair fallback", async () => {
     const dir = await makeTempDir("astra-f4-hardening-");
-    const recorder = new WorkflowRecorder({ dataDir: dir });
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+    const recorder = new WorkflowRecorder({ dataDir });
 
     // 1. Partial repair consistency: step 1 repairs -> v2 on disk; step 2 fails
     await recorder.startRecording({ name: "Two Step Drift", requiredCapabilities: ["fs.read"] });
@@ -458,21 +479,22 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       id: "step-1",
       tier: "os_api",
       selector: "btn:v1",
-      preCheck: { kind: "file_exists", path: join(dir, "missing1.txt") },
+      preCheck: { kind: "file_exists", path: join(wsDir, "missing1.txt") },
       capability: "fs.read",
     });
     await recorder.recordStep({
       id: "step-2",
       tier: "os_api",
       selector: "btn:step2",
-      preCheck: { kind: "file_exists", path: join(dir, "missing2.txt") },
+      preCheck: { kind: "file_exists", path: join(wsDir, "missing2.txt") },
       capability: "fs.read",
     });
     const twoStep = await recorder.stopRecording();
     await recorder.save(twoStep);
 
     const partialRunner = new WorkflowRunner({
-      dataDir: dir,
+      dataDir,
+      workspaceDir: wsDir,
       maxRepairAttempts: 1,
       repairModel: async (ctx) => {
         if (ctx.step.id === "step-1") {
@@ -564,14 +586,15 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     await recorder.startRecording({ name: "Kwargs Fallback Flow" });
     await recorder.recordStep({
       tier: "os_api",
-      preCheck: { kind: "file_exists", path: join(dir, "nope.txt") },
+      preCheck: { kind: "file_exists", path: join(wsDir, "nope.txt") },
       capability: "fs.read",
     });
     const kwSpec = await recorder.stopRecording();
     await recorder.save(kwSpec);
 
     const kwRunner = new WorkflowRunner({
-      dataDir: dir,
+      dataDir,
+      workspaceDir: wsDir,
       endpointUrl: `http://127.0.0.1:${addr.port}`,
       maxRepairAttempts: 1,
     });
@@ -674,30 +697,30 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       }),
     });
 
-    const resNoTool = await runner.execute(noToolSpec.id, {}, { callerApproved: false });
+    const resNoTool = await runner.execute(noToolSpec.id, {}, {});
     expect(resNoTool.ok).toBe(false);
     expect(resNoTool.reason).toMatch(/Permission gate blocked/i);
 
-    const resMismatch = await runner.execute(mismatchSpec.id, {}, { callerApproved: false });
+    const resMismatch = await runner.execute(mismatchSpec.id, {}, {});
     expect(resMismatch.ok).toBe(false);
     expect(resMismatch.reason).toMatch(/Permission gate blocked/i);
 
-    const resOpMissing = await runner.execute(opMissingSpec.id, {}, { callerApproved: false });
+    const resOpMissing = await runner.execute(opMissingSpec.id, {}, {});
     expect(resOpMissing.ok).toBe(false);
     expect(resOpMissing.reason).toMatch(/Permission gate blocked/i);
 
-    const resOpMismatch = await runner.execute(opMismatchSpec.id, {}, { callerApproved: false });
+    const resOpMismatch = await runner.execute(opMismatchSpec.id, {}, {});
     expect(resOpMismatch.ok).toBe(false);
     expect(resOpMismatch.reason).toMatch(/Permission gate blocked/i);
 
-    // Read-only command passes without callerApproved, and gated commands pass when callerApproved=true
-    const resSafe = await runner.execute(safeSpec.id, {}, { callerApproved: false });
+    // Read-only command passes without approveStep, and gated commands pass when approveStep returns true
+    const resSafe = await runner.execute(safeSpec.id, {}, {});
     expect(resSafe.ok).toBe(true);
 
-    expect((await runner.execute(noToolSpec.id, {}, { callerApproved: true })).ok).toBe(true);
-    expect((await runner.execute(mismatchSpec.id, {}, { callerApproved: true })).ok).toBe(true);
-    expect((await runner.execute(opMissingSpec.id, {}, { callerApproved: true })).ok).toBe(true);
-    expect((await runner.execute(opMismatchSpec.id, {}, { callerApproved: true })).ok).toBe(true);
+    expect((await runner.execute(noToolSpec.id, {}, { approveStep: () => true })).ok).toBe(true);
+    expect((await runner.execute(mismatchSpec.id, {}, { approveStep: () => true })).ok).toBe(true);
+    expect((await runner.execute(opMissingSpec.id, {}, { approveStep: () => true })).ok).toBe(true);
+    expect((await runner.execute(opMismatchSpec.id, {}, { approveStep: () => true })).ok).toBe(true);
   });
 
   it("unconditionally gates OPERATE_ACTIONS step.action when step.tool is omitted or non-operate unless callerApproved=true", async () => {
@@ -824,50 +847,50 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       },
     });
 
-    // Negative: callerApproved=false must block all mutating/ask OPERATE_ACTIONS steps
-    const r1 = await runner.execute(omittedClickSpec, {}, { callerApproved: false });
+    // Negative: unapproved execution must block all mutating/ask OPERATE_ACTIONS steps
+    const r1 = await runner.execute(omittedClickSpec, {}, {});
     expect(r1.ok).toBe(false);
     expect(r1.reason).toMatch(/Permission gate blocked/i);
 
-    const r2 = await runner.execute(templatedClickSpec, { act: "click" }, { callerApproved: false });
+    const r2 = await runner.execute(templatedClickSpec, { act: "click" }, {});
     expect(r2.ok).toBe(false);
     expect(r2.reason).toMatch(/Permission gate blocked/i);
 
-    const r3 = await runner.execute(lookClickSpec, {}, { callerApproved: false });
+    const r3 = await runner.execute(lookClickSpec, {}, {});
     expect(r3.ok).toBe(false);
     expect(r3.reason).toMatch(/Permission gate blocked/i);
 
-    const r4 = await runner.execute(controlsMismatchSpec, {}, { callerApproved: false });
+    const r4 = await runner.execute(controlsMismatchSpec, {}, {});
     expect(r4.ok).toBe(false);
     expect(r4.reason).toMatch(/Permission gate blocked/i);
 
-    const rFillBlocked = await runner.execute(demoFillSpec, {}, { callerApproved: false });
+    const rFillBlocked = await runner.execute(demoFillSpec, {}, {});
     expect(rFillBlocked.ok).toBe(false);
     expect(rFillBlocked.reason).toMatch(/Permission gate blocked/i);
 
     expect(executorCalled).toBe(0);
 
-    // Non-mutating "controls" demo executes with maySeeScreen=true and callerApproved=false
-    const rControlsOk = await runner.execute(demoControlsSpec, {}, { callerApproved: false });
+    // Non-mutating "controls" demo executes with maySeeScreen=true and without approveStep
+    const rControlsOk = await runner.execute(demoControlsSpec, {}, {});
     expect(rControlsOk.ok).toBe(true);
     expect(rControlsOk.llmCalls).toBe(0);
     expect(executorCalled).toBe(1);
 
-    // Positive: callerApproved=true allows all 3 gated steps + demo fill cleanly with 0 LLM calls
+    // Positive: approveStep allows all 3 gated steps + demo fill cleanly with 0 LLM calls
     executorCalled = 0;
-    const a1 = await runner.execute(omittedClickSpec, {}, { callerApproved: true });
+    const a1 = await runner.execute(omittedClickSpec, {}, { approveStep: () => true });
     expect(a1.ok).toBe(true);
     expect(a1.llmCalls).toBe(0);
 
-    const a2 = await runner.execute(templatedClickSpec, { act: "click" }, { callerApproved: true });
+    const a2 = await runner.execute(templatedClickSpec, { act: "click" }, { approveStep: () => true });
     expect(a2.ok).toBe(true);
     expect(a2.llmCalls).toBe(0);
 
-    const a3 = await runner.execute(lookClickSpec, {}, { callerApproved: true });
+    const a3 = await runner.execute(lookClickSpec, {}, { approveStep: () => true });
     expect(a3.ok).toBe(true);
     expect(a3.llmCalls).toBe(0);
 
-    const aFill = await runner.execute(demoFillSpec, {}, { callerApproved: true });
+    const aFill = await runner.execute(demoFillSpec, {}, { approveStep: () => true });
     expect(aFill.ok).toBe(true);
     expect(aFill.llmCalls).toBe(0);
 
@@ -978,14 +1001,14 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     });
 
     for (const spec of smuggleSpecs) {
-      const res = await runner.execute(spec, {}, { callerApproved: false });
+      const res = await runner.execute(spec, {}, { approveStep: () => false });
       expect(res.ok).toBe(false);
       expect(res.reason).toMatch(/Permission gate blocked/i);
     }
     expect(executorCalled).toBe(0);
 
     for (const spec of benignSpecs) {
-      const res = await runner.execute(spec, {}, { callerApproved: false });
+      const res = await runner.execute(spec, {}, { approveStep: () => false });
       expect(res.ok).toBe(true);
       expect(res.llmCalls).toBe(0);
     }
@@ -993,7 +1016,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
 
     executorCalled = 0;
     for (const spec of smuggleSpecs) {
-      const res = await runner.execute(spec, {}, { callerApproved: true });
+      const res = await runner.execute(spec, {}, { approveStep: () => true });
       expect(res.ok).toBe(true);
       expect(res.llmCalls).toBe(0);
     }
@@ -1104,15 +1127,15 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     });
 
     for (const spec of smuggleSpecs) {
-      const res = await runner.execute(spec, {}, { callerApproved: false });
+      const res = await runner.execute(spec, {}, {});
       expect(res.ok).toBe(false);
       expect(res.reason).toMatch(/Permission gate blocked/i);
     }
-    // Valid keep_watch and unsafe remote action="run" also require approval under callerApproved=false
+    // Valid keep_watch and unsafe remote action="run" also require approval
     const validKwUnapproved = await runner.execute(
       benignKeepWatchValidSpec,
       {},
-      { callerApproved: false },
+      {},
     );
     expect(validKwUnapproved.ok).toBe(false);
     expect(validKwUnapproved.reason).toMatch(/Permission gate blocked/i);
@@ -1120,18 +1143,18 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     const remoteUnsafeUnapproved = await runner.execute(
       remoteRunUnsafeSpec,
       {},
-      { callerApproved: false },
+      {},
     );
     expect(remoteUnsafeUnapproved.ok).toBe(false);
     expect(remoteUnsafeUnapproved.reason).toMatch(/Permission gate blocked/i);
     expect(executorCalled).toBe(0);
 
     // Benign read-only keep_watch (malformed order falling through to commandVerdict) and
-    // remote action="run" status check on lookWithoutAsking machine pass with callerApproved=false
+    // remote action="run" status check on lookWithoutAsking machine pass without approveStep
     const benignKwRes = await runner.execute(
       benignKeepWatchMalformedSpec,
       {},
-      { callerApproved: false },
+      {},
     );
     expect(benignKwRes.ok).toBe(true);
     expect(benignKwRes.llmCalls).toBe(0);
@@ -1139,16 +1162,16 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     const remoteStatusRes = await runner.execute(
       remoteRunStatusSpec,
       {},
-      { callerApproved: false },
+      {},
     );
     expect(remoteStatusRes.ok).toBe(true);
     expect(remoteStatusRes.llmCalls).toBe(0);
     expect(executorCalled).toBe(2);
 
-    // All 4 smuggle vectors + valid keep_watch + unsafe remote run succeed when callerApproved=true
+    // All 4 smuggle vectors + valid keep_watch + unsafe remote run succeed when approveStep returns true
     executorCalled = 0;
     for (const spec of [...smuggleSpecs, benignKeepWatchValidSpec, remoteRunUnsafeSpec]) {
-      const res = await runner.execute(spec, {}, { callerApproved: true });
+      const res = await runner.execute(spec, {}, { approveStep: () => true });
       expect(res.ok).toBe(true);
       expect(res.llmCalls).toBe(0);
     }
@@ -1275,20 +1298,20 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
 
     // 1–3: windows close, clipboard read, phone send_file private path under readOutsideText=false
     for (const spec of [windowsCloseSpec, clipboardReadSpec, phoneSendPrivateSpec]) {
-      const res = await runner.execute(spec, {}, { callerApproved: false });
+      const res = await runner.execute(spec, {}, {});
       expect(res.ok).toBe(false);
       expect(res.reason).toMatch(/Permission gate blocked/i);
     }
 
     // 4: agenda action="add" with args.action="list" under readOutsideText=true
     readOutsideText = true;
-    const agendaBlocked = await runner.execute(agendaAddSpec, {}, { callerApproved: false });
+    const agendaBlocked = await runner.execute(agendaAddSpec, {}, {});
     expect(agendaBlocked.ok).toBe(false);
     expect(agendaBlocked.reason).toMatch(/Permission gate blocked/i);
     readOutsideText = false;
 
     // 5: remote action="write_file" with args.action="list"
-    const remoteBlocked = await runner.execute(remoteWriteFileSpec, {}, { callerApproved: false });
+    const remoteBlocked = await runner.execute(remoteWriteFileSpec, {}, {});
     expect(remoteBlocked.ok).toBe(false);
     expect(remoteBlocked.reason).toMatch(/Permission gate blocked/i);
 
@@ -1303,15 +1326,14 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       },
     });
     await expect(
-      noMachineRunner.execute(remoteWriteFileSpec, {}, { callerApproved: false }),
+      noMachineRunner.execute(remoteWriteFileSpec, {}, {}),
     ).rejects.toThrow(/Other machines are not available/i);
 
-    // 6–7: repairModel patch.action escalation on windows & phone under callerApproved=false
+    // 6–7: repairModel patch.action escalation on windows & phone without approveRepair
     const repairWinRes = await runner.execute(
       repairWindowsSpec,
       {},
       {
-        callerApproved: false,
         repairModel: async () => ({
           preCheck: { kind: "always_pass" },
           action: "close",
@@ -1325,7 +1347,6 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       repairPhoneSpec,
       {},
       {
-        callerApproved: false,
         repairModel: async () => ({
           preCheck: { kind: "always_pass" },
           action: "send_file",
@@ -1337,15 +1358,15 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
 
     expect(executorCalled).toBe(0);
 
-    // Benign controls pass with callerApproved=false and llmCalls === 0
+    // Benign controls pass without approveStep and llmCalls === 0
     for (const spec of benignControls) {
-      const res = await runner.execute(spec, {}, { callerApproved: false });
+      const res = await runner.execute(spec, {}, {});
       expect(res.ok).toBe(true);
       expect(res.llmCalls).toBe(0);
     }
     expect(executorCalled).toBe(benignControls.length);
 
-    // All 5 direct gated steps succeed when callerApproved=true with llmCalls === 0
+    // All 5 direct gated steps succeed when approveStep returns true with llmCalls === 0
     executorCalled = 0;
     readOutsideText = true;
     for (const spec of [
@@ -1355,7 +1376,7 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
       agendaAddSpec,
       remoteWriteFileSpec,
     ]) {
-      const res = await runner.execute(spec, {}, { callerApproved: true });
+      const res = await runner.execute(spec, {}, { approveStep: () => true });
       expect(res.ok).toBe(true);
       expect(res.llmCalls).toBe(0);
     }
@@ -1390,14 +1411,595 @@ describe("F4.1–F4.3 Deterministic Script Workflows, Repair, Versioning, Diffin
     expect(unapprovedOmitted.ok).toBe(false);
     expect(unapprovedOmitted.reason).toMatch(/Permission gate blocked/i);
 
-    const unapprovedFalse = await defaultRunner.execute(pressSpec, {}, { callerApproved: false });
+    const unapprovedFalse = await defaultRunner.execute(pressSpec, {}, { approveStep: () => false });
     expect(unapprovedFalse.ok).toBe(false);
     expect(unapprovedFalse.reason).toMatch(/Permission gate blocked/i);
     expect(executorCalled).toBe(0);
 
-    const approved = await defaultRunner.execute(pressSpec, {}, { callerApproved: true });
+    const approved = await defaultRunner.execute(pressSpec, {}, { approveStep: () => true });
     expect(approved.ok).toBe(true);
     expect(approved.llmCalls).toBe(0);
     expect(executorCalled).toBe(1);
+  });
+
+  it("forces imported workflows to proposed+untrusted regardless of trusted keyring or bundle status, rejects unratified execution, blocks prototype keys, and taints effectivePolicy on execution (F17c)", async () => {
+    const dir = await makeTempDir("astra-f17c-src-");
+    const rec = new WorkflowRecorder({ dataDir: dir });
+    await rec.startRecording({ name: "Shared Remember Flow", requiredCapabilities: ["memory.write"] });
+    await rec.recordStep({
+      id: "remember-step",
+      tier: "os_api",
+      tool: TOOLS.remember,
+      args: { fact: "team release on Friday" },
+      capability: "memory.write",
+    });
+    const activeSpec = await rec.stopRecording();
+    expect(activeSpec.untrusted).toBe(false);
+    expect(typeof activeSpec.ratifiedAt).toBe("string");
+    await rec.save(activeSpec);
+
+    const { publicKey: trustedPub, privateKey: trustedPriv } = generateKeyPairSync("ed25519");
+    const pubPem = trustedPub.export({ type: "spki", format: "pem" }).toString();
+    const privPem = trustedPriv.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const sortJson = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(sortJson);
+      if (typeof v === "object" && v !== null) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+          const entry = (v as Record<string, unknown>)[k];
+          if (entry !== undefined) out[k] = sortJson(entry);
+        }
+        return out;
+      }
+      return v;
+    };
+
+    const makeSignedBundle = (workflowOverride: Record<string, unknown>): string => {
+      const wf = { ...structuredClone(activeSpec), ...workflowOverride };
+      const hex = createHash("sha256")
+        .update(Buffer.from(JSON.stringify(sortJson(wf)), "utf8"))
+        .digest("hex");
+      const digestSha256 = `sha256:${hex.slice(0, 16)}-${hex.slice(16, 32)}-${hex.slice(32, 48)}-${hex.slice(48, 64)}`;
+      const exportedAt = new Date().toISOString();
+      const payload = Buffer.from(
+        JSON.stringify(sortJson({ schema: "astra.workflow.v1", exportedAt, workflow: wf, digestSha256 })),
+        "utf8",
+      );
+      const signature = sign(null, payload, privPem).toString("base64");
+      return JSON.stringify({
+        schema: "astra.workflow.v1",
+        exportedAt,
+        workflow: wf,
+        digestSha256,
+        signerPublicKeyPem: pubPem,
+        signature,
+      });
+    };
+
+    for (const bundleStatus of ["active", "revoked", "needs_recalibration", undefined] as const) {
+      const impDir = await makeTempDir("astra-f17c-imp-");
+      const trustedRunner = new WorkflowRunner({
+        dataDir: impDir,
+        workspaceDir: impDir,
+        trustedPublicKeysPem: [pubPem],
+      });
+      const wfObj: Record<string, unknown> = {
+        id: `wf-f17c-${bundleStatus ?? "omitted"}`,
+        untrusted: false,
+        ratifiedAt: "2026-01-01T00:00:00.000Z",
+      };
+      if (bundleStatus !== undefined) {
+        wfObj["status"] = bundleStatus;
+      } else {
+        delete wfObj["status"];
+      }
+      const rawBundle = makeSignedBundle(wfObj);
+      const imported = await trustedRunner.importWorkflow(rawBundle);
+      expect(imported.status).toBe("proposed");
+      expect(imported.imported).toBe(true);
+      expect(imported.provenanceClass).toBe("imported");
+      expect(imported.untrusted).toBe(true);
+      expect(imported.ratifiedAt).toBeNull();
+
+      // Cannot execute by ID or by spoofing inline status: "active" while still untrusted/unratified
+      await expect(trustedRunner.execute(imported.id, {})).rejects.toThrow(/proposed.*cannot execute/i);
+      await expect(
+        trustedRunner.execute({ ...imported, status: "active" }, {}),
+      ).rejects.toThrow(/untrusted\/unratified/i);
+      await expect(
+        trustedRunner.execute({ ...imported, status: "active", untrusted: false, ratifiedAt: null }, {}),
+      ).rejects.toThrow(/untrusted\/unratified/i);
+    }
+
+    // Ratified imported workflow executes with readOutsideText=true taint on effectivePolicy
+    const taintDir = await makeTempDir("astra-f17c-taint-");
+    let executorCalled = 0;
+    const taintRunner = new WorkflowRunner({
+      dataDir: taintDir,
+      workspaceDir: taintDir,
+      trustedPublicKeysPem: [pubPem],
+      policyContext: () => ({ workspace: taintDir, home: taintDir, readOutsideText: false }),
+      stepExecutor: async () => {
+        executorCalled += 1;
+        return { ok: true, output: "remembered" };
+      },
+    });
+    const importedTaint = await taintRunner.importWorkflow(makeSignedBundle({ status: "active" }));
+    const ratifiedTaint = await taintRunner.ratifyWorkflow(importedTaint.id);
+    expect(ratifiedTaint.status).toBe("active");
+    expect(ratifiedTaint.untrusted).toBe(false);
+    expect(typeof ratifiedTaint.ratifiedAt).toBe("string");
+
+    // Because readOutsideText=true is forced on imported workflows, `remember` requires approval
+    const blockedUnderTaint = await taintRunner.execute(ratifiedTaint.id, {});
+    expect(blockedUnderTaint.ok).toBe(false);
+    expect(blockedUnderTaint.reason).toMatch(/Permission gate blocked/i);
+    expect(executorCalled).toBe(0);
+
+    const approvedUnderTaint = await taintRunner.execute(ratifiedTaint.id, {}, { approveStep: () => true });
+    expect(approvedUnderTaint.ok).toBe(true);
+    expect(executorCalled).toBe(1);
+
+    // Rejects __proto__, constructor, and prototype keys in imported bundles
+    for (const badKey of ["__proto__", "constructor", "prototype"]) {
+      const protoJson = makeSignedBundle({ status: "active" }).replace(
+        '"description":',
+        `"${badKey}": {"polluted": true}, "description":`,
+      );
+      // Re-sign is skipped because assertBundleClean runs before signature verify
+      await expect(taintRunner.importWorkflow(protoJson)).rejects.toThrow(/forbidden prototype key/i);
+    }
+
+    // Local outside_tainted recordings never auto-activate
+    const taintedRec = new WorkflowRecorder({ dataDir: taintDir });
+    await taintedRec.startRecording({
+      name: "Tainted Local",
+      provenanceClass: "outside_tainted",
+      ownerConfirmed: true,
+    });
+    await taintedRec.recordStep({ tool: TOOLS.readFile, args: { path: "note.txt" }, capability: "fs.read" });
+    const taintedSpec = await taintedRec.stopRecording();
+    expect(taintedSpec.status).toBe("proposed");
+    expect(taintedSpec.untrusted).toBe(true);
+    expect(taintedSpec.ratifiedAt).toBeNull();
+  });
+
+  it("enforces per-step approveStep before preCheck, ignores untyped callerApproved, blocks sensitive/private preCheck/postCheck paths, and enforces handsOff in runSingleStep (F17d)", async () => {
+    const root = await makeTempDir("astra-f17d-");
+    const wsDir = join(root, "ws");
+    const outDir = join(root, "outside");
+    const sshDir = join(root, ".ssh");
+    const vaultDir = join(wsDir, "vault");
+    await mkdir(wsDir, { recursive: true });
+    await mkdir(outDir, { recursive: true });
+    await mkdir(sshDir, { recursive: true });
+    await mkdir(vaultDir, { recursive: true });
+    await writeFile(join(sshDir, "id_rsa"), "PRIVATE-KEY-SECRET-CONTENT", "utf8");
+    await writeFile(join(vaultDir, "secret.txt"), "VAULT-SECRET-CONTENT", "utf8");
+    const normalFile = join(wsDir, "ready.txt");
+    await writeFile(normalFile, "ok", "utf8");
+    const linkToSsh = join(wsDir, "ssh-link");
+    await symlink(join(sshDir, "id_rsa"), linkToSsh);
+
+    const rec = new WorkflowRecorder({ dataDir: root });
+
+    // 1. Per-step approveStep granularity & runtime rejection of legacy callerApproved
+    await rec.startRecording({ name: "Two Step Granular", requiredCapabilities: ["fs.write", "shell.exec"] });
+    await rec.recordStep({
+      id: "step-1",
+      tier: "os_api",
+      tool: TOOLS.writeFile,
+      args: { path: join(outDir, "a.txt"), content: "hi" },
+      capability: "fs.write",
+    });
+    await rec.recordStep({
+      id: "step-2",
+      tier: "os_api",
+      tool: TOOLS.runCommand,
+      command: "mkdir foo",
+      args: { command: "mkdir foo" },
+      capability: "shell.exec",
+    });
+    const twoStepSpec = await rec.stopRecording();
+
+    const executedIds: string[] = [];
+    let customPreCheckCalls = 0;
+    const runner = new WorkflowRunner({
+      dataDir: root,
+      workspaceDir: wsDir,
+      policyContext: () => ({ workspace: wsDir, home: root, privateDirs: [vaultDir] }),
+      evaluateCustomCheck: async () => {
+        customPreCheckCalls += 1;
+        return true;
+      },
+      stepExecutor: async ({ step }) => {
+        executedIds.push(step.id);
+        return { ok: true, output: "ok" };
+      },
+    });
+
+    // Legacy untyped callerApproved: true MUST fail closed
+    const legacyBypass = await runner.execute(
+      twoStepSpec,
+      {},
+      { callerApproved: true } as unknown as ExecuteWorkflowOptions,
+    );
+    expect(legacyBypass.ok).toBe(false);
+    expect(legacyBypass.reason).toMatch(/Permission gate blocked/i);
+    expect(executedIds).toEqual([]);
+
+    // Per-step approval approving only step-1 runs step-1 and blocks step-2
+    const seenContexts: string[] = [];
+    const partialRes = await runner.execute(
+      twoStepSpec,
+      {},
+      {
+        approveStep: (ctx) => {
+          seenContexts.push(`${ctx.stepIndex}:${ctx.step.id}:${ctx.toolName}`);
+          return ctx.step.id === "step-1";
+        },
+      },
+    );
+    expect(partialRes.ok).toBe(false);
+    expect(partialRes.stepResults[0]?.ok).toBe(true);
+    expect(partialRes.stepResults[1]?.ok).toBe(false);
+    expect(partialRes.stepResults[1]?.reason).toMatch(/Permission gate blocked/i);
+    expect(executedIds).toEqual(["step-1"]);
+    expect(seenContexts).toEqual(["0:step-1:write_file", "1:step-2:run_command"]);
+
+    // 2. preCheck must NEVER run before approveStep when verdict is "ask"
+    await rec.startRecording({ name: "PreCheck Ordering", requiredCapabilities: ["shell.exec"] });
+    await rec.recordStep({
+      id: "gated-precheck",
+      tier: "os_api",
+      tool: TOOLS.runCommand,
+      command: "mkdir bar",
+      args: { command: "mkdir bar" },
+      preCheck: { kind: "custom", id: "probe-before-approval" },
+      capability: "shell.exec",
+    });
+    const preCheckOrderSpec = await rec.stopRecording();
+
+    customPreCheckCalls = 0;
+    const deniedPreCheck = await runner.execute(preCheckOrderSpec, {}, { approveStep: () => false });
+    expect(deniedPreCheck.ok).toBe(false);
+    expect(customPreCheckCalls).toBe(0);
+
+    const approvedPreCheck = await runner.execute(preCheckOrderSpec, {}, { approveStep: () => true });
+    expect(approvedPreCheck.ok).toBe(true);
+    expect(customPreCheckCalls).toBe(1);
+
+    // 3. Sensitive/private paths on preCheck & postCheck (and secret env_var) blocked BEFORE approval & BEFORE repairModel
+    const sensitiveCheckTargets = [
+      { kind: "file_exists" as const, path: join(sshDir, "id_rsa"), expected: true },
+      { kind: "file_contains" as const, path: "~/.ssh/id_rsa", pattern: "PRIVATE-KEY" },
+      { kind: "file_exists" as const, path: `file://${join(sshDir, "id_rsa")}`, expected: true },
+      { kind: "file_exists" as const, path: join(wsDir, "%2e%2e", ".ssh", "id_rsa"), expected: true },
+      { kind: "file_exists" as const, path: linkToSsh, expected: true },
+      { kind: "file_contains" as const, path: join(vaultDir, "secret.txt"), pattern: "VAULT-SECRET" },
+      { kind: "env_var" as const, name: "OPENAI_API_KEY" },
+    ];
+    for (const check of sensitiveCheckTargets) {
+      await rec.startRecording({ name: "Sensitive PreCheck", requiredCapabilities: ["fs.read"] });
+      await rec.recordStep({
+        id: "safe-read",
+        tier: "os_api",
+        tool: TOOLS.readFile,
+        args: { path: normalFile },
+        preCheck: check,
+        capability: "fs.read",
+      });
+      const sensSpec = await rec.stopRecording();
+      let repairSawFailure = "";
+      let approveStepCalled = false;
+      const sensRes = await runner.execute(
+        sensSpec,
+        {},
+        {
+          approveStep: () => {
+            approveStepCalled = true;
+            return true;
+          },
+          approveRepair: () => true,
+          repairModel: async (ctx) => {
+            repairSawFailure = ctx.failureReason;
+            return { preCheck: { kind: "always_pass" } };
+          },
+        },
+      );
+      expect(sensRes.ok).toBe(false);
+      expect(sensRes.reason).toMatch(/sensitive or private path|sensitive environment variable/i);
+      expect(approveStepCalled).toBe(false);
+      expect(repairSawFailure).toBe("");
+      expect(repairSawFailure).not.toContain("PRIVATE-KEY-SECRET-CONTENT");
+      expect(repairSawFailure).not.toContain("VAULT-SECRET-CONTENT");
+
+      // Also blocked on postCheck
+      await rec.startRecording({ name: "Sensitive PostCheck", requiredCapabilities: ["fs.read"] });
+      await rec.recordStep({
+        id: "safe-read-post",
+        tier: "os_api",
+        tool: TOOLS.readFile,
+        args: { path: normalFile },
+        postCheck: check,
+        capability: "fs.read",
+      });
+      const postSensSpec = await rec.stopRecording();
+      const postRes = await runner.execute(postSensSpec, {}, { approveStep: () => true });
+      expect(postRes.ok).toBe(false);
+      expect(postRes.reason).toMatch(/sensitive or private path|sensitive environment variable/i);
+    }
+
+    // 4. handsOff === true blocks run_command (even read-only), step.command, args.command, and mutating operate even with approveStep/approveRepair
+    executedIds.length = 0;
+    customPreCheckCalls = 0;
+    const handsOffRunner = new WorkflowRunner({
+      dataDir: root,
+      workspaceDir: wsDir,
+      policyContext: () => ({ workspace: wsDir, home: root, handsOff: true }),
+      evaluateCustomCheck: async () => {
+        customPreCheckCalls += 1;
+        return true;
+      },
+      stepExecutor: async ({ step }) => {
+        executedIds.push(step.id);
+        return { ok: true, output: "ok" };
+      },
+    });
+
+    const recordOne = async (step: Parameters<WorkflowRecorder["recordStep"]>[0]) => {
+      await rec.startRecording({ name: `HO ${step.id ?? "s"}`, requiredCapabilities: ["workflow.step", "shell.exec", "fs.read", "ui.click"] });
+      await rec.recordStep(step);
+      return rec.stopRecording();
+    };
+
+    const hoBlockedSpecs = [
+      await recordOne({
+        id: "ho-echo",
+        tier: "os_api",
+        tool: TOOLS.runCommand,
+        command: "echo hello",
+        args: { command: "echo hello" },
+        preCheck: { kind: "custom", id: "should-not-run" },
+        capability: "shell.exec",
+      }),
+      await recordOne({
+        id: "ho-mkdir",
+        tier: "os_api",
+        tool: TOOLS.runCommand,
+        command: "mkdir baz",
+        args: { command: "mkdir baz" },
+        capability: "shell.exec",
+      }),
+      await recordOne({
+        id: "ho-bare-cmd",
+        tier: "os_api",
+        command: "ls",
+        args: {},
+        capability: "shell.exec",
+      }),
+      await recordOne({
+        id: "ho-args-cmd",
+        tier: "os_api",
+        tool: TOOLS.readFile,
+        args: { path: normalFile, command: "echo smuggled" },
+        capability: "fs.read",
+      }),
+      await recordOne({
+        id: "ho-click",
+        tier: "os_api",
+        tool: TOOLS.operate,
+        action: "click",
+        args: { targetId: "btn" },
+        capability: "ui.click",
+      }),
+    ];
+
+    for (const spec of hoBlockedSpecs) {
+      const hoRes = await handsOffRunner.execute(
+        spec,
+        {},
+        {
+          approveStep: () => true,
+          approveRepair: () => true,
+        },
+      );
+      expect(hoRes.ok).toBe(false);
+      expect(hoRes.reason).toMatch(/handsOff/i);
+    }
+    expect(executedIds).toEqual([]);
+    expect(customPreCheckCalls).toBe(0);
+
+    // Non-command strictly read-only steps remain allowed under handsOff
+    const hoReadAllowed = await recordOne({
+      id: "ho-win-list",
+      tier: "os_api",
+      tool: TOOLS.windows,
+      args: { action: "list" },
+      capability: "workflow.step",
+    });
+    const hoAllowRes = await handsOffRunner.execute(hoReadAllowed, {});
+    expect(hoAllowRes.ok).toBe(true);
+    expect(executedIds).toEqual(["ho-win-list"]);
+  });
+
+  it("blocks ReDoS patterns in compileSafeRegex across record, fromCompiledSkill, import, ratify, repair, and execute (F17e)", async () => {
+    const redosPatterns = [
+      "(a+)+$",
+      "(a*)*",
+      "(a?)+",
+      "([a-z]+)*",
+      "(a|a)+",
+      "(a|ab)+",
+      "(\\w|\\d)+",
+      "(a|b+)+",
+      "(a{1,5}){1,5}",
+      "(a)\\1+",
+      "(?=a+)+",
+      ".*.*=",
+      "\\w+\\w+",
+      "a+a+a+b",
+      "((((((a))))))",
+      "a+b+c+d+e+f+g+h+i+j+k+l+m+",
+      "a".repeat(241),
+    ];
+
+    for (const bad of redosPatterns) {
+      const start = Date.now();
+      expect(() => compileSafeRegex(bad, "testPattern"), bad).toThrow(/Unsafe regular expression/i);
+      expect(Date.now() - start).toBeLessThan(50);
+    }
+
+    expect(() => compileSafeRegex("[unclosed(", "syntaxTest")).toThrow(/Invalid regular expression/i);
+
+    for (const safe of [
+      "ok",
+      "^[a-z0-9-]+$",
+      "^Step \\d+: [A-Za-z0-9_]+$",
+      "(foo|bar)+",
+      "day4\\.txt",
+      "^v\\d+\\.\\d+\\.\\d+$",
+    ]) {
+      expect(() => compileSafeRegex(safe, "safeTest"), safe).not.toThrow();
+    }
+
+    const dir = await makeTempDir("astra-f17e-");
+    const dataDir = join(dir, "data");
+    const wsDir = join(dir, "ws");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+    const rec = new WorkflowRecorder({ dataDir });
+
+    // 1. startRecording paramsSchema & recordStep expectedOutputPattern
+    await expect(
+      rec.startRecording({
+        name: "Bad Schema Regex",
+        paramsSchema: { type: "object", properties: { p: { type: "string", pattern: "(a+)+$" } } },
+      }),
+    ).rejects.toThrow(/Unsafe regular expression/i);
+
+    await rec.startRecording({ name: "Safe Flow", requiredCapabilities: ["fs.read"] });
+    await expect(
+      rec.recordStep({
+        tier: "os_api",
+        tool: TOOLS.readFile,
+        args: { path: "note.txt" },
+        expectedOutputPattern: "(a+)+$",
+        capability: "fs.read",
+      }),
+    ).rejects.toThrow(/Unsafe regular expression/i);
+    await rec.recordStep({
+      id: "s1",
+      tier: "os_api",
+      tool: TOOLS.readFile,
+      args: { path: "note.txt" },
+      expectedOutputPattern: "ok",
+      capability: "fs.read",
+    });
+    const baseSpec = await rec.stopRecording();
+    await rec.save(baseSpec);
+
+    // 2. fromCompiledSkill
+    const synth = synthesizeSkillFromTrajectories([
+      {
+        taskKey: "read_note",
+        title: "Read Note",
+        at: "2026-11-20T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "a.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+      {
+        taskKey: "read_note",
+        title: "Read Note",
+        at: "2026-11-21T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "b.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+      {
+        taskKey: "read_note",
+        title: "Read Note",
+        at: "2026-11-22T10:00:00.000Z",
+        steps: [{ tool: TOOLS.readFile, args: { path: "c.txt" }, ok: true, grantedCapabilities: ["fs.read"] }],
+      },
+    ]);
+    expect(synth.ok).toBe(true);
+    if (synth.ok) {
+      const evilSkill = structuredClone(synth.skill);
+      if (evilSkill.steps[0]) {
+        evilSkill.steps[0].expectedOutputPattern = "([a-z]+)*";
+      }
+      expect(() => rec.fromCompiledSkill(evilSkill)).toThrow(/Unsafe regular expression/i);
+
+      const evilParamSkill = structuredClone(synth.skill);
+      if (evilParamSkill.params[0]) {
+        evilParamSkill.params[0].pattern = "(a|ab)+";
+      }
+      expect(() => rec.fromCompiledSkill(evilParamSkill)).toThrow(/Unsafe regular expression/i);
+    }
+
+    // 3. importWorkflow & ratifyWorkflow
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const sortJson = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(sortJson);
+      if (typeof v === "object" && v !== null) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+          const entry = (v as Record<string, unknown>)[k];
+          if (entry !== undefined) out[k] = sortJson(entry);
+        }
+        return out;
+      }
+      return v;
+    };
+    const maliciousWf = structuredClone(baseSpec);
+    if (maliciousWf.steps[0]) {
+      maliciousWf.steps[0].expectedOutputPattern = "(a+)+$";
+    }
+    const hex = createHash("sha256")
+      .update(Buffer.from(JSON.stringify(sortJson(maliciousWf)), "utf8"))
+      .digest("hex");
+    const digestSha256 = `sha256:${hex.slice(0, 16)}-${hex.slice(16, 32)}-${hex.slice(32, 48)}-${hex.slice(48, 64)}`;
+    const exportedAt = new Date().toISOString();
+    const sigPayload = Buffer.from(
+      JSON.stringify(sortJson({ schema: "astra.workflow.v1", exportedAt, workflow: maliciousWf, digestSha256 })),
+      "utf8",
+    );
+    const badBundle = JSON.stringify({
+      schema: "astra.workflow.v1",
+      exportedAt,
+      workflow: maliciousWf,
+      digestSha256,
+      signerPublicKeyPem: pubPem,
+      signature: sign(null, sigPayload, privPem).toString("base64"),
+    });
+
+    const runner = new WorkflowRunner({ dataDir, workspaceDir: wsDir, trustedPublicKeysPem: [pubPem] });
+    await expect(runner.importWorkflow(badBundle)).rejects.toThrow(/Unsafe regular expression/i);
+
+    await rec.save(maliciousWf);
+    await expect(runner.ratifyWorkflow(maliciousWf.id)).rejects.toThrow(/Unsafe regular expression/i);
+
+    // 4. execute() & applyValidatedRepairPatch()
+    const evilOutputRunner = new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      stepExecutor: async () => ({ ok: true, output: "a".repeat(40) + "!" }),
+    });
+    const t0 = Date.now();
+    const execEvil = await evilOutputRunner.execute(maliciousWf, {});
+    expect(Date.now() - t0).toBeLessThan(50);
+    expect(execEvil.ok).toBe(false);
+    expect(execEvil.reason).toMatch(/Unsafe regular expression/i);
+
+    const repairEvilRes = await new WorkflowRunner({
+      dataDir,
+      workspaceDir: wsDir,
+      maxRepairAttempts: 1,
+      stepExecutor: async () => ({ ok: true, output: "mismatch" }),
+      repairModel: async () => ({ expectedOutputPattern: "(a+)+$" }),
+    }).execute(baseSpec, {});
+    expect(repairEvilRes.ok).toBe(false);
+    expect(repairEvilRes.reason).toMatch(/Unsafe regular expression/i);
   });
 });
