@@ -721,6 +721,118 @@ describe("cloud routing leaks: consent covers the model it was given for, not an
   });
 });
 
+describe("cloud routing leaks: consent goes with the model the user saw, not a model bound later", () => {
+  /** Bound to OpenAI, with Anthropic enabled too; OpenAI's streamed replies can be held. */
+  async function boundToOpenAiWithAnthropic(hold?: Promise<void>): Promise<CloudDaemon> {
+    const started = await startCloudDaemon({
+      responder: async (req) => {
+        if (/\/messages$/.test(req.path)) {
+          return jsonReply({
+            content: [{ type: "text", text: "[[neutral]] Anthropic reply." }],
+            usage: { input_tokens: 9, output_tokens: 3 },
+          });
+        }
+        if (hold && /\/chat\/completions$/.test(req.path) && req.body.includes('"stream":true')) {
+          await hold;
+        }
+        return null;
+      },
+    });
+    const store = started.daemon.getConfigStore();
+    await store.update({
+      providers: {
+        ...store.value.providers,
+        anthropic: {
+          enabled: true,
+          baseUrl: "https://api.anthropic.com",
+          model: "claude-sonnet-4-5",
+          apiKey: "sk-ant-test-0123456789",
+        },
+      },
+    });
+    started.daemon.syncRoutingAndOfflineFromConfig();
+    return started;
+  }
+
+  const anthropicRequests = (cloud: RecordingCloud): readonly unknown[] =>
+    cloud.modelRequests().filter((r) => r.host === "api.anthropic.com");
+
+  it("refuses a chat.send whose consent names OpenAI once the task is bound to Anthropic", async () => {
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic();
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+
+    await expect(
+      rpc("chat.send", {
+        taskId: "default",
+        text: "Plan the gym trip for me.",
+        cloudConsent: true,
+        cloudConsentTarget: OPENAI_TARGET,
+      }),
+    ).rejects.toThrow(/consent required/i);
+
+    expect(anthropicRequests(cloud)).toEqual([]);
+    expect(bodiesContaining(cloud, "Plan the gym trip")).toEqual([]);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => entry.provider)).toEqual(["anthropic"]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+  });
+
+  it("does not carry a queued message's consent on to a model the task was moved to meanwhile", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolveHeld) => {
+      release = resolveHeld;
+    });
+    const { daemon, cloud, rpc } = await boundToOpenAiWithAnthropic(held);
+
+    const first = rpc("chat.send", {
+      taskId: "default",
+      text: "First, while bound to OpenAI.",
+      cloudConsent: true,
+    });
+    await waitFor(() => cloud.modelRequests().length > 0, "the first turn to reach OpenAI");
+    // Sent while the first turn is still being answered: it waits in line, with consent
+    // given while the task was bound to OpenAI.
+    const second = rpc("chat.send", {
+      taskId: "default",
+      text: "Second, queued behind the first.",
+      cloudConsent: true,
+    });
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-5",
+    });
+    release();
+    await first;
+    await expect(second).rejects.toThrow(/consent required/i);
+
+    expect(bodiesContaining(cloud, "First, while bound to OpenAI.").length).toBeGreaterThan(0);
+    expect(anthropicRequests(cloud)).toEqual([]);
+    expect(bodiesContaining(cloud, "queued behind the first")).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "anthropic",
+    ]);
+  });
+
+  it("still sends a chat.send whose consent names the model it is bound to (control)", async () => {
+    const { cloud, rpc } = await boundToOpenAiWithAnthropic();
+
+    await rpc("chat.send", {
+      taskId: "default",
+      text: "Plan the gym trip for me.",
+      cloudConsent: true,
+      cloudConsentTarget: OPENAI_TARGET,
+    });
+
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+    expect(anthropicRequests(cloud)).toEqual([]);
+  });
+});
+
 describe("cloud routing leaks: a provider key only goes to the address it was configured for", () => {
   it("sends the configured OpenAI key to api.openai.com and not to a binding's other base URL", async () => {
     const { daemon, cloud, rpc } = await startCloudDaemon();

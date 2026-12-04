@@ -1721,8 +1721,13 @@ export async function runCli(
         chatLines?: ChatLines,
       ): Promise<unknown> => {
         let lastTargetKey = "";
+        /**
+         * The consent this message carries, if any, and the model it is for. Consent goes
+         * with the model it was given for (`cloudConsentTarget`): if the task is bound to
+         * another model by the time the turn runs, the daemon refuses it instead of sending.
+         */
         const resolveConsent = (
-          state?: {
+          state: {
             activeTarget?: {
               provider?: string;
               scope?: string;
@@ -1730,8 +1735,8 @@ export async function runCli(
               leavesMachine?: boolean;
             };
           } | null,
-          forceConsent = false,
-        ): boolean => {
+          consentFor: string | undefined,
+        ): { cloudConsent?: true; cloudConsentTarget?: string } => {
           const t = state?.activeTarget;
           if (t?.leavesMachine && t.provider && t.scope) {
             lastTargetKey = offMachineConsentKey({
@@ -1742,14 +1747,21 @@ export async function runCli(
           } else if (t && t.leavesMachine === false) {
             lastTargetKey = "";
           }
-          return Boolean(
-            forceConsent ||
-              explicitRemoteFlag ||
-              (lastTargetKey && consentedTargets.has(lastTargetKey)),
-          );
+          const target =
+            consentFor !== undefined
+              ? consentFor
+              : explicitRemoteFlag || (lastTargetKey && consentedTargets.has(lastTargetKey))
+                ? lastTargetKey
+                : undefined;
+          if (target === undefined) return {};
+          // Without a known target (a client that cannot say where the turn goes) the daemon
+          // fixes it to where the message goes as it is received.
+          return target
+            ? { cloudConsent: true, cloudConsentTarget: target }
+            : { cloudConsent: true };
         };
 
-        const runOnce = async (forceConsent: boolean): Promise<unknown> => {
+        const runOnce = async (consentFor?: string): Promise<unknown> => {
           const { result } = await withClientOrStandalone(
             deps,
             standalone,
@@ -1770,7 +1782,7 @@ export async function runCli(
               } catch {
                 // Minimal mock clients may only implement chat.send.
               }
-              const consent = resolveConsent(state, forceConsent);
+              const consent = resolveConsent(state, consentFor);
               return await c.call(
                 "chat.send",
                 {
@@ -1778,7 +1790,7 @@ export async function runCli(
                   text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
                   ...(dryRun ? { dryRun: true } : {}),
-                  ...(consent ? { cloudConsent: true } : {}),
+                  ...consent,
                 },
                 (ev) => {
                   if (!asJson && ev.event === "brain:event") {
@@ -1792,14 +1804,14 @@ export async function runCli(
             },
             async (d) => {
               const state = d.getOffMachineConsentState(taskId, modelOverride);
-              const consent = resolveConsent(state, forceConsent);
+              const consent = resolveConsent(state, consentFor);
               return await d.sendChat(
                 {
                   taskId,
                   text: textToSend,
                   ...(modelOverride ? { modelOverride } : {}),
                   ...(dryRun ? { dryRun: true } : {}),
-                  ...(consent ? { cloudConsent: true } : {}),
+                  ...consent,
                 },
                 (ev, evParams) => {
                   if (!asJson && ev === "brain:event") {
@@ -1816,12 +1828,15 @@ export async function runCli(
         };
 
         try {
-          return await runOnce(false);
+          return await runOnce();
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           if (!/Off-machine inference consent required/i.test(msg) || !canPromptConsent) {
             throw error;
           }
+          // The model the question is about, as it stood when the message was sent. The
+          // answer is consent for that model only, even if the task is moved meanwhile.
+          const asked = lastTargetKey;
           const answer = await promptConfirm(
             `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
             chatLines,
@@ -1831,15 +1846,8 @@ export async function runCli(
               cause: error,
             });
           }
-          if (lastTargetKey) {
-            consentedTargets.add(lastTargetKey);
-          } else {
-            const match = /for\s+([^\s(]+)\s+\(([^)]+)\)/i.exec(msg);
-            if (match?.[1] && match?.[2]) {
-              consentedTargets.add(`${match[1]}:remote:${match[2]}`);
-            }
-          }
-          return await runOnce(true);
+          if (asked) consentedTargets.add(asked);
+          return await runOnce(asked);
         }
       };
 
