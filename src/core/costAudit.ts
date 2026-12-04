@@ -217,6 +217,9 @@ function keySeenDigest(enc: EncryptedStore | null, digest: string): string {
 
 const DEFAULT_LIMIT = 5000;
 const SLACK = 200;
+/** Noted in her.db's `brought_over` once the log is keyed: from then on, nothing is keyed again. */
+const COST_AUDIT_KEYED = "cost-audit:keyed";
+const UNKEYED_ROW_SQL = `SELECT 1 AS hit FROM cost_audit WHERE entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`;
 
 function scrubAuditText(text: string, maxChars = 400): string {
   const step1 = scrubCredentialTokens(text);
@@ -468,6 +471,29 @@ export class CostAuditLog {
   }
 
   /**
+   * What an older version left (a plain copy of the log, entries chained with plain SHA-256)
+   * is brought over and keyed once, and that is noted in her.db. After that a plain-hashed
+   * entry was not written by her: it is never keyed (the keyed chain reports it), and a
+   * plain copy of the log that turns up again is deleted unread.
+   */
+  private async keyOnce(store: HerStore, enc: EncryptedStore): Promise<void> {
+    if (store.wasBroughtOver(COST_AUDIT_KEYED)) {
+      if (this.file) {
+        await rm(this.file, { force: true });
+        await rm(`${this.file}.tmp`, { force: true });
+      }
+      if (store.one(UNKEYED_ROW_SQL)) {
+        console.warn(
+          "[cost-audit] entries without a keyed hash were found in a log that was already keyed; they were not written by her, and its chain does not check out.",
+        );
+      }
+      return;
+    }
+    await this.bringOverPlainFile(store);
+    this.keyLegacyChain(store, enc);
+  }
+
+  /**
    * An older version kept a plain copy of the log in `file` beside her.db. What it holds is
    * in her.db too (both were written together); when her.db has no entries at all, they
    * are moved in from the file. Either way the file is deleted.
@@ -518,13 +544,18 @@ export class CostAuditLog {
    * An older version kept the digest of what she saw, and chained the entries, with plain
    * SHA-256, which lets anyone holding her.db confirm a guess at either. When that chain
    * still checks out, the digests are keyed and the entries chained again with the keyed
-   * digest; a chain that does not check out is left as found, as evidence.
+   * digest; a chain that does not check out is left as found, as evidence. Only ever run
+   * before `COST_AUDIT_KEYED` is noted (see `keyOnce`), which it notes whatever it finds.
    */
   private keyLegacyChain(store: HerStore, enc: EncryptedStore): void {
-    const plain = store.one(
-      `SELECT 1 AS hit FROM cost_audit WHERE entry_hash NOT LIKE '${KEYED_DIGEST_PREFIX}%' LIMIT 1`,
-    );
-    if (!plain) return;
+    const noteKeyed = (): void => {
+      store.noteBroughtOver(COST_AUDIT_KEYED, this.now());
+      store.settle();
+    };
+    if (!store.one(UNKEYED_ROW_SQL)) {
+      noteKeyed();
+      return;
+    }
     const entries = store
       .all<CostAuditRow>("SELECT * FROM cost_audit ORDER BY seq ASC")
       .map((row) => rowToAuditEntry(row, enc));
@@ -533,6 +564,7 @@ export class CostAuditLog {
       console.warn(
         `[cost-audit] the log's hash chain does not check out (${verdict.reason ?? "unknown"}); it is left as it is.`,
       );
+      noteKeyed();
       return;
     }
     const keyed = costAuditChainDigest(enc);
@@ -562,6 +594,7 @@ export class CostAuditLog {
         );
         prev = entryHash;
       }
+      store.noteBroughtOver(COST_AUDIT_KEYED, this.now());
     });
     store.vacuum();
   }
@@ -579,10 +612,7 @@ export class CostAuditLog {
   async load(): Promise<void> {
     if (this.store && this.store.isOpen) {
       this.ensureTable();
-      if (this.enc) {
-        await this.bringOverPlainFile(this.store);
-        this.keyLegacyChain(this.store, this.enc);
-      }
+      if (this.enc) await this.keyOnce(this.store, this.enc);
       const tail = this.store.one<{ seq: number; entry_hash: string }>(
         "SELECT seq, entry_hash FROM cost_audit ORDER BY seq DESC LIMIT 1",
       );
