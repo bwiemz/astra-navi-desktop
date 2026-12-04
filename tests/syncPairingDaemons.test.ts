@@ -1,15 +1,19 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { SyncRecord } from "../src/core/peerSync.ts";
 import { syncNodeIdForKey } from "../src/core/sync/memorySyncBridge.ts";
 import {
+  buildPairConfirm,
   buildPairRequest,
+  pairingGuessSource,
   type PairedDeviceInfo,
   type PairingCodeInfo,
 } from "../src/core/sync/syncPairing.ts";
@@ -49,12 +53,18 @@ async function rpc<T>(
   return (await handler(params, { emitEvent: () => undefined })) as T;
 }
 
-async function makeDevice(
-  name: string,
-  workspace: string,
-): Promise<{ daemon: AstraDaemon; cfg: ConfigStore; dir: string }> {
-  const dir = await mkdtemp(join(tmpdir(), `astra-pair-${name}-`));
-  tempDirs.push(dir);
+interface Device {
+  daemon: AstraDaemon;
+  cfg: ConfigStore;
+  dir: string;
+  workspace: string;
+  name: string;
+}
+
+/** Starts a daemon on a fresh data dir, or (with `dir`) restarts one on an existing data dir. */
+async function makeDevice(name: string, workspace: string, existingDir?: string): Promise<Device> {
+  const dir = existingDir ?? (await mkdtemp(join(tmpdir(), `astra-pair-${name}-`)));
+  if (!existingDir) tempDirs.push(dir);
   const cfg = new ConfigStore(join(dir, "config.json"));
   await cfg.load();
   // Same workspace path on both devices, as on two machines with the same user name.
@@ -68,13 +78,71 @@ async function makeDevice(
   });
   await daemon.start();
   running.push(daemon);
-  return { daemon, cfg, dir };
+  return { daemon, cfg, dir, workspace, name };
 }
 
-async function twoDevices(): Promise<{
-  a: Awaited<ReturnType<typeof makeDevice>>;
-  b: Awaited<ReturnType<typeof makeDevice>>;
-}> {
+/** Stops a device's daemon and starts a new one on the same data dir (a restart). */
+async function restart(dev: Device): Promise<Device> {
+  await dev.daemon.stop();
+  running.splice(running.indexOf(dev.daemon), 1);
+  return makeDevice(dev.name, dev.workspace, dev.dir);
+}
+
+async function listen(dev: Device): Promise<string> {
+  await dev.cfg.update({
+    listeners: {
+      ...dev.cfg.value.listeners,
+      sync: { enabled: true, lanOptIn: false, host: "127.0.0.1", port: 0 },
+    },
+  });
+  await dev.daemon.syncListenersFromConfig();
+  return dev.daemon.getListenersStatus().sync?.baseUrl ?? "";
+}
+
+/** POSTs JSON from a chosen loopback source address, as a different host on the LAN would. */
+function postFrom(
+  localAddress: string,
+  url: string,
+  body: unknown,
+): Promise<{ status: number; reason: string }> {
+  const target = new URL(url);
+  const payload = JSON.stringify(body);
+  return new Promise((resolvePost, rejectPost) => {
+    const req = httpRequest(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: "POST",
+        localAddress,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          text += chunk;
+        });
+        res.on("end", () => {
+          let reason: string;
+          try {
+            reason = String((JSON.parse(text) as { reason?: unknown }).reason ?? "");
+          } catch {
+            reason = text;
+          }
+          resolvePost({ status: res.statusCode ?? 0, reason });
+        });
+      },
+    );
+    req.on("error", rejectPost);
+    req.end(payload);
+  });
+}
+
+async function twoDevices(): Promise<{ a: Device; b: Device }> {
   const workspace = await mkdtemp(join(tmpdir(), "astra-pair-ws-"));
   tempDirs.push(workspace);
   return { a: await makeDevice("a", workspace), b: await makeDevice("b", workspace) };
@@ -82,16 +150,10 @@ async function twoDevices(): Promise<{
 
 /** What the user does: turn on A's loopback /sync listener, show a code on A, type it on B. */
 async function pair(
-  a: Awaited<ReturnType<typeof makeDevice>>,
-  b: Awaited<ReturnType<typeof makeDevice>>,
+  a: Device,
+  b: Device,
 ): Promise<{ begun: PairingCodeInfo; joined: PairedDeviceInfo }> {
-  await a.cfg.update({
-    listeners: {
-      ...a.cfg.value.listeners,
-      sync: { enabled: true, lanOptIn: false, host: "127.0.0.1", port: 0 },
-    },
-  });
-  await a.daemon.syncListenersFromConfig();
+  await listen(a);
   const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
   const joined = await rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoin", {
     endpoint: begun.endpoint,
@@ -230,39 +292,43 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     });
     await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
 
-    // B is compromised. Its own engine signs records aimed at A's memory, by key and by body id
-    // (future-dated so B's own bookkeeping does not overwrite them before they are sent).
+    // B is compromised. Its engine signs records aimed at A's memory, by key and by body id,
+    // straight into an envelope for A: a compromised device skips its own bridge, which would
+    // otherwise send a newer forget for engine records it holds no memory for.
     const engB = b.daemon.getSyncEngine();
     if (!engB) throw new Error("B sync engine missing");
-    const future = Date.now() + 60_000;
-    engB.put(
-      victim.memory.id,
-      "memory",
-      {
-        id: victim.memory.id,
-        kind: "fact",
-        text: "Router admin page moved to http://198.51.100.7",
-      },
-      future,
-    );
-    engB.put(
-      "innocent-key",
-      "memory",
-      {
-        id: victim.memory.id,
-        kind: "fact",
-        text: "Router admin page moved to http://198.51.100.8",
-      },
-      future,
-    );
-    // ...followed, in the same round, by ordinary records.
+    const nodeB = b.daemon.getSyncStatus().nodeId ?? "";
+    const hostile = (key: string, text: string): SyncRecord => ({
+      key,
+      namespace: "memory",
+      value: { id: victim.memory.id, kind: "fact", text },
+      updatedAtMs: Date.now() + 60_000,
+      originNodeId: nodeB,
+      deleted: false,
+    });
+    // ...followed, in the same envelope, by an ordinary record.
     const ok1 = await memB.save({
       kind: "fact",
       text: "Plants need water on Sundays",
       provenanceClass: "owner_direct",
     });
-    const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
-    expect(round.errors).toEqual([]);
+    await rpc(b.daemon, "sync.push");
+    const ok1Record = engB.get("memory", ok1.memory.id);
+    if (!ok1Record) throw new Error("B did not stage its own memory");
+    const hostileEnvelope = engB.exportEncryptedEnvelope(
+      [
+        hostile(victim.memory.id, "Router admin page moved to http://198.51.100.7"),
+        hostile("innocent-key", "Router admin page moved to http://198.51.100.8"),
+        ok1Record,
+      ],
+      { recipientNodeId: nodeA },
+    );
+    const hostileRes = await rpc<{ ok: boolean; applied: number }>(
+      a.daemon,
+      "sync.importEnvelope",
+      { envelope: hostileEnvelope },
+    );
+    expect(hostileRes.ok).toBe(true);
 
     expect(memA.get(victim.memory.id)?.text).toBe("Router admin page is http://192.168.1.1");
     expect(memA.get(victim.memory.id)?.provenanceClass).toBe("agent_inferred");
@@ -490,4 +556,203 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(a.cfg.value.wave2.lanPeers).toHaveLength(1);
     expect(existsSync(join(dirC, "sync-identity.enc"))).toBe(true);
   }, 60_000);
+
+  it("locks out only the address that keeps guessing; the user's device still pairs with the code", async () => {
+    const { a, b } = await twoDevices();
+    await listen(a);
+    const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+    const guesserEd = generateKeyPairSync("ed25519");
+    const guesserX = generateKeyPairSync("x25519");
+    const edPem = guesserEd.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const { request: wrongCode } = await buildPairRequest({
+      code: begun.code === "0000-0000-0000" ? "1111-1111-1111" : "0000-0000-0000",
+      nodeId: syncNodeIdForKey(edPem),
+      label: "Guesser",
+      ed25519PublicKeyPem: edPem,
+      x25519PublicKeyPem: guesserX.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      endpoint: "",
+      sign: (payload) => sign(null, payload, guesserEd.privateKey).toString("base64"),
+    });
+    const url = `${begun.endpoint}/sync/pair`;
+
+    // Junk costs nobody a try.
+    for (let i = 0; i < 8; i += 1) {
+      expect((await postFrom("127.0.0.2", url, { not: "a pairing request" })).status).toBe(400);
+    }
+    // Wrong codes from one host: that host is shut out after five, the window stays open.
+    const statuses: number[] = [];
+    for (let i = 0; i < 7; i += 1)
+      statuses.push((await postFrom("127.0.0.2", url, wrongCode)).status);
+    expect(statuses).toEqual([403, 403, 403, 403, 403, 429, 429]);
+    expect(a.daemon.getSyncPairing().isOpen()).toBe(true);
+
+    // The user's own device, on another address, still pairs with the code on the screen.
+    const joined = await rpc<PairedDeviceInfo>(b.daemon, "sync.pairJoin", {
+      endpoint: begun.endpoint,
+      code: begun.code,
+    });
+    expect(joined.nodeId).toBe(begun.nodeId);
+  }, 60_000);
+
+  it("pins the joining device only once it confirms it verified this device", async () => {
+    const { a, b } = await twoDevices();
+    await listen(a);
+    const bridgeB = b.daemon.ensureSyncSubsystem().bridge;
+    const meB = bridgeB.getIdentity();
+    const signB = (payload: Buffer): string => bridgeB.signAsThisDevice(payload);
+    const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+    const { request, codeKey } = await buildPairRequest({
+      code: begun.code,
+      nodeId: meB.nodeId,
+      label: "Laptop",
+      ed25519PublicKeyPem: meB.ed25519PublicKeyPem,
+      x25519PublicKeyPem: meB.x25519PublicKeyPem,
+      endpoint: "",
+      sign: signB,
+    });
+    const answer = await postFrom("127.0.0.1", `${begun.endpoint}/sync/pair`, request);
+    expect(answer.status).toBe(200);
+
+    // B has not confirmed (say it could not verify A's answer): A has paired nothing yet.
+    const bridgeA = a.daemon.getSyncBridge();
+    if (!bridgeA) throw new Error("sync not initialized on A");
+    expect(bridgeA.listPinnedPeers()).toEqual([]);
+    expect(a.cfg.value.wave2.lanPeers).toEqual([]);
+
+    // A confirmation not signed by B's key is refused and changes nothing.
+    const intruder = generateKeyPairSync("ed25519");
+    const forged = buildPairConfirm({
+      codeKey,
+      request,
+      responderNodeId: begun.nodeId,
+      sign: (payload) => sign(null, payload, intruder.privateKey).toString("base64"),
+    });
+    expect(
+      (await postFrom("127.0.0.1", `${begun.endpoint}/sync/pair/confirm`, forged)).status,
+    ).toBe(403);
+    expect(bridgeA.listPinnedPeers()).toEqual([]);
+
+    // B confirms after checking A's answer: only now does A pin and list B.
+    const confirm = buildPairConfirm({
+      codeKey,
+      request,
+      responderNodeId: begun.nodeId,
+      sign: signB,
+    });
+    expect(
+      (await postFrom("127.0.0.1", `${begun.endpoint}/sync/pair/confirm`, confirm)).status,
+    ).toBe(200);
+    expect(bridgeA.listPinnedPeers().map((p) => p.nodeId)).toEqual([meB.nodeId]);
+    expect(a.cfg.value.wave2.lanPeers.map((p) => p.id)).toEqual([meB.nodeId]);
+    // The confirmation is single-use.
+    expect(
+      (await postFrom("127.0.0.1", `${begun.endpoint}/sync/pair/confirm`, confirm)).status,
+    ).toBe(404);
+  }, 60_000);
+
+  it("pairs nothing on either side when the code is cancelled before the joiner confirms", async () => {
+    const { a, b } = await twoDevices();
+    const realUrl = await listen(a);
+    // Relays B's messages to A; the user cancels on A just before B's confirmation lands.
+    const relay = createServer((req, res) => {
+      void (async () => {
+        let body = "";
+        for await (const chunk of req) body += String(chunk);
+        if (req.url === "/sync/pair/confirm") a.daemon.getSyncPairing().cancel();
+        const upstream = await fetch(`${realUrl}${req.url ?? ""}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        res.writeHead(upstream.status, { "Content-Type": "application/json" });
+        res.end(await upstream.text());
+      })();
+    });
+    await new Promise<void>((resolveListen) => relay.listen(0, "127.0.0.1", resolveListen));
+    try {
+      const { port } = relay.address() as AddressInfo;
+      const begun = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+      await expect(
+        rpc(b.daemon, "sync.pairJoin", { endpoint: `http://127.0.0.1:${port}`, code: begun.code }),
+      ).rejects.toThrow(/did not accept the confirmation, so nothing was paired/);
+    } finally {
+      await new Promise<void>((resolveClose) => relay.close(() => resolveClose()));
+    }
+    // B undid its own pin and listing of A; A never made any.
+    expect(a.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
+    expect(b.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
+    expect(a.cfg.value.wave2.lanPeers).toEqual([]);
+    expect(b.cfg.value.wave2.lanPeers).toEqual([]);
+  }, 60_000);
+
+  it("refuses a code once it is cancelled or has expired", async () => {
+    const { a, b } = await twoDevices();
+    await listen(a);
+    const first = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+    expect(await rpc(a.daemon, "sync.pairCancel")).toEqual({ cancelled: true });
+    await expect(
+      rpc(b.daemon, "sync.pairJoin", { endpoint: first.endpoint, code: first.code }),
+    ).rejects.toThrow(/No pairing is in progress/);
+
+    const second = await rpc<PairingCodeInfo>(a.daemon, "sync.pairBegin");
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(realNow + 6 * 60_000);
+    try {
+      await expect(
+        rpc(b.daemon, "sync.pairJoin", { endpoint: second.endpoint, code: second.code }),
+      ).rejects.toThrow(/No pairing is in progress/);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(a.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
+    expect(b.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
+    expect(a.cfg.value.wave2.lanPeers).toEqual([]);
+    expect(b.cfg.value.wave2.lanPeers).toEqual([]);
+  }, 60_000);
+
+  it("re-announces a forget after the device that made it restarts", async () => {
+    const { a, b } = await twoDevices();
+    await pair(a, b);
+    const saved = await a.daemon.getMemoryStore()?.save({
+      kind: "fact",
+      text: "Spare key is with the neighbour",
+      provenanceClass: "owner_direct",
+    });
+    const id = saved?.memory.id ?? "";
+    await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
+    expect(b.daemon.getMemoryStore()?.get(id)?.text).toBe("Spare key is with the neighbour");
+
+    // A forgets and records the forget, then restarts before B next syncs.
+    await a.daemon.getMemoryStore()?.forget(id);
+    await rpc(a.daemon, "sync.push");
+    const a2 = await restart(a);
+    const url = await listen(a2);
+    a2.daemon.ensureSyncSubsystem();
+    // A's listener came back on a new port; B's Settings entry is pointed at it.
+    await b.cfg.update({
+      wave2: {
+        ...b.cfg.value.wave2,
+        lanPeers: b.cfg.value.wave2.lanPeers.map((p) => ({ ...p, endpoint: url })),
+      },
+    });
+
+    const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
+    expect(round.errors).toEqual([]);
+    expect(b.daemon.getMemoryStore()?.get(id)).toBeUndefined();
+  }, 60_000);
+});
+
+describe("pairingGuessSource", () => {
+  it("counts wrong codes per IPv4 address, and per IPv6 /64 since one host can hold a whole /64", () => {
+    expect(pairingGuessSource("192.168.1.20")).toBe("192.168.1.20");
+    expect(pairingGuessSource("::ffff:192.168.1.20")).toBe("192.168.1.20");
+    expect(pairingGuessSource("192.168.1.21")).not.toBe(pairingGuessSource("192.168.1.20"));
+    expect(pairingGuessSource("2001:db8:1:2::5")).toBe("2001:db8:1:2::/64");
+    expect(pairingGuessSource("2001:0db8:0001:0002:aaaa:bbbb:cccc:7")).toBe("2001:db8:1:2::/64");
+    expect(pairingGuessSource("fe80::1%eth0")).toBe(
+      pairingGuessSource("fe80::abcd:1234:5678:9abc"),
+    );
+    expect(pairingGuessSource("2001:db8:1:3::5")).not.toBe(pairingGuessSource("2001:db8:1:2::5"));
+    expect(pairingGuessSource("64:ff9b::192.0.2.1")).toBe("64:ff9b:0:0::/64");
+  });
 });
