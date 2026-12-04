@@ -2,7 +2,8 @@
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   isLockedDefaultRuleId,
@@ -186,6 +187,85 @@ function parseProviderModelSpec(spec: string): { provider: ProviderKind; modelId
     throw new Error(`Invalid provider or model in "${spec}".`);
   }
   return { provider, modelId };
+}
+
+/**
+ * Where readline shows its prompts: the CLI's own output, so that they go wherever everything
+ * else it prints goes (a terminal, or the stream a caller passed in).
+ */
+function promptOutputFor(out: CliOutputStream): NodeJS.WritableStream {
+  if (out === process.stdout) return process.stdout;
+  return new Writable({
+    write(chunk: Buffer | string, _encoding, done) {
+      out.write(chunk.toString());
+      done();
+    },
+  });
+}
+
+/**
+ * The lines typed into the interactive chat, none of them lost.
+ *
+ * readline hands a line to `question()` only while one is waiting. A line that arrives at any
+ * other moment, such as the next message typed while a reply is still coming in, is emitted as
+ * "line" and, with nobody listening, dropped. So every line is kept here as it arrives.
+ */
+class ChatLines {
+  private readonly rl: ReadlineInterface;
+  private readonly queued: string[] = [];
+  private waiter: ((line: string | null) => void) | null = null;
+  private ended = false;
+
+  constructor(rl: ReadlineInterface) {
+    this.rl = rl;
+    rl.on("line", (line: string) => {
+      const waiter = this.waiter;
+      if (waiter) {
+        this.waiter = null;
+        waiter(line);
+      } else {
+        this.queued.push(line);
+      }
+    });
+    rl.on("close", () => {
+      this.ended = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.(null);
+    });
+  }
+
+  /** Shows `prompt` and gives the oldest line not yet read; null once input has ended. */
+  next(prompt: string): Promise<string | null> {
+    const line = this.queued.shift();
+    if (line !== undefined) {
+      this.show(prompt);
+      return Promise.resolve(line);
+    }
+    return this.wait(prompt);
+  }
+
+  /**
+   * Shows `question` and gives the first line typed after it; null once input has ended.
+   * Lines typed before the question was shown stay queued for `next()`: an answer counts only
+   * when it was given to a question that had been seen.
+   */
+  answer(question: string): Promise<string | null> {
+    return this.wait(question);
+  }
+
+  private wait(prompt: string): Promise<string | null> {
+    if (this.ended) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      this.waiter = resolve;
+      this.show(prompt);
+    });
+  }
+
+  private show(prompt: string): void {
+    this.rl.setPrompt(prompt);
+    this.rl.prompt();
+  }
 }
 
 export async function runCli(
@@ -1323,16 +1403,13 @@ export async function runCli(
         throw new Error("Usage: astra run <prompt>");
       }
 
-      const promptConfirm = async (
-        question: string,
-        activeRl?: ReturnType<typeof createInterface>,
-      ): Promise<string> => {
-        if (activeRl) {
-          return (await activeRl.question(question)).trim();
+      const promptConfirm = async (question: string, chatLines?: ChatLines): Promise<string> => {
+        if (chatLines) {
+          return ((await chatLines.answer(question)) ?? "").trim();
         }
         const promptRl = createInterface({
           input: stdinStream,
-          output: process.stdout,
+          output: promptOutputFor(out),
         });
         try {
           return (await promptRl.question(question)).trim();
@@ -1343,7 +1420,7 @@ export async function runCli(
 
       const sendWithConsent = async (
         textToSend: string,
-        activeRl?: ReturnType<typeof createInterface>,
+        chatLines?: ChatLines,
       ): Promise<unknown> => {
         let lastTargetKey = "";
         const resolveConsent = (
@@ -1449,7 +1526,7 @@ export async function runCli(
           }
           const answer = await promptConfirm(
             `${msg}\nSend prompts for this session to this off-machine model? [y/N] `,
-            activeRl,
+            chatLines,
           );
           if (!/^(?:y|yes)$/i.test(answer)) {
             throw new Error("Off-machine inference aborted: consent not granted.", {
@@ -1481,17 +1558,15 @@ export async function runCli(
       // Interactive REPL mode for `astra chat` without positional prompt.
       const rl = createInterface({
         input: stdinStream,
-        output: process.stdout,
+        output: promptOutputFor(out),
       });
+      const chatLines = new ChatLines(rl);
       try {
         out.write("Astra Navi CLI chat (type /exit to quit, /new to reset)\n");
         for (;;) {
-          let line: string;
-          try {
-            line = (await rl.question("you> ")).trim();
-          } catch {
-            break;
-          }
+          const typed = await chatLines.next("you> ");
+          if (typed === null) break;
+          const line = typed.trim();
           if (!line) continue;
           if (line === "/exit" || line === "/quit") break;
           if (line === "/new") {
@@ -1509,7 +1584,7 @@ export async function runCli(
             out.write("[new conversation]\n");
             continue;
           }
-          await sendWithConsent(line, rl);
+          await sendWithConsent(line, chatLines);
           out.write("\n");
         }
       } finally {
