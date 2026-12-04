@@ -48,7 +48,23 @@ export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
-const PORTABLE_ENCRYPTED_FILES = new Set(["memory.enc", "conversations.enc", "her.db"]);
+/**
+ * Sealed listener and A2A state: listener tokens (config-secrets.enc), issued client
+ * tokens, and this node's A2A identity and enrolled peers. Without them a restored profile
+ * has listeners that refuse to start, revoked clients, and a new A2A identity no peer knows.
+ */
+const SEALED_LISTENER_FILES = [
+  "config-secrets.enc",
+  "listener-clients.enc",
+  "a2a-identity.enc",
+  "a2a-peers.enc",
+] as const;
+const PORTABLE_ENCRYPTED_FILES = new Set<string>([
+  "memory.enc",
+  "conversations.enc",
+  "her.db",
+  ...SEALED_LISTENER_FILES,
+]);
 
 export interface ProfileBackupCryptoOptions {
   passphrase?: string;
@@ -75,6 +91,7 @@ export const PROFILE_STATE_FILES = [
   "play-log.json",
   "her.db",
   "key-slots.json",
+  ...SEALED_LISTENER_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);
