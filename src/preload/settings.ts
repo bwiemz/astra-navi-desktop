@@ -100,6 +100,12 @@ const bridge: SettingsBridge = {
       view: SettingsView;
       error?: string;
     }>,
+  approveMcpDrift: (id: string, fingerprint: string) =>
+    ipcRenderer.invoke("mcp:approve-drift", id, fingerprint) as Promise<{
+      ok: boolean;
+      view: SettingsView;
+      error?: string;
+    }>,
   importPersonaCard: () =>
     ipcRenderer.invoke("settings:import-persona-card") as Promise<
       { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }

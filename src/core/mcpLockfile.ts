@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { McpToolDescriptor } from "./mcpClient.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -81,6 +81,38 @@ export interface McpLockfileToolInput {
 
 export function mcpLockfilePath(baseDir: string): string {
   return join(baseDir, MCP_LOCKFILE_NAME);
+}
+
+/** How the user starts the pins over when the lockfile does not open. */
+export const MCP_PINS_RESET_COMMAND = "astra mcp reset-pins --yes";
+
+/**
+ * The lockfile is there but does not open (damaged, or sealed with another key). Every MCP
+ * server is refused until the user resets it: pinning afresh unasked would trust whatever
+ * each server offers now.
+ */
+export class McpLockfileUnreadableError extends Error {
+  constructor(fileName: string, cause?: unknown) {
+    super(
+      `The MCP tool pins ("${fileName}") do not open, so every MCP server is refused. ` +
+        `To start them over, run \`${MCP_PINS_RESET_COMMAND}\`: the damaged file is kept ` +
+        "aside, and each server's tools are pinned afresh at its next connect.",
+      { cause },
+    );
+    this.name = "McpLockfileUnreadableError";
+  }
+}
+
+/**
+ * A short fingerprint of the tool definitions a server now offers (canonical JSON of each
+ * tool's name, description and input schema, by name). Approving a change names it, so
+ * what is pinned is what was shown, not whatever the server offers a moment later.
+ */
+export function mcpToolsFingerprint(tools: readonly McpLockfileToolInput[]): string {
+  const snapshots = tools
+    .map((tool) => normalizeToolSnapshot(tool))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash("sha256").update(canonicalJson(snapshots), "utf8").digest("hex").slice(0, 16);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -327,17 +359,22 @@ export class McpLockfileStore {
     return entry ? cloneCanonicalValue(entry) : undefined;
   }
 
-  /** Throws, leaving nothing pinned in memory changed, when the lockfile is there but unreadable. */
+  /**
+   * Throws `McpLockfileUnreadableError`, leaving nothing pinned in memory changed, when the
+   * lockfile is there but does not open or is not a lockfile.
+   */
   async load(): Promise<McpToolsLockfile> {
     if (!this.filePath) return this.snapshot();
     if (this.sealed) {
-      // Throws when the sealed copy is there but does not open.
-      const text = await this.sealed.read();
-      if (text === null) {
-        this.data = emptyLockfile(this.now().toISOString());
-        return this.snapshot();
+      let text: string | null;
+      try {
+        // Throws when the sealed copy is there but does not open.
+        text = await this.sealed.read();
+        if (text !== null) this.data = this.parseLockfile(text, this.sealed.sealedName);
+      } catch (err) {
+        throw new McpLockfileUnreadableError(this.sealed.sealedName, err);
       }
-      this.data = this.parseLockfile(text, this.sealed.sealedName);
+      if (text === null) this.data = emptyLockfile(this.now().toISOString());
       return this.snapshot();
     }
     try {
@@ -350,8 +387,32 @@ export class McpLockfileStore {
         this.data = emptyLockfile(this.now().toISOString());
         return this.snapshot();
       }
-      throw err;
+      throw new McpLockfileUnreadableError(basename(this.filePath), err);
     }
+  }
+
+  /**
+   * Starts the pins over, only when the lockfile does not open: the damaged copy is kept
+   * beside it under another name, and each server's tools are pinned afresh at its next
+   * connect. A lockfile that opens is left alone (`reset: false`): a changed server is
+   * approved on its own, after its changes are shown.
+   */
+  async resetUnreadable(): Promise<{ reset: boolean }> {
+    try {
+      await this.load();
+      return { reset: false };
+    } catch (err) {
+      if (!(err instanceof McpLockfileUnreadableError)) throw err;
+    }
+    this.data = emptyLockfile(this.now().toISOString());
+    if (!this.sealed && this.filePath) {
+      const aside = `${this.filePath}.unopened-${Date.now()}`;
+      await rename(this.filePath, aside);
+      console.warn(`[mcp] "${basename(this.filePath)}" did not open; it is kept as "${aside}".`);
+    }
+    // A sealed copy that did not open is moved aside by the write itself (`SealedDocument`).
+    await this.save();
+    return { reset: true };
   }
 
   private parseLockfile(text: string, where: string): McpToolsLockfile {

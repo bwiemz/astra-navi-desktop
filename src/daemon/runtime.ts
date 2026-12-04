@@ -63,7 +63,7 @@ import {
   type EcosystemSubsystemHandle,
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
-import { McpHub } from "../core/mcpClient.ts";
+import { McpHub, type McpPendingDriftReview, type McpServerConfig } from "../core/mcpClient.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
@@ -3450,6 +3450,89 @@ export class AstraDaemon {
     };
   }
 
+  /** The MCP servers the saved settings say to connect (enabled, and reachable offline). */
+  private activeMcpServers(): McpServerConfig[] {
+    return this.config.value.mcp.servers.filter(
+      (s) => s.enabled !== false && !this.offlineCoordinator?.shouldSkipRemoteMcp(s.transport),
+    );
+  }
+
+  private requireMcpHub(): McpHub {
+    if (!this.mcpHub) throw new Error("MCP is not running in this daemon.");
+    return this.mcpHub;
+  }
+
+  /**
+   * MCP servers refused because their tools changed since they were pinned: what changed,
+   * and the fingerprint to approve. With `refresh`, each saved server is tried again first,
+   * so a change made since the last try shows.
+   */
+  async mcpPendingDrift(options: { refresh?: boolean } = {}): Promise<{
+    pending: McpPendingDriftReview[];
+    errors: Record<string, string>;
+  }> {
+    const hub = this.requireMcpHub();
+    if (options.refresh) await hub.syncServers(this.activeMcpServers());
+    const pending = hub.pendingDriftReviews();
+    const waiting = new Set(pending.map((review) => review.serverId));
+    const errors: Record<string, string> = {};
+    for (const status of hub.statusSnapshot()) {
+      if (status.error && !waiting.has(status.id)) errors[status.id] = status.error;
+    }
+    return { pending, errors };
+  }
+
+  /**
+   * The user's yes to a changed MCP server: pins the definitions it offers, if they are the
+   * ones shown (`fingerprint`), then connects it. Refuses, pinning nothing, otherwise.
+   */
+  async approveMcpDrift(
+    serverId: string,
+    fingerprint: string,
+  ): Promise<{ approved: true; connected: boolean; tools: string[]; error: string | null }> {
+    const hub = this.requireMcpHub();
+    if (!serverId.trim()) throw new Error("Name the MCP server to approve.");
+    if (!fingerprint.trim()) {
+      throw new Error("Give the fingerprint shown with the changes (astra mcp pending).");
+    }
+    // A daemon that has not tried the server since it started has nothing to compare yet.
+    if (!hub.pendingDriftReviews().some((review) => review.serverId === serverId)) {
+      await hub.syncServers(this.activeMcpServers());
+    }
+    const result = await hub.approveReviewedDrift(serverId, fingerprint);
+    if (!result.approved) throw new Error(result.reason);
+    const connected = await hub.connectServer(serverId);
+    return {
+      approved: true,
+      connected: connected.ok,
+      tools: connected.tools.map((tool) => tool.name),
+      error: connected.error ?? null,
+    };
+  }
+
+  /**
+   * Starts the MCP tool pins over, only when the lockfile does not open (the damaged copy is
+   * kept aside); then each saved server is connected and pinned afresh.
+   */
+  async resetMcpPins(): Promise<{ reset: boolean; connected: string[]; detail: string }> {
+    const hub = this.requireMcpHub();
+    const { reset } = await hub.resetUnreadableLockfile();
+    if (!reset) {
+      return {
+        reset: false,
+        connected: [],
+        detail:
+          "The MCP tool pins open; nothing was reset. Approve a changed server on its own (astra mcp pending).",
+      };
+    }
+    const synced = await hub.syncServers(this.activeMcpServers());
+    return {
+      reset: true,
+      connected: synced.connected,
+      detail: "The MCP tool pins were started over; the damaged file is kept beside them.",
+    };
+  }
+
   /**
    * The user's yes to fetching the recall model: saved, then the model is fetched (or, when
    * already here, loaded). With `wait` this returns once that finished or failed.
@@ -3963,6 +4046,13 @@ export class AstraDaemon {
         if (!this.offlineCoordinator) return { replayed: 0, failed: 0, remaining: 0, skippedOffline: false };
         return this.offlineCoordinator.replayOutbox();
       },
+      "mcp.drift.list": (params) => this.mcpPendingDrift({ refresh: params["refresh"] === true }),
+      "mcp.drift.approve": (params) =>
+        this.approveMcpDrift(
+          typeof params["serverId"] === "string" ? params["serverId"] : "",
+          typeof params["fingerprint"] === "string" ? params["fingerprint"] : "",
+        ),
+      "mcp.pins.reset": () => this.resetMcpPins(),
       "plugins.list": () => this.listPlugins(),
       "plugins.approve": (params) => {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"] : "";

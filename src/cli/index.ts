@@ -125,6 +125,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
+      "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
       "  astra plugin list | status | approve <id> | revoke <id> [--json]",
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> | purge <kind> --yes | forget <item-id> [--json]",
       "  astra dream status | enable | disable | run [--json]",
@@ -775,6 +776,80 @@ export async function runCli(
       }
 
       throw new Error(`Unknown offline subcommand: ${sub}`);
+    }
+
+    if (cmd === "mcp") {
+      if (sub === "pending" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.drift.list", { refresh: true }),
+          (d) => d.mcpPendingDrift({ refresh: true }),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["mcpPendingDrift"]>>;
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+          return 0;
+        }
+        if (res.pending.length === 0) {
+          out.write("No MCP server is waiting for its changed tools to be approved.\n");
+        }
+        for (const review of res.pending) {
+          out.write(`${review.summary}\n\n`);
+          out.write(
+            `Approve with: astra mcp approve ${review.serverId} --fingerprint ${review.fingerprint}\n\n`,
+          );
+        }
+        for (const [id, message] of Object.entries(res.errors)) {
+          out.write(`${id}: ${message}\n`);
+        }
+        return 0;
+      }
+
+      if (sub === "approve") {
+        const serverId = positional[2] ?? "";
+        const fingerprint = typeof flags["fingerprint"] === "string" ? flags["fingerprint"] : "";
+        if (!serverId || !fingerprint) {
+          throw new Error(
+            "Usage: astra mcp approve <serverId> --fingerprint <fingerprint>   (shown by astra mcp pending)",
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.drift.approve", { serverId, fingerprint }),
+          (d) => d.approveMcpDrift(serverId, fingerprint),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["approveMcpDrift"]>>;
+        out.write(
+          asJson
+            ? `${JSON.stringify(res, null, 2)}\n`
+            : `Pinned the tools "${serverId}" offers now.` +
+                (res.connected
+                  ? ` Connected: ${res.tools.join(", ") || "no tools"}.\n`
+                  : ` Not connected: ${res.error ?? "unknown error"}.\n`),
+        );
+        return 0;
+      }
+
+      if (sub === "reset-pins") {
+        if (flags["yes"] !== true) {
+          throw new Error(
+            "Usage: astra mcp reset-pins --yes   (only when the MCP tool pins do not open; each server is then pinned afresh)",
+          );
+        }
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("mcp.pins.reset"),
+          (d) => d.resetMcpPins(),
+        );
+        const res = result as Awaited<ReturnType<AstraDaemon["resetMcpPins"]>>;
+        out.write(asJson ? `${JSON.stringify(res, null, 2)}\n` : `${res.detail}\n`);
+        return res.reset ? 0 : 1;
+      }
+
+      throw new Error(`Unknown mcp subcommand: ${sub}`);
     }
 
     if (cmd === "plugin" || cmd === "plugins") {

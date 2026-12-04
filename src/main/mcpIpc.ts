@@ -34,8 +34,10 @@ export function buildMcpServerViews(
   servers: readonly McpServerConfig[],
   hub: McpHub | null,
 ): McpServerView[] {
+  const reviews = new Map((hub?.pendingDriftReviews() ?? []).map((r) => [r.serverId, r]));
   return servers.map((server) => {
     const status = hub?.statusFor(server.id);
+    const review = reviews.get(server.id);
     const tools = (status?.tools ?? []).map((tool) => ({
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
@@ -59,6 +61,9 @@ export function buildMcpServerViews(
       toolCount: tools.length,
       tools,
       error: status?.error ?? null,
+      ...(review
+        ? { pendingChange: { fingerprint: review.fingerprint, summary: review.summary } }
+        : {}),
     };
   });
 }
@@ -260,6 +265,37 @@ export function registerMcpIpc(deps: McpIpcDeps): void {
       }
       if (!hub.getClient(wanted)) {
         hub.registerServer(cfg);
+      }
+      const res = await hub.connectServer(wanted);
+      return {
+        ok: res.ok,
+        view: deps.settingsView(),
+        ...(res.error ? { error: res.error } : {}),
+      };
+    },
+  );
+
+  // The user's yes to a server whose tools changed since they were pinned, after Settings
+  // showed what changed. Only the definitions shown (by fingerprint) are pinned.
+  ipcMain.handle(
+    "mcp:approve-drift",
+    async (
+      event,
+      id: unknown,
+      fingerprint: unknown,
+    ): Promise<{ ok: boolean; view: SettingsView; error?: string }> => {
+      fromSettings(event);
+      const wanted = typeof id === "string" ? id.trim() : "";
+      const hub = deps.mcpHub();
+      if (!hub) {
+        return { ok: false, view: deps.settingsView(), error: "MCP hub is not running." };
+      }
+      const approved = await hub.approveReviewedDrift(
+        wanted,
+        typeof fingerprint === "string" ? fingerprint : "",
+      );
+      if (!approved.approved) {
+        return { ok: false, view: deps.settingsView(), error: approved.reason };
       }
       const res = await hub.connectServer(wanted);
       return {

@@ -756,6 +756,13 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
   return null;
 }
 
+/**
+ * Sealed files whose owner copes with a damaged copy itself, by refusing only its own
+ * feature with a way to reset it, so one that does not open does not stop the start:
+ * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`).
+ */
+const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
+
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;
   try {
@@ -1807,11 +1814,26 @@ export class EncryptedStore {
     assertNoSymlinkFilesInDataDir(this.dataDir);
 
     const entries = readdirSync(this.dataDir, { withFileTypes: true });
+    const selfChecked: string[] = [];
+    let verified = 0;
     for (const entry of entries) {
       if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      if (SELF_CHECKED_SEALED_FILES.has(entry.name)) {
+        selfChecked.push(entry.name);
+        continue;
+      }
       const targetPath = join(this.dataDir, entry.name);
       const raw = readFileNoFollowSync(targetPath).toString("utf8");
       this.unseal(raw, entry.name);
+      verified += 1;
+    }
+    // A damaged one of these is not taken for the wrong key once her own files have opened
+    // with it: its owner refuses just that feature and says how to reset it. Alone, they are
+    // all there is to tell the key by, so they are checked like any other.
+    if (verified === 0) {
+      for (const name of selfChecked) {
+        this.unseal(readFileNoFollowSync(join(this.dataDir, name)).toString("utf8"), name);
+      }
     }
 
     const dbPath = join(this.dataDir, "her.db");

@@ -358,6 +358,8 @@ export interface McpServerView {
   toolCount: number;
   tools: McpToolSummaryView[];
   error: string | null;
+  /** Refused because its tools changed since they were pinned: what changed, to approve or not. */
+  pendingChange?: { fingerprint: string; summary: string };
 }
 
 /** Form payload submitted from Settings to add a new external MCP server. */
@@ -635,6 +637,11 @@ export interface SettingsBridge {
   setMcpAlwaysOffer(id: string, on: boolean): Promise<SettingsView>;
   /** Reconnects an external MCP server and refreshes its tool list. */
   reconnectMcpServer(id: string): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
+  /** Pins the changed tools a refused MCP server offers, if they are the ones shown, and connects it. */
+  approveMcpDrift(
+    id: string,
+    fingerprint: string,
+  ): Promise<{ ok: boolean; view: SettingsView; error?: string }>;
   /** Opens a file picker to import a Character Card (.json or .png) and applies its persona. */
   importPersonaCard(): Promise<
     { ok: true; canceled: false; view: SettingsView; name: string } | { ok: false; canceled: boolean; error?: string }
