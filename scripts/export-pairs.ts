@@ -4,6 +4,14 @@
  *   npm run export-pairs -- round4-small round4-standard --out lessons.jsonl
  *   npm run export-pairs -- --format sft --teacher-only round4-standard --out sft.jsonl
  *   npm run export-pairs -- --pairs-out pairs.jsonl --sft-out sft.jsonl --traces ~/.local/share/ai-chan/traces.jsonl
+ *   npm run export-pairs -- --format sft --live ~/.local/share/astra-navi --out sft.jsonl
+ *
+ * `--traces` takes her data folder, or the traces.jsonl in it, or any other file of records.
+ * In her data folder the records are sealed (`traces.enc` and its closed segments), so it is
+ * opened with her key the way the daemon opens it: ASTRA_NAVI_PASSPHRASE when that is set,
+ * otherwise the OS keyring. `--live` adds the examples she set aside herself while records were
+ * kept (`TrainingSink`), sealed the same way. A plain copy an older version left there is
+ * sealed first, as her next start would do; nothing else in the folder is changed.
  *
  * Formats:
  * - "raw" (default): corrected and clean trajectory summaries (backward compatible).
@@ -11,11 +19,13 @@
  * - "sft": Qwen ChatML + character spans ready for `train/lora.py`.
  */
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { loadReport } from "../evals/files.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
 import { createFleetTools } from "../src/core/fleetTools.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
@@ -26,8 +36,11 @@ import {
   type SpecialistDomain,
 } from "../src/core/loraAgents.ts";
 import { createNoticeTools } from "../src/core/noticeTools.ts";
+import { distilledSftFile, tracesFile, trainingPairsFile } from "../src/core/paths.ts";
 import { buildSystemPrompt, EVERY_ABILITY, FORM_TYPED } from "../src/core/persona.ts";
 import { createPhoneTools } from "../src/core/phoneTools.ts";
+import { sealedNameFor } from "../src/core/sealedFile.ts";
+import { resolveDefaultEncryptedStoreOptions } from "../src/core/secrets.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
 import {
   cleanExamples,
@@ -35,9 +48,11 @@ import {
   correctedPairs,
   type TurnTrace,
 } from "../src/core/trace.ts";
+import { TraceFile } from "../src/core/traceFile.ts";
 import {
   extractReportTrainingData,
   extractTrainingData,
+  TrainingSink,
   type PreferencePair,
   type SftExample,
   type SftTemplate,
@@ -95,6 +110,7 @@ let includeNoTool = false;
 let maxOffered: number | undefined;
 const reports: string[] = [];
 const traceFiles: string[] = [];
+const liveFolders: string[] = [];
 for (let index = 0; index < args.length; index += 1) {
   const arg = args[index] ?? "";
   if (arg === "--out") out = args[(index += 1)] ?? null;
@@ -137,14 +153,91 @@ for (let index = 0; index < args.length; index += 1) {
     }
     maxOffered = raw;
   } else if (arg === "--traces") traceFiles.push(args[(index += 1)] ?? "");
+  else if (arg === "--live") liveFolders.push(args[(index += 1)] ?? "");
   else if (arg.startsWith("--")) {
     console.error(`Unknown option ${arg}.`);
     process.exit(1);
   } else reports.push(arg);
 }
-if (reports.length === 0 && traceFiles.length === 0) {
-  console.error("Name at least one report of her test suite, or a file of records with --traces.");
+if (reports.length === 0 && traceFiles.length === 0 && liveFolders.length === 0) {
+  console.error(
+    "Name at least one report of her test suite, records with --traces, or her data folder with --live.",
+  );
   process.exit(1);
+}
+
+const stores = new Map<string, EncryptedStore>();
+
+/** Her key for `folder`, found as the daemon finds it: ASTRA_NAVI_PASSPHRASE, else the OS keyring. */
+function storeFor(folder: string): EncryptedStore {
+  const dataDir = resolve(folder);
+  let enc = stores.get(dataDir);
+  if (!enc) {
+    try {
+      enc = new EncryptedStore(resolveDefaultEncryptedStoreOptions({ dataDir }));
+      enc.verifyKeyAccess();
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      console.error(`Her sealed records in ${dataDir} could not be opened: ${why}`);
+      process.exit(1);
+    }
+    stores.set(dataDir, enc);
+  }
+  return enc;
+}
+
+/** Whether `folder` holds a sealed segment of the log kept plain in `plainFile` by older versions. */
+async function holdsSealed(folder: string, plainFile: string): Promise<boolean> {
+  const stem = basename(sealedNameFor(plainFile), ".enc");
+  const names = await readdir(folder).catch(() => [] as string[]);
+  return names.some(
+    (name) =>
+      name === `${stem}.enc` ||
+      (name.startsWith(`${stem}-`) && /^\d+$/.test(name.slice(stem.length + 1, -".enc".length))),
+  );
+}
+
+/** One JSON record to a line; lines that are not JSON are skipped. */
+function parseLines(text: string): unknown[] {
+  return text
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as unknown];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/**
+ * The records named by `path`: her data folder or the traces.jsonl in it (sealed there, or plain
+ * when an older version kept them), or any other file of records, read as it is.
+ */
+async function readTraces(path: string): Promise<TurnTrace[]> {
+  const isFolder = (await stat(path).catch(() => null))?.isDirectory() ?? false;
+  const folder = isFolder ? path : dirname(path);
+  const kept = tracesFile(folder);
+  if (isFolder || resolve(path) === resolve(kept)) {
+    const traceFile = new TraceFile(kept);
+    if (await holdsSealed(folder, kept)) await traceFile.useEncryptedStore(storeFor(folder));
+    return traceFile.readAll();
+  }
+  return parseLines(await readFile(path, "utf8")) as TurnTrace[];
+}
+
+/** The pairs and examples she set aside herself while records were kept in `folder`. */
+async function readLive(folder: string): Promise<{ pairs: PreferencePair[]; sft: SftExample[] }> {
+  const sink = new TrainingSink({
+    pairsFile: trainingPairsFile(folder),
+    sftFile: distilledSftFile(folder),
+  });
+  const sealed =
+    (await holdsSealed(folder, trainingPairsFile(folder))) ||
+    (await holdsSealed(folder, distilledSftFile(folder)));
+  if (sealed) await sink.useEncryptedStore(storeFor(folder));
+  return { pairs: await sink.readPairs(), sft: await sink.readSft() };
 }
 
 const toolSchemas = chatTemplate === "qwen3.5" ? buildCatalogSchemas() : undefined;
@@ -212,16 +305,7 @@ for (const name of reports) {
   }
 }
 for (const file of traceFiles) {
-  const traces = (await readFile(file, "utf8"))
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line) as TurnTrace];
-      } catch {
-        return [];
-      }
-    });
+  const traces = await readTraces(file);
   takeRaw(traces, file, true);
   const extracted = extractTrainingData(traces, {
     from: file,
@@ -236,6 +320,11 @@ for (const file of traceFiles) {
   });
   pairs.push(...extracted.pairs);
   sft.push(...extracted.sft);
+}
+for (const folder of liveFolders) {
+  const live = await readLive(folder);
+  pairs.push(...live.pairs);
+  sft.push(...live.sft);
 }
 
 function matchesDomain(example: SftExample, domain: SpecialistDomain): boolean {
