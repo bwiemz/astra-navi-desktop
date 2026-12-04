@@ -43,11 +43,13 @@ import {
   extractBearerToken,
   formatHostForUrl,
   isMemoryInAccessScope,
+  listenerTokenWeakness,
   normalizeClientIp,
   scrubSecretsRecursive,
   validateHttpHostHeader,
   validateHttpOriginHeader,
   validateListenerBindHost,
+  weakListenerTokenMessage,
   type ListenerTokenInput,
   type LocalApiScope,
   type MemoryAccessScope,
@@ -831,13 +833,17 @@ export class LocalApiServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+    // Only failed sign-ins spend this per-address budget. Once it is used up, the address
+    // is refused unless it presents a strong token: someone guessing from the same address
+    // (every loopback client shares one) cannot lock out a client holding a strong token,
+    // and cannot go on guessing a weak one.
+    const preAuthKey = `ip:${clientIp}`;
+    const overBudget = this.preAuthLimiter.check(preAuthKey);
+    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization), {
+      strongOnly: !overBudget.allowed,
+    });
     if (!identity) {
-      // Only failed sign-ins spend this per-address budget, and a valid token is checked
-      // before it: someone guessing from the same address (every loopback client shares
-      // one) cannot lock out a client that holds a token. Tokens are 256-bit random, so
-      // the budget is there to slow noise, not to make a token guessable.
-      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      const preAuthRate = overBudget.allowed ? this.preAuthLimiter.consume(preAuthKey) : overBudget;
       if (!preAuthRate.allowed) {
         this.sendJson(
           res,
@@ -1426,6 +1432,14 @@ export function registerEcosystemSubsystem(
       ? "Hands-off mode is on: satellite input is refused until it is turned off."
       : null;
 
+  /**
+   * A token typed or pasted into config.json may be short or patterned. Such a listener is
+   * not started (its status says why); the other listeners and the daemon carry on.
+   */
+  const refuseWeakToken = (listenerName: string, token: string): void => {
+    const weakness = listenerTokenWeakness(token);
+    if (weakness) throw new Error(weakListenerTokenMessage(listenerName, weakness));
+  };
   const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
     if (!ctxRef) return;
     const ctx = ctxRef;
@@ -1466,6 +1480,7 @@ export function registerEcosystemSubsystem(
             if (!mc.bearerToken.trim()) {
               throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
             }
+            refuseWeakToken("The MCP server", mc.bearerToken);
             const mcpMemoryScope = {
               namespaces: mc.allowedNamespaces,
               visibilities: mc.allowedVisibilities,
@@ -1627,6 +1642,7 @@ export function registerEcosystemSubsystem(
             if (!wc.authToken.trim()) {
               throw new Error("Wyoming listener requires an explicit auth token before enabling.");
             }
+            refuseWeakToken("The Wyoming bridge", wc.authToken);
             const nextWyoming = deps.wyomingFactory
               ? await deps.wyomingFactory({
                   host: bindCheck.host,
@@ -1690,6 +1706,7 @@ export function registerEcosystemSubsystem(
             if (!lc.bearerToken.trim()) {
               throw new Error("Local API listener requires an explicit bearer token before enabling.");
             }
+            refuseWeakToken("The Local API", lc.bearerToken);
             const apiMemoryScope = {
               namespaces: lc.allowedNamespaces,
               visibilities: lc.allowedVisibilities,

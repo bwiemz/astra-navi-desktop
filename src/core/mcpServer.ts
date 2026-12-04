@@ -324,13 +324,16 @@ export class McpServer {
     return Boolean(this.options.bearerToken && this.options.bearerToken.trim().length > 0);
   }
 
-  private authenticateHttpRequest(authHeader: string | string[] | undefined): AuthenticatedMcpIdentity | null {
+  private authenticateHttpRequest(
+    authHeader: string | string[] | undefined,
+    options: { strongOnly?: boolean } = {},
+  ): AuthenticatedMcpIdentity | null {
     if (!this.hasConfiguredHttpTokens()) {
       return null;
     }
     const presented = extractBearerToken(authHeader);
     if (!presented) return null;
-    const verified = this.tokenRegistry.verify(presented);
+    const verified = this.tokenRegistry.verify(presented, options);
     if (!verified) return null;
     return {
       tokenId: verified.id,
@@ -2003,11 +2006,16 @@ export class McpServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    const authIdentity = this.authenticateHttpRequest(req.headers.authorization);
+    // Only failed sign-ins spend this per-address budget. Once it is used up, only a strong
+    // token gets in: guessing from a shared address can neither lock out a client holding
+    // a strong token nor go on guessing a weak one.
+    const preAuthKey = `ip:${clientIp}`;
+    const overBudget = this.preAuthLimiter.check(preAuthKey);
+    const authIdentity = this.authenticateHttpRequest(req.headers.authorization, {
+      strongOnly: !overBudget.allowed,
+    });
     if (!authIdentity) {
-      // Only failed sign-ins spend this per-address budget, and a valid token is checked
-      // before it, so guessing from a shared address cannot lock out a client with a token.
-      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      const preAuthRate = overBudget.allowed ? this.preAuthLimiter.consume(preAuthKey) : overBudget;
       if (!preAuthRate.allowed) {
         this.sendHttpJson(
           res,

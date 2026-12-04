@@ -1009,6 +1009,17 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
       }),
     ).rejects.toThrow();
 
+    // A weak token typed into config.json by hand cannot be turned on: Settings says why.
+    await config.update({
+      listeners: {
+        ...config.value.listeners,
+        localApi: { ...config.value.listeners.localApi, bearerToken: "my-local-api-token" },
+      },
+    });
+    await expect(
+      saveHandler(validEvent, { listeners: { localApi: { enabled: true } } }),
+    ).rejects.toThrow(/Local API token is too weak \(it is 18 characters long/);
+
     // Generate token returns raw token once, never exposes it in settings:load or support bundle
     const genRes = (await genTokenHandler(validEvent, "localApi")) as {
       ok: boolean;

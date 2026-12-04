@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_unreadable_local_api_12345678";
-const MCP_TOKEN = "astra_tok_unreadable_mcp_server_1234567";
+const API_TOKEN = generateListenerToken();
+const MCP_TOKEN = generateListenerToken();
 const A2A_TOKEN = "astra_tok_unreadable_a2a_listener_123456";
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
 

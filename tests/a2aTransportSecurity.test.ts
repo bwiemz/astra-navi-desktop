@@ -11,6 +11,7 @@ import { A2aPolicyEngine } from "../src/core/a2aPolicyEngine.ts";
 import { A2aTransport, validateA2aPeerUrl, type A2aSignedEnvelope } from "../src/core/a2aTransport.ts";
 import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
 import { certDerSha256 } from "../src/core/lanOffload.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { canonicalJsonBytes } from "../src/core/pluginSdk.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { collectConfigRedactionLists, buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
@@ -355,12 +356,15 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     const kpB = genEd25519();
     const certA = genCert("a2a-lim-a");
     const certB = genCert("a2a-lim-b");
-    const tokB = "astra_tok_a2a_limits_b_1234";
+    const tokB = generateListenerToken();
+    // A second, weak token Bob also accepts (as if typed by hand).
+    const weakTokB = "astra_tok_a2a_limits_b_1234";
     let nowMs = 5_000_000;
 
     const srvB = new A2aTransport({
       nodeId: "bob",
       bearerToken: tokB,
+      tokens: [{ id: "weak", token: weakTokB, scopes: ["a2a:exchange"] }],
       tls: { keyPem: certB.keyPem, certPem: certB.certPem },
       trustedPeers: { alice: kpA.publicKey },
       trustedPeerCerts: { alice: certA.sha256 },
@@ -500,6 +504,24 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     }
     expect(guessStatuses[0]).toBe(401);
     expect(guessStatuses.at(-1)).toBe(429);
+    // Over the budget, guessing the weak token right gets the same 429 as guessing wrong.
+    const weakClient = new A2aTransport({
+      nodeId: "alice",
+      bearerToken: "astra_tok_a_unused_1234",
+      peerBearerTokens: { bob: weakTokB },
+      tls: { keyPem: certA.keyPem, certPem: certA.certPem },
+      trustedPeers: { bob: kpB.publicKey },
+      trustedPeerCerts: { bob: certB.sha256 },
+      privateKeyPem: kpA.privateKey,
+      publicKeyPem: kpA.publicKey,
+      requestTimeoutMs: 1000,
+    });
+    const weakOverBudget = await weakClient.send(startedB.url, {
+      targetPeerId: "bob",
+      skillId: "meeting.schedule",
+      payload: { weak: true },
+    });
+    expect(weakOverBudget.status).toBe(429);
     const signedIn = await clientA.send(startedB.url, {
       targetPeerId: "bob",
       skillId: "meeting.schedule",

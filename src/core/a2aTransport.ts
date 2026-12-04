@@ -1068,10 +1068,15 @@ export class A2aTransport {
       }
 
       // Only failed sign-ins (bad or missing certificate or token) spend this per-address
-      // budget, and only after the credentials were checked: one busy enrolled peer, or
-      // someone guessing behind the same address, cannot lock out a peer that signs in.
+      // budget. Once it is used up, only a peer with a strong token gets in: one busy
+      // enrolled peer, or someone guessing behind the same address, can neither lock out a
+      // peer that signs in nor go on guessing a weak token.
+      const preAuthKey = `ip:${clientIp}`;
+      const overBudget = this.preAuthLimiter.check(preAuthKey);
       const refuse = (status: number, error: string): void => {
-        const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+        const preAuthRate = overBudget.allowed
+          ? this.preAuthLimiter.consume(preAuthKey)
+          : overBudget;
         if (!preAuthRate.allowed) {
           sendJson(
             res,
@@ -1104,7 +1109,10 @@ export class A2aTransport {
         return;
       }
 
-      const authIdentity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+      const authIdentity = this.tokenRegistry.verify(
+        extractBearerToken(req.headers.authorization),
+        { strongOnly: !overBudget.allowed },
+      );
       if (!authIdentity) {
         refuse(401, "Unauthorized");
         return;

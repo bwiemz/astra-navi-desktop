@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_per_client_local_api_1234567";
-const MCP_TOKEN = "astra_tok_per_client_mcp_server_123456";
-const WYOMING_TOKEN = "astra_tok_per_client_wyoming_12345678";
+const API_TOKEN = generateListenerToken();
+const MCP_TOKEN = generateListenerToken();
+const WYOMING_TOKEN = generateListenerToken();
 
 interface Issued {
   client: { id: string; label: string };

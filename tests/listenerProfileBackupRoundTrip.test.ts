@@ -8,11 +8,12 @@ import { A2A_IDENTITY_FILE, A2A_PEERS_FILE } from "../src/core/a2aTrustStore.ts"
 import { CONFIG_SECRETS_FILE } from "../src/core/configSecrets.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_backup_local_api_1234567890";
+const API_TOKEN = generateListenerToken();
 const A2A_TOKEN = "astra_tok_backup_a2a_listener_12345678";
 const PROBE = { platform: "linux" as const, safeStorageAvailable: true, hasSecretService: true };
 

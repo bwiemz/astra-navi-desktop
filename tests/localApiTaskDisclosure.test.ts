@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import type { MemoryVisibility } from "../src/core/listenerSecurity.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -11,7 +12,7 @@ const RPC_CTX: DaemonRpcContext = { emitEvent: () => undefined, principal: "owne
 const PRIVATE_TITLE = "Reply to Dana about TITLE_BIOPSY_RESULT";
 const PRIVATE_TASK = "Summarise the email from Dana: TASK_EMAIL_DERIVED_FACT";
 const PRIVATE_OUTPUT = "Dana wrote that OUTPUT_PRIVATE_DIAGNOSIS is confirmed.";
-const API_TOKEN = "astra_tok_task_disclosure_1234567890";
+const API_TOKEN = generateListenerToken();
 
 async function enableLocalApi(
   daemon: AstraDaemon,

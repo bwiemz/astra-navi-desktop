@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { CONFIG_SECRETS_FILE } from "../src/core/configSecrets.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_sealed_local_api_1234567890";
-const MCP_TOKEN = "astra_tok_sealed_mcp_server_123456789";
+const API_TOKEN = generateListenerToken();
+const MCP_TOKEN = generateListenerToken();
 const A2A_TOKEN = "astra_tok_sealed_a2a_listener_12345678";
-const WYOMING_TOKEN = "astra_tok_sealed_wyoming_1234567890";
+const WYOMING_TOKEN = generateListenerToken();
 const ALL_TOKENS = [API_TOKEN, MCP_TOKEN, A2A_TOKEN, WYOMING_TOKEN];
 
 describe("Listener tokens and the A2A TLS key are sealed, never left in plain text", () => {

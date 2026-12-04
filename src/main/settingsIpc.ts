@@ -34,6 +34,7 @@ import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../core/languages.
 import type { ListenersRuntimeStatus } from "../core/localApiServer.ts";
 import {
   generateListenerToken,
+  listenerTokenWeakness,
   MCP_STDIO_IN_DAEMON_ERROR,
   validateListenerBindHost,
 } from "../core/listenerSecurity.ts";
@@ -947,6 +948,19 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
           if (next.wyoming.enabled && !next.wyoming.authToken.trim()) {
             throw new Error("Generate an auth token before enabling Wyoming.");
+          }
+          // A token typed into config.json by hand may be weak; the listener would refuse
+          // to start with it, so say so here.
+          const weakTokens: [boolean, string, string][] = [
+            [next.localApi.enabled, "Local API", next.localApi.bearerToken],
+            [next.mcpServer.enabled, "MCP server", next.mcpServer.bearerToken],
+            [next.wyoming.enabled, "Wyoming", next.wyoming.authToken],
+          ];
+          for (const [enabled, name, token] of weakTokens) {
+            const weakness = enabled ? listenerTokenWeakness(token) : null;
+            if (weakness) {
+              throw new Error(`The ${name} token is too weak (${weakness}). Generate a new one.`);
+            }
           }
           return next;
         })()
