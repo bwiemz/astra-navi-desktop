@@ -852,13 +852,19 @@ export class LocalEngine {
         this.nativeLocalSession(systemPrompt, {
           download: this.boundToLocalModel(sessionOptions?.taskId),
         }) as unknown as Promise<ChatSessionLike>,
+      // This adapter is "on this machine": what it is given (local-only work included) goes to
+      // her own model, or to an inference server on this computer, never to one elsewhere.
       sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
-        this.sideQuestion(instructions, text, signal),
-      isAvailable: async () => ({
-        ok: await this.isDownloaded(),
-        ...(await this.isDownloaded() ? {} : { reason: "Local GGUF model not yet downloaded." }),
-      }),
-      hasModelReady: () => this.hasLocalModelSync(),
+        this.activeRemoteConfig() && !this.inferenceServerIsHere()
+          ? this.localModelSideQuestion(instructions, text, signal)
+          : this.sideQuestion(instructions, text, signal),
+      isAvailable: () => {
+        const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
+        return Promise.resolve(
+          ok ? { ok } : { ok, reason: "Local GGUF model not yet downloaded." },
+        );
+      },
+      hasModelReady: () => this.hasLocalModelSync() || this.inferenceServerIsHere(),
       getModelLabel: () => this.loaded?.label ?? String(this.options.choice),
       getContextWindow: () => this.options.contextSize,
     };
@@ -1409,7 +1415,20 @@ export class LocalEngine {
   private boundToLocalModel(taskId?: string): boolean {
     if (!this.modelRouter) return true;
     const id = taskId?.trim() || this.activeTaskId;
+    // With an inference server chosen, the local model is where a task goes only if it is
+    // bound there by name; the default binding then means that server, not this model.
+    if (this.options.inference?.provider === "openai-compatible") {
+      return this.modelRouter.getExplicitBinding(id)?.provider === "local-llama";
+    }
     return this.modelRouter.getBinding(id).provider === "local-llama";
+  }
+
+  /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
+  private inferenceServerIsHere(): boolean {
+    const remote = this.activeRemoteConfig();
+    if (!remote) return false;
+    const checked = classifyInferenceEndpoint(remote.baseUrl);
+    return checked.ok && !checked.leavesMachine;
   }
 
   /** The files `choice` may name, with and without a graphics card ("auto" differs). */
@@ -2371,6 +2390,15 @@ export class LocalEngine {
         this.answering = false;
       }
     }
+    return this.localModelSideQuestion(instructions, text, signal);
+  }
+
+  /** `sideQuestion` asked of her own model only, never of an inference server; null if none. */
+  private async localModelSideQuestion(
+    instructions: string,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     const { loaded } = this;
     // Not while the model is being put away: work begun now would lose it half-way.
     if (!loaded || this.disposed || this.answering || this.unloading) return null;
