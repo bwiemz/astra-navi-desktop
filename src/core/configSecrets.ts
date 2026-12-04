@@ -1,3 +1,5 @@
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 
@@ -153,6 +155,17 @@ export function sealedSecretsText(secrets: readonly ConfigSecret[]): string {
   return JSON.stringify({ version: 1, secrets });
 }
 
-export async function writeSealedSecrets(enc: EncryptedStore, text: string): Promise<void> {
-  await enc.writeEncrypted(CONFIG_SECRETS_FILE, text);
+/**
+ * Seals the secrets, or deletes the file when there are none: settings without a secret keep no
+ * sealed file, so a new install is not tied to its key before it holds anything worth sealing.
+ */
+export async function writeSealedSecrets(
+  enc: EncryptedStore,
+  secrets: readonly ConfigSecret[],
+): Promise<void> {
+  if (secrets.length === 0) {
+    await rm(join(enc.dataDir, CONFIG_SECRETS_FILE), { force: true });
+    return;
+  }
+  await enc.writeEncrypted(CONFIG_SECRETS_FILE, sealedSecretsText(secrets));
 }

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import {
+  type ConfigSecret,
   putSecrets,
   readSealedSecrets,
   sealedSecretsText,
@@ -691,11 +692,11 @@ export class ConfigStore {
     this.current = { ...this.current, ...patch };
     this.onChange?.();
     const enc = this.enc;
-    let secretsText: string | null = null;
+    let secrets: ConfigSecret[] = [];
     let snapshot: string;
     if (enc) {
       const plain: unknown = JSON.parse(JSON.stringify(this.current));
-      secretsText = sealedSecretsText(takeSecrets(plain));
+      secrets = takeSecrets(plain);
       snapshot = JSON.stringify(plain, null, 2);
     } else {
       snapshot = JSON.stringify(this.current, null, 2);
@@ -704,8 +705,9 @@ export class ConfigStore {
       .catch(() => undefined)
       .then(async () => {
         // The secrets are sealed before the file that no longer holds them is written.
-        if (enc && secretsText !== null && secretsText !== this.sealedSecrets) {
-          await writeSealedSecrets(enc, secretsText);
+        const secretsText = sealedSecretsText(secrets);
+        if (enc && secretsText !== this.sealedSecrets) {
+          await writeSealedSecrets(enc, secrets);
           this.sealedSecrets = secretsText;
         }
         await mkdir(dirname(this.file), { recursive: true });

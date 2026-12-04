@@ -107,11 +107,13 @@ export interface SealedLogOptions {
 }
 
 const DEFAULT_SEGMENT_CHARS = 1024 * 1024;
+const SEGMENT_DIGITS = 10;
 
 /**
  * A file of one JSON record to a line, appended to. Sealed, it is kept in segments: the
- * open one (`traces.enc`) and closed ones (`traces-<time>-<random>.enc`), each sealed whole,
- * so an append re-seals at most one segment however long the record grows.
+ * open one (`traces.enc`) and closed ones (`traces-0000000001.enc`, numbered in the order they
+ * were closed), each sealed whole, so an append re-seals at most one segment however long the
+ * record grows.
  */
 export class SealedLog {
   readonly plainFile: string;
@@ -120,6 +122,8 @@ export class SealedLog {
   private enc: EncryptedStore | null = null;
   /** The open segment's text, once read. */
   private open: string | null = null;
+  /** The number the next closed segment takes, once the folder has been looked at. */
+  private nextSegment: number | null = null;
   private writing: Promise<void> = Promise.resolve();
 
   constructor(plainFile: string, options: SealedLogOptions = {}) {
@@ -132,9 +136,23 @@ export class SealedLog {
     return `${this.stem}.enc`;
   }
 
-  private closedName(): string {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    return `${this.stem}-${stamp}-${randomBytes(4).toString("hex")}.enc`;
+  private async closedName(enc: EncryptedStore): Promise<string> {
+    if (this.nextSegment === null) {
+      let last = 0;
+      for (const name of await this.segmentNames(enc)) {
+        const number = this.segmentNumber(name);
+        if (number !== null && number > last) last = number;
+      }
+      this.nextSegment = last + 1;
+    }
+    const name = `${this.stem}-${String(this.nextSegment).padStart(SEGMENT_DIGITS, "0")}.enc`;
+    this.nextSegment += 1;
+    return name;
+  }
+
+  private segmentNumber(name: string): number | null {
+    const digits = name.slice(this.stem.length + 1, -".enc".length);
+    return name.startsWith(`${this.stem}-`) && /^\d+$/.test(digits) ? Number(digits) : null;
   }
 
   /**
@@ -144,6 +162,7 @@ export class SealedLog {
   useEncryptedStore(enc: EncryptedStore): Promise<void> {
     this.enc = enc;
     this.open = null;
+    this.nextSegment = null;
     return this.queue(() => this.sealLegacy());
   }
 
@@ -163,7 +182,7 @@ export class SealedLog {
       throw error;
     }
     if (legacy.length > 0) {
-      const name = this.closedName();
+      const name = await this.closedName(enc);
       await enc.writeEncrypted(name, legacy);
       if (!(await enc.readEncrypted(name)).equals(legacy)) {
         throw new Error(`Could not verify the sealed copy "${name}".`);
@@ -196,7 +215,7 @@ export class SealedLog {
       }
       let current = await this.readOpen(enc);
       if (current.length > 0 && current.length + lines.length > this.segmentChars) {
-        await enc.writeEncrypted(this.closedName(), current);
+        await enc.writeEncrypted(await this.closedName(enc), current);
         current = "";
       }
       current += lines;
@@ -213,9 +232,8 @@ export class SealedLog {
       if (isMissing(error)) return [];
       throw error;
     }
-    const closed = names
-      .filter((name) => name.startsWith(`${this.stem}-`) && name.endsWith(".enc"))
-      .sort();
+    // Zero-padded numbers, so sorting the names puts them in the order they were closed.
+    const closed = names.filter((name) => this.segmentNumber(name) !== null).sort();
     return names.includes(this.openName) ? [...closed, this.openName] : closed;
   }
 
@@ -260,6 +278,7 @@ export class SealedLog {
         }
       }
       this.open = enc ? "" : null;
+      this.nextSegment = null;
     });
   }
 
