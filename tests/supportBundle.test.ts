@@ -270,6 +270,37 @@ describe("redacted support bundle", () => {
     ).toThrow(/unredacted API token/);
   });
 
+  it("collectConfigRedactionLists scrubs what a user connected a plugin to (tokens, passwords, URLs)", () => {
+    const lists = collectConfigRedactionLists({
+      wave2: {
+        pluginConnections: {
+          "home-assistant-mqtt": {
+            destinations: ["http://192.168.50.10:8123"],
+            settings: { haUrl: "http://192.168.50.10:8123", haToken: "ha-long-lived-token-abc123" },
+          },
+          "obs-cohost": {
+            destinations: [],
+            settings: { obsPassword: "obs-pw-xyz789", obsUrl: "ws://127.0.0.1:4455" },
+          },
+          "homelab-ops": {
+            destinations: ["192.168.50.14:9100"],
+            settings: { homelabHealthUrls: ["http://192.168.50.14:9100/metrics"] },
+          },
+        },
+      },
+    });
+    expect(lists.credentials).toEqual(
+      expect.arrayContaining(["ha-long-lived-token-abc123", "obs-pw-xyz789"]),
+    );
+    expect(lists.identifiers).toEqual(
+      expect.arrayContaining([
+        "http://192.168.50.10:8123",
+        "192.168.50.14:9100",
+        "http://192.168.50.14:9100/metrics",
+      ]),
+    );
+  });
+
   it("collectConfigRedactionLists extracts all provider keys, short/numeric secrets, and custom endpoints, and scopes true/info exemptions strictly to mcpEnvLiterals", () => {
     const lists = collectConfigRedactionLists(
       {

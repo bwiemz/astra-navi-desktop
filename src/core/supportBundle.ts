@@ -265,6 +265,15 @@ export interface ConfigRedactionSource {
   };
   wave2?: {
     lanPeers?: readonly { id?: string | null; label?: string | null; endpoint?: string | null }[];
+    pluginConnections?: Readonly<
+      Record<
+        string,
+        {
+          destinations?: readonly string[];
+          settings?: Readonly<Record<string, string | number | boolean | readonly string[]>>;
+        }
+      >
+    >;
   };
   mcp?: {
     servers?: readonly {
@@ -297,7 +306,26 @@ export function collectConfigRedactionLists(
       .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
       .map((entry) => entry.trim());
 
+  // What a user connected a plugin to: its settings may hold tokens and passwords (secrets)
+  // and service URLs (identifiers); any of them is scrubbed wherever it appears as text.
+  const pluginConnections = Object.values(config.wave2?.pluginConnections ?? {});
+  const pluginSettingStrings = (key: (name: string) => boolean): string[] =>
+    pluginConnections.flatMap((c) =>
+      Object.entries(c?.settings ?? {}).flatMap(([name, value]) =>
+        !key(name)
+          ? []
+          : typeof value === "string"
+            ? [value]
+            : Array.isArray(value)
+              ? value.filter((v): v is string => typeof v === "string")
+              : [],
+      ),
+    );
+  const looksLikeUrlSetting = (name: string): boolean =>
+    /(url|urls|host|hosts|endpoint)$/i.test(name);
+
   const credentials = nonEmpty([
+    ...pluginSettingStrings((name) => !looksLikeUrlSetting(name)),
     config.search?.braveApiKey,
     config.inference?.apiKey,
     config.providers?.openai?.apiKey,
@@ -325,6 +353,8 @@ export function collectConfigRedactionLists(
     ...(config.agenda?.calendars ?? []).map((c) => c?.source),
     ...mcpServers.map((s) => s?.url),
     ...(config.wave2?.lanPeers ?? []).flatMap((p) => [p?.id, p?.label, p?.endpoint]),
+    ...pluginConnections.flatMap((c) => c?.destinations ?? []),
+    ...pluginSettingStrings(looksLikeUrlSetting),
     options.stationUsername,
     ...(config.fleet?.machines ?? []).flatMap((m) => [m?.name, m?.host, m?.user]),
     ...mcpRedaction.identifiers,
