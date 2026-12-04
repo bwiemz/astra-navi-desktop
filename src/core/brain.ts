@@ -42,7 +42,13 @@ import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { type ActionPreview, TOOLS, type PolicyContext, type RequestSummary } from "./permissions.ts";
+import {
+  type ActionPreview,
+  LOCAL_ONLY_RESULT_TOOLS,
+  TOOLS,
+  type PolicyContext,
+  type RequestSummary,
+} from "./permissions.ts";
 import {
   offMachineConsentKey,
   type BeforeModelStepContext,
@@ -2769,6 +2775,10 @@ export class Brain {
       },
       signal: () => this.abort?.signal,
       ran: (toolName) => {
+        // What it returns stays on this computer (a memory, a notification, an agenda entry):
+        // from now on every turn of this conversation stays on this machine, whatever model
+        // the task is bound to, a one-turn override or consent, until a new conversation.
+        if (LOCAL_ONLY_RESULT_TOOLS.has(toolName)) deps.engine.markSessionLocalOnly?.();
         if (
           ACTION_TOOLS.has(toolName) ||
           (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))

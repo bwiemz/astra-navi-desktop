@@ -536,6 +536,97 @@ describe("cloud routing leaks: a session that recalled saved memories is not esc
   });
 });
 
+describe("cloud routing leaks: a session that read local-only data stays on this machine", () => {
+  /**
+   * A daemon on the local model whose stand-in looks the locker combination up through the
+   * real recall tool when asked to, so the session has read a saved memory.
+   */
+  async function sessionThatRecalled(): Promise<CloudDaemon & { toolResults: string[] }> {
+    const started = await startCloudDaemon({ bindDefaultToOpenAi: false });
+    const memory = started.daemon.getMemoryStore();
+    if (!memory) throw new Error("no memory store");
+    await memory.save({
+      kind: "fact",
+      text: "The gym locker combination is 31-7-22.",
+      source: "explicit",
+      reason: "test",
+    });
+    const toolResults: string[] = [];
+    const script = (text: string): ScriptedLocalTurn =>
+      /look up/i.test(text)
+        ? {
+            calls: [{ name: TOOLS.recall, params: { query: "gym locker combination" } }],
+            reply: () => "[[neutral]] Your gym locker combination is 31-7-22.",
+          }
+        : { reply: () => "[[neutral]] Answered here, on this computer." };
+    const engine = started.daemon.getEngine() as unknown as {
+      nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+    };
+    engine.nativeLocalSession = (systemPrompt: string) =>
+      Promise.resolve(new ScriptedLocalSession(systemPrompt, script, toolResults));
+    await started.daemon.sendChat({
+      taskId: "default",
+      text: "Look up my gym locker combination.",
+    });
+    expect(toolResults.some((result) => result.includes("31-7-22"))).toBe(true);
+    expect(started.cloud.modelRequests()).toEqual([]);
+    return { ...started, toolResults };
+  }
+
+  it("keeps a turn local after the task is rebound to a cloud model and the turn has consent", async () => {
+    const { daemon, cloud, rpc } = await sessionThatRecalled();
+
+    await rpc("model.bindTask", { taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const result = await daemon.sendChat({
+      taskId: "default",
+      text: "Now plan the gym trip for me.",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(bodiesContaining(cloud, "31-7-22")).toEqual([]);
+    expect(result.reply).toContain("on this computer");
+    expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(false);
+    const blocked = auditEntries(daemon, "model_call_blocked");
+    expect(blocked.map((entry) => `${entry.provider}:${entry.modelId}`)).toEqual([
+      "openai:gpt-4.1",
+    ]);
+    expect(blocked[0]?.disclosedDataKinds).toEqual([]);
+  });
+
+  it("keeps a one-turn --model override with consent local in that session", async () => {
+    const { daemon, cloud } = await sessionThatRecalled();
+
+    const result = await daemon.sendChat({
+      taskId: "default",
+      text: "Plan the gym trip on the cloud model.",
+      modelOverride: "openai:gpt-4.1",
+      cloudConsent: true,
+    });
+
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(result.reply).toContain("on this computer");
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
+
+  it("lets a new conversation go to the rebound cloud model again (control)", async () => {
+    const { daemon, cloud, rpc } = await sessionThatRecalled();
+
+    await rpc("chat.new");
+    await rpc("model.bindTask", { taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    await daemon.sendChat({
+      taskId: "default",
+      text: "Plan the gym trip for me.",
+      cloudConsent: true,
+    });
+
+    expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
+  });
+});
+
 describe("cloud routing leaks: consent covers the model it was given for, not an escalation", () => {
   /** Bound to OpenAI, with Anthropic enabled as the model a cascade escalates to. */
   async function escalatingToAnthropic(): Promise<CloudDaemon> {
