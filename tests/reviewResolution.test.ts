@@ -47,6 +47,7 @@ vi.mock("electron", () => {
 
 import { runCli } from "../src/cli/index.ts";
 import type { DreamingReport, DreamingWindowState } from "../src/core/memoryDreamer.ts";
+import { keyedDigest } from "../src/core/sealedColumns.ts";
 import { packVector } from "../src/core/store.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -121,14 +122,16 @@ async function harness(): Promise<Harness> {
   };
   await rpc("dreaming.setEnabled", { enabled: true });
   const storeVector = (id: string, vector: Float32Array): void => {
-    daemon
-      .getStore()
-      ?.run(
-        "INSERT OR REPLACE INTO memory_vectors (id, kind, hash, vector) VALUES (?, 'passage', ?, ?)",
-        id,
-        `test-${id}`,
-        packVector(vector),
-      );
+    const store = daemon.getStore();
+    if (!store) throw new Error("expected the daemon's store");
+    // Sealed and keyed as Recall writes them: her.db refuses plain vectors once it is encrypted.
+    const enc = store.getEncryptedStore();
+    store.run(
+      "INSERT OR REPLACE INTO memory_vectors (id, kind, hash, vector) VALUES (?, 'passage', ?, ?)",
+      id,
+      enc ? keyedDigest(enc, "memory-vector", `test-${id}`) : `test-${id}`,
+      packVector(vector, enc),
+    );
   };
   return {
     daemon,
