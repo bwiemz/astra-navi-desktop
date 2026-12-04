@@ -25,6 +25,7 @@ import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
   classifyInferenceEndpoint,
+  providerSendsToBindingBaseUrl,
   scrubJsonValueStrings,
   type BeforeModelStepHook,
   type ChatSessionLike,
@@ -279,6 +280,14 @@ class CascadeAwareSession implements ChatSessionLike {
   }
 }
 
+/** Why a binding for `provider` cannot carry an address of its own (`baseUrl`). */
+export function unusedBindingBaseUrlMessage(provider: ProviderKind): string {
+  if (provider === "anthropic" || provider === "gemini") {
+    return `A ${provider} binding cannot have a baseUrl of its own: ${provider} requests always go to providers.${provider}.baseUrl, the address its key was configured for. Change that setting instead.`;
+  }
+  return `A ${provider} binding cannot have a baseUrl: ${provider} is the built-in model on this computer. To use a model server, bind openai or mlx with that baseUrl.`;
+}
+
 export class ModelRouter {
   private readonly providers = new Map<ProviderKind, ProviderAdapter>();
   private readonly scopedAdapters = new Map<string, ProviderAdapter>();
@@ -498,12 +507,18 @@ export class ModelRouter {
     preset?: OpenAiServerPreset;
     apiKeyRef?: string;
   }): ModelBinding {
+    // An address the provider would not send to is refused, not kept: shown on the badge
+    // and in the consent question, it would name a host the request never goes to.
+    const baseUrl = input.baseUrl?.trim();
+    if (baseUrl && !providerSendsToBindingBaseUrl(input.provider)) {
+      throw new Error(unusedBindingBaseUrlMessage(input.provider));
+    }
     const taskId = input.taskId.trim() || "default";
     const binding: ModelBinding = {
       taskId,
       provider: input.provider,
       modelId: input.modelId.trim() || "auto",
-      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       ...(input.preset ? { preset: input.preset } : {}),
       ...(input.apiKeyRef ? { apiKeyRef: input.apiKeyRef } : {}),
       pinnedAt: new Date().toISOString(),

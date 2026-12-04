@@ -140,6 +140,34 @@ describe("Off-Machine Badge Locality, Dynamic Persona Prompt & Settings Disclosu
     }
   });
 
+  it("describes a binding's own address only for a provider that sends there", () => {
+    const defaults = new ConfigStore(join(tmpdir(), "nonexistent-badge-cfg.json")).value;
+    const providers = {
+      ...defaults.providers,
+      anthropic: { ...defaults.providers.anthropic, baseUrl: "https://anthropic.gateway.example" },
+      gemini: { ...defaults.providers.gemini, baseUrl: "https://gemini.gateway.example" },
+    };
+    const proxy = "https://model-proxy.example.net";
+    const hostOf = (binding: Parameters<typeof describeEffectiveInferenceLocality>[0]["binding"]) =>
+      describeEffectiveInferenceLocality({ inference: defaults.inference, binding, providers })
+        .host;
+
+    // Anthropic and Gemini send to their configured address, whatever a binding says.
+    expect(hostOf({ provider: "anthropic", modelId: "claude-sonnet-4-5", baseUrl: proxy })).toBe(
+      "anthropic.gateway.example",
+    );
+    expect(hostOf({ provider: "gemini", modelId: "gemini-2.5-pro", baseUrl: proxy })).toBe(
+      "gemini.gateway.example",
+    );
+    // An OpenAI-compatible or MLX binding is sent to its own address (control).
+    expect(hostOf({ provider: "openai", modelId: "other-model", baseUrl: proxy })).toBe(
+      "model-proxy.example.net",
+    );
+    expect(hostOf({ provider: "mlx", modelId: "m", baseUrl: "http://127.0.0.1:9090" })).toBe(
+      "127.0.0.1:9090",
+    );
+  });
+
   it("keeps local buildSystemPrompt 100% byte-identical and updates identity intro cleanly for off-machine models", () => {
     const baseline = buildSystemPrompt(TEST_ENV, "(none)", "en", 1);
     const localWithArg = buildSystemPrompt(TEST_ENV, "(none)", "en", 1, undefined, undefined, {

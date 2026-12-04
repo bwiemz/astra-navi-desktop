@@ -68,6 +68,14 @@ export interface ProviderAdapter {
   dispose?(): Promise<void> | void;
 }
 
+/**
+ * The address an adapter sends a model's requests to, as the adapter itself reports it.
+ * What is shown for a route (badge, consent) is described from this, never from a binding.
+ */
+export function adapterBaseUrl(adapter: ProviderAdapter, modelId: string): string | undefined {
+  return adapter.getModelSpec(modelId).baseUrl?.trim() || undefined;
+}
+
 export function isLocalOnlyLocality(locality: ProviderLocality): boolean {
   return locality === "local-gguf" || locality === "local-loopback";
 }

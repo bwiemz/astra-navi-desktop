@@ -54,7 +54,12 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import { isLocalOnlyLocality, type ProviderKind, type ProviderLocality } from "./providers/types.ts";
+import {
+  adapterBaseUrl,
+  isLocalOnlyLocality,
+  type ProviderKind,
+  type ProviderLocality,
+} from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
@@ -1291,11 +1296,14 @@ export class LocalEngine {
     if (this.modelRouter && binding) {
       try {
         const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+        // Described from the adapter the turn is sent to, at the address it sends to: the
+        // badge and the consent key name that host, whatever the binding says.
+        const baseUrl = adapterBaseUrl(resolved.adapter, resolved.binding.modelId);
         activeRoute = {
           provider: resolved.adapter.id,
           modelId: resolved.binding.modelId,
           locality: resolved.adapter.locality,
-          baseUrl: resolved.binding.baseUrl,
+          ...(baseUrl ? { baseUrl } : {}),
         };
         downgradedToLocal =
           resolved.downgradedFrom !== undefined && isLocalOnlyLocality(resolved.adapter.locality);
