@@ -29,13 +29,18 @@ Each fix has a regression test that failed before the fix.
   - Redirects are followed only within the same scheme, host and port, for every model, speech, vision and OCR server.
   - Local-only work never reaches an off-machine OpenAI-compatible server.
   - Scrubbing now also covers card numbers, SSNs, IBANs and stated passwords.
-- **Sync:** pairing with a one-time code works end to end between two daemons. Device ids are bound to signing keys. Forgets propagate.
+- **Sync:** pairing with a one-time code works end to end between two daemons. Device ids are bound to signing keys. Forgets propagate. Opening or refreshing the Workbench no longer creates a sync identity, and a peer that is only listed, never paired, makes none at the next start. The Settings sync summary counts only devices really paired.
+- **Offline mode:** going offline now disconnects remote (HTTP) MCP servers and puts their reconnection in the sealed outbox, kept across restarts; `astra offline replay`, Settings' replay, or a connectivity check that finds the network reconnects them. Before, nothing was ever put in the outbox.
+- **Vault RAG:** folders approved in the Workbench are now read into the index the daemon searches (`memory.search` and `HybridPipeline`); before, that index stayed empty. Reindex reads them again into it, and a revoked folder stops being searched at once, also after a restart.
+- **Restart:** idle dreaming and offline auto-detection, once turned on, run again after a restart. Before, both stayed idle until some other setting changed.
+- **Memory import:** there is now a way to use it: `astra memory import <file>` (the `memory.import` RPC), with `astra memory export [--format jsonld|yaml|markdown] [--out <file>]` to make the file. JSON-LD and YAML exports import; the Markdown export is for reading and is refused with a message. Imported notes, links and episodes are marked `imported` and arrive unpinned, whatever the file claims. A note already here is never replaced, owner rules are not imported, and a file with anything malformed, poisoned or marked untrusted or `local-only` is refused before anything is written.
 - **Workflows and agent queue:**
   - A step runs exactly the invocation that was approved.
   - Pause, cancel, takeover and a 30-minute default timeout stop the running job.
   - Regex checks are bounded.
   - A follow-through correction keeps the model and consent of the turn it corrects.
 - **Listeners:** the `/v1/tasks` listing is scoped to what the token may see. The taint latch and hands-off apply to every listener. Listener secrets are sealed and included in profile backups.
+- **Profile backups:** a `.anprof` backup now also holds the conversation in progress, her journal, compiled skills, the offline outbox and the MCP tool pins; before, a restore lost them. Recorded workflows, missions' step outputs and the sync identity are still not included, and the README now says so.
 - **Connectors, dreaming and import:**
   - An imported `SOUL.md` is held for review and never applied unasked.
   - Contradictions found while dreaming are queued for you.

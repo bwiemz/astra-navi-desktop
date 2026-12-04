@@ -63,13 +63,14 @@ export interface Wave2PluginView {
 export interface Wave2Snapshot {
   generatedAt: string;
   vaultRoots: VaultRootStatus[];
+  /** This device's sync identity, or null while none exists (made only by pairing or a sync). */
   localNode: {
     nodeId: string;
     publicKeyFingerprint: string;
     publicKeyPem: string;
     recordCount: number;
     protections: string[];
-  };
+  } | null;
   lanPeers: LanPeerView[];
   plugins: Wave2PluginView[];
 }

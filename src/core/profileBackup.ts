@@ -64,6 +64,18 @@ const SEALED_LISTENER_FILES = [
  * version wrote: her agenda, reminders, missions and the habits she noticed.
  */
 const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "routines.enc"] as const;
+/**
+ * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
+ * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
+ * and the MCP tool pins (without them a changed server would be pinned afresh, not refused).
+ */
+const SEALED_SESSION_FILES = [
+  "conversation.enc",
+  "journal.enc",
+  "compiled-skills.enc",
+  "offline-outbox.enc",
+  "mcp-tools.lock.enc",
+] as const;
 const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "memory.enc",
   "conversations.enc",
@@ -71,6 +83,7 @@ const PORTABLE_ENCRYPTED_FILES = new Set<string>([
   "content-key.enc",
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
+  ...SEALED_SESSION_FILES,
 ]);
 
 export interface ProfileBackupCryptoOptions {
@@ -104,6 +117,7 @@ export const PROFILE_STATE_FILES = [
   // client tokens, and the A2A identity and peers.
   ...SEALED_LISTENER_FILES,
   ...SEALED_STATE_FILES,
+  ...SEALED_SESSION_FILES,
 ] as const;
 
 const ALLOWED_FILENAMES = new Set<string>(PROFILE_STATE_FILES);

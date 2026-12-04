@@ -112,22 +112,27 @@ export function renderWorkbenchWave2Panel(
   const syncCard = el("div", "card stack");
   const syncHead = el("div", "card-header");
   const syncTitle = el("div");
+  const localNode = snapshot.localNode;
   syncTitle.append(
     el("h2", undefined, "Encrypted LAN PeerStateSyncEngine Nodes (E2E Sync)"),
     el(
       "p",
       "muted",
-      `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${snapshot.localNode.nodeId} · Key fp ${snapshot.localNode.publicKeyFingerprint} · ${snapshot.localNode.recordCount} CRDT record(s)`,
+      localNode
+        ? `Sync identity sealed via EncryptedStore (sync-identity.enc; inbound /sync listener is opt-in & off by default) · Local Node: ${localNode.nodeId} · Key fp ${localNode.publicKeyFingerprint} · ${localNode.recordCount} CRDT record(s)`
+        : "Sync is not set up on this device: it has no sync identity yet. One is made only when you pair a device with a one-time code (astra sync pair-code on one, astra sync pair on the other); the inbound /sync listener is opt-in and off by default.",
     ),
   );
   syncHead.append(syncTitle);
   syncCard.append(syncHead);
 
-  const protectionsRow = el("div", "btn-row");
-  for (const p of snapshot.localNode.protections) {
-    protectionsRow.append(el("span", "badge ok", p));
+  if (localNode) {
+    const protectionsRow = el("div", "btn-row");
+    for (const p of localNode.protections) {
+      protectionsRow.append(el("span", "badge ok", p));
+    }
+    syncCard.append(protectionsRow);
   }
-  syncCard.append(protectionsRow);
 
   if (snapshot.lanPeers.length === 0) {
     syncCard.append(el("div", "muted", "No LAN peers listed yet."));
