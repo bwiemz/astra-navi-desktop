@@ -3409,11 +3409,22 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
 const SEALED_ROWS_MARKER = "sealed-rows:v2";
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
-function acceptUnsealedRowsFromEnv(): boolean {
+export function acceptUnsealedRowsFromEnv(): boolean {
   return process.env[ACCEPT_UNSEALED_ROWS_ENV] === "1";
 }
 
-function hasSealedRowsMarker(db: DatabaseSync): boolean {
+/**
+ * A separate confirmation, on top of `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS`, before owner rules
+ * found in a leftover plain memory file are adopted: they steer her behaviour.
+ */
+export const ACCEPT_LEFTOVER_OWNER_RULES_ENV = "ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES";
+
+export function acceptLeftoverOwnerRulesFromEnv(): boolean {
+  return process.env[ACCEPT_LEFTOVER_OWNER_RULES_ENV] === "1";
+}
+
+/** True once every row of the database has been sealed (and must stay so). */
+export function hasSealedRowsMarker(db: DatabaseSync): boolean {
   if (!listDatabaseTables(db).has("brought_over")) return false;
   return (
     db.prepare("SELECT 1 AS hit FROM brought_over WHERE what = ?").get(SEALED_ROWS_MARKER) !==
@@ -3444,6 +3455,24 @@ function hasLegacyTurnContexts(db: DatabaseSync): boolean {
       sealedTokenContext(row.said) === LEGACY_TURN_CONTEXTS.said ||
       sealedTokenContext(row.reply) === LEGACY_TURN_CONTEXTS.reply,
   );
+}
+
+/**
+ * A plain (unencrypted) file with content the encrypted store lacks sits next to it, e.g.
+ * `memory.json` beside `memory.enc`. It may have been written by an older version after a
+ * downgrade, or planted by anyone who can write to the folder, so it is not loaded and is
+ * left untouched unless the user opts in.
+ */
+export class UnsealedFileRefusedError extends Error {
+  readonly code = "UNSEALED_FILE_REFUSED" as const;
+  readonly file: string;
+  constructor(file: string, what: string, hint?: string) {
+    super(
+      `"${file}" is not encrypted and holds ${what} that the encrypted data does not have. It was written by an older version of Astra Navi or by someone changing the folder, so it was not loaded, and it was left untouched. To bring it in, start Astra Navi once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 (it is added as new, imported entries and never replaces existing ones), or move the file out of the folder.${hint ? ` ${hint}` : ""}`,
+    );
+    this.name = "UnsealedFileRefusedError";
+    this.file = file;
+  }
 }
 
 /** Unsealed rows turned up in a database whose rows had all been sealed. Nothing was changed. */
