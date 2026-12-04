@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -68,7 +68,11 @@ function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-async function serveModel(payload: Buffer): Promise<{ url: string; ranges: (string | null)[] }> {
+/** With `stallAt`, the first request gets that many bytes and then nothing more. */
+async function serveModel(
+  payload: Buffer,
+  stallAt?: number,
+): Promise<{ url: string; ranges: (string | null)[] }> {
   const ranges: (string | null)[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const range = req.headers.range ?? null;
@@ -76,6 +80,11 @@ async function serveModel(payload: Buffer): Promise<{ url: string; ranges: (stri
     const start = Number(/^bytes=(\d+)-$/.exec(range ?? "")?.[1] ?? 0);
     if (start >= payload.length) {
       res.writeHead(416).end();
+      return;
+    }
+    if (stallAt !== undefined && ranges.length === 1) {
+      res.writeHead(200, { "content-length": String(payload.length) });
+      res.write(payload.subarray(0, stallAt));
       return;
     }
     res.writeHead(start > 0 ? 206 : 200, {
@@ -135,6 +144,35 @@ describe("the brain download checks its pinned SHA-256 on the engine's own path"
 
     expect(state).toMatchObject({ state: "ready", error: null });
     expect(server.ranges).toEqual(["bytes=100000-"]);
+    expect((await readFile(modelPath)).equals(payload)).toBe(true);
+    expect(existsSync(verifiedMarkerPath(modelPath))).toBe(true);
+  });
+
+  it("pauses the brain download keeping its .part, and Resume finishes it with a Range request before checking its pinned SHA-256", async () => {
+    const payload = randomBytes(256 * 1024);
+    const server = await serveModel(payload, 100_000);
+    stub.model = { url: server.url, sha256: sha256(payload), sizeBytes: payload.length };
+    const { engine, modelPath } = await makeEngine();
+
+    await engine.startBackgroundDownload("small");
+    const running = (engine as unknown as { bgDownloadPromise: Promise<ModelDownloadState> })
+      .bgDownloadPromise;
+    const deadline = Date.now() + 5000;
+    while ((await stat(`${modelPath}.part`).catch(() => null))?.size !== 100_000) {
+      if (Date.now() > deadline) throw new Error("the first 100000 bytes never reached .part");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(engine.pauseDownload().state).toBe("paused");
+    expect((await running).state).toBe("paused");
+    expect((await stat(`${modelPath}.part`)).size).toBe(100_000);
+    expect(existsSync(modelPath)).toBe(false);
+
+    await engine.resumeDownload();
+    const state = await settled(engine);
+
+    expect(state).toMatchObject({ state: "ready", error: null });
+    expect(server.ranges).toEqual([null, "bytes=100000-"]);
     expect((await readFile(modelPath)).equals(payload)).toBe(true);
     expect(existsSync(verifiedMarkerPath(modelPath))).toBe(true);
   });
