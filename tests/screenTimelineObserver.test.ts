@@ -105,6 +105,26 @@ describe("the screen timeline really observes the focused window, in RAM only", 
     await timeline.stop();
   });
 
+  it("a purge is not undone by the window that is still focused", async () => {
+    let focused: ActiveWindowInfo = { app: "okular", title: "bank statement.pdf" };
+    const timeline = new ScreenTimelineConnector({
+      dataDir: await makeTempDir("astra-st-purge-"),
+      enabled: true,
+      observer: { readActiveWindow: async () => focused, autoPoll: false },
+    });
+    await timeline.start();
+    expect(await timeline.observeOnce()).toBe("recorded");
+    expect(timeline.clear()).toBe(1);
+    // The same window, still focused on the next look, does not come back.
+    expect(await timeline.observeOnce()).toBe("unchanged");
+    expect(timeline.entries()).toEqual([]);
+    // A window the owner moves to afterwards is recorded as usual.
+    focused = { app: "org.kde.kate", title: "notes.md" };
+    expect(await timeline.observeOnce()).toBe("recorded");
+    expect(timeline.entries().map((e) => e.app)).toEqual(["org.kde.kate"]);
+    await timeline.stop();
+  });
+
   it("looks on a timer while started, and the timer ends with stop()", async () => {
     vi.useFakeTimers();
     const readActiveWindow = vi.fn(async () => ({

@@ -100,11 +100,14 @@ export class ScreenTimelineConnector {
     }
   }
 
-  /** Forgets everything recorded; returns how many entries there were. */
+  /**
+   * Forgets everything recorded; returns how many entries there were. The digest of the last
+   * window looked at is kept (it holds no words), so a purge is not undone on the next look by
+   * the window that is still focused.
+   */
   clear(): number {
     const count = this.recorded.length;
     this.recorded.length = 0;
-    this.lastSeen = null;
     return count;
   }
 
