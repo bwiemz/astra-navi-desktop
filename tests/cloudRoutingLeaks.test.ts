@@ -344,3 +344,66 @@ describe("cloud routing leaks: recall keeps saved memories on this computer", ()
     expect(bodiesContaining(cloud, "stay on this computer")).toHaveLength(1);
   });
 });
+
+describe("cloud routing leaks: a provider key only goes to the address it was configured for", () => {
+  it("sends the configured OpenAI key to api.openai.com and not to a binding's other base URL", async () => {
+    const { daemon, cloud, rpc } = await startCloudDaemon();
+
+    // Positive control: the configured address gets the configured key.
+    await daemon.sendChat({ taskId: "default", text: "Hello there.", cloudConsent: true });
+    const toOpenAi = cloud.modelRequests().filter((r) => r.host === "api.openai.com");
+    expect(toOpenAi.length).toBeGreaterThan(0);
+    expect(toOpenAi.every((r) => r.headers.authorization === `Bearer ${OPENAI_KEY}`)).toBe(true);
+
+    await rpc("model.bindTask", {
+      taskId: "default",
+      provider: "openai",
+      modelId: "other-model",
+      baseUrl: "https://llm.elsewhere.example/v1",
+    });
+    await daemon.sendChat({ taskId: "default", text: "Hello again.", cloudConsent: true });
+
+    const toElsewhere = cloud.modelRequests().filter((r) => r.host === "llm.elsewhere.example");
+    expect(toElsewhere.length).toBeGreaterThan(0);
+    expect(toElsewhere.map((r) => r.headers.authorization ?? null)).toEqual(
+      toElsewhere.map(() => null),
+    );
+    expect(
+      cloud
+        .requests()
+        .filter((r) => JSON.stringify(r.headers).includes(OPENAI_KEY))
+        .every((r) => r.host === "api.openai.com"),
+    ).toBe(true);
+  });
+
+  it("does not attach the key when the router dispatches to a redirected base URL", async () => {
+    const cloud = await startRecordingCloud();
+    cleanups.push(() => cloud.close());
+    const router = new ModelRouter({
+      providers: [
+        new OpenAiAdapter({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: OPENAI_KEY,
+          fetchImpl: cloud.fetchImpl,
+        }),
+      ],
+      home: "/home/tester",
+    });
+    router.bindTask({
+      taskId: "summaries",
+      provider: "openai",
+      modelId: "other-model",
+      baseUrl: "https://llm.elsewhere.example/v1",
+    });
+
+    await router.dispatch({
+      taskId: "summaries",
+      messages: [{ role: "user", content: "Summarise the weather." }],
+      dataClassification: "public",
+    });
+
+    const sent = cloud.modelRequests();
+    expect(sent.map((r) => r.host)).toEqual(["llm.elsewhere.example"]);
+    expect(sent[0]?.headers.authorization).toBeUndefined();
+  });
+});
