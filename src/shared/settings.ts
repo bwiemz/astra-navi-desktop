@@ -43,6 +43,7 @@ export interface EncryptionRecoveryStatusView {
   ciphertextDetected: boolean;
   existingCiphertextFiles: string[];
   recoveryEnvelopeConfigured: boolean;
+  /** A new recovery key can be made ("Make a New Recovery Key"): the data key is unlocked. */
   canRevealRecoveryKey: boolean;
   canSetRecoveryPassphrase: boolean;
   message: string | null;
@@ -693,6 +694,7 @@ export interface SettingsBridge {
     | { ok: true; quarantineDir: string | null; movedFiles: string[] }
     | { ok: false; error: string }
   >;
+  /** Makes a new recovery key (the previous one stops working), pending until acknowledged. */
   revealRecoveryKey(): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
   takePendingRecoveryKey(): Promise<
     { ok: true; recoveryKey: string } | { ok: false; error: string }

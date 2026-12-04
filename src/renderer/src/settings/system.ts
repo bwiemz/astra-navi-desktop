@@ -59,7 +59,7 @@ function renderEncryptionState(view: SettingsView): void {
       "Storage is locked. Use the recovery panel at the top of Settings to unlock or restore.";
   } else if (enc.mode === "passphrase") {
     statusNote.textContent =
-      "Storage is encrypted with a random data key that your passphrase unlocks. The recovery key shown on first run opens it too, if the passphrase is ever lost.";
+      "Storage is encrypted with a random data key that your passphrase unlocks. Your recovery key opens it too, if the passphrase is ever lost; make a new one here at any time.";
   } else {
     statusNote.textContent =
       "Local memory, conversations, and SQLite records are encrypted at rest with AES-256-GCM via your OS keyring. Back up your recovery key or set a recovery passphrase in case OS keychain access is ever lost.";
@@ -440,10 +440,12 @@ export function wireSystem(
 
   const revealKeyBtn = element<HTMLButtonElement>("enc-reveal-key");
   const hideKeyBtn = element<HTMLButtonElement>("enc-hide-key");
+  const keyAckBtn = element<HTMLButtonElement>("enc-recovery-key-ack");
   const keyBox = element("enc-recovery-key-box");
   const keyVal = element("enc-recovery-key-value");
   revealKeyBtn.addEventListener("click", () => {
     revealKeyBtn.disabled = true;
+    // Makes a new recovery key (the previous one stops working); pending until confirmed.
     void bridge
       .revealRecoveryKey()
       .then((res) => {
@@ -456,6 +458,26 @@ export function wireSystem(
       })
       .finally(() => {
         revealKeyBtn.disabled = false;
+      });
+  });
+  keyAckBtn.addEventListener("click", () => {
+    const recoveryKey = keyVal.textContent ?? "";
+    if (recoveryKey.length === 0) return;
+    keyAckBtn.disabled = true;
+    void bridge
+      .acknowledgeRecoveryKey({ recoveryKey })
+      .then((res) => {
+        if (res.ok) {
+          keyVal.textContent = "";
+          keyBox.hidden = true;
+          void bridge.load().then(onView);
+          stamp("Recovery key saved");
+        } else {
+          stamp(res.error, true);
+        }
+      })
+      .finally(() => {
+        keyAckBtn.disabled = false;
       });
   });
   hideKeyBtn.addEventListener("click", () => {

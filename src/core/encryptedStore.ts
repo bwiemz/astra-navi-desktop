@@ -419,6 +419,13 @@ const LEGACY_TURN_CONTEXTS: Readonly<Record<"said" | "reply", string>> = {
   reply: "turn:reply",
 };
 
+/**
+ * The reminder shown in terminals and logged by the daemon while a recovery key has not been
+ * confirmed as saved. It never contains the key: a log or service journal may keep it.
+ */
+export const RECOVERY_KEY_PENDING_NOTICE =
+  "Your recovery key has not been saved yet. Run `astra recovery-key new` in a terminal (or use Make a New Recovery Key in Settings) and write it down: it is the only way back in if the keyring or passphrase is lost.";
+
 export function formatRecoveryKey(key: Uint8Array): string {
   if (key.length !== KEY_LENGTH) {
     throw new Error(`Recovery key must be exactly ${KEY_LENGTH} bytes.`);

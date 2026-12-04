@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { copyFile, cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationArchive } from "../src/core/archive.ts";
@@ -20,6 +21,7 @@ import {
 import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
 import { LEFTOVER_IMPORT_TAG, MemoryStore } from "../src/core/memory.ts";
 import { HerStore } from "../src/core/store.ts";
+import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -282,49 +284,165 @@ describe("At-rest key management", () => {
     expect(reopened.getEncryptedStore()?.isRecoveryKeyPending()).toBe(false);
   });
 
-  it("the CLI prints the first-run recovery key once, to a terminal only", async () => {
+  /** A CLI output stream that records what was written to it. */
+  function capture(isTTY: boolean): { stream: CliOutputStream; text: () => string } {
+    let text = "";
+    return {
+      stream: {
+        isTTY,
+        write: (chunk: string) => {
+          text += chunk;
+        },
+      },
+      text: () => text,
+    };
+  }
+
+  /** A terminal's stdin that has `typed` waiting (or is closed with nothing typed). */
+  function terminalInput(typed: string): NodeJS.ReadableStream {
+    const input = new PassThrough() as PassThrough & { isTTY?: boolean };
+    input.isTTY = true;
+    input.end(typed);
+    return input;
+  }
+
+  it("the CLI reminds a terminal of an unsaved recovery key without printing it; `astra recovery-key new` shows one and confirms it only on Enter", async () => {
     const dataDir = await makeTempDir("astra-cli-recovery-");
     const workspace = await makeTempDir("astra-cli-recovery-ws-");
     const keystore = await makeTempDir("astra-cli-recovery-keystore-");
     setEnvPassphrase(undefined);
-    const capture = (isTTY: boolean): { stream: CliOutputStream; text: () => string } => {
-      let text = "";
-      return {
-        stream: {
-          isTTY,
-          write: (chunk: string) => {
-            text += chunk;
-          },
-        },
-        text: () => text,
-      };
-    };
-    const run = async (isTTY: boolean): Promise<string> => {
+    const run = async (
+      argv: string[],
+      tty: boolean,
+      stdin?: NodeJS.ReadableStream,
+    ): Promise<{ code: number; err: string }> => {
       const out = capture(false);
-      const err = capture(isTTY);
-      const code = await runCli(["health", "--standalone", "--json"], {
+      const err = capture(tty);
+      const code = await runCli([...argv, "--standalone"], {
         stdout: out.stream,
         stderr: err.stream,
+        ...(stdin ? { stdin } : {}),
         createDaemon: () => makeDaemon(dataDir, workspace, electronKeyring(keystore)),
       });
-      expect(code).toBe(0);
       expect(out.text()).not.toMatch(/ANRK1-/);
-      return err.text();
+      return { code, err: err.text() };
+    };
+    const pending = (): boolean =>
+      new EncryptedStore({ dataDir, ...electronKeyring(keystore) }).isRecoveryKeyPending();
+    const keysIn = (text: string): string[] => text.match(/ANRK1-[0-9A-F-]+/g) ?? [];
+
+    // Piped output (a log, a service journal) gets nothing; a terminal gets a key-free
+    // reminder, every time, until a key is confirmed as saved.
+    expect(await run(["health", "--json"], false)).toEqual({ code: 0, err: "" });
+    for (let i = 0; i < 2; i += 1) {
+      const { code, err } = await run(["health", "--json"], true);
+      expect(code).toBe(0);
+      expect(err).toContain("astra recovery-key new");
+      expect(keysIn(err)).toEqual([]);
+      expect(pending()).toBe(true);
+    }
+
+    // Making a key needs a terminal; without one nothing is made or changed.
+    const slotsBefore = await readFile(join(dataDir, KEY_SLOTS_FILE));
+    const refused = await run(["recovery-key", "new"], false);
+    expect(refused.code).toBe(1);
+    expect(keysIn(refused.err)).toEqual([]);
+    expect((await readFile(join(dataDir, KEY_SLOTS_FILE))).equals(slotsBefore)).toBe(true);
+
+    // Shown once; left unconfirmed when the terminal closes without Enter.
+    const unconfirmed = await run(["recovery-key", "new"], true, terminalInput(""));
+    expect(unconfirmed.code).toBe(1);
+    expect(keysIn(unconfirmed.err)).toHaveLength(1);
+    expect(pending()).toBe(true);
+
+    // Confirmed with Enter: the reminder stops.
+    const confirmed = await run(["recovery-key", "new"], true, terminalInput("\n"));
+    expect(confirmed.code).toBe(0);
+    const [savedKey] = keysIn(confirmed.err);
+    expect(keysIn(confirmed.err)).toHaveLength(1);
+    expect(pending()).toBe(false);
+    expect(await run(["health", "--json"], true)).toEqual({ code: 0, err: "" });
+
+    // The confirmed key opens the data on a fresh keyring; the replaced one no longer does.
+    const [replacedKey] = keysIn(unconfirmed.err);
+    await expect(
+      recoverEncryptedStoreAccess({
+        dataDir,
+        recoveryKey: replacedKey ?? "",
+        ...electronKeyring(await makeTempDir("astra-cli-recovery-old-keystore-")),
+      }),
+    ).rejects.toThrow();
+    const recovered = await recoverEncryptedStoreAccess({
+      dataDir,
+      recoveryKey: savedKey ?? "",
+      ...electronKeyring(await makeTempDir("astra-cli-recovery-fresh-keystore-")),
+    });
+    expect(recovered.method).toBe("recovery-key");
+  });
+
+  it("CLI commands served by a running daemon get the same reminder, the daemon logs it key-free, and `astra recovery-key new --ack` works through it", async () => {
+    const dataDir = await makeTempDir("astra-cli-daemon-recovery-");
+    const workspace = await makeTempDir("astra-cli-daemon-recovery-ws-");
+    const keystore = await makeTempDir("astra-cli-daemon-recovery-keystore-");
+    setEnvPassphrase(undefined);
+    const socketPath = join(dataDir, "daemon.sock");
+    const tokenFile = join(dataDir, "daemon.token");
+
+    const warn = vi.spyOn(console, "warn");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      socketPath,
+      tokenFile,
+      skipBackgroundTimers: true,
+      ...electronKeyring(keystore),
+    });
+    daemons.push(daemon);
+    let logged: string[];
+    try {
+      await daemon.start();
+      logged = warn.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .filter((line) => line.includes("astra recovery-key new"));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(logged).toHaveLength(1);
+    expect(logged.join("\n")).not.toMatch(/ANRK1-/);
+
+    const run = async (argv: string[], tty: boolean): Promise<{ code: number; err: string }> => {
+      const out = capture(false);
+      const err = capture(tty);
+      const code = await runCli(argv, {
+        stdout: out.stream,
+        stderr: err.stream,
+        createClient: () => new DaemonIpcClient({ socketPath, tokenFile }),
+        createDaemon: () => {
+          throw new Error("must be served by the running daemon");
+        },
+      });
+      expect(out.text()).not.toMatch(/ANRK1-/);
+      return { code, err: err.text() };
     };
 
-    // Piped output (a log, a service journal) never gets the key, and it stays pending.
-    expect(await run(false)).toBe("");
-    const printed = await run(true);
-    const keys = printed.match(/ANRK1-[0-9A-F-]+/g) ?? [];
-    expect(keys).toHaveLength(1);
-    expect(await run(true)).not.toMatch(/ANRK1-/);
+    expect(await run(["status", "--json"], false)).toEqual({ code: 0, err: "" });
+    const reminded = await run(["status", "--json"], true);
+    expect(reminded.code).toBe(0);
+    expect(reminded.err).toContain("astra recovery-key new");
+    expect(reminded.err).not.toMatch(/ANRK1-/);
 
-    // The printed key opens the data on a fresh keyring.
-    const freshKeystore = await makeTempDir("astra-cli-recovery-fresh-keystore-");
+    const made = await run(["recovery-key", "new", "--ack"], true);
+    expect(made.code).toBe(0);
+    const keys = made.err.match(/ANRK1-[0-9A-F-]+/g) ?? [];
+    expect(keys).toHaveLength(1);
+    expect(daemon.getEncryptedStore()?.isRecoveryKeyPending()).toBe(false);
+    expect(await run(["status", "--json"], true)).toEqual({ code: 0, err: "" });
+
+    await stopDaemon(daemon);
     const recovered = await recoverEncryptedStoreAccess({
       dataDir,
       recoveryKey: keys[0] ?? "",
-      ...electronKeyring(freshKeystore),
+      ...electronKeyring(await makeTempDir("astra-cli-daemon-recovery-fresh-keystore-")),
     });
     expect(recovered.method).toBe("recovery-key");
   });

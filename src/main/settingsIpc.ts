@@ -438,7 +438,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         ciphertextDetected: st.ciphertextDetected,
         existingCiphertextFiles: [...st.existingCiphertextFiles],
         recoveryEnvelopeConfigured: hasRecoveryEnvelope(enc.dataDir),
-        canRevealRecoveryKey: canExportRecovery,
+        // A new recovery key can be made in every mode once the data key is unlocked.
+        canRevealRecoveryKey: st.available,
         canSetRecoveryPassphrase: canExportRecovery,
         message: st.message,
         recoveryKeyPending: st.available && enc.isRecoveryKeyPending(),
@@ -2194,7 +2195,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           return { ok: false, error: "Encrypted store is not initialized." };
         }
         try {
-          return { ok: true, recoveryKey: enc.getRecoveryKey() };
+          // "Make a New Recovery Key": replaces the recovery slot's key (the old one stops
+          // working) and stays pending until confirmed. Never the raw data key, so there is
+          // one kind of recovery key in every mode.
+          return { ok: true, recoveryKey: enc.createNewRecoveryKey() };
         } catch (error) {
           return {
             ok: false,
