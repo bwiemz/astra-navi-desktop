@@ -1,12 +1,12 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
+import { A2aDaemonWiring } from "./a2aDaemon.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
-import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
+import type { A2aTransport, A2aTransportOptions } from "./a2aTransport.ts";
+import { A2A_FREE_BUSY_SKILL } from "./a2aTrustStore.ts";
 import type { ActionLog } from "./actionLog.ts";
 import {
   getDefaultWorkspaceWorkflowRuntime,
@@ -68,7 +68,6 @@ import {
   withoutSecrets,
   type LocalSecretBackendProbe,
 } from "./secrets.ts";
-import { writeSelfSignedCertFiles } from "./selfSignedCert.ts";
 import { HerStore } from "./store.ts";
 import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
@@ -101,7 +100,7 @@ export interface LocalApiServerOptions {
   workflowRunner?: WorkflowRunner;
   mcpHub?: McpHub;
   mcpServer?: McpServer | (() => McpServer | null | undefined);
-  a2aPolicy?: A2aPolicyEngine;
+  a2aPolicy?: A2aPolicyEngine | (() => A2aPolicyEngine | null | undefined);
   a2aTransport?: A2aTransport | (() => A2aTransport | null | undefined);
   rateLimitPerMinute?: number;
   rateLimitNow?: () => number;
@@ -1114,8 +1113,12 @@ export class LocalApiServer {
     if (method === "GET" && pathname === "/v1/a2a") {
       const ctx = requireActiveReadAccess("read:a2a");
       if (!ctx) return;
-      const peers = this.options.a2aPolicy ? this.options.a2aPolicy.listPeers() : {};
-      const rulesCount = this.options.a2aPolicy ? this.options.a2aPolicy.listRules().length : 0;
+      const a2aPolicy =
+        typeof this.options.a2aPolicy === "function"
+          ? this.options.a2aPolicy()
+          : this.options.a2aPolicy;
+      const peers = a2aPolicy ? a2aPolicy.listPeers() : {};
+      const rulesCount = a2aPolicy ? a2aPolicy.listRules().length : 0;
       const a2aTx =
         typeof this.options.a2aTransport === "function"
           ? this.options.a2aTransport()
@@ -1283,6 +1286,8 @@ export interface EcosystemSubsystemHandle {
   mcpServer: McpServer | null;
   localApiServer: LocalApiServer | null;
   a2aPolicy: A2aPolicyEngine | null;
+  /** Sealed trust store + policy for enrolled A2A peers (null until A2A is first used). */
+  a2aWiring: A2aDaemonWiring | null;
   a2aTransport: A2aTransport | null;
   wyomingBridge: WyomingBridgeLike | null;
   pluginSandbox: PluginSandbox | null;
@@ -1341,6 +1346,31 @@ export function registerEcosystemSubsystem(
       readOutsideText: daemon.getBrain()?.hasReadOutsideText() === true,
     });
   };
+  let a2aWiring: A2aDaemonWiring | null = null;
+  const ensureA2aWiring = (ctx: DaemonSubsystemContext): A2aDaemonWiring => {
+    if (a2aWiring) return a2aWiring;
+    const encryptedStore = ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined;
+    if (!encryptedStore) {
+      throw new Error("A2A needs the daemon's encrypted store to keep its keys sealed.");
+    }
+    a2aWiring = new A2aDaemonWiring({
+      dataDir: ctx.dataDir,
+      encryptedStore,
+      policyContext: livePolicyContext(ctx),
+      agenda: () => ctx.daemon.getAgenda(),
+      ...(deps.a2aPolicy ? { policyEngine: deps.a2aPolicy } : {}),
+      home: daemon.getEnvironment()?.home,
+      workspace: daemon.getWorkspaceDir(),
+    });
+    return a2aWiring;
+  };
+  const requireA2aWiring = (): A2aDaemonWiring => {
+    if (!ctxRef) throw new Error("The ecosystem subsystem has not started.");
+    return ensureA2aWiring(ctxRef);
+  };
+  const activeA2aPolicy = (): A2aPolicyEngine | null =>
+    deps.a2aPolicy ?? a2aWiring?.policy ?? null;
+
   /** Wyoming satellites feed her voice input; with her hands off they are refused. */
   const wyomingGate = (): string | null =>
     daemon.getConfigStore().value.handsOff
@@ -1417,11 +1447,30 @@ export function registerEcosystemSubsystem(
     }
 
     if (!externalA2a) {
-      const ac = listeners.a2a;
+      let ac = listeners.a2a;
+      if (ac.certPem?.trim() && ac.keyPem?.trim() && !deps.a2aFactory) {
+        // A TLS key in config.json is plain text: seal it into the A2A identity and drop it.
+        try {
+          ensureA2aWiring(ctx).trust.adoptTls(ac.keyPem.trim(), ac.certPem.trim());
+          const current = ctx.config.value.listeners;
+          await ctx.config.update({
+            listeners: {
+              ...current,
+              a2a: { ...current.a2a, certPem: undefined, keyPem: undefined },
+            },
+          });
+          ac = { ...ac, certPem: undefined, keyPem: undefined };
+        } catch (err) {
+          errors.push(
+            new Error(withoutSecrets(err instanceof Error ? err.message : String(err))),
+          );
+        }
+      }
       if (!ac.enabled) {
         if (a2aTransport) {
           await a2aTransport.close().catch(() => undefined);
           a2aTransport = null;
+          a2aWiring?.attach(null);
         }
         activeA2aSig = "";
         listenerErrors.a2a = null;
@@ -1441,6 +1490,7 @@ export function registerEcosystemSubsystem(
           if (a2aTransport) {
             await a2aTransport.close().catch(() => undefined);
             a2aTransport = null;
+            a2aWiring?.attach(null);
           }
           try {
             const bindCheck = validateListenerBindHost("a2a", ac.host, {
@@ -1461,56 +1511,23 @@ export function registerEcosystemSubsystem(
                 allowPublicRelay: ac.allowPublicRelay,
               });
             } else {
-              const kp = generateKeyPairSync("ed25519", {
-                publicKeyEncoding: { type: "spki", format: "pem" },
-                privateKeyEncoding: { type: "pkcs8", format: "pem" },
-              });
-              let tlsCert: { keyPem: string; certPem: string };
-              if (ac.certPem?.trim() && ac.keyPem?.trim()) {
-                tlsCert = { keyPem: ac.keyPem.trim(), certPem: ac.certPem.trim() };
-              } else {
-                const keyFile = join(ctx.dataDir, "a2a", "key.pem");
-                const certFile = join(ctx.dataDir, "a2a", "cert.pem");
-                if (existsSync(keyFile) && existsSync(certFile)) {
-                  tlsCert = {
-                    keyPem: await readFile(keyFile, "utf8"),
-                    certPem: await readFile(certFile, "utf8"),
-                  };
-                } else {
-                  tlsCert = await writeSelfSignedCertFiles(keyFile, certFile, {
-                    commonName: "astra-a2a",
-                    ipAddresses: [bindCheck.host],
-                    days: 30,
-                  });
-                }
-              }
-              const caPem = ac.caPem?.trim() || tlsCert.certPem;
-              nextA2a = new A2aTransport({
-                nodeId: "astra-local",
+              // Sealed identity + enrolled peers (pinned keys, certs, per-peer tokens) +
+              // the policy engine with one allow rule per peer.
+              nextA2a = ensureA2aWiring(ctx).buildTransport({
                 host: bindCheck.host,
                 port: ac.port,
                 lanOptIn: ac.lanOptIn,
                 allowPublicRelay: ac.allowPublicRelay,
-                mode: "https",
                 bearerToken: ac.bearerToken.trim(),
-                nonceStorePath: join(ctx.dataDir, "a2a-nonces.json"),
+                ...(ac.caPem?.trim() ? { caPem: ac.caPem.trim() } : {}),
                 ...(ac.allowedClientCertSha256?.length
                   ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
                   : {}),
-                tls: {
-                  keyPem: tlsCert.keyPem,
-                  certPem: tlsCert.certPem,
-                  caPem,
-                  requestCert: true,
-                },
-                privateKeyPem: kp.privateKey,
-                publicKeyPem: kp.publicKey,
-                policyContext: livePolicyContext(ctx),
-                policyEngine: deps.a2aPolicy,
               });
             }
             await nextA2a.start();
             a2aTransport = nextA2a;
+            if (!deps.a2aFactory) a2aWiring?.attach(nextA2a);
             activeA2aSig = sig;
             listenerErrors.a2a = null;
           } catch (err) {
@@ -1624,7 +1641,7 @@ export function registerEcosystemSubsystem(
               offlineCoordinator: ctx.offlineCoordinator,
               mcpHub: ctx.mcpHub,
               mcpServer: () => mcpServer,
-              a2aPolicy: deps.a2aPolicy,
+              a2aPolicy: activeA2aPolicy,
               a2aTransport: () => a2aTransport,
               agentQueue: () =>
                 ctx.daemon.getAgentQueue() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue,
@@ -1822,7 +1839,7 @@ export function registerEcosystemSubsystem(
           offlineCoordinator: ctx.offlineCoordinator,
           mcpHub: ctx.mcpHub,
           mcpServer: () => mcpServer,
-          a2aPolicy: deps.a2aPolicy,
+          a2aPolicy: activeA2aPolicy,
           a2aTransport: () => a2aTransport,
           agentQueue:
             deps.localApiOptions?.agentQueue ??
@@ -1844,6 +1861,7 @@ export function registerEcosystemSubsystem(
       mcpServer = null;
       await a2aTransport?.close().catch(() => undefined);
       a2aTransport = null;
+      a2aWiring?.attach(null);
       await wyomingBridge?.stop().catch(() => undefined);
       wyomingBridge = null;
       if (syncHttpServer) {
@@ -1888,11 +1906,31 @@ export function registerEcosystemSubsystem(
         localApiServer?.emitEvent(eventName, data);
         return { ok: true };
       },
+      "ecosystem.a2a.card": async () => requireA2aWiring().card(),
+      "ecosystem.a2a.peers": async () => ({ peers: requireA2aWiring().trust.summaries() }),
+      "ecosystem.a2a.enroll": async (params) => requireA2aWiring().enroll(params),
+      "ecosystem.a2a.setOutboundToken": async (params) => ({
+        peer: requireA2aWiring().setOutboundToken(String(params["peerId"] ?? ""), params["token"]),
+      }),
+      "ecosystem.a2a.remove": async (params) => ({
+        removed: requireA2aWiring().remove(String(params["peerId"] ?? "")),
+      }),
+      "ecosystem.a2a.ask": async (params) =>
+        requireA2aWiring().ask(
+          String(params["peerId"] ?? ""),
+          String(params["skillId"] ?? A2A_FREE_BUSY_SKILL),
+          typeof params["payload"] === "object" &&
+            params["payload"] !== null &&
+            !Array.isArray(params["payload"])
+            ? (params["payload"] as Record<string, unknown>)
+            : {},
+        ),
       "ecosystem.a2a.evaluate": async (params) => {
-        if (!deps.a2aPolicy) {
+        const policy = activeA2aPolicy();
+        if (!policy) {
           throw new Error("A2aPolicyEngine is not configured on ecosystem subsystem.");
         }
-        return deps.a2aPolicy.evaluate({
+        return policy.evaluate({
           peerId: String(params["peerId"] ?? ""),
           direction: params["direction"] === "inbound" ? "inbound" : "outbound",
           skillId: String(params["skillId"] ?? ""),
@@ -1916,7 +1954,12 @@ export function registerEcosystemSubsystem(
     get localApiServer() {
       return localApiServer;
     },
-    a2aPolicy: deps.a2aPolicy ?? null,
+    get a2aPolicy() {
+      return activeA2aPolicy();
+    },
+    get a2aWiring() {
+      return a2aWiring;
+    },
     get a2aTransport() {
       return a2aTransport;
     },

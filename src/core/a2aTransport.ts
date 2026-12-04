@@ -88,10 +88,30 @@ export interface A2aTransportOptions {
   trustedPeers?: Readonly<Record<string, string>>;
   trustedPeerCerts?: Readonly<Record<string, string>>;
   allowedClientCertSha256?: readonly string[];
+  /** Listener-wide inbound bearer token. Accepted from any trusted sender; never sent out. */
   bearerToken?: string;
   tokens?: readonly ListenerTokenInput[];
+  /**
+   * Outbound credentials, one per peer: the token each peer issued to this node. A message
+   * to a peer carries only that peer's token (or the message's own `bearerToken`); the
+   * inbound tokens of this node are never sent anywhere.
+   */
   peerBearerTokens?: Readonly<Record<string, string>>;
-  outboundBearerToken?: string;
+  /**
+   * Inbound tokens issued to individual peers. Each is accepted only on envelopes whose
+   * `senderId` is that peer, and gets its own rate-limit bucket.
+   */
+  peerInboundTokens?: Readonly<Record<string, string>>;
+  /**
+   * Trust only pinned peer certificates (`trustedPeerCerts` / `allowedClientCertSha256`),
+   * with no CA. With no peer pinned yet the listener runs and refuses every client.
+   */
+  pinnedPeersOnly?: boolean;
+  /**
+   * Run every reply through `policyEngine` as an outbound disclosure to the sender, so the
+   * peer's disclosure rules (for example `free_busy_only`) decide what leaves this node.
+   */
+  filterResponsesWithPolicy?: boolean;
   tls?: A2aTransportTlsOptions;
   relayUrl?: string;
   allowPublicRelay?: boolean;
@@ -139,6 +159,7 @@ const BLOCKED_METADATA_HOSTS = new Set(["metadata.google.internal", "169.254.169
 const DEFAULT_MAX_PAYLOAD_BYTES = 128 * 1024;
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const MAX_SEEN_NONCES = 10_000;
+const PEER_TOKEN_ID_PREFIX = "peer:";
 
 function formatIpv4FromGroups(hi: number, lo: number): string {
   return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
@@ -381,8 +402,11 @@ export class A2aTransport {
   private readonly trustedPeerCerts = new Map<string, string>();
   private readonly allowedClientCertSha256 = new Set<string>();
   private readonly peerBearerTokens = new Map<string, string>();
-  private readonly outboundBearerToken?: string;
-  private readonly tokenRegistry: ListenerTokenRegistry;
+  private readonly peerInboundTokens = new Map<string, string>();
+  private readonly baseTokenEntries: readonly ListenerTokenInput[];
+  private readonly pinnedPeersOnly: boolean;
+  private readonly filterResponsesWithPolicy: boolean;
+  private tokenRegistry: ListenerTokenRegistry;
   private readonly preAuthLimiter: PerClientRateLimiter;
   private readonly clientLimiter: PerClientRateLimiter;
   private readonly tls?: A2aTransportTlsOptions;
@@ -442,7 +466,13 @@ export class A2aTransport {
         this.peerBearerTokens.set(id, tok.trim());
       }
     }
-    this.outboundBearerToken = options.outboundBearerToken?.trim() || options.bearerToken?.trim() || undefined;
+    for (const [id, tok] of Object.entries(options.peerInboundTokens ?? {})) {
+      if (tok && tok.trim()) {
+        this.peerInboundTokens.set(id, tok.trim());
+      }
+    }
+    this.pinnedPeersOnly = options.pinnedPeersOnly === true;
+    this.filterResponsesWithPolicy = options.filterResponsesWithPolicy === true;
     this.tls = options.tls;
     this.relayUrl = options.relayUrl;
     this.allowPublicRelay = options.allowPublicRelay ?? false;
@@ -459,9 +489,8 @@ export class A2aTransport {
         scopes: ["a2a:exchange"],
       });
     }
-    this.tokenRegistry = new ListenerTokenRegistry(tokenEntries, {
-      defaultScopes: ["a2a:exchange"],
-    });
+    this.baseTokenEntries = tokenEntries;
+    this.tokenRegistry = this.buildTokenRegistry();
 
     if (this.mode !== "local") {
       const bindCheck = validateListenerBindHost("a2a", this.host, {
@@ -527,6 +556,7 @@ export class A2aTransport {
       throw new Error("A2aTransport requires mTLS credentials (tls.keyPem and tls.certPem).");
     }
     const hasTrustAnchor =
+      this.pinnedPeersOnly ||
       Boolean(this.tls.caPem?.trim()) ||
       this.trustedPeerCerts.size > 0 ||
       this.allowedClientCertSha256.size > 0;
@@ -535,7 +565,7 @@ export class A2aTransport {
         "A2aTransport mTLS requires tls.caPem or at least one pinned peer/client certificate.",
       );
     }
-    if (this.tokenRegistry.size === 0) {
+    if (this.tokenRegistry.size === 0 && !this.pinnedPeersOnly) {
       throw new Error("A2aTransport requires a non-empty bearerToken or tokens list.");
     }
   }
@@ -552,6 +582,60 @@ export class A2aTransport {
     this.trustedPeers.set(peerId, publicKeyPem);
     if (certSha256?.trim()) this.trustedPeerCerts.set(peerId, certSha256.trim());
     if (bearerToken?.trim()) this.peerBearerTokens.set(peerId, bearerToken.trim());
+  }
+
+  /**
+   * Trusts (or re-trusts) one enrolled peer while running: its Ed25519 key, its pinned
+   * certificate, the inbound token issued to it, and the outbound token it issued to us.
+   */
+  trustPeer(peer: {
+    peerId: string;
+    publicKeyPem: string;
+    certSha256: string;
+    inboundToken?: string;
+    outboundToken?: string | null;
+  }): void {
+    this.trustedPeers.set(peer.peerId, peer.publicKeyPem);
+    this.trustedPeerCerts.set(peer.peerId, peer.certSha256.trim());
+    if (peer.outboundToken?.trim()) {
+      this.peerBearerTokens.set(peer.peerId, peer.outboundToken.trim());
+    } else {
+      this.peerBearerTokens.delete(peer.peerId);
+    }
+    if (peer.inboundToken?.trim()) {
+      this.peerInboundTokens.set(peer.peerId, peer.inboundToken.trim());
+    } else {
+      this.peerInboundTokens.delete(peer.peerId);
+    }
+    this.tokenRegistry = this.buildTokenRegistry();
+  }
+
+  /** Forgets a peer entirely: key, certificate pin and both tokens. */
+  untrustPeer(peerId: string): void {
+    this.trustedPeers.delete(peerId);
+    this.trustedPeerCerts.delete(peerId);
+    this.peerBearerTokens.delete(peerId);
+    this.peerInboundTokens.delete(peerId);
+    this.tokenRegistry = this.buildTokenRegistry();
+  }
+
+  private buildTokenRegistry(): ListenerTokenRegistry {
+    const entries: ListenerTokenInput[] = [...this.baseTokenEntries];
+    for (const [peerId, token] of this.peerInboundTokens) {
+      entries.push({
+        id: `${PEER_TOKEN_ID_PREFIX}${peerId}`,
+        label: `A2A peer ${peerId}`,
+        token,
+        principal: peerId,
+        scopes: ["a2a:exchange"],
+      });
+    }
+    return new ListenerTokenRegistry(entries, { defaultScopes: ["a2a:exchange"] });
+  }
+
+  /** True when `token` is one this node accepts inbound: such a token must never leave it. */
+  private isOwnInboundToken(token: string): boolean {
+    return this.tokenRegistry.verify(token) !== null;
   }
 
   private pruneExpiredNonces(nowMs: number): void {
@@ -625,7 +709,7 @@ export class A2aTransport {
 
   async handleEnvelope(
     envelope: A2aSignedEnvelope,
-    context?: { clientCertSha?: string; requireClientCert?: boolean },
+    context?: { clientCertSha?: string; requireClientCert?: boolean; tokenPeerId?: string },
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const ctx = this.resolvePolicyContext();
     if (ctx?.handsOff === true) {
@@ -661,6 +745,12 @@ export class A2aTransport {
     const senderPubPem = this.trustedPeers.get(envelope.senderId);
     if (!senderPubPem) {
       return { status: 403, body: { ok: false, error: "Untrusted or unknown A2A sender." } };
+    }
+    if (context?.tokenPeerId !== undefined && context.tokenPeerId !== envelope.senderId) {
+      return {
+        status: 403,
+        body: { ok: false, error: "A2A bearer token was issued to a different peer." },
+      };
     }
 
     const expectedSenderCert = this.trustedPeerCerts.get(envelope.senderId);
@@ -745,7 +835,7 @@ export class A2aTransport {
       cleanPayload = decision.filteredPayload ?? decision.sanitizedPayload ?? {};
     }
 
-    const rawResponse =
+    let rawResponse =
       (await this.onMessage?.({
         senderId: envelope.senderId,
         ...(envelope.targetPeerId ? { targetPeerId: envelope.targetPeerId } : {}),
@@ -753,6 +843,21 @@ export class A2aTransport {
         payload: cleanPayload,
         envelope,
       })) ?? {};
+
+    if (this.policyEngine && this.filterResponsesWithPolicy) {
+      // The reply is a disclosure to the sender: its rules decide which fields leave.
+      const disclosure = this.policyEngine.evaluate({
+        peerId: envelope.senderId,
+        direction: "outbound",
+        skillId: envelope.skillId,
+        payload: rawResponse,
+        ...(ctx ? { policyContext: ctx } : {}),
+      });
+      if (!disclosure.allowed) {
+        return { status: 403, body: { ok: false, error: disclosure.reason } };
+      }
+      rawResponse = disclosure.filteredPayload ?? disclosure.sanitizedPayload ?? {};
+    }
 
     const guardedOut = guardA2aTaskPayload(
       {
@@ -994,7 +1099,11 @@ export class A2aTransport {
         return;
       }
 
-      const rate = this.clientLimiter.consume(`ip:${clientIp}|tok:${authIdentity.id}`);
+      // Keyed by the pinned client certificate too, so peers sharing a token or an address
+      // (a relay, NAT, loopback) cannot use up each other's budget.
+      const rate = this.clientLimiter.consume(
+        `ip:${clientIp}|cert:${clientCertSha}|tok:${authIdentity.id}`,
+      );
       if (!rate.allowed) {
         sendJson(
           res,
@@ -1020,6 +1129,9 @@ export class A2aTransport {
       const result = await this.handleEnvelope(body.data, {
         clientCertSha,
         requireClientCert: true,
+        ...(authIdentity.id.startsWith(PEER_TOKEN_ID_PREFIX)
+          ? { tokenPeerId: authIdentity.principal }
+          : {}),
       });
       sendJson(res, result.status, result.body);
     };
@@ -1505,8 +1617,14 @@ export class A2aTransport {
       (message.targetPeerId ? this.trustedPeerCerts.get(message.targetPeerId) : undefined);
     const outboundBearer =
       message.bearerToken?.trim() ||
-      (message.targetPeerId ? this.peerBearerTokens.get(message.targetPeerId) : undefined) ||
-      this.outboundBearerToken;
+      (message.targetPeerId ? this.peerBearerTokens.get(message.targetPeerId) : undefined);
+    if (outboundBearer && this.isOwnInboundToken(outboundBearer)) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Refused to send one of this node's own inbound A2A tokens to a peer.",
+      };
+    }
 
     try {
       const ipCheck = await this.resolveAndValidatePeerIp(urlCheck.url, urlCheck.isLan);
