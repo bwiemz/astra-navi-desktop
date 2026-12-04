@@ -447,6 +447,7 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
       },
     });
 
+    let brainEventsBrain: Brain | null = null;
     try {
       expect(brain.send("Check my email connector for the deployment update")).toBe(true);
       await brain.whenIdle();
@@ -476,7 +477,7 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
       // 5. Subsequent turn in the SAME session attempting cloud route is blocked!
       router.bindTask({ taskId: "cloud-followup", provider: "openai", modelId: "gpt-4.1" });
       const events: Array<{ type: string; message?: string }> = [];
-      const brainEventsBrain = new Brain({
+      brainEventsBrain = new Brain({
         config: cfg,
         memory,
         connectors: manager,
@@ -513,13 +514,12 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
         "cloud",
       );
       expect(filtered).toEqual([]);
-      brainEventsBrain.interrupt();
-      await brainEventsBrain.whenIdle();
     } finally {
-      brain.interrupt();
-      await brain.whenIdle();
-      await learner.dispose();
-      engine.dispose();
+      // dispose() also waits for each Brain's conversation save, which would otherwise still
+      // be writing into the temp folder while afterEach removes it (ENOTEMPTY). The second
+      // Brain shares the engine; disposing it twice is harmless.
+      await brainEventsBrain?.dispose();
+      await brain.dispose();
       store.close();
     }
   });
