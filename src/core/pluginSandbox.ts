@@ -56,6 +56,11 @@ export interface PluginSandboxOptions {
   maxFileBytes?: number;
   /** Most open file descriptors (RLIMIT_NOFILE). */
   maxOpenFiles?: number;
+  /**
+   * Most bytes a run may store in its `/work` and its `/tmp` (each a size-capped tmpfs, so
+   * many small files cannot fill the host's disk either).
+   */
+  maxScratchBytes?: number;
   /** Name resolution used by the network broker; replaceable in tests. */
   resolveHost?: (host: string) => Promise<string[]>;
   /**
@@ -122,6 +127,26 @@ const DEFAULT_MAX_PROCESSES = 48;
 const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_OPEN_FILES = 256;
 const NET_BROKER_SOCKET = ".net.sock";
+const DEFAULT_MAX_SCRATCH_BYTES = 128 * 1024 * 1024;
+/** Unix socket paths are limited to 107 bytes on Linux; stay well inside that. */
+const MAX_SOCKET_PATH_LENGTH = 100;
+
+/** A folder for the broker's socket whose path is short enough to listen on. */
+async function makeBrokerSocketDir(): Promise<string> {
+  const probe = (base: string): string => join(base, "astra-nb-XXXXXX", NET_BROKER_SOCKET);
+  const base = probe(tmpdir()).length <= MAX_SOCKET_PATH_LENGTH ? tmpdir() : "/tmp";
+  return mkdtemp(join(base, "astra-nb-"));
+}
+
+/** Certificate bundles only (never e.g. /etc/ssl/private), for TLS through the broker. */
+export const CA_CERTIFICATE_PATHS: readonly string[] = [
+  "/etc/ssl/certs",
+  "/etc/ssl/cert.pem",
+  "/etc/ca-certificates",
+  "/etc/pki/tls/certs",
+  "/etc/pki/tls/cert.pem",
+  "/etc/pki/ca-trust",
+];
 
 export type ProbeExecFileFn = (
   file: string,
@@ -636,6 +661,7 @@ export class PluginSandbox {
   private readonly policyContext?: PolicyContext;
   private readonly maxProcesses: number;
   private readonly maxFileBytes: number;
+  private readonly maxScratchBytes: number;
   private readonly maxOpenFiles: number;
   private readonly resolveHost?: (host: string) => Promise<string[]>;
   private readonly reservedLoopbackPorts?: () => readonly number[];
@@ -677,6 +703,13 @@ export class PluginSandbox {
     this.maxProcesses = Math.max(
       16,
       Math.min(256, Math.trunc(options.maxProcesses ?? DEFAULT_MAX_PROCESSES)),
+    );
+    this.maxScratchBytes = Math.max(
+      4 * 1024 * 1024,
+      Math.min(
+        1024 * 1024 * 1024,
+        Math.trunc(options.maxScratchBytes ?? DEFAULT_MAX_SCRATCH_BYTES),
+      ),
     );
     this.maxFileBytes = Math.max(
       64 * 1024,
@@ -857,6 +890,7 @@ export class PluginSandbox {
     });
     this.activeExecutions.add(execTracker);
     let broker: PluginNetBroker | null = null;
+    let brokerDir: string | null = null;
 
     try {
       if (this.disposed) {
@@ -869,12 +903,22 @@ export class PluginSandbox {
       await writeFile(join(scratchDir, entryFilename), request.entryBytes, { mode: 0o600 });
 
       if (useBroker) {
-        broker = await PluginNetBroker.listen({
-          socketPath: join(scratchDir, NET_BROKER_SOCKET),
-          destinations,
-          allowPublicWeb: allowWeb,
-          ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
-        });
+        try {
+          brokerDir = await makeBrokerSocketDir();
+          const socketPath = join(brokerDir, NET_BROKER_SOCKET);
+          if (socketPath.length > MAX_SOCKET_PATH_LENGTH) {
+            throw new Error(`socket path "${socketPath}" is too long`);
+          }
+          broker = await PluginNetBroker.listen({
+            socketPath,
+            destinations,
+            allowPublicWeb: allowWeb,
+            ...(this.resolveHost ? { resolveHost: this.resolveHost } : {}),
+          });
+        } catch (err) {
+          const why = err instanceof Error ? err.message : String(err);
+          return this.blockedResult(`Plugin network broker could not start: ${why}`);
+        }
       }
 
       const guardSrc = buildNetworkGuardSource({
@@ -974,13 +1018,9 @@ export class PluginSandbox {
       if (broker) {
         // Names are resolved by the broker outside the sandbox, so no resolver files are
         // mounted; certificate stores are, for TLS that stays end to end through the broker.
-        for (const etcDir of ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"]) {
-          if (existsSync(etcDir)) {
-            extraBinds.push({
-              hostPath: etcDir,
-              containerPath: etcDir,
-              readOnly: true,
-            });
+        for (const certPath of CA_CERTIFICATE_PATHS) {
+          if (existsSync(certPath)) {
+            extraBinds.push({ hostPath: certPath, containerPath: certPath, readOnly: true });
           }
         }
       }
@@ -1059,10 +1099,30 @@ export class PluginSandbox {
         ...allowFsWrite.map((p) => `--allow-fs-write=${p}`),
       ];
 
+      // The result file is the one host file the run writes (RLIMIT_FSIZE bounds it).
+      await writeFile(join(scratchDir, resultFilename), "", { mode: 0o600 });
       const args = buildBwrapArgs({
         runtime: "node",
         scratchDir,
         scriptFilename: runnerFilename,
+        tmpSizeBytes: this.maxScratchBytes,
+        workTmpfs: {
+          sizeBytes: this.maxScratchBytes,
+          files: [
+            { hostPath: join(scratchDir, entryFilename), name: entryFilename },
+            { hostPath: join(scratchDir, runnerFilename), name: runnerFilename },
+            { hostPath: join(scratchDir, resultFilename), name: resultFilename, writable: true },
+            ...(broker && brokerDir
+              ? [
+                  {
+                    hostPath: join(brokerDir, NET_BROKER_SOCKET),
+                    name: NET_BROKER_SOCKET,
+                    writable: true,
+                  },
+                ]
+              : []),
+          ],
+        },
         inputMounts: [],
         extraBinds,
         // Always an empty network namespace; declared destinations go through the broker.
@@ -1110,7 +1170,7 @@ export class PluginSandbox {
       }
 
       const rawResult = await readFile(join(scratchDir, resultFilename), "utf8").catch(() => null);
-      if (rawResult !== null) {
+      if (rawResult !== null && rawResult !== "") {
         try {
           const parsed = JSON.parse(rawResult) as {
             ok?: boolean;
@@ -1171,6 +1231,7 @@ export class PluginSandbox {
       };
     } finally {
       await broker?.close().catch(() => undefined);
+      if (brokerDir) await rm(brokerDir, { recursive: true, force: true }).catch(() => undefined);
       this.tempDirs.delete(scratchDir);
       await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
       this.activeExecutions.delete(execTracker);

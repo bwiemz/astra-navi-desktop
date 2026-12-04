@@ -182,4 +182,28 @@ describe.skipIf(!bwrapReady)("plugin sandbox resource limits are enforced", () =
     },
     60_000,
   );
+
+  it("scratch space: many small files cannot add up past maxScratchBytes", async () => {
+    const res = await sandbox({ maxScratchBytes: 16 * 1024 * 1024 }).execute(
+      signed(
+        "com.astra.limits.scratch",
+        ["register_tool"],
+        `import { writeFileSync } from "node:fs";
+         export default () => {
+           const chunk = Buffer.alloc(2 * 1024 * 1024, 1);
+           let written = 0, code = null;
+           for (let i = 0; i < 40; i += 1) {
+             try { writeFileSync("/work/fill-" + i + ".bin", chunk); written += chunk.length; }
+             catch (e) { code = e.code; break; }
+           }
+           return { written, code };
+         };`,
+      ),
+    );
+    expect(res.reason ?? "").toBe("");
+    const out = res.result as { written: number; code: string | null };
+    // 40 files of 2 MiB (each well under the per-file limit) used to land on the host's disk.
+    expect(out.code).toBe("ENOSPC");
+    expect(out.written).toBeLessThanOrEqual(16 * 1024 * 1024);
+  }, 60_000);
 });

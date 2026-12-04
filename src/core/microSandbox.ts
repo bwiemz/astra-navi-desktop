@@ -193,6 +193,16 @@ export function buildBwrapArgs(options: {
   nodeBinaryPath?: string | null;
   /** Further `prlimit` ceilings (used by the plugin sandbox); ignored when `usePrlimit` is false. */
   extraLimits?: SandboxExtraLimits;
+  /** Caps the sandbox's private `/tmp` tmpfs at this many bytes (default: the kernel's). */
+  tmpSizeBytes?: number;
+  /**
+   * Makes `/work` a tmpfs of at most `sizeBytes` instead of binding the host scratch folder, so
+   * a run cannot fill the host's disk; only the listed host files are bound into it.
+   */
+  workTmpfs?: {
+    sizeBytes: number;
+    files: ReadonlyArray<{ hostPath: string; name: string; writable?: boolean }>;
+  };
 }): string[] {
   const { cpuSeconds, memoryMb } = clampLimits(options);
   const roDirs = options.roSystemDirs ?? DEFAULT_SYSTEM_RO_DIRS.filter((dir) => existsSync(dir));
@@ -216,6 +226,7 @@ export function buildBwrapArgs(options: {
     "/proc",
     "--dev",
     "/dev",
+    ...(options.tmpSizeBytes ? ["--size", String(Math.trunc(options.tmpSizeBytes))] : []),
     "--tmpfs",
     "/tmp",
   ];
@@ -237,7 +248,18 @@ export function buildBwrapArgs(options: {
     args.push(bind.readOnly ? "--ro-bind" : "--bind", bind.hostPath, bind.containerPath);
   }
 
-  args.push("--bind", options.scratchDir, "/work", "--chdir", "/work");
+  if (options.workTmpfs) {
+    args.push("--size", String(Math.trunc(options.workTmpfs.sizeBytes)), "--tmpfs", "/work");
+    for (const file of options.workTmpfs.files) {
+      if (!/^[A-Za-z0-9._-]+$/.test(file.name)) {
+        throw new Error(`Invalid /work file name "${file.name}".`);
+      }
+      args.push(file.writable ? "--bind" : "--ro-bind", file.hostPath, `/work/${file.name}`);
+    }
+    args.push("--chdir", "/work");
+  } else {
+    args.push("--bind", options.scratchDir, "/work", "--chdir", "/work");
+  }
   args.push(
     "--clearenv",
     "--setenv",
