@@ -1472,6 +1472,8 @@ export class WorkflowRunner {
   private signingKeyPair?: { publicKeyPem: string; privateKeyPem: string };
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  /** Imports take turns, so two at once cannot both find a slug free and both keep it. */
+  private importChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: WorkflowRunnerOptions = {}) {
     this.dataDir = options.dataDir;
@@ -2695,19 +2697,28 @@ export class WorkflowRunner {
     // An import never replaces a workflow already here (ratified or not): it takes a new id,
     // and a new slug when its slug is taken, so it cannot shadow a trusted `workflow:<slug>`
     // tool either. The file is created exclusively, so a race cannot overwrite one.
-    const existing = await this.recorder.list();
-    const takenSlugs = new Set(existing.map((w) => w.slug));
-    let candidate = validatedSpec;
-    if (takenSlugs.has(candidate.slug) || (await this.recorder.load(candidate.id)) !== null) {
-      candidate = this.renamedImport(validatedSpec, takenSlugs);
-    }
+    const saved = this.importChain.then(() => this.saveImported(validatedSpec));
+    this.importChain = saved.catch(() => undefined);
+    return saved;
+  }
+
+  private async saveImported(spec: WorkflowSpec): Promise<WorkflowSpec> {
+    let candidate = spec;
     for (let attempt = 0; ; attempt += 1) {
+      // Listed afresh on every try: whatever took the id since may have taken the slug too.
+      const takenSlugs = new Set((await this.recorder.list()).map((w) => w.slug));
+      if (
+        attempt > 0 ||
+        takenSlugs.has(candidate.slug) ||
+        (await this.recorder.load(candidate.id)) !== null
+      ) {
+        candidate = this.renamedImport(spec, takenSlugs);
+      }
       try {
         await this.recorder.saveNew(candidate);
         return candidate;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 4) throw err;
-        candidate = this.renamedImport(validatedSpec, takenSlugs);
       }
     }
   }

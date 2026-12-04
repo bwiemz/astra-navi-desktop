@@ -415,6 +415,79 @@ describe("review: import never replaces a ratified workflow", () => {
     expect(after.steps).toEqual(ratified.steps);
     expect((await recorder.list()).filter((w) => w.slug === original.slug)).toHaveLength(1);
   });
+
+  it("gives imports made at the same moment a slug each, even when they share one", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
+    const recorder = must(daemon.getWorkflowRecorder(), "recorder");
+    // Bundles from elsewhere: one twice over, and another with its own id but the same slug.
+    const srcDir = join(dataDir, "elsewhere");
+    const srcRecorder = new WorkflowRecorder({ dataDir: srcDir });
+    const keys = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const srcRunner = new WorkflowRunner({
+      dataDir: srcDir,
+      workspaceDir,
+      recorder: srcRecorder,
+      signingKeyPair: { publicKeyPem: keys.publicKey, privateKeyPem: keys.privateKey },
+    });
+    const first = await saveWorkflow(srcRecorder, "Weekly Digest", [
+      { id: "read", tier: "os_api", tool: "read_file", args: { path: join(workspaceDir, "a") } },
+    ]);
+    await srcRecorder.save({ ...first, id: `${first.id}-other` });
+    const bundle = await srcRunner.exportWorkflow(first.id);
+    const otherBundle = await srcRunner.exportWorkflow(`${first.id}-other`);
+
+    const importRpc = rpc("workflow.import");
+    const imported = (await Promise.all(
+      [bundle, bundle, otherBundle].map((b) => importRpc({ rawOrPath: b }, RPC_CTX)),
+    )) as WorkflowSpec[];
+
+    const slugs = imported.map((w) => w.slug);
+    expect(new Set(slugs).size).toBe(3);
+    expect(new Set(imported.map((w) => w.id)).size).toBe(3);
+    const stored = await recorder.list();
+    expect(stored.filter((w) => w.slug === first.slug)).toHaveLength(1);
+    expect(new Set(stored.map((w) => w.slug)).size).toBe(stored.length);
+  });
+
+  it("looks at the slugs again when another writer takes the id first", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const recorder = new WorkflowRecorder({ dataDir: join(dataDir, "here") });
+    const runner = new WorkflowRunner({ dataDir: join(dataDir, "here"), workspaceDir, recorder });
+    const srcRecorder = new WorkflowRecorder({ dataDir: join(dataDir, "elsewhere") });
+    const keys = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const srcRunner = new WorkflowRunner({
+      dataDir: join(dataDir, "elsewhere"),
+      workspaceDir,
+      recorder: srcRecorder,
+      signingKeyPair: { publicKeyPem: keys.publicKey, privateKeyPem: keys.privateKey },
+    });
+    const spec = await saveWorkflow(srcRecorder, "Monthly Close", [
+      { id: "read", tier: "os_api", tool: "read_file", args: { path: join(workspaceDir, "a") } },
+    ]);
+    const bundle = await srcRunner.exportWorkflow(spec.id);
+    // Something outside the import (a recording, another process) saves a workflow with the
+    // same id and slug just before the import writes.
+    const saveNew = recorder.saveNew.bind(recorder);
+    vi.spyOn(recorder, "saveNew").mockImplementationOnce(async (wf) => {
+      await recorder.save({ ...wf, name: "Got there first" });
+      return saveNew(wf);
+    });
+
+    const imported = await runner.importWorkflow(bundle);
+
+    expect(imported.id).not.toBe(spec.id);
+    expect(imported.slug).not.toBe(spec.slug);
+    const stored = await recorder.list();
+    expect(stored).toHaveLength(2);
+    expect(new Set(stored.map((w) => w.slug)).size).toBe(2);
+  });
 });
 
 describe("review: pre-checks go through the sensitive-path and secret gates", () => {
