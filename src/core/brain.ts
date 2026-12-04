@@ -2611,6 +2611,7 @@ export class Brain {
                 approveStep: makeApproveStep(skill.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Skill "${skill.slug}" failed.`}`;
@@ -2663,6 +2664,8 @@ export class Brain {
                 approveStep: makeApproveStep(wf.name),
                 policyContext: () => host.policy(),
                 onOutsideText: () => host.noteOutsideText(),
+                // A step that pictured the screen latches her too: its output comes back here.
+                onVisualTaint: (seen) => host.noteVisualTaint?.(seen),
               });
               if (!res.ok) {
                 return `That failed: ${res.reason ?? `Workflow "${wf.id}" failed.`}`;
@@ -2785,6 +2788,7 @@ export class Brain {
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
       noteVisualTaint: (seen) => {
+        this.readOutsideText = true;
         this.visualTaint = { source: seen.app ?? seen.source };
       },
       noteLocalOnly: (sources) => {

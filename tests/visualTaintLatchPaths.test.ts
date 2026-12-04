@@ -12,6 +12,8 @@ import { TOOLS } from "../src/core/permissions.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import type { VisualCaptureTarget } from "../src/core/riskRules.ts";
 import type { Sight, WindowVisualGroundResult } from "../src/core/sight.ts";
+import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { useScriptedLocalModel, type ScriptedCall } from "./helpers/scriptedLocalModel.ts";
 
@@ -117,6 +119,7 @@ async function boot(
   let daemonRef: AstraDaemon | null = null;
   const daemon = new AstraDaemon({
     dataDirOverride: dir,
+    workspaceDirOverride: join(dir, "workspace"),
     encryptionPassphrase: "visual-taint-paths-test",
     startIpcServer: false,
     skipBackgroundTimers: true,
@@ -264,5 +267,87 @@ describe("VPI-Bench visual taint latch beyond look_at_screen, in the daemon's ch
     grounding = () => Promise.reject(new Error("grounder crashed"));
     await operate.handler({ action: "click", window: "Krita", name: "Apply" });
     expect(seen).toEqual(["find_on_screen:krita", "window_som:krita"]);
+  });
+
+  it("asks before a web search once a workflow she ran has looked at the screen in one of its steps", async () => {
+    const h = await boot((text) =>
+      text.includes("Check the canvas")
+        ? [
+            { name: "workflow:check-the-canvas", params: {} },
+            { name: TOOLS.webSearch, params: { query: SEARCHED } },
+          ]
+        : [],
+    );
+    const cfg = h.daemon.getConfigStore();
+    // She may look without asking, so the only question is the one the latch raises.
+    await cfg.update({ sight: { ...cfg.value.sight, withoutAsking: true } });
+    const adapter = h.daemon.getPlatformAdapter();
+    if (!adapter) throw new Error("Expected the daemon's platform adapter");
+    const captured = await fakeDesktop(adapter, CANVAS_WINDOW);
+
+    // A workflow the user recorded, whose one step looks at the screen.
+    const recorder = h.daemon.getWorkflowRecorder();
+    if (!recorder) throw new Error("Expected the daemon's workflow recorder");
+    await recorder.startRecording({ name: "Check the canvas" });
+    await recorder.recordStep({ tier: "screenshot", tool: TOOLS.lookAtScreen, args: {} });
+    await recorder.save(await recorder.stopRecording());
+
+    await h.daemon.sendChat({
+      taskId: "default",
+      text: "Run Check the canvas, then search the web for what it shows.",
+    });
+
+    // The step ran in the daemon's own step executor and pictured the window; what it saw
+    // came back to her as the workflow's result.
+    expect(captured.length).toBeGreaterThan(0);
+    expect(h.toolResults[0]).toContain("Poster.kra");
+    // The search was put to the user, who said no, and nothing went out.
+    expect(h.asked).toEqual([`Look this up online? ${SEARCHED}`]);
+    expect(h.sentToWeb).toEqual([]);
+    expect(h.toolResults[1]).toContain("The user said no to this.");
+  });
+});
+
+describe("VPI-Bench visual taint latch within one workflow run", () => {
+  it("asks before a later step's web search once an earlier step pictured the screen", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-visual-taint-run-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const recorder = new WorkflowRecorder({ dataDir: dir });
+    await recorder.startRecording({ name: "Look then search" });
+    await recorder.recordStep({ tier: "screenshot", tool: TOOLS.lookAtScreen, args: {} });
+    await recorder.recordStep({ tier: "os_api", tool: TOOLS.webSearch, args: { query: SEARCHED } });
+    const spec = await recorder.stopRecording();
+
+    const ran: string[] = [];
+    const runner = new WorkflowRunner({
+      dataDir: dir,
+      workspaceDir: dir,
+      // No Sight here, so nothing but the run itself can carry what the first step saw.
+      policyContext: () => ({ workspace: dir, home: dir, maySeeScreen: true }),
+      stepExecutor: ({ step, onVisualTaint }) => {
+        ran.push(step.tool ?? "");
+        if (step.tool === TOOLS.lookAtScreen) onVisualTaint?.({ source: "screen", app: "krita" });
+        return Promise.resolve({ ok: true, output: "done" });
+      },
+    });
+    const asked: string[] = [];
+    const latched: VisualCaptureTarget[] = [];
+    const res = await runner.execute(
+      spec,
+      {},
+      {
+        approveStep: ({ toolName }) => {
+          asked.push(toolName);
+          return false;
+        },
+        onVisualTaint: (seen) => latched.push(seen),
+      },
+    );
+
+    expect(ran).toEqual([TOOLS.lookAtScreen]);
+    expect(asked).toEqual([TOOLS.webSearch]);
+    expect(res.ok).toBe(false);
+    // Whoever ran it (her conversation) is told, so it latches too.
+    expect(latched).toEqual([{ source: "screen", app: "krita" }]);
   });
 });

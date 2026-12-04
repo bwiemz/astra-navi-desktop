@@ -52,6 +52,7 @@ import {
   isPrivatePath,
   isSensitivePath,
   resolvePath,
+  type VisualCaptureTarget,
 } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -162,6 +163,8 @@ export type WorkflowStepExecutor = (ctx: {
   dryRun: boolean;
   policyContext?: PolicyContext;
   onOutsideText?: () => void;
+  /** A tool in this step pictured the screen (a window off the safe-window allowlist). */
+  onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Index of the step in the workflow. */
   stepIndex?: number;
   /** The exact call the runner judged. An executor must run this and nothing else. */
@@ -261,6 +264,11 @@ export interface ExecuteWorkflowOptions {
   enforcedWorkspace?: string;
   policyContext?: PolicyContext | (() => PolicyContext);
   onOutsideText?: () => void;
+  /**
+   * A step pictured the screen. The steps after it are gated as visually tainted, and the
+   * caller (her conversation, when she runs it) latches too: its output may hold what was seen.
+   */
+  onVisualTaint?: (seen: VisualCaptureTarget) => void;
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
   /** First step to run (0-based). Used to carry on after a pause without redoing finished steps. */
@@ -1784,7 +1792,10 @@ export class WorkflowRunner {
     step: WorkflowStep,
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
-    turnState?: { readonly outsideText: boolean },
+    turnState?: {
+      readonly outsideText: boolean;
+      readonly visualTaint?: VisualCaptureTarget | null;
+    },
   ): Promise<
     | { ok: false; reason: string }
     | {
@@ -1810,12 +1821,22 @@ export class WorkflowRunner {
         : options.policyContext;
     const isImportedWorkflow =
       workflow.imported === true || workflow.provenanceClass === "imported";
-    const policy = mergePolicyContext(
+    const merged = mergePolicyContext(
       basePolicy,
       overridePolicy,
       isImportedWorkflow || Boolean(turnState?.outsideText),
       this.workspaceDir,
     );
+    // An earlier step of this run pictured the screen: what it saw may steer this one.
+    const seen = turnState?.visualTaint;
+    const policy: PolicyContext = seen
+      ? {
+          ...merged,
+          readOutsideText: true,
+          visualTaint: true,
+          visualTaintSource: merged.visualTaintSource ?? seen.app ?? seen.source,
+        }
+      : merged;
     const refuse = (why: string): { ok: false; reason: string } => ({
       ok: false,
       reason: `Permission gate blocked step "${step.id}": ${why}`,
@@ -2016,7 +2037,12 @@ export class WorkflowRunner {
     params: Readonly<Record<string, unknown>>,
     options: ExecuteWorkflowOptions,
     repairApprovalContext?: { originalStep: WorkflowStep },
-    turnState?: { readonly outsideText: boolean; noteOutsideText: () => void },
+    turnState?: {
+      readonly outsideText: boolean;
+      noteOutsideText: () => void;
+      readonly visualTaint?: VisualCaptureTarget | null;
+      noteVisualTaint?: (seen: VisualCaptureTarget) => void;
+    },
   ): Promise<{ ok: boolean; output?: string; reason?: string; nonRepairable?: boolean }> {
     const gate = await this.gateStep(workflow, step, params, options, turnState);
     if (!gate.ok) {
@@ -2133,6 +2159,7 @@ export class WorkflowRunner {
       dryRun: Boolean(options.dryRun),
       policyContext: policy,
       onOutsideText: turnState?.noteOutsideText ?? options.onOutsideText,
+      onVisualTaint: turnState?.noteVisualTaint ?? options.onVisualTaint,
       stepIndex,
       ...(invocation ? { invocation } : {}),
       ...(approved ? { approved } : {}),
@@ -2310,6 +2337,7 @@ export class WorkflowRunner {
     let llmCalls = 0;
     let repairedAny = false;
     let turnOutsideText = false;
+    let turnVisualTaint: VisualCaptureTarget | null = null;
     const turnState = {
       get outsideText(): boolean {
         return turnOutsideText;
@@ -2317,6 +2345,13 @@ export class WorkflowRunner {
       noteOutsideText: (): void => {
         turnOutsideText = true;
         options.onOutsideText?.();
+      },
+      get visualTaint(): VisualCaptureTarget | null {
+        return turnVisualTaint;
+      },
+      noteVisualTaint: (seen: VisualCaptureTarget): void => {
+        turnVisualTaint ??= seen;
+        options.onVisualTaint?.(seen);
       },
     };
     const stepResults: WorkflowStepExecutionResult[] = [];
@@ -2915,22 +2950,36 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     dryRun,
     policyContext,
     onOutsideText,
+    onVisualTaint,
     stepIndex = 0,
     invocation: plannedInvocation,
     approved,
     signal,
   }) => {
     let localOutsideText = false;
+    let localVisualTaint: VisualCaptureTarget | null = null;
     const policy = (): PolicyContext => {
       const base = policyContext ?? buildDaemonPolicyContext(daemon);
-      return localOutsideText && !base.readOutsideText
-        ? { ...base, readOutsideText: true }
-        : base;
+      const withText =
+        localOutsideText && !base.readOutsideText ? { ...base, readOutsideText: true } : base;
+      return localVisualTaint && !withText.visualTaint
+        ? {
+            ...withText,
+            readOutsideText: true,
+            visualTaint: true,
+            visualTaintSource: localVisualTaint.app ?? localVisualTaint.source,
+          }
+        : withText;
     };
     // Latches this step's policy and tells the run (a queued job, or her conversation).
     const noteOutsideText = (): void => {
       localOutsideText = true;
       onOutsideText?.();
+    };
+    // The same for a picture of the screen taken by one of this step's tools.
+    const noteVisualTaint = (seen: VisualCaptureTarget): void => {
+      localVisualTaint ??= seen;
+      onVisualTaint?.(seen);
     };
 
     let invocation = plannedInvocation;
@@ -3079,6 +3128,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         for (const u of urls) knownAddresses.add(u);
       },
       noteOutsideText,
+      noteVisualTaint,
       noteChange: () => undefined,
       // Tools that can be interrupted stop when the queue pauses or cancels this run.
       signal: () => signal,
