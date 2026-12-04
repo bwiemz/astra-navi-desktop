@@ -1296,8 +1296,13 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
     // Clear forced offline and check connectivity probe + replay outbox
     await saveHandler(validEvent, { offline: { forced: false } });
     probeShouldSucceed = false;
-    const offlineProbe = (await checkHandler(validEvent)) as { state: { online: boolean } };
-    expect(offlineProbe.state.online).toBe(false);
+    const offlineProbe = (await checkHandler(validEvent)) as {
+      state: { online: boolean; reachable: boolean | null };
+    };
+    // Auto-detect is off now: the check reports the network unreachable and leaves the app
+    // online, since nothing would look again to bring it back.
+    expect(offlineProbe.state.reachable).toBe(false);
+    expect(offlineProbe.state.online).toBe(true);
 
     probeShouldSucceed = true;
     const onlineProbe = (await checkHandler(validEvent)) as {

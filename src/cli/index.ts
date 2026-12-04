@@ -701,11 +701,16 @@ export async function runCli(
           async (d) =>
             (await d.getOfflineCoordinator()?.checkConnectivity({ forceProbe: true })) ?? null,
         );
-        const st = result as { online?: boolean; mode?: string; autoDetect?: boolean } | null;
+        const st = result as {
+          online?: boolean;
+          mode?: string;
+          autoDetect?: boolean;
+          reachable?: boolean | null;
+        } | null;
         out.write(
           asJson
             ? `${JSON.stringify(result, null, 2)}\n`
-            : `online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? false}\n`,
+            : `reachable=${st?.reachable ?? "unknown"} online=${st?.online ?? true} mode=${st?.mode ?? "normal"} autoDetect=${st?.autoDetect ?? false}\n`,
         );
         return 0;
       }

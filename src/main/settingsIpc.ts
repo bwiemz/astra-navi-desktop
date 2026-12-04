@@ -757,6 +757,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           autoDetect: st?.autoDetect ?? config.value.offline.autoDetect,
           queuedJobs: st?.queuedJobs ?? 0,
           lastCheckedAt: st?.lastCheckedAt ?? null,
+          reachable: st?.reachable ?? null,
           reason: st?.reason ?? null,
         };
       })(),
@@ -2621,6 +2622,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             autoDetect: config.value.offline.autoDetect,
             queuedJobs: 0,
             lastCheckedAt: null,
+            reachable: null,
             reason: null,
           },
           view,

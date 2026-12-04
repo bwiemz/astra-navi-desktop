@@ -47,6 +47,11 @@ export interface OfflineState {
   forcedOffline: boolean;
   autoDetect: boolean;
   lastCheckedAt: string | null;
+  /**
+   * Whether the last connectivity check reached the network (null before one has run). With
+   * auto-detection off it is only reported: the app stays online unless forced offline.
+   */
+  reachable: boolean | null;
   queuedJobs: number;
 }
 
@@ -86,6 +91,7 @@ export class OfflineCoordinator {
   private autoDetect: boolean;
   private reason: string | null;
   private lastCheckedAt: string | null = null;
+  private reachable: boolean | null = null;
   private outbox: DeferredOutboxJob[] = [];
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
@@ -194,6 +200,7 @@ export class OfflineCoordinator {
       forcedOffline: this.forcedOffline,
       autoDetect: this.autoDetect,
       lastCheckedAt: this.lastCheckedAt,
+      reachable: this.reachable,
       queuedJobs: this.outbox.length,
     };
   }
@@ -295,8 +302,17 @@ export class OfflineCoordinator {
     } catch {
       reachable = false;
     }
-    this.setOnline(reachable);
-    if (!this.isOffline() && this.onReplayJob && this.outbox.length > 0) {
+    this.reachable = reachable;
+    if (this.autoDetect) {
+      this.setOnline(reachable);
+    } else {
+      // A check the user asked for with auto-detection off reports what it found and changes
+      // nothing else: with it off nothing would ever look again, so an unreachable result
+      // would leave the app offline for good. Offline mode is the user's to force.
+      this.lastCheckedAt = new Date().toISOString();
+      this.onStateChange?.(this.getState());
+    }
+    if (reachable && !this.isOffline() && this.onReplayJob && this.outbox.length > 0) {
       await this.replayOutbox(this.onReplayJob);
     }
     return this.getState();
