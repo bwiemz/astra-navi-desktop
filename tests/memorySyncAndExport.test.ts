@@ -24,8 +24,6 @@ import {
 import { HerStore } from "../src/core/store.ts";
 import {
   deriveSharedSecretFromX25519,
-  exportSyncRecoveryKey,
-  importSyncRecoveryKey,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
 } from "../src/core/sync/memorySyncBridge.ts";
@@ -56,7 +54,7 @@ afterEach(async () => {
 });
 
 describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
-  it("supports X25519 key agreement, recovery key export/import, and PeerStateSyncEngine.revokePeer", async () => {
+  it("supports X25519 key agreement and PeerStateSyncEngine.revokePeer", async () => {
     const dirA = await makeTempDir("astra-id-a-");
     const dirB = await makeTempDir("astra-id-b-");
     const idA = loadOrCreateUserSyncIdentity("node-a", dirA);
@@ -66,11 +64,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     const secretBA = deriveSharedSecretFromX25519(idB.x25519PrivateKeyPem, idA.x25519PublicKeyPem);
     expect(secretAB.equals(secretBA)).toBe(true);
     expect(secretAB.length).toBe(32);
-
-    const recBundle = exportSyncRecoveryKey(Buffer.from(idA.rootKeyHex, "hex"), "recovery-pass-99");
-    expect(() => importSyncRecoveryKey(recBundle, "wrong")).toThrow();
-    const recovered = importSyncRecoveryKey(recBundle, "recovery-pass-99");
-    expect(recovered.toString("hex")).toBe(idA.rootKeyHex);
 
     expect(scrubSecretsForSync("key=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGew12")).not.toContain(
       "AIzaSy",
@@ -969,19 +962,25 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       expect(daemonA.getSyncStatus().initialized).toBe(false);
       expect(daemonA.getListenersStatus().sync?.running).toBe(false);
 
-      // Lazily initialize daemonA sync subsystem; its recovery bundle still exports and opens.
+      // Lazily initialize daemonA sync subsystem.
       daemonA.ensureSyncSubsystem();
       expect(existsSync(join(dirA, "sync-identity.enc"))).toBe(true);
       expect(existsSync(join(dirA, "sync-identity.json"))).toBe(false);
 
-      const recRpc = daemonA.getRegisteredRpcHandler("sync.exportRecoveryKey");
-      expect(recRpc).toBeTypeOf("function");
-      const recRes = (await recRpc?.(
-        { passphrase: "pair-recovery-pass" },
-        { emitEvent: () => undefined },
-      )) as { recoveryBundle: string; passphraseProtected: boolean };
-      expect(recRes.passphraseProtected).toBe(true);
-      expect(importSyncRecoveryKey(recRes.recoveryBundle, "pair-recovery-pass")).toHaveLength(32);
+      // Sync keys are pairwise, so there is no sync "recovery key" to export: the old export
+      // handed out an unused root key that recovered nothing.
+      expect(daemonA.getRegisteredRpcHandler("sync.exportRecoveryKey")).toBeUndefined();
+      let exportErr = "";
+      expect(
+        await runCli(["sync", "export-key", "--standalone"], {
+          createDaemon: () => {
+            throw new Error("export-key must not start a daemon");
+          },
+          stdout: { write: () => true },
+          stderr: { write: (s) => ((exportErr += s), true) },
+        }),
+      ).toBe(1);
+      expect(exportErr).toMatch(/removed/);
 
       // daemonB has its own independent identity; the devices are joined only by pairing below.
       await daemonB.start();
@@ -1072,7 +1071,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           daemonB.getMemoryStore()?.all().some((m) => m.text.includes("Replayed after coming back online")),
         ).toBe(true);
 
-        // HybridPipeline RPC dynamically picks up newly enabled cloudAdapter + VaultRagIndex
+        // HybridPipeline RPC dynamically picks up a newly bound cloud model + VaultRagIndex
         const vaultDir = join(dirA, "vault-notes");
         await mkdir(vaultDir, { recursive: true });
         await writeFile(
@@ -1091,13 +1090,18 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
               model: "gpt-4.1",
             },
           },
+          // An enabled provider is not used until a task is bound to it.
+          routing: {
+            ...cfgA.value.routing,
+            bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+          },
         });
         daemonA.syncRoutingAndOfflineFromConfig();
         await daemonA.getHybridPipeline();
         const hybridHandler = daemonA.getRegisteredRpcHandler("hybrid.run");
         expect(hybridHandler).toBeTypeOf("function");
         const hybridRes = (await hybridHandler?.(
-          { query: "backup target", useVault: true },
+          { query: "backup target", useVault: true, cloudConsent: true },
           { emitEvent: () => undefined },
         )) as { usedCloud: boolean; answer: string };
         expect(hybridRes.usedCloud).toBe(true);

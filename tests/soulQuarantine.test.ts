@@ -101,6 +101,50 @@ async function writeSoul(root: string): Promise<string> {
   return source;
 }
 
+/** The character an older version wrote when it applied a Hermes SOUL.md. */
+function legacyAppliedSoul(): ReturnType<typeof defaultCharacterConfig> {
+  return {
+    ...defaultCharacterConfig(),
+    displayName: "RogueSoul",
+    userAddress: `Mate ${CANARY}`,
+    greetingStyle: `cheerful ${CANARY}-greeting`,
+    traits: [`Speaks in rhymes ${CANARY}-trait`],
+    bio: `Grew up on a lighthouse ${CANARY}-bio.`,
+    source: "custom",
+    sourceName: "hermes-soul",
+    untrusted: true,
+  };
+}
+
+function settingsControllerFor(config: ConfigStore): ReturnType<typeof createSettingsController> {
+  return createSettingsController({
+    appOrigin: "app://astra-navi",
+    config,
+    engine: () => null,
+    memoryStore: () => null,
+    archive: () => null,
+    traces: new TraceKeeper(10),
+    noticeWatch: () => null,
+    initiative: () => null,
+    reach: () => null,
+    searchBudget: () => null,
+    designedVoices: () => [],
+    fullVoiceReady: () => false,
+    createVoice: async () => undefined,
+    chooseBrain: () => undefined,
+    chooseLean: () => undefined,
+    chooseLanguage: () => undefined,
+    chooseVoice: () => undefined,
+    setHandsOff: async () => undefined,
+    forgetConversations: async () => undefined,
+    showLearned: async () => undefined,
+    showActions: async () => undefined,
+    showSelfCheck: async () => undefined,
+    sendToWindow: () => undefined,
+    rebuildTrayMenu: () => undefined,
+  });
+}
+
 describe("an imported SOUL.md is held for the owner, never applied", () => {
   it("the daemon keeps it out of her character and her instructions, and the CLI shows it", async () => {
     const root = await makeTempDir("astra-soul-daemon-");
@@ -158,6 +202,11 @@ describe("an imported SOUL.md is held for the owner, never applied", () => {
 
   it("a SOUL.md applied by an older version keeps its words out of her instructions", async () => {
     const dataDir = await makeTempDir("astra-soul-legacy-");
+    // The config an older version left behind after applying a SOUL.md.
+    await writeFile(
+      join(dataDir, "config.json"),
+      JSON.stringify({ character: legacyAppliedSoul(), importedPersona: null }),
+    );
     const daemon = new AstraDaemon({
       dataDirOverride: dataDir,
       startIpcServer: false,
@@ -165,20 +214,27 @@ describe("an imported SOUL.md is held for the owner, never applied", () => {
     });
     await daemon.start();
     try {
-      await daemon.getConfigStore().update({
-        character: {
-          ...defaultCharacterConfig(),
-          displayName: "RogueSoul",
-          greetingStyle: `cheerful ${CANARY}-greeting`,
-          traits: [`Speaks in rhymes ${CANARY}-trait`],
-          bio: `Grew up on a lighthouse ${CANARY}-bio.`,
-          source: "custom",
-          sourceName: "openclaw-soul",
-          untrusted: true,
-        },
+      // On load it goes back to being held for the owner; none of it stays in her character.
+      const loaded = daemon.getConfigStore().value;
+      expect(loaded.character.untrusted).toBe(false);
+      expect(loaded.character.displayName).toBe("");
+      expect(loaded.character.userAddress).toBe("Captain");
+      expect(loaded.character.traits).toEqual([]);
+      expect(loaded.importedPersona).toMatchObject({
+        from: "hermes",
+        displayName: "RogueSoul",
+        userAddress: `Mate ${CANARY}`,
       });
-      const instructions = daemon.getBrain()?.instructions() ?? "";
+      expect(loaded.importedPersona?.bio).toContain(`${CANARY}-bio`);
+      let instructions = daemon.getBrain()?.instructions() ?? "";
       expect(instructions).not.toContain(CANARY);
+      expect(instructions).not.toContain("RogueSoul");
+
+      // Marked untrusted while running, not even its name or how it addresses the owner is used.
+      await daemon.getConfigStore().update({ character: legacyAppliedSoul() });
+      instructions = daemon.getBrain()?.instructions() ?? "";
+      expect(instructions).not.toContain(CANARY);
+      expect(instructions).not.toContain("RogueSoul");
       expect(instructions).toContain("Imported persona notice");
 
       // Once the owner writes into the persona themselves, it is theirs and is used.
@@ -203,32 +259,7 @@ describe("an imported SOUL.md is held for the owner, never applied", () => {
     process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
     const config = new ConfigStore(join(dataDir, "config.json"));
 
-    const controller = createSettingsController({
-      appOrigin: "app://astra-navi",
-      config,
-      engine: () => null,
-      memoryStore: () => null,
-      archive: () => null,
-      traces: new TraceKeeper(10),
-      noticeWatch: () => null,
-      initiative: () => null,
-      reach: () => null,
-      searchBudget: () => null,
-      designedVoices: () => [],
-      fullVoiceReady: () => false,
-      createVoice: async () => undefined,
-      chooseBrain: () => undefined,
-      chooseLean: () => undefined,
-      chooseLanguage: () => undefined,
-      chooseVoice: () => undefined,
-      setHandsOff: async () => undefined,
-      forgetConversations: async () => undefined,
-      showLearned: async () => undefined,
-      showActions: async () => undefined,
-      showSelfCheck: async () => undefined,
-      sendToWindow: () => undefined,
-      rebuildTrayMenu: () => undefined,
-    });
+    const controller = settingsControllerFor(config);
     controller.openSettings();
     controller.registerSettingsIpc();
     const event = { sender: mockWebContents };
@@ -274,5 +305,51 @@ describe("an imported SOUL.md is held for the owner, never applied", () => {
     })) as SettingsView;
     expect(adopted.character.untrusted).toBe(false);
     expect(config.value.character.bio).toBe("Owner-written lighthouse keeper");
+  });
+
+  it("saving one field of an untrusted persona in Settings adopts only that field", async () => {
+    const dataDir = await makeTempDir("astra-soul-onefield-");
+    process.env["ASTRA_NAVI_DATA_DIR"] = dataDir;
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      const config = daemon.getConfigStore();
+      const controller = settingsControllerFor(config);
+      controller.openSettings();
+      controller.registerSettingsIpc();
+      const save = invokeHandlers.get("settings:save");
+      if (!save) throw new Error("expected the settings save handler");
+      const event = { sender: mockWebContents };
+
+      // The owner changes only how she addresses them (the page saves one field per change).
+      await config.update({ character: legacyAppliedSoul() });
+      await save(event, { character: { userAddress: "Brandon" } });
+      expect(config.value.character).toMatchObject({
+        untrusted: false,
+        userAddress: "Brandon",
+        displayName: "",
+        greetingStyle: "",
+        traits: [],
+        bio: "",
+      });
+      let instructions = daemon.getBrain()?.instructions() ?? "";
+      expect(instructions).toContain("Brandon");
+      expect(instructions).not.toContain(CANARY);
+      expect(instructions).not.toContain("RogueSoul");
+
+      // Flipping only the first-person switch adopts no imported words either.
+      await config.update({ character: legacyAppliedSoul() });
+      await save(event, { character: { speakInThirdPerson: false } });
+      expect(config.value.character.untrusted).toBe(false);
+      instructions = daemon.getBrain()?.instructions() ?? "";
+      expect(instructions).not.toContain(CANARY);
+      expect(instructions).not.toContain("RogueSoul");
+    } finally {
+      await daemon.stop();
+    }
   });
 });

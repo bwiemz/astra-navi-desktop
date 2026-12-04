@@ -254,6 +254,22 @@ export const TOOLS = {
   activateSkill: "activate_skill",
 } as const;
 
+/**
+ * Tools whose results never leave this computer: saved memories and past conversations,
+ * connector records, SKILL.md text, and what other people sent or said (notifications,
+ * calendar entries, PC audio). On an off-machine route they are not run at all, and a
+ * turn that ran one is not escalated to an off-machine model. A tool that calls
+ * `noteLocalOnly` belongs here; `tests/localOnlyResultTools.test.ts` checks that it is.
+ */
+export const LOCAL_ONLY_RESULT_TOOLS: ReadonlySet<string> = new Set([
+  TOOLS.recall,
+  TOOLS.searchConnectors,
+  TOOLS.activateSkill,
+  TOOLS.notifications,
+  TOOLS.agenda,
+  TOOLS.listenToPc,
+]);
+
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
   TOOLS.webSearch,
   TOOLS.recall,

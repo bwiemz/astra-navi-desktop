@@ -285,8 +285,10 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   );
 }
 
+/** Writes a leading home variable (`%USERPROFILE%`, `$env:APPDATA`, POSIX `$HOME`, …) as `~`-relative. */
 export function expandWindowsEnvPathPrefix(raw: string): string {
   return raw
+    .replace(/^\$(?:HOME|\{HOME\})(?=[\\/]|$)/, "~")
     .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=[\\/]|$)/i, "~/AppData/Local")
     .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=[\\/]|$)/i, "~/AppData/Roaming")
     .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=[\\/]|$)/i, "~")

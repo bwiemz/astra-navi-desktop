@@ -49,6 +49,15 @@ export interface Wave2PluginView {
   isWave2: boolean;
   permissions: PluginPermissionScope[];
   tools: Wave2PluginToolView[];
+  /**
+   * Where the plugin will be able to connect, shown at approval: its manifest's declared
+   * destination and the ones the user configured, each with a refusal reason if refused.
+   */
+  networkDestinations?: Array<{ destination: string; origin: "plugin" | "user"; refused?: string }>;
+  /** Set when the plugin declares read_web: it may reach public internet addresses on 80/443. */
+  publicWeb?: boolean;
+  /** Set when the plugin's network declaration cannot be used (it will not run). */
+  networkError?: string;
 }
 
 export interface Wave2Snapshot {

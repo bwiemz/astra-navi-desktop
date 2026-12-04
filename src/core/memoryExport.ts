@@ -19,6 +19,7 @@ import {
   MEMORY_KINDS,
   MemoryContractError,
   MemoryStore,
+  parseReviewDecision,
   PROVENANCE_CLASSES,
   type BiTemporalEdge,
   type Memory,
@@ -906,16 +907,23 @@ export function registerMemorySubsystem(
         return { items };
       },
 
+      // The owner's answer: keep this note (the others are set aside), keep both (never asked
+      // again unless one is edited), or edit this note. Clearing the mark alone would only
+      // have the next dreaming pass ask the same question again.
       "memory.review.resolve": async (params) => {
         const { memory } = resolveContext();
         const id = typeof params["id"] === "string" ? params["id"].trim() : "";
         if (!id) throw new Error('memory.review.resolve requires a non-empty "id".');
+        const decision = parseReviewDecision(params);
+        if (typeof decision === "string") throw new Error(decision);
         const existing = memory.get(id);
         if (!existing || deps.exclusionPolicy?.isMemoryExcluded(existing)) {
-          return { ok: true, resolved: false, id };
+          return { ok: true, resolved: false, id, choice: decision.choice, setAside: [] };
         }
-        const resolved = await memory.resolveReview(id);
-        return { ok: true, resolved, id };
+        const { resolved, setAside } = await memory.resolveReview(id, decision);
+        const recall = ctxRef?.recall ?? daemon.getRecall();
+        if (setAside.length > 0) recall?.drop(setAside);
+        return { ok: true, resolved, id, choice: decision.choice, setAside };
       },
 
       "memory.episodes": (params) => {

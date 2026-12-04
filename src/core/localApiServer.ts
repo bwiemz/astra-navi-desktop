@@ -43,11 +43,13 @@ import {
   extractBearerToken,
   formatHostForUrl,
   isMemoryInAccessScope,
+  listenerTokenWeakness,
   normalizeClientIp,
   scrubSecretsRecursive,
   validateHttpHostHeader,
   validateHttpOriginHeader,
   validateListenerBindHost,
+  weakListenerTokenMessage,
   type ListenerTokenInput,
   type LocalApiScope,
   type MemoryAccessScope,
@@ -559,7 +561,12 @@ export class LocalApiServer {
     }
     if (typeof value === "object") {
       const obj = value as Record<string, unknown>;
-      if (obj["tainted"] === true || obj["provenanceClass"] === "outside_tainted") {
+      // `readOutsideText` marks a queued job whose run read outside text (AgentJob).
+      if (
+        obj["tainted"] === true ||
+        obj["provenanceClass"] === "outside_tainted" ||
+        obj["readOutsideText"] === true
+      ) {
         return false;
       }
       for (const v of Object.values(obj)) {
@@ -826,23 +833,26 @@ export class LocalApiServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
-    // must not lock out the others sharing its address (every loopback client does).
+    // Only failed sign-ins spend this per-address budget. Once it is used up, the address
+    // is refused unless it presents a strong token: someone guessing from the same address
+    // (every loopback client shares one) cannot lock out a client holding a strong token,
+    // and cannot go on guessing a weak one.
     const preAuthKey = `ip:${clientIp}`;
-    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
-    if (!preAuthRate.allowed) {
-      this.sendJson(
-        res,
-        429,
-        { error: "Rate limit exceeded" },
-        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
-      );
-      return;
-    }
-
-    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+    const overBudget = this.preAuthLimiter.check(preAuthKey);
+    const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization), {
+      strongOnly: !overBudget.allowed,
+    });
     if (!identity) {
-      this.preAuthLimiter.consume(preAuthKey);
+      const preAuthRate = overBudget.allowed ? this.preAuthLimiter.consume(preAuthKey) : overBudget;
+      if (!preAuthRate.allowed) {
+        this.sendJson(
+          res,
+          429,
+          { error: "Rate limit exceeded" },
+          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+        );
+        return;
+      }
       this.sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
@@ -872,7 +882,7 @@ export class LocalApiServer {
         mode: "normal" as const,
         reason: null,
         forcedOffline: false,
-        autoDetect: true,
+        autoDetect: false,
         lastCheckedAt: null,
         queuedJobs: 0,
       };
@@ -1387,6 +1397,21 @@ export function registerEcosystemSubsystem(
     clientTokens = new ListenerClientTokens({ encryptedStore });
     return clientTokens;
   };
+  /**
+   * Part of a listener's restart signature. Never throws: an unreadable token file must
+   * not stop the other listeners. Building the listener reads the tokens again inside its
+   * own try, so that listener alone fails, with the reason in its status.
+   */
+  const clientTokenSignature = (
+    ctx: DaemonSubsystemContext,
+    listener: ClientTokenListener,
+  ): string => {
+    try {
+      return listenerClients(ctx)?.signature(listener) ?? "";
+    } catch {
+      return "unreadable";
+    }
+  };
   const requireListenerClients = (): ListenerClientTokens => {
     const clients = ctxRef ? listenerClients(ctxRef) : null;
     if (!clients) throw new Error("Client tokens need the daemon's encrypted store.");
@@ -1407,6 +1432,14 @@ export function registerEcosystemSubsystem(
       ? "Hands-off mode is on: satellite input is refused until it is turned off."
       : null;
 
+  /**
+   * A token typed or pasted into config.json may be short or patterned. Such a listener is
+   * not started (its status says why); the other listeners and the daemon carry on.
+   */
+  const refuseWeakToken = (listenerName: string, token: string): void => {
+    const weakness = listenerTokenWeakness(token);
+    if (weakness) throw new Error(weakListenerTokenMessage(listenerName, weakness));
+  };
   const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
     if (!ctxRef) return;
     const ctx = ctxRef;
@@ -1430,7 +1463,7 @@ export function registerEcosystemSubsystem(
           mc.bearerToken,
           mc.allowedNamespaces,
           mc.allowedVisibilities,
-          listenerClients(ctx)?.signature("mcpServer") ?? "",
+          clientTokenSignature(ctx, "mcpServer"),
         ]);
         if (!mcpServer || sig !== activeMcpSig) {
           if (mcpServer) {
@@ -1447,6 +1480,7 @@ export function registerEcosystemSubsystem(
             if (!mc.bearerToken.trim()) {
               throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
             }
+            refuseWeakToken("The MCP server", mc.bearerToken);
             const mcpMemoryScope = {
               namespaces: mc.allowedNamespaces,
               visibilities: mc.allowedVisibilities,
@@ -1556,7 +1590,6 @@ export function registerEcosystemSubsystem(
                 port: ac.port,
                 lanOptIn: ac.lanOptIn,
                 allowPublicRelay: ac.allowPublicRelay,
-                bearerToken: ac.bearerToken.trim(),
                 ...(ac.caPem?.trim() ? { caPem: ac.caPem.trim() } : {}),
                 ...(ac.allowedClientCertSha256?.length
                   ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
@@ -1593,7 +1626,7 @@ export function registerEcosystemSubsystem(
           wc.host,
           wc.port,
           wc.authToken,
-          listenerClients(ctx)?.signature("wyoming") ?? "",
+          clientTokenSignature(ctx, "wyoming"),
         ]);
         if (!wyomingBridge || sig !== activeWyomingSig) {
           if (wyomingBridge) {
@@ -1608,6 +1641,7 @@ export function registerEcosystemSubsystem(
             if (!wc.authToken.trim()) {
               throw new Error("Wyoming listener requires an explicit auth token before enabling.");
             }
+            refuseWeakToken("The Wyoming bridge", wc.authToken);
             const nextWyoming = deps.wyomingFactory
               ? await deps.wyomingFactory({
                   host: bindCheck.host,
@@ -1658,7 +1692,7 @@ export function registerEcosystemSubsystem(
           lc.bearerToken,
           lc.allowedNamespaces,
           lc.allowedVisibilities,
-          listenerClients(ctx)?.signature("localApi") ?? "",
+          clientTokenSignature(ctx, "localApi"),
         ]);
         if (!localApiServer || sig !== activeLocalApiSig) {
           if (localApiServer) {
@@ -1671,6 +1705,7 @@ export function registerEcosystemSubsystem(
             if (!lc.bearerToken.trim()) {
               throw new Error("Local API listener requires an explicit bearer token before enabling.");
             }
+            refuseWeakToken("The Local API", lc.bearerToken);
             const apiMemoryScope = {
               namespaces: lc.allowedNamespaces,
               visibilities: lc.allowedVisibilities,
@@ -1749,7 +1784,7 @@ export function registerEcosystemSubsystem(
           const srv = createServer((req, res) => {
             // One-time-code pairing; refuses unless a code was opened on this device.
             const handled =
-              req.url === "/sync/pair"
+              req.url === "/sync/pair" || req.url === "/sync/pair/confirm"
                 ? pairing.handleHttp(req, res)
                 : engine.handleHttpRequest(req, res, {
                     beforeExport: async () => {
@@ -1967,21 +2002,19 @@ export function registerEcosystemSubsystem(
         clients: requireListenerClients().list(clientTokenListener(params["listener"])),
       }),
       "ecosystem.listeners.clients.issue": async (params) => {
-        const issued = requireListenerClients().issue(
-          clientTokenListener(params["listener"]),
-          params["label"],
-        );
-        // Restart the listener so the new token is accepted.
+        const listener = clientTokenListener(params["listener"]);
+        const issued = requireListenerClients().issue(listener, params["label"]);
+        // Restart the listener so the new token is accepted. A listener on port 0 comes
+        // back on a new port. If it does not come back, say why with the token, which is
+        // saved either way.
         if (ctxRef) await syncFromConfig(ctxRef.config.value, false);
-        return issued;
+        return { ...issued, listenerError: listenerErrors[listener] };
       },
       "ecosystem.listeners.clients.revoke": async (params) => {
-        const revoked = requireListenerClients().revoke(
-          clientTokenListener(params["listener"]),
-          String(params["id"] ?? ""),
-        );
+        const listener = clientTokenListener(params["listener"]);
+        const revoked = requireListenerClients().revoke(listener, String(params["id"] ?? ""));
         if (revoked && ctxRef) await syncFromConfig(ctxRef.config.value, false);
-        return { revoked };
+        return { revoked, listenerError: listenerErrors[listener] };
       },
       "ecosystem.a2a.card": async () => requireA2aWiring().card(),
       "ecosystem.a2a.peers": async () => ({ peers: requireA2aWiring().trust.summaries() }),

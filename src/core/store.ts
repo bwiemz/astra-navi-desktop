@@ -5,6 +5,7 @@ import {
   createSqlitePreMigrationBackupSync,
   detectExistingCiphertextSync,
   EncryptedStore,
+  hasSealedRowsMarker,
   migrateStorePlaintextToSealedSync,
   probeSqliteMigrationNeedSync,
 } from "./encryptedStore.ts";
@@ -247,6 +248,7 @@ export class HerStore {
   private readonly encryptedStoreRef: EncryptedStore | null;
   private txDepth = 0;
   private closed = false;
+  private sealedBeforeOpen = false;
 
   /** Opens the database at `file`, making it if need be. `":memory:"` keeps it nowhere. */
   constructor(file: string, options: HerStoreOptions = {}) {
@@ -307,6 +309,7 @@ export class HerStore {
       this.db.exec("PRAGMA synchronous = NORMAL");
       this.db.exec("PRAGMA busy_timeout = 2000");
       this.bringUpToDate();
+      this.sealedBeforeOpen = this.encryptedStoreRef !== null && hasSealedRowsMarker(this.db);
       this.migratePlaintextToSealedIfNeeded();
       if (onDisk && this.encryptedStoreRef) {
         let walSize = 0;
@@ -426,6 +429,15 @@ export class HerStore {
     }
   }
 
+  /**
+   * True when every row was already sealed before this open (as opposed to sealed by this
+   * open's migration of an older, plain database). Plain files found next to such a database
+   * are unauthenticated leftovers, not data still waiting to be brought over.
+   */
+  wasSealedBeforeOpen(): boolean {
+    return this.sealedBeforeOpen;
+  }
+
   /** True once the named older file has been brought over into the database. */
   wasBroughtOver(what: string): boolean {
     return this.one("SELECT 1 AS found FROM brought_over WHERE what = ?", what) !== undefined;
@@ -497,7 +509,8 @@ export class HerStore {
   /**
    * Idempotently ensures Milestone M2 auxiliary tables (`connector_items`,
    * `connector_words`, `screen_timeline`, `episode_contexts`, `episode_words`,
-   * `sync_tombstones`, `sync_meta`, `sync_applied`) exist without altering `LAYOUT_VERSION` (5).
+   * `sync_tombstones`, `sync_meta`, `sync_applied`, `sync_peer_copies`) exist without altering
+   * `LAYOUT_VERSION` (5).
    */
   ensureM2Tables(): void {
     if (this.closed) return;
@@ -565,6 +578,12 @@ export class HerStore {
           record_key TEXT NOT NULL,
           updated_at_ms INTEGER NOT NULL,
           PRIMARY KEY (namespace, origin_node_id, record_key)
+        );
+        CREATE TABLE IF NOT EXISTS sync_peer_copies (
+          origin_node_id TEXT NOT NULL,
+          record_key TEXT NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY (origin_node_id, record_key)
         );
       `);
       if (!hadConnectorWords) {

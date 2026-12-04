@@ -1,6 +1,6 @@
 import type { ConversationArchive } from "./archive.ts";
 import { isUntrustedOrLocalOnlyMemory, type Memory } from "./memory.ts";
-import { oppositePolarity } from "./polarity.ts";
+import { mayDisagree } from "./polarity.ts";
 import type { DurableMission } from "./missionPlan.ts";
 import { gigabytes, spareStorage, type StorageItem } from "./selfCheck.ts";
 import type { HerStore } from "./store.ts";
@@ -234,7 +234,7 @@ export function deduplicateMemories(
         if (sim >= threshold) {
           // "allergic" and "not allergic" embed almost alike; that is a contradiction to
           // ask about, not a duplicate to drop.
-          if (oppositePolarity(primary.text, other.text)) {
+          if (mayDisagree(primary.text, other.text)) {
             oppositePairs.push([primary.id, other.id]);
             continue;
           }

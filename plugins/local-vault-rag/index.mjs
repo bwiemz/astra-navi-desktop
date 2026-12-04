@@ -834,10 +834,23 @@ function createLocalVaultRagPlugin(deps) {
 		index,
 		async handleTool(toolName, args) {
 			switch (toolName.replace(/^plugin:/, "")) {
-				case "vault.index_status": return {
-					...index.status(),
-					outsideText: true
-				};
+				case "vault.index_status": {
+					const before = index.status();
+					if (before.files === 0 && before.chunks === 0) {
+						const stats = await index.reindex();
+						return {
+							...index.status(),
+							indexedThisCall: true,
+							stats,
+							outsideText: true
+						};
+					}
+					return {
+						...index.status(),
+						indexedThisCall: false,
+						outsideText: true
+					};
+				}
 				case "vault.reindex": return {
 					...await index.reindex(),
 					outsideText: true

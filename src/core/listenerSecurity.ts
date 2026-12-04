@@ -518,7 +518,69 @@ export function validateHttpOriginHeader(
 
 /** Generates a CSPRNG 32-byte base64url listener token with a recognizable prefix for scrubbing. */
 export function generateListenerToken(prefix = "astra_tok_"): string {
-  return `${prefix}${randomBytes(32).toString("base64url")}`;
+  // 32 random bytes pass the strength bar all but always; the loop makes it certain.
+  for (;;) {
+    const token = `${prefix}${randomBytes(32).toString("base64url")}`;
+    if (listenerTokenWeakness(token) === null) return token;
+  }
+}
+
+/** The fewest characters a listener token may have. */
+export const MIN_LISTENER_TOKEN_LENGTH = 32;
+/** The fewest bits of guessing a listener token must cost, by `estimateListenerTokenBits`. */
+export const MIN_LISTENER_TOKEN_BITS = 128;
+const GENERATED_TOKEN_PREFIX = "astra_tok_";
+
+/**
+ * A rough, conservative estimate of how many bits it takes to guess `token`: the Shannon
+ * entropy of the characters it uses, counted only for characters that do not continue a
+ * run (the same character again, or the next or previous one, as in "aaaa" or "1234").
+ * The generated-token prefix counts for nothing. A generated token scores about 180-250;
+ * a word, a date or a repeated pattern scores far below 128. It cannot see dictionary
+ * words, so it is a floor against careless tokens, not a proof of randomness.
+ */
+export function estimateListenerTokenBits(token: string): number {
+  const trimmed = token.trim();
+  const body = trimmed.startsWith(GENERATED_TOKEN_PREFIX)
+    ? trimmed.slice(GENERATED_TOKEN_PREFIX.length)
+    : trimmed;
+  const chars = [...body];
+  if (chars.length === 0) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of chars) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bitsPerChar = 0;
+  for (const count of counts.values()) {
+    const p = count / chars.length;
+    bitsPerChar -= p * Math.log2(p);
+  }
+  let surprising = 0;
+  for (let i = 0; i < chars.length; i += 1) {
+    const code = chars[i]?.codePointAt(0) ?? 0;
+    const prev = i > 0 ? (chars[i - 1]?.codePointAt(0) ?? 0) : null;
+    if (prev === null || Math.abs(code - prev) > 1) surprising += 1;
+  }
+  return bitsPerChar * surprising;
+}
+
+/**
+ * Why `token` is too weak to guard a listener, or null when it is strong enough: at least
+ * `MIN_LISTENER_TOKEN_LENGTH` characters and `MIN_LISTENER_TOKEN_BITS` estimated bits.
+ * Every token she generates passes; this catches tokens typed or pasted by hand.
+ */
+export function listenerTokenWeakness(token: string): string | null {
+  const trimmed = token.trim();
+  if (trimmed.length < MIN_LISTENER_TOKEN_LENGTH) {
+    return `it is ${trimmed.length} characters long, and a token needs at least ${MIN_LISTENER_TOKEN_LENGTH}`;
+  }
+  if (estimateListenerTokenBits(trimmed) < MIN_LISTENER_TOKEN_BITS) {
+    return "it is not random enough: too few different characters, or a run or repeated pattern";
+  }
+  return null;
+}
+
+/** The message a listener refuses to start with when its configured token is weak. */
+export function weakListenerTokenMessage(listenerName: string, weakness: string): string {
+  return `${listenerName} was not started: its token is too weak to guard it (${weakness}). Generate a new token in Settings -> Listeners.`;
 }
 
 export function extractBearerToken(authorizationHeader: string | string[] | undefined): string | null {
@@ -621,6 +683,8 @@ interface StoredTokenRecord {
   readonly tokenDigest: Buffer;
   readonly scopes: readonly string[];
   readonly memoryScope: NormalizedMemoryAccessScope;
+  /** Passes `listenerTokenWeakness`: still accepted from an address over its failed-sign-in budget. */
+  readonly strong: boolean;
 }
 
 /**
@@ -656,6 +720,7 @@ export class ListenerTokenRegistry {
         tokenDigest: digest,
         scopes,
         memoryScope,
+        strong: listenerTokenWeakness(token) === null,
       });
     }
   }
@@ -664,7 +729,15 @@ export class ListenerTokenRegistry {
     return this.records.length;
   }
 
-  verify(presentedToken: string | null | undefined): VerifiedListenerToken | null {
+  /**
+   * The entry `presentedToken` belongs to, or null. With `strongOnly`, weak entries never
+   * match: a listener asks for that once an address has used up its budget of failed
+   * sign-ins, so that address can go on guessing only tokens that cannot be guessed.
+   */
+  verify(
+    presentedToken: string | null | undefined,
+    options: { strongOnly?: boolean } = {},
+  ): VerifiedListenerToken | null {
     if (!presentedToken || typeof presentedToken !== "string") return null;
     const trimmed = presentedToken.trim();
     if (!trimmed) return null;
@@ -679,7 +752,7 @@ export class ListenerTokenRegistry {
         matched = record;
       }
     }
-    if (!matched) return null;
+    if (!matched || (options.strongOnly === true && !matched.strong)) return null;
     return {
       id: matched.id,
       label: matched.label,
@@ -790,11 +863,7 @@ export class PerClientRateLimiter {
     };
   }
 
-  /**
-   * Reports whether `key` is over its limit without counting this call. Lets a listener
-   * refuse a client that has used up its budget of failed sign-ins, while signed-in
-   * requests never spend that shared per-address budget.
-   */
+  /** Reports whether `key` is over its limit without counting this call. */
   check(key: string): RateLimitResult {
     const now = this.nowFn();
     const kept = this.pruneKey(key, now);

@@ -1989,13 +1989,17 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       priority: 10,
       workspaceId: ws1.id,
       run: async ({ signal }: { signal: AbortSignal }) => {
+        // Stopped by the takeover before its work is done, so it throws: a run that returns
+        // has finished, and the queue would keep that result.
         await Promise.race([
           job1Gate,
-          new Promise<void>((resolve) => {
-            signal.addEventListener("abort", () => resolve(), { once: true });
+          new Promise<void>((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("Stopped.")), {
+              once: true,
+            });
           }),
         ]);
-        return { done: !signal.aborted };
+        return { done: true };
       },
     });
     const j2 = await agentQueue.enqueue({

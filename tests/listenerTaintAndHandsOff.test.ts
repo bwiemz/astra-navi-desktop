@@ -2,12 +2,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_taint_local_api_1234567890";
-const MCP_TOKEN = "astra_tok_taint_mcp_server_1234567890";
-const WYOMING_TOKEN = "astra_tok_taint_wyoming_1234567890";
+const API_TOKEN = generateListenerToken();
+const MCP_TOKEN = generateListenerToken();
+const WYOMING_TOKEN = generateListenerToken();
 
 /** Sets the conversation's taint latch the way reading a web page does. */
 function setConversationTaint(daemon: AstraDaemon, tainted: boolean): void {

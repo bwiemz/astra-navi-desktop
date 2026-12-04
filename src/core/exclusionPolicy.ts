@@ -19,6 +19,8 @@ import {
   CANONICAL_PRIVATE_APPS,
   CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS,
   isBankingHostname,
+  isBankingWindowTitle,
+  isPrivateAppName,
   isPrivateWindowTitle,
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
@@ -1067,6 +1069,11 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|path:|uri:)((?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+)/gi,
       isUrl: false,
     },
+    // POSIX `$HOME/…` and `${HOME}/…`, written as `~/…` wherever paths are compared.
+    {
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+*^\\-]|path:|uri:)(\$(?:HOME|\{HOME\})[\\/][^\s"'`()<>[\]{},;]+)/g,
+      isUrl: false,
+    },
     {
       re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?=\/)|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]):(?!\/\/)|(?:[^\s"'`(=;,[\]{}<>|@&!?#+$*^\\-][A-Za-z]|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{2,}|[0-9]):(?!\/\/))(\/[^\s"'`()<>[\]{},;]+)/gi,
       isUrl: false,
@@ -1843,6 +1850,7 @@ export class ExclusionPolicy {
     const trimmed = app.trim();
     if (!trimmed) return false;
     const decoded = safePercentDecode(trimmed).trim();
+    if (isPrivateAppName(trimmed) || isPrivateAppName(decoded)) return true;
     const variants =
       decoded && decoded !== trimmed
         ? [trimmed.toLowerCase(), decoded.toLowerCase()]
@@ -2267,7 +2275,7 @@ export class ExclusionPolicy {
   private matchesTitle(title: string): boolean {
     const clean = title.trim();
     if (!clean) return false;
-    if (isPrivateWindowTitle(clean)) return true;
+    if (isPrivateWindowTitle(clean) || isBankingWindowTitle(clean)) return true;
     const decoded = safePercentDecode(clean).trim();
     const variants = decoded && decoded !== clean ? [clean, decoded] : [clean];
     for (const variant of variants) {
@@ -2511,6 +2519,98 @@ export interface PrivacySignalBuckets {
  * Recursively extracts path, URL, app, window-title, and command signals from arbitrary
  * prompts, tool inputs/outputs, or message payloads for `ExclusionPolicy` & `DataRoutingPolicy`.
  */
+/**
+ * Secret files a path glob in a message could reach. Each is excluded by the locked
+ * rules above (`tests/privacyListsAgree.test.ts` checks that), so a glob that matches
+ * one is treated as naming it: `~/.ss?/id_*` names `~/.ssh/id_rsa`.
+ */
+export const SECRET_SAMPLE_PATHS: readonly string[] = [
+  "~/.ssh/id_rsa",
+  "~/.ssh/id_ed25519",
+  "~/.ssh/id_ecdsa",
+  "~/.ssh/config",
+  "~/.gnupg/secring.gpg",
+  "~/.gnupg/private-keys-v1.d/key.key",
+  "~/.aws/credentials",
+  "~/.aws/config",
+  "~/.kube/config",
+  "~/.password-store/site.gpg",
+  "~/.env",
+  "~/.env.local",
+  "~/project/.env",
+  "~/key.pem",
+  "~/server.key",
+  "~/cert.p12",
+  "~/cert.pfx",
+  "~/vault.kdbx",
+  "~/secret.age",
+];
+
+/** Home directories a glob written from `/` could stand for. */
+const SAMPLE_HOME_PREFIXES: readonly string[] = ["/home/user", "/Users/user", "/root"];
+
+/** A shell-style glob (`*`, `**`, `?`, `[…]`, `{a,b}`) as an anchored regular expression. */
+function shellGlobToRegExp(glob: string): RegExp {
+  let source = "";
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob.charAt(i);
+    if (ch === "*") {
+      if (glob.charAt(i + 1) === "*") {
+        source += ".*";
+        i += 1;
+      } else {
+        source += "[^/]*";
+      }
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if (ch === "[") {
+      const close = glob.indexOf("]", i + 2);
+      if (close < 0) {
+        source += "\\[";
+        continue;
+      }
+      const body = glob
+        .slice(i + 1, close)
+        .replace(/^!/, "^")
+        .replace(/\\/g, "\\\\");
+      source += `[${body}]`;
+      i = close;
+    } else if (ch === "{") {
+      const close = glob.indexOf("}", i + 1);
+      if (close < 0) {
+        source += "\\{";
+        continue;
+      }
+      const options = glob
+        .slice(i + 1, close)
+        .split(",")
+        .map((option) => option.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      source += `(?:${options.join("|")})`;
+      i = close;
+    } else {
+      source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+/** The `SECRET_SAMPLE_PATHS` a path glob found in a message would match. */
+export function secretPathsReachedByGlob(rawPath: string): string[] {
+  if (!/[*?[{]/.test(rawPath)) return [];
+  const glob = expandWindowsEnvPathPrefix(rawPath.trim().replace(/\\/g, "/"));
+  let re: RegExp;
+  try {
+    re = shellGlobToRegExp(glob);
+  } catch {
+    return [];
+  }
+  return SECRET_SAMPLE_PATHS.filter((sample) => {
+    if (glob.startsWith("~/")) return re.test(sample);
+    if (!glob.startsWith("/")) return false;
+    return SAMPLE_HOME_PREFIXES.some((home) => re.test(`${home}${sample.slice(1)}`));
+  });
+}
+
 export function collectPrivacySignalsFromValue(
   value: unknown,
   buckets: PrivacySignalBuckets,
@@ -2533,6 +2633,7 @@ export function collectPrivacySignalsFromValue(
         buckets.urls.add(ref.ref);
       } else {
         buckets.paths.add(ref.ref);
+        for (const secret of secretPathsReachedByGlob(ref.ref)) buckets.paths.add(secret);
         const urlCand = extractUrlCandidateFromRef(ref.ref);
         if (urlCand) buckets.urls.add(urlCand);
       }

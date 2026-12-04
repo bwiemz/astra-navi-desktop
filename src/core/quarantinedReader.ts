@@ -258,7 +258,11 @@ export class QuarantinedReader {
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
   }
 
-  async extract<T>(req: QuarantinedExtractRequest<T>): Promise<QuarantinedExtractResult<T>> {
+  async extract<T>(rawReq: QuarantinedExtractRequest<T>): Promise<QuarantinedExtractResult<T>> {
+    // Notification text is local-only: whatever classification a caller passed, it is
+    // never summarised by an off-machine model.
+    const req: QuarantinedExtractRequest<T> =
+      rawReq.source === "notice" ? { ...rawReq, classification: "local-only" } : rawReq;
     const nonce = randomBytes(12).toString("hex");
     const tag = `UNTRUSTED_DATA_${nonce}`;
     const maxChars = req.maxContentChars ?? this.defaultMaxContentChars;

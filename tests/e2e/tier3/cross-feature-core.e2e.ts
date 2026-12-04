@@ -321,8 +321,6 @@ interface MemorySyncBridgeLike {
 interface MemorySyncModuleLike extends Record<string, unknown> {
   loadOrCreateUserSyncIdentity: (nodeId: string, dataDir?: string) => SyncIdentityLike;
   deriveSharedSecretFromX25519: (localPrivPem: string, peerPubPem: string) => Buffer;
-  exportSyncRecoveryKey: (rootKey: Uint8Array, passphrase?: string) => string;
-  importSyncRecoveryKey: (bundle: string, passphrase?: string) => Buffer;
   MemorySyncBridge: new (options: Record<string, unknown>) => MemorySyncBridgeLike;
 }
 
@@ -2317,7 +2315,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     expect(drainRes.remaining).toBe(0);
   });
 
-  it("C19 [R2xR6]: SnapshotUndoManager refuses ~/.ssh and dataDir while MemorySyncBridge recovery key round-trips cleanly without leaking key bytes", async () => {
+  it("C19 [R2xR6]: SnapshotUndoManager refuses ~/.ssh and dataDir and the sync identity key bytes never reach the action log", async () => {
     const sb = await makeSandbox("t3-c19");
     const snapMod = await probeContractTarget<SnapshotUndoModuleLike>("snapshotUndo");
     const syncMod = await probeContractTarget<MemorySyncModuleLike>("memorySyncBridge");
@@ -2357,14 +2355,10 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
       }),
     ).rejects.toThrow(/refused|private|sensitive/i);
 
+    // The sync identity's private key material never reaches the action log. (The old sync
+    // "recovery key" export is gone: sync keys are per paired device, so it recovered nothing.)
     const id = syncMod.loadOrCreateUserSyncIdentity("c19-node", sb.dataDir);
-    const rootBytes = Buffer.from(id.rootKeyHex, "hex");
-    const recoveryBundle = syncMod.exportSyncRecoveryKey(rootBytes, "correct-recovery-pass");
-
-    expect(() => syncMod.importSyncRecoveryKey(recoveryBundle, "wrong-pass")).toThrow();
-    const recovered = syncMod.importSyncRecoveryKey(recoveryBundle, "correct-recovery-pass");
-    expect(recovered.equals(rootBytes)).toBe(true);
-
+    expect(syncMod["exportSyncRecoveryKey"]).toBeUndefined();
     assertNoSecretsInOutput(JSON.stringify(actionLog.recent(10)), [id.rootKeyHex]);
   });
 

@@ -795,11 +795,13 @@ export class LocalEngine {
 
   unbindTaskModel(taskId: string): boolean {
     if (!this.modelRouter) return false;
-    if (taskId === this.activeTaskId) {
+    // Tasks without a binding of their own follow "default", so it can move the active one.
+    const movesActive = taskId === this.activeTaskId || taskId === "default";
+    if (movesActive) {
       this.syncHistoryFromActiveSession();
     }
     const removed = this.modelRouter.unbindTask(taskId);
-    if (removed && taskId === this.activeTaskId) {
+    if (removed && movesActive) {
       this.routedStale = true;
     }
     return removed;
@@ -1264,6 +1266,7 @@ export class LocalEngine {
     }
     const binding = explicitBinding ?? (this.modelRouter ? this.modelRouter.getBinding(taskId) : null);
     let activeRoute: EffectiveInferenceLocalityInput["activeRoute"] = null;
+    let downgradedToLocal = false;
     if (this.modelRouter && binding) {
       try {
         const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
@@ -1273,16 +1276,48 @@ export class LocalEngine {
           locality: resolved.adapter.locality,
           baseUrl: resolved.binding.baseUrl,
         };
+        downgradedToLocal =
+          resolved.downgradedFrom !== undefined && isLocalOnlyLocality(resolved.adapter.locality);
       } catch {
         activeRoute = null;
       }
     }
+    // A cloud binding the router has set aside for this turn (local-only data, offline) is
+    // not where the turn goes: `session()` opens the local model, so that is what is reported.
     return describeEffectiveInferenceLocality({
       inference: inf,
       activeRoute,
-      binding,
+      binding: downgradedToLocal ? null : binding,
       providers: this.options.providerConfigs?.(),
     });
+  }
+
+  /**
+   * The model off this machine a task is bound to, when the router has set it aside for the
+   * current turn's data (local-only data, offline) so the turn runs locally: an attempt that
+   * sent nothing. Null when the turn goes where it is bound, or the binding was local.
+   */
+  heldBackOffMachineRoute(taskId = this.activeTaskId): {
+    provider: ProviderKind;
+    modelId: string;
+    locality: ProviderLocality;
+    reason: string;
+  } | null {
+    if (!this.modelRouter) return null;
+    try {
+      const resolved = this.modelRouter.resolveForTask(taskId, this.activeTaskContext);
+      const from = resolved.downgradedFrom;
+      if (!from?.locality || isLocalOnlyLocality(from.locality)) return null;
+      if (!isLocalOnlyLocality(resolved.adapter.locality)) return null;
+      return {
+        provider: from.provider,
+        modelId: from.modelId,
+        locality: from.locality,
+        reason: from.reason,
+      };
+    } catch {
+      return null;
+    }
   }
 
   /** Aborts and awaits all active background workers / side questions (e.g. research jobs). */
@@ -1343,6 +1378,11 @@ export class LocalEngine {
     if (this.options.inference?.provider === "openai-compatible" && !explicitBinding) {
       return this.activeRemoteConfig() !== null;
     }
+    return this.hasLocalModel();
+  }
+
+  /** Whether her own local model is in memory or on disk, whatever the task is routed to. */
+  async hasLocalModel(): Promise<boolean> {
     if (this.loaded) return true;
     try {
       // Without asking the graphics card: "auto" then checks for the small model, which

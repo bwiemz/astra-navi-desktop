@@ -130,6 +130,11 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:memory-forget", id) as Promise<
       { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView } | { ok: false; error: string }
     >,
+  resolveMemoryReview: (input: { id: string; choice: "keep" | "both" }) =>
+    ipcRenderer.invoke("settings:memory-resolve-review", input) as Promise<
+      | { ok: true; snapshot: MemoryManagerSnapshot; view: SettingsView }
+      | { ok: false; error: string }
+    >,
   testInferenceBackend: (input: { baseUrl: string; apiKey?: string }) =>
     ipcRenderer.invoke("settings:test-inference", input) as Promise<OpenAiProbeResult>,
   hardwareProfile: (force?: boolean) =>

@@ -252,6 +252,17 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
       ).status,
     ).toBe(403);
 
+    // Bob's listener-wide token from Settings signs no one in, not even an enrolled peer:
+    // it was never bound to a sender, so any peer holding it could have spoken as any other.
+    const withSettingsToken = await carolTransport.send(bobUrl, {
+      targetPeerId: bob.card.nodeId,
+      skillId: A2A_FREE_BUSY_SKILL,
+      payload: window,
+      bearerToken: "astra_tok_bob_listener_12345678901",
+    });
+    expect(withSettingsToken.ok).toBe(false);
+    expect(withSettingsToken.status).toBe(401);
+
     // Unenrolled: a node with its own valid keys, certificate and even Bob's listener-wide
     // token is refused at the certificate pin.
     const mallory = testPeerIdentity("astra-mallory-unenrolled");
@@ -341,7 +352,9 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
 
     // Alice's ask now goes to Bob's new port: update the URL by re-enrolling Bob's card.
     await rpc(alice.daemon, "ecosystem.a2a.remove")({ peerId: bob.card.nodeId });
-    await enroll(alice.daemon, againCard, { outboundToken: bobEnrollsAlice.inboundToken });
+    const aliceEnrollsBob = await enroll(alice.daemon, againCard, {
+      outboundToken: bobEnrollsAlice.inboundToken,
+    });
     const afterRestart = await ask(alice.daemon, bob.card.nodeId, window);
     expect(afterRestart.ok).toBe(true);
 
@@ -349,8 +362,9 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
     // own inbound tokens anywhere, the transport refuses before connecting.
     const aliceTransport = alice.daemon.getEcosystemHandle()?.a2aTransport;
     if (!aliceTransport) throw new Error("Expected Alice's running A2A transport");
-    for (const ownToken of ["astra_tok_alice2_listener_123456789", bobEnrollsAlice.inboundToken]) {
-      // The second is Bob's token for Alice: hers to send. Only the first must be refused.
+    for (const ownToken of [aliceEnrollsBob.inboundToken, bobEnrollsAlice.inboundToken]) {
+      // The first is the token Alice issued to Bob, which signs Bob in to her. The second is
+      // Bob's token for Alice: hers to send. Only the first must be refused.
       const res = await aliceTransport.send(againCard.url ?? "", {
         targetPeerId: bob.card.nodeId,
         skillId: A2A_FREE_BUSY_SKILL,
@@ -383,7 +397,6 @@ describe("CLM-24: A2A between two daemons with a sealed trust store and the poli
       port: 0,
       lanOptIn: false,
       allowPublicRelay: false,
-      bearerToken: "astra_tok_bob2_listener_1234567890",
     });
     expect(staleBuild.trustedPeerIds()).toContain(alice.card.nodeId);
     wiring.attach(null);

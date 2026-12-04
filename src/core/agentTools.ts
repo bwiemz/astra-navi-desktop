@@ -28,6 +28,7 @@ import {
   buildActionPreview,
   changesSomething,
   hasShellExpansion,
+  LOCAL_ONLY_RESULT_TOOLS,
   resolveToolPath,
   TOOLS,
   toolVerdict,
@@ -80,6 +81,8 @@ export function describeLinks(links: readonly PageLink[] | undefined): string {
 }
 
 const COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
+/** Marks a local-only source as one connector item (`connector-item:<id>`). */
+const CONNECTOR_ITEM_SOURCE = "connector-item:";
 const MAX_FILE_CHARS = 20_000;
 /** A reply that needs more steps than this has lost its way; make it stop and report. */
 const MAX_STEPS_PER_REPLY = 14;
@@ -124,6 +127,9 @@ const ENOUGH_SEARCHING =
  */
 const SAME_CALL_AGAIN =
   "Not run again: you have just made this exact call twice in a row and got the same answer both times. It is above. Stop using tools now and tell Captain what it said.";
+/** A `LOCAL_ONLY_RESULT_TOOLS` tool asked for on an off-machine route. */
+const STAYS_ON_THIS_COMPUTER =
+  "Not looked up: this stays on this computer and is not given to an off-machine model (saved memories, past conversations, connectors, skills, notifications, the calendar, PC audio). On the local model Captain can ask about it.";
 
 /** What has happened so far in the reply a tool host belongs to. A host lives for one reply. */
 interface ReplyLedger {
@@ -191,7 +197,8 @@ export interface ToolHost {
   noteOutsideText(): void;
   /**
    * Latches the current turn and session as having read strictly local-only data (F18b).
-   * `sources` names where it came from (`connector:email`, ...) when that is known.
+   * `sources` names where it came from when that is known: `connector:email` for a connector,
+   * `connector-item:<id>` for each connector item read.
    */
   noteLocalOnly?(sources?: readonly string[]): void;
   /**
@@ -514,6 +521,12 @@ function gate<Input>(
     if (host.step() > MAX_STEPS_PER_REPLY) {
       audit("refused", "refused", "reply step limit reached");
       return "Too many steps for one reply. Stop using tools now and tell the user what you found so far.";
+    }
+    // Withheld exactly as `<memories>` and her notes are: what these return is read only
+    // by the local model.
+    if (LOCAL_ONLY_RESULT_TOOLS.has(toolName) && host.isOffMachineRoute?.()) {
+      audit("refused", "refused", "local-only data on an off-machine route");
+      return adapt(STAYS_ON_THIS_COMPUTER);
     }
     try {
       // Before anything else: with her hands off the controls nothing that changes
@@ -1204,6 +1217,9 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 .filter((kind) => kind !== null),
             ),
           ];
+          const connectorItemIds = (localOnly ?? [])
+            .filter((source) => source.startsWith(CONNECTOR_ITEM_SOURCE))
+            .map((source) => source.slice(CONNECTOR_ITEM_SOURCE.length));
           const { memory, merged } = await host.memory.save({
             kind: input.kind,
             text: input.text,
@@ -1216,6 +1232,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                   classification: "local-only" as const,
                   tags: ["local-only", ...connectorKinds.map((kind) => `connector:${kind}`)],
                   ...(connectorKinds.length === 1 ? { connectorKind: connectorKinds[0] } : {}),
+                  ...(connectorItemIds.length > 0 ? { connectorItemIds } : {}),
                   reason:
                     "Saved when you asked, after she read local-only data; kept untrusted and on this machine.",
                 }
@@ -1289,9 +1306,6 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.searchConnectors,
         () => "Searching local connectors",
         async (input) => {
-          if (host.isOffMachineRoute?.()) {
-            return "Not searched: connector data is strictly local-only and cannot be accessed when routing to an off-machine or cloud model.";
-          }
           if (!host.connectors) {
             return "No memory connectors are configured.";
           }
@@ -1341,7 +1355,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           }
 
           host.noteOutsideText();
-          host.noteLocalOnly?.([...new Set(hits.map((hit) => `connector:${hit.sourceKind}`))]);
+          // Which connectors and which of their items she read, so a note saved afterwards goes
+          // when either that connector's data or one of those items is forgotten.
+          host.noteLocalOnly?.([
+            ...new Set(hits.map((hit) => `connector:${hit.sourceKind}`)),
+            ...hits.map((hit) => `${CONNECTOR_ITEM_SOURCE}${hit.id}`),
+          ]);
           const framed = frameUntrustedConnectorRecords(hits, { maxRecords: limit });
           host.recordAuditEvent?.({
             taskId: host.policy().taskId ?? "default",

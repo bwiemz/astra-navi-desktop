@@ -13,7 +13,7 @@ import { AgendaWatch } from "../core/agendaWatch.ts";
 import { AntiCheatBoundaryGuard } from "../core/antiCheatGuard.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
-import { Brain } from "../core/brain.ts";
+import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { SealedConfigSecrets } from "../core/configSecrets.ts";
@@ -28,7 +28,11 @@ import {
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
-import { EncryptedStore, type KeyringSecretBackend } from "../core/encryptedStore.ts";
+import {
+  EncryptedStore,
+  RECOVERY_KEY_PENDING_NOTICE,
+  type KeyringSecretBackend,
+} from "../core/encryptedStore.ts";
 import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
@@ -36,7 +40,12 @@ import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
 import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
-import { HybridPipeline } from "../core/hybridPipeline.ts";
+import {
+  costAuditEntryForHybridOutcome,
+  HybridPipeline,
+  type HybridPipelineRequest,
+  type HybridPipelineResult,
+} from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
@@ -97,7 +106,11 @@ import {
   syncWithLanPeer,
   type EncryptedSyncEnvelope,
 } from "../core/peerSync.ts";
-import { PluginSandbox, type PluginSandboxResult } from "../core/pluginSandbox.ts";
+import {
+  astraListenerPorts,
+  PluginSandbox,
+  type PluginSandboxResult,
+} from "../core/pluginSandbox.ts";
 import {
   PluginRegistry,
   type PluginPermissionScope,
@@ -149,7 +162,9 @@ import {
   LocalLlamaAdapter,
   MlxAdapter,
   OpenAiAdapter,
+  isLocalOnlyLocality,
   validateProviderEndpointUrl,
+  type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
 import { Reach } from "../core/reach.ts";
@@ -377,6 +392,39 @@ export interface AstraDaemonOptions {
   uiBridge?: DaemonUiBridge;
 }
 
+/**
+ * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
+ * (its own checks stop it), and its later failure is not left unhandled.
+ */
+function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  why: string,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      void work.catch(() => undefined);
+      reject(new Error(why));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 async function pendingUpdates(): Promise<number | null> {
   try {
     const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
@@ -477,9 +525,10 @@ export class AstraDaemon {
   private lastDreamingCheckedAt: string | null = null;
   private lastDreamingWindow: DreamingWindowState | null = null;
   private lastTurnEndedAtMs = 0;
-  private activeTurnLocalityOverride: EffectiveInferenceLocality | null = null;
   private readonly offMachineConsentedTargets = new Set<string>();
   private lastEffectiveConsentTarget = "";
+  /** Where each hybrid.run brief now out at a model off this machine is going. */
+  private readonly hybridCallsOut: EffectiveInferenceLocality[] = [];
 
   readonly traces = new TraceKeeper(40);
   readonly awayTraces = new TraceKeeper(20);
@@ -694,6 +743,22 @@ export class AstraDaemon {
         enc,
       );
       const { nodeId } = identity;
+      // Settings entries listed under a peer's former id follow it to its key-bound id.
+      const aliases = identity.nodeIdAliases ?? {};
+      const lanPeers = this.config.value.wave2.lanPeers;
+      if (lanPeers.some((p) => aliases[p.id])) {
+        void this.config
+          .update({
+            wave2: {
+              ...this.config.value.wave2,
+              lanPeers: lanPeers.map((p) => ({ ...p, id: aliases[p.id] ?? p.id })),
+            },
+          })
+          .catch((error: unknown) => {
+            // The resolver below still matches the former ids, so sync keeps working meanwhile.
+            this.uiBridge.onError?.("sync", error);
+          });
+      }
       // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
       // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({
@@ -701,7 +766,9 @@ export class AstraDaemon {
         privateKeyPem: identity.ed25519PrivateKeyPem,
         publicKeyPem: identity.ed25519PublicKeyPem,
         pairedPeerKeys: (peerId) => {
-          const listed = this.config.value.wave2.lanPeers.find((p) => p.id === peerId);
+          const listed = this.config.value.wave2.lanPeers.find(
+            (p) => (aliases[p.id] ?? p.id) === peerId,
+          );
           const keys = this.syncBridge?.pairedPeerKeys(peerId) ?? null;
           if (!listed || !keys) return null;
           return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
@@ -841,7 +908,12 @@ export class AstraDaemon {
     await this.missions?.stopAll();
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
-  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+  async runQueuedTask(
+    task: string,
+    signal?: AbortSignal,
+    jobId?: string,
+    onOutsideText?: () => void,
+  ): Promise<string> {
     if (this.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
     }
@@ -869,18 +941,27 @@ export class AstraDaemon {
     ) {
       throw new Error("No model provider available to execute queued task.");
     }
-    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is.
+    // A pause, cancel or timeout stops this task's turn (and only it), wherever it is, and
+    // this run returns at once: it does not wait behind other chats or the user's own turn.
     const stop = (): void => this.brain?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
+    // The turn runs in her conversation: if it held outside text before or after, so may
+    // the reply (and an error), and the job is marked so listeners never hand it out.
+    if (this.brain.hasReadOutsideText()) onOutsideText?.();
     try {
-      const res = await this.sendChat({
-        taskId,
-        text: cleanTask,
-        ...(signal ? { signal } : {}),
-      });
+      const res = await unlessAborted(
+        this.sendChat({
+          taskId,
+          text: cleanTask,
+          ...(signal ? { signal } : {}),
+        }),
+        signal,
+        "Queued task stopped.",
+      );
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
+      if (this.brain?.hasReadOutsideText()) onOutsideText?.();
       signal?.removeEventListener("abort", stop);
     }
   }
@@ -930,6 +1011,7 @@ export class AstraDaemon {
         pluginsDir,
         costAudit: () => this.safetyHandle?.costAudit ?? undefined,
         policyContext: this.getPluginPolicyContext(),
+        reservedLoopbackPorts: () => astraListenerPorts(this.config.value),
         ...(this.options.pluginSandboxOptions?.platform !== undefined
           ? { platform: this.options.pluginSandboxOptions.platform }
           : {}),
@@ -1365,14 +1447,22 @@ export class AstraDaemon {
   }
 
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality {
-    if (this.activeTurnLocalityOverride) {
-      return this.activeTurnLocalityOverride;
-    }
+    // While a hybrid.run brief is out at a model off this machine, that is where inference is.
+    const hybridOut = taskId === undefined ? this.hybridCallsOut.at(-1) : undefined;
+    return hybridOut ?? this.routeLocality(taskId);
+  }
+
+  /** Where the task's chat turns go: its binding, as the router resolves it for the turn. */
+  private routeLocality(taskId?: string): EffectiveInferenceLocality {
     if (this.engine) {
       return this.engine.effectiveLocality(taskId);
     }
+    return this.boundLocality(taskId ?? "default");
+  }
+
+  /** Where the model a task is bound to runs, from the binding alone. */
+  private boundLocality(activeTask: string): EffectiveInferenceLocality {
     const cfg = this.config.value;
-    const activeTask = taskId ?? "default";
     const binding =
       this.modelRouter?.getExplicitBinding(activeTask) ??
       cfg.routing.bindings[activeTask] ??
@@ -1391,7 +1481,7 @@ export class AstraDaemon {
   }
 
   grantOffMachineSessionConsent(targetKey?: string): string {
-    const loc = this.getEffectiveInferenceLocality();
+    const loc = this.routeLocality();
     const key = targetKey?.trim() || offMachineConsentKey(loc);
     this.offMachineConsentedTargets.add(key);
     this.brain?.grantOffMachineConsent(key);
@@ -1416,19 +1506,12 @@ export class AstraDaemon {
       const providerRaw = colon > 0 ? trimmedOverride.slice(0, colon).trim() : "";
       const modelId = colon > 0 ? trimmedOverride.slice(colon + 1).trim() : "";
       if (isValidProviderKind(providerRaw) && modelId) {
-        activeTarget = describeEffectiveInferenceLocality({
-          inference: this.config.value.inference,
-          binding: {
-            provider: providerRaw,
-            modelId,
-          },
-          providers: this.config.value.providers,
-        });
+        activeTarget = this.describeModelOverrideLocality({ provider: providerRaw, modelId });
       } else {
-        activeTarget = this.getEffectiveInferenceLocality(taskId);
+        activeTarget = this.routeLocality(taskId);
       }
     } else {
-      activeTarget = this.getEffectiveInferenceLocality(taskId);
+      activeTarget = this.routeLocality(taskId);
     }
     const key = offMachineConsentKey(activeTarget);
     const consented =
@@ -1443,6 +1526,15 @@ export class AstraDaemon {
     };
   }
 
+  /** Where a one-off `--model` would send a turn. */
+  private describeModelOverrideLocality(override: TurnModelOverride): EffectiveInferenceLocality {
+    return describeEffectiveInferenceLocality({
+      inference: this.config.value.inference,
+      binding: { provider: override.provider, modelId: override.modelId },
+      providers: this.config.value.providers,
+    });
+  }
+
   syncRoutingAndOfflineFromConfig(): void {
     const cfg = this.config.value;
     this.offlineCoordinator?.setForcedOffline(cfg.offline.forced);
@@ -1452,6 +1544,10 @@ export class AstraDaemon {
     }
     if (this.modelRouter) {
       this.registerProvidersFromConfig(cfg);
+      // A binding taken out of the config (Settings, a hand edit) is taken off the router too.
+      for (const { taskId } of this.modelRouter.listBindings()) {
+        if (!Object.hasOwn(cfg.routing.bindings, taskId)) this.modelRouter.unbindTask(taskId);
+      }
       for (const [taskId, binding] of Object.entries(cfg.routing.bindings)) {
         this.modelRouter.bindTask({
           taskId,
@@ -1465,36 +1561,68 @@ export class AstraDaemon {
         enabled: cfg.routing.cascadeEnabled || cfg.tier10.modelCascade,
       });
     }
-    const nextLoc = this.getEffectiveInferenceLocality();
+    const nextLoc = this.routeLocality();
     const nextKey = nextLoc.leavesMachine ? offMachineConsentKey(nextLoc) : "";
     if (this.lastEffectiveConsentTarget && this.lastEffectiveConsentTarget !== nextKey) {
       this.clearOffMachineSessionConsent();
     }
     this.lastEffectiveConsentTarget = nextKey;
     this.syncVaultRagFromConfig();
-    this.hybridPipeline?.setCloudAdapter(this.resolvePreferredCloudAdapter());
     this.syncDreamingTimer();
     this.syncOfflineTimer();
     this.uiBridge.onRouteChanged?.();
   }
 
-  private resolvePreferredCloudAdapter() {
-    if (!this.modelRouter) return undefined;
-    const cfg = this.config.value;
-    const bound = cfg.routing.bindings["reasoning"]?.provider ?? cfg.routing.bindings["default"]?.provider;
-    if (
-      (bound === "anthropic" || bound === "openai" || bound === "gemini") &&
-      cfg.providers[bound].enabled
-    ) {
-      const adapter = this.modelRouter.getProvider(bound);
-      if (adapter) return adapter;
-    }
-    for (const kind of ["anthropic", "openai", "gemini"] as const) {
-      if (!cfg.providers[kind].enabled) continue;
-      const adapter = this.modelRouter.getProvider(kind);
-      if (adapter) return adapter;
-    }
-    return undefined;
+  /**
+   * The model off this machine a hybrid.run task is bound to (its own binding, else the
+   * default one), or undefined: then the run is answered locally, whatever cloud providers
+   * are enabled. An enabled provider is not a binding.
+   */
+  private hybridCloudTarget(
+    taskId: string,
+  ): { adapter: ProviderAdapter; modelId: string } | undefined {
+    const bound = this.modelRouter?.boundAdapterForTask(taskId);
+    if (!bound || isLocalOnlyLocality(bound.adapter.locality)) return undefined;
+    return { adapter: bound.adapter, modelId: bound.binding.modelId };
+  }
+
+  /** Runs hybrid.run with the chat's rules for leaving the machine: consent, badge, audit. */
+  private async runHybrid(
+    request: HybridPipelineRequest,
+    cloudConsent: boolean,
+  ): Promise<HybridPipelineResult> {
+    if (!this.hybridPipeline) throw new Error("HybridPipeline is not initialized.");
+    const costAudit =
+      this.safetyHandle?.costAudit ?? this.brain?.getSafetyServices().costAudit ?? null;
+    let out: EffectiveInferenceLocality | null = null;
+    return this.hybridPipeline.run({
+      ...request,
+      beforeCloudCall: (call) => {
+        const loc = this.boundLocality(call.taskId);
+        const key = offMachineConsentKey(loc);
+        if (
+          !cloudConsent &&
+          !this.offMachineConsentedTargets.has(key) &&
+          !(this.brain?.hasOffMachineConsent(key) ?? false)
+        ) {
+          throw new Error(
+            `Off-machine inference consent required for ${loc.provider} (${loc.host ?? loc.scope}). Pass cloudConsent: true (RPC), or allow this model for the session first.`,
+          );
+        }
+        out = loc;
+        this.hybridCallsOut.push(loc);
+        this.uiBridge.onRouteChanged?.();
+      },
+      onCloudOutcome: (outcome) => {
+        if (out) {
+          const at = this.hybridCallsOut.indexOf(out);
+          if (at >= 0) this.hybridCallsOut.splice(at, 1);
+          out = null;
+          this.uiBridge.onRouteChanged?.();
+        }
+        costAudit?.record(costAuditEntryForHybridOutcome(outcome));
+      },
+    });
   }
 
   private syncVaultRagFromConfig(): VaultRagIndex | undefined {
@@ -1855,6 +1983,8 @@ export class AstraDaemon {
         cpuThrottled: authoritativeProbe.cpuThrottled,
         onAcPower: authoritativeProbe.onAcPower,
         conversationActive: authoritativeProbe.conversationActive,
+        // A probe that says whether the user is away also says from what, or nothing.
+        idleSignal: customProbe.userAway !== undefined ? customProbe.idleSignal : probed.idleSignal,
       };
       this.lastDreamingWindow = windowState;
       return await this.memoryDreamer.dream(windowState);
@@ -1998,6 +2128,10 @@ export class AstraDaemon {
     // Passphrase stores from before key slots: re-seal once so each start costs one scrypt.
     await encryptedStore.upgradeLegacyKeyMaterial();
     this.encryptedStore = encryptedStore;
+    // Key-free: started detached or as a service, this goes to a log, never a terminal.
+    if (encryptedStore.isRecoveryKeyPending()) {
+      console.warn(`[daemon] ${RECOVERY_KEY_PENDING_NOTICE}`);
+    }
 
     // Settings secrets, reply records and training examples are sealed like the rest of her.
     this.config.useSecretVault(new SealedConfigSecrets(encryptedStore));
@@ -2520,6 +2654,7 @@ export class AstraDaemon {
       onOffMachineConsentCleared: () => {
         this.offMachineConsentedTargets.clear();
       },
+      onRouteChanged: () => this.uiBridge.onRouteChanged?.(),
       exclusionPolicy,
       dataRoutingPolicy: this.dataRoutingPolicy ?? undefined,
       offlineCoordinator: this.offlineCoordinator ?? undefined,
@@ -2575,8 +2710,7 @@ export class AstraDaemon {
     if (localAdapter) {
       this.hybridPipeline = new HybridPipeline({
         localAdapter,
-        cloudAdapter: this.resolvePreferredCloudAdapter(),
-        getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
+        resolveCloudTarget: (taskId) => this.hybridCloudTarget(taskId),
         dataRoutingPolicy: this.dataRoutingPolicy,
         exclusionPolicy,
         offlineCoordinator: this.offlineCoordinator,
@@ -3148,7 +3282,7 @@ export class AstraDaemon {
     const taskId =
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
-    let parsedOverride: { provider: ProviderKind; modelId: string } | undefined;
+    let parsedOverride: TurnModelOverride | undefined;
     if (params.modelOverride !== undefined) {
       const colon = params.modelOverride.indexOf(":");
       if (colon <= 0) {
@@ -3197,196 +3331,170 @@ export class AstraDaemon {
       const brain = this.brain;
       if (!brain) throw new Error("Brain is not initialized.");
 
-      const prevDirectBinding = parsedOverride
-        ? (this.engine?.getDirectTaskBinding(taskId) ?? this.modelRouter?.getDirectBinding(taskId))
-        : undefined;
-      if (parsedOverride) {
-        if (this.engine) {
-          this.engine.bindTaskModel({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
-        } else {
-          this.modelRouter?.bindTask({
-            taskId,
-            provider: parsedOverride.provider,
-            modelId: parsedOverride.modelId,
-          });
+      if (
+        !parsedOverride &&
+        (this.config.value.inference.provider !== "openai-compatible" ||
+          Boolean(this.modelRouter?.getExplicitBinding(taskId)))
+      ) {
+        const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
+        if (
+          activeBinding &&
+          (activeBinding.provider === "openai" ||
+            activeBinding.provider === "anthropic" ||
+            activeBinding.provider === "gemini") &&
+          this.config.value.providers[activeBinding.provider].enabled !== true
+        ) {
+          const loopbackCheck = activeBinding.baseUrl
+            ? classifyInferenceEndpoint(activeBinding.baseUrl)
+            : null;
+          const isExplicitLoopback = Boolean(
+            activeBinding.provider === "openai" &&
+              loopbackCheck?.ok &&
+              loopbackCheck.scope === "local-loopback",
+          );
+          if (!isExplicitLoopback) {
+            throw new Error(
+              `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
+            );
+          }
         }
-        this.activeTurnLocalityOverride = this.engine
-          ? this.engine.effectiveLocality(taskId)
-          : describeEffectiveInferenceLocality({
-              inference: {
-                ...this.config.value.inference,
-                provider: "local",
-              },
-              binding: {
-                provider: parsedOverride.provider,
-                modelId: parsedOverride.modelId,
-              },
-              providers: this.config.value.providers,
+      }
+
+      if (dryRun) {
+        const routeBinding = parsedOverride ?? this.modelRouter?.getExplicitBinding(taskId);
+        const hasBoundNonLocal = Boolean(
+          routeBinding && routeBinding.provider !== "local-llama",
+        );
+        const hasRemoteInference =
+          !routeBinding &&
+          this.config.value.inference.provider === "openai-compatible" &&
+          this.config.value.inference.baseUrl.trim().length > 0;
+        // A one-off model is not bound yet here, so a local override is checked directly.
+        const hasLocalModel = this.engine
+          ? await (parsedOverride ? this.engine.hasLocalModel() : this.engine.isDownloaded())
+          : false;
+        const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
+
+        if (!hasConfiguredModel) {
+          const safetyServices = brain.getSafetyServices();
+          const dryRunner =
+            this.safetyHandle?.dryRunner ??
+            safetyServices.dryRunner ??
+            new CausalDryRunner({
+              home: this.environment?.home,
+              privateDirs: [this.dataPath],
             });
+          const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
+          const ws = this.getWorkspaceDir();
+          const preview = buildActionPreview(
+            "run_command",
+            { command: effectiveText },
+            { sensitive: false, reason: "Dry-run preview" },
+            { workspace: ws, home: this.environment?.home },
+          );
+          let simSummary: string;
+          try {
+            const sim = await dryRunner.dryRunSingleCommand(
+              text,
+              ws,
+              "Dry-run chat preview",
+              { isolatedOnly: true },
+            );
+            simSummary = sim.summary;
+          } catch {
+            simSummary = `Dry-run (non-executing): ${preview.summary}`;
+          }
+          const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
+          costAudit?.record({
+            taskId,
+            kind: "dry_run",
+            seenSummary: preview.summary,
+            disclosedDataKinds: ["prompt"],
+            disclosedTargets: ["causal-dry-runner"],
+            dryRun: true,
+          });
+          onEvent?.("brain:event", { type: "text", delta: reply });
+          onEvent?.("brain:event", { type: "done" });
+          return { ok: true, taskId, reply, dryRun: true };
+        }
+      }
+
+      const effectiveLoc = parsedOverride
+        ? this.describeModelOverrideLocality(parsedOverride)
+        : this.routeLocality(taskId);
+      if (effectiveLoc.leavesMachine && !dryRun) {
+        const consentKey = offMachineConsentKey(effectiveLoc);
+        // `cloudConsent` covers this message's turn only and is handed to the brain with it.
+        if (
+          params.cloudConsent !== true &&
+          !this.offMachineConsentedTargets.has(consentKey) &&
+          !brain.hasOffMachineConsent(consentKey)
+        ) {
+          if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
+            throw new Error(
+              `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
+            );
+          }
+        }
+      }
+
+      const prevTaskId = this.engine?.getActiveTask();
+      this.engine?.setActiveTask(taskId);
+      if (this.engine && prevTaskId !== taskId && !parsedOverride) {
         this.uiBridge.onRouteChanged?.();
       }
-
+      const chunks: string[] = [];
+      let turnError: string | null = null;
+      // Followed to the end of this message's own turn, not of whatever else she is doing.
+      const ticket = new TurnTicket();
+      const listener = (ev: BrainEvent): void => {
+        // Another turn's words, questions or errors (the user's own chat) are not this reply.
+        if (!brain.isCurrentTurn(ticket)) return;
+        onEvent?.("brain:event", ev);
+        if (ev.type === "text") {
+          chunks.push(ev.delta);
+        } else if (ev.type === "error") {
+          turnError = ev.message;
+        }
+      };
+      // Checked right before the send, with nothing awaited in between: an abort after
+      // this point finds the turn begun (or waiting in line) and stops it there.
+      if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
+      this.brainEventListeners.add(listener);
       try {
-        if (
-          !parsedOverride &&
-          (this.config.value.inference.provider !== "openai-compatible" ||
-            Boolean(this.modelRouter?.getExplicitBinding(taskId)))
-        ) {
-          const activeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          if (
-            activeBinding &&
-            (activeBinding.provider === "openai" ||
-              activeBinding.provider === "anthropic" ||
-              activeBinding.provider === "gemini") &&
-            this.config.value.providers[activeBinding.provider].enabled !== true
-          ) {
-            const loopbackCheck = activeBinding.baseUrl
-              ? classifyInferenceEndpoint(activeBinding.baseUrl)
-              : null;
-            const isExplicitLoopback = Boolean(
-              activeBinding.provider === "openai" &&
-                loopbackCheck?.ok &&
-                loopbackCheck.scope === "local-loopback",
-            );
-            if (!isExplicitLoopback) {
-              throw new Error(
-                `Cloud provider "${activeBinding.provider}" is disabled by default. Enable providers.${activeBinding.provider}.enabled in config or Settings before using it.`,
-              );
-            }
-          }
-        }
-
-        if (dryRun) {
-          const routeBinding = this.modelRouter?.getExplicitBinding(taskId);
-          const hasBoundNonLocal = Boolean(
-            routeBinding && routeBinding.provider !== "local-llama",
-          );
-          const hasRemoteInference =
-            !routeBinding &&
-            this.config.value.inference.provider === "openai-compatible" &&
-            this.config.value.inference.baseUrl.trim().length > 0;
-          const hasLocalModel = this.engine ? await this.engine.isDownloaded() : false;
-          const hasConfiguredModel = hasBoundNonLocal || hasRemoteInference || hasLocalModel;
-
-          if (!hasConfiguredModel) {
-            const safetyServices = brain.getSafetyServices();
-            const dryRunner =
-              this.safetyHandle?.dryRunner ??
-              safetyServices.dryRunner ??
-              new CausalDryRunner({
-                home: this.environment?.home,
-                privateDirs: [this.dataPath],
-              });
-            const costAudit = this.safetyHandle?.costAudit ?? safetyServices.costAudit;
-            const ws = this.getWorkspaceDir();
-            const preview = buildActionPreview(
-              "run_command",
-              { command: effectiveText },
-              { sensitive: false, reason: "Dry-run preview" },
-              { workspace: ws, home: this.environment?.home },
-            );
-            let simSummary: string;
-            try {
-              const sim = await dryRunner.dryRunSingleCommand(
-                text,
-                ws,
-                "Dry-run chat preview",
-                { isolatedOnly: true },
-              );
-              simSummary = sim.summary;
-            } catch {
-              simSummary = `Dry-run (non-executing): ${preview.summary}`;
-            }
-            const reply = `[DRY-RUN] ${preview.summary}\n${simSummary}`;
-            costAudit?.record({
-              taskId,
-              kind: "dry_run",
-              seenSummary: preview.summary,
-              disclosedDataKinds: ["prompt"],
-              disclosedTargets: ["causal-dry-runner"],
-              dryRun: true,
-            });
-            onEvent?.("brain:event", { type: "text", delta: reply });
-            onEvent?.("brain:event", { type: "done" });
-            return { ok: true, taskId, reply, dryRun: true };
-          }
-        }
-
-        const effectiveLoc = this.getEffectiveInferenceLocality(taskId);
-        if (effectiveLoc.leavesMachine && !dryRun) {
-          const consentKey = offMachineConsentKey(effectiveLoc);
-          if (params.cloudConsent === true) {
-            this.offMachineConsentedTargets.add(consentKey);
-            brain.grantOffMachineConsent(consentKey);
-          } else if (
-            !this.offMachineConsentedTargets.has(consentKey) &&
-            !brain.hasOffMachineConsent(consentKey)
-          ) {
-            if (this.uiBridge.supportsPermissionPrompts !== true || params.away === true) {
-              throw new Error(
-                `Off-machine inference consent required for ${effectiveLoc.provider} (${effectiveLoc.host ?? effectiveLoc.scope}). Pass --consent-remote (CLI) or cloudConsent: true (RPC), or approve in the desktop UI.`,
-              );
-            }
-          }
-        }
-
-        const prevTaskId = this.engine?.getActiveTask();
-        this.engine?.setActiveTask(taskId);
-        if (this.engine && prevTaskId !== taskId && !parsedOverride) {
-          this.uiBridge.onRouteChanged?.();
-        }
-        const chunks: string[] = [];
-        let turnError: string | null = null;
-        const listener = (ev: BrainEvent): void => {
-          onEvent?.("brain:event", ev);
-          if (ev.type === "text") {
-            chunks.push(ev.delta);
-          } else if (ev.type === "error") {
-            turnError = ev.message;
-          }
-        };
-        // Checked right before the send, with nothing awaited in between: an abort after
-        // this point finds the turn begun (or waiting in line) and stops it there.
-        if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
-        this.brainEventListeners.add(listener);
-        try {
-          brain.send(effectiveText, {
-            spoken: params.spoken === true,
-            away: params.away === true,
-            taskId,
-            ...(dryRun ? { dryRun: true } : {}),
-            ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
-            ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
-          });
-          await brain.whenIdle();
-        } finally {
-          this.lastTurnEndedAtMs = Date.now();
-          this.brainEventListeners.delete(listener);
-        }
-        if (turnError !== null) {
-          throw new Error(turnError);
-        }
-        return {
-          ok: true,
+        const taken = brain.send(effectiveText, {
+          spoken: params.spoken === true,
+          away: params.away === true,
           taskId,
-          reply: chunks.join(""),
+          ticket,
           ...(dryRun ? { dryRun: true } : {}),
-        };
-      } finally {
-        if (parsedOverride) {
-          if (this.engine) {
-            this.engine.restoreDirectTaskBinding(taskId, prevDirectBinding);
-          } else {
-            this.modelRouter?.restoreDirectBinding(taskId, prevDirectBinding);
-          }
-          this.activeTurnLocalityOverride = null;
-          this.uiBridge.onRouteChanged?.();
+          ...(params.cloudConsent === true ? { cloudConsent: true } : {}),
+          ...(params.allowHistoryTransfer === true ? { allowHistoryTransfer: true } : {}),
+          // The brain binds a one-off model for this message's own turn and takes it off
+          // before the next one starts, so messages queued behind it keep their model.
+          ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
+        });
+        if (taken) {
+          const outcome = await unlessAborted(
+            ticket.settled,
+            params.signal,
+            "Stopped while waiting for the turn.",
+          );
+          if (outcome === "dropped") throw new Error("The message was dropped before its turn.");
         }
+      } finally {
+        this.lastTurnEndedAtMs = Date.now();
+        this.brainEventListeners.delete(listener);
       }
+      if (turnError !== null) {
+        throw new Error(turnError);
+      }
+      return {
+        ok: true,
+        taskId,
+        reply: chunks.join(""),
+        ...(dryRun ? { dryRun: true } : {}),
+      };
     };
 
     const run = this.chatSendQueue.then(executeTurn);
@@ -3844,16 +3952,21 @@ export class AstraDaemon {
         return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
       },
       "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
-      "sync.exportRecoveryKey": (params) => {
-        const { bridge } = this.ensureSyncSubsystem();
-        const passphrase =
-          typeof params["passphrase"] === "string" && params["passphrase"].trim()
-            ? params["passphrase"]
-            : undefined;
-        return {
-          recoveryBundle: bridge.exportRecoveryKey(passphrase),
-          passphraseProtected: Boolean(passphrase),
-        };
+      // Recovery key for the local owner's CLI (this socket needs the owner's token). The
+      // CLI prints a new key only to a terminal and confirms it only on Enter or --ack.
+      "recoveryKey.status": () => ({
+        pending: this.encryptedStore?.isRecoveryKeyPending() === true,
+      }),
+      "recoveryKey.new": () => {
+        if (!this.encryptedStore) throw new Error("Encrypted storage is not available.");
+        return { recoveryKey: this.encryptedStore.createNewRecoveryKey() };
+      },
+      "recoveryKey.ack": (params) => {
+        const recoveryKey = typeof params["recoveryKey"] === "string" ? params["recoveryKey"] : "";
+        if (!this.encryptedStore || !recoveryKey) {
+          throw new Error('recoveryKey.ack requires "recoveryKey".');
+        }
+        return { acknowledged: this.encryptedStore.acknowledgeRecoveryKey(recoveryKey) };
       },
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
@@ -3881,7 +3994,7 @@ export class AstraDaemon {
           typeof params["taskId"] === "string" && params["taskId"].trim()
             ? params["taskId"].trim()
             : "default";
-        return this.hybridPipeline.run({
+        const request: HybridPipelineRequest = {
           query,
           taskId,
           ...(Array.isArray(params["taskPaths"])
@@ -3905,7 +4018,8 @@ export class AstraDaemon {
           ...(typeof params["maxItemsForBrief"] === "number"
             ? { maxItemsForBrief: params["maxItemsForBrief"] }
             : {}),
-        });
+        };
+        return this.runHybrid(request, params["cloudConsent"] === true);
       },
     };
   }

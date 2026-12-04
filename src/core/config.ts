@@ -6,6 +6,7 @@ import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./age
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import {
   collectConfigSecrets,
+  CONFIG_SECRETS_FILE,
   mergeConfigSecrets,
   withoutConfigSecrets,
   type ConfigSecretVault,
@@ -494,7 +495,16 @@ export const ConfigSchema = z.object({
   offline: z
     .object({
       forced: z.boolean().default(false),
-      autoDetect: z.boolean().default(true),
+      /**
+       * Off unless the user turns it on: it reads the network interfaces and sends a HEAD
+       * request to a configured provider every minute to learn whether it is online.
+       */
+      autoDetect: z.boolean().default(false),
+      /**
+       * Set once a config has had auto-detection turned off by the change of default: in a
+       * config written before it, `autoDetect: true` was the old default, not a choice.
+       */
+      autoDetectDefaultOff: z.boolean().optional(),
     })
     .prefault({}),
   /** Optional local & LAN listener servers: ALL Off by default until explicitly enabled in Settings. */
@@ -626,9 +636,59 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** The settings of a new install: those of this version, with nothing to migrate. */
+function newConfig(): Config {
+  const defaults = ConfigSchema.parse({});
+  return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
+}
+
+/** Shown in Settings when a token is changed while the sealed settings cannot be read. */
+export const SECRET_CHANGE_WHILE_VAULT_UNREADABLE = `Tokens are kept sealed in ${CONFIG_SECRETS_FILE}, and it could not be read at start, so a token changed now would be lost. Nothing was saved. Restart once her data can be unlocked, then set it again.`;
+
+/** The words of a character the owner can type, at their built-in values. */
+export function characterFreeTextDefaults(): Pick<
+  Config["character"],
+  "userAddress" | "displayName" | "greetingStyle" | "traits" | "bio"
+> {
+  const { userAddress, displayName, greetingStyle, traits, bio } =
+    ConfigSchema.shape.character.parse(undefined);
+  return { userAddress, displayName, greetingStyle, traits, bio };
+}
+
+/**
+ * Moves a persona an older version applied from a SOUL.md (`character.untrusted`) back to
+ * `importedPersona`, where it is shown to the owner and never used, and returns her character
+ * to its defaults. A persona already held is kept as it is.
+ */
+export function holdLegacyAppliedPersona(
+  config: Config,
+  at: Date = new Date(),
+): Pick<Config, "character" | "importedPersona"> {
+  const legacy = config.character;
+  return {
+    character: {
+      ...ConfigSchema.shape.character.parse(undefined),
+      ...(legacy.wakeAliasMigrated !== undefined
+        ? { wakeAliasMigrated: legacy.wakeAliasMigrated }
+        : {}),
+    },
+    importedPersona: config.importedPersona ?? {
+      from: legacy.sourceName.toLowerCase().startsWith("hermes") ? "hermes" : "openclaw",
+      importedAt: at.toISOString(),
+      sourceName: legacy.sourceName,
+      displayName: legacy.displayName,
+      userAddress: legacy.userAddress,
+      greetingStyle: legacy.greetingStyle,
+      traits: [...legacy.traits],
+      speakInThirdPerson: legacy.speakInThirdPerson,
+      bio: legacy.bio,
+    },
+  };
+}
+
 export class ConfigStore {
   private readonly file: string;
-  private current: Config = ConfigSchema.parse({});
+  private current: Config = newConfig();
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
@@ -683,6 +743,12 @@ export class ConfigStore {
       if (parsed.success) {
         this.current = parsed.data;
         const plaintextSecrets = this.mergeSealedSecrets();
+        // An older version applied an imported SOUL.md straight into her character. It goes
+        // back to being held for the owner, so none of its words (not even the name she goes
+        // by or what she calls the owner) reach her instructions unless the owner types them.
+        if (this.current.character.untrusted) {
+          await this.update(holdLegacyAppliedPersona(this.current));
+        }
         // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
         // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
         // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
@@ -711,6 +777,14 @@ export class ConfigStore {
         }
         // Tokens an earlier version wrote in plain text: seal them and blank config.json.
         if (plaintextSecrets) await this.update({});
+        // ONE-TIME: offline auto-detection probes the network every minute and was on by
+        // default, so an older config's `true` was not chosen. It is turned off once; a
+        // later choice to turn it on is kept.
+        if (this.current.offline.autoDetectDefaultOff !== true) {
+          await this.update({
+            offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+          });
+        }
       } else {
         console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
         this.current = {
@@ -739,15 +813,29 @@ export class ConfigStore {
   }
 
   update(patch: Partial<Config>): Promise<void> {
-    this.current = { ...this.current, ...patch };
-    this.onChange?.();
     const vault = this.vault;
+    const next = { ...this.current, ...patch };
+    // A token changed while the vault is unreadable could be kept nowhere: it is not
+    // written in plain text, and the vault is never overwritten without a read. Refuse,
+    // so Settings says so, instead of letting it vanish at the next start.
+    if (
+      vault !== null &&
+      !this.vaultLoaded &&
+      JSON.stringify(collectConfigSecrets(next)) !==
+        JSON.stringify(collectConfigSecrets(this.current))
+    ) {
+      return Promise.reject(new Error(SECRET_CHANGE_WHILE_VAULT_UNREADABLE));
+    }
+    this.current = next;
+    this.onChange?.();
     // Without a successful read the vault is never overwritten (that would wipe its tokens),
     // and plain-text values already on disk stay as they were; nothing new is written plain.
     const sealing = vault !== null && this.vaultLoaded;
     const secrets = sealing ? collectConfigSecrets(this.current) : {};
     const snapshot = JSON.stringify(
-      vault ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk) : this.current,
+      vault
+        ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk)
+        : this.current,
       null,
       2,
     );

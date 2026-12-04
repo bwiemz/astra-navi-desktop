@@ -45,6 +45,7 @@ interface ConfigStoreModuleLike extends Record<string, unknown> {
       providers: {
         openai: Record<string, unknown>;
       };
+      routing: Record<string, unknown>;
     };
   };
 }
@@ -262,6 +263,11 @@ describe("Tier 5 Adversarial — GAP-6 HybridPipeline Query & ExclusionPolicy Sc
           model: "gpt-4.1",
         },
       },
+      // hybrid.run uses a cloud model only when the task is bound to it.
+      routing: {
+        ...cfg.value.routing,
+        bindings: { default: { provider: "openai", modelId: "gpt-4.1" } },
+      },
     });
 
     const socketPath = join(sb.tmpDir, "daemon.sock");
@@ -313,6 +319,7 @@ describe("Tier 5 Adversarial — GAP-6 HybridPipeline Query & ExclusionPolicy Sc
     const benignRes = (await client.call("hybrid.run", {
       taskId: "t5-gap6-rpc-benign",
       query: "Summarize clean TypeScript modules",
+      cloudConsent: true,
     })) as { usedCloud: boolean; provider: string; answer: string };
     expect(benignRes.usedCloud).toBe(true);
     expect(benignRes.provider).toBe("openai");

@@ -35,6 +35,7 @@ import {
   readdir,
   rename,
   rm,
+  utimes,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -130,6 +131,148 @@ interface KeySlotsFile {
 
 function newStoreId(): string {
   return randomBytes(16).toString("hex");
+}
+
+/** Where "Start fresh" moves locked data, each time into a new folder with a copy of its key slots. */
+export const QUARANTINE_DIR_NAME = "quarantined-locked";
+
+/**
+ * True when "Start fresh" moved the data these key slots open aside, together with a copy of
+ * exactly these slots (so they keep opening it there, and are stale here).
+ */
+function keySlotsWereQuarantined(dataDir: string): boolean {
+  try {
+    const current = readFileNoFollowSync(join(dataDir, KEY_SLOTS_FILE));
+    const quarantineRoot = join(dataDir, QUARANTINE_DIR_NAME);
+    if (!lstatSync(quarantineRoot).isDirectory()) return false;
+    for (const entry of readdirSync(quarantineRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const copy = readFileNoFollowSync(join(quarantineRoot, entry.name, KEY_SLOTS_FILE));
+        if (copy.equals(current)) return true;
+      } catch {
+        // No copy in this one.
+      }
+    }
+  } catch {
+    // No quarantine folder, or no slots.
+  }
+  return false;
+}
+
+/**
+ * Held (created exclusively) while the one-time passphrase upgrade re-seals the data dir, so
+ * two processes starting on it at once (the app and the CLI, on the first launch after an
+ * update) cannot each mint a data key and seal part of the data under the losing one.
+ */
+export const KEY_UPGRADE_LOCK_FILE = "key-upgrade.lock";
+/** How long to wait for another live process's upgrade before giving up. */
+const KEY_UPGRADE_LOCK_WAIT_MS = 10 * 60 * 1000;
+/** The holder touches its lock this often, so a live holder is told from an abandoned lock. */
+const LOCK_HEARTBEAT_MS = 5 * 1000;
+/**
+ * A lock untouched for this long whose holder is gone (or never wrote itself in) is
+ * abandoned. Both are required: a holder in another PID namespace (a sandboxed app next to a
+ * host CLI) looks gone, but keeps touching its lock.
+ */
+const LOCK_STALE_MS = 60 * 1000;
+
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: it exists but belongs to someone else.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Runs `fn` holding an exclusive lock file. A lock left by a process that is gone is taken
+ * over; one held by a live process (this one included, for another store object) is waited for.
+ */
+async function withExclusiveLockFile<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+  const token = randomBytes(16).toString("hex");
+  const body = JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() });
+  const deadline = Date.now() + KEY_UPGRADE_LOCK_WAIT_MS;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  for (;;) {
+    try {
+      const handle = await open(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollow,
+        0o600,
+      );
+      try {
+        await handle.writeFile(body);
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    let held: Awaited<ReturnType<typeof lstat>>;
+    let heldBody: Buffer;
+    try {
+      held = await lstat(lockPath);
+      if (!held.isFile()) {
+        throw new Error(`Refused non-regular lock file "${basename(lockPath)}".`);
+      }
+      heldBody = await readFileNoFollow(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    let holderPid: number | null = null;
+    try {
+      const parsed: unknown = JSON.parse(heldBody.toString("utf8"));
+      if (isRecord(parsed) && typeof parsed["pid"] === "number") holderPid = parsed["pid"];
+    } catch {
+      // Being written right now, or abandoned half-written: judged by its age alone.
+    }
+    const abandoned =
+      Date.now() - held.mtimeMs > LOCK_STALE_MS &&
+      (holderPid === null || !processIsAlive(holderPid));
+    if (abandoned) {
+      // Only remove the very lock that was judged abandoned: another waiter may have taken it
+      // over already, and its lock (a new token) must stay.
+      const now = await lstat(lockPath).catch(() => null);
+      const nowBody = now !== null ? await readFileNoFollow(lockPath).catch(() => null) : null;
+      if (
+        now !== null &&
+        nowBody !== null &&
+        now.ino === held.ino &&
+        now.mtimeMs === held.mtimeMs &&
+        nowBody.equals(heldBody)
+      ) {
+        await rm(lockPath, { force: true });
+      }
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `Another Astra Navi process${holderPid !== null ? ` (${holderPid})` : ""} has been upgrading the encryption of "${dirname(lockPath)}" for a long time. Let it finish, or stop it and start again.`,
+      );
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+  }
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    void utimes(lockPath, now, now).catch(() => undefined);
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(heartbeat);
+    try {
+      const parsed: unknown = JSON.parse((await readFileNoFollow(lockPath)).toString("utf8"));
+      if (isRecord(parsed) && parsed["token"] === token) await rm(lockPath, { force: true });
+    } catch {
+      // Already gone: nothing to release.
+    }
+  }
 }
 
 function keyCheckFor(master: Buffer, storeId: string): string {
@@ -332,6 +475,13 @@ const LEGACY_TURN_CONTEXTS: Readonly<Record<"said" | "reply", string>> = {
   said: "turn:said",
   reply: "turn:reply",
 };
+
+/**
+ * The reminder shown in terminals and logged by the daemon while a recovery key has not been
+ * confirmed as saved. It never contains the key: a log or service journal may keep it.
+ */
+export const RECOVERY_KEY_PENDING_NOTICE =
+  "Your recovery key has not been saved yet. Run `astra recovery-key new` in a terminal (or use Make a New Recovery Key in Settings) and write it down: it is the only way back in if the keyring or passphrase is lost.";
 
 export function formatRecoveryKey(key: Uint8Array): string {
   if (key.length !== KEY_LENGTH) {
@@ -1463,19 +1613,29 @@ export class EncryptedStore {
   } {
     if (this.legacyPassphrase) return { mode: "scrypt", secret: passphrase };
     const slots = this.peekKeySlots();
+    let master: Buffer | null = null;
     if (slots?.passphrase) {
-      let master: Buffer;
       try {
         master = unwrapKeySlot(slots.passphrase, "passphrase", slots.storeId, passphrase);
       } catch (error) {
-        throw new KeyUnavailableError({
-          reason: "passphrase_required",
-          dataDir: this.dataDir,
-          existingCiphertextFiles: detectExistingCiphertextSync(this.dataDir),
-          message: `The passphrase does not unlock the encrypted data in "${this.dataDir}". Check ASTRA_NAVI_PASSPHRASE, or recover with your ANRK1 recovery key.`,
-          cause: error,
-        });
+        const existingCiphertextFiles = detectExistingCiphertextSync(this.dataDir);
+        // Stale only when "Start fresh" moved the data they open aside with a copy of them,
+        // and nothing is encrypted here since: a mistyped passphrase never replaces them.
+        if (existingCiphertextFiles.length > 0 || !keySlotsWereQuarantined(this.dataDir)) {
+          throw new KeyUnavailableError({
+            reason: "passphrase_required",
+            dataDir: this.dataDir,
+            existingCiphertextFiles,
+            message: `The passphrase does not unlock the encrypted data in "${this.dataDir}". Check ASTRA_NAVI_PASSPHRASE, or recover with your ANRK1 recovery key.`,
+            cause: error,
+          });
+        }
+        console.warn(
+          `[encrypted-store] the data in "${this.dataDir}" was moved aside by "Start fresh" (its key slots went with it): setting up a new key for this passphrase.`,
+        );
       }
+    }
+    if (slots && master !== null) {
       this.rawMasterKey = master;
       if (!slots.recovery) {
         try {
@@ -1503,9 +1663,9 @@ export class EncryptedStore {
     }
 
     assertNoSymlinkFilesInDataDir(this.dataDir);
-    const master = randomBytes(KEY_LENGTH);
+    const generated = randomBytes(KEY_LENGTH);
     const { slots: next, recoverySecret } = this.freshKeySlots(
-      master,
+      generated,
       slots?.storeId ?? newStoreId(),
       passphrase,
     );
@@ -1517,8 +1677,8 @@ export class EncryptedStore {
       return this.unlockWithPassphrase(passphrase);
     }
     this.pendingRecoverySecret = recoverySecret;
-    this.rawMasterKey = master;
-    return { mode: "hkdf", secret: master };
+    this.rawMasterKey = generated;
+    return { mode: "hkdf", secret: generated };
   }
 
   private wrapKeyringError(error: unknown, existingCiphertextFiles: readonly string[]): KeyUnavailableError {
@@ -2018,16 +2178,37 @@ export class EncryptedStore {
   async upgradeLegacyKeyMaterial(): Promise<boolean> {
     if (this.passphrase === null) return false;
     this.ensureKeyMaterial();
-    if (this.legacyPassphrase) {
-      await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
-      return true;
-    }
-    // An upgrade that was interrupted after its key slots were written: finish re-sealing.
-    if (this.peekKeySlots(true)?.resealPending === true && this.rawMasterKey !== null) {
-      await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
-      return true;
-    }
-    return false;
+    const needed = (): boolean =>
+      this.legacyPassphrase || this.peekKeySlots(true)?.resealPending === true;
+    if (!needed()) return false;
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    return withExclusiveLockFile(join(this.dataDir, KEY_UPGRADE_LOCK_FILE), async () => {
+      // Another process may have upgraded (or begun to) while this one waited: look again.
+      this.forgetKeyMaterial();
+      this.ensureKeyMaterial();
+      if (this.legacyPassphrase) {
+        await this.rotateKey(randomBytes(KEY_LENGTH), { keepPassphrase: true });
+        return true;
+      }
+      // An upgrade that was interrupted after its key slots were written: finish re-sealing.
+      if (needed() && this.rawMasterKey !== null) {
+        await this.rotateKey(Buffer.from(this.rawMasterKey), { keepPassphrase: true });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * Drops the cached data key and key slots, so the next use reads them from disk again.
+   * (Per-envelope scrypt results stay cached: they depend only on the passphrase and salt.)
+   */
+  private forgetKeyMaterial(): void {
+    this.rawMasterKey = null;
+    this.legacyPassphrase = false;
+    this.keySlotsCache = undefined;
+    this.blindKeyCache = null;
+    this.fieldSalt = null;
   }
 
   /** True when a recovery key was created for this data dir and the user has not confirmed saving it. */
@@ -3435,11 +3616,22 @@ export function hasUnsealedDataInDatabase(db: DatabaseSync): boolean {
 const SEALED_ROWS_MARKER = "sealed-rows:v4";
 export const ACCEPT_UNSEALED_ROWS_ENV = "ASTRA_NAVI_ACCEPT_UNSEALED_ROWS";
 
-function acceptUnsealedRowsFromEnv(): boolean {
+export function acceptUnsealedRowsFromEnv(): boolean {
   return process.env[ACCEPT_UNSEALED_ROWS_ENV] === "1";
 }
 
-function hasSealedRowsMarker(db: DatabaseSync): boolean {
+/**
+ * A separate confirmation, on top of `ASTRA_NAVI_ACCEPT_UNSEALED_ROWS`, before owner rules
+ * found in a leftover plain memory file are adopted: they steer her behaviour.
+ */
+export const ACCEPT_LEFTOVER_OWNER_RULES_ENV = "ASTRA_NAVI_ACCEPT_LEFTOVER_OWNER_RULES";
+
+export function acceptLeftoverOwnerRulesFromEnv(): boolean {
+  return process.env[ACCEPT_LEFTOVER_OWNER_RULES_ENV] === "1";
+}
+
+/** True once every row of the database has been sealed (and must stay so). */
+export function hasSealedRowsMarker(db: DatabaseSync): boolean {
   if (!listDatabaseTables(db).has("brought_over")) return false;
   return (
     db.prepare("SELECT 1 AS hit FROM brought_over WHERE what = ?").get(SEALED_ROWS_MARKER) !==
@@ -3470,6 +3662,24 @@ function hasLegacyTurnContexts(db: DatabaseSync): boolean {
       sealedTokenContext(row.said) === LEGACY_TURN_CONTEXTS.said ||
       sealedTokenContext(row.reply) === LEGACY_TURN_CONTEXTS.reply,
   );
+}
+
+/**
+ * A plain (unencrypted) file with content the encrypted store lacks sits next to it, e.g.
+ * `memory.json` beside `memory.enc`. It may have been written by an older version after a
+ * downgrade, or planted by anyone who can write to the folder, so it is not loaded and is
+ * left untouched unless the user opts in.
+ */
+export class UnsealedFileRefusedError extends Error {
+  readonly code = "UNSEALED_FILE_REFUSED" as const;
+  readonly file: string;
+  constructor(file: string, what: string, hint?: string) {
+    super(
+      `"${file}" is not encrypted and holds ${what} that the encrypted data does not have. It was written by an older version of Astra Navi or by someone changing the folder, so it was not loaded, and it was left untouched. To bring it in, start Astra Navi once with ${ACCEPT_UNSEALED_ROWS_ENV}=1 (it is added as new, imported entries and never replaces existing ones), or move the file out of the folder.${hint ? ` ${hint}` : ""}`,
+    );
+    this.name = "UnsealedFileRefusedError";
+    this.file = file;
+  }
 }
 
 /** Unsealed rows turned up in a database whose rows had all been sealed. Nothing was changed. */

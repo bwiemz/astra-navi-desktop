@@ -324,13 +324,16 @@ export class McpServer {
     return Boolean(this.options.bearerToken && this.options.bearerToken.trim().length > 0);
   }
 
-  private authenticateHttpRequest(authHeader: string | string[] | undefined): AuthenticatedMcpIdentity | null {
+  private authenticateHttpRequest(
+    authHeader: string | string[] | undefined,
+    options: { strongOnly?: boolean } = {},
+  ): AuthenticatedMcpIdentity | null {
     if (!this.hasConfiguredHttpTokens()) {
       return null;
     }
     const presented = extractBearerToken(authHeader);
     if (!presented) return null;
-    const verified = this.tokenRegistry.verify(presented);
+    const verified = this.tokenRegistry.verify(presented, options);
     if (!verified) return null;
     return {
       tokenId: verified.id,
@@ -2003,23 +2006,25 @@ export class McpServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
-    // must not lock out the others sharing its address (every loopback client does).
+    // Only failed sign-ins spend this per-address budget. Once it is used up, only a strong
+    // token gets in: guessing from a shared address can neither lock out a client holding
+    // a strong token nor go on guessing a weak one.
     const preAuthKey = `ip:${clientIp}`;
-    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
-    if (!preAuthRate.allowed) {
-      this.sendHttpJson(
-        res,
-        429,
-        { error: "Rate limit exceeded" },
-        { "Retry-After": String(preAuthRate.retryAfterSeconds) },
-      );
-      return;
-    }
-
-    const authIdentity = this.authenticateHttpRequest(req.headers.authorization);
+    const overBudget = this.preAuthLimiter.check(preAuthKey);
+    const authIdentity = this.authenticateHttpRequest(req.headers.authorization, {
+      strongOnly: !overBudget.allowed,
+    });
     if (!authIdentity) {
-      this.preAuthLimiter.consume(preAuthKey);
+      const preAuthRate = overBudget.allowed ? this.preAuthLimiter.consume(preAuthKey) : overBudget;
+      if (!preAuthRate.allowed) {
+        this.sendHttpJson(
+          res,
+          429,
+          { error: "Rate limit exceeded" },
+          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+        );
+        return;
+      }
       this.sendHttpJson(res, 401, { error: "Unauthorized" });
       return;
     }

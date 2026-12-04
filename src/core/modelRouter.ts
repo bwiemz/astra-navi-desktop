@@ -21,6 +21,7 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { LOCAL_ONLY_RESULT_TOOLS } from "./permissions.ts";
 import {
   classifyInferenceEndpoint,
   type BeforeModelStepHook,
@@ -38,6 +39,7 @@ import {
   type ProviderAdapter,
   type ProviderCompletionRequest,
   type ProviderKind,
+  type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
 
@@ -71,6 +73,11 @@ export interface ResolvedTaskRoute {
     provider: ProviderKind;
     modelId: string;
     reason: string;
+    /**
+     * Where the bound model runs, when its provider is registered. Absent when the bound
+     * provider is not available at all: then nothing was held back, there was nowhere to send.
+     */
+    locality?: ProviderLocality;
   };
 }
 
@@ -394,6 +401,11 @@ export class ModelRouter {
     if (target) this.escalationTarget = target;
   }
 
+  /** The model a cascade escalates to, when one is set. */
+  getEscalationTarget(): { provider: ProviderKind; modelId: string } | undefined {
+    return this.escalationTarget ? { ...this.escalationTarget } : undefined;
+  }
+
   getCascadeConfig(): CascadeConfig {
     return { ...this.cascadeConfig };
   }
@@ -420,9 +432,12 @@ export class ModelRouter {
     return { ...binding };
   }
 
+  /**
+   * Takes a task's binding away. Unbinding "default" is allowed: tasks without a binding
+   * of their own then use her local model again (see `getBinding`).
+   */
   unbindTask(taskId: string): boolean {
-    if (taskId === "default") return false;
-    return this.bindings.delete(taskId);
+    return this.bindings.delete(taskId.trim() || "default");
   }
 
   getDirectBinding(taskId = "default"): ModelBinding | undefined {
@@ -463,6 +478,22 @@ export class ModelRouter {
 
   listBindings(): ModelBinding[] {
     return [...this.bindings.values()].map((b) => ({ ...b }));
+  }
+
+  /**
+   * The adapter the task's binding (or the default binding) points at, with the binding's
+   * address and preset applied; undefined when that provider is not registered. No data
+   * routing policy is applied: callers that send content still check it themselves.
+   */
+  boundAdapterForTask(
+    taskId = "default",
+  ): { adapter: ProviderAdapter; binding: ModelBinding } | undefined {
+    const binding = this.getBinding(taskId.trim() || "default");
+    const registered = this.providers.get(binding.provider);
+    const adapter = registered
+      ? this.resolveScopedAdapter(registered, binding)
+      : this.resolveExplicitLoopbackOpenAi(binding);
+    return adapter ? { adapter, binding } : undefined;
   }
 
   listCatalog(provider?: ProviderKind): {
@@ -635,6 +666,7 @@ export class ModelRouter {
           provider: preferred.id,
           modelId: binding.modelId,
           reason: downgradeReason,
+          locality: preferred.locality,
         },
       };
     }
@@ -812,6 +844,15 @@ export class ModelRouter {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
         const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
+        // What a local-only tool returned (a memory, a connector record, a notification)
+        // may be quoted anywhere in the local reply, so such a turn is not escalated
+        // off-machine at all: redacting the tool result alone would not keep it here.
+        if (
+          leavesMachine &&
+          escalationInput.toolResults.some((entry) => LOCAL_ONLY_RESULT_TOOLS.has(entry.tool))
+        ) {
+          return null;
+        }
         const buckets: PrivacySignalBuckets = {
           paths: new Set<string>(options.context?.paths ?? []),
           urls: new Set<string>(options.context?.urls ?? []),

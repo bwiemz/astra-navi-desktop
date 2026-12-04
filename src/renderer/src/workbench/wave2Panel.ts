@@ -260,6 +260,30 @@ export function renderWorkbenchWave2Panel(
     }
     item.append(top, scopes);
 
+    // Where it can connect, so approving a network scope never hides the actual destination.
+    const destinations = plugin.networkDestinations ?? [];
+    if (destinations.length > 0 || plugin.publicWeb || plugin.networkError) {
+      const net = el("div", "stack");
+      net.append(el("div", "muted", "Network access:"));
+      for (const d of destinations) {
+        const who = d.origin === "plugin" ? "declared by the plugin" : "configured by you";
+        net.append(
+          el(
+            "div",
+            "mono",
+            `• ${d.destination} (${who})${d.refused ? ` — REFUSED: ${d.refused}` : ""}`,
+          ),
+        );
+      }
+      if (plugin.publicWeb) {
+        net.append(el("div", "mono", "• public internet addresses on ports 80/443 (read_web)"));
+      }
+      if (plugin.networkError) net.append(el("div", "mono", `• ${plugin.networkError}`));
+      item.append(net);
+    } else if (plugin.permissions.includes("connect_mcp")) {
+      item.append(el("div", "muted", "Network access: none declared or configured."));
+    }
+
     if (plugin.tools.length > 0) {
       const toolsList = el("div", "stack");
       for (const tool of plugin.tools) {
