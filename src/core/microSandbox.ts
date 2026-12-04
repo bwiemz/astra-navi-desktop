@@ -43,6 +43,20 @@ export interface SandboxExtraBind {
   readOnly: boolean;
 }
 
+/** Optional `prlimit` ceilings beyond CPU time and address space. */
+export interface SandboxExtraLimits {
+  /** RLIMIT_DATA for Node (private writable memory); replaces the 1 GiB floor when set. */
+  nodeDataBytes?: number;
+  /** RLIMIT_NPROC: processes and threads, counted inside the sandbox's user namespace. */
+  maxProcesses?: number;
+  /** RLIMIT_FSIZE: largest file the sandbox may write. */
+  maxFileBytes?: number;
+  /** RLIMIT_NOFILE: open file descriptors. */
+  maxOpenFiles?: number;
+  /** RLIMIT_CORE=0: no core dumps of sandbox memory. */
+  noCoreDumps?: boolean;
+}
+
 export interface MicroSandboxRequest {
   enabled: boolean;
   runtime: SandboxRuntime;
@@ -177,10 +191,11 @@ export function buildBwrapArgs(options: {
   roSystemDirs?: readonly string[];
   /** Explicit host Node binary path to bind read-only at `/run/astra-node/node` when outside `/usr/bin:/bin`. */
   nodeBinaryPath?: string | null;
+  /** Further `prlimit` ceilings (used by the plugin sandbox); ignored when `usePrlimit` is false. */
+  extraLimits?: SandboxExtraLimits;
 }): string[] {
   const { cpuSeconds, memoryMb } = clampLimits(options);
-  const roDirs =
-    options.roSystemDirs ?? DEFAULT_SYSTEM_RO_DIRS.filter((dir) => existsSync(dir));
+  const roDirs = options.roSystemDirs ?? DEFAULT_SYSTEM_RO_DIRS.filter((dir) => existsSync(dir));
   const usePrlimit = options.usePrlimit ?? true;
   const memBytes = memoryMb * 1024 * 1024;
   const extraNodePath =
@@ -243,13 +258,30 @@ export function buildBwrapArgs(options: {
   }
   args.push("--");
   if (usePrlimit) {
+    const extra = options.extraLimits ?? {};
+    const extraArgs: string[] = [];
+    const positive = (n: number | undefined): n is number =>
+      typeof n === "number" && Number.isFinite(n) && n > 0;
+    if (positive(extra.maxProcesses)) extraArgs.push(`--nproc=${Math.trunc(extra.maxProcesses)}`);
+    if (positive(extra.maxFileBytes)) extraArgs.push(`--fsize=${Math.trunc(extra.maxFileBytes)}`);
+    if (positive(extra.maxOpenFiles)) extraArgs.push(`--nofile=${Math.trunc(extra.maxOpenFiles)}`);
+    if (extra.noCoreDumps === true) extraArgs.push("--core=0");
     if (options.runtime === "node") {
       // Node v24 V8 CodeRange / pointer-compression sandbox reserves >1 GiB virtual address space on init.
-      const dataBytes = Math.max(memBytes, 1024 * 1024 * 1024);
+      const dataBytes = positive(extra.nodeDataBytes)
+        ? Math.trunc(extra.nodeDataBytes)
+        : Math.max(memBytes, 1024 * 1024 * 1024);
       const asBytes = Math.max(memBytes, 4 * 1024 * 1024 * 1024);
-      args.push("prlimit", `--cpu=${cpuSeconds}`, `--data=${dataBytes}`, `--as=${asBytes}`, "--");
+      args.push(
+        "prlimit",
+        `--cpu=${cpuSeconds}`,
+        `--data=${dataBytes}`,
+        `--as=${asBytes}`,
+        ...extraArgs,
+        "--",
+      );
     } else {
-      args.push("prlimit", `--cpu=${cpuSeconds}`, `--as=${memBytes}`, "--");
+      args.push("prlimit", `--cpu=${cpuSeconds}`, `--as=${memBytes}`, ...extraArgs, "--");
     }
   }
   if (options.runtime === "python") {

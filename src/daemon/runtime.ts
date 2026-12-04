@@ -1131,6 +1131,8 @@ export class AstraDaemon {
       };
     }
     const configuredVaultRoots = this.config.value.wave2.vaultRoots;
+    // What the user connected this plugin to: extra broker destinations and its settings.
+    const connection = this.config.value.wave2.pluginConnections[pluginId];
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1139,6 +1141,10 @@ export class AstraDaemon {
       action: toolName,
       input,
       ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
+      ...(connection && connection.destinations.length > 0
+        ? { networkDestinations: connection.destinations }
+        : {}),
+      ...(connection ? { settings: connection.settings } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
