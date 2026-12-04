@@ -49,9 +49,9 @@ npm start
 
 On first launch, Astra opens the **60-Second Setup Wizard** (`src/renderer/settings.html`):
 
-1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM (NVML, Linux DRM sysfs, Windows DXGI LUID), memory bandwidth, and free disk space, recommending Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers — or connects to an optional OpenAI-compatible/cloud provider. Model downloads stream `MB/s` and `ETA` with `Pause`/`Resume` via `.part` HTTP `Range` requests.
-2. **Character, Stage & Voice:** Choose language (`en`, `ja`, `zh`), customize character name/address or import Character Card V2/V3 `.png`/`.json` persona cards, audition built-in zero-Python **ONNX (`Kokoro-82M`)** or optional Designed voices, dock the spatial stage across monitors, or drag-and-drop `.vrm`, `.pmx`, `.vrma`, `.vmd`, or 2D sprite rigs.
-3. **Posture Presets & Optional Helpers:** Pick a one-click trust posture (**Companion**, **Desktop Helper**, or **Full Ship AI**), search Settings live (`#settings-search`), toggle hands-free wake word (`"Astra"` / `"Astra Navi"`), and configure optional helpers (Fast ONNX OCR, Browser DOM Native Host `app.astranavi.dom_bridge`, Native Vision Sidecar `mmproj`, MCP servers, and optional Python `Qwen3-TTS`).
+1. **Hardware & Brain Tier (Non-Blocking Downloads):** Probes GPU VRAM (NVML, Linux DRM sysfs, Windows DXGI LUID), memory bandwidth, and free disk space, recommending Small (`4B`), Standard (`9B`), Large (`27B`), or Workstation tiers. Model downloads stream `MB/s` and `ETA` with `Pause`/`Resume` via `.part` HTTP `Range` requests.
+2. **Character & Voice:** Keep the built-in Astra Navi navigator or import your own `.vrm` / `.pmx` / `.pmd` avatar, choose the language, and pick a voice preset and play a sample.
+3. **Wake Word & Local Tools:** Turn on the hands-free wake word (`"Astra"`), processed on this computer, and set up optional local helpers (Fast ONNX OCR, Desktop App Menu Shortcut, Browser DOM Native Host `app.astranavi.dom_bridge`, Full Qwen-TTS Python Env). One-click trust postures (**Companion**, **Desktop Helper**, **Full Ship AI**) and live Settings search (`#settings-search`) sit in the quick-setup bar at the top of Settings.
 4. **Safety & Ready Check:** Runs an instant static policy audit (`auditSecurityRules`) confirming default-safe permissions and locked local-only routing rules.
 
 ### First-Class CLI & Background Service (`astra`)

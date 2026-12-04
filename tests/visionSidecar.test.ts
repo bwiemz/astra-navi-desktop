@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import {
 } from "../src/core/models.ts";
 import { checkCatalogSizes } from "../scripts/check-model-sizes.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
+import { recordPinVerified } from "../src/core/pinnedDigest.ts";
 import { Sight } from "../src/core/sight.ts";
 import { describeSomMarks } from "../src/core/som.ts";
 import {
@@ -31,6 +33,18 @@ async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+/**
+ * These tests are about the llama-server process, not digests: their stand-in model files are
+ * recorded as checked, so the sidecar's pinned-digest check (tests/pinnedModelDownloads.test.ts)
+ * lets them through.
+ */
+async function treatStubModelFilesAsChecked(dir: string): Promise<void> {
+  for (const asset of listCatalogDownloadAssets()) {
+    const path = join(dir, asset.fileName);
+    if (existsSync(path)) await recordPinVerified(path, { sha256: asset.sha256 });
+  }
 }
 
 async function makeTestPng(width = 64, height = 48): Promise<Buffer> {
@@ -293,6 +307,7 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await writeFile(stubBin, script, "utf8");
     await chmod(stubBin, 0o755);
 
+    await treatStubModelFilesAsChecked(dir);
     const sidecar = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "standard",
@@ -348,6 +363,7 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await writeFile(badBin, "not executable", "utf8");
     await chmod(badBin, 0o644); // intentionally non-executable -> EACCES on spawn
 
+    await treatStubModelFilesAsChecked(dir);
     const sidecar = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "standard",
@@ -405,6 +421,7 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await chmod(stubBin, 0o755);
 
     let beforeSpawnCalls = 0;
+    await treatStubModelFilesAsChecked(dir);
     const sidecar = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "auto",
@@ -450,6 +467,7 @@ describe("LlamaVisionSidecar loopback endpoint & managed process", () => {
     await writeFile(failBin, `#!${process.execPath}\nprocess.exit(1);\n`, "utf8");
     await chmod(failBin, 0o755);
 
+    await treatStubModelFilesAsChecked(dir);
     const flaky = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "standard",
@@ -629,6 +647,53 @@ describe("Sight native vision sidecar preference", () => {
 });
 
 describe("Round 3 vision catalog integrity, pairing precision, migration, flags, and boot disposal", () => {
+  it("removes a vision model and projector on disk that do not match their pinned SHA-256 before llama-server is started", async () => {
+    const dir = await makeTempDir("astra-vis-pins-");
+    const modelPath = join(dir, VISION_SIDECAR_MODELS.compact.modelFileName);
+    const mmprojPath = join(dir, VISION_SIDECAR_MODELS.compact.mmproj.fileName);
+    await writeFile(modelPath, "not the pinned vision model");
+    await writeFile(mmprojPath, "not the pinned projector");
+    const spawned = join(dir, "spawned");
+    const bin = join(dir, "llama-server");
+    await writeFile(
+      bin,
+      `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(spawned)}, "1");\n`,
+      "utf8",
+    );
+    await chmod(bin, 0o755);
+
+    const boot = async (): Promise<string | null> => {
+      const sidecar = new LlamaVisionSidecar({
+        modelsDir: dir,
+        brainChoice: () => "standard",
+        binaryPath: () => bin,
+        gpuBusy: () => true,
+        startupTimeoutMs: 5_000,
+        idleUnloadMs: 0,
+      });
+      await expect(sidecar.describeImage(await makeTestPng(), { mode: "screen" })).rejects.toThrow(
+        /does not match the SHA-256/,
+      );
+      const { lastError } = sidecar.status();
+      await sidecar.dispose();
+      return lastError;
+    };
+
+    expect(await boot()).toMatch(
+      /^Qwen3\.5 0\.8B Vision does not match the SHA-256 [a-f0-9]{64} its publisher lists \(got [a-f0-9]{64}\)\. The file was removed; download it again\.$/,
+    );
+    expect(existsSync(modelPath)).toBe(false);
+
+    // With the model taken as checked, the projector is the next file looked at.
+    await writeFile(modelPath, "stand-in model");
+    await recordPinVerified(modelPath, { sha256: VISION_SIDECAR_MODELS.compact.modelSha256 });
+    expect(await boot()).toMatch(
+      /^Vision projector Qwen3\.5-0\.8B-mmproj-F16\.gguf does not match the SHA-256 [a-f0-9]{64} its publisher lists/,
+    );
+    expect(existsSync(mmprojPath)).toBe(false);
+    expect(existsSync(spawned)).toBe(false);
+  });
+
   it("declares exact 0.8B projector size (204,987,232 bytes) and catches drift in checkCatalogSizes()", async () => {
     expect(VISION_SIDECAR_MODELS.compact.mmproj.sizeBytes).toBe(204_987_232);
     const allAssets = listCatalogDownloadAssets();
@@ -641,6 +706,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
           fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
           url: "https://example.test/mmproj.gguf",
           sizeBytes: 204_987_232,
+          sha256: "0".repeat(64),
         },
       ],
       {
@@ -657,6 +723,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
           fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
           url: "https://example.test/mmproj.gguf",
           sizeBytes: 620_000_000,
+          sha256: "0".repeat(64),
         },
       ],
       {
@@ -744,6 +811,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     );
     await chmod(slowBin, 0o755);
 
+    await treatStubModelFilesAsChecked(dir);
     const sidecar = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "standard",
@@ -830,6 +898,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
     await chmod(restartBin, 0o755);
 
     let busy = false;
+    await treatStubModelFilesAsChecked(dir);
     const restarting = new LlamaVisionSidecar({
       modelsDir: dir,
       brainChoice: () => "standard",
@@ -903,6 +972,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
           fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
           url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf",
           sizeBytes: 204_987_232,
+          sha256: "0".repeat(64),
         },
       ],
       {
@@ -938,6 +1008,7 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
           fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
           url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf",
           sizeBytes: 204_987_232,
+          sha256: "0".repeat(64),
         },
       ],
       {

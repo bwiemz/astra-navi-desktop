@@ -1,5 +1,6 @@
 import { env, pipeline, Tensor } from "@huggingface/transformers";
 import { MULTILINGUAL_STT_MODEL } from "./voice/listener.ts";
+import { loadFromVerifiedHub } from "./verifiedHub.ts";
 
 /**
  * Turns a stretch of recorded sound into words, in whatever language it is in. Used for
@@ -143,11 +144,16 @@ export class ClipTranscriber {
 
   private load(): Promise<Recogniser> {
     if (!this.model) {
-      env.cacheDir = this.cacheDir;
-      const loading = pipeline("automatic-speech-recognition", MULTILINGUAL_STT_MODEL, {
-        device: "cpu",
-        dtype: { encoder_model: "fp32", decoder_model_merged: "q8" },
-      }) as unknown as Promise<Recogniser>;
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      const loading = loadFromVerifiedHub(
+        env,
+        { repos: [MULTILINGUAL_STT_MODEL], cacheDir: this.cacheDir },
+        () =>
+          pipeline("automatic-speech-recognition", MULTILINGUAL_STT_MODEL, {
+            device: "cpu",
+            dtype: { encoder_model: "fp32", decoder_model_merged: "q8" },
+          }) as unknown as Promise<Recogniser>,
+      );
       this.model = loading;
       loading.catch(() => {
         if (this.model === loading) this.model = null;

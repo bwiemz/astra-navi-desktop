@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkBootstrapStatus, runBootstrapTask } from "../src/core/bootstrap.ts";
 import { resolveNativeLinuxHandsBinary } from "../src/core/hands.ts";
 import { OnnxVoice, resolveOnnxVoicePreset } from "../src/core/voice/onnxVoice.ts";
+import { ocrOverridesFor } from "./helpers/ocrOverrides.ts";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -181,6 +182,7 @@ describe("Pillar 7: Zero-Python runtime (ONNX voice, Rust linux-hands, Python-fr
       appRoot: process.cwd(),
       fetchBytes,
       runCommand,
+      env: ocrOverridesFor((url) => Buffer.from(`onnx:${url}`)),
     };
 
     const res = await runBootstrapTask("all", opts);

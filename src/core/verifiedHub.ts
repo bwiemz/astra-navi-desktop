@@ -1,0 +1,321 @@
+import { createWriteStream } from "node:fs";
+import { mkdir, readFile, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline as streamPipeline } from "node:stream/promises";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { HUB_MODEL_PINS, type HubPinnedFile, type HubPinnedRepo } from "./hubModelPins.ts";
+import {
+  bytesMatchPin,
+  fileMatchesPin,
+  PinnedDigestMismatchError,
+  type PinnedDigest,
+} from "./pinnedDigest.ts";
+
+/**
+ * The speech, voice, embedding and picture models run through transformers.js
+ * (`@huggingface/transformers`), which would otherwise download whatever a repository's `main`
+ * branch holds the first time a model is used, and load it unchecked.
+ *
+ * Instead, every file of those models is pinned (`hubModelPins.ts`: a commit of the
+ * publisher's repository and the digest Hugging Face lists for each file there), and
+ * transformers.js is set up so that it never fetches anything itself: it asks this cache, which
+ * downloads a file from the pinned commit, and hands it over only after its bytes, read into
+ * memory, match the pinned digest. A file in the cache folder that does not match (one
+ * downloaded from `main` before, or altered) is deleted and fetched again from the pinned
+ * commit; a download that does not match is deleted and the load fails with the reason. A
+ * file the pins do not list is never fetched.
+ */
+
+/** The part of transformers.js's `env` this sets. */
+export interface TransformersEnvLike {
+  cacheDir: string | null;
+  useFSCache: boolean;
+  useBrowserCache: boolean;
+  useCustomCache: boolean;
+  customCache: unknown;
+  allowRemoteModels: boolean;
+  allowLocalModels: boolean;
+  localModelPath: string;
+  remoteHost: string;
+  remotePathTemplate: string;
+}
+
+export interface VerifiedHubOptions {
+  /** The model repositories this load reads, e.g. `onnx-community/whisper-small`. */
+  repos: readonly string[];
+  /** Where downloaded files are kept, as `<cacheDir>/<repo>/<file>` (transformers.js's layout). */
+  cacheDir: string;
+  fetchImpl?: typeof fetch;
+  /** The repository pins to use; the built-in ones by default (tests pass their own). */
+  pins?: Readonly<Record<string, HubPinnedRepo>>;
+}
+
+const DEFAULT_REMOTE_HOST = "https://huggingface.co/";
+const REMOTE_PATH_TEMPLATE = "{model}/resolve/{revision}/";
+
+interface Failure {
+  seq: number;
+  error: Error;
+}
+
+/** The cache transformers.js consults (`env.customCache`): pinned files only, checked in memory. */
+class VerifiedHubCache {
+  private readonly dirByRepo = new Map<string, string>();
+  private readonly pinsByRepo = new Map<string, HubPinnedRepo>();
+  private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly failures: Failure[] = [];
+  private seq = 0;
+  fetchImpl: typeof fetch = fetch;
+  /** False while model downloads are switched off (`env.allowRemoteModels` was false). */
+  downloadsAllowed = true;
+  private readonly env: TransformersEnvLike;
+
+  constructor(env: TransformersEnvLike) {
+    this.env = env;
+  }
+
+  register(repo: string, pin: HubPinnedRepo, cacheDir: string): void {
+    this.dirByRepo.set(repo, resolve(cacheDir));
+    this.pinsByRepo.set(repo, pin);
+  }
+
+  mark(): number {
+    return this.seq;
+  }
+
+  failuresSince(mark: number): Error[] {
+    return this.failures.filter((f) => f.seq > mark).map((f) => f.error);
+  }
+
+  private fail(error: Error): undefined {
+    this.seq += 1;
+    this.failures.push({ seq: this.seq, error });
+    if (this.failures.length > 32) this.failures.shift();
+    return undefined;
+  }
+
+  /** `<host><repo>/resolve/<revision>/<file>` → repo and file, or null for any other key. */
+  private parseKey(key: unknown): { repo: string; file: string } | null {
+    if (typeof key !== "string") return null;
+    const host = this.env.remoteHost || DEFAULT_REMOTE_HOST;
+    if (!key.startsWith(host)) return null;
+    const match = /^([^/]+\/[^/]+)\/resolve\/[^/]+\/(.+)$/.exec(key.slice(host.length));
+    if (!match?.[1] || !match[2]) return null;
+    const file = match[2];
+    const parts = file.split("/");
+    if (parts.some((part) => part === "" || part === "." || part === "..") || file.includes("\\")) {
+      return null;
+    }
+    return { repo: match[1], file };
+  }
+
+  async match(key: unknown): Promise<Response | undefined> {
+    const parsed = this.parseKey(key);
+    if (!parsed) return undefined;
+    const { repo, file } = parsed;
+    const repoPin = this.pinsByRepo.get(repo);
+    const dir = this.dirByRepo.get(repo);
+    if (!repoPin || !dir) {
+      return this.fail(new Error(`${repo} has no pinned revision; ${file} was not downloaded.`));
+    }
+    const pin = Object.hasOwn(repoPin.files, file) ? repoPin.files[file] : undefined;
+    if (!pin) {
+      // Not in the pinned commit (an optional file the library probes for, or one it should
+      // not need): never fetched. transformers.js treats a missing optional file as absent.
+      return this.fail(
+        new Error(`${repo}/${file} is not a file of the pinned commit ${repoPin.revision}.`),
+      );
+    }
+    const path = join(dir, ...repo.split("/"), ...file.split("/"));
+    if (!path.startsWith(`${dir}${sep}`)) return undefined;
+    try {
+      const bytes = await this.verifiedBytes(repo, repoPin.revision, file, path, pin);
+      // `readFile` returns a buffer over a plain (not shared) ArrayBuffer.
+      return new Response(bytes as Uint8Array<ArrayBuffer>, {
+        status: 200,
+        headers: { "content-length": String(bytes.byteLength) },
+      });
+    } catch (error) {
+      return this.fail(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /** transformers.js offers what it fetched itself; with remote loading off it never does. */
+  put(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  private async verifiedBytes(
+    repo: string,
+    revision: string,
+    file: string,
+    path: string,
+    pin: HubPinnedFile,
+  ): Promise<Uint8Array> {
+    const digest = pinnedDigestOf(pin);
+    const existing = await readFile(path).catch(() => null);
+    if (existing) {
+      if (bytesMatchPin(existing, digest).ok) return existing;
+      // Downloaded from `main` before files were pinned, or altered: fetched again.
+      await rm(path, { force: true });
+    }
+    await this.downloadOnce(repo, revision, file, path, digest);
+    const fresh = await readFile(path);
+    const check = bytesMatchPin(fresh, digest);
+    if (!check.ok) {
+      await rm(path, { force: true });
+      throw new PinnedDigestMismatchError(`${repo}/${file}`, digest, check.actual, true);
+    }
+    return fresh;
+  }
+
+  private downloadOnce(
+    repo: string,
+    revision: string,
+    file: string,
+    path: string,
+    digest: PinnedDigest,
+  ): Promise<void> {
+    const running = this.inFlight.get(path);
+    if (running) return running;
+    const started = this.download(repo, revision, file, path, digest).finally(() => {
+      this.inFlight.delete(path);
+    });
+    this.inFlight.set(path, started);
+    return started;
+  }
+
+  private async download(
+    repo: string,
+    revision: string,
+    file: string,
+    path: string,
+    digest: PinnedDigest,
+  ): Promise<void> {
+    if (!this.downloadsAllowed) {
+      throw new Error(
+        `${repo}/${file} has not been downloaded, and model downloads are switched off.`,
+      );
+    }
+    const host = this.env.remoteHost || DEFAULT_REMOTE_HOST;
+    const url = `${host}${repo}/resolve/${revision}/${file}`;
+    const res = await this.fetchImpl(url, { redirect: "follow" });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`Downloading ${repo}/${file} failed with HTTP ${res.status}.`);
+    }
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const part = `${path}.part`;
+    try {
+      await streamPipeline(
+        Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>),
+        createWriteStream(part, { mode: 0o600 }),
+      );
+      const check = await fileMatchesPin(part, digest);
+      if (!check.ok) {
+        throw new PinnedDigestMismatchError(
+          `The download of ${repo}/${file}`,
+          digest,
+          check.actual,
+          true,
+        );
+      }
+      await rename(part, path);
+    } finally {
+      await rm(part, { force: true }).catch(() => undefined);
+    }
+  }
+}
+
+function pinnedDigestOf(pin: HubPinnedFile): PinnedDigest {
+  return pin.sha256 !== undefined ? { sha256: pin.sha256 } : { gitBlobSha1: pin.gitBlobSha1 };
+}
+
+const caches = new WeakMap<object, VerifiedHubCache>();
+
+/** Loads running against one `env`, and whether downloads were allowed before the first began. */
+interface EnvLoads {
+  active: number;
+  downloadsAllowed: boolean;
+}
+const loadsByEnv = new WeakMap<object, EnvLoads>();
+
+/**
+ * transformers.js's own local model folder. A path holding a NUL byte cannot exist on any file
+ * system, so its local lookup never finds a file, and it writes nothing there.
+ */
+const NO_LOCAL_FILES = "\0verified-hub-only/";
+
+/**
+ * Points transformers.js at the verified cache for these repositories. Its own file cache is
+ * turned off and its local model folder cannot exist, so a file reaches it only through
+ * `VerifiedHubCache.match`.
+ */
+function configureVerifiedHub(
+  env: TransformersEnvLike,
+  options: VerifiedHubOptions,
+): VerifiedHubCache {
+  const pins = options.pins ?? HUB_MODEL_PINS;
+  let cache = caches.get(env);
+  if (!cache) {
+    cache = new VerifiedHubCache(env);
+    caches.set(env, cache);
+  }
+  cache.fetchImpl = options.fetchImpl ?? fetch;
+  for (const repo of options.repos) {
+    const pin = Object.hasOwn(pins, repo) ? pins[repo] : undefined;
+    if (!pin) throw new Error(`${repo} has no pinned revision; it will not be downloaded.`);
+    cache.register(repo, pin, options.cacheDir);
+  }
+  env.cacheDir = options.cacheDir;
+  env.useFSCache = false;
+  env.useBrowserCache = false;
+  env.useCustomCache = true;
+  env.customCache = cache;
+  env.allowLocalModels = true;
+  env.localModelPath = NO_LOCAL_FILES;
+  if (!env.remoteHost) env.remoteHost = DEFAULT_REMOTE_HOST;
+  env.remotePathTemplate = REMOTE_PATH_TEMPLATE;
+  return cache;
+}
+
+/**
+ * Runs a transformers.js load with only pinned, checked files. While it runs,
+ * `env.allowRemoteModels` is false, so transformers.js never fetches a file itself; the
+ * verified cache downloads a missing pinned file only if `env.allowRemoteModels` was true
+ * before the load (the switch that keeps model downloads off, as the tests do), and the
+ * switch is put back afterwards. If the load fails because a file did not match its pin,
+ * could not be downloaded, or is not pinned, that reason is thrown instead of
+ * transformers.js's own "file was not found locally".
+ */
+export async function loadFromVerifiedHub<T>(
+  env: TransformersEnvLike,
+  options: VerifiedHubOptions,
+  load: () => Promise<T>,
+): Promise<T> {
+  let loads = loadsByEnv.get(env);
+  if (!loads || loads.active === 0) {
+    loads = { active: 0, downloadsAllowed: env.allowRemoteModels };
+    loadsByEnv.set(env, loads);
+  }
+  loads.active += 1;
+  env.allowRemoteModels = false;
+  try {
+    const cache = configureVerifiedHub(env, options);
+    cache.downloadsAllowed = loads.downloadsAllowed;
+    const mark = cache.mark();
+    try {
+      return await load();
+    } catch (error) {
+      const failures = cache.failuresSince(mark);
+      const reason =
+        failures.find((f) => !/is not a file of the pinned/.test(f.message)) ?? failures[0];
+      if (reason) throw new Error(reason.message, { cause: error });
+      throw error;
+    }
+  } finally {
+    loads.active -= 1;
+    if (loads.active === 0) env.allowRemoteModels = loads.downloadsAllowed;
+  }
+}

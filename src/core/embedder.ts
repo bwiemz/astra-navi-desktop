@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { env, pipeline } from "@huggingface/transformers";
 import { z } from "zod";
 import { cosineSimilarity } from "./hygiene.ts";
+import { loadFromVerifiedHub } from "./verifiedHub.ts";
 
 export type EmbedderStatus = "ready" | "downloading" | "unavailable";
 
@@ -149,12 +150,17 @@ export class LocalEmbedder implements Embedder {
 
   private load(): Promise<Extractor> {
     if (!this.extractor) {
-      env.cacheDir = this.cacheDir;
       this.loadState = "downloading";
-      const loading = pipeline("feature-extraction", MODEL, {
-        device: "cpu",
-        dtype: "q8",
-      }) as unknown as Promise<Extractor>;
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      const loading = loadFromVerifiedHub(
+        env,
+        { repos: [MODEL], cacheDir: this.cacheDir },
+        () =>
+          pipeline("feature-extraction", MODEL, {
+            device: "cpu",
+            dtype: "q8",
+          }) as unknown as Promise<Extractor>,
+      );
       this.extractor = loading;
       loading.then(
         () => {

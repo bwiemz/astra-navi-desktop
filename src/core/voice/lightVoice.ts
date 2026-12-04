@@ -1,5 +1,6 @@
 import { env } from "@huggingface/transformers";
 import { KokoroTTS } from "kokoro-js";
+import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { LanguageCode } from "../languages.ts";
 import type { SpokenAudio, VoiceBackend } from "./backend.ts";
 
@@ -52,8 +53,12 @@ export class LightVoice implements VoiceBackend {
 
   private model(): Promise<KokoroTTS> {
     if (!this.tts) {
-      env.cacheDir = this.cacheDir;
-      const loading = KokoroTTS.from_pretrained(TTS_MODEL, { dtype: "q8", device: "cpu" });
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      const loading = loadFromVerifiedHub(
+        env,
+        { repos: [TTS_MODEL], cacheDir: this.cacheDir },
+        () => KokoroTTS.from_pretrained(TTS_MODEL, { dtype: "q8", device: "cpu" }),
+      );
       this.tts = loading;
       // A failed load (no network on first use) should be retried next time, not remembered.
       loading.catch(() => {
