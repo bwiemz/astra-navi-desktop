@@ -2523,7 +2523,7 @@ export class AstraDaemon {
           kind: "alert",
           requested: false,
           outsideText: true,
-          ...(seen ? { seenOnScreen: seen } : {}),
+          ...(seen ? { seenOnScreen: [seen] } : {}),
           text,
         }),
       onAwayMessage: (text, device) =>

@@ -306,8 +306,8 @@ interface QueuedMessage {
   lookup?: boolean;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
-  /** Announcement carrying text read off a picture of this window (her screen watch). */
-  seenOnScreen?: VisualCaptureTarget;
+  /** Announcement carrying text read off pictures of these windows (her screen watch). */
+  seenOnScreen?: readonly VisualCaptureTarget[];
   taskId?: string;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -831,7 +831,7 @@ export class Brain {
    */
   announce(
     text: string,
-    options: { outsideText?: boolean; seenOnScreen?: VisualCaptureTarget } = {},
+    options: { outsideText?: boolean; seenOnScreen?: readonly VisualCaptureTarget[] } = {},
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
@@ -847,22 +847,21 @@ export class Brain {
   }
 
   /**
-   * Text read off a picture of a window is reaching her: unless that window is on the
-   * safe-window allowlist, it latches her visual taint as a look at the screen does.
+   * Text read off pictures of these windows is reaching her: unless every one of them is on
+   * the safe-window allowlist, it latches her visual taint as a look at the screen does.
    */
-  private latchScreenSeen(seen: VisualCaptureTarget): void {
-    noteScreenSeen(
-      {
-        noteOutsideText: () => {
-          this.readOutsideText = true;
-        },
-        noteVisualTaint: (target) => {
-          this.visualTaint = { source: target.app ?? target.source };
-        },
+  private latchScreenSeen(windows: readonly VisualCaptureTarget[]): void {
+    const latch = {
+      noteOutsideText: () => {
+        this.readOutsideText = true;
       },
-      seen,
-      this.deps.desktop?.safeWindowAllowlist,
-    );
+      noteVisualTaint: (target: VisualCaptureTarget) => {
+        this.visualTaint = { source: target.app ?? target.source };
+      },
+    };
+    for (const seen of windows) {
+      noteScreenSeen(latch, seen, this.deps.desktop?.safeWindowAllowlist);
+    }
   }
 
   private enqueue(message: QueuedMessage): void {

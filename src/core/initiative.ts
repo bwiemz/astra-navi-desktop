@@ -32,10 +32,11 @@ export interface ShipEvent {
   /** The text includes something written by a program or a web page, not by the user or this app. */
   outsideText?: boolean;
   /**
-   * The text includes something read off a picture of this window, which may carry
-   * instructions: telling it latches her visual taint, as looking at the screen does.
+   * The text includes something read off pictures of these windows, which may carry
+   * instructions: telling it latches her visual taint, as looking at the screen does, unless
+   * every one of them is on the safe-window allowlist.
    */
-  seenOnScreen?: VisualCaptureTarget;
+  seenOnScreen?: readonly VisualCaptureTarget[];
   /** Events with the same key are told once per quiet period, not every time they are noticed. */
   key?: string;
   /**
@@ -59,7 +60,7 @@ export interface InitiativeDeps {
    */
   deliver(
     text: string,
-    options: { outsideText: boolean; plain: string; seenOnScreen?: VisualCaptureTarget },
+    options: { outsideText: boolean; plain: string; seenOnScreen?: readonly VisualCaptureTarget[] },
   ): void;
   /** Resolves when no reply is being written. */
   whenFree(): Promise<void>;
@@ -116,10 +117,33 @@ function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   );
 }
 
-/** The window read off the screen by the first of these events that has one, to tell with them. */
-function seenOnScreenOf(events: readonly ShipEvent[]): { seenOnScreen?: VisualCaptureTarget } {
-  const seen = events.find((event) => event.seenOnScreen)?.seenOnScreen;
-  return seen ? { seenOnScreen: seen } : {};
+/** The most windows one telling names; past that, the whole screen stands for them all. */
+const MAX_SEEN_WINDOWS = 20;
+
+/**
+ * Every window these lists name, each once. Whether a window is on the safe-window allowlist
+ * is decided where she is told, so none may be dropped here: one safe window first must not
+ * hide an unsafe one after it. Past `MAX_SEEN_WINDOWS` they are replaced by the whole
+ * screen, which is never on the allowlist.
+ */
+function mergeSeen(
+  ...lists: readonly (readonly VisualCaptureTarget[] | undefined)[]
+): VisualCaptureTarget[] {
+  const windows = new Map<string, VisualCaptureTarget>();
+  for (const list of lists) {
+    for (const seen of list ?? []) {
+      windows.set(JSON.stringify([seen.source, seen.app ?? "", seen.title ?? ""]), seen);
+    }
+  }
+  return windows.size > MAX_SEEN_WINDOWS ? [{ source: "screen" }] : [...windows.values()];
+}
+
+/** Every window these events were read off, to tell with them. */
+function seenOnScreenOf(events: readonly ShipEvent[]): {
+  seenOnScreen?: readonly VisualCaptureTarget[];
+} {
+  const seen = mergeSeen(...events.map((event) => event.seenOnScreen));
+  return seen.length > 0 ? { seenOnScreen: seen } : {};
 }
 
 function defaultUrgencyForEvent(event: ShipEvent): UrgencyTier {
@@ -153,9 +177,9 @@ export class Initiative {
    * What the events put in the attention digest carried, so the digest is told with the same
    * marks. Kept here and not in the digest items, which are also handed out over RPC.
    */
-  private digestCarries: { outsideText: boolean; seenOnScreen: VisualCaptureTarget | null } = {
+  private digestCarries: { outsideText: boolean; seenOnScreen: VisualCaptureTarget[] } = {
     outsideText: false,
-    seenOnScreen: null,
+    seenOnScreen: [],
   };
 
   constructor(deps: InitiativeDeps) {
@@ -181,7 +205,7 @@ export class Initiative {
     },
   ): void {
     // Another arbiter's digest is not this one's: what the old one held is never told.
-    if (arbiter !== this.arbiter) this.digestCarries = { outsideText: false, seenOnScreen: null };
+    if (arbiter !== this.arbiter) this.digestCarries = { outsideText: false, seenOnScreen: [] };
     this.arbiter = arbiter;
     if (getSignals) this.getSignals = getSignals;
     if (callbacks?.onRouteMobile) this.onRouteMobile = callbacks.onRouteMobile;
@@ -197,7 +221,7 @@ export class Initiative {
     if (!this.arbiter) return { count: 0, summary: "", items: [] };
     const flushed = this.arbiter.flushDigest(lead);
     const carries = this.digestCarries;
-    this.digestCarries = { outsideText: false, seenOnScreen: null };
+    this.digestCarries = { outsideText: false, seenOnScreen: [] };
     if (flushed.count > 0) {
       this.waiting.push({
         kind: "briefing",
@@ -206,7 +230,7 @@ export class Initiative {
         plain: flushed.summary,
         digestSummary: true,
         ...(carries.outsideText ? { outsideText: true } : {}),
-        ...(carries.seenOnScreen ? { seenOnScreen: carries.seenOnScreen } : {}),
+        ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
       });
       void this.drain();
     }
@@ -216,7 +240,10 @@ export class Initiative {
   /** Remembers what an event put in the attention digest carries, for when it is told. */
   private digested(event: ShipEvent): void {
     if (event.outsideText) this.digestCarries.outsideText = true;
-    this.digestCarries.seenOnScreen ??= event.seenOnScreen ?? null;
+    this.digestCarries.seenOnScreen = mergeSeen(
+      this.digestCarries.seenOnScreen,
+      event.seenOnScreen,
+    );
   }
 
   private defaultSignals(): AttentionSignals {
