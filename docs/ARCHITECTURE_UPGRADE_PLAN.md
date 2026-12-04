@@ -106,7 +106,7 @@ Astra Navi has evolved from an Electron-coupled single-node assistant into a **l
 
 ### R5. Your Devices Act as One Computer (`M1` Station/CrossDevice + `M5` Continuity)
 - **Cross-Device Command Dispatch (`src/core/crossDevice.ts`, `src/core/station.ts`):** Typed `/api/command` RPC over pinned LAN/Tailscale Station allowing phone/tablet to trigger desktop actions (e.g., export and send a render) gated by `PolicyContext`.
-- **Phone Camera Borrow (`src/core/phoneTools.ts`, `phone-app/`, `ios-app/`):** `/api/camera/*` + `borrow_phone_camera` tool requesting a scoped, user-confirmed document scan or 2FA QR frame from the companion device.
+- **Phone Camera Borrow (`src/core/phoneTools.ts`, `phone-app/`, `ios-app/`) — Not built:** the Station has `/api/camera/*` routes and both phone apps have camera code, but nothing connects the `borrow_phone_camera` tool to them: it takes no picture, says so, and asks the user nothing.
 - **Sleep / Walk-Away Handoff (`src/core/continuity.ts`, `src/core/federation.ts`, `src/main/index.ts`):** **Live (M5):** Ticket contracts wired with Electron `powerMonitor` (`suspend`, `lock-screen`, `resume`, `unlock-screen`) calling `AstraDaemon` `continuity.handoff` / `continuity.wake` when `tier10.sessionContinuity` or `devices.station` is enabled.
 - **Cross-Device Action Approval (`src/core/missionApproval.ts`):** Cryptographic `CrossDeviceApprovalToken` bound to `actionDigest`, `deviceId`, TTL, and attestation type (`biometric` / `watch_tap` / `pin`).
 

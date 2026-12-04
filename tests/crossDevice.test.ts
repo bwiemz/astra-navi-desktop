@@ -21,7 +21,7 @@ import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { hashApprovalCommand } from "../src/core/missionApproval.ts";
 import { borrowPhoneCamera } from "../src/core/phone.ts";
-import { createPhoneTools } from "../src/core/phoneTools.ts";
+import { cameraNotBuilt, createPhoneTools } from "../src/core/phoneTools.ts";
 import { ToolSequenceGuard } from "../src/core/riskRules.ts";
 import { writeSelfSignedCertFiles } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
@@ -613,6 +613,7 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
 
   it("has borrow_phone_camera, built with no camera transport as the brain builds it, capture nothing and say so", async () => {
     const dir = await makeTempDir("astra-camera-none-");
+    let asked = 0;
     // As src/core/brain.ts builds it: `createPhoneTools(host)`, no transport.
     const tools = createPhoneTools({
       policy: () => ({ workspace: dir, home: dir }),
@@ -623,14 +624,22 @@ describe("M5 Cross-Device Unified Computer (R5)", () => {
       signal: () => undefined,
       activity: () => undefined,
       ran: () => undefined,
-      ask: async () => true,
+      ask: async () => {
+        asked += 1;
+        return true;
+      },
       step: () => 1,
     });
     const borrowTool = tools["borrow_phone_camera"];
     if (!borrowTool) throw new Error("Expected borrow_phone_camera tool");
+    // The model is told it is not there, so it does not offer it.
+    expect(borrowTool.description).toMatch(/^Not available in this version/);
     const said = String(await borrowTool.handler({ purpose: "snapshot" }));
-    expect(said).toContain("requires an active paired Station or mobile camera bridge");
-    expect(said).not.toMatch(/succeeded|captured/i);
+    expect(said).toBe(cameraNotBuilt("snapshot"));
+    expect(said).toContain("not built in this version");
+    expect(said).not.toMatch(/succeeded|captured|requires an active paired Station/i);
+    // Nobody is asked to allow a picture that cannot be taken.
+    expect(asked).toBe(0);
   });
 
   it("wires borrow_phone_camera tool and registerContinuityAndUxSubsystem on AstraDaemon", async () => {
