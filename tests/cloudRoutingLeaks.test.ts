@@ -90,11 +90,13 @@ async function startCloudDaemon(
     openAiEnabled?: boolean;
     supportsPermissionPrompts?: boolean;
     brainOverrides?: AstraDaemonOptions["brainOverrides"];
+    /** Starts on the data folder an earlier daemon in the test used, as the next launch. */
+    dataDir?: string;
   } = {},
 ): Promise<CloudDaemon> {
   const cloud = await startRecordingCloud(options.responder);
   cleanups.push(() => cloud.close());
-  const dir = await mkdtemp(join(tmpdir(), "astra-cloud-leaks-"));
+  const dir = options.dataDir ?? (await mkdtemp(join(tmpdir(), "astra-cloud-leaks-")));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const daemon = new AstraDaemon({
     dataDirOverride: dir,
@@ -1529,6 +1531,31 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
       "openai",
     ]);
+  });
+
+  it("keeps that conversation on this machine after a restart, until a new one starts", async () => {
+    const first = await sessionThatReadNotifications();
+    await first.daemon.stop();
+
+    // The next launch picks the same conversation up, its task now bound to a cloud model.
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const reply = (await rpc("chat.send", {
+      taskId: "default",
+      text: "What should I answer her?",
+      cloudConsent: true,
+    })) as { ok: boolean };
+
+    expect(reply.ok).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+
+    // Control: a new conversation goes to the bound cloud model again.
+    await rpc("chat.new", {});
+    await rpc("chat.send", { taskId: "default", text: "Plan a picnic.", cloudConsent: true });
+    expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
   });
 });
 
