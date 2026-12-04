@@ -89,6 +89,9 @@ export interface OwnerRuleAuthority {
   readOutsideText?: boolean;
 }
 
+/** How many connector item ids one note remembers having been read before it was saved. */
+export const MAX_CONNECTOR_ITEM_IDS = 256;
+
 /** Why notes were marked "needs your review". Stored as a code: no note text is copied. */
 export const REVIEW_CODES = [
   "opposite_polarity",
@@ -169,6 +172,11 @@ const MemorySchema = z.object({
     .optional(),
   /** Source connector URI if originated from a connector. */
   connectorUri: z.string().max(1000).optional(),
+  /**
+   * The connector items read in the conversation before this note was saved: forgetting any
+   * one of them forgets the note too.
+   */
+  connectorItemIds: z.array(z.string().max(300)).max(MAX_CONNECTOR_ITEM_IDS).optional(),
   /**
    * Set when a background pass found other notes that disagree with this one. Both stay
    * exactly as they were until the owner decides which is true; nothing is merged,
@@ -669,6 +677,8 @@ export interface SaveInput {
     | "transcript"
     | "screen_timeline";
   connectorUri?: string;
+  /** Connector items this note may hold words from; at most `MAX_CONNECTOR_ITEM_IDS` kept. */
+  connectorItemIds?: readonly string[];
 }
 
 export interface MutationSourceEvent {
@@ -1561,6 +1571,16 @@ export class MemoryStore {
           )
         : undefined);
     if (existing) {
+      // Untrusted or local-only words (read from a connector, imported) that restate a trusted
+      // note leave that note exactly as it is. Taking on their marks would move the owner's
+      // note out of her instructions and sync, and delete it with that connector's data.
+      if (
+        input.id === undefined &&
+        isUntrustedOrLocalOnlyMemory({ ...input, provenanceClass, tags }) &&
+        !isUntrustedOrLocalOnlyMemory(existing)
+      ) {
+        return { memory: existing, merged: true };
+      }
       const existingProv = inferProvenanceClass(existing);
       if (
         provenanceClass !== "owner_direct" &&
@@ -1641,6 +1661,9 @@ export class MemoryStore {
       ...(input.classification !== undefined ? { classification: input.classification } : {}),
       ...(input.connectorKind !== undefined ? { connectorKind: input.connectorKind } : {}),
       ...(input.connectorUri !== undefined ? { connectorUri: input.connectorUri } : {}),
+      ...(input.connectorItemIds && input.connectorItemIds.length > 0
+        ? { connectorItemIds: [...new Set(input.connectorItemIds)].slice(-MAX_CONNECTOR_ITEM_IDS) }
+        : {}),
     };
     this.memories.push(memory);
     this.syncSingleMemory(memory);
