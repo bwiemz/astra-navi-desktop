@@ -1557,6 +1557,31 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     await rpc("chat.send", { taskId: "default", text: "Plan a picnic.", cloudConsent: true });
     expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
   });
+
+  it("keeps it on this machine after a restart when its only exchange is taken back", async () => {
+    const first = await sessionThatReadNotifications();
+    await first.daemon.stop();
+
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    // "Take back" removes the one exchange there was, leaving the conversation empty. That
+    // is not a new conversation: only starting one lifts the lock.
+    const undone = await daemon.getBrain()?.forgetLastTurn();
+    expect(undone?.removed).toBe(true);
+    expect(daemon.getEngine()?.getHistory()).toEqual([]);
+
+    const reply = (await rpc("chat.send", {
+      taskId: "default",
+      text: "What should I answer her?",
+      cloudConsent: true,
+    })) as { ok: boolean };
+
+    expect(reply.ok).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+  });
 });
 
 describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model", () => {

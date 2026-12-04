@@ -1560,10 +1560,9 @@ export class LocalEngine {
   setHistory(items: ChatHistoryItem[]): void {
     const prevLocalCount = this.history.length;
     const cleanNext = items.filter((item) => item.type !== "system");
-    if (cleanNext.length === 0) {
-      this.sessionLocalOnly = false;
-      this.refreshActiveTaskContext();
-    }
+    // An emptied conversation keeps the session lock ("take back" of its only exchange, a
+    // dry run's first turn put back): only a new conversation lifts it, through
+    // clearSessionLocalOnly.
     if (this.routedSession && !this.routedStale) {
       const system = this.routedSession.session
         .getChatHistory()

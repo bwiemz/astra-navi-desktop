@@ -562,7 +562,8 @@ export class Brain {
   private idleWaiters: (() => void)[] = [];
   /** The ticket of the message whose turn is being written, if it came with one. */
   private currentTicket: TurnTicket | null = null;
-  private historyLoaded = false;
+  /** Reading the saved conversation back in, once per launch; shared by whoever needs it first. */
+  private savedConversationLoad: Promise<void> | null = null;
   /** Counts replies begun, so work done between replies can tell that one has started since. */
   private turnsBegun = 0;
   /** Set while the conversation is being made smaller; aborting it stops that work. */
@@ -875,6 +876,8 @@ export class Brain {
   }> {
     this.interrupt();
     await this.whenIdle();
+    // Right after a launch the last exchange is still only in the saved conversation.
+    await this.loadSavedConversationOnce();
     const history = this.deps.engine.getHistory();
     let lastUserIdx = -1;
     for (let i = history.length - 1; i >= 0; i -= 1) {
@@ -1267,17 +1270,7 @@ export class Brain {
       if (message.modelOverride) {
         endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
       }
-      if (!this.historyLoaded) {
-        this.historyLoaded = true;
-        // What old tool calls returned is not needed word for word after a restart.
-        const saved = trimOldResults(await this.loadHistory(), undefined, [NOTES_MARK, FORM_MARK]);
-        deps.engine.setHistory(saved);
-        // What an earlier session read is not known any more, so assume it read something.
-        if (saved.length > 0) this.readOutsideText = true;
-        // The same conversation, carried over a restart: if it had read local-only data (a
-        // memory, a notification), it still stays on this machine until a new one starts.
-        if (saved.some(readLocalOnlyData)) deps.engine.markSessionLocalOnly?.();
-      }
+      await this.loadSavedConversationOnce();
       await mkdir(deps.environment.workspace, { recursive: true });
       let effectiveMessageText = message.text;
       if (message.outsideText && this.quarantinedReader) {
@@ -2957,6 +2950,25 @@ export class Brain {
   private get history(): SealedDocument {
     this.historyDocument ??= new SealedDocument(this.deps.historyFile, this.deps.encryptedStore);
     return this.historyDocument;
+  }
+
+  /**
+   * Picks the conversation saved at the last launch up again, the first time it is needed:
+   * a turn, or "take back" before any turn. Callers share one read, so neither can start
+   * on an empty conversation while the other is still reading it.
+   */
+  private loadSavedConversationOnce(): Promise<void> {
+    this.savedConversationLoad ??= (async () => {
+      // What old tool calls returned is not needed word for word after a restart.
+      const saved = trimOldResults(await this.loadHistory(), undefined, [NOTES_MARK, FORM_MARK]);
+      this.deps.engine.setHistory(saved);
+      // What an earlier session read is not known any more, so assume it read something.
+      if (saved.length > 0) this.readOutsideText = true;
+      // The same conversation, carried over a restart: if it had read local-only data (a
+      // memory, a notification), it still stays on this machine until a new one starts.
+      if (saved.some(readLocalOnlyData)) this.deps.engine.markSessionLocalOnly?.();
+    })();
+    return this.savedConversationLoad;
   }
 
   private async loadHistory(): Promise<ChatHistoryItem[]> {
