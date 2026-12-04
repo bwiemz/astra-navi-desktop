@@ -164,6 +164,7 @@ import {
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
+  removeLegacyImportStaging,
   runAgentMigration,
   type MigrationImportReport,
   type MigrationSourceKind,
@@ -1987,6 +1988,9 @@ export class AstraDaemon {
       db: store,
       episodic: this.episodicGraph,
     });
+
+    // Older imports left plaintext copies (MCP env tokens included) in import-staging.
+    await removeLegacyImportStaging(this.dataPath).catch(() => false);
 
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
