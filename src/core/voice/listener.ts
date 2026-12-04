@@ -11,6 +11,7 @@ import {
   type NlmsEchoCanceller,
 } from "./aec.ts";
 import type { Qwen3AsrMultilingualClient } from "./experimentalMultilingualVoice.ts";
+import { loadFromVerifiedHub } from "../verifiedHub.ts";
 
 const VAD_MODEL = "onnx-community/silero-vad";
 /** Fast, English only. */
@@ -364,9 +365,10 @@ export class Listener {
 
   private load(): Promise<{ vad: VadModel; transcribe: Transcriber }> {
     if (!this.models) {
-      env.cacheDir = this.options.cacheDir;
       const stt = this.options.language === null ? ENGLISH_STT_MODEL : MULTILINGUAL_STT_MODEL;
-      this.models = (async () => {
+      // Only the pinned files of the models, each checked against its digest (verifiedHub.ts).
+      const options = { repos: [VAD_MODEL, stt], cacheDir: this.options.cacheDir };
+      this.models = loadFromVerifiedHub(env, options, async () => {
         const vad = (await AutoModel.from_pretrained(VAD_MODEL, {
           // The detector is a plain ONNX graph with no model class of its own.
           config: { model_type: "custom" } as never,
@@ -379,7 +381,7 @@ export class Listener {
             : { encoder_model: "fp32", decoder_model_merged: "q8" },
         })) as unknown as Transcriber;
         return { vad, transcribe };
-      })();
+      });
       this.models.catch(() => {
         this.models = null;
       });

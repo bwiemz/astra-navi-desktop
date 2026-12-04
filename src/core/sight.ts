@@ -9,6 +9,7 @@ import {
   Florence2ForConditionalGeneration,
   RawImage,
 } from "@huggingface/transformers";
+import { loadFromVerifiedHub } from "./verifiedHub.ts";
 import sharp from "sharp";
 import type { Control } from "./hands.ts";
 import {
@@ -957,8 +958,9 @@ export class Sight {
 
   private load(): Promise<Vision> {
     if (!this.vision) {
-      env.cacheDir = this.cacheDir;
-      const loading = (async (): Promise<Vision> => {
+      // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+      const options = { repos: [MODEL], cacheDir: this.cacheDir };
+      const loading = loadFromVerifiedHub(env, options, async (): Promise<Vision> => {
         const [model, processor, tokenizer] = await Promise.all([
           Florence2ForConditionalGeneration.from_pretrained(MODEL, {
             dtype: {
@@ -973,7 +975,7 @@ export class Sight {
           AutoTokenizer.from_pretrained(MODEL),
         ]);
         return { model, processor, tokenizer } as unknown as Vision;
-      })();
+      });
       this.vision = loading;
       loading.catch(() => {
         if (this.vision === loading) this.vision = null;

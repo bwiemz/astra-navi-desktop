@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { env } from "@huggingface/transformers";
 import { KokoroTTS } from "kokoro-js";
+import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
 import {
@@ -205,11 +206,11 @@ export class OnnxVoice implements VoiceBackend {
     this.loadEngine =
       options.loadEngine ??
       (async (dir) => {
-        env.cacheDir = dir;
-        const tts = await KokoroTTS.from_pretrained(ONNX_TTS_MODEL, {
-          dtype: quant,
-          device: "cpu",
-        });
+        // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
+        // The voices ship inside the kokoro-js package and are read from disk.
+        const tts = await loadFromVerifiedHub(env, { repos: [ONNX_TTS_MODEL], cacheDir: dir }, () =>
+          KokoroTTS.from_pretrained(ONNX_TTS_MODEL, { dtype: quant, device: "cpu" }),
+        );
         return tts as unknown as KokoroLikeEngine;
       });
   }
