@@ -90,18 +90,73 @@ public actor OfflineOutboxQueue {
         persist()
     }
 
+    /// One queued item the station refused for good, with what it said.
+    public struct Refusal: Equatable, Sendable {
+        public let item: OutboxItem
+        public let status: Int
+        public let reason: String
+    }
+
+    /// What one flush did: how many items were delivered, and which were refused and dropped.
+    public struct FlushResult: Equatable, Sendable {
+        public var sent: Int = 0
+        public var refused: [Refusal] = []
+
+        /// Words for the user naming each refused item and why, or nil when none was refused.
+        public var refusalSummary: String? {
+            guard !refused.isEmpty else { return nil }
+            return refused.map { refusal in
+                let text = refusal.item.text
+                let shown = text.count > 80 ? String(text.prefix(80)) + "\u{2026}" : text
+                return "Not sent: \u{201C}\(shown)\u{201D}. \(refusal.reason)"
+            }.joined(separator: "\n")
+        }
+    }
+
+    /// What the station's answer means for one queued item.
+    public enum Answer: Equatable, Sendable {
+        /// Delivered: removed from the queue.
+        case sent
+        /// No answer, busy (429), timed out (408) or a fault that may pass (5xx other than
+        /// 501): kept, and the flush stops until the next one.
+        case later
+        /// Refused for good (any other 4xx, 501, or an answer that is none of these):
+        /// dropped and told, so it does not hold up what is queued behind it.
+        case refused
+    }
+
+    public static func answer(forStatus status: Int) -> Answer {
+        if (200 ..< 300).contains(status) { return .sent }
+        if status == 408 || status == 429 { return .later }
+        if (500 ..< 600).contains(status), status != 501 { return .later }
+        return .refused
+    }
+
+    /// The station's own words for a refusal (its JSON `error`), or a plain one.
+    static func refusalReason(from data: Data, status: Int) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = object["error"] as? String
+        {
+            let clean = error.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return String(clean.prefix(300)) }
+        }
+        let name = HTTPURLResponse.localizedString(forStatusCode: status)
+        return "The station refused it (HTTP \(status), \(name))."
+    }
+
+    @discardableResult
     public func flush(
         to baseURL: URL,
         bearerToken: String,
         sessionToken: String? = nil,
         pinnedSession: URLSession = .shared
-    ) async -> Int {
-        guard Self.isPrivateLanURL(baseURL), !items.isEmpty else { return 0 }
+    ) async -> FlushResult {
+        var result = FlushResult()
+        guard Self.isPrivateLanURL(baseURL), !items.isEmpty else { return result }
         let sayURL = baseURL.appendingPathComponent("say")
         let commandURL = baseURL.appendingPathComponent("api/command")
-        var sentCount = 0
 
-        for item in items {
+        sending: for item in items {
             let targetURL = item.kind == .command ? commandURL : sayURL
             var request = URLRequest(url: targetURL)
             request.httpMethod = "POST"
@@ -128,18 +183,27 @@ public actor OfflineOutboxQueue {
             }
             request.httpBody = body
             do {
-                let (_, response) = try await pinnedSession.data(for: request)
-                if let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) {
+                let (data, response) = try await pinnedSession.data(for: request)
+                guard let http = response as? HTTPURLResponse else { break sending }
+                switch Self.answer(forStatus: http.statusCode) {
+                case .sent:
                     remove(id: item.id)
-                    sentCount += 1
-                } else {
-                    break
+                    result.sent += 1
+                case .later:
+                    break sending
+                case .refused:
+                    remove(id: item.id)
+                    let reason = Self.refusalReason(from: data, status: http.statusCode)
+                    result.refused.append(
+                        Refusal(item: item, status: http.statusCode, reason: reason)
+                    )
                 }
             } catch {
-                break
+                // No answer at all (out of range, the PC off): kept for the next flush.
+                break sending
             }
         }
-        return sentCount
+        return result
     }
 
     public static func isPrivateLanURL(_ url: URL) -> Bool {

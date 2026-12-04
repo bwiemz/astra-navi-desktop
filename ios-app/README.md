@@ -14,7 +14,7 @@ Two ways to use Astra Station from an iPhone or iPad on your home network:
      - `StationWebView.swift` — Non-persistent `WKWebsiteDataStore.nonPersistent()` web view.
      - `ApprovalTokenSigner.swift` — Cryptographic `CrossDeviceApprovalToken` signing bound to `actionDigest`, `deviceId`, TTL, and biometric/watch-tap attestation.
      - `CameraBorrowBridge.swift` — Scoped, user-confirmed `AVCaptureSession` bridge for desktop `borrow_phone_camera` document scans and 2FA QR codes (`/api/camera/*`).
-     - `OfflineOutboxQueue.swift` — Bounded offline action queue (`0..25` cap) replayed automatically when LAN connectivity returns.
+     - `OfflineOutboxQueue.swift` — Bounded offline queue (up to 25 items), sent when the paired station can be reached. An item the station refuses for good (a `4xx` other than `408`/`429`, or `501`) is dropped and the app says which and why; one it may take later (no answer, `408`, `429`, another `5xx`) waits for the next try. It cannot deliver to a real station yet: it sends over `URLSession.shared` rather than the pinned session, so the station's self-signed certificate is refused (the item waits), and it carries no Station sign-in session, which the station answers with `401`.
      - `AstraAppIntents.swift` — Siri / Shortcuts / Action Button / Apple Watch AppIntents hooks.
 
 ## Building on macOS

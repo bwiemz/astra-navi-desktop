@@ -21,8 +21,13 @@ public struct AskAstraIntent: AppIntent {
         if let url = URL(string: stationString), OfflineOutboxQueue.isPrivateLanURL(url) {
             let token = UserDefaults.standard.string(forKey: "astra_station_token") ?? ""
             let flushed = await outbox.flush(to: url, bearerToken: token)
-            if flushed > 0 {
-                return .result(dialog: "Sent to Astra Navi.")
+            // What the station refused for good is dropped from the queue, so it is said here.
+            var said: [String] = []
+            if flushed.sent > 0 { said.append("Sent to Astra Navi.") }
+            if let refused = flushed.refusalSummary { said.append(refused) }
+            if !said.isEmpty {
+                let message = said.joined(separator: "\n")
+                return .result(dialog: "\(message)")
             }
         }
         if saved != nil {
