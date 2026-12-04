@@ -4,9 +4,14 @@ import { realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { probeTestBwrap } from "../../helpers/bwrap.ts";
 
 export interface HostCapabilities {
   readonly nodeVersion: string;
+  /**
+   * Whether bwrap can really build a sandbox here. Tests that need it should call
+   * `requireBwrap` / `bwrapForOptionalPart` instead, which also fail in CI rather than skip.
+   */
   readonly hasBwrap: boolean;
   readonly hasOpenssl: boolean;
   readonly hasPython3: boolean;
@@ -102,42 +107,15 @@ export function escapeToRootPrefix(fromDir: string): string {
 }
 
 export async function probeCapabilities(): Promise<HostCapabilities> {
-  const [bwrapVersion, opensslVersion, pythonVersion] = await Promise.all([
-    execAsync("bwrap", ["--version"], 5_000),
+  const [bwrap, opensslVersion, pythonVersion] = await Promise.all([
+    probeTestBwrap(),
     execAsync("openssl", ["version"], 5_000),
     execAsync("python3", ["--version"], 5_000),
   ]);
 
-  let hasBwrap = bwrapVersion.ok;
-  if (hasBwrap) {
-    const bwrapCheck = await execAsync(
-      "bwrap",
-      [
-        "--unshare-all",
-        "--unshare-net",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/bin",
-        "/bin",
-        "--ro-bind",
-        "/lib",
-        "/lib",
-        "--ro-bind",
-        "/lib64",
-        "/lib64",
-        "--",
-        "/bin/true",
-      ],
-      5_000,
-    );
-    hasBwrap = bwrapCheck.ok;
-  }
-
   return {
     nodeVersion: process.version,
-    hasBwrap,
+    hasBwrap: bwrap.usable,
     hasOpenssl: opensslVersion.ok,
     hasPython3: pythonVersion.ok,
     waylandDisplay: process.env["WAYLAND_DISPLAY"] || null,

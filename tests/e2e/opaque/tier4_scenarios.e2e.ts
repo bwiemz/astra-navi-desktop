@@ -145,7 +145,7 @@ import {
   inspectRendererHtmlCsp,
   inspectUpdateCheckPolicy,
 } from "./helpers/electronInspect.ts";
-import { hasBwrap } from "./helpers/envCapabilities.ts";
+import { bwrapForOptionalPart } from "../../helpers/bwrap.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 import {
   createMcpHttpDriver,
@@ -2075,9 +2075,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       expect(parsed.isolated).toBe(false);
     }
 
-    // 3. Conditional live bwrap isolation check (only when host supports bwrap; fail-closed checks above always run)
-    const bwrapCheck = await hasBwrap();
-    if (bwrapCheck.available) {
+    // 3. Conditional live bwrap isolation check (only when host supports bwrap; fail-closed checks above always run;
+    //    in CI on Linux a missing bwrap fails here instead)
+    const bwrapCheck = await bwrapForOptionalPart();
+    if (bwrapCheck.usable) {
       const liveSandbox = new PluginSandbox({
         trustedPublicKeysPem: [keys.publicKeyPem],
         workspaceDir: env.workspaceDir,

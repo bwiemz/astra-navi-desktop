@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTRACT_TARGETS,
   createE2eSandbox,
-  probeCapabilities,
+  bwrapForOptionalPart,
   probeContractTarget,
   probeTargetModule,
   type E2eSandbox,
@@ -120,7 +120,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
 
-    const caps = await probeCapabilities();
+    const bwrap = await bwrapForOptionalPart();
     const backends: Array<{ name: string; sandbox: PluginSandboxLike }> = [];
     const noBwrapSandbox = new sboxMod.PluginSandbox({
       trustedPublicKeysPem: [publicKey],
@@ -130,7 +130,7 @@ describe("Tier 5 Adversarial — PluginSandbox WebSocket & IPv6-Mapped IPv4 Bypa
     });
     sb.onDispose(async () => noBwrapSandbox.dispose?.());
 
-    if (caps.hasBwrap) {
+    if (bwrap.usable) {
       const bwrapSandbox = new sboxMod.PluginSandbox({
         trustedPublicKeysPem: [publicKey],
         workspaceDir: sb.workspaceDir,

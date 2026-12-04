@@ -31,6 +31,7 @@ import {
   openTestStore,
   pairAndSignInStation,
   probeCapabilities,
+  requireBwrap,
   probeContractTarget,
   probeTargetModule,
   requestHttpJson,
@@ -765,9 +766,10 @@ describe("EM1 Opaque-Box E2E Harness Smoke Suite", () => {
   });
 
   it("drives live rootless bwrap MicroSandbox and blocks private input mounts", async ({ skip }) => {
+    await requireBwrap({ skip });
     const caps = await probeCapabilities();
-    if (!caps.hasBwrap || !caps.hasPython3) {
-      skip("Rootless bwrap or python3 unavailable in this environment");
+    if (!caps.hasPython3) {
+      skip("python3 is not installed on this host");
       return;
     }
     const sb = await makeSandbox("core-live-bwrap");
