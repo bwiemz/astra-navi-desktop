@@ -101,6 +101,15 @@ public actor OfflineOutboxQueue {
     public struct FlushResult: Equatable, Sendable {
         public var sent: Int = 0
         public var refused: [Refusal] = []
+        /// What the station said when it turned this device away (not signed in, no account,
+        /// no longer paired): everything is still queued, and this is what to do about it.
+        public var heldBack: String?
+
+        /// Everything the user should be told about this flush, or nil when there is nothing.
+        public var notice: String? {
+            let parts = [refusalSummary, heldBack.map { "Still queued: \($0)" }].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
 
         /// Words for the user naming each refused item and why, or nil when none was refused.
         public var refusalSummary: String? {
@@ -117,19 +126,31 @@ public actor OfflineOutboxQueue {
     public enum Answer: Equatable, Sendable {
         /// Delivered: removed from the queue.
         case sent
-        /// No answer, busy (429), timed out (408) or a fault that may pass (5xx other than
-        /// 501): kept, and the flush stops until the next one.
+        /// No answer, busy (429), timed out (408), a fault that may pass (5xx other than
+        /// 501), or this device turned away (401; 403 saying what the device needs): kept,
+        /// and the flush stops until the next one.
         case later
         /// Refused for good (any other 4xx, 501, or an answer that is none of these):
         /// dropped and told, so it does not hold up what is queued behind it.
         case refused
     }
 
-    public static func answer(forStatus status: Int) -> Answer {
+    /// - Parameter need: the station's JSON `need`, which it sends when what is missing is
+    ///   this device's sign-in or account rather than anything about the item.
+    public static func answer(forStatus status: Int, need: String? = nil) -> Answer {
         if (200 ..< 300).contains(status) { return .sent }
+        // About the device, not the item: dropping it would empty the queue for a sign-in.
+        if status == 401 || (status == 403 && need != nil) { return .later }
         if status == 408 || status == 429 { return .later }
         if (500 ..< 600).contains(status), status != 501 { return .later }
         return .refused
+    }
+
+    /// The station's JSON `need` (`sign-in`, `account`), if it sent one.
+    static func need(in data: Data) -> String? {
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let need = object?["need"] as? String, !need.isEmpty else { return nil }
+        return need
     }
 
     /// The station's own words for a refusal (its JSON `error`), or a plain one.
@@ -185,11 +206,15 @@ public actor OfflineOutboxQueue {
             do {
                 let (data, response) = try await pinnedSession.data(for: request)
                 guard let http = response as? HTTPURLResponse else { break sending }
-                switch Self.answer(forStatus: http.statusCode) {
+                let need = Self.need(in: data)
+                switch Self.answer(forStatus: http.statusCode, need: need) {
                 case .sent:
                     remove(id: item.id)
                     result.sent += 1
                 case .later:
+                    if http.statusCode == 401 || need != nil {
+                        result.heldBack = Self.refusalReason(from: data, status: http.statusCode)
+                    }
                     break sending
                 case .refused:
                     remove(id: item.id)

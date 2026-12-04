@@ -9,7 +9,8 @@ public struct AstraStationApp: App {
     @AppStorage("astra_station_token") private var stationToken = ""
     @State private var unlocked = false
     @State private var authError = ""
-    /// Queued messages the station refused for good: dropped from the outbox, so said here.
+    /// Queued messages the station refused for good (dropped from the outbox), or why it
+    /// kept them all for later: said here.
     @State private var outboxRefusals: String?
     private let outbox = OfflineOutboxQueue()
 
@@ -34,15 +35,15 @@ public struct AstraStationApp: App {
                 Task {
                     if let url = URL(string: stationUrlString), !stationCertSha256.isEmpty {
                         let flushed = await outbox.flush(to: url, bearerToken: stationToken)
-                        if let refused = flushed.refusalSummary {
-                            await MainActor.run { outboxRefusals = refused }
+                        if let notice = flushed.notice {
+                            await MainActor.run { outboxRefusals = notice }
                         }
                     }
                 }
             }
             .onDisappear { discovery.stop() }
             .alert(
-                "Not sent",
+                "Outbox",
                 isPresented: Binding(
                     get: { outboxRefusals != nil },
                     set: { shown in if !shown { outboxRefusals = nil } }
