@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -211,5 +211,43 @@ describe("Tier 5 E2E — GAP-9A / GAP-9B Clean Workspace Bootstrap & Env Isolati
     expect(parsed2.directOut).toContain("Exit code 0 (success)");
     expect(parsed2.directFile).toBe("direct-ok");
     expect(existsSync(join(freshHome2, "Documents", "Astra-Navi"))).toBe(false);
+
+    // Case 3 (GAP-10A): Whitespace-padded ASTRA_NAVI_WORKSPACE trims to actual target and NEVER creates space-prefixed dirs in cwd
+    const freshHome3 = join(sb.root, "fresh-home-3");
+    const dataDir3 = join(sb.root, "data-3");
+    const customWs3 = join(sb.root, "actual-ws-target", "nested");
+    const isolatedCwd3 = join(sb.root, "isolated-cwd-3");
+    await mkdir(dataDir3, { recursive: true });
+    await mkdir(isolatedCwd3, { recursive: true });
+
+    const res3 = await spawnNodeScript(sb, probeScript, ["padded-ws-env"], {
+      cwd: isolatedCwd3,
+      env: {
+        HOME: freshHome3,
+        ASTRA_NAVI_DATA_DIR: dataDir3,
+        AI_CHAN_DATA_DIR: dataDir3,
+        ASTRA_NAVI_WORKSPACE: `  ${customWs3}  `,
+        AI_CHAN_WORKSPACE: undefined,
+        ASTRA_NAVI_WORKSPACE_DIR: undefined,
+        AI_CHAN_WORKSPACE_DIR: undefined,
+      },
+    });
+    expect(res3.exitCode, `stderr: ${res3.stderr}`).toBe(0);
+    const parsed3 = res3.json<{
+      ws: string;
+      envWs: string;
+      wsExists: boolean;
+      wfOk: boolean;
+      wfPwd: string;
+      wfFile: string;
+    }>();
+    expect(parsed3.ws).toBe(customWs3);
+    expect(parsed3.envWs).toBe(customWs3);
+    expect(parsed3.wsExists).toBe(true);
+    expect(parsed3.wfOk).toBe(true);
+    expect(parsed3.wfPwd).toContain(customWs3);
+    expect(parsed3.wfFile).toBe("gap9-wf-ok");
+    expect(await readdir(isolatedCwd3)).toEqual([]);
+    expect(existsSync(join(freshHome3, "Documents", "Astra-Navi"))).toBe(false);
   });
 });

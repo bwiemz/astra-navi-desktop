@@ -251,11 +251,12 @@ export function resolveDaemonSocketPath(
     return normalizeIpcSocketPath(override.trim(), platform);
   }
 
-  const resolvedDataDir = customDataDir ?? dataDir();
+  const trimmedCustomDir = customDataDir?.trim() || undefined;
+  const resolvedDataDir = trimmedCustomDir ?? dataDir();
   const hasCustomDir =
-    Boolean(customDataDir) ||
-    Boolean(process.env["ASTRA_NAVI_DATA_DIR"]) ||
-    Boolean(process.env["AI_CHAN_DATA_DIR"]);
+    Boolean(trimmedCustomDir) ||
+    Boolean(process.env["ASTRA_NAVI_DATA_DIR"]?.trim()) ||
+    Boolean(process.env["AI_CHAN_DATA_DIR"]?.trim());
   if (platform === "win32") {
     const userSid = options?.winUserSid ?? resolveCurrentWindowsUserSid();
     if (!hasCustomDir) return formatWindowsDaemonPipePath(userSid);
@@ -282,7 +283,7 @@ export function resolveDaemonSocketPath(
 }
 
 export function resolveDaemonTokenFile(customDataDir?: string): string {
-  return join(customDataDir ?? dataDir(), "daemon.token");
+  return join((customDataDir?.trim() || undefined) ?? dataDir(), "daemon.token");
 }
 
 export type DaemonRpcContext = {

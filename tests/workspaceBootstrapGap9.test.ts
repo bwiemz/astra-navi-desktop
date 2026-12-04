@@ -1,14 +1,18 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { MemoryStore } from "../src/core/memory.ts";
-import { workspaceDir } from "../src/core/paths.ts";
+import { dataDir, modelsDir, voiceEnvPython, workspaceDir } from "../src/core/paths.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
-import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
+import {
+  type DaemonRpcContext,
+  resolveDaemonSocketPath,
+  resolveDaemonTokenFile,
+} from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const RPC_CTX: DaemonRpcContext = { emitEvent: () => undefined, principal: "owner" };
@@ -19,6 +23,12 @@ const ENV_KEYS = [
   "ASTRA_NAVI_WORKSPACE_DIR",
   "AI_CHAN_WORKSPACE_DIR",
   "ASTRA_NAVI_DATA_DIR",
+  "AI_CHAN_DATA_DIR",
+  "XDG_DATA_HOME",
+  "ASTRA_NAVI_MODELS_DIR",
+  "AI_CHAN_MODELS_DIR",
+  "ASTRA_NAVI_VOICE_PYTHON",
+  "AI_CHAN_VOICE_PYTHON",
   "HOME",
 ] as const;
 
@@ -347,5 +357,150 @@ describe("GAP-9A / GAP-9B workspace bootstrap & env resolution", () => {
     });
     expect(sensitiveOut).toMatch(/said no/i);
     expect(askPrompts.length).toBeGreaterThan(0);
+  });
+
+  it("GAP-10A: trims padded workspaceDir(), dataDir(), modelsDir(), and voiceEnvPython() overrides and skips whitespace-only values", async () => {
+    const root = await makeTempDir("astra-gap10a-paths-");
+    const actualWs = join(root, "actual-ws");
+    const legacyWs = join(root, "legacy-ws");
+    const wsDir = join(root, "ws-dir");
+    const legacyWsDir = join(root, "legacy-ws-dir");
+    const actualData = join(root, "actual-data");
+    const legacyData = join(root, "legacy-data");
+    const xdgData = join(root, "xdg-data");
+    const fakeHome = join(root, "home");
+    const customModels = join(root, "custom-models");
+    const legacyModels = join(root, "legacy-models");
+    const customVoice = join(root, "custom-python");
+    const legacyVoice = join(root, "legacy-python");
+
+    process.env["HOME"] = fakeHome;
+
+    // workspaceDir() trims padded values and skips whitespace-only values
+    process.env["ASTRA_NAVI_WORKSPACE"] = `  ${actualWs}  `;
+    process.env["AI_CHAN_WORKSPACE"] = legacyWs;
+    expect(workspaceDir()).toBe(actualWs);
+
+    process.env["ASTRA_NAVI_WORKSPACE"] = "   \t ";
+    process.env["AI_CHAN_WORKSPACE"] = `\t${legacyWs}\n`;
+    expect(workspaceDir()).toBe(legacyWs);
+
+    delete process.env["ASTRA_NAVI_WORKSPACE"];
+    delete process.env["AI_CHAN_WORKSPACE"];
+    process.env["ASTRA_NAVI_WORKSPACE_DIR"] = `  ${wsDir}  `;
+    expect(workspaceDir()).toBe(wsDir);
+
+    process.env["ASTRA_NAVI_WORKSPACE_DIR"] = "   ";
+    process.env["AI_CHAN_WORKSPACE_DIR"] = `  ${legacyWsDir}  `;
+    expect(workspaceDir()).toBe(legacyWsDir);
+
+    // Sibling dataDir() & XDG_DATA_HOME trimming + whitespace fallthrough
+    process.env["ASTRA_NAVI_DATA_DIR"] = `  ${actualData}  `;
+    process.env["AI_CHAN_DATA_DIR"] = legacyData;
+    expect(dataDir()).toBe(actualData);
+
+    process.env["ASTRA_NAVI_DATA_DIR"] = "   ";
+    process.env["AI_CHAN_DATA_DIR"] = `  ${legacyData}  `;
+    expect(dataDir()).toBe(legacyData);
+
+    delete process.env["ASTRA_NAVI_DATA_DIR"];
+    delete process.env["AI_CHAN_DATA_DIR"];
+    process.env["XDG_DATA_HOME"] = `  ${xdgData}  `;
+    expect(dataDir()).toBe(join(xdgData, "astra-navi"));
+
+    process.env["XDG_DATA_HOME"] = "   ";
+    expect(dataDir()).toBe(join(fakeHome, ".local", "share", "astra-navi"));
+
+    // Sibling modelsDir() & voiceEnvPython() trimming + whitespace fallthrough
+    process.env["ASTRA_NAVI_DATA_DIR"] = actualData;
+    process.env["ASTRA_NAVI_MODELS_DIR"] = `  ${customModels}  `;
+    expect(modelsDir()).toBe(customModels);
+
+    process.env["ASTRA_NAVI_MODELS_DIR"] = "   ";
+    process.env["AI_CHAN_MODELS_DIR"] = `  ${legacyModels}  `;
+    expect(modelsDir()).toBe(legacyModels);
+
+    delete process.env["ASTRA_NAVI_MODELS_DIR"];
+    delete process.env["AI_CHAN_MODELS_DIR"];
+    expect(modelsDir(`  ${root}  `)).toBe(join(root, "models"));
+    expect(modelsDir("   ")).toBe(join(actualData, "models"));
+
+    process.env["ASTRA_NAVI_VOICE_PYTHON"] = `  ${customVoice}  `;
+    expect(voiceEnvPython()).toBe(customVoice);
+
+    process.env["ASTRA_NAVI_VOICE_PYTHON"] = "  ";
+    process.env["AI_CHAN_VOICE_PYTHON"] = `  ${legacyVoice}  `;
+    expect(voiceEnvPython()).toBe(legacyVoice);
+
+    delete process.env["ASTRA_NAVI_VOICE_PYTHON"];
+    delete process.env["AI_CHAN_VOICE_PYTHON"];
+    expect(voiceEnvPython("linux", "   ")).toBe(join(actualData, "voice-env", "bin", "python"));
+
+    // ipcServer helpers treat whitespace-only customDataDir as unset
+    expect(resolveDaemonTokenFile("   ")).toBe(join(actualData, "daemon.token"));
+    expect(resolveDaemonSocketPath("   ")).toBe(resolveDaemonSocketPath());
+  });
+
+  it("GAP-10A: AstraDaemon trims padded ASTRA_NAVI_WORKSPACE and overrides without creating space-prefixed directories under cwd", async () => {
+    const root = await makeTempDir("astra-gap10a-daemon-");
+    const isolatedCwd = join(root, "isolated-cwd");
+    const fakeHome = join(root, "fake-home");
+    const envDataDir = join(root, "env-data-dir");
+    const envWsTarget = join(root, "actual-ws-target");
+    const overrideDataDir = join(root, "override-data-dir");
+    const overrideWsTarget = join(root, "override-ws-target");
+    await mkdir(isolatedCwd, { recursive: true });
+
+    delete process.env["AI_CHAN_WORKSPACE"];
+    delete process.env["ASTRA_NAVI_WORKSPACE_DIR"];
+    delete process.env["AI_CHAN_WORKSPACE_DIR"];
+    delete process.env["AI_CHAN_DATA_DIR"];
+    delete process.env["XDG_DATA_HOME"];
+    process.env["HOME"] = fakeHome;
+    process.env["ASTRA_NAVI_DATA_DIR"] = `  ${envDataDir}  `;
+    process.env["ASTRA_NAVI_WORKSPACE"] = `  ${envWsTarget}  `;
+
+    const prevCwd = process.cwd();
+    process.chdir(isolatedCwd);
+    try {
+      // 1. Whitespace-only overrides fall back to trimmed env vars; never create `"  /tmp/..."` inside cwd
+      const daemon1 = new AstraDaemon({
+        dataDirOverride: "  \t ",
+        workspaceDirOverride: "   ",
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      cleanups.push(() => daemon1.stop());
+      expect(daemon1.getDataDir()).toBe(envDataDir);
+      expect(daemon1.getWorkspaceDir()).toBe(envWsTarget);
+
+      await daemon1.start();
+      expect(existsSync(envDataDir)).toBe(true);
+      expect(existsSync(envWsTarget)).toBe(true);
+      expect(daemon1.getEnvironment()?.workspace).toBe(envWsTarget);
+      expect(await readdir(isolatedCwd)).toEqual([]);
+      expect(existsSync(join(fakeHome, "Documents", "Astra-Navi"))).toBe(false);
+      await daemon1.stop();
+
+      // 2. Padded explicit overrides are trimmed cleanly and never create space-prefixed paths under cwd
+      const daemon2 = new AstraDaemon({
+        dataDirOverride: `  ${overrideDataDir}  `,
+        workspaceDirOverride: `  ${overrideWsTarget}  `,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      cleanups.push(() => daemon2.stop());
+      expect(daemon2.getDataDir()).toBe(overrideDataDir);
+      expect(daemon2.getWorkspaceDir()).toBe(overrideWsTarget);
+
+      await daemon2.start();
+      expect(existsSync(overrideDataDir)).toBe(true);
+      expect(existsSync(overrideWsTarget)).toBe(true);
+      expect(daemon2.getEnvironment()?.workspace).toBe(overrideWsTarget);
+      expect(await readdir(isolatedCwd)).toEqual([]);
+      await daemon2.stop();
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });

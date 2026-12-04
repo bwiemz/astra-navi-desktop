@@ -480,8 +480,8 @@ export class AstraDaemon {
 
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
-    this.dataPath = options.dataDirOverride ?? dataDir();
-    this.workspacePath = options.workspaceDirOverride ?? workspaceDir();
+    this.dataPath = options.dataDirOverride?.trim() || dataDir();
+    this.workspacePath = options.workspaceDirOverride?.trim() || workspaceDir();
     this.bundledRoot =
       options.bundledRoot ?? resolveBundledRoot(options.appRoot ?? process.cwd());
     this.appName = options.appName ?? "Astra Navi";
