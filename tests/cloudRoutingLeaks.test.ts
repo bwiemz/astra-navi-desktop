@@ -1396,6 +1396,38 @@ describe("cloud routing leaks: hybrid.run follows the task's binding, consent, b
   });
 });
 
+describe("cloud routing leaks: hybrid.run scrubs secrets from the query it sends", () => {
+  it("sends the hybrid task with its password, card number and API key hidden", async () => {
+    const { cloud, rpc } = await startCloudDaemon();
+    const secrets = {
+      password: "hunter2-Blue",
+      card: "4111 1111 1111 1111",
+      apiKey: "sk-live-0123456789abcdefABCDEF",
+    };
+    const query = [
+      "Draft a checklist for renewing my streaming plan.",
+      `My password is ${secrets.password}, my card is ${secrets.card}`,
+      `and the billing API key is ${secrets.apiKey}.`,
+    ].join(" ");
+
+    const result = (await rpc("hybrid.run", {
+      taskId: "default",
+      query,
+      cloudConsent: true,
+    })) as { usedCloud: boolean };
+
+    // Control: the run did go to the cloud model, carrying the task itself.
+    expect(result.usedCloud).toBe(true);
+    const sent = cloud.modelRequests().map((r) => r.body);
+    expect(sent.some((body) => body.includes("renewing my streaming plan"))).toBe(true);
+    expect(sent.some((body) => body.includes("[card-number]"))).toBe(true);
+    expect(sent.some((body) => body.includes("[hidden]"))).toBe(true);
+    for (const [kind, value] of Object.entries(secrets)) {
+      expect(bodiesContaining(cloud, value), kind).toEqual([]);
+    }
+  });
+});
+
 describe("cloud routing leaks: hybrid.run keeps saved memories off a cloud model", () => {
   /** A daemon whose recall can find a saved note without the meaning model (not in tests). */
   async function daemonWithNote(): Promise<CloudDaemon> {
