@@ -10,6 +10,7 @@ import { A2aTransport, type A2aTransportOptions } from "./a2aTransport.ts";
 import type { ActionLog } from "./actionLog.ts";
 import {
   getDefaultWorkspaceWorkflowRuntime,
+  type AgentJob,
   type AgentQueueManager,
 } from "./agentQueue.ts";
 import { canonicalizeGrantPathSync, type CapabilityGrantStore } from "./capabilityGrants.ts";
@@ -151,6 +152,49 @@ function toMemoryScopeCandidate(data: Record<string, unknown>): MemoryScopeCandi
 
 function scrubUnknown(value: unknown): unknown {
   return scrubSecretsRecursive(value, withoutSecrets);
+}
+
+/**
+ * A job carries no memory-scope labels, yet its title, task and output can quote anything
+ * she has read: private notes, facts from an email connector, a web page. So a token sees
+ * that text only when its memory scope already reaches everything (every namespace,
+ * private visibility, every kind, episodes); any narrower token sees the job's metadata.
+ */
+function mayReadTaskContent(identity: VerifiedListenerToken): boolean {
+  const scope = identity.memoryScope;
+  return (
+    scope.allowAllNamespaces &&
+    scope.visibilities.includes("private") &&
+    scope.kinds === null &&
+    scope.allowEpisodes
+  );
+}
+
+function describeJobForClient(job: AgentJob, withContent: boolean): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {
+    id: job.id,
+    status: job.status,
+    state: job.state,
+    priority: job.priority,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    ...(job.workspaceId !== undefined ? { workspaceId: job.workspaceId } : {}),
+    ...(job.workflowId !== undefined ? { workflowId: job.workflowId } : {}),
+    hasOutput: job.output !== undefined,
+    hasError: Boolean(job.error),
+  };
+  if (!withContent) {
+    return { ...metadata, contentWithheld: true };
+  }
+  return {
+    ...metadata,
+    title: job.title,
+    task: job.task,
+    ...(job.output !== undefined ? { output: job.output } : {}),
+    ...(job.error !== undefined ? { error: job.error } : {}),
+    contentWithheld: false,
+  };
 }
 
 export class LocalApiServer {
@@ -947,8 +991,9 @@ export class LocalApiServer {
         typeof this.options.agentQueue === "function"
           ? this.options.agentQueue()
           : this.options.agentQueue;
-      const tasks = (queueMgr ? queueMgr.listSync() : []).filter((job) =>
-        this.isRecordPayloadAllowed(job, ctx),
+      const contentScope = mayReadTaskContent(identity);
+      const tasks = (queueMgr ? queueMgr.listSync() : []).map((job) =>
+        describeJobForClient(job, contentScope && this.isRecordPayloadAllowed(job, ctx)),
       );
       this.sendJson(res, 200, { tasks });
       return;
