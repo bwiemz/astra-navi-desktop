@@ -311,7 +311,11 @@ interface PeerSyncModuleLike extends Record<string, unknown> {
 
 interface MemorySyncBridgeLike {
   pushLocalChanges(): Promise<{ exported: number; skipped: number; tombstones: number }>;
-  applyRemoteChanges(): Promise<{ applied: number; rejected: number }>;
+  applyRemoteChanges(): Promise<{
+    applied: number;
+    rejected: number;
+    rejections: { key: string; originNodeId: string; reason: string }[];
+  }>;
 }
 
 interface MemorySyncModuleLike extends Record<string, unknown> {
@@ -1457,7 +1461,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     const poisonApply = await bridgeB.applyRemoteChanges();
     expect(poisonApply.rejected).toBeGreaterThanOrEqual(1);
 
-    // Remote tombstone targeting an owner_direct pinned fact on Node B throws PROVENANCE_VIOLATION
+    // Remote tombstone targeting an owner_direct pinned fact on Node B is refused and reported
+    // (skipped, not thrown, so one bad record cannot halt the rest of the sync).
     const pinnedOnB = await memB.save({
       kind: "fact",
       text: "Local owner pinned immutable fact",
@@ -1466,7 +1471,13 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     await memB.pin(pinnedOnB.memory.id, true);
     engineA.delete(pinnedOnB.memory.id, "memory", Date.now() + 2000);
     expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
-    await expect(bridgeB.applyRemoteChanges()).rejects.toThrow(memMod.MemoryContractError);
+    const tombApply = await bridgeB.applyRemoteChanges();
+    expect(tombApply.applied).toBe(0);
+    expect(tombApply.rejected).toBeGreaterThanOrEqual(1);
+    expect(tombApply.rejections.some((r) => r.key === pinnedOnB.memory.id)).toBe(true);
+    const stillThere = memB.all().find((m) => m.id === pinnedOnB.memory.id);
+    expect(stillThere?.text).toBe("Local owner pinned immutable fact");
+    expect(stillThere?.provenanceClass).toBe("owner_direct");
   });
 
   it("C09 [R2xR6]: QuarantinedReader zero-tool extraction taints MemoryStore writes and isolates candidates in selective quarantine", async () => {

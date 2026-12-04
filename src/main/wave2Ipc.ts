@@ -588,6 +588,7 @@ export function createWave2Ipc(deps: Wave2IpcDeps): Wave2IpcController {
             engine: syncEngine,
             host: parsed.hostname,
             port,
+            peerNodeId: peer.id,
             timeoutMs: 4000,
           });
           if (res.ok && syncBridge) {

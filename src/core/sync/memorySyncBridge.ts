@@ -25,7 +25,13 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "../memory.ts";
-import { generatePeerKeypair, scrubSecretsForSync, type PeerStateSyncEngine } from "../peerSync.ts";
+import {
+  generatePeerKeypair,
+  scrubSecretsForSync,
+  type PairedPeerKeys,
+  type PeerStateSyncEngine,
+  type SyncRecord,
+} from "../peerSync.ts";
 import { withoutSecrets } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
 import { scrubCredentialTokens } from "../supportBundle.ts";
@@ -33,6 +39,21 @@ import { scrubCredentialTokens } from "../supportBundle.ts";
 const RECOVERY_MAGIC = "ASTRANAVI_SYNC_RECOVERY_V1";
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 const PUSHED_MEMORY_IDS_META_KEY = "pushed_memory_ids";
+const MAX_REPORTED_ISSUES = 50;
+const SYNC_IDENTITY_ENC = "sync-identity.enc";
+
+/** Node ids travel in config (`wave2.lanPeers[].id`), so they follow the same shape. */
+export const SYNC_NODE_ID_RE = /^[a-zA-Z0-9._-]{2,64}$/;
+
+const PinnedPeerSchema = z.object({
+  nodeId: z.string().regex(SYNC_NODE_ID_RE),
+  label: z.string().min(1).max(80),
+  ed25519PublicKeyPem: z.string().min(1).max(2048),
+  x25519PublicKeyPem: z.string().min(1).max(2048),
+  pairedAt: z.string().min(1),
+});
+/** A device paired through the one-time code flow, pinned inside the sealed sync identity. */
+export type PinnedSyncPeer = z.infer<typeof PinnedPeerSchema>;
 
 export interface UserSyncIdentity {
   nodeId: string;
@@ -42,6 +63,8 @@ export interface UserSyncIdentity {
   x25519PublicKeyPem: string;
   x25519PrivateKeyPem: string;
   createdAt: string;
+  /** Devices paired with this one; their keys are pinned here, never taken from config. */
+  pairedPeers: PinnedSyncPeer[];
 }
 
 const IdentitySchema = z.object({
@@ -52,7 +75,15 @@ const IdentitySchema = z.object({
   x25519PublicKeyPem: z.string().min(1),
   x25519PrivateKeyPem: z.string().min(1),
   createdAt: z.string().min(1),
+  pairedPeers: z.array(PinnedPeerSchema).max(24).default([]),
 });
+
+/** One record that sync left out, and why. */
+export interface SyncRecordIssue {
+  key: string;
+  originNodeId: string;
+  reason: string;
+}
 
 export interface MemorySyncBridgeOptions {
   dataDir?: string;
@@ -68,11 +99,26 @@ export interface PushChangesResult {
   exported: number;
   skipped: number;
   tombstones: number;
+  /** Local memories that could not be prepared for sync; the rest were still pushed. */
+  failures: SyncRecordIssue[];
 }
 
 export interface ApplyRemoteChangesResult {
   applied: number;
   rejected: number;
+  /** Peer records that were refused or kept back (first 50), so nothing is dropped silently. */
+  rejections: SyncRecordIssue[];
+}
+
+type ApplyOutcome =
+  { kind: "applied" } | { kind: "noop" } | { kind: "rejected"; reason: string; final: boolean };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function pushIssue(list: SyncRecordIssue[], issue: SyncRecordIssue): void {
+  if (list.length < MAX_REPORTED_ISSUES) list.push(issue);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -121,7 +167,51 @@ function generateUserSyncIdentity(nodeId: string): UserSyncIdentity {
     x25519PublicKeyPem: x.publicKey.export({ type: "spki", format: "pem" }).toString(),
     x25519PrivateKeyPem: x.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     createdAt: new Date().toISOString(),
+    pairedPeers: [],
   };
+}
+
+/** A fresh, random sync node id: unlike a path hash it differs between two machines. */
+export function randomSyncNodeId(): string {
+  return `desktop-${randomBytes(6).toString("hex")}`;
+}
+
+/**
+ * Writes the sync identity (keys and pinned peers) back to disk: sealed in `sync-identity.enc`
+ * when an EncryptedStore is given, else the legacy 0600 `sync-identity.json`.
+ */
+export function saveUserSyncIdentity(
+  identity: UserSyncIdentity,
+  dataDir?: string,
+  encryptedStore?: EncryptedStore,
+): void {
+  const body = JSON.stringify(IdentitySchema.parse(identity), null, 2);
+  if (encryptedStore) {
+    encryptedStore.writeEncryptedSync(SYNC_IDENTITY_ENC, body);
+    return;
+  }
+  if (dataDir) {
+    const absDir = resolve(dataDir);
+    mkdirSync(absDir, { recursive: true, mode: 0o700 });
+    atomicWriteSync0600(join(absDir, "sync-identity.json"), body);
+  }
+}
+
+/**
+ * Identities made before node ids were random carry `desktop-<sha1(workspace path)>`, which is
+ * identical on two machines with the same user name and workspace path, so two such devices
+ * would treat each other's records as their own. While nothing is paired yet, re-id them.
+ */
+export function ensureDistinctSyncNodeId(
+  identity: UserSyncIdentity,
+  legacyNodeId: string,
+  dataDir?: string,
+  encryptedStore?: EncryptedStore,
+): UserSyncIdentity {
+  if (identity.nodeId !== legacyNodeId || identity.pairedPeers.length > 0) return identity;
+  const next: UserSyncIdentity = { ...identity, nodeId: randomSyncNodeId() };
+  saveUserSyncIdentity(next, dataDir, encryptedStore);
+  return next;
 }
 
 /** Generates or loads a persistent user-owned sync identity (root key + Ed25519 + X25519). */
@@ -269,6 +359,11 @@ export function importSyncRecoveryKey(recoveryBundle: string, passphrase?: strin
  * Bridges `MemoryStore`, `HerStore`, and `EpisodicGraph` deltas and tombstones into
  * `PeerStateSyncEngine` under user-held keys, enforcing taint, quarantine, exclusion,
  * poison screening, and `owner_direct`/pinned immutability guards.
+ *
+ * Ownership: a memory record belongs to the device that wrote it. A peer's record lands under
+ * its CRDT key as a `peer_synced` copy stamped with the peer's node id, and only that peer can
+ * later update or delete the copy. A record aimed at any other local memory, or whose body
+ * names a different id than its signed key, is refused and reported, never applied.
  */
 export class MemorySyncBridge {
   readonly dataDir: string | null;
@@ -277,8 +372,14 @@ export class MemorySyncBridge {
   private readonly episodicGraph?: EpisodicGraph;
   private readonly syncEngine: PeerStateSyncEngine;
   private readonly exclusionPolicy?: ExclusionPolicy;
-  private readonly identity: UserSyncIdentity;
+  private readonly encryptedStore?: EncryptedStore;
+  private identity: UserSyncIdentity;
   private readonly pushedIds = new Set<string>();
+  private readonly pairwiseKeyCache = new Map<string, Buffer>();
+  /** Fallback for `sync_applied` when the HerStore is closed. */
+  private readonly appliedVersionsInMemory = new Map<string, number>();
+  /** Latest refused peer records (newest last), for status views; RAM only. */
+  private readonly recentRejectionsLog: SyncRecordIssue[] = [];
 
   constructor(options: MemorySyncBridgeOptions) {
     this.dataDir = options.dataDir ? resolve(options.dataDir) : null;
@@ -287,7 +388,7 @@ export class MemorySyncBridge {
     this.episodicGraph = options.episodicGraph;
     this.syncEngine = options.syncEngine;
     this.exclusionPolicy = options.exclusionPolicy ?? options.memoryStore.getExclusionPolicy() ?? undefined;
-    const effectiveEncryptedStore =
+    this.encryptedStore =
       options.encryptedStore ??
       options.store.getEncryptedStore() ??
       options.memoryStore.getEncryptedStore() ??
@@ -295,7 +396,7 @@ export class MemorySyncBridge {
     this.identity = loadOrCreateUserSyncIdentity(
       options.syncEngine.nodeId,
       this.dataDir ?? undefined,
-      effectiveEncryptedStore,
+      this.encryptedStore,
     );
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
@@ -341,17 +442,88 @@ export class MemorySyncBridge {
     );
   }
 
-  getIdentity(): Omit<UserSyncIdentity, "ed25519PrivateKeyPem" | "x25519PrivateKeyPem" | "rootKeyHex"> {
+  /** Public half of this device's sync identity; `nodeId` is the id used on the wire. */
+  getIdentity(): Pick<
+    UserSyncIdentity,
+    "nodeId" | "ed25519PublicKeyPem" | "x25519PublicKeyPem" | "createdAt"
+  > {
     return {
-      nodeId: this.identity.nodeId,
+      nodeId: this.syncEngine.nodeId,
       ed25519PublicKeyPem: this.identity.ed25519PublicKeyPem,
       x25519PublicKeyPem: this.identity.x25519PublicKeyPem,
       createdAt: this.identity.createdAt,
     };
   }
 
-  derivePeerSyncSecret(peerX25519PublicKeyPem: string): Buffer {
-    return deriveSharedSecretFromX25519(this.identity.x25519PrivateKeyPem, peerX25519PublicKeyPem);
+  /**
+   * X25519 + HKDF-SHA256 secret shared with one peer. With `peerNodeId` the HKDF salt also binds
+   * both node ids, which is how pairwise sync keys are made.
+   */
+  derivePeerSyncSecret(peerX25519PublicKeyPem: string, peerNodeId?: string): Buffer {
+    if (!peerNodeId) {
+      return deriveSharedSecretFromX25519(
+        this.identity.x25519PrivateKeyPem,
+        peerX25519PublicKeyPem,
+      );
+    }
+    const pair = [this.syncEngine.nodeId, peerNodeId].sort().join("|");
+    return deriveSharedSecretFromX25519(
+      this.identity.x25519PrivateKeyPem,
+      peerX25519PublicKeyPem,
+      `astranavi-sync-pairwise-v1|${pair}`,
+    );
+  }
+
+  /** Devices pinned by the pairing flow. */
+  listPinnedPeers(): readonly PinnedSyncPeer[] {
+    return this.identity.pairedPeers.map((p) => ({ ...p }));
+  }
+
+  /**
+   * Pins a paired device's keys inside the sealed identity. Refuses without an EncryptedStore so
+   * pairing state never lands in a plaintext file.
+   */
+  pinPeer(peer: PinnedSyncPeer): void {
+    if (!this.encryptedStore) {
+      throw new Error(
+        "Pairing needs the encrypted store: pinned devices live in sync-identity.enc.",
+      );
+    }
+    const clean = PinnedPeerSchema.parse(peer);
+    if (clean.nodeId === this.syncEngine.nodeId) {
+      throw new Error("A device cannot pair with itself (same sync node id).");
+    }
+    const others = this.identity.pairedPeers.filter((p) => p.nodeId !== clean.nodeId);
+    if (others.length >= 24) {
+      throw new Error("Maximum of 24 paired devices reached.");
+    }
+    const next: UserSyncIdentity = { ...this.identity, pairedPeers: [...others, clean] };
+    saveUserSyncIdentity(next, this.dataDir ?? undefined, this.encryptedStore);
+    this.identity = next;
+    this.pairwiseKeyCache.delete(clean.nodeId);
+  }
+
+  /** Removes a pinned device. Returns true when one was pinned. */
+  unpinPeer(peerNodeId: string): boolean {
+    const others = this.identity.pairedPeers.filter((p) => p.nodeId !== peerNodeId);
+    this.pairwiseKeyCache.delete(peerNodeId);
+    if (others.length === this.identity.pairedPeers.length) return false;
+    const next: UserSyncIdentity = { ...this.identity, pairedPeers: others };
+    saveUserSyncIdentity(next, this.dataDir ?? undefined, this.encryptedStore);
+    this.identity = next;
+    return true;
+  }
+
+  /** Pinned Ed25519 key and pairwise AES key for a paired device, or null when not paired. */
+  pairedPeerKeys(peerNodeId: string): PairedPeerKeys | null {
+    const pin = this.identity.pairedPeers.find((p) => p.nodeId === peerNodeId);
+    if (!pin) return null;
+    let key = this.pairwiseKeyCache.get(peerNodeId);
+    if (!key) {
+      key = this.derivePeerSyncSecret(pin.x25519PublicKeyPem, peerNodeId);
+      this.pairwiseKeyCache.set(peerNodeId, key);
+    }
+    return { ed25519PublicKeyPem: pin.ed25519PublicKeyPem, sharedKey: key };
   }
 
   exportRecoveryKey(passphrase?: string): string {
@@ -360,6 +532,7 @@ export class MemorySyncBridge {
 
   revokeDevice(peerNodeId: string): boolean {
     const revoked = this.syncEngine.revokePeer(peerNodeId);
+    this.unpinPeer(peerNodeId);
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
       this.store.run(
@@ -382,73 +555,52 @@ export class MemorySyncBridge {
     let exported = 0;
     let skipped = 0;
     let tombstones = 0;
+    const failures: SyncRecordIssue[] = [];
+    const ownTombstones = this.readOwnTombstones();
 
     const currentIds = new Set<string>();
     const allMemories = this.memoryStore.allHistory();
 
     for (const memory of allMemories) {
-      const prov = inferProvenanceClass(memory);
-      if (prov === "peer_synced") {
-        // Do not re-stamp peer-synced records with this node's originNodeId in the LWW CRDT.
+      try {
+        const outcome = this.pushOneMemory(memory, currentIds, ownTombstones);
+        if (outcome === "exported") exported += 1;
+        else if (outcome === "withheld") skipped += 1;
+      } catch (error) {
+        // One memory that cannot be prepared must not stop the rest (and must not be tombstoned).
         currentIds.add(memory.id);
-        continue;
-      }
-      if (isUntrustedOrLocalOnlyMemory(memory)) {
         skipped += 1;
-        continue;
+        pushIssue(failures, {
+          key: memory.id,
+          originNodeId: this.syncEngine.nodeId,
+          reason: errorMessage(error),
+        });
       }
-      if (this.exclusionPolicy?.isMemoryExcluded(memory)) {
-        skipped += 1;
-        continue;
-      }
-
-      currentIds.add(memory.id);
-      const updatedMs = Date.parse(memory.updatedAt);
-      const tsMs = Number.isFinite(updatedMs) ? updatedMs : Date.now();
-      const payload = {
-        id: memory.id,
-        kind: memory.kind,
-        text: scrubField(memory.text),
-        points: memory.points.map((p) => scrubField(p)),
-        tags: memory.tags.map((t) => scrubField(t)),
-        ...(memory.pinned !== undefined ? { pinned: memory.pinned } : {}),
-        ...(memory.source !== undefined ? { source: memory.source } : {}),
-        provenanceClass: prov,
-        ...(memory.reason ? { reason: scrubField(memory.reason) } : {}),
-        ...(memory.sourceExcerpt ? { sourceExcerpt: scrubField(memory.sourceExcerpt) } : {}),
-        ...(memory.namespace !== undefined ? { namespace: memory.namespace } : {}),
-        ...(memory.subject !== undefined ? { subject: scrubField(memory.subject) } : {}),
-        ...(memory.field !== undefined ? { field: scrubField(memory.field) } : {}),
-        ...(memory.value !== undefined ? { value: scrubField(memory.value) } : {}),
-        validFrom: memory.validFrom ?? memory.createdAt,
-        validUntil: memory.validUntil ?? null,
-        ingestedAt: memory.ingestedAt ?? memory.createdAt,
-        invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
-        createdAt: memory.createdAt,
-        updatedAt: memory.updatedAt,
-        hits: memory.hits,
-      };
-      this.syncEngine.put(memory.id, "memory", payload, tsMs);
-      this.pushedIds.add(memory.id);
-      exported += 1;
     }
 
     // Emit CRDT tombstones for previously exported memories that were forgotten locally
     for (const prevId of [...this.pushedIds]) {
       if (currentIds.has(prevId)) continue;
-      const nowIso = new Date().toISOString();
-      this.syncEngine.delete(prevId, "memory", Date.now());
+      const nowMs = Date.now();
+      this.syncEngine.delete(prevId, "memory", nowMs);
       this.pushedIds.delete(prevId);
+      ownTombstones.set(prevId, nowMs);
       if (this.store.isOpen) {
         this.store.run(
           `INSERT OR REPLACE INTO sync_tombstones (id, namespace, deleted_at, origin_node_id)
            VALUES (?, 'memory', ?, ?)`,
           prevId,
-          nowIso,
+          new Date(nowMs).toISOString(),
           this.syncEngine.nodeId,
         );
       }
       tombstones += 1;
+    }
+
+    // The CRDT lives in RAM, so re-announce every durable tombstone this device wrote: a forget
+    // must still reach a peer that syncs after a restart, and must beat older copies of the record.
+    for (const [id, deletedAtMs] of ownTombstones) {
+      this.syncEngine.delete(id, "memory", deletedAtMs);
     }
 
     this.persistPushedIds();
@@ -485,151 +637,295 @@ export class MemorySyncBridge {
       }
     }
 
-    return { exported, skipped, tombstones };
+    return { exported, skipped, tombstones, failures };
   }
 
-  /** Applies verified remote CRDT records into `MemoryStore` under poison, exclusion, and provenance guards. */
+  /** Durable tombstones this device wrote for its own memories: id -> deleted-at (ms). */
+  private readOwnTombstones(): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!this.store.isOpen || !this.store.hasTable("sync_tombstones")) return out;
+    const rows = this.store.all<{ id: string; deleted_at: string }>(
+      `SELECT id, deleted_at FROM sync_tombstones WHERE namespace = 'memory' AND origin_node_id = ?`,
+      this.syncEngine.nodeId,
+    );
+    for (const row of rows) {
+      const ms = Date.parse(row.deleted_at);
+      if (Number.isFinite(ms)) out.set(row.id, ms);
+    }
+    return out;
+  }
+
+  /**
+   * Puts one local memory into the CRDT when it may leave this device: "withheld" when it is
+   * untrusted, local-only, or excluded; "peer_copy" for another device's record (never re-sent).
+   */
+  private pushOneMemory(
+    memory: Memory,
+    currentIds: Set<string>,
+    ownTombstones: Map<string, number>,
+  ): "exported" | "withheld" | "peer_copy" {
+    const prov = inferProvenanceClass(memory);
+    if (prov === "peer_synced") {
+      // Another device owns this record; never re-stamp it with this node's origin.
+      currentIds.add(memory.id);
+      return "peer_copy";
+    }
+    if (isUntrustedOrLocalOnlyMemory(memory)) return "withheld";
+    if (this.exclusionPolicy?.isMemoryExcluded(memory)) return "withheld";
+
+    currentIds.add(memory.id);
+    const updatedMs = Date.parse(memory.updatedAt);
+    let tsMs = Number.isFinite(updatedMs) ? updatedMs : Date.now();
+    const tombstonedAt = ownTombstones.get(memory.id);
+    if (tombstonedAt !== undefined) {
+      // Withheld earlier (e.g. excluded, then the rule was lifted): the live record must outrank
+      // its own tombstone or it would never reach peers again.
+      tsMs = Math.max(tsMs, tombstonedAt + 1);
+      ownTombstones.delete(memory.id);
+      if (this.store.isOpen) {
+        this.store.run(
+          `DELETE FROM sync_tombstones WHERE id = ? AND namespace = 'memory' AND origin_node_id = ?`,
+          memory.id,
+          this.syncEngine.nodeId,
+        );
+      }
+    }
+    const payload = {
+      id: memory.id,
+      kind: memory.kind,
+      text: scrubField(memory.text),
+      points: memory.points.map((p) => scrubField(p)),
+      tags: memory.tags.map((t) => scrubField(t)),
+      ...(memory.pinned !== undefined ? { pinned: memory.pinned } : {}),
+      ...(memory.source !== undefined ? { source: memory.source } : {}),
+      provenanceClass: prov,
+      ...(memory.reason ? { reason: scrubField(memory.reason) } : {}),
+      ...(memory.sourceExcerpt ? { sourceExcerpt: scrubField(memory.sourceExcerpt) } : {}),
+      ...(memory.namespace !== undefined ? { namespace: memory.namespace } : {}),
+      ...(memory.subject !== undefined ? { subject: scrubField(memory.subject) } : {}),
+      ...(memory.field !== undefined ? { field: scrubField(memory.field) } : {}),
+      ...(memory.value !== undefined ? { value: scrubField(memory.value) } : {}),
+      validFrom: memory.validFrom ?? memory.createdAt,
+      validUntil: memory.validUntil ?? null,
+      ingestedAt: memory.ingestedAt ?? memory.createdAt,
+      invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
+      createdAt: memory.createdAt,
+      updatedAt: memory.updatedAt,
+      hits: memory.hits,
+    };
+    this.syncEngine.put(memory.id, "memory", payload, tsMs);
+    this.pushedIds.add(memory.id);
+    return "exported";
+  }
+
+  /**
+   * Applies verified remote CRDT records into `MemoryStore` under ownership, poison, exclusion,
+   * and provenance guards. Every record is judged on its own: one that is refused is skipped and
+   * reported in `rejections`, and the records after it still apply.
+   */
   async applyRemoteChanges(): Promise<ApplyRemoteChangesResult> {
     if (this.store.isOpen) {
       this.store.ensureM2Tables();
     }
     let applied = 0;
     let rejected = 0;
+    const rejections: SyncRecordIssue[] = [];
 
-    const all = this.syncEngine.allRecords(true);
-    for (const rec of all) {
-      if (rec.originNodeId === this.syncEngine.nodeId) continue;
+    for (const rec of this.syncEngine.allRecords(true)) {
+      if (rec.originNodeId === this.syncEngine.nodeId || rec.namespace !== "memory") continue;
+      // Each version of a peer record is handled once. A copy this device forgot therefore stays
+      // forgotten, and a tombstone keeps beating older copies of its record after a restart.
+      const lastSeen = this.lastAppliedVersion(rec.originNodeId, rec.key);
+      if (lastSeen !== null && rec.updatedAtMs <= lastSeen) continue;
 
-      if (rec.namespace === "memory") {
-        if (rec.deleted) {
-          const existing = this.memoryStore.get(rec.key);
-          if (existing) {
-            const existingProv = inferProvenanceClass(existing);
-            if (existingProv === "owner_direct" || existing.pinned === true) {
-              throw new MemoryContractError(
-                "PROVENANCE_VIOLATION",
-                `Cannot delete protected (${existingProv}) memory "${rec.key}" via peer_synced tombstone.`,
-              );
-            }
-            const forgotten = await this.memoryStore.forget(rec.key);
-            if (forgotten) {
-              if (this.store.isOpen) {
-                this.store.run(
-                  `INSERT OR REPLACE INTO sync_tombstones (id, namespace, deleted_at, origin_node_id)
-                   VALUES (?, 'memory', ?, ?)`,
-                  rec.key,
-                  new Date().toISOString(),
-                  rec.originNodeId,
-                );
-              }
-              applied += 1;
-            }
-          }
-          continue;
-        }
-
-        if (!isRecord(rec.value)) {
-          rejected += 1;
-          continue;
-        }
-        const val = rec.value;
-        const text = typeof val["text"] === "string" ? val["text"].trim() : "";
-        const kindRaw = typeof val["kind"] === "string" ? val["kind"] : "fact";
-        const kind: MemoryKind = (MEMORY_KINDS as readonly string[]).includes(kindRaw)
-          ? (kindRaw as MemoryKind)
-          : "fact";
-        if (!text) {
-          rejected += 1;
-          continue;
-        }
-        const points = Array.isArray(val["points"])
-          ? val["points"].filter((p): p is string => typeof p === "string")
-          : [];
-        const tags = Array.isArray(val["tags"])
-          ? val["tags"].filter((t): t is string => typeof t === "string")
-          : [];
-
-        if (
-          val["tainted"] === true ||
-          val["trust"] === "untrusted" ||
-          val["classification"] === "local-only" ||
-          val["connectorKind"] !== undefined ||
-          val["provenanceClass"] === "outside_tainted" ||
-          tags.includes("connector")
-        ) {
-          rejected += 1;
-          continue;
-        }
-
-        const reason = typeof val["reason"] === "string" ? val["reason"] : undefined;
-        const sourceExcerpt =
-          typeof val["sourceExcerpt"] === "string" ? val["sourceExcerpt"] : undefined;
-        const subject = typeof val["subject"] === "string" ? val["subject"] : undefined;
-        const field = typeof val["field"] === "string" ? val["field"] : undefined;
-        const valueField = typeof val["value"] === "string" ? val["value"] : undefined;
-
-        const poison = detectMemoryPoisoning(text, [
-          ...points,
-          ...(reason ? [reason] : []),
-          ...(sourceExcerpt ? [sourceExcerpt] : []),
-          ...(subject ? [subject] : []),
-          ...(field ? [field] : []),
-          ...(valueField ? [valueField] : []),
-        ]);
-        if (poison.poisoned) {
-          rejected += 1;
-          continue;
-        }
-
-        if (
-          this.exclusionPolicy?.isMemoryExcluded({
-            sourceExcerpt,
-            tags,
-            text,
-            points,
-            reason,
-            value: valueField,
-            subject,
-            field,
-          })
-        ) {
-          rejected += 1;
-          continue;
-        }
-
-        const nowIso = new Date(rec.updatedAtMs).toISOString();
-        const incomingMemory: Memory = {
-          id: typeof val["id"] === "string" && val["id"] ? val["id"] : rec.key,
-          kind,
-          text,
-          points,
-          tags,
-          createdAt: typeof val["createdAt"] === "string" ? val["createdAt"] : nowIso,
-          updatedAt: typeof val["updatedAt"] === "string" ? val["updatedAt"] : nowIso,
-          hits: typeof val["hits"] === "number" && Number.isFinite(val["hits"]) ? val["hits"] : 0,
-          ...(typeof val["pinned"] === "boolean" ? { pinned: val["pinned"] } : {}),
-          source: "imported",
-          provenanceClass: "peer_synced",
-          ...(reason !== undefined ? { reason } : {}),
-          ...(sourceExcerpt !== undefined ? { sourceExcerpt } : {}),
-          ...(typeof val["namespace"] === "string" ? { namespace: val["namespace"] } : {}),
-          ...(subject !== undefined ? { subject } : {}),
-          ...(field !== undefined ? { field } : {}),
-          ...(valueField !== undefined ? { value: valueField } : {}),
-          validFrom: typeof val["validFrom"] === "string" ? val["validFrom"] : nowIso,
-          validUntil: typeof val["validUntil"] === "string" ? val["validUntil"] : null,
-          ingestedAt: typeof val["ingestedAt"] === "string" ? val["ingestedAt"] : nowIso,
-          invalidatedByEpisodeId:
-            typeof val["invalidatedByEpisodeId"] === "number"
-              ? val["invalidatedByEpisodeId"]
-              : null,
+      let outcome: ApplyOutcome;
+      try {
+        outcome = await this.applyOneRemoteMemory(rec);
+      } catch (error) {
+        // Contract refusals are final for this version; anything else (say a locked store) is
+        // reported now and retried on the next round.
+        outcome = {
+          kind: "rejected",
+          reason: errorMessage(error),
+          final: error instanceof MemoryContractError,
         };
-
-        await this.memoryStore.applyExternalRecord(incomingMemory);
+      }
+      if (outcome.kind === "rejected") {
+        rejected += 1;
+        const issue = { key: rec.key, originNodeId: rec.originNodeId, reason: outcome.reason };
+        pushIssue(rejections, issue);
+        this.recentRejectionsLog.push(issue);
+        if (this.recentRejectionsLog.length > MAX_REPORTED_ISSUES) this.recentRejectionsLog.shift();
+        if (!outcome.final) continue;
+      } else if (outcome.kind === "applied") {
         applied += 1;
       }
+      this.markAppliedVersion(rec.originNodeId, rec.key, rec.updatedAtMs);
     }
 
-    return { applied, rejected };
+    return { applied, rejected, rejections };
+  }
+
+  /** Peer records refused in recent rounds (up to 50), including ones applied by the listener. */
+  recentRejections(): readonly SyncRecordIssue[] {
+    return this.recentRejectionsLog.map((r) => ({ ...r }));
+  }
+
+  private lastAppliedVersion(originNodeId: string, key: string): number | null {
+    if (this.store.isOpen && this.store.hasTable("sync_applied")) {
+      const row = this.store.one<{ updated_at_ms: number }>(
+        `SELECT updated_at_ms FROM sync_applied
+         WHERE namespace = 'memory' AND origin_node_id = ? AND record_key = ?`,
+        originNodeId,
+        key,
+      );
+      return row ? Number(row.updated_at_ms) : null;
+    }
+    return this.appliedVersionsInMemory.get(`${originNodeId}\u0000${key}`) ?? null;
+  }
+
+  private markAppliedVersion(originNodeId: string, key: string, updatedAtMs: number): void {
+    if (this.store.isOpen && this.store.hasTable("sync_applied")) {
+      this.store.run(
+        `INSERT OR REPLACE INTO sync_applied (namespace, origin_node_id, record_key, updated_at_ms)
+         VALUES ('memory', ?, ?, ?)`,
+        originNodeId,
+        key,
+        updatedAtMs,
+      );
+      return;
+    }
+    this.appliedVersionsInMemory.set(`${originNodeId}\u0000${key}`, updatedAtMs);
+  }
+
+  /** Decides and applies one peer memory record (an upsert or a tombstone). */
+  private async applyOneRemoteMemory(rec: SyncRecord): Promise<ApplyOutcome> {
+    const reject = (reason: string): ApplyOutcome => ({ kind: "rejected", reason, final: true });
+    const existing = this.memoryStore.get(rec.key);
+    if (
+      existing &&
+      !(
+        existing.provenanceClass === "peer_synced" && existing.syncOriginNodeId === rec.originNodeId
+      )
+    ) {
+      return reject(
+        `Peer "${rec.originNodeId}" does not own local memory "${rec.key}"; it can only change records it wrote.`,
+      );
+    }
+
+    if (rec.deleted) {
+      if (!existing) return { kind: "noop" };
+      if (existing.pinned === true) {
+        return reject(`Kept "${rec.key}": it is pinned on this device.`);
+      }
+      const forgotten = await this.memoryStore.forget(rec.key);
+      if (!forgotten) return { kind: "noop" };
+      if (this.store.isOpen) {
+        this.store.run(
+          `INSERT OR REPLACE INTO sync_tombstones (id, namespace, deleted_at, origin_node_id)
+           VALUES (?, 'memory', ?, ?)`,
+          rec.key,
+          new Date(rec.updatedAtMs).toISOString(),
+          rec.originNodeId,
+        );
+      }
+      return { kind: "applied" };
+    }
+
+    if (!isRecord(rec.value)) return reject("Record body is not an object.");
+    const val = rec.value;
+    if (val["id"] !== undefined && val["id"] !== rec.key) {
+      return reject(
+        `Record id mismatch: body names "${String(val["id"])}" but the signed key is "${rec.key}".`,
+      );
+    }
+    const text = typeof val["text"] === "string" ? val["text"].trim() : "";
+    const kindRaw = typeof val["kind"] === "string" ? val["kind"] : "fact";
+    const kind: MemoryKind = (MEMORY_KINDS as readonly string[]).includes(kindRaw)
+      ? (kindRaw as MemoryKind)
+      : "fact";
+    if (!text) return reject("Record has no text.");
+    const points = Array.isArray(val["points"])
+      ? val["points"].filter((p): p is string => typeof p === "string")
+      : [];
+    const tags = Array.isArray(val["tags"])
+      ? val["tags"].filter((t): t is string => typeof t === "string")
+      : [];
+
+    if (
+      val["tainted"] === true ||
+      val["trust"] === "untrusted" ||
+      val["classification"] === "local-only" ||
+      val["connectorKind"] !== undefined ||
+      val["provenanceClass"] === "outside_tainted" ||
+      tags.includes("connector")
+    ) {
+      return reject("Record is marked untrusted, tainted, local-only, or connector-sourced.");
+    }
+
+    const reason = typeof val["reason"] === "string" ? val["reason"] : undefined;
+    const sourceExcerpt =
+      typeof val["sourceExcerpt"] === "string" ? val["sourceExcerpt"] : undefined;
+    const subject = typeof val["subject"] === "string" ? val["subject"] : undefined;
+    const field = typeof val["field"] === "string" ? val["field"] : undefined;
+    const valueField = typeof val["value"] === "string" ? val["value"] : undefined;
+
+    const poison = detectMemoryPoisoning(text, [
+      ...points,
+      ...(reason ? [reason] : []),
+      ...(sourceExcerpt ? [sourceExcerpt] : []),
+      ...(subject ? [subject] : []),
+      ...(field ? [field] : []),
+      ...(valueField ? [valueField] : []),
+    ]);
+    if (poison.poisoned) {
+      return reject(`Suspected memory poisoning (${poison.category}).`);
+    }
+
+    if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt,
+        tags,
+        text,
+        points,
+        reason,
+        value: valueField,
+        subject,
+        field,
+      })
+    ) {
+      return reject("Record matches this device's exclusion rules.");
+    }
+
+    const nowIso = new Date(rec.updatedAtMs).toISOString();
+    // Trust markers in the body (provenanceClass, pinned, source) are the sender's claims and are
+    // ignored: an imported copy is always `peer_synced` / `imported`, owned by its sender, unpinned.
+    const incomingMemory: Memory = {
+      id: rec.key,
+      kind,
+      text,
+      points,
+      tags,
+      createdAt: typeof val["createdAt"] === "string" ? val["createdAt"] : nowIso,
+      updatedAt: typeof val["updatedAt"] === "string" ? val["updatedAt"] : nowIso,
+      hits: typeof val["hits"] === "number" && Number.isFinite(val["hits"]) ? val["hits"] : 0,
+      source: "imported",
+      provenanceClass: "peer_synced",
+      syncOriginNodeId: rec.originNodeId,
+      ...(reason !== undefined ? { reason } : {}),
+      ...(sourceExcerpt !== undefined ? { sourceExcerpt } : {}),
+      ...(typeof val["namespace"] === "string" ? { namespace: val["namespace"] } : {}),
+      ...(subject !== undefined ? { subject } : {}),
+      ...(field !== undefined ? { field } : {}),
+      ...(valueField !== undefined ? { value: valueField } : {}),
+      validFrom: typeof val["validFrom"] === "string" ? val["validFrom"] : nowIso,
+      validUntil: typeof val["validUntil"] === "string" ? val["validUntil"] : null,
+      ingestedAt: typeof val["ingestedAt"] === "string" ? val["ingestedAt"] : nowIso,
+      invalidatedByEpisodeId:
+        typeof val["invalidatedByEpisodeId"] === "number" ? val["invalidatedByEpisodeId"] : null,
+    };
+
+    await this.memoryStore.applyExternalRecord(incomingMemory);
+    return { kind: "applied" };
   }
 }

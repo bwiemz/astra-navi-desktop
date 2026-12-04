@@ -32,8 +32,11 @@ export interface SyncRecord {
 }
 
 export interface EncryptedSyncEnvelope {
-  version: 1;
+  /** 1 = group key shared by every node; 2 = pairwise key addressed to one paired device. */
+  version: 1 | 2;
   senderNodeId: string;
+  /** Version 2 only: the one paired device whose pairwise key sealed this envelope. */
+  recipientNodeId?: string;
   sentAtMs: number;
   ivB64: string;
   tagB64: string;
@@ -47,9 +50,25 @@ export interface PeerNodeKeypair {
   privateKeyPem: string;
 }
 
+/** Keys pinned for one paired device: its Ed25519 signing key and the pairwise AES-256 key. */
+export interface PairedPeerKeys {
+  ed25519PublicKeyPem: string;
+  sharedKey: Uint8Array;
+}
+
 export interface PeerSyncOptions {
   nodeId: string;
-  sharedSecret: Uint8Array;
+  /**
+   * Group mode: one 256-bit key shared by every node (version-1 envelopes). Leave unset when
+   * `pairedPeerKeys` is given.
+   */
+  sharedSecret?: Uint8Array;
+  /**
+   * Pairwise mode: returns the pinned Ed25519 key and the X25519-derived pairwise key for a
+   * paired device, or null when that device is not paired. Envelopes are then addressed to
+   * one recipient (version 2) and only that device can open them.
+   */
+  pairedPeerKeys?: (peerNodeId: string) => PairedPeerKeys | null;
   privateKeyPem: string;
   publicKeyPem: string;
   trustedPeers?: Record<string, string>;
@@ -86,7 +105,18 @@ export function generatePeerKeypair(nodeId: string): PeerNodeKeypair {
   };
 }
 
-function envelopeAad(envelope: Pick<EncryptedSyncEnvelope, "version" | "senderNodeId" | "sentAtMs">): Buffer {
+function envelopeAad(
+  envelope: Pick<
+    EncryptedSyncEnvelope,
+    "version" | "senderNodeId" | "recipientNodeId" | "sentAtMs"
+  >,
+): Buffer {
+  if (envelope.version === 2) {
+    return Buffer.from(
+      `astranavi-sync:2:${envelope.senderNodeId}:${envelope.recipientNodeId ?? ""}:${envelope.sentAtMs}`,
+      "utf8",
+    );
+  }
   return Buffer.from(`astranavi-sync:${envelope.version}:${envelope.senderNodeId}:${envelope.sentAtMs}`, "utf8");
 }
 
@@ -97,6 +127,7 @@ function canonicalSignPayload(
     [
       String(envelope.version),
       envelope.senderNodeId,
+      ...(envelope.version === 2 ? [envelope.recipientNodeId ?? ""] : []),
       String(envelope.sentAtMs),
       envelope.ivB64,
       envelope.tagB64,
@@ -106,8 +137,17 @@ function canonicalSignPayload(
   );
 }
 
-function recordStorageKey(namespace: string, key: string): string {
-  return `${namespace}\u0000${key}`;
+/**
+ * Namespaces whose records belong to the device that wrote them. Their CRDT slot is keyed by
+ * origin as well as key, so a peer's record can never take the slot of another device's record
+ * (it can only ever replace its own).
+ */
+const OWNED_NAMESPACES: ReadonlySet<string> = new Set(["memory", "episode"]);
+
+function recordStorageKey(namespace: string, key: string, originNodeId: string): string {
+  return OWNED_NAMESPACES.has(namespace)
+    ? `${namespace}\u0000${originNodeId}\u0000${key}`
+    : `${namespace}\u0000${key}`;
 }
 
 function isValidSyncRecord(item: unknown): item is SyncRecord {
@@ -116,7 +156,9 @@ function isValidSyncRecord(item: unknown): item is SyncRecord {
   return (
     typeof r["key"] === "string" &&
     r["key"].length > 0 &&
+    r["key"].length <= 160 &&
     typeof r["namespace"] === "string" &&
+    r["namespace"].length <= 80 &&
     typeof r["updatedAtMs"] === "number" &&
     Number.isFinite(r["updatedAtMs"]) &&
     typeof r["originNodeId"] === "string" &&
@@ -128,7 +170,8 @@ function isValidSyncRecord(item: unknown): item is SyncRecord {
 export class PeerStateSyncEngine {
   readonly nodeId: string;
   readonly publicKeyPem: string;
-  private readonly sharedKey: Buffer;
+  private readonly sharedKey: Buffer | null;
+  private readonly pairedPeerKeys: ((peerNodeId: string) => PairedPeerKeys | null) | null;
   private readonly privateKeyPem: string;
   private readonly trustedPeers = new Map<string, string>();
   private readonly revokedPeers = new Set<string>();
@@ -139,11 +182,22 @@ export class PeerStateSyncEngine {
   private inFlightBeforeExport: Promise<void> | null = null;
 
   constructor(options: PeerSyncOptions) {
-    if (options.sharedSecret.length !== 32) {
-      throw new Error("PeerStateSyncEngine requires a 32-byte (256-bit) sharedSecret.");
+    if (options.pairedPeerKeys) {
+      if (options.sharedSecret !== undefined) {
+        throw new Error(
+          "PeerStateSyncEngine takes either a sharedSecret or pairedPeerKeys, not both.",
+        );
+      }
+      this.sharedKey = null;
+      this.pairedPeerKeys = options.pairedPeerKeys;
+    } else {
+      if (options.sharedSecret?.length !== 32) {
+        throw new Error("PeerStateSyncEngine requires a 32-byte (256-bit) sharedSecret.");
+      }
+      this.sharedKey = Buffer.from(options.sharedSecret);
+      this.pairedPeerKeys = null;
     }
     this.nodeId = options.nodeId;
-    this.sharedKey = Buffer.from(options.sharedSecret);
     this.privateKeyPem = options.privateKeyPem;
     this.publicKeyPem = options.publicKeyPem;
     this.now = options.now ?? (() => Date.now());
@@ -174,7 +228,29 @@ export class PeerStateSyncEngine {
   }
 
   isPeerTrusted(peerNodeId: string): boolean {
-    return this.trustedPeers.has(peerNodeId) && !this.revokedPeers.has(peerNodeId);
+    if (this.revokedPeers.has(peerNodeId)) return false;
+    if (this.pairedPeerKeys) return this.pairedPeerKeys(peerNodeId) !== null;
+    return this.trustedPeers.has(peerNodeId);
+  }
+
+  /** True when envelopes use per-device pairwise keys (version 2) instead of a group key. */
+  get isPairwise(): boolean {
+    return this.pairedPeerKeys !== null;
+  }
+
+  /** Resolves the signing key and AES key used with `peerNodeId`, or a refusal reason. */
+  private keysFor(peerNodeId: string): { pub: string; key: Buffer } | { refused: string } {
+    if (this.pairedPeerKeys) {
+      const pinned = this.pairedPeerKeys(peerNodeId);
+      if (!pinned) return { refused: `Sync peer "${peerNodeId}" is not paired with this device.` };
+      if (pinned.sharedKey.length !== 32) {
+        return { refused: `Pairwise key for "${peerNodeId}" is not 256 bits.` };
+      }
+      return { pub: pinned.ed25519PublicKeyPem, key: Buffer.from(pinned.sharedKey) };
+    }
+    const pub = this.trustedPeers.get(peerNodeId);
+    if (!pub || !this.sharedKey) return { refused: `Untrusted sync sender "${peerNodeId}".` };
+    return { pub, key: this.sharedKey };
   }
 
   put(key: string, namespace: string, value: unknown, updatedAtMs = this.now()): SyncRecord {
@@ -203,8 +279,9 @@ export class PeerStateSyncEngine {
     return rec;
   }
 
-  get(namespace: string, key: string): SyncRecord | null {
-    const rec = this.records.get(recordStorageKey(namespace, key));
+  /** Reads one live record; in device-owned namespaces it reads `originNodeId`'s (default: this node's). */
+  get(namespace: string, key: string, originNodeId: string = this.nodeId): SyncRecord | null {
+    const rec = this.records.get(recordStorageKey(namespace, key, originNodeId));
     return rec && !rec.deleted ? rec : null;
   }
 
@@ -218,7 +295,7 @@ export class PeerStateSyncEngine {
     let applied = 0;
     for (const next of incoming) {
       if (!isValidSyncRecord(next)) continue;
-      const sk = recordStorageKey(next.namespace, next.key);
+      const sk = recordStorageKey(next.namespace, next.key, next.originNodeId);
       const current = this.records.get(sk);
       const shouldTake =
         !current ||
@@ -255,17 +332,46 @@ export class PeerStateSyncEngine {
     );
   }
 
-  /** Encrypts (AES-256-GCM) and signs (Ed25519) records into an authenticated LAN envelope. */
-  exportEncryptedEnvelope(subset?: readonly SyncRecord[]): EncryptedSyncEnvelope {
-    const payloadRecords = subset ? [...subset] : this.allRecords(true);
+  /**
+   * Encrypts (AES-256-GCM) and signs (Ed25519) records into an authenticated LAN envelope.
+   * Without `subset` it carries only records this node originated: a receiver accepts a record
+   * only from the device that wrote it, so relaying another device's records would be refused.
+   * In pairwise mode `recipientNodeId` is required and only that paired device can open it.
+   */
+  exportEncryptedEnvelope(
+    subset?: readonly SyncRecord[],
+    options: { recipientNodeId?: string } = {},
+  ): EncryptedSyncEnvelope {
+    const payloadRecords = subset
+      ? [...subset]
+      : this.allRecords(true).filter((r) => r.originNodeId === this.nodeId);
+    let key: Buffer;
+    let recipientNodeId: string | undefined;
+    if (this.pairedPeerKeys) {
+      recipientNodeId = options.recipientNodeId?.trim();
+      if (!recipientNodeId) {
+        throw new Error("Pairwise sync envelopes must name the paired recipient device.");
+      }
+      if (this.revokedPeers.has(recipientNodeId)) {
+        throw new Error(`Sync peer "${recipientNodeId}" has been revoked.`);
+      }
+      const keys = this.keysFor(recipientNodeId);
+      if ("refused" in keys) throw new Error(keys.refused);
+      key = keys.key;
+    } else if (this.sharedKey) {
+      key = this.sharedKey;
+    } else {
+      throw new Error("PeerStateSyncEngine has no sync key.");
+    }
     const sentAtMs = this.now();
     const iv = randomBytes(12);
-    const unsignedMeta = {
-      version: 1 as const,
-      senderNodeId: this.nodeId,
-      sentAtMs,
-    };
-    const cipher = createCipheriv("aes-256-gcm", this.sharedKey, iv);
+    const unsignedMeta: Pick<
+      EncryptedSyncEnvelope,
+      "version" | "senderNodeId" | "recipientNodeId" | "sentAtMs"
+    > = recipientNodeId
+      ? { version: 2, senderNodeId: this.nodeId, recipientNodeId, sentAtMs }
+      : { version: 1, senderNodeId: this.nodeId, sentAtMs };
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
     cipher.setAAD(envelopeAad(unsignedMeta));
     const plaintext = Buffer.from(JSON.stringify(payloadRecords), "utf8");
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -284,41 +390,48 @@ export class PeerStateSyncEngine {
     };
   }
 
-  /** Verifies Ed25519 signature, clock window, and AES-GCM tag, then merges LWW records. */
+  /**
+   * Verifies Ed25519 signature, clock window, and AES-GCM tag, then merges LWW records.
+   * Records claiming an origin other than the authenticated sender are dropped and counted in
+   * `rejectedRecords`: a device can only deliver records it wrote itself.
+   */
   importEncryptedEnvelope(envelope: EncryptedSyncEnvelope): {
     ok: boolean;
     applied: number;
     records: SyncRecord[];
+    rejectedRecords: number;
     reason?: string;
   } {
-    if (envelope.version !== 1) {
-      return { ok: false, applied: 0, records: [], reason: "Unsupported sync envelope version." };
+    const refuse = (
+      reason: string,
+    ): { ok: false; applied: 0; records: SyncRecord[]; rejectedRecords: 0; reason: string } => ({
+      ok: false,
+      applied: 0,
+      records: [],
+      rejectedRecords: 0,
+      reason,
+    });
+    const expectedVersion = this.pairedPeerKeys ? 2 : 1;
+    if (envelope.version !== expectedVersion) {
+      return refuse(
+        this.pairedPeerKeys
+          ? "This device only accepts pairwise (version 2) sync envelopes from paired devices."
+          : "Unsupported sync envelope version.",
+      );
+    }
+    if (envelope.version === 2 && envelope.recipientNodeId !== this.nodeId) {
+      return refuse("Sync envelope is addressed to a different device.");
     }
     if (this.revokedPeers.has(envelope.senderNodeId)) {
-      return {
-        ok: false,
-        applied: 0,
-        records: [],
-        reason: `Sync peer "${envelope.senderNodeId}" has been revoked.`,
-      };
+      return refuse(`Sync peer "${envelope.senderNodeId}" has been revoked.`);
     }
-    const peerPub = this.trustedPeers.get(envelope.senderNodeId);
-    if (!peerPub) {
-      return {
-        ok: false,
-        applied: 0,
-        records: [],
-        reason: `Untrusted sync sender "${envelope.senderNodeId}".`,
-      };
+    const keys = this.keysFor(envelope.senderNodeId);
+    if ("refused" in keys) {
+      return refuse(keys.refused);
     }
     const skew = Math.abs(this.now() - envelope.sentAtMs);
     if (!Number.isFinite(skew) || skew > this.maxClockSkewMs) {
-      return {
-        ok: false,
-        applied: 0,
-        records: [],
-        reason: `Envelope timestamp outside allowed skew window (${skew}ms).`,
-      };
+      return refuse(`Envelope timestamp outside allowed skew window (${skew}ms).`);
     }
 
     let sigOk: boolean;
@@ -326,6 +439,7 @@ export class PeerStateSyncEngine {
       const unsigned: Omit<EncryptedSyncEnvelope, "sigB64"> = {
         version: envelope.version,
         senderNodeId: envelope.senderNodeId,
+        ...(envelope.version === 2 ? { recipientNodeId: envelope.recipientNodeId } : {}),
         sentAtMs: envelope.sentAtMs,
         ivB64: envelope.ivB64,
         tagB64: envelope.tagB64,
@@ -334,14 +448,14 @@ export class PeerStateSyncEngine {
       sigOk = verify(
         null,
         canonicalSignPayload(unsigned),
-        peerPub,
+        keys.pub,
         Buffer.from(envelope.sigB64, "base64"),
       );
     } catch {
       sigOk = false;
     }
     if (!sigOk) {
-      return { ok: false, applied: 0, records: [], reason: "Invalid Ed25519 envelope signature." };
+      return refuse("Invalid Ed25519 envelope signature.");
     }
 
     const cutoffMs = this.now() - this.maxClockSkewMs;
@@ -350,17 +464,17 @@ export class PeerStateSyncEngine {
     }
     const nonceKey = `${envelope.senderNodeId}:${envelope.ivB64}:${envelope.tagB64}`;
     if (this.seenEnvelopeNonces.has(nonceKey)) {
-      return { ok: false, applied: 0, records: [], reason: "Replayed sync envelope rejected." };
+      return refuse("Replayed sync envelope rejected.");
     }
 
     try {
       const iv = Buffer.from(envelope.ivB64, "base64");
       const tag = Buffer.from(envelope.tagB64, "base64");
       if (iv.length !== 12 || tag.length !== 16) {
-        return { ok: false, applied: 0, records: [], reason: "Invalid AES-GCM IV or tag length." };
+        return refuse("Invalid AES-GCM IV or tag length.");
       }
       const ciphertext = Buffer.from(envelope.ciphertextB64, "base64");
-      const decipher = createDecipheriv("aes-256-gcm", this.sharedKey, iv);
+      const decipher = createDecipheriv("aes-256-gcm", keys.key, iv);
       decipher.setAAD(envelopeAad(envelope));
       decipher.setAuthTag(tag);
       const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString(
@@ -368,7 +482,7 @@ export class PeerStateSyncEngine {
       );
       const parsed: unknown = JSON.parse(decrypted);
       if (!Array.isArray(parsed)) {
-        return { ok: false, applied: 0, records: [], reason: "Decrypted sync payload is not an array." };
+        return refuse("Decrypted sync payload is not an array.");
       }
       this.seenEnvelopeNonces.set(nonceKey, envelope.sentAtMs);
       while (this.seenEnvelopeNonces.size > 4096) {
@@ -376,16 +490,14 @@ export class PeerStateSyncEngine {
         if (oldest !== undefined) this.seenEnvelopeNonces.delete(oldest);
         else break;
       }
-      const valid = parsed.filter(isValidSyncRecord);
+      const valid = parsed.filter(
+        (item): item is SyncRecord =>
+          isValidSyncRecord(item) && item.originNodeId === envelope.senderNodeId,
+      );
       const applied = this.mergeRecords(valid);
-      return { ok: true, applied, records: valid };
+      return { ok: true, applied, records: valid, rejectedRecords: parsed.length - valid.length };
     } catch {
-      return {
-        ok: false,
-        applied: 0,
-        records: [],
-        reason: "AES-256-GCM authentication or decryption failed.",
-      };
+      return refuse("AES-256-GCM authentication or decryption failed.");
     }
   }
 
@@ -423,6 +535,11 @@ export class PeerStateSyncEngine {
     };
 
     if (req.method === "GET" && req.url === "/sync/state") {
+      if (this.pairedPeerKeys) {
+        // Pairwise envelopes are addressed to an authenticated sender; there is no anonymous export.
+        sendJson(404, { ok: false, reason: "Not found." });
+        return;
+      }
       await this.runBeforeExport(hooks?.beforeExport);
       sendJson(200, { ok: true, nodeId: this.nodeId, envelope: this.exportEncryptedEnvelope() });
       return;
@@ -460,7 +577,9 @@ export class PeerStateSyncEngine {
           nodeId: this.nodeId,
           applied: imported.applied,
           count: this.records.size,
-          responseEnvelope: this.exportEncryptedEnvelope(),
+          responseEnvelope: this.exportEncryptedEnvelope(undefined, {
+            recipientNodeId: parsed.envelope.senderNodeId,
+          }),
         });
       } catch {
         sendJson(400, { ok: false, reason: "Invalid JSON body." });
@@ -477,13 +596,18 @@ export async function syncWithLanPeer(options: {
   engine: PeerStateSyncEngine;
   host: string;
   port: number;
+  /** The paired device expected at host:port. Required when the engine is in pairwise mode. */
+  peerNodeId?: string;
   timeoutMs?: number;
 }): Promise<{ ok: boolean; appliedFromPeer: number; totalLocal: number; statusCode?: number; reason?: string }> {
   const host = options.host.trim();
   if (!isPrivateLanHost(host)) {
     throw new Error(`Refused sync target "${host}": only private LAN / loopback / Tailscale hosts are permitted.`);
   }
-  const envelope = options.engine.exportEncryptedEnvelope();
+  const envelope = options.engine.exportEncryptedEnvelope(
+    undefined,
+    options.peerNodeId ? { recipientNodeId: options.peerNodeId } : {},
+  );
   const body = JSON.stringify({ envelope });
   const timeoutMs = options.timeoutMs ?? 6_000;
 
@@ -523,6 +647,16 @@ export async function syncWithLanPeer(options: {
             }
             let appliedFromPeer = 0;
             if (data.responseEnvelope) {
+              if (options.peerNodeId && data.responseEnvelope.senderNodeId !== options.peerNodeId) {
+                resolve({
+                  ok: false,
+                  appliedFromPeer: 0,
+                  totalLocal: options.engine.allRecords(true).length,
+                  statusCode: res.statusCode,
+                  reason: `Answer came from "${data.responseEnvelope.senderNodeId}", not the paired device "${options.peerNodeId}".`,
+                });
+                return;
+              }
               const resImport = options.engine.importEncryptedEnvelope(data.responseEnvelope);
               if (!resImport.ok) {
                 resolve({

@@ -125,6 +125,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra connectors list | scope <kind> | enable <kind> [--source <path>...] [--confirm-scope] | disable <kind> | ingest <kind> | search <query> [--json]",
       "  astra dream status | enable | disable | run [--json]",
       "  astra sync status | run | export-key [--passphrase <pass>] [--json]",
+      "  astra sync pair-code | pair --endpoint <url> --code <code> [--label <name>] | unpair <nodeId>",
       "  astra import --from <openclaw|hermes> [--source <dir>] [--target <dir>] [--dry-run] [--apply-soul] [--apply-memories] [--strict] [--json]",
       "  astra workflow list | diff <id> [vA] [vB] | export <id> [out] | run <id> [--params <json>] [--dry-run] [--approve-steps <ids>] | ratify <id> | import <path> [--json]",
       "  astra queue list | enqueue <title> [--task <text>] [--workflow <id>] [--priority <n>] [--workspace <id>] [--params <json>] [--dry-run] | pause <id> | resume <id> | cancel <id> [--json]",
@@ -955,6 +956,66 @@ export async function runCli(
         const pulled = await callSyncRpc("sync.pull");
         const summary = { ok: true, push: pushed, peers, pull: pulled };
         out.write(`${JSON.stringify(summary, null, 2)}\n`);
+        return 0;
+      }
+
+      if (action === "pair-code") {
+        // The code is only good while the daemon that issued it keeps running, so a
+        // throwaway standalone daemon could never answer the other device.
+        const needsDaemon =
+          "Showing a pairing code needs the running daemon (astra daemon start) with its /sync listener on.";
+        if (standalone) throw new Error(needsDaemon);
+        const client = deps.createClient ? deps.createClient() : new DaemonIpcClient();
+        try {
+          await client.connect();
+        } catch {
+          await client.close().catch(() => undefined);
+          throw new Error(needsDaemon);
+        }
+        let result: unknown;
+        try {
+          result = await client.call("sync.pairBegin", {});
+        } finally {
+          await client.close().catch(() => undefined);
+        }
+        const info = result as {
+          code: string;
+          endpoint: string;
+          fingerprint: string;
+          expiresAt: string;
+        };
+        out.write(
+          asJson
+            ? `${JSON.stringify(info, null, 2)}\n`
+            : `Pairing code ${info.code} (until ${info.expiresAt}). On the other device run:\n  astra sync pair --endpoint ${info.endpoint} --code ${info.code}\nThis device's key fingerprint: ${info.fingerprint}\n`,
+        );
+        return 0;
+      }
+
+      if (action === "pair") {
+        const endpoint = typeof flags["endpoint"] === "string" ? flags["endpoint"] : "";
+        const code = typeof flags["code"] === "string" ? flags["code"] : "";
+        if (!endpoint || !code)
+          throw new Error("Usage: astra sync pair --endpoint <url> --code <code>");
+        const label = typeof flags["label"] === "string" ? flags["label"] : undefined;
+        const result = (await callSyncRpc("sync.pairJoin", {
+          endpoint,
+          code,
+          ...(label ? { label } : {}),
+        })) as { nodeId: string; fingerprint: string };
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Paired with ${result.nodeId} (key fingerprint ${result.fingerprint}). Check it matches the other screen.\n`,
+        );
+        return 0;
+      }
+
+      if (action === "unpair") {
+        const peerId = positional[2] ?? "";
+        if (!peerId) throw new Error("Usage: astra sync unpair <nodeId>");
+        const result = await callSyncRpc("sync.revokePeer", { peerId });
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
         return 0;
       }
 

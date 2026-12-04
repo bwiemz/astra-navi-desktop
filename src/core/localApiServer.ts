@@ -1561,20 +1561,24 @@ export function registerEcosystemSubsystem(
           });
           if (!bindCheck.ok) throw new Error(bindCheck.reason);
           const { engine, bridge } = ctx.daemon.ensureSyncSubsystem();
+          const pairing = ctx.daemon.getSyncPairing();
           const srv = createServer((req, res) => {
-            void engine
-              .handleHttpRequest(req, res, {
-                beforeExport: async () => {
-                  await bridge.pushLocalChanges();
-                },
-                onMerged: async () => {
-                  await bridge.applyRemoteChanges();
-                },
-              })
-              .catch(() => {
-                if (!res.headersSent) res.writeHead(500);
-                res.end();
-              });
+            // One-time-code pairing; refuses unless a code was opened on this device.
+            const handled =
+              req.url === "/sync/pair"
+                ? pairing.handleHttp(req, res)
+                : engine.handleHttpRequest(req, res, {
+                    beforeExport: async () => {
+                      await bridge.pushLocalChanges();
+                    },
+                    onMerged: async () => {
+                      await bridge.applyRemoteChanges();
+                    },
+                  });
+            void handled.catch(() => {
+              if (!res.headersSent) res.writeHead(500);
+              res.end();
+            });
           });
           applyHardenedHttpServerTimeouts(srv);
           await new Promise<void>((resolveListen, rejectListen) => {

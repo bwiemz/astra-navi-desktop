@@ -209,9 +209,13 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       Date.now() + 5000,
     );
     expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
-    await expect(bridgeB.applyRemoteChanges()).rejects.toMatchObject({
-      code: "PROVENANCE_VIOLATION",
-    });
+    // Refused and reported per record (not thrown, which used to halt every later record).
+    const blocked = await bridgeB.applyRemoteChanges();
+    expect(blocked.applied).toBe(0);
+    expect(blocked.rejected).toBe(1);
+    expect(blocked.rejections[0]?.reason).toMatch(/does not own/);
+    expect(memB.get(ownerB.memory.id)?.text).toBe("Owner strictly prefers vim");
+    expect(memB.get(ownerB.memory.id)?.pinned).toBe(true);
 
     storeA.close();
     storeB.close();
@@ -967,8 +971,8 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       expect(daemonA.getSyncStatus().initialized).toBe(false);
       expect(daemonA.getListenersStatus().sync?.running).toBe(false);
 
-      // Lazily initialize daemonA sync subsystem and recover its shared root key via recovery bundle.
-      const subA = daemonA.ensureSyncSubsystem();
+      // Lazily initialize daemonA sync subsystem; its recovery bundle still exports and opens.
+      daemonA.ensureSyncSubsystem();
       expect(existsSync(join(dirA, "sync-identity.enc"))).toBe(true);
       expect(existsSync(join(dirA, "sync-identity.json"))).toBe(false);
 
@@ -979,30 +983,13 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         { emitEvent: () => undefined },
       )) as { recoveryBundle: string; passphraseProtected: boolean };
       expect(recRes.passphraseProtected).toBe(true);
-      const sharedSecret = importSyncRecoveryKey(recRes.recoveryBundle, "pair-recovery-pass");
+      expect(importSyncRecoveryKey(recRes.recoveryBundle, "pair-recovery-pass")).toHaveLength(32);
 
-      // Provision daemonB with the recovered shared rootKeyHex via legacy sync-identity.json so boot auto-migrates it to .enc
-      const kpB = generatePeerKeypair("daemon-node-b");
-      const idA = subA.bridge.getIdentity();
-      await writeFile(
-        join(dirB, "sync-identity.json"),
-        JSON.stringify({
-          nodeId: "daemon-node-b",
-          rootKeyHex: sharedSecret.toString("hex"),
-          ed25519PublicKeyPem: kpB.publicKeyPem,
-          ed25519PrivateKeyPem: kpB.privateKeyPem,
-          x25519PublicKeyPem: idA.x25519PublicKeyPem,
-          x25519PrivateKeyPem: idA.x25519PublicKeyPem,
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
-
+      // daemonB has its own independent identity; the devices are joined only by pairing below.
       await daemonB.start();
       try {
-        expect(existsSync(join(dirB, "sync-identity.json"))).toBe(false);
-        expect(existsSync(join(dirB, "sync-identity.enc"))).toBe(true);
         const subB = daemonB.ensureSyncSubsystem();
+        expect(existsSync(join(dirB, "sync-identity.enc"))).toBe(true);
         const idB = subB.bridge.getIdentity();
 
         // Enable opt-in /sync HTTP listener on daemonB (loopback only)
@@ -1018,8 +1005,20 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         expect(syncListenerB?.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
         if (!syncListenerB?.baseUrl) throw new Error("Expected daemonB sync listener URL");
 
-        subA.engine.trustPeer(idB.nodeId, idB.ed25519PublicKeyPem);
-        subB.engine.trustPeer(idA.nodeId, idA.ed25519PublicKeyPem);
+        // Pair through the one-time code: shown on B (the listener side), entered on A.
+        const pairBeginB = daemonB.getRegisteredRpcHandler("sync.pairBegin");
+        const pairJoinA = daemonA.getRegisteredRpcHandler("sync.pairJoin");
+        const offer = (await pairBeginB?.({}, { emitEvent: () => undefined })) as {
+          code: string;
+          endpoint: string;
+        };
+        await pairJoinA?.(
+          { endpoint: offer.endpoint, code: offer.code },
+          { emitEvent: () => undefined },
+        );
+        expect(cfgA.value.wave2.lanPeers).toMatchObject([
+          { id: idB.nodeId, endpoint: syncListenerB.baseUrl },
+        ]);
 
         // Memory pushed on daemonA via sync.exportEnvelope -> sync.importEnvelope on daemonB
         await daemonA.getMemoryStore()?.save({
@@ -1034,7 +1033,10 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         expect(impHandlerB).toBeTypeOf("function");
         expect(memSyncHandlerA).toBeTypeOf("function");
 
-        const exportedA = (await envHandlerA?.({}, { emitEvent: () => undefined })) as {
+        const exportedA = (await envHandlerA?.(
+          { peerId: idB.nodeId },
+          { emitEvent: () => undefined },
+        )) as {
           nodeId: string;
           envelope: unknown;
         };
@@ -1051,20 +1053,6 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           kind: "fact",
           text: "Replayed after coming back online",
           provenanceClass: "owner_direct",
-        });
-        await cfgA.update({
-          wave2: {
-            ...cfgA.value.wave2,
-            lanPeers: [
-              {
-                id: idB.nodeId,
-                label: "Node B",
-                endpoint: syncListenerB.baseUrl,
-                publicKeyPem: idB.ed25519PublicKeyPem,
-                pairedAt: new Date().toISOString(),
-              },
-            ],
-          },
         });
         const offCoord = daemonA.getOfflineCoordinator();
         expect(offCoord?.isOffline()).toBe(false);

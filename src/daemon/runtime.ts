@@ -180,9 +180,12 @@ import { tidyDeviceName } from "../core/station.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import {
+  ensureDistinctSyncNodeId,
   loadOrCreateUserSyncIdentity,
   MemorySyncBridge,
+  randomSyncNodeId,
 } from "../core/sync/memorySyncBridge.ts";
+import { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
 import { TraceFile } from "../core/traceFile.ts";
 import { TrainingSink } from "../core/trainingExport.ts";
@@ -417,6 +420,7 @@ export class AstraDaemon {
   private vaultRagIndex: VaultRagIndex | null = null;
   private syncEngine: PeerStateSyncEngine | null = null;
   private syncBridge: MemorySyncBridge | null = null;
+  private syncPairing: SyncPairing | null = null;
   private engine: LocalEngine | null = null;
   private routines: RoutineWatch | null = null;
   private recall: Recall | null = null;
@@ -661,21 +665,27 @@ export class AstraDaemon {
       throw new Error("Sync subsystem cannot initialize before core stores.");
     }
     if (!this.syncEngine || !this.syncBridge) {
-      const nodeId =
-        this.options.syncNodeId?.trim() ||
-        `desktop-${createHash("sha1").update(this.getWorkspaceDir()).digest("hex").slice(0, 8)}`;
       const enc = this.encryptedStore ?? this.store.getEncryptedStore() ?? undefined;
-      const identity = loadOrCreateUserSyncIdentity(nodeId, this.dataPath, enc);
-      const trustedPeers: Record<string, string> = {};
-      for (const peer of this.config.value.wave2.lanPeers) {
-        trustedPeers[peer.id] = peer.publicKeyPem;
-      }
+      const legacyNodeId = `desktop-${createHash("sha1").update(this.getWorkspaceDir()).digest("hex").slice(0, 8)}`;
+      const identity = ensureDistinctSyncNodeId(
+        loadOrCreateUserSyncIdentity(randomSyncNodeId(), this.dataPath, enc),
+        legacyNodeId,
+        this.dataPath,
+        enc,
+      );
+      const nodeId = this.options.syncNodeId?.trim() || identity.nodeId;
+      // Pairwise keys only: a device is paired while its pin (sealed in sync-identity.enc by the
+      // pairing flow) and its Settings entry both exist and name the same signing key.
       this.syncEngine = new PeerStateSyncEngine({
         nodeId,
-        sharedSecret: Buffer.from(identity.rootKeyHex, "hex"),
         privateKeyPem: identity.ed25519PrivateKeyPem,
         publicKeyPem: identity.ed25519PublicKeyPem,
-        trustedPeers,
+        pairedPeerKeys: (peerId) => {
+          const listed = this.config.value.wave2.lanPeers.find((p) => p.id === peerId);
+          const keys = this.syncBridge?.pairedPeerKeys(peerId) ?? null;
+          if (!listed || !keys) return null;
+          return listed.publicKeyPem.trim() === keys.ed25519PublicKeyPem.trim() ? keys : null;
+        },
       });
       this.syncBridge = new MemorySyncBridge({
         dataDir: this.dataPath,
@@ -693,6 +703,15 @@ export class AstraDaemon {
     }
     return { engine: this.syncEngine, bridge: this.syncBridge };
   }
+  /** One-time-code device pairing for E2E sync (served on `POST /sync/pair` of the /sync listener). */
+  getSyncPairing(): SyncPairing {
+    this.syncPairing ??= new SyncPairing({
+      ensureSync: () => this.ensureSyncSubsystem(),
+      config: this.config,
+      listenerUrl: () => this.getListenersStatus().sync?.baseUrl ?? null,
+    });
+    return this.syncPairing;
+  }
   getSyncStatus(): {
     initialized: boolean;
     nodeId: string | null;
@@ -702,6 +721,7 @@ export class AstraDaemon {
     listenerRunning: boolean;
     listenerUrl: string | null;
     identity: ReturnType<MemorySyncBridge["getIdentity"]> | null;
+    recentRejections: ReturnType<MemorySyncBridge["recentRejections"]>;
   } {
     const ls = this.getListenersStatus().sync;
     return {
@@ -713,6 +733,7 @@ export class AstraDaemon {
       listenerRunning: ls?.running ?? false,
       listenerUrl: ls?.baseUrl ?? null,
       identity: this.syncBridge?.getIdentity() ?? null,
+      recentRejections: this.syncBridge?.recentRejections() ?? [],
     };
   }
   getTraceFile(): TraceFile {
@@ -1468,6 +1489,7 @@ export class AstraDaemon {
     syncedPeers: number;
     appliedFromPeers: number;
     errors: string[];
+    memory?: Awaited<ReturnType<MemorySyncBridge["applyRemoteChanges"]>>;
   }> {
     const peers = this.config.value.wave2.lanPeers;
     if (peers.length === 0) {
@@ -1479,14 +1501,16 @@ export class AstraDaemon {
     let appliedFromPeers = 0;
     const errors: string[] = [];
     for (const peer of peers) {
+      // Devices without a listener (no endpoint) sync by calling this one; nothing to dial.
+      if (!peer.endpoint.trim()) continue;
       try {
         const parsed = new URL(peer.endpoint);
         const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-        engine.trustPeer(peer.id, peer.publicKeyPem);
         const res = await syncWithLanPeer({
           engine,
           host: parsed.hostname,
           port,
+          peerNodeId: peer.id,
           timeoutMs: 4000,
         });
         if (res.ok) {
@@ -1499,8 +1523,8 @@ export class AstraDaemon {
         errors.push(`${peer.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    await bridge.applyRemoteChanges();
-    return { syncedPeers, appliedFromPeers, errors };
+    const memory = await bridge.applyRemoteChanges();
+    return { syncedPeers, appliedFromPeers, errors, memory };
   }
 
   private hasOffMachineFeaturesEnabled(): boolean {
@@ -3749,12 +3773,14 @@ export class AstraDaemon {
         const { bridge } = this.ensureSyncSubsystem();
         return bridge.applyRemoteChanges();
       },
-      "sync.exportEnvelope": async () => {
+      "sync.exportEnvelope": async (params) => {
         const { engine, bridge } = this.ensureSyncSubsystem();
+        const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
+        if (!peerId) throw new Error('sync.exportEnvelope requires the paired "peerId" it is for.');
         await bridge.pushLocalChanges();
         return {
           nodeId: engine.nodeId,
-          envelope: engine.exportEncryptedEnvelope(),
+          envelope: engine.exportEncryptedEnvelope(undefined, { recipientNodeId: peerId }),
         };
       },
       "sync.importEnvelope": async (params) => {
@@ -3764,16 +3790,29 @@ export class AstraDaemon {
         }
         const { engine, bridge } = this.ensureSyncSubsystem();
         const imported = engine.importEncryptedEnvelope(envelope as EncryptedSyncEnvelope);
-        const applied = imported.ok ? await bridge.applyRemoteChanges() : { applied: 0, rejected: 0 };
+        const applied = imported.ok
+          ? await bridge.applyRemoteChanges()
+          : { applied: 0, rejected: 0, rejections: [] };
         return {
           ok: imported.ok,
           reason: imported.reason,
           recordsImported: imported.applied,
+          recordsRefused: imported.rejectedRecords,
           applied: applied.applied,
           rejected: applied.rejected,
+          rejections: applied.rejections,
         };
       },
       "sync.syncPeers": async () => this.syncWithPairedPeers(),
+      "sync.pairBegin": async () => this.getSyncPairing().begin(),
+      "sync.pairJoin": async (params) => {
+        const endpoint = typeof params["endpoint"] === "string" ? params["endpoint"] : "";
+        const code = typeof params["code"] === "string" ? params["code"] : "";
+        if (!endpoint || !code) throw new Error('sync.pairJoin requires "endpoint" and "code".');
+        const label = typeof params["label"] === "string" ? params["label"] : undefined;
+        return this.getSyncPairing().join({ endpoint, code, ...(label ? { label } : {}) });
+      },
+      "sync.pairCancel": () => ({ cancelled: this.syncPairing?.cancel() ?? false }),
       "sync.exportRecoveryKey": (params) => {
         const { bridge } = this.ensureSyncSubsystem();
         const passphrase =
@@ -3788,7 +3827,10 @@ export class AstraDaemon {
       "sync.revokePeer": async (params) => {
         const peerId = typeof params["peerId"] === "string" ? params["peerId"].trim() : "";
         if (!peerId) throw new Error('sync.revokePeer requires "peerId".');
-        const revokedInEngine = this.syncEngine ? this.syncEngine.revokePeer(peerId) : false;
+        // Revokes in the engine and drops the pin sealed in sync-identity.enc.
+        const revokedInEngine = this.syncBridge
+          ? this.syncBridge.revokeDevice(peerId)
+          : (this.syncEngine?.revokePeer(peerId) ?? false);
         const remaining = this.config.value.wave2.lanPeers.filter((p) => p.id !== peerId);
         const removedFromConfig = remaining.length !== this.config.value.wave2.lanPeers.length;
         if (removedFromConfig) {
@@ -3870,6 +3912,7 @@ export class AstraDaemon {
     this.skillLoader = null;
     this.syncBridge = null;
     this.syncEngine = null;
+    this.syncPairing = null;
     this.vaultRagIndex = null;
     this.reminders?.stop();
     this.orders?.dispose();

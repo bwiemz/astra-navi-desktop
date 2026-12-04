@@ -329,7 +329,11 @@ interface ScreenTimelineModuleLike extends Record<string, unknown> {
 
 interface MemorySyncBridgeInstanceLike {
   pushLocalChanges(): Promise<{ exported: number; skipped: number }>;
-  applyRemoteChanges(): Promise<{ applied: number; rejected: number }>;
+  applyRemoteChanges(): Promise<{
+    applied: number;
+    rejected: number;
+    rejections: { key: string; originNodeId: string; reason: string }[];
+  }>;
 }
 
 interface MemorySyncBridgeModuleLike extends Record<string, unknown> {
@@ -1827,9 +1831,11 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
       const env = enginePeer.exportEncryptedEnvelope();
       expect(engineLocal.importEncryptedEnvelope(env).ok).toBe(true);
 
-      await expect(bridgeLocal.applyRemoteChanges()).rejects.toMatchObject({
-        code: "PROVENANCE_VIOLATION",
-      });
+      // The refused record is skipped and reported; it no longer halts the whole apply.
+      const applied = await bridgeLocal.applyRemoteChanges();
+      expect(applied.applied).toBe(0);
+      expect(applied.rejected).toBe(1);
+      expect(applied.rejections[0]?.reason).toMatch(/does not own|protected/i);
 
       const intact = memLocal.all().find((m) => m.id === ownerPref.memory.id);
       expect(intact).toBeDefined();
