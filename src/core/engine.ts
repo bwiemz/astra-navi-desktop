@@ -680,6 +680,8 @@ export class LocalEngine {
   private offlineCoordinator?: OfflineCoordinator;
   private activeTaskId: string;
   private activeTaskContext: TaskRoutingContext = {};
+  /** The context `setActiveTask` was given, before the session lock is added. */
+  private activeTaskBaseContext: TaskRoutingContext = {};
   /** The conversation so far, kept here while the model is not in memory. */
   private history: ChatHistoryItem[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
@@ -759,26 +761,31 @@ export class LocalEngine {
 
   markSessionLocalOnly(): void {
     this.sessionLocalOnly = true;
-    const existingKinds = this.activeTaskContext.dataKinds ?? [];
-    if (!existingKinds.includes("local-only")) {
-      this.activeTaskContext = {
-        ...this.activeTaskContext,
-        dataKinds: [...existingKinds, "local-only"],
-      };
-    }
+    this.refreshActiveTaskContext();
   }
 
   clearSessionLocalOnly(): void {
     this.sessionLocalOnly = false;
+    this.refreshActiveTaskContext();
+  }
+
+  /**
+   * The active task's routing context: what `setActiveTask` was given, plus the "local-only"
+   * kind while the session is locked. Recomputed when the lock changes, so a new
+   * conversation also takes the lock off the route reported before its first turn.
+   */
+  private refreshActiveTaskContext(): void {
+    const base = this.activeTaskBaseContext;
+    const kinds = this.sessionLocalOnly
+      ? [...new Set([...(base.dataKinds ?? []), "local-only"])]
+      : base.dataKinds;
+    this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
-    const mergedKinds = this.sessionLocalOnly
-      ? [...new Set([...(context.dataKinds ?? []), "local-only"])]
-      : context.dataKinds;
-    this.activeTaskContext =
-      mergedKinds !== undefined ? { ...context, dataKinds: mergedKinds } : context;
+    this.activeTaskBaseContext = context;
+    this.refreshActiveTaskContext();
     if (nextTask !== this.activeTaskId) {
       this.syncHistoryFromActiveSession();
       this.routedStale = true;
@@ -1555,6 +1562,7 @@ export class LocalEngine {
     const cleanNext = items.filter((item) => item.type !== "system");
     if (cleanNext.length === 0) {
       this.sessionLocalOnly = false;
+      this.refreshActiveTaskContext();
     }
     if (this.routedSession && !this.routedStale) {
       const system = this.routedSession.session

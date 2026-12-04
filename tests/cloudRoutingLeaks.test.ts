@@ -625,6 +625,18 @@ describe("cloud routing leaks: a session that read local-only data stays on this
 
     expect(bodiesContaining(cloud, "Plan the gym trip").length).toBeGreaterThan(0);
   });
+
+  it("reports the rebound cloud model as where turns go once a new conversation starts", async () => {
+    const { daemon, rpc } = await sessionThatRecalled();
+    await rpc("model.bindTask", { taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+    expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(false);
+
+    await rpc("chat.new");
+
+    // What the badge and the consent question go by: no longer the held-back local model.
+    expect(daemon.getEffectiveInferenceLocality("default").leavesMachine).toBe(true);
+    expect(daemon.getOffMachineConsentState("default").activeTarget.provider).toBe("openai");
+  });
 });
 
 describe("cloud routing leaks: consent covers the model it was given for, not an escalation", () => {
