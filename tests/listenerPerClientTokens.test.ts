@@ -1,14 +1,16 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { LISTENER_CLIENTS_FILE } from "../src/core/listenerClientTokens.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
-const API_TOKEN = "astra_tok_per_client_local_api_1234567";
-const MCP_TOKEN = "astra_tok_per_client_mcp_server_123456";
-const WYOMING_TOKEN = "astra_tok_per_client_wyoming_12345678";
+const API_TOKEN = generateListenerToken();
+const MCP_TOKEN = generateListenerToken();
+const WYOMING_TOKEN = generateListenerToken();
 
 interface Issued {
   client: { id: string; label: string };
@@ -118,6 +120,9 @@ describe("Per-client listener tokens: one busy client cannot use up another's bu
         if ((await get(`astra_tok_wrong_guess_${i}_padding_xx`)) === 429) guessesLimited += 1;
       }
       expect(guessesLimited).toBeGreaterThan(0);
+      // ...but the guessing cannot lock out a client that holds a token on that address.
+      expect(await get(`astra_tok_wrong_guess_after_padding_xx`)).toBe(429);
+      expect(await get(editor.token)).toBe(200);
 
       // MCP: the main token's client floods; the issued client still gets in.
       const mcpUrl = daemon.getListenersStatus().mcpServer.baseUrl;
@@ -137,6 +142,15 @@ describe("Per-client listener tokens: one busy client cannot use up another's bu
       }
       expect(mcpLimited).toBeGreaterThan(0);
       expect(await mcpList(mcpClient.token, 1000)).toBe(200);
+      // Guessing on MCP runs out the per-address budget, and the client still gets in.
+      let mcpGuessesLimited = 0;
+      for (let i = 0; i < 260; i += 1) {
+        if ((await mcpList(`astra_tok_mcp_wrong_guess_${i}_padding`, 2000 + i)) === 429) {
+          mcpGuessesLimited += 1;
+        }
+      }
+      expect(mcpGuessesLimited).toBeGreaterThan(0);
+      expect(await mcpList(mcpClient.token, 3000)).toBe(200);
 
       // Wyoming accepts its satellite's own token.
       const wyAddr = daemon.getEcosystemHandle()?.wyomingBridge?.address();
@@ -158,7 +172,7 @@ describe("Per-client listener tokens: one busy client cannot use up another's bu
           listener: "mcpServer",
           id: mcpClient.client.id,
         }),
-      ).toEqual({ revoked: true });
+      ).toEqual({ revoked: true, listenerError: null });
       const mcpUrlAfter = daemon.getListenersStatus().mcpServer.baseUrl;
       if (!mcpUrlAfter) throw new Error("MCP server did not restart");
       const revokedRes = await fetch(mcpUrlAfter, {
@@ -172,6 +186,46 @@ describe("Per-client listener tokens: one busy client cannot use up another's bu
       expect(revokedRes.status).toBe(401);
     } finally {
       await daemon.stop();
+    }
+  }, 60_000);
+
+  it("says why with the issued token when the listener cannot come back up", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-per-client-restart-"));
+    dirs.push(dir);
+    // Something else already holds the port the Local API is set to.
+    const squatter = createServer();
+    await new Promise<void>((resolve) => squatter.listen(0, "127.0.0.1", resolve));
+    const port = (squatter.address() as AddressInfo).port;
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      const cfg = daemon.getConfigStore();
+      await cfg.update({
+        listeners: {
+          ...cfg.value.listeners,
+          localApi: {
+            ...cfg.value.listeners.localApi,
+            enabled: true,
+            port,
+            bearerToken: API_TOKEN,
+          },
+        },
+      });
+      await daemon.syncListenersFromConfig().catch(() => undefined);
+      const issued = (await rpc(
+        daemon,
+        "ecosystem.listeners.clients.issue",
+      )({ listener: "localApi", label: "Editor" })) as Issued & { listenerError: string | null };
+      expect(issued.token).toMatch(/^astra_tok_/);
+      expect(issued.listenerError).toMatch(/EADDRINUSE|in use/i);
+      expect(daemon.getListenersStatus().localApi.running).toBe(false);
+    } finally {
+      await daemon.stop();
+      await new Promise<void>((resolve) => squatter.close(() => resolve()));
     }
   }, 60_000);
 });

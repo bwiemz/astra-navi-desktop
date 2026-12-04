@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ConfigStore } from "../src/core/config.ts";
+import { ConfigStore, SECRET_CHANGE_WHILE_VAULT_UNREADABLE } from "../src/core/config.ts";
 import type { ConfigSecretVault } from "../src/core/configSecrets.ts";
 
 const TOKEN = "astra_tok_vault_unit_local_api_123456";
@@ -58,15 +58,31 @@ describe("ConfigStore secret vault never loses a sealed token", () => {
     expect(vault.values["listeners.wyoming.authToken"]).toBe("astra_tok_sealed_elsewhere_1");
     // Not sealed, so not blanked: the token an earlier version wrote is not lost.
     expect(await readFile(file, "utf8")).toContain(TOKEN);
-    // A new token is never written in plain text while the vault is unreadable.
+    // A new token can be kept nowhere while the vault is unreadable (never in plain
+    // text, never over the vault), so the change is refused with a reason Settings shows,
+    // rather than accepted and lost at the next start.
     const cur = store.value.listeners;
-    await store.update({
-      listeners: {
-        ...cur,
-        mcpServer: { ...cur.mcpServer, bearerToken: "astra_tok_new_while_locked_1" },
-      },
-    });
+    const before = store.value;
+    await expect(
+      store.update({
+        listeners: {
+          ...cur,
+          mcpServer: { ...cur.mcpServer, bearerToken: "astra_tok_new_while_locked_1" },
+        },
+      }),
+    ).rejects.toThrow(SECRET_CHANGE_WHILE_VAULT_UNREADABLE);
+    expect(store.value).toBe(before);
+    expect(store.value.listeners.mcpServer.bearerToken).not.toBe("astra_tok_new_while_locked_1");
     expect(await readFile(file, "utf8")).not.toContain("astra_tok_new_while_locked_1");
+    expect(vault.writes).toBe(0);
+    // Clearing the plain-text token is a change too: refused, and it stays.
+    await expect(
+      store.update({ listeners: { ...cur, localApi: { ...cur.localApi, bearerToken: "" } } }),
+    ).rejects.toThrow(/could not be read/);
+    expect(store.value.listeners.localApi.bearerToken).toBe(TOKEN);
+    // Settings that are not tokens still save.
+    await store.update({ handsOff: false });
+    expect(store.value.handsOff).toBe(false);
   });
 
   it("keeps sealed tokens when config.json is missing or invalid", async () => {

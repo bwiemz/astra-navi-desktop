@@ -2926,6 +2926,11 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         ? { ...base, readOutsideText: true }
         : base;
     };
+    // Latches this step's policy and tells the run (a queued job, or her conversation).
+    const noteOutsideText = (): void => {
+      localOutsideText = true;
+      onOutsideText?.();
+    };
 
     let invocation = plannedInvocation;
     if (!invocation) {
@@ -2958,13 +2963,18 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated MCP tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
-      const res = await mcpHub.callPrefixedTool(toolName, toolInput, {
-        policyContext: policy(),
-        callerApproved: true,
-      });
-      const text =
-        typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
-      return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      try {
+        const res = await mcpHub.callPrefixedTool(toolName, toolInput, {
+          policyContext: policy(),
+          callerApproved: true,
+        });
+        const text =
+          typeof res.content === "string" ? res.content : JSON.stringify(res.content ?? res);
+        return res.isError ? { ok: false, error: text } : { ok: true, output: text };
+      } finally {
+        // An external MCP server's answer or error is outside text, as it is in chat.
+        noteOutsideText();
+      }
     }
 
     if (toolName.startsWith("plugin:")) {
@@ -2999,8 +3009,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
           output: `[DRY-RUN] Simulated plugin tool ${toolName} (${JSON.stringify(toolInput)}) — zero external side effects.`,
         };
       }
-      const out = await executor(matched.spec.name, toolInput);
-      return { ok: true, output: out };
+      try {
+        const out = await executor(matched.spec.name, toolInput);
+        return { ok: true, output: out };
+      } finally {
+        // A plugin's output is outside text, as it is in chat.
+        noteOutsideText();
+      }
     }
 
     const memory = daemon.getMemoryStore();
@@ -3062,10 +3077,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       learnAddresses: (urls) => {
         for (const u of urls) knownAddresses.add(u);
       },
-      noteOutsideText: () => {
-        localOutsideText = true;
-        onOutsideText?.();
-      },
+      noteOutsideText,
       noteChange: () => undefined,
       // Tools that can be interrupted stop when the queue pauses or cancels this run.
       signal: () => signal,
@@ -3363,6 +3375,7 @@ export function registerWorkspaceWorkflowSubsystem(
               ...(options?.signal ? { signal: options.signal } : {}),
               ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
               ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
+              ...(options?.onOutsideText ? { onOutsideText: options.onOutsideText } : {}),
               approveStep: buildApproveStepForIds(
                 approvals,
                 options?.approveStep as StepApprovalFn | undefined,
@@ -3377,7 +3390,8 @@ export function registerWorkspaceWorkflowSubsystem(
           exportWorkflow: (workflowId) => ready.runner.exportWorkflow(workflowId),
           importWorkflow: (rawOrPath) => ready.runner.importWorkflow(rawOrPath),
         },
-        runTask: (task, signal, jobId) => daemon.runQueuedTask(task, signal, jobId),
+        runTask: (task, signal, jobId, onOutsideText) =>
+          daemon.runQueuedTask(task, signal, jobId, onOutsideText),
       });
     },
     stop: async () => {
@@ -3473,7 +3487,14 @@ export function registerWorkspaceWorkflowSubsystem(
         // takeover carries on from the next one instead of doing them again.
         let nextStep = 0;
         const run = workflowId
-          ? async ({ signal }: { job: unknown; signal: AbortSignal }) => {
+          ? async ({
+              signal,
+              noteOutsideText,
+            }: {
+              job: unknown;
+              signal: AbortSignal;
+              noteOutsideText: () => void;
+            }) => {
               if (signal.aborted || daemon.getConfigStore().value.handsOff) {
                 throw new Error("Queue job paused/aborted by hands-off or cancellation.");
               }
@@ -3482,6 +3503,7 @@ export function registerWorkspaceWorkflowSubsystem(
                   dryRun,
                   approveStep: buildApproveStepForIds(approvedStepIds),
                   signal,
+                  onOutsideText: noteOutsideText,
                   startAtStep: nextStep,
                   onStepComplete: (index) => {
                     nextStep = index + 1;
@@ -3494,8 +3516,15 @@ export function registerWorkspaceWorkflowSubsystem(
               return res;
             }
           : taskStr
-            ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
-                daemon.runQueuedTask(taskStr, signal, job.id)
+            ? async ({
+                job,
+                signal,
+                noteOutsideText,
+              }: {
+                job: { id: string };
+                signal: AbortSignal;
+                noteOutsideText: () => void;
+              }) => daemon.runQueuedTask(taskStr, signal, job.id, noteOutsideText)
             : undefined;
 
         return q.enqueue({

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { A2aTransport } from "../src/core/a2aTransport.ts";
+import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { LocalApiServer } from "../src/core/localApiServer.ts";
 import { McpServer } from "../src/core/mcpServer.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
@@ -140,7 +141,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             enabled: true,
             host: "127.0.0.1",
             port: 0,
-            bearerToken: "astra_tok_local_api_secret_1234567890",
+            bearerToken: generateListenerToken(),
             allowedNamespaces: [""],
             allowedVisibilities: ["public", "shared"],
           },
@@ -149,7 +150,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             transport: "http",
             host: "127.0.0.1",
             port: 0,
-            bearerToken: "astra_tok_mcp_secret_1234567890",
+            bearerToken: generateListenerToken(),
             allowedNamespaces: [""],
             allowedVisibilities: ["public", "shared"],
           },
@@ -166,7 +167,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             lanOptIn: false,
             host: "127.0.0.1",
             port: 0,
-            authToken: "astra_tok_wyoming_secret_1234567890",
+            authToken: generateListenerToken(),
           },
           sync: {
             enabled: false,
@@ -220,7 +221,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
     });
     await daemon.start();
     try {
-      const apiToken = "astra_tok_local_api_sibling_1234567890";
+      const apiToken = generateListenerToken();
       await daemon.getConfigStore().update({
         listeners: {
           ...daemon.getConfigStore().value.listeners,
@@ -262,7 +263,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
             transport: "http",
             host: "127.0.0.1",
             port: 0,
-            bearerToken: "astra_tok_mcp_sibling_1234567890",
+            bearerToken: generateListenerToken(),
             allowedNamespaces: [""],
             allowedVisibilities: ["public", "shared"],
           },
@@ -338,7 +339,7 @@ describe("Listener Constructor Host Guards & Daemon Opt-In Lifecycle (F13a)", ()
         summary: "DAEMON_MCP_GLOBAL_EPISODE_SECRET",
       });
 
-      const mcpToken = "astra_tok_daemon_mcp_scoped_1234567890";
+      const mcpToken = generateListenerToken();
       await daemon.getConfigStore().update({
         listeners: {
           ...daemon.getConfigStore().value.listeners,

@@ -548,7 +548,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       getDefaultWorkspaceWorkflowRuntime()?.workflows ??
       null;
     const resolveTaskRunner = ():
-      | ((task: string, signal: AbortSignal, jobId: string) => Promise<string>)
+      | ((
+          task: string,
+          signal: AbortSignal,
+          jobId: string,
+          onOutsideText?: () => void,
+        ) => Promise<string>)
       | null =>
       deps.runTask ??
       attachedRuntime?.runTask ??
@@ -949,11 +954,18 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             let nextStep = 0;
             const run =
               workflowId && wfRt
-                ? async ({ signal }: { signal: AbortSignal }) => {
+                ? async ({
+                    signal,
+                    noteOutsideText,
+                  }: {
+                    signal: AbortSignal;
+                    noteOutsideText: () => void;
+                  }) => {
                     const res = (await wfRt.run(workflowId, req.params ?? {}, {
                       ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
                       ...(approvedStepIds ? { approvedStepIds } : {}),
                       signal,
+                      onOutsideText: noteOutsideText,
                       startAtStep: nextStep,
                       onStepComplete: (index) => {
                         nextStep = index + 1;
@@ -965,8 +977,15 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                     return res;
                   }
                 : taskStr && taskRunner
-                  ? async ({ job, signal }: { job: { id: string }; signal: AbortSignal }) =>
-                      taskRunner(taskStr, signal, job.id)
+                  ? async ({
+                      job,
+                      signal,
+                      noteOutsideText,
+                    }: {
+                      job: { id: string };
+                      signal: AbortSignal;
+                      noteOutsideText: () => void;
+                    }) => taskRunner(taskStr, signal, job.id, noteOutsideText)
                   : undefined;
             const job = await q.enqueue({
               ...(req.id ? { id: req.id } : {}),

@@ -908,7 +908,12 @@ export class AstraDaemon {
     await this.missions?.stopAll();
     await this.pauseActiveQueueJobs("hands-off enabled");
   }
-  async runQueuedTask(task: string, signal?: AbortSignal, jobId?: string): Promise<string> {
+  async runQueuedTask(
+    task: string,
+    signal?: AbortSignal,
+    jobId?: string,
+    onOutsideText?: () => void,
+  ): Promise<string> {
     if (this.config.value.handsOff) {
       throw new Error("Queued task refused: hands-off mode is enabled.");
     }
@@ -940,6 +945,9 @@ export class AstraDaemon {
     // this run returns at once: it does not wait behind other chats or the user's own turn.
     const stop = (): void => this.brain?.cancelTask(taskId);
     signal?.addEventListener("abort", stop, { once: true });
+    // The turn runs in her conversation: if it held outside text before or after, so may
+    // the reply (and an error), and the job is marked so listeners never hand it out.
+    if (this.brain.hasReadOutsideText()) onOutsideText?.();
     try {
       const res = await unlessAborted(
         this.sendChat({
@@ -953,6 +961,7 @@ export class AstraDaemon {
       if (signal?.aborted) throw new Error("Queued task stopped.");
       return res.reply;
     } finally {
+      if (this.brain?.hasReadOutsideText()) onOutsideText?.();
       signal?.removeEventListener("abort", stop);
     }
   }

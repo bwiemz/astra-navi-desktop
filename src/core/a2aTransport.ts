@@ -108,6 +108,11 @@ export interface A2aTransportOptions {
    */
   pinnedPeersOnly?: boolean;
   /**
+   * Accept only the inbound tokens in `peerInboundTokens` (with no peer enrolled yet the
+   * listener runs and refuses every client). `bearerToken` and `tokens` are ignored.
+   */
+  peerTokensOnly?: boolean;
+  /**
    * Run every reply through `policyEngine` as an outbound disclosure to the sender, so the
    * peer's disclosure rules (for example `free_busy_only`) decide what leaves this node.
    */
@@ -405,6 +410,7 @@ export class A2aTransport {
   private readonly peerInboundTokens = new Map<string, string>();
   private readonly baseTokenEntries: readonly ListenerTokenInput[];
   private readonly pinnedPeersOnly: boolean;
+  private readonly peerTokensOnly: boolean;
   private readonly filterResponsesWithPolicy: boolean;
   private tokenRegistry: ListenerTokenRegistry;
   private readonly preAuthLimiter: PerClientRateLimiter;
@@ -472,6 +478,7 @@ export class A2aTransport {
       }
     }
     this.pinnedPeersOnly = options.pinnedPeersOnly === true;
+    this.peerTokensOnly = options.peerTokensOnly === true;
     this.filterResponsesWithPolicy = options.filterResponsesWithPolicy === true;
     this.tls = options.tls;
     this.relayUrl = options.relayUrl;
@@ -480,8 +487,10 @@ export class A2aTransport {
     this.trustedRelays = options.trustedRelays;
     this.mode = options.mode ?? "https";
 
-    const tokenEntries: ListenerTokenInput[] = [...(options.tokens ?? [])];
-    if (options.bearerToken && options.bearerToken.trim()) {
+    const tokenEntries: ListenerTokenInput[] = this.peerTokensOnly
+      ? []
+      : [...(options.tokens ?? [])];
+    if (!this.peerTokensOnly && options.bearerToken && options.bearerToken.trim()) {
       tokenEntries.push({
         id: "a2a_primary",
         label: "Primary A2A Token",
@@ -565,7 +574,7 @@ export class A2aTransport {
         "A2aTransport mTLS requires tls.caPem or at least one pinned peer/client certificate.",
       );
     }
-    if (this.tokenRegistry.size === 0 && !this.pinnedPeersOnly) {
+    if (this.tokenRegistry.size === 0 && !this.pinnedPeersOnly && !this.peerTokensOnly) {
       throw new Error("A2aTransport requires a non-empty bearerToken or tokens list.");
     }
   }
@@ -1068,29 +1077,35 @@ export class A2aTransport {
       }
 
       // Only failed sign-ins (bad or missing certificate or token) spend this per-address
-      // budget, so one busy enrolled peer cannot lock out others behind the same address.
+      // budget. Once it is used up, only a peer with a strong token gets in: one busy
+      // enrolled peer, or someone guessing behind the same address, can neither lock out a
+      // peer that signs in nor go on guessing a weak token.
       const preAuthKey = `ip:${clientIp}`;
-      const preAuthRate = this.preAuthLimiter.check(preAuthKey);
-      if (!preAuthRate.allowed) {
-        sendJson(
-          res,
-          429,
-          { ok: false, error: "A2A rate limit exceeded." },
-          { "Retry-After": String(preAuthRate.retryAfterSeconds) },
-        );
-        return;
-      }
+      const overBudget = this.preAuthLimiter.check(preAuthKey);
+      const refuse = (status: number, error: string): void => {
+        const preAuthRate = overBudget.allowed
+          ? this.preAuthLimiter.consume(preAuthKey)
+          : overBudget;
+        if (!preAuthRate.allowed) {
+          sendJson(
+            res,
+            429,
+            { ok: false, error: "A2A rate limit exceeded." },
+            { "Retry-After": String(preAuthRate.retryAfterSeconds) },
+          );
+          return;
+        }
+        sendJson(res, status, { ok: false, error });
+      };
 
       const tlsSocket = req.socket as TLSSocket;
       if (tlsCfg.caPem && !tlsSocket.authorized) {
-        this.preAuthLimiter.consume(preAuthKey);
-        sendJson(res, 401, { ok: false, error: "Client mTLS certificate required or untrusted." });
+        refuse(401, "Client mTLS certificate required or untrusted.");
         return;
       }
       const peerCert = tlsSocket.getPeerCertificate?.(true);
       if (!peerCert || !Buffer.isBuffer(peerCert.raw) || peerCert.raw.length === 0) {
-        this.preAuthLimiter.consume(preAuthKey);
-        sendJson(res, 401, { ok: false, error: "Client mTLS certificate required." });
+        refuse(401, "Client mTLS certificate required.");
         return;
       }
       const clientCertSha = certDerSha256(peerCert.raw);
@@ -1099,15 +1114,16 @@ export class A2aTransport {
         this.allowedClientCertSha256.size > 0 ||
         this.trustedPeerCerts.size > 0;
       if (mustVerifyPins && !this.isPinnedClientCertAllowed(clientCertSha)) {
-        this.preAuthLimiter.consume(preAuthKey);
-        sendJson(res, 403, { ok: false, error: "Client mTLS certificate is not authorized." });
+        refuse(403, "Client mTLS certificate is not authorized.");
         return;
       }
 
-      const authIdentity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
+      const authIdentity = this.tokenRegistry.verify(
+        extractBearerToken(req.headers.authorization),
+        { strongOnly: !overBudget.allowed },
+      );
       if (!authIdentity) {
-        this.preAuthLimiter.consume(preAuthKey);
-        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        refuse(401, "Unauthorized");
         return;
       }
 
