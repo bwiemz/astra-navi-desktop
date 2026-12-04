@@ -7,6 +7,7 @@ import type {
 } from "./attention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { playTime } from "./gameWatch.ts";
+import type { VisualCaptureTarget } from "./riskRules.ts";
 
 /**
  * Lets the assistant speak first, and keeps her from doing it too much.
@@ -30,6 +31,11 @@ export interface ShipEvent {
   requested: boolean;
   /** The text includes something written by a program or a web page, not by the user or this app. */
   outsideText?: boolean;
+  /**
+   * The text includes something read off a picture of this window, which may carry
+   * instructions: telling it latches her visual taint, as looking at the screen does.
+   */
+  seenOnScreen?: VisualCaptureTarget;
   /** Events with the same key are told once per quiet period, not every time they are noticed. */
   key?: string;
   /**
@@ -51,7 +57,10 @@ export interface InitiativeDeps {
    * `plain` is the same in words meant for the user's own eyes, for when there is no
    * model to retell it: `text` is written to her and reads as orders if shown as it is.
    */
-  deliver(text: string, options: { outsideText: boolean; plain: string }): void;
+  deliver(
+    text: string,
+    options: { outsideText: boolean; plain: string; seenOnScreen?: VisualCaptureTarget },
+  ): void;
   /** Resolves when no reply is being written. */
   whenFree(): Promise<void>;
   doNotDisturb(): boolean;
@@ -107,6 +116,12 @@ function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   );
 }
 
+/** The window read off the screen by the first of these events that has one, to tell with them. */
+function seenOnScreenOf(events: readonly ShipEvent[]): { seenOnScreen?: VisualCaptureTarget } {
+  const seen = events.find((event) => event.seenOnScreen)?.seenOnScreen;
+  return seen ? { seenOnScreen: seen } : {};
+}
+
 function defaultUrgencyForEvent(event: ShipEvent): UrgencyTier {
   if (event.urgency) return event.urgency;
   switch (event.kind) {
@@ -134,6 +149,14 @@ export class Initiative {
   private onRouteMobile?: (item: AttentionItem) => void;
   private onOverlayNotice?: (item: AttentionItem) => void;
   private attentionSeq = 0;
+  /**
+   * What the events put in the attention digest carried, so the digest is told with the same
+   * marks. Kept here and not in the digest items, which are also handed out over RPC.
+   */
+  private digestCarries: { outsideText: boolean; seenOnScreen: VisualCaptureTarget | null } = {
+    outsideText: false,
+    seenOnScreen: null,
+  };
 
   constructor(deps: InitiativeDeps) {
     this.deps = deps;
@@ -157,6 +180,8 @@ export class Initiative {
       onOverlayNotice?: (item: AttentionItem) => void;
     },
   ): void {
+    // Another arbiter's digest is not this one's: what the old one held is never told.
+    if (arbiter !== this.arbiter) this.digestCarries = { outsideText: false, seenOnScreen: null };
     this.arbiter = arbiter;
     if (getSignals) this.getSignals = getSignals;
     if (callbacks?.onRouteMobile) this.onRouteMobile = callbacks.onRouteMobile;
@@ -171,6 +196,8 @@ export class Initiative {
   flushAttentionDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     if (!this.arbiter) return { count: 0, summary: "", items: [] };
     const flushed = this.arbiter.flushDigest(lead);
+    const carries = this.digestCarries;
+    this.digestCarries = { outsideText: false, seenOnScreen: null };
     if (flushed.count > 0) {
       this.waiting.push({
         kind: "briefing",
@@ -178,10 +205,18 @@ export class Initiative {
         text: flushed.summary,
         plain: flushed.summary,
         digestSummary: true,
+        ...(carries.outsideText ? { outsideText: true } : {}),
+        ...(carries.seenOnScreen ? { seenOnScreen: carries.seenOnScreen } : {}),
       });
       void this.drain();
     }
     return flushed;
+  }
+
+  /** Remembers what an event put in the attention digest carries, for when it is told. */
+  private digested(event: ShipEvent): void {
+    if (event.outsideText) this.digestCarries.outsideText = true;
+    this.digestCarries.seenOnScreen ??= event.seenOnScreen ?? null;
   }
 
   private defaultSignals(): AttentionSignals {
@@ -254,6 +289,7 @@ export class Initiative {
           const item = this.toAttentionItem(event);
           const decision = this.arbiter.route(item, probeResult);
           if (decision.action === "queue_digest") {
+            this.digested(event);
             return true;
           }
           if (decision.action === "route_mobile") {
@@ -324,6 +360,7 @@ export class Initiative {
       keys: held.flatMap((event) => event.keys ?? (event.key ? [event.key] : [])),
       // A lead names a game, and a game's name comes from a running program.
       outsideText: lead !== null || held.some((event) => event.outsideText),
+      ...seenOnScreenOf(held),
       text:
         lead !== null
           ? `${lead}, ${held.length === 1 ? "one thing" : `${held.length} things`} came up:\n${list}`
@@ -419,6 +456,7 @@ export class Initiative {
               const item = this.toAttentionItem(event);
               const decision = this.arbiter.route(item, signals);
               if (decision.action === "queue_digest") {
+                this.digested(event);
                 continue;
               }
               if (decision.action === "route_mobile") {
@@ -474,6 +512,7 @@ export class Initiative {
           this.deps.deliver(text, {
             outsideText: batch.some((event) => event.outsideText),
             plain: batch.map((event) => event.plain ?? event.text).join("\n"),
+            ...seenOnScreenOf(batch),
           });
           this.told(batch);
         } catch (error) {

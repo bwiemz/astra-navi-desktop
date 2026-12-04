@@ -490,6 +490,8 @@ describe("keeping watch on the screen", () => {
         app: "org.kde.kdenlive",
         title: "Render",
         line: "Error: the render failed because the disk is full.",
+        // Read off the picture of the window: whatever the window showed.
+        readOffScreen: true,
       },
     ]);
     await pass(EVERY * 4);
@@ -524,7 +526,13 @@ describe("keeping watch on the screen", () => {
     const { tell, notices, read } = await rig();
     tell(seenWindow({ id: "{crash}", app: "org.kde.drkonqi", title: "Crash Handler" }));
     expect(notices).toEqual([
-      { app: "org.kde.drkonqi", title: "Crash Handler", line: "A crash reporter has opened." },
+      // Her own words about a window the window manager reported: nothing was read off it.
+      {
+        app: "org.kde.drkonqi",
+        title: "Crash Handler",
+        line: "A crash reporter has opened.",
+        readOffScreen: false,
+      },
     ]);
     expect(read).not.toHaveBeenCalled();
     tell(kate);

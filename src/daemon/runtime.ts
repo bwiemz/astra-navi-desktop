@@ -2518,8 +2518,14 @@ export class AstraDaemon {
       stationDir: stationDir(this.dataPath),
       phoneAppFile: join(this.bundledRoot, "phone-app", "build", "astra-navi.apk"),
       semanticResolver: this.semanticResolver,
-      onNotice: (text) =>
-        this.initiative?.raise({ kind: "alert", requested: false, outsideText: true, text }),
+      onNotice: (text, seen) =>
+        this.initiative?.raise({
+          kind: "alert",
+          requested: false,
+          outsideText: true,
+          ...(seen ? { seenOnScreen: seen } : {}),
+          text,
+        }),
       onAwayMessage: (text, device) =>
         takeAwayMessage(this.brain, text, () =>
           this.uiBridge.onVoiceSpeak?.(text, device.name),
@@ -2993,7 +2999,10 @@ export class AstraDaemon {
       deliver: (text, options) => {
         void (async () => {
           if (this.engine && (await this.engine.isDownloaded())) {
-            this.brain?.announce(text, { outsideText: options.outsideText });
+            this.brain?.announce(text, {
+              outsideText: options.outsideText,
+              ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+            });
           } else if (this.uiBridge.onDeliverAlertFallback) {
             this.uiBridge.onDeliverAlertFallback(options);
           } else {
