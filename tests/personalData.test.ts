@@ -28,6 +28,24 @@ describe("personal data scrubbed before the cloud", () => {
     ],
     ["PIN", "my bank PIN is 9921", "my bank PIN is [hidden]"],
     ["PIN without a verb", "card PIN 4821 please", "card PIN [hidden] please"],
+    // A short word or number written right after one must not hide it from the check.
+    [
+      "IBAN followed by a short word",
+      "send it to BE68 5390 0754 7034 for the rent",
+      "send it to [iban] for the rent",
+    ],
+    ["IBAN followed by a four-letter word", "BE68 5390 0754 7034 rent", "[iban] rent"],
+    ["IBAN followed by a year", "NL91 ABNA 0417 1643 00 2024", "[iban] 2024"],
+    ["card followed by its CVV", "card 4111 1111 1111 1111 123", "card [card-number] 123"],
+    ["card after another number", "ref 12 4111 1111 1111 1111", "ref 12 [card-number]"],
+    ["card followed by its expiry", "4111111111111111 1226", "[card-number] 1226"],
+    ["password after 'is:'", "my password is: hunter2", "my password is: [hidden]"],
+    ["PIN after 'is:'", "my PIN is: 4821", "my PIN is: [hidden]"],
+    [
+      "passphrase after 'is:'",
+      "the passphrase is: correct horse battery. ok",
+      "the passphrase is: [hidden]. ok",
+    ],
   ])("takes out a %s", (_what, input, expected) => {
     expect(scrubPersonalDataForCloud(input)).toBe(expected);
   });
@@ -42,6 +60,15 @@ describe("personal data scrubbed before the cloud", () => {
     ["a version number", "node 24.11.1 and build 20261204"],
   ])("leaves %s alone", (_what, input) => {
     expect(scrubPersonalDataForCloud(input)).toBe(input);
+  });
+
+  it("stays quick over long runs of spaces and digit groups", () => {
+    const started = performance.now();
+    scrubPersonalDataForCloud(`pin${" ".repeat(50_000)}x`);
+    scrubPersonalDataForCloud(`my password is${" ".repeat(50_000)}`);
+    scrubPersonalDataForCloud("1 ".repeat(20_000));
+    scrubPersonalDataForCloud("GB82 ".repeat(20_000));
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("checks card numbers with Luhn and IBANs with mod 97", () => {
