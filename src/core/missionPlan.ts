@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { describeCron, nextCronTime, parseCron } from "./cron.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { shown } from "./fleetRules.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 
@@ -406,6 +408,11 @@ export interface MissionDeps {
   file: string;
   /** Directory where step artifacts are kept. Defaults to sibling `mission-artifacts`. */
   artifactsDir?: string;
+  /**
+   * With a store the missions are kept sealed (`missions.enc`), and so is each step's
+   * output, as a file of the store's own (`sealedArtifactName`) instead of in `artifactsDir`.
+   */
+  encryptedStore?: EncryptedStore;
   now?(): Date;
   /** What the rules say about this step right now. Must not run anything. */
   judge(step: MissionStep): Promise<StepVerdict>;
@@ -665,6 +672,16 @@ export function pinnedMissionView(mission: DurableMission): PinnedMissionView {
  * Keeps the missions and carries them out, one step of one mission at a time per
  * mission, each mission by itself.
  */
+const SEALED_ARTIFACT_PREFIX = "mission-artifact.";
+
+/**
+ * A step artifact's name among the store's files, which are kept in one folder so that a
+ * key rotation re-seals them with the rest: `mission-artifact.<mission>.<file>.enc`.
+ */
+function sealedArtifactName(missionId: string, file: string): string {
+  return `${SEALED_ARTIFACT_PREFIX}${missionId}.${file}`.replace(/\.{2,}/g, ".") + ".enc";
+}
+
 export class MissionBoard {
   private readonly deps: MissionDeps;
   private missions: DurableMission[] = [];
@@ -679,8 +696,11 @@ export class MissionBoard {
   private saveChain: Promise<void> = Promise.resolve();
   private disposed = false;
 
+  private readonly sealed: SealedDocument | null;
+
   constructor(deps: MissionDeps) {
     this.deps = deps;
+    this.sealed = deps.encryptedStore ? new SealedDocument(deps.file, deps.encryptedStore) : null;
   }
 
   private now(): Date {
@@ -755,13 +775,16 @@ export class MissionBoard {
     }
     if (items.length === 0 || this.disposed) return;
 
+    const enc = this.deps.encryptedStore ?? null;
     const dir = join(this.artifactsDir(), mission.id);
-    try {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await chmod(dir, 0o700);
-    } catch (error) {
-      console.warn("[missions] step artifact directory could not be prepared:", error);
-      return;
+    if (!enc) {
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await chmod(dir, 0o700);
+      } catch (error) {
+        console.warn("[missions] step artifact directory could not be prepared:", error);
+        return;
+      }
     }
 
     const baseDir = resolve(dir);
@@ -780,11 +803,15 @@ export class MissionBoard {
         item.kind === "output"
           ? `step-${stepIndex + 1}-try-${step.tried}.txt`
           : `step-${stepIndex + 1}-try-${step.tried}-${itemIndex}-${safeTail}`;
-      const target = resolve(baseDir, file);
-      if (!target.startsWith(`${baseDir}${sep}`)) continue;
       try {
-        await writeFile(target, bounded, { encoding: "utf8", mode: 0o600 });
-        await chmod(target, 0o600);
+        if (enc) {
+          await enc.writeEncrypted(sealedArtifactName(mission.id, file), bounded);
+        } else {
+          const target = resolve(baseDir, file);
+          if (!target.startsWith(`${baseDir}${sep}`)) continue;
+          await writeFile(target, bounded, { encoding: "utf8", mode: 0o600 });
+          await chmod(target, 0o600);
+        }
         list.push({
           id: `a-${randomBytes(3).toString("hex")}`,
           name: item.name,
@@ -811,6 +838,16 @@ export class MissionBoard {
       if (artifact) break;
     }
     if (!artifact) return null;
+    const enc = this.deps.encryptedStore;
+    if (enc) {
+      try {
+        return (await enc.readEncrypted(sealedArtifactName(mission.id, artifact.file))).toString(
+          "utf8",
+        );
+      } catch {
+        return null;
+      }
+    }
     const baseDir = resolve(this.artifactsDir(), mission.id);
     const target = resolve(baseDir, artifact.file);
     if (!target.startsWith(`${baseDir}${sep}`)) return null;
@@ -818,6 +855,46 @@ export class MissionBoard {
       return await readFile(target, "utf8");
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Step outputs an older version kept in plain files under `artifactsDir`: each one a
+   * mission still names is sealed, checked and deleted, and then the folder goes.
+   */
+  private async sealPlainArtifacts(enc: EncryptedStore): Promise<void> {
+    const root = resolve(this.artifactsDir());
+    for (const mission of this.missions) {
+      const baseDir = resolve(root, mission.id);
+      if (!baseDir.startsWith(`${root}${sep}`)) continue;
+      for (const step of mission.steps) {
+        for (const artifact of step.artifacts ?? []) {
+          const target = resolve(baseDir, artifact.file);
+          if (!target.startsWith(`${baseDir}${sep}`)) continue;
+          let text: string;
+          try {
+            text = await readFile(target, "utf8");
+          } catch {
+            continue;
+          }
+          const name = sealedArtifactName(mission.id, artifact.file);
+          await enc.writeEncrypted(name, text);
+          if ((await enc.readEncrypted(name)).toString("utf8") !== text) {
+            throw new Error(`Could not verify the sealed copy "${name}".`);
+          }
+        }
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+
+  /** Deletes the sealed step outputs of a mission that is let go. */
+  private async dropSealedArtifacts(enc: EncryptedStore, missionId: string): Promise<void> {
+    const prefix = `${SEALED_ARTIFACT_PREFIX}${missionId}.`;
+    for (const name of await readdir(enc.dataDir)) {
+      if (name.startsWith(prefix) && name.endsWith(".enc")) {
+        await rm(join(enc.dataDir, name), { force: true });
+      }
     }
   }
 
@@ -833,9 +910,10 @@ export class MissionBoard {
     let found: DurableMission[] = [];
     let text: string | null = null;
     try {
-      text = await readFile(this.deps.file, "utf8");
-    } catch {
+      text = this.sealed ? await this.sealed.read() : await readFile(this.deps.file, "utf8");
+    } catch (error) {
       // none written down yet
+      if (this.sealed) console.warn("[missions] the missions could not be read:", error);
     }
     if (text !== null) {
       let lost = false;
@@ -855,11 +933,13 @@ export class MissionBoard {
       }
       // What could not be read is about to be written over: one copy of it is kept.
       if (lost) {
-        await writeFile(`${this.deps.file}.bad`, text, { encoding: "utf8", mode: 0o600 })
-          .then(() => chmod(`${this.deps.file}.bad`, 0o600))
-          .catch((error: unknown) =>
-            console.warn("[missions] the unreadable file could not be kept:", error),
-          );
+        const bad = `${this.deps.file}.bad`;
+        const keep = this.deps.encryptedStore
+          ? new SealedDocument(bad, this.deps.encryptedStore).write(text)
+          : writeFile(bad, text, { encoding: "utf8", mode: 0o600 }).then(() => chmod(bad, 0o600));
+        await keep.catch((error: unknown) =>
+          console.warn("[missions] the unreadable file could not be kept:", error),
+        );
         console.warn(
           `[missions] part of ${this.deps.file} could not be read as missions; a copy is in ${this.deps.file}.bad`,
         );
@@ -889,6 +969,11 @@ export class MissionBoard {
       }
     }
     this.missions = found;
+    if (this.deps.encryptedStore) {
+      await this.sealPlainArtifacts(this.deps.encryptedStore).catch((error: unknown) =>
+        console.warn("[missions] the step outputs kept in plain files could not be sealed:", error),
+      );
+    }
     if (changed) await this.save();
     if (this.pinnedView()) this.notifyPinned();
     for (const mission of this.missions) {
@@ -899,9 +984,14 @@ export class MissionBoard {
   private save(): Promise<void> {
     const snapshot = JSON.stringify({ version: 1, missions: this.missions }, null, 2);
     const { file } = this.deps;
+    const sealed = this.sealed;
     this.saveChain = this.saveChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(snapshot);
+          return;
+        }
         await mkdir(dirname(file), { recursive: true });
         const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
         await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
@@ -1093,8 +1183,13 @@ export class MissionBoard {
     const drop = new Set(finished.slice(KEPT_FINISHED).map((mission) => mission.id));
     if (drop.size > 0) {
       this.missions = this.missions.filter((mission) => !drop.has(mission.id));
+      const enc = this.deps.encryptedStore;
       for (const droppedId of drop) {
-        const task = rm(join(this.artifactsDir(), droppedId), { recursive: true, force: true })
+        const task = (
+          enc
+            ? this.dropSealedArtifacts(enc, droppedId)
+            : rm(join(this.artifactsDir(), droppedId), { recursive: true, force: true })
+        )
           .catch(() => undefined)
           .finally(() => {
             this.pendingCleanups.delete(task);

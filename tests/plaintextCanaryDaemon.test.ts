@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { buildContextBucket } from "../src/core/episodic.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
+import { planMission } from "../src/core/missionPlan.ts";
+import type { RoutineWatch } from "../src/core/routines.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   createElectronSafeStorageKeyring,
@@ -133,6 +135,12 @@ const GAME = "CanaryGameNameIbex";
 const SEEN_FILE = "CanarySeenFileStoat.txt";
 const SEEN_TEXT = "The CanarySeenContentNewt is in this file.";
 const AUDIT_TARGET = "CanaryAuditPeerGnu";
+// Her lists: a reminder, an entry on her agenda, a mission, a habit she noticed, an outbox job.
+const REMINDER = "CanaryReminderDentistOkapi";
+const AGENDA_ENTRY = "CanaryAgendaBiopsyTapir";
+const MISSION = "CanaryMissionTitleQuokka";
+const ROUTINE = "CanaryRoutinePayslipNarwhal";
+const OUTBOX_URL = "https://example.invalid/CanaryOutboxClinicDingo";
 const SECRETS = {
   openai: "sk-CanaryOpenAiKey8856",
   anthropic: "sk-ant-CanaryAnthropicKey9967",
@@ -376,6 +384,32 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     expect(games.current()).toBeNull();
     expect(games.log().map((session) => session.game)).toEqual([GAME]);
 
+    const tomorrow = new Date(Date.now() + 86_400_000);
+    await daemon.getReminders()?.add(REMINDER, tomorrow);
+    await daemon.getAgenda()?.add(AGENDA_ENTRY, tomorrow, null, false);
+    // Not before tomorrow, so nothing in it runs during the test.
+    const planned = planMission(
+      {
+        title: MISSION,
+        notBefore: tomorrow.toISOString(),
+        steps: [{ title: "Look", command: "true" }],
+      },
+      [],
+      new Date(),
+    );
+    if ("problem" in planned) throw new Error(planned.problem);
+    await daemon.getMissionBoard()?.add(planned.mission);
+    await daemon.getMissionBoard()?.whenSaved();
+    await (daemon as unknown as { routines: RoutineWatch }).routines.note(
+      "canary-routine",
+      ROUTINE,
+      new Date().toISOString(),
+    );
+    await daemon.getOfflineCoordinator()?.enqueueDeferredJob({
+      kind: "web_request",
+      payload: { url: OUTBOX_URL },
+    });
+
     await daemon.getTraceFile().whenWritten();
     await daemon.getTrainingSink().whenWritten();
     await new Promise((r) => setTimeout(r, 50));
@@ -397,6 +431,11 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       "CanarySeenFileStoat",
       "CanarySeenContentNewt",
       AUDIT_TARGET,
+      REMINDER,
+      AGENDA_ENTRY,
+      MISSION,
+      ROUTINE,
+      "CanaryOutboxClinicDingo",
       ...Object.values(SECRETS),
       // Unsalted digests of what she noted would let a guess be confirmed.
       hex("sha1", REMEMBERED),
@@ -481,6 +520,29 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       AUDIT_TARGET,
     ]);
     expect(againAudit?.verifyChain().ok).toBe(true);
+    // Her lists come back from their sealed copies (read in by hand, as their timers would).
+    await again.getReminders()?.start();
+    again.getReminders()?.stop();
+    await again.getMissionBoard()?.load();
+    expect(
+      again
+        .getReminders()
+        ?.list()
+        .map((r) => r.text),
+    ).toEqual([REMINDER]);
+    expect(
+      again
+        .getMissionBoard()
+        ?.list()
+        .map((m) => m.title),
+    ).toEqual([MISSION]);
+    const agendaAgain = await again
+      .getAgenda()
+      ?.between(new Date(), new Date(tomorrow.getTime() + 3_600_000));
+    expect(agendaAgain?.items.map((item) => item.title)).toEqual([AGENDA_ENTRY]);
+    expect(
+      (await again.getOfflineCoordinator()?.listOutbox())?.map((job) => job.payload["url"]),
+    ).toEqual([OUTBOX_URL]);
     const episode = again.getEpisodicGraph()?.getEpisode(episodeId);
     expect(episode?.activeApp).toBe(EPISODE_APP);
     expect(episode?.actionKey).toBe(EPISODE_ACTION_KEY);

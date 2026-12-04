@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import type { Embedder } from "./embedder.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
   MemoryContractError,
@@ -12,6 +13,7 @@ import {
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { compileSafeRegex, testSafeRegexSync } from "./safeRegex.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
 import { hasUnseen } from "./unseen.ts";
 
@@ -761,18 +763,28 @@ export async function dryRunValidateSkill(
 
 export class CompiledSkillStore {
   private readonly filePath: string;
+  /** With an `EncryptedStore` the skills are kept sealed, as `compiled-skills.enc`. */
+  private readonly sealed: SealedDocument | null;
   private readonly now: () => Date;
   private skills: CompiledSkill[] = [];
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string, options: { now?: () => Date } = {}) {
+  constructor(
+    filePath: string,
+    options: { now?: () => Date; encryptedStore?: EncryptedStore } = {},
+  ) {
     this.filePath = filePath;
+    this.sealed = options.encryptedStore
+      ? new SealedDocument(filePath, options.encryptedStore)
+      : null;
     this.now = options.now ?? (() => new Date());
   }
 
   async load(): Promise<void> {
     try {
-      const raw = JSON.parse(await readFile(this.filePath, "utf8")) as unknown;
+      const text = this.sealed ? await this.sealed.read() : await readFile(this.filePath, "utf8");
+      if (text === null) return;
+      const raw = JSON.parse(text) as unknown;
       const parsed = StoreFileSchema.safeParse(raw);
       if (parsed.success) {
         this.skills = parsed.data.skills;
@@ -1191,6 +1203,10 @@ export class CompiledSkillStore {
     const payload = JSON.stringify({ version: 1, skills: this.skills }, null, 2);
     this.writeChain = this.writeChain
       .then(async () => {
+        if (this.sealed) {
+          await this.sealed.write(payload);
+          return;
+        }
         await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
         const tmp = `${this.filePath}.tmp`;
         await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });

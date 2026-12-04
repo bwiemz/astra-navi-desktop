@@ -2179,7 +2179,9 @@ export class AstraDaemon {
     // Older imports left plaintext copies (MCP env tokens included) in import-staging.
     await removeLegacyImportStaging(this.dataPath).catch(() => false);
 
-    this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
+    this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"), {
+      encryptedStore,
+    });
     await this.compiledSkills.load();
 
     await mkdir(this.workspacePath, { recursive: true });
@@ -2208,6 +2210,7 @@ export class AstraDaemon {
     });
     this.offlineCoordinator = new OfflineCoordinator({
       outboxFile: join(this.dataPath, "offline-outbox.json"),
+      encryptedStore,
       forcedOffline: this.config.value.offline.forced,
       autoDetect: this.config.value.offline.autoDetect,
       initialOnline: this.config.value.offline.autoDetect
@@ -2292,7 +2295,7 @@ export class AstraDaemon {
     this.startShipServices(this.environment.workspace);
 
     const thinker = this.engine;
-    this.routines = new RoutineWatch(routinesFile(this.dataPath));
+    this.routines = new RoutineWatch(routinesFile(this.dataPath), { encryptedStore });
     await this.routines.load();
     this.recall = new Recall(memory, new LocalEmbedder(join(modelsDir(this.dataPath), "speech")), store);
     this.memoryDreamer = new MemoryDreamer({
@@ -2892,7 +2895,9 @@ export class AstraDaemon {
       },
     });
 
-    this.reminders = new ReminderStore(remindersFile(this.dataPath), (reminder, lateByMs) => {
+    // Her lists are sealed like the rest of her (see sealedFile.ts).
+    const sealedWith = this.encryptedStore ? { encryptedStore: this.encryptedStore } : {};
+    const onReminder: ConstructorParameters<typeof ReminderStore>[1] = (reminder, lateByMs) => {
       const late =
         lateByMs > 5 * 60_000
           ? ` (it was due ${Math.round(lateByMs / 60_000)} minutes ago, while the app was closed)`
@@ -2905,7 +2910,8 @@ export class AstraDaemon {
       });
       this.uiBridge.onStageReaction?.("reminder-fired", reminder.text);
       void this.reach?.remindPhone(reminder.text);
-    });
+    };
+    this.reminders = new ReminderStore(remindersFile(this.dataPath), onReminder, sealedWith);
 
     this.gameWatch = new GameWatch({
       file: playLogFile(this.dataPath),
@@ -2933,6 +2939,7 @@ export class AstraDaemon {
 
     this.agenda = new Agenda({
       file: agendaFile(this.dataPath),
+      ...sealedWith,
       sources: () =>
         this.options.agendaConfig
           ? this.options.agendaConfig.sources()
@@ -3025,6 +3032,7 @@ export class AstraDaemon {
     const desk = this.approvalDesk;
     this.board = new MissionBoard({
       file: missionsFile(this.dataPath),
+      ...sealedWith,
       judge: (step) =>
         this.brain
           ? judgeStep(step, this.brain.standingPolicy())

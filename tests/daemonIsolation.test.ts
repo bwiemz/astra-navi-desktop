@@ -316,9 +316,11 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
     expect(overrideEntries).toContain("memory.enc");
     expect(overrideEntries).not.toContain("memory.json");
     expect(overrideEntries).not.toContain(".memory.key");
-    expect(overrideEntries).toContain("reminders.json");
-    expect(overrideEntries).toContain("agenda.json");
-    expect(overrideEntries).toContain("missions.json");
+    // Her lists are sealed like memory: the plaintext names must not appear.
+    for (const name of ["reminders", "agenda", "missions"]) {
+      expect(overrideEntries).toContain(`${name}.enc`);
+      expect(overrideEntries).not.toContain(`${name}.json`);
+    }
     expect(overrideEntries).toContain("search-count.json");
     // Reply records are sealed like memory: the plaintext name must not appear.
     expect(overrideEntries).toContain("traces.enc");
