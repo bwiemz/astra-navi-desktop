@@ -2,6 +2,7 @@ import { execFile, type ExecException } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { isIP } from "node:net";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CostAuditLog } from "./costAudit.ts";
 import {
@@ -13,6 +14,7 @@ import {
 } from "./microSandbox.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
+  expandIpv6Groups,
   parsePluginNetDestination,
   PLUGIN_NET_WEB_PORTS,
   PluginNetBroker,
@@ -56,6 +58,11 @@ export interface PluginSandboxOptions {
   maxOpenFiles?: number;
   /** Name resolution used by the network broker; replaceable in tests. */
   resolveHost?: (host: string) => Promise<string[]>;
+  /**
+   * Astra's own listener ports (read at each run). A plugin's manifest may not name one of
+   * them on loopback; only a destination the user configured can.
+   */
+  reservedLoopbackPorts?: () => readonly number[];
 }
 
 export interface PluginSandboxExecuteRequest {
@@ -206,20 +213,99 @@ export function probeBwrapNodeAllowsNet(runExecFile: ProbeExecFileFn = execFile)
  * A tool's `endpointHost` names a host but no port, so it grants nothing on its own.
  * Fails closed on a configured destination that cannot be parsed.
  */
-export function collectPluginNetDestinations(
+/** One network destination a plugin will be able to reach, and who asked for it. */
+export interface PluginNetDestinationView {
+  /** `host:port` (IPv6 hosts in brackets). */
+  destination: string;
+  /** `plugin`: declared in its signed manifest; `user`: configured by the user for it. */
+  origin: "plugin" | "user";
+  /** Set when the destination will be refused, with the reason. */
+  refused?: string;
+}
+
+/** The listener ports Astra itself serves; a plugin must not be handed these on loopback. */
+export function astraListenerPorts(cfg: {
+  listeners: {
+    localApi: { port: number };
+    mcpServer: { port: number };
+    a2a: { port: number };
+    wyoming: { port: number };
+    sync: { port: number };
+  };
+  devices: { stationPort: number };
+}): number[] {
+  const { listeners, devices } = cfg;
+  return [
+    listeners.localApi.port,
+    listeners.mcpServer.port,
+    listeners.a2a.port,
+    listeners.wyoming.port,
+    listeners.sync.port,
+    devices.stationPort,
+  ].filter((port) => Number.isInteger(port) && port > 0);
+}
+
+function isLoopbackHost(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (clean === "localhost" || clean.endsWith(".localhost")) return true;
+  if (isIP(clean) === 4) return clean.startsWith("127.");
+  if (isIP(clean) !== 6) return false;
+  const groups = expandIpv6Groups(clean);
+  if (!groups) return false;
+  const zero5 = groups.slice(0, 5).every((g) => g === 0);
+  if (zero5 && groups[5] === 0 && groups[6] === 0 && groups[7] === 1) return true; // ::1
+  return zero5 && groups[5] === 0xffff && (groups[6] ?? 0) >> 8 === 127; // ::ffff:127.x.y.z
+}
+
+function formatDestination(d: PluginNetDestination): string {
+  return `${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`;
+}
+
+/**
+ * Every destination a plugin will be able to reach, for the approval screen and for the
+ * sandbox: its manifest's mcpServer (when it declares connect_mcp) and what the user
+ * configured for it. A manifest-declared loopback destination on one of Astra's own listener
+ * ports is refused: a plugin may talk to this computer's services only where the user said so.
+ */
+export function describePluginNetDestinations(
   manifest: PluginManifest,
-  options: { allowMcp: boolean; allowWeb: boolean; configured?: readonly string[] },
-): { ok: true; destinations: PluginNetDestination[] } | { ok: false; reason: string } {
-  const out: PluginNetDestination[] = [];
-  const add = (d: PluginNetDestination): void => {
-    if (!out.some((e) => e.host === d.host && e.port === d.port)) out.push(d);
+  options: {
+    allowMcp: boolean;
+    allowWeb: boolean;
+    configured?: readonly string[];
+    reservedLoopbackPorts?: readonly number[];
+  },
+):
+  | { ok: true; views: PluginNetDestinationView[]; destinations: PluginNetDestination[] }
+  | { ok: false; reason: string } {
+  const views: PluginNetDestinationView[] = [];
+  const destinations: PluginNetDestination[] = [];
+  const reserved = new Set(options.reservedLoopbackPorts ?? []);
+  const add = (d: PluginNetDestination, origin: "plugin" | "user"): void => {
+    const existing = views.find((v) => v.destination === formatDestination(d));
+    if (existing) {
+      // The user configuring it as well lifts a refusal on the plugin's own declaration.
+      if (origin === "user" && existing.refused) {
+        delete existing.refused;
+        existing.origin = "user";
+        destinations.push(d);
+      }
+      return;
+    }
+    const view: PluginNetDestinationView = { destination: formatDestination(d), origin };
+    if (origin === "plugin" && reserved.has(d.port) && isLoopbackHost(d.host)) {
+      view.refused = `${view.destination} is one of Astra's own services; a plugin reaches it only if you configure it for that plugin.`;
+    } else {
+      destinations.push(d);
+    }
+    views.push(view);
   };
   if (options.allowMcp && manifest.mcpServer?.transport === "http" && manifest.mcpServer.url) {
     const declared = parsePluginNetDestination(manifest.mcpServer.url);
     if (!declared) {
       return { ok: false, reason: `Plugin "${manifest.id}" declares an unusable mcpServer.url.` };
     }
-    add(declared);
+    add(declared, "plugin");
   }
   if (options.allowMcp || options.allowWeb) {
     for (const raw of options.configured ?? []) {
@@ -230,10 +316,26 @@ export function collectPluginNetDestinations(
           reason: `Configured network destination "${raw.slice(0, 120)}" for plugin "${manifest.id}" is not host:port or an http(s)/ws(s) URL.`,
         };
       }
-      add(parsed);
+      add(parsed, "user");
     }
   }
-  return { ok: true, destinations: out };
+  return { ok: true, views, destinations };
+}
+
+export function collectPluginNetDestinations(
+  manifest: PluginManifest,
+  options: {
+    allowMcp: boolean;
+    allowWeb: boolean;
+    configured?: readonly string[];
+    reservedLoopbackPorts?: readonly number[];
+  },
+): { ok: true; destinations: PluginNetDestination[] } | { ok: false; reason: string } {
+  const described = describePluginNetDestinations(manifest, options);
+  if (!described.ok) return described;
+  const refused = described.views.find((v) => v.refused);
+  if (refused?.refused) return { ok: false, reason: `Refused: ${refused.refused}` };
+  return { ok: true, destinations: described.destinations };
 }
 
 let setuidBwrapCache: boolean | null = null;
@@ -536,6 +638,7 @@ export class PluginSandbox {
   private readonly maxFileBytes: number;
   private readonly maxOpenFiles: number;
   private readonly resolveHost?: (host: string) => Promise<string[]>;
+  private readonly reservedLoopbackPorts?: () => readonly number[];
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly activeExecutions = new Set<Promise<void>>();
   private readonly tempDirs = new Set<string>();
@@ -584,6 +687,7 @@ export class PluginSandbox {
       Math.min(4096, Math.trunc(options.maxOpenFiles ?? DEFAULT_MAX_OPEN_FILES)),
     );
     this.resolveHost = options.resolveHost;
+    this.reservedLoopbackPorts = options.reservedLoopbackPorts;
   }
 
   private blockedResult(reason: string): PluginSandboxResult {
@@ -719,6 +823,7 @@ export class PluginSandbox {
       allowMcp,
       allowWeb,
       configured: request.networkDestinations,
+      reservedLoopbackPorts: this.reservedLoopbackPorts?.() ?? [],
     });
     if (!destinationsRes.ok) {
       return this.blockedResult(destinationsRes.reason);
