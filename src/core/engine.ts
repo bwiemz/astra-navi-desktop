@@ -775,6 +775,11 @@ export class LocalEngine {
     this.refreshActiveTaskContext();
   }
 
+  /** Whether this conversation has read local-only data and so stays on this machine. */
+  isSessionLocalOnly(): boolean {
+    return this.sessionLocalOnly;
+  }
+
   /**
    * The active task's routing context: what `setActiveTask` was given, plus the "local-only"
    * kind while the session is locked. Recomputed when the lock changes, so a new

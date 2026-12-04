@@ -506,6 +506,16 @@ function adaptBuiltInToolsForAddress(
   return out as ChatSessionModelFunctions;
 }
 
+/** A conversation saved with its local-only lock on (see `Brain.saveHistory`). */
+function isLockedHistory(value: unknown): value is { localOnly: true; items: ChatHistoryItem[] } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { localOnly?: unknown }).localOnly === true &&
+    isHistory((value as { items?: unknown }).items)
+  );
+}
+
 function isHistory(value: unknown): value is ChatHistoryItem[] {
   return (
     Array.isArray(value) &&
@@ -1275,7 +1285,9 @@ export class Brain {
     this.sessionTaskIds.add(turnTaskId);
     const turnDryRun = this.dryRunMode || message.dryRun === true;
     this.turnDryRun = turnDryRun;
-    const historyBeforeDryRun = turnDryRun ? [...deps.engine.getHistory()] : null;
+    // Taken once the saved conversation is read in (below): on the first turn after a launch,
+    // the history before that is empty, and putting it back would lose the conversation.
+    let historyBeforeDryRun: ChatHistoryItem[] | null = null;
     this.steps = 0;
     this.saidBeforeLastTool = 0;
     this.toolsDone = 0;
@@ -1321,6 +1333,7 @@ export class Brain {
         endModelOverride = this.beginTurnModelOverride(turnTaskId, message.modelOverride);
       }
       await this.loadSavedConversationOnce();
+      if (turnDryRun) historyBeforeDryRun = [...deps.engine.getHistory()];
       await mkdir(deps.environment.workspace, { recursive: true });
       let effectiveMessageText = message.text;
       // Latched again here: a new conversation may have begun since it was announced, and
@@ -3026,30 +3039,34 @@ export class Brain {
   private loadSavedConversationOnce(): Promise<void> {
     this.savedConversationLoad ??= (async () => {
       const conversation = this.conversationsStarted;
+      const { items, localOnly } = await this.loadHistory();
       // What old tool calls returned is not needed word for word after a restart.
-      const saved = trimOldResults(await this.loadHistory(), undefined, [NOTES_MARK, FORM_MARK]);
+      const saved = trimOldResults(items, undefined, [NOTES_MARK, FORM_MARK]);
       if (this.conversationsStarted !== conversation) return;
       this.deps.engine.setHistory(saved);
       // What an earlier session read is not known any more, so assume it read something.
       if (saved.length > 0) this.readOutsideText = true;
       // The same conversation, carried over a restart: if it had read local-only data (a
-      // memory, a notification), it still stays on this machine until a new one starts.
-      if (saved.some(readLocalOnlyData)) this.deps.engine.markSessionLocalOnly?.();
+      // memory, a notification), it still stays on this machine until a new one starts. The
+      // lock is saved with it, as the exchange that read the data may have fallen out of what
+      // is kept or been folded into a summary; an older save shows it only by that exchange.
+      if (localOnly || saved.some(readLocalOnlyData)) this.deps.engine.markSessionLocalOnly?.();
     })();
     return this.savedConversationLoad;
   }
 
-  private async loadHistory(): Promise<ChatHistoryItem[]> {
+  private async loadHistory(): Promise<{ items: ChatHistoryItem[]; localOnly: boolean }> {
     try {
       const text = await this.history.read();
-      if (text === null) return [];
+      if (text === null) return { items: [], localOnly: false };
       const parsed: unknown = JSON.parse(text);
-      if (isHistory(parsed)) return parsed;
+      if (isHistory(parsed)) return { items: parsed, localOnly: false };
+      if (isLockedHistory(parsed)) return { items: parsed.items, localOnly: true };
       console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
     } catch (error) {
       console.warn("[brain] could not read the saved conversation:", error);
     }
-    return [];
+    return { items: [], localOnly: false };
   }
 
   private saveHistory(): Promise<void> {
@@ -3059,7 +3076,11 @@ export class Brain {
     );
     // A conversation must begin with the user speaking, or the model's template rejects it.
     const firstUser = items.findIndex((item) => item.type === "user");
-    const payload = JSON.stringify(firstUser === -1 ? [] : items.slice(firstUser));
+    const kept = firstUser === -1 ? [] : items.slice(firstUser);
+    // A conversation that read local-only data is saved with its lock (see
+    // `loadSavedConversationOnce`); any other is saved as a plain list, as before.
+    const locked = this.deps.engine.isSessionLocalOnly?.() === true;
+    const payload = JSON.stringify(locked ? { localOnly: true, items: kept } : kept);
     const history = this.history;
     this.saveChain = this.saveChain
       .catch(() => undefined)

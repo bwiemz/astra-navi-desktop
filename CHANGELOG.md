@@ -27,7 +27,7 @@ Each fix has a regression test that failed before the fix.
 - **Plaintext at rest:** the journal, traces, the cost audit, reminders, agenda, missions and their step outputs, routines, the offline outbox and compiled skills are sealed. Connector item ids are keyed. `ActionLog` and `CostAuditLog` use a keyed HMAC chain. A cost audit built without her key now joins the keyed chain or is refused. What stays readable on disk is listed in `PRIVACY.md`.
 - **Cloud routing:**
   - Consent is per model and covers one turn, or the session if you choose.
-  - A session that has read local-only data stays local.
+  - A session that has read local-only data stays local. This now holds after a restart even when the exchange that read it is no longer in the saved conversation (only the last 60 items are kept).
   - A cloud-bound turn naming excluded data runs on a local model already on disk or is refused; it never starts a download.
   - Redirects are followed only within the same scheme, host and port, for every model, speech, vision and OCR server.
   - Local-only work never reaches an off-machine OpenAI-compatible server.
@@ -53,6 +53,7 @@ Each fix has a regression test that failed before the fix.
 - **Bundled plugins:** actions that did nothing no longer report success. Network access goes only to declared or configured destinations, through a host-side broker.
 - **Seen on screen:** reading the screen to find words to click, the click grounder's picture of a window, a workflow step that looked at the screen, and trouble her screen watch read off a window now all count as having seen the screen, as `look_at_screen` did, so later web searches and outside actions ask first. When several notices are told together, every window they came from is checked.
 - **MCP:** a server whose tools changed can be approved after you see the whole change (`astra mcp pending`, `astra mcp approve <id> --fingerprint <f>`, or Settings). A damaged pin file no longer stops her from starting; MCP is refused until `astra mcp reset-pins --yes`. Server entries the hub would drop are refused when saved.
+- **Dry runs:** a dry run as the first message after a launch no longer wipes the conversation saved at the last launch.
 - **Phone outboxes:** an item the station refuses for good is dropped with a notice saying which and why, instead of holding up everything behind it.
 - **Pinned model files:** when a model load failed with other files still being fetched, transformers.js could fetch those itself from `main`, unchecked. It is now never allowed to fetch on its own; only the verified cache downloads, from the pinned commit.
 

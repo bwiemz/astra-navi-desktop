@@ -259,7 +259,11 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
 
     let archiveAdds = 0;
     let learnerRecords = 0;
-    const savedHistory: unknown[] = [{ type: "user", text: "earlier" }];
+    // The conversation an earlier launch saved; the engine holds nothing until it is read in.
+    const historyFile = join(dataDir, "history.json");
+    const earlier = JSON.stringify([{ type: "user", text: "earlier" }]);
+    await writeFile(historyFile, earlier);
+    const savedHistory: unknown[] = [];
 
     const mockEngine = {
       getHistory: () => [...savedHistory],
@@ -312,7 +316,7 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
       memory,
       environment: env,
       engine: mockEngine,
-      historyFile: join(dataDir, "history.json"),
+      historyFile,
       costAudit,
       archive: { add: async () => { archiveAdds += 1; } } as unknown as Brain["deps" & never],
       learner: {
@@ -334,6 +338,7 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
     expect(archiveAdds).toBe(0);
     expect(learnerRecords).toBe(0);
     expect(savedHistory).toEqual([{ type: "user", text: "earlier" }]);
+    expect(await readFile(historyFile, "utf8")).toBe(earlier);
     const entries = costAudit.query({ taskId: "task-brain-dry" });
     expect(entries).toHaveLength(1);
     expect(entries[0]?.dryRun).toBe(true);

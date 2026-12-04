@@ -1952,7 +1952,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
     daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
     const brain = daemon.getBrain() as unknown as {
-      loadHistory: () => Promise<ChatHistoryItem[]>;
+      loadHistory: () => Promise<unknown>;
       forgetLastTurn: () => Promise<{ removed: boolean }>;
       newConversation: () => Promise<void>;
     };
@@ -1983,6 +1983,41 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     await rpc("chat.send", { taskId: "default", text: "Plan a picnic.", cloudConsent: true });
     expect(bodiesContaining(cloud, "Plan a picnic.")).not.toEqual([]);
   });
+
+  it("keeps it on this machine after a restart when the exchange that read it is no longer in the saved conversation", async () => {
+    const first = await sessionThatReadNotifications();
+    // Later talk pushes the exchange that read notifications out of what is saved for the next
+    // launch (its latest 60 items), as folding old exchanges into a summary also does.
+    for (let i = 0; i < 35; i += 1) {
+      await first.daemon.sendChat({ taskId: "default", text: `Small talk number ${i}.` });
+    }
+    expect(JSON.stringify(first.daemon.getEngine()?.getHistory())).toContain(
+      "Small talk number 34",
+    );
+    await first.daemon.stop();
+
+    const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
+    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const reply = (await rpc("chat.send", {
+      taskId: "default",
+      text: "What should I answer her?",
+      cloudConsent: true,
+    })) as { ok: boolean };
+
+    expect(reply.ok).toBe(true);
+    expect(cloud.modelRequests()).toEqual([]);
+    expect(auditEntries(daemon, "model_call_blocked").map((entry) => entry.provider)).toEqual([
+      "openai",
+    ]);
+
+    // A new conversation lifts it, and the next launch does not bring it back.
+    await rpc("chat.new");
+    await daemon.stop();
+    const after = await startCloudDaemon({ dataDir: first.dir });
+    after.daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    await after.rpc("chat.send", { taskId: "default", text: "Hello again.", cloudConsent: true });
+    expect(after.cloud.modelRequests()).not.toEqual([]);
+  }, 60_000);
 
   it("keeps it on this machine after a restart when its only exchange is taken back", async () => {
     const first = await sessionThatReadNotifications();
