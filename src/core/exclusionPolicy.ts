@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   CANONICAL_BANKING_DOMAINS,
@@ -331,18 +331,61 @@ function canonicalSync(rawPath: string, home: string, workspace: string): {
 } {
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
-  let current = abs;
-  const tail: string[] = [];
-  for (;;) {
+  if (existsSync(abs)) {
     try {
-      const real = join(realpathSync.native(current), ...tail);
-      return { logical: abs, real };
+      return { logical: abs, real: realpathSync.native(abs) };
     } catch {
+      // Fall through to ancestor walk if abs disappeared or raised EACCES/ELOOP.
+    }
+  }
+  const root = parse(abs).root;
+  const rel = abs.slice(root.length);
+  const segments = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+  if (segments.length <= 8) {
+    let current = abs;
+    const tail: string[] = [];
+    for (;;) {
+      if (existsSync(current)) {
+        try {
+          const real = join(realpathSync.native(current), ...tail);
+          return { logical: abs, real };
+        } catch {
+          // Walk up if current failed realpathSync despite existsSync.
+        }
+      }
       const parent = dirname(current);
       if (parent === current) return { logical: abs, real: abs };
       tail.unshift(basename(current));
       current = parent;
     }
+  }
+  let lo = 1;
+  let hi = segments.length - 1;
+  let bestCount = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const prefix = join(root, ...segments.slice(0, mid));
+    if (existsSync(prefix)) {
+      bestCount = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  while (bestCount > 0) {
+    const bestPrefix = join(root, ...segments.slice(0, bestCount));
+    try {
+      const realBase = realpathSync.native(bestPrefix);
+      return { logical: abs, real: join(realBase, ...segments.slice(bestCount)) };
+    } catch {
+      bestCount -= 1;
+    }
+  }
+  try {
+    const realRoot = realpathSync.native(root);
+    return { logical: abs, real: join(realRoot, ...segments) };
+  } catch {
+    return { logical: abs, real: abs };
   }
 }
 
@@ -450,15 +493,15 @@ function urlGlobToRegExp(rawGlob: string): RegExp {
   const core = wildcardTail ? clean.slice(0, -2) : clean;
   const schemeIdx = clean.indexOf("://");
   const schemePrefixLen = schemeIdx >= 0 ? schemeIdx + 3 : 0;
-  const firstPathSlash = clean.indexOf("/", schemePrefixLen);
+  const restAfterScheme = clean.slice(schemePrefixLen);
+  const delimOffset = restAfterScheme.search(/[/?#]/);
+  const authorityEnd = delimOffset >= 0 ? schemePrefixLen + delimOffset : clean.length;
   let regexStr = "^";
   for (let i = 0; i < core.length; i += 1) {
     const ch = core[i] ?? "";
     if (ch === "*") {
-      regexStr += firstPathSlash >= 0 && i < firstPathSlash ? "[^/]*" : ".*";
-    } else if (ch === "?") {
-      regexStr += ".";
-    } else if (".+^${}()|[]\\".includes(ch)) {
+      regexStr += i < authorityEnd ? "[^/?#]*" : ".*";
+    } else if (".+^${}()|[]\\?".includes(ch)) {
       regexStr += `\\${ch}`;
     } else {
       regexStr += ch;
@@ -528,8 +571,9 @@ function normalizeEncodedUrlPrefixesInText(raw: string): string {
       "$1$2://",
     )
     .replace(
-      /(^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/gi,
-      "$1//",
+      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))((?:(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a))?)(?:%(?:25)*(?:2f|5c)[/\\]|[/\\]%(?:25)*(?:2f|5c)|(?:%(?:25)*(?:2f|5c)){2})/gi,
+      (_match, p1: string, p2: string) =>
+        `${p1}${p2 ? p2.replace(/%(?:25)*3a$/i, ":") : ""}//`,
     );
 }
 
@@ -577,6 +621,36 @@ function expandUrlPatternIpv6Hosts(rawPat: string): string[] {
 const PROTOCOL_RELATIVE_URL_RE =
   /^\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23)|$)/i;
 
+/**
+ * Extracts a normalized URL (`https://...` or `//host...`) from a ref or labeled ref
+ * when its leading encoded slash/scheme prefix decodes to a network/protocol-relative URL,
+ * returning `null` for plain filesystem paths and `file:` URIs.
+ */
+export function extractUrlCandidateFromRef(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return null;
+  const decoded = safePercentDecode(t).trim();
+  if (FILE_URI_PREFIX_RE.test(t) || FILE_URI_PREFIX_RE.test(decoded)) {
+    return null;
+  }
+  const candidates = [t, normalizeLeadingEncodedUrlPrefix(t), normalizeEncodedUrlPrefixesInText(t)];
+  const decodedNonWs = safePercentDecodeNonWs(t).trim();
+  if (decodedNonWs && decodedNonWs !== t) {
+    candidates.push(decodedNonWs, normalizeLeadingEncodedUrlPrefix(decodedNonWs));
+  }
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (/^https?:\/\//i.test(cand) || PROTOCOL_RELATIVE_URL_RE.test(cand)) {
+      return cand;
+    }
+    const strippedLabel = cand.replace(/^(?!file:|https?:)[A-Za-z0-9+._-]+:(?=\/\/)/i, "");
+    if (strippedLabel !== cand && PROTOCOL_RELATIVE_URL_RE.test(strippedLabel)) {
+      return strippedLabel;
+    }
+  }
+  return null;
+}
+
 const WINDOWS_ENV_PATH_PREFIX_RE =
   /^(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]/i;
 
@@ -615,7 +689,7 @@ function isFileOrUrlToken(token: string): "url" | "path" | null {
 }
 
 const DOMAIN_CANDIDATE_RE =
-  /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|(?:url|uri):)\/\/)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@\\])/gi;
+  /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\]|(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\]|(?:url|uri):)\/\/)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?(?::\d+)?(?:[/\\][^\s"'`()<>[\]{},;]*)?)(?=$|[\s"'`()<>[\]{},;?#&!@\\])/gi;
 
 export function extractDomainCandidates(text: string): string[] {
   const out: string[] = [];
@@ -831,6 +905,13 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           const start = offset + localStart;
           const tokenEnd = start + ref.length;
           if (
+            isUrl &&
+            ref.startsWith("//") &&
+            /(?:^|[^A-Za-z0-9+._-])(?:https?|file):$/i.test(target.slice(0, localStart))
+          ) {
+            continue;
+          }
+          if (
             offset === 0 &&
             !isUrl &&
             localStart > 0 &&
@@ -850,7 +931,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
           isUrl: true,
         },
         {
-          re: /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d)|url:|uri:)(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
+          re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
           isUrl: true,
         },
         {
@@ -879,6 +960,45 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         collectInto(line, 0, re, isUrl);
       }
 
+      const AT_PLUS_TARGET_STICKY_RE =
+        /(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/iy;
+      const STICKY_DELIM_REFS: ReadonlyArray<{
+        kind: "http" | "proto" | "file" | "tilde" | "drive" | "env";
+        re: RegExp;
+        isUrl: boolean;
+      }> = [
+        {
+          kind: "http",
+          re: /https?:\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:\[[0-9a-f.]*:[0-9a-f:.]*\][^\s"'`()<>[\]{},;]*|[^\s"'`()<>[\]{},;]+)/iy,
+          isUrl: true,
+        },
+        {
+          kind: "proto",
+          re: /(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/iy,
+          isUrl: true,
+        },
+        {
+          kind: "file",
+          re: /file:(?:(?:\/\/|\/)[^\s"'`()<>[\]{},;]+|(?:(?:~|%7e)(?=[\\/\s"'`()<>[\]{},;]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?=[\\/\s"'`()<>[\]{},;]|$)))[^\s"'`()<>[\]{},;]*)/iy,
+          isUrl: false,
+        },
+        {
+          kind: "tilde",
+          re: /~[\\/][^\s"'`()<>[\]{},;]+/iy,
+          isUrl: false,
+        },
+        {
+          kind: "drive",
+          re: /[A-Za-z]:[\\/][^\s"'`()<>[\]{},;]+/iy,
+          isUrl: false,
+        },
+        {
+          kind: "env",
+          re: /(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/][^\s"'`()<>[\]{},;]+/iy,
+          isUrl: false,
+        },
+      ];
+
       const initialMatches = [...matches];
       for (const m of initialMatches) {
         if (m.isUrl) continue;
@@ -886,18 +1006,35 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         for (let k = 1; k < token.length; k += 1) {
           const ch = token[k - 1] ?? "";
           const isStdDelim = ":=|?#&!$^*".includes(ch);
-          const isAtPlusDelim =
-            (ch === "@" || ch === "+") &&
-            /^(?:~(?:[\\/]|$)|\/|[A-Za-z]:[\\/]|(?:%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)|\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}))[\\/]|file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$))))/i.test(
-              token.slice(k),
-            );
+          let isAtPlusDelim = false;
+          if (ch === "@" || ch === "+") {
+            AT_PLUS_TARGET_STICKY_RE.lastIndex = k;
+            isAtPlusDelim = AT_PLUS_TARGET_STICKY_RE.test(token);
+          }
           if (!isStdDelim && !isAtPlusDelim) continue;
+          const nextCh = token[k] ?? "";
+          const afterNextCh = token[k + 1] ?? "";
+          const isDoubleSlash = nextCh === "/" && afterNextCh === "/";
           if (ch === ":") {
-            if (token.slice(k, k + 2) === "//") continue;
+            if (isDoubleSlash) {
+              // Still extract protocol-relative URLs after `:` (e.g., `/foo://chase.com/login`),
+              // but do not re-emit `//...` from `https://`, `http://`, or `file://`.
+              if (!/(?:^|[^A-Za-z0-9+._-])(?:https?|file):$/i.test(token.slice(0, k))) {
+                const protoEntry = STICKY_DELIM_REFS[1];
+                if (protoEntry) {
+                  protoEntry.re.lastIndex = k;
+                  const pm = protoEntry.re.exec(token);
+                  if (pm && pm[1]) {
+                    pushMatch(pm[1], m.start + k, m.start + k + pm[1].length, true, false);
+                  }
+                }
+              }
+              continue;
+            }
             if (
               k >= 2 &&
               /[A-Za-z]/.test(token[k - 2] ?? "") &&
-              (token[k] === "/" || token[k] === "\\") &&
+              (nextCh === "/" || nextCh === "\\") &&
               (k === 2 ||
                 /(?:[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|^file:(?:\/\/(?:localhost)?|\/))$/i.test(
                   token.slice(0, k - 2),
@@ -906,45 +1043,126 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
               continue;
             }
           }
-          const subOffset = m.start + k - 1;
-          const sub = token.slice(k - 1);
           const shouldSkipPathGlobs =
             isAtPlusDelim && ch === "+" && isCppSegmentSplit(token.slice(0, k), token.slice(k));
-          for (const { re, isUrl } of TEXT_REF_PATTERNS) {
-            collectInto(sub, subOffset, re, isUrl, shouldSkipPathGlobs);
+          let matchedAny = false;
+          for (const entry of STICKY_DELIM_REFS) {
+            if (entry.kind === "http" && nextCh !== "h" && nextCh !== "H") continue;
+            if (entry.kind === "file" && nextCh !== "f" && nextCh !== "F") continue;
+            if (entry.kind === "tilde" && nextCh !== "~") continue;
+            if (entry.kind === "drive" && (afterNextCh !== ":" || !/[A-Za-z]/.test(nextCh))) continue;
+            if (entry.kind === "env" && nextCh !== "%" && nextCh !== "$") continue;
+            if (entry.kind === "proto" && !isDoubleSlash) {
+              // Only run proto sticky check if there is a `://` nearby or label prefix.
+              if (ch === ":" || !/[A-Za-z0-9+._-]/.test(nextCh)) continue;
+              const colonPos = token.indexOf("://", k);
+              if (colonPos === -1 || colonPos - k > 64) continue;
+            }
+            entry.re.lastIndex = k;
+            const sm = entry.re.exec(token);
+            if (!sm) continue;
+            const ref = entry.kind === "proto" ? sm[1] : sm[0];
+            if (!ref) continue;
+            const refStart = entry.kind === "proto" ? m.start + k + (sm[0].length - ref.length) : m.start + k;
+            pushMatch(ref, refStart, refStart + ref.length, entry.isUrl, shouldSkipPathGlobs);
+            matchedAny = true;
+          }
+          if (nextCh === "/" && !(ch === ":" && isDoubleSlash)) {
+            if (!matchedAny || !isDoubleSlash) {
+              const ref = token.slice(k);
+              if (ref && (!/^\/\/[^\s"'`()<>[\]{},;]*$/.test(ref) || !matchedAny)) {
+                pushMatch(ref, m.start + k, m.tokenEnd, false, shouldSkipPathGlobs);
+              }
+            }
           }
         }
       }
 
+      matches.sort((a, b) => a.start - b.start || b.tokenEnd - a.tokenEnd);
+
       const HARD_STOP_RE = /["'`()<>[\]{},;]/g;
       const LABELED_REF_PREFIX_RE = /(?:^|[\s"'`(=;,[\]{}<>|@&!?#+$*^\\-])(?:path|uri|url):$/i;
-      for (const m of matches) {
+      const MAX_INNER_SPLITS_PER_TOKEN = 16;
+      const MAX_TRAILING_SPACE_SPLITS = 32;
+
+      const findFirstMatchAtOrAfter = (pos: number): number => {
+        let lo = 0;
+        let hi = matches.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if ((matches[mid]?.start ?? 0) < pos) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+
+      const computeTrimmedBoundary = (mStart: number, candidateStart: number): number => {
+        let end = candidateStart;
+        const beforeOther = line.slice(mStart, end);
+        const labelMatch = /(?:path|uri|url):$/i.exec(beforeOther);
+        if (labelMatch && LABELED_REF_PREFIX_RE.test(beforeOther)) {
+          end -= labelMatch[0].length;
+        }
+        return end;
+      };
+
+      let tokenGroupEnd = 0;
+      let tokenGroupStartIdx = 0;
+      for (let i = 0; i < matches.length; i += 1) {
+        const m = matches[i];
+        if (!m) continue;
+        if (m.start >= tokenGroupEnd) {
+          tokenGroupStartIdx = i;
+          tokenGroupEnd = m.tokenEnd;
+        } else if (m.tokenEnd > tokenGroupEnd) {
+          tokenGroupEnd = m.tokenEnd;
+        }
         if (m.isUrl) continue;
+
         let boundEnd = line.length;
-        for (const other of matches) {
-          if (other.start >= m.tokenEnd && other.start < boundEnd) {
-            let candidateEnd = other.start;
-            const beforeOther = line.slice(m.start, candidateEnd);
-            const labelMatch = /(?:path|uri|url):$/i.exec(beforeOther);
-            if (labelMatch && LABELED_REF_PREFIX_RE.test(beforeOther)) {
-              candidateEnd -= labelMatch[0].length;
-            }
-            if (candidateEnd < boundEnd) {
-              boundEnd = candidateEnd;
-            }
-          } else if (other.start > m.start && other.start < m.tokenEnd) {
-            let subEnd = other.start;
-            const beforeOther = line.slice(m.start, subEnd);
-            const labelMatch = /(?:path|uri|url):$/i.exec(beforeOther);
-            if (labelMatch && LABELED_REF_PREFIX_RE.test(beforeOther)) {
-              subEnd -= labelMatch[0].length;
-            }
+        const afterIdx = findFirstMatchAtOrAfter(m.tokenEnd);
+        const nextMatch = afterIdx < matches.length ? matches[afterIdx] : undefined;
+        if (nextMatch) {
+          const candidateEnd = computeTrimmedBoundary(m.start, nextMatch.start);
+          if (candidateEnd < boundEnd) {
+            boundEnd = candidateEnd;
+          }
+        }
+
+        // Count inner matches within [m.start, m.tokenEnd).
+        let innerEndIdx = i + 1;
+        while (innerEndIdx < matches.length && (matches[innerEndIdx]?.start ?? line.length) < m.tokenEnd) {
+          innerEndIdx += 1;
+        }
+        const innerCount = innerEndIdx - (i + 1);
+        const isFirstInDenseGroup = i === tokenGroupStartIdx;
+
+        if (innerCount <= MAX_INNER_SPLITS_PER_TOKEN) {
+          for (let j = i + 1; j < innerEndIdx; j += 1) {
+            const other = matches[j];
+            if (!other || other.start <= m.start) continue;
+            const subEnd = computeTrimmedBoundary(m.start, other.start);
             const sub = line.slice(m.start, subEnd).trim();
             if (sub && !/^file:(?:\/\/|\/)?$/i.test(sub)) {
               addPathVariant(sub, Boolean(other.skipPathGlobs));
             }
           }
+        } else {
+          // Dense delimiter token (e.g. `:/a`.repeat(1000)): avoid O(n^2) full-suffix/pair expansion.
+          // Emit the full token once (on its first match) and only each single-segment slice [m.start, next.start).
+          const nextInner = matches[i + 1];
+          if (nextInner && nextInner.start > m.start && nextInner.start < m.tokenEnd) {
+            const subEnd = computeTrimmedBoundary(m.start, nextInner.start);
+            const sub = line.slice(m.start, subEnd).trim();
+            if (sub && !/^file:(?:\/\/|\/)?$/i.test(sub)) {
+              addPathVariant(sub, Boolean(nextInner.skipPathGlobs));
+            }
+          }
+          if (!isFirstInDenseGroup) {
+            continue;
+          }
         }
+
         const envPrefixMatch = /^\$\{env:[A-Za-z0-9_]+\}/i.exec(line.slice(m.start));
         HARD_STOP_RE.lastIndex = m.start + (envPrefixMatch ? envPrefixMatch[0].length : 0);
         const stopMatch = HARD_STOP_RE.exec(line);
@@ -970,8 +1188,10 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
               addPathVariant(stripped, m.skipPathGlobs);
             }
           }
-          for (let idx = boundEnd - 1; idx > m.tokenEnd; idx -= 1) {
+          let spaceSplits = 0;
+          for (let idx = boundEnd - 1; idx > m.tokenEnd && spaceSplits < MAX_TRAILING_SPACE_SPLITS; idx -= 1) {
             if (/\s/.test(line[idx] ?? "") && !/\s/.test(line[idx - 1] ?? "")) {
+              spaceSplits += 1;
               const prefix = line.slice(m.start, idx).trim();
               if (prefix && prefix.length > m.tokenEnd - m.start) {
                 const restAfterPrefix = line.slice(idx, boundEnd);
@@ -1096,7 +1316,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
 
 function urlPatternHasExplicitPort(pattern: string): boolean {
   const afterScheme = pattern.trim().replace(/^[a-z*][a-z0-9+.-]*:\/\//i, "");
-  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
+  const authority = afterScheme.split(/[/?#\\]/, 1)[0] ?? "";
   return /:\d+$|:\*$/.test(authority);
 }
 
@@ -1379,7 +1599,7 @@ export class ExclusionPolicy {
         const rawAuthority = parsed.host.toLowerCase();
         const afterSchemeInInput = (
           hasScheme ? input.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") : input.replace(/^\/\/+/, "")
-        ).split(/[/?#]/, 1)[0] ?? "";
+        ).split(/[/?#\\]/, 1)[0] ?? "";
         const authHostPortRaw = afterSchemeInInput.split("@").pop() ?? "";
         const rawBracketHostMatch = /^(\[[^\]]+\])/.exec(authHostPortRaw.toLowerCase());
         const rawBracketHost = rawBracketHostMatch?.[1] ?? "";
@@ -1419,15 +1639,19 @@ export class ExclusionPolicy {
         const collapsedPath = collapsedRaw.startsWith("/") ? collapsedRaw : `/${collapsedRaw}`;
         const rawSearch = parsed.search;
         const decodedSearch = safePercentDecode(rawSearch);
+        const rawHash = parsed.hash;
+        const decodedHash = safePercentDecode(rawHash);
 
-        for (const [pVar, sVar] of [
-          [rawPath, rawSearch],
-          [decodedPath, decodedSearch],
-          [collapsedPath, decodedSearch],
+        for (const [pVar, sVar, hVar] of [
+          [rawPath, rawSearch, rawHash],
+          [decodedPath, decodedSearch, decodedHash],
+          [collapsedPath, decodedSearch, decodedHash],
         ] as const) {
           const pLower = pVar.toLowerCase();
           const pClean = pLower.replace(/\/+$/, "") || "";
           const sLower = sVar.toLowerCase();
+          const hLower = hVar.toLowerCase();
+          const qhLower = `${sLower}${hLower}`;
           if (hasScheme) {
             for (const authority of authorities) {
               const oap = `${authority}${pClean}`;
@@ -1436,6 +1660,14 @@ export class ExclusionPolicy {
               withPortCandidates.add(`${scheme}//${full}`);
               withPortCandidates.add(oap);
               withPortCandidates.add(full);
+              if (qhLower) {
+                const oapQh = `${oap}${qhLower}`;
+                const fullQh = `${authority}${pLower}${qhLower}`;
+                withPortCandidates.add(`${scheme}//${oapQh}`);
+                withPortCandidates.add(`${scheme}//${fullQh}`);
+                withPortCandidates.add(oapQh);
+                withPortCandidates.add(fullQh);
+              }
             }
             if (parsed.port || explicitPort) {
               for (const h of hosts) {
@@ -1445,6 +1677,14 @@ export class ExclusionPolicy {
                 portlessCandidates.add(`${scheme}//${pFull}`);
                 portlessCandidates.add(pOap);
                 portlessCandidates.add(pFull);
+                if (qhLower) {
+                  const pOapQh = `${pOap}${qhLower}`;
+                  const pFullQh = `${h}${pLower}${qhLower}`;
+                  portlessCandidates.add(`${scheme}//${pOapQh}`);
+                  portlessCandidates.add(`${scheme}//${pFullQh}`);
+                  portlessCandidates.add(pOapQh);
+                  portlessCandidates.add(pFullQh);
+                }
               }
             }
           } else {
@@ -1457,6 +1697,16 @@ export class ExclusionPolicy {
               withPortCandidates.add(`http://${oap}`);
               withPortCandidates.add(`https://${full}`);
               withPortCandidates.add(`http://${full}`);
+              if (qhLower) {
+                const oapQh = `${oap}${qhLower}`;
+                const fullQh = `${authority}${pLower}${qhLower}`;
+                withPortCandidates.add(oapQh);
+                withPortCandidates.add(fullQh);
+                withPortCandidates.add(`https://${oapQh}`);
+                withPortCandidates.add(`http://${oapQh}`);
+                withPortCandidates.add(`https://${fullQh}`);
+                withPortCandidates.add(`http://${fullQh}`);
+              }
             }
             if (parsed.port || explicitPort) {
               for (const h of hosts) {
@@ -1468,6 +1718,16 @@ export class ExclusionPolicy {
                 portlessCandidates.add(`http://${pOap}`);
                 portlessCandidates.add(`https://${pFull}`);
                 portlessCandidates.add(`http://${pFull}`);
+                if (qhLower) {
+                  const pOapQh = `${pOap}${qhLower}`;
+                  const pFullQh = `${h}${pLower}${qhLower}`;
+                  portlessCandidates.add(pOapQh);
+                  portlessCandidates.add(pFullQh);
+                  portlessCandidates.add(`https://${pOapQh}`);
+                  portlessCandidates.add(`http://${pOapQh}`);
+                  portlessCandidates.add(`https://${pFullQh}`);
+                  portlessCandidates.add(`http://${pFullQh}`);
+                }
               }
             }
           }
@@ -1712,7 +1972,11 @@ export class ExclusionPolicy {
         sourceExcerpt: memory.sourceExcerpt,
       })) {
         if (isUrlField && this.isExcluded({ url: ref })) return true;
-        if (!isUrlField && this.isExcluded({ path: ref })) return true;
+        if (!isUrlField) {
+          if (this.isExcluded({ path: ref })) return true;
+          const urlCand = extractUrlCandidateFromRef(ref);
+          if (urlCand && this.isExcluded({ url: urlCand })) return true;
+        }
       }
     }
     for (const rawTag of memory.tags ?? []) {
@@ -1759,8 +2023,13 @@ export class ExclusionPolicy {
     }
     for (const { ref, isUrlField } of extractMemoryPathRefs({ tags: memory.tags })) {
       if (isUrlField && this.isExcluded({ url: ref })) return true;
-      if (!isUrlField && this.isExcluded({ path: ref })) return true;
+      if (!isUrlField) {
+        if (this.isExcluded({ path: ref })) return true;
+        const urlCand = extractUrlCandidateFromRef(ref);
+        if (urlCand && this.isExcluded({ url: urlCand })) return true;
+      }
     }
+    const rawExcerptTrimmed = memory.sourceExcerpt?.trim() ?? "";
     for (const fieldText of [
       memory.text,
       ...(memory.points ?? []),
@@ -1784,8 +2053,17 @@ export class ExclusionPolicy {
           }
         }
       }
-      for (const { ref, isUrlField } of extractMemoryPathRefs({ sourceExcerpt: trimmed })) {
-        if (isUrlField && this.isExcluded({ url: ref })) return true;
+      if (trimmed === rawExcerptTrimmed) continue;
+      const refs = extractMemoryPathRefs({ sourceExcerpt: trimmed });
+      for (const { ref, isUrlField } of refs) {
+        if (isUrlField) {
+          if (this.isExcluded({ url: ref })) return true;
+        } else {
+          const urlCand = extractUrlCandidateFromRef(ref);
+          if (urlCand && this.isExcluded({ url: urlCand })) return true;
+        }
+      }
+      for (const { ref, isUrlField } of refs) {
         if (!isUrlField && this.isExcluded({ path: ref })) return true;
       }
     }
@@ -1894,8 +2172,13 @@ export function collectPrivacySignalsFromValue(
     const text = value.trim();
     if (!text) return;
     for (const ref of extractMemoryPathRefs({ sourceExcerpt: text })) {
-      if (ref.isUrlField) buckets.urls.add(ref.ref);
-      else buckets.paths.add(ref.ref);
+      if (ref.isUrlField) {
+        buckets.urls.add(ref.ref);
+      } else {
+        buckets.paths.add(ref.ref);
+        const urlCand = extractUrlCandidateFromRef(ref.ref);
+        if (urlCand) buckets.urls.add(urlCand);
+      }
     }
     for (const m of text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
       buckets.urls.add(m);
@@ -1951,6 +2234,8 @@ export function collectPrivacySignalsFromValue(
           )
         ) {
           buckets.paths.add(val);
+          const urlCand = extractUrlCandidateFromRef(val);
+          if (urlCand) buckets.urls.add(urlCand);
         } else if (/^(url|href|link|origin|site|domain|uri)$/.test(lowerKey)) {
           if (/^file:/i.test(val)) buckets.paths.add(val);
           else buckets.urls.add(val);

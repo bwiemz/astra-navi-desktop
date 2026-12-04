@@ -11,7 +11,7 @@ import {
   DataRoutingPolicyViolationError,
   type DataRoutingDecision,
 } from "./dataRoutingPolicy.ts";
-import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import { extractMemoryPathRefs, extractUrlCandidateFromRef } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
@@ -639,8 +639,13 @@ export class ModelRouter {
         ];
         for (const src of sources) {
           for (const ref of extractMemoryPathRefs({ sourceExcerpt: src })) {
-            if (ref.isUrlField) dynamicUrls.add(ref.ref);
-            else dynamicPaths.add(ref.ref);
+            if (ref.isUrlField) {
+              dynamicUrls.add(ref.ref);
+            } else {
+              dynamicPaths.add(ref.ref);
+              const urlCand = extractUrlCandidateFromRef(ref.ref);
+              if (urlCand) dynamicUrls.add(urlCand);
+            }
           }
         }
         const decision = await this.dataRoutingPolicy.evaluateAsync({

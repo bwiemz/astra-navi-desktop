@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
+import { extractUrlCandidateFromRef, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
@@ -567,10 +567,13 @@ export class DataRoutingPolicy {
   evaluate(input: DataRoutingEvaluationInput): DataRoutingDecision {
     const candidateSet = new Set<string>();
     const expandedInputs = new Set<string>();
+    const extraUrls = new Set<string>();
     for (const raw of input.paths ?? []) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const urlCand = extractUrlCandidateFromRef(trimmed);
+      if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
         if (variant) expandedInputs.add(variant);
       }
@@ -597,7 +600,11 @@ export class DataRoutingPolicy {
         }
       }
     }
-    return this.evaluateWithCanonicalPaths([...candidateSet], input);
+    const effectiveInput =
+      extraUrls.size > 0
+        ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
+        : input;
+    return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput);
   }
 
   async evaluateAsync(input: DataRoutingEvaluationInput): Promise<DataRoutingDecision> {
@@ -606,10 +613,13 @@ export class DataRoutingPolicy {
       home: this.home,
     };
     const expandedInputs = new Set<string>();
+    const extraUrls = new Set<string>();
     for (const p of input.paths ?? []) {
       const trimmed = p.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const urlCand = extractUrlCandidateFromRef(trimmed);
+      if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
         if (variant) expandedInputs.add(variant);
       }
@@ -658,7 +668,11 @@ export class DataRoutingPolicy {
         }
       }),
     );
-    return this.evaluateWithCanonicalPaths([...candidateSet], input);
+    const effectiveInput =
+      extraUrls.size > 0
+        ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
+        : input;
+    return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput);
   }
 
   assertAllowed(input: DataRoutingEvaluationInput): DataRoutingDecision {

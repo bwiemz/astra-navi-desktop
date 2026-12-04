@@ -18,7 +18,11 @@ import type { CostAuditLog } from "./costAudit.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
-import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  extractUrlCandidateFromRef,
+  getCrossSlashAtPlusVariants,
+  type ExclusionPolicy,
+} from "./exclusionPolicy.ts";
 import {
   ALL_LOCAL_API_SCOPES,
   DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
@@ -349,20 +353,27 @@ export class LocalApiServer {
       }
     }
     if (this.options.exclusionPolicy) {
+      const urlCand = extractUrlCandidateFromRef(rawRef) ?? extractUrlCandidateFromRef(decodedPct);
       if (
         (isUrlField ||
+          urlCand !== null ||
           /^[a-z][a-z0-9+.-]*:\/\//i.test(rawRef) ||
           /^file:(?:\/|~|[A-Za-z]:)/i.test(rawRef) ||
           /^file:/i.test(decodedPct)) &&
         (this.options.exclusionPolicy.isExcluded({ url: rawRef }) ||
-          this.options.exclusionPolicy.isExcluded({ url: decodedPct }))
+          this.options.exclusionPolicy.isExcluded({ url: decodedPct }) ||
+          (urlCand !== null && this.options.exclusionPolicy.isExcluded({ url: urlCand })))
       ) {
         return false;
       }
-      for (const candidate of variants) {
-        if (this.options.exclusionPolicy.isExcluded({ path: candidate })) {
-          return false;
-        }
+      if (this.options.exclusionPolicy.isExcluded({ path: rawRef })) {
+        return false;
+      }
+      if (
+        decodedPct !== rawRef &&
+        this.options.exclusionPolicy.isExcluded({ path: decodedPct })
+      ) {
+        return false;
       }
     }
     return true;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
 import {
   decodeFileUriInput,
@@ -125,22 +125,73 @@ function expandHomePath(raw: string, home: string): string {
 function canonicalizeAbsPathSync(absPath: string): string {
   let current = absPath;
   for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
+    let next: string | null = null;
+    if (existsSync(current)) {
       try {
-        const real = realpathSync.native(probe);
-        next = tail.length > 0 ? join(real, ...tail) : real;
-        break;
+        next = realpathSync.native(current);
       } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
-          break;
+        // Fall back to ancestor scan on TOCTOU/permission error.
+      }
+    }
+    if (next === null) {
+      const resolved = resolve(current);
+      const root = parse(resolved).root;
+      const rel = resolved.slice(root.length);
+      const segments = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+      if (segments.length <= 8) {
+        let probe = current;
+        const tail: string[] = [];
+        for (;;) {
+          if (existsSync(probe)) {
+            try {
+              const real = realpathSync.native(probe);
+              next = tail.length > 0 ? join(real, ...tail) : real;
+              break;
+            } catch {
+              // Walk up.
+            }
+          }
+          const parent = dirname(probe);
+          if (parent === probe) {
+            next = resolved;
+            break;
+          }
+          tail.unshift(basename(probe));
+          probe = parent;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      } else {
+        let lo = 1;
+        let hi = segments.length - 1;
+        let bestCount = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const prefix = join(root, ...segments.slice(0, mid));
+          if (existsSync(prefix)) {
+            bestCount = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        next = resolved;
+        while (bestCount > 0) {
+          const bestPrefix = join(root, ...segments.slice(0, bestCount));
+          try {
+            const realBase = realpathSync.native(bestPrefix);
+            next = join(realBase, ...segments.slice(bestCount));
+            break;
+          } catch {
+            bestCount -= 1;
+          }
+        }
+        if (bestCount === 0) {
+          try {
+            const realRoot = realpathSync.native(root);
+            next = join(realRoot, ...segments);
+          } catch {
+            next = resolved;
+          }
+        }
       }
     }
     if (next === current) {

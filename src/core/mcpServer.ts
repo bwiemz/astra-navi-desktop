@@ -19,6 +19,7 @@ import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import {
   extractMemoryPathRefs,
+  extractUrlCandidateFromRef,
   getCrossSlashAtPlusVariants,
   type ExclusionPolicy,
   type MemoryRefTarget,
@@ -634,20 +635,24 @@ export class McpServer {
     }
     const exclusionPolicy = this.getExclusionPolicy();
     if (exclusionPolicy) {
+      const urlCand = extractUrlCandidateFromRef(rawRef) ?? extractUrlCandidateFromRef(decodedPct);
       if (
         (isUrlField ||
+          urlCand !== null ||
           /^[a-z][a-z0-9+.-]*:\/\//i.test(rawRef) ||
           /^file:(?:\/|~|[A-Za-z]:)/i.test(rawRef) ||
           /^file:/i.test(decodedPct)) &&
         (exclusionPolicy.isExcluded({ url: rawRef }) ||
-          exclusionPolicy.isExcluded({ url: decodedPct }))
+          exclusionPolicy.isExcluded({ url: decodedPct }) ||
+          (urlCand !== null && exclusionPolicy.isExcluded({ url: urlCand })))
       ) {
         return { allowed: false, isPathLike, canon };
       }
-      for (const candidate of variants) {
-        if (exclusionPolicy.isExcluded({ path: candidate })) {
-          return { allowed: false, isPathLike, canon };
-        }
+      if (exclusionPolicy.isExcluded({ path: rawRef })) {
+        return { allowed: false, isPathLike, canon };
+      }
+      if (decodedPct !== rawRef && exclusionPolicy.isExcluded({ path: decodedPct })) {
+        return { allowed: false, isPathLike, canon };
       }
     }
     return { allowed: true, isPathLike, canon };
