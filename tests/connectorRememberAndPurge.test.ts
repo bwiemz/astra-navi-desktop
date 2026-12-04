@@ -366,7 +366,8 @@ describe("purging connector data removes it from every store and index", () => {
     const confirmed = await cli(dataDir, ["connectors", "purge", "chat", "--yes", "--json"]);
     expect(confirmed.code).toBe(0);
     expect((JSON.parse(confirmed.out) as { memoryIds: string[] }).memoryIds).toEqual([chatNoteId]);
-  });
+    // Several standalone CLI runs each open the store: ~3 s idle, past 5 s on a loaded machine.
+  }, 30_000);
 
   it("clears the RAM-only screen timeline by entry and by connector", async () => {
     const dataDir = await makeTempDir("astra-conn-purge-st-");
