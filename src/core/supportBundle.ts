@@ -107,6 +107,8 @@ const FORBIDDEN_BUNDLE_FIELDS = [
   "authToken",
   "keyPem",
   "privateKeyPem",
+  // Per-plugin connection settings can hold service URLs and tokens (e.g. Home Assistant).
+  "pluginConnections",
   "listeners",
   "localApi",
   "mcpServer",

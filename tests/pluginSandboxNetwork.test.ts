@@ -255,5 +255,25 @@ describe.skipIf(!bwrapReady)(
       expect(res.blocked).toBe(true);
       expect(res.reason).toMatch(/not host:port/);
     });
+
+    it("hands the user's settings to the plugin as context.settings, separate from tool input", async () => {
+      const plugin = signed(
+        "com.astra.net.settings",
+        ["register_tool"],
+        `export default (input, context) => ({ settings: context.settings, input });`,
+      );
+      const res = await sandbox().execute({
+        ...plugin,
+        input: { haToken: "from-the-model" },
+        settings: { haUrl: "http://192.168.50.10:8123", haToken: "from-settings", port: 8123 },
+      });
+      expect(res.reason ?? "").toBe("");
+      expect(res.result).toEqual({
+        settings: { haUrl: "http://192.168.50.10:8123", haToken: "from-settings", port: 8123 },
+        input: { haToken: "from-the-model" },
+      });
+      const none = await sandbox().execute(plugin);
+      expect((none.result as { settings: unknown }).settings).toEqual({});
+    });
   },
 );

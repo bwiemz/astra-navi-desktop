@@ -77,7 +77,14 @@ export interface PluginSandboxExecuteRequest {
    * reachable through the network broker when the plugin declares `connect_mcp` or `read_web`.
    */
   networkDestinations?: readonly string[];
+  /**
+   * Settings the user gave this plugin (for example a service URL and token), passed to the
+   * plugin as `context.settings`. Never taken from tool input, which the model controls.
+   */
+  settings?: Readonly<Record<string, PluginSettingValue>>;
 }
+
+export type PluginSettingValue = string | number | boolean | readonly string[];
 
 export interface PluginSandboxResult {
   ok: boolean;
@@ -826,6 +833,7 @@ export class PluginSandbox {
         ...(telemetryDirs.length > 0 ? { approvedTelemetryDirs: telemetryDirs } : {}),
         ...(vaultRoots && vaultRoots.length > 0 ? { approvedRoots: vaultRoots } : {}),
         ...(renderRoots && renderRoots.length > 0 ? { approvedRenderRoots: renderRoots } : {}),
+        settings: { ...request.settings },
       };
 
       const runnerSrc = [

@@ -378,6 +378,31 @@ export const ConfigSchema = z.object({
         .max(24)
         .default([]),
       enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)).max(32).default([]),
+      /**
+       * What the user has connected each plugin to, keyed by plugin id. `destinations` are the
+       * extra host:port pairs (or http/ws URLs) the plugin may reach through the network broker,
+       * on top of its manifest's mcpServer; `settings` are handed to the plugin as
+       * `context.settings` (for example a Home Assistant URL and token). Empty by default.
+       */
+      pluginConnections: z
+        .record(
+          z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
+          z.object({
+            destinations: z.array(z.string().max(300)).max(8).default([]),
+            settings: z
+              .record(
+                z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
+                z.union([
+                  z.string().max(4000),
+                  z.number(),
+                  z.boolean(),
+                  z.array(z.string().max(400)).max(16),
+                ]),
+              )
+              .default({}),
+          }),
+        )
+        .default({}),
     })
     .prefault({}),
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
