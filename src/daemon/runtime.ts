@@ -428,12 +428,22 @@ function unlessAborted<T>(
   });
 }
 
+/**
+ * Upgrades the package database already on this PC knows of, or null when that cannot be
+ * told. Read with `pacman -Qu`, which works from the local copy only: `checkupdates`, used
+ * before, downloads fresh package lists from the mirrors, and nothing leaves the machine
+ * unasked. The count is as fresh as the user's last `pacman -Sy`.
+ */
 async function pendingUpdates(): Promise<number | null> {
   try {
-    const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
+    const { stdout } = await execFileAsync("pacman", ["-Qu"], { timeout: 25_000 });
     return stdout.split("\n").filter((line) => line.trim().length > 0).length;
   } catch (error) {
-    return (error as { code?: number }).code === 2 ? 0 : null;
+    // `pacman -Qu` exits 1, saying nothing, when there is nothing to upgrade.
+    const failed = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    const said = `${String(failed.stdout ?? "")}${String(failed.stderr ?? "")}`;
+    const quiet = said.trim() === "";
+    return failed.code === 1 && quiet ? 0 : null;
   }
 }
 
@@ -3228,7 +3238,9 @@ export class AstraDaemon {
             .join(" ")}`
         : "No problems found.",
     ];
-    if (updates !== null) parts.push(`Software updates waiting: ${updates}`);
+    if (updates !== null) {
+      parts.push(`Software updates waiting, by the package list as last refreshed: ${updates}`);
+    }
     parts.push(
       dueToday.length > 0
         ? `Reminders for today:\n${dueToday.map((r) => `- ${new Date(r.dueAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} ${r.text}`).join("\n")}`
