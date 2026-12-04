@@ -17,6 +17,7 @@ import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { ConfigStore, type Config } from "../core/config.ts";
 import { SealedConfigSecrets } from "../core/configSecrets.ts";
+import { SessionContinuityManager } from "../core/continuity.ts";
 import { registerSafetySubsystem, type SafetySubsystemHandle } from "../core/costAudit.ts";
 import { registerContinuityAndUxSubsystem } from "../core/crossDevice.ts";
 import {
@@ -58,6 +59,7 @@ import {
   type ListenersRuntimeStatus,
 } from "../core/localApiServer.ts";
 import { McpHub } from "../core/mcpClient.ts";
+import { McpLockfileStore, mcpLockfilePath } from "../core/mcpLockfile.ts";
 import { MemoryStore } from "../core/memory.ts";
 import {
   MemoryConnectorManager,
@@ -171,6 +173,7 @@ import {
   type ProviderAdapter,
   type ProviderKind,
 } from "../core/providers/index.ts";
+import { ramBackedDir } from "../core/ramDir.ts";
 import { Reach } from "../core/reach.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
@@ -429,12 +432,22 @@ function unlessAborted<T>(
   });
 }
 
+/**
+ * Upgrades the package database already on this PC knows of, or null when that cannot be
+ * told. Read with `pacman -Qu`, which works from the local copy only: `checkupdates`, used
+ * before, downloads fresh package lists from the mirrors, and nothing leaves the machine
+ * unasked. The count is as fresh as the user's last `pacman -Sy`.
+ */
 async function pendingUpdates(): Promise<number | null> {
   try {
-    const { stdout } = await execFileAsync("checkupdates", [], { timeout: 25_000 });
+    const { stdout } = await execFileAsync("pacman", ["-Qu"], { timeout: 25_000 });
     return stdout.split("\n").filter((line) => line.trim().length > 0).length;
   } catch (error) {
-    return (error as { code?: number }).code === 2 ? 0 : null;
+    // `pacman -Qu` exits 1, saying nothing, when there is nothing to upgrade.
+    const failed = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    const said = `${String(failed.stdout ?? "")}${String(failed.stderr ?? "")}`;
+    const quiet = said.trim() === "";
+    return failed.code === 1 && quiet ? 0 : null;
   }
 }
 
@@ -487,6 +500,8 @@ export class AstraDaemon {
   private sight: Sight | null = null;
   private noticeWatch: NoticeWatch | null = null;
   private reach: Reach | null = null;
+  /** Hand-off tickets: the one manager the Station and the `continuity.*` RPCs share. */
+  private continuity: SessionContinuityManager | null = null;
   private searchBudget: SearchBudget | null = null;
   private fleet: Fleet | null = null;
   private mcpHub: McpHub | null = null;
@@ -2426,6 +2441,12 @@ export class AstraDaemon {
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
     await this.actions.load();
     await rm(scratchDir(this.dataPath), { recursive: true, force: true }).catch(() => undefined);
+    // Pictures of the screen are kept in memory while they are read, where the system has a
+    // folder for that (Linux: the tmpfs under $XDG_RUNTIME_DIR); elsewhere they go to
+    // scratch/ for that moment. Each is deleted once read; what a crash left is cleared here.
+    const sightDir =
+      (await ramBackedDir(this.dataPath, "sight")) ?? join(scratchDir(this.dataPath), "sight");
+    await rm(sightDir, { recursive: true, force: true }).catch(() => undefined);
 
     let cachedTotalVramBytes: number | null = null;
     try {
@@ -2458,7 +2479,7 @@ export class AstraDaemon {
       },
     });
 
-    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), scratchDir(this.dataPath), {
+    this.sight = new Sight(join(modelsDir(this.dataPath), "speech"), sightDir, {
       adapter: this.platformAdapter ?? undefined,
       gpuBusy: () => (this.gameWatch?.current()?.game ?? null) !== null,
       visionSidecar: this.visionSidecar,
@@ -2480,6 +2501,10 @@ export class AstraDaemon {
     await this.uiBridge.rereadStationAccount?.();
 
     this.semanticResolver = new SemanticResolver(this.config.value.tier10.semanticBridges);
+
+    // One ticket book: a ticket the desktop leaves on sleep is the one a phone claims at the
+    // Station, and one a phone leaves is the one `continuity.claim` finds.
+    this.continuity = new SessionContinuityManager({ enabled: true });
 
     this.reach = new Reach({
       config: this.config,
@@ -2505,6 +2530,7 @@ export class AstraDaemon {
         this.uiBridge.onVoiceStopSpeaking?.();
       },
       onStationChanged: () => this.uiBridge.onPresenceChanged?.(),
+      continuity: this.continuity,
       approvals: {
         cards: () => this.approvalDesk?.cards() ?? [],
         answer: (id, allowed, device) =>
@@ -2553,7 +2579,14 @@ export class AstraDaemon {
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
-    this.mcpHub = new McpHub();
+    // The tools each MCP server was first seen with are pinned in the data folder, sealed,
+    // so a server that changes them is refused after a restart too, not pinned afresh.
+    this.mcpHub = new McpHub({
+      lockfile: new McpLockfileStore({
+        filePath: mcpLockfilePath(this.dataPath),
+        encryptedStore: this.encryptedStore,
+      }),
+    });
     this.uiBridge.setCanAskPassword?.(
       this.environment.commands.has("kdialog") || this.environment.commands.has("zenity"),
     );
@@ -2857,6 +2890,7 @@ export class AstraDaemon {
       registerContinuityAndUxSubsystem(this, {
         coach: this.guidedCoach,
         spatialBinder: this.spatialBinder,
+        ...(this.continuity ? { continuity: this.continuity } : {}),
       });
     }
     if (!this.subsystems.has("ecosystem")) {
@@ -3273,7 +3307,9 @@ export class AstraDaemon {
             .join(" ")}`
         : "No problems found.",
     ];
-    if (updates !== null) parts.push(`Software updates waiting: ${updates}`);
+    if (updates !== null) {
+      parts.push(`Software updates waiting, by the package list as last refreshed: ${updates}`);
+    }
     parts.push(
       dueToday.length > 0
         ? `Reminders for today:\n${dueToday.map((r) => `- ${new Date(r.dueAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} ${r.text}`).join("\n")}`

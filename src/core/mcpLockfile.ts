@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { McpToolDescriptor } from "./mcpClient.ts";
+import { SealedDocument } from "./sealedFile.ts";
 
 /**
  * OWASP MCP03 Tool Integrity Lockfile (`mcp-tools.lock.json`).
@@ -282,6 +284,12 @@ function isValidLockfile(raw: unknown): raw is McpToolsLockfile {
 
 export interface McpLockfileStoreOptions {
   filePath?: string;
+  /**
+   * Seals the lockfile with this store: `mcp-tools.lock.json` is kept as `mcp-tools.lock.enc`
+   * in the store's folder, and a plaintext copy found at `filePath` is sealed and deleted.
+   * Without it, `filePath` is a plain owner-only file.
+   */
+  encryptedStore?: EncryptedStore | null;
   now?: () => Date;
 }
 
@@ -291,12 +299,17 @@ export interface McpLockfileStoreOptions {
  */
 export class McpLockfileStore {
   readonly filePath: string | null;
+  private readonly sealed: SealedDocument | null;
   private readonly now: () => Date;
   private data: McpToolsLockfile;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(options: McpLockfileStoreOptions = {}) {
     this.filePath = options.filePath ?? null;
+    this.sealed =
+      this.filePath && options.encryptedStore
+        ? new SealedDocument(this.filePath, options.encryptedStore)
+        : null;
     this.now = options.now ?? (() => new Date());
     this.data = emptyLockfile(this.now().toISOString());
   }
@@ -314,16 +327,23 @@ export class McpLockfileStore {
     return entry ? cloneCanonicalValue(entry) : undefined;
   }
 
+  /** Throws, leaving nothing pinned in memory changed, when the lockfile is there but unreadable. */
   async load(): Promise<McpToolsLockfile> {
     if (!this.filePath) return this.snapshot();
+    if (this.sealed) {
+      // Throws when the sealed copy is there but does not open.
+      const text = await this.sealed.read();
+      if (text === null) {
+        this.data = emptyLockfile(this.now().toISOString());
+        return this.snapshot();
+      }
+      this.data = this.parseLockfile(text, this.sealed.sealedName);
+      return this.snapshot();
+    }
     try {
       const rawText = await readFile(this.filePath, "utf8");
       await chmod(this.filePath, 0o600).catch(() => undefined);
-      const parsed = JSON.parse(rawText) as unknown;
-      if (!isValidLockfile(parsed)) {
-        throw new Error(`Invalid or tampered MCP lockfile format at "${this.filePath}".`);
-      }
-      this.data = cloneCanonicalValue(parsed);
+      this.data = this.parseLockfile(rawText, this.filePath);
       return this.snapshot();
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -334,13 +354,26 @@ export class McpLockfileStore {
     }
   }
 
+  private parseLockfile(text: string, where: string): McpToolsLockfile {
+    const parsed = JSON.parse(text) as unknown;
+    if (!isValidLockfile(parsed)) {
+      throw new Error(`Invalid or tampered MCP lockfile format at "${where}".`);
+    }
+    return cloneCanonicalValue(parsed);
+  }
+
   async save(): Promise<void> {
     if (!this.filePath) return;
     const target = this.filePath;
+    const sealed = this.sealed;
     const serialized = `${JSON.stringify(this.data, null, 2)}\n`;
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
+        if (sealed) {
+          await sealed.write(serialized);
+          return;
+        }
         await mkdir(dirname(target), { recursive: true });
         const tmp = `${target}.tmp`;
         await writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });

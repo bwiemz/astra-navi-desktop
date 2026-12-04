@@ -1288,12 +1288,12 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     assertZeroAiCalls(res3);
   });
 
-  it("T4-W04: Phone POST /api/command -> CrossDeviceApprovalToken biometric verification -> irreversible ActionPreview -> SSE completion", async () => {
+  it("T4-W04: Phone POST /api/command -> signed-in POST /approve -> irreversible ActionPreview -> SSE completion", async () => {
     const sb = await makeSandbox("t4-w04");
     const approvalMod = await probeTargetModule<MissionApprovalModuleLike>(
       "src/core/missionApproval.ts",
       "MissionApproval",
-      ["ApprovalDesk", "hashApprovalCommand", "mintCrossDeviceApprovalToken"],
+      ["ApprovalDesk"],
     );
     const permsMod = await probeContractTarget<PermissionsModuleLike>("permissions");
     const auditMod = await probeTargetModule<CostAuditModuleLike>(
@@ -1302,7 +1302,6 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       ["CostAuditLog"],
     );
 
-    const tokenSecret = "t4-w04-biometric-hmac-secret";
     const stationRef: { current: TestStationHandle | null } = { current: null };
     const approvals = new approvalMod.ApprovalDesk({
       showAtPc: async () => null,
@@ -1322,7 +1321,6 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
         answer: (id: string, allow: boolean, device: { name: string }) =>
           approvals.answerFromDevice(id, allow, device.name),
       },
-      approvalTokenSecret: tokenSecret,
       onCommand: async (req: { command: string; args: Record<string, unknown> }) => {
         if (req.command === "export_render") {
           const outFile = join(sb.workspaceDir, String(req.args["outPath"] ?? "renders/out.png"));
@@ -1373,20 +1371,12 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       }
     });
     const card = (JSON.parse(approvalEv.data) as { card: { id: string; command: string } }).card;
-    const approvalToken = approvalMod.mintCrossDeviceApprovalToken({
-      approvalId: card.id,
-      actionDigest: approvalMod.hashApprovalCommand(card.command),
-      deviceId: auth.deviceId,
-      attestationType: "biometric",
-      secret: tokenSecret,
-    });
-
     const approveRes = await requestStation(stationHandle.port, "/approve", {
       method: "POST",
       bearerToken: auth.token,
       sessionToken: auth.session,
       expectedServerCertSha256: stationHandle.certSha256 ?? undefined,
-      body: { id: card.id, allow: true, approvalToken },
+      body: { id: card.id, allow: true },
     });
     expect(approveRes.status).toBe(200);
 
@@ -1395,7 +1385,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
       bearerToken: auth.token,
       sessionToken: auth.session,
       expectedServerCertSha256: stationHandle.certSha256 ?? undefined,
-      body: { id: card.id, allow: true, approvalToken },
+      body: { id: card.id, allow: true },
     });
     expect(replayApprove.status).toBe(409);
 

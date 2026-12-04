@@ -2035,6 +2035,11 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     const dispatcher = new xdMod.CrossDeviceDispatcher({
       policyContext: () => ({ workspace: sb.workspaceDir, home: sb.homeDir, visualTaint: taint }),
       household,
+      // Handlers, so what the gates let through runs (a command with none is refused).
+      commandHandlers: {
+        status: () => ({ state: "idle" }),
+        export_render: () => ({ rendered: true }),
+      },
     });
 
     await expect(

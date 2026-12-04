@@ -73,6 +73,21 @@ export class CrossDevicePolicyError extends Error {
   }
 }
 
+/**
+ * A command whose name is known but which nothing on this machine carries out: no handler
+ * was registered for it. It is refused, never reported as done.
+ */
+export class CrossDeviceNotImplementedError extends Error {
+  constructor(command: string) {
+    super(
+      scrubString(
+        `Nothing on this PC carries out "${command}" yet, so it was not run. No handler is registered for it.`,
+      ),
+    );
+    this.name = "CrossDeviceNotImplementedError";
+  }
+}
+
 export interface CrossDeviceCommandRequest {
   command: string;
   params?: Record<string, unknown>;
@@ -168,6 +183,7 @@ export interface CrossDeviceDispatcherDeps {
   now?: () => number;
 }
 
+/** Names a device may send. One with no registered handler is refused, not run (501 at the Station). */
 const DEFAULT_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   "export_render",
   "status",
@@ -583,29 +599,26 @@ export class CrossDeviceDispatcher {
     }
     await this.enforcePathParams(params, policy);
 
+    // A known name with nothing behind it used to come back "completed" with
+    // `{ dispatched: true }` while nothing ran. After the policy checks above (so a
+    // refusal they owe still comes first), it is refused before anything is accepted.
+    const handler = this.handlers.get(command);
+    if (!handler) {
+      throw new CrossDeviceNotImplementedError(command);
+    }
+
     const commandId = randomUUID();
     const deviceId = req.deviceId?.trim() || "paired-device";
     this.onProgress?.({ commandId, command, status: "accepted" });
 
     try {
-      const handler = this.handlers.get(command);
-      let rawResult: unknown;
-      if (handler) {
-        this.onProgress?.({ commandId, command, status: "running" });
-        rawResult = await handler(params, {
-          commandId,
-          command,
-          deviceId,
-          policyContext: policy,
-        });
-      } else {
-        rawResult = {
-          dispatched: true,
-          command,
-          params: sanitizeOutboundPayload(params),
-          workspace: policy.workspace,
-        };
-      }
+      this.onProgress?.({ commandId, command, status: "running" });
+      const rawResult: unknown = await handler(params, {
+        commandId,
+        command,
+        deviceId,
+        policyContext: policy,
+      });
       const sanitizedResult = sanitizeOutboundPayload(rawResult);
       this.onProgress?.({ commandId, command, status: "completed" });
       return {

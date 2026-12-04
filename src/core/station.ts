@@ -17,6 +17,7 @@ import type { TLSSocket } from "node:tls";
 import { redactDataImageUris, SessionContinuityManager } from "./continuity.ts";
 import {
   CrossDeviceDispatcher,
+  CrossDeviceNotImplementedError,
   CrossDevicePolicyError,
   CrossDeviceValidationError,
   sanitizeOutboundPayload,
@@ -28,11 +29,7 @@ import {
   type StationFederation,
 } from "./federation.ts";
 import type { HouseholdIsolationManager, HouseholdRole } from "./household.ts";
-import {
-  hashApprovalCommand,
-  verifyCrossDeviceApprovalToken,
-  type ApprovalCard,
-} from "./missionApproval.ts";
+import type { ApprovalCard } from "./missionApproval.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
 import type { CameraBorrowPurpose } from "./phone.ts";
 import { startMdnsAdvertiser, type MdnsAdvertiserHandle } from "./mdns.ts";
@@ -202,8 +199,6 @@ export interface StationDeps {
   }): Promise<void> | void;
   /** Optional session continuity manager (`POST /api/handoff`). */
   continuity?: SessionContinuityManager;
-  /** Optional HMAC secret for verifying `CrossDeviceApprovalToken` submissions on `POST /approve`. */
-  approvalTokenSecret?: string | Buffer;
   /**
    * Whoever holds a paired device asked for the sign-in password to be reset. Nothing
    * has been changed: the person at the PC is to be told, and may set a new one there.
@@ -687,7 +682,6 @@ export class Station {
       timer: NodeJS.Timeout;
     }
   >();
-  private readonly consumedApprovalTokens = new Map<string, number>();
 
   constructor(deps: StationDeps) {
     this.deps = deps;
@@ -888,7 +882,6 @@ export class Station {
       waiter.reject(new Error("Station stopped."));
     }
     this.cameraWaiters.clear();
-    this.consumedApprovalTokens.clear();
     this.account.signEveryoneOut();
     for (const stream of [...this.streams]) this.closeStream(stream);
     await new Promise<void>((resolve) => {
@@ -1244,33 +1237,9 @@ export class Station {
     if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || typeof allow !== "boolean") {
       throw new Refusal(400, "That is not an answer to a question.");
     }
-    const approvalToken = field(body, "approvalToken");
-    if (approvalToken !== undefined) {
-      const now = this.now();
-      const matchingCard = this.deps.approvals?.cards().find((card) => card.id === id);
-      const valid = verifyCrossDeviceApprovalToken(approvalToken, {
-        expectedApprovalId: id,
-        expectedDeviceId: device.id,
-        ...(matchingCard ? { expectedActionDigest: hashApprovalCommand(matchingCard.command) } : {}),
-        ...(this.deps.approvalTokenSecret !== undefined
-          ? { secret: this.deps.approvalTokenSecret }
-          : {}),
-        now,
-      });
-      if (!valid) {
-        throw new Refusal(403, "Invalid or expired cross-device approval token.");
-      }
-      const tokenObj = approvalToken as Record<string, unknown>;
-      const tokenId = String(tokenObj["tokenId"] ?? "").trim();
-      const expiresAt = Number(tokenObj["expiresAt"] ?? now + 60_000);
-      for (const [seenId, exp] of this.consumedApprovalTokens) {
-        if (exp <= now) this.consumedApprovalTokens.delete(seenId);
-      }
-      if (this.consumedApprovalTokens.has(tokenId)) {
-        throw new Refusal(409, "Cross-device approval token has already been used.");
-      }
-      this.consumedApprovalTokens.set(tokenId, expiresAt);
-    }
+    // No "approval token" is asked for or read. One was once checked here, but only when a
+    // client chose to send it, against a secret no phone was ever given: it gated nothing.
+    // What gates an answer is above: the paired device's token and a signed-in session.
     if (!this.deps.approvals?.answer(id, allow, publicView(device))) {
       throw new Refusal(409, "That question has been answered already, or is no longer asked.");
     }
@@ -1356,6 +1325,9 @@ export class Station {
         ...(receipt.result !== undefined ? { result: receipt.result } : {}),
       });
     } catch (error) {
+      if (error instanceof CrossDeviceNotImplementedError) {
+        throw new Refusal(501, error.message);
+      }
       if (error instanceof CrossDevicePolicyError) {
         throw new Refusal(403, error.message);
       }

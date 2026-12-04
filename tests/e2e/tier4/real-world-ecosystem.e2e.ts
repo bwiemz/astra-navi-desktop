@@ -1689,13 +1689,13 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
     assertNoSecretsInOutput(JSON.stringify(toolRes.content), [bearerToken]);
   });
 
-  it("T4-E06: Deep-focus meeting deferral (AttentionArbiter + Initiative) -> watch-tap CrossDeviceApprovalToken override -> post-meeting digest flush", async () => {
+  it("T4-E06: Deep-focus meeting deferral (AttentionArbiter + Initiative) -> signed-in Station approval from a watch -> post-meeting digest flush", async () => {
     const sb = await makeSandbox("t4-e06");
     const attnMod = await probeContractTarget<AttentionModuleLike>("attention");
     const approvalMod = await probeTargetModule<MissionApprovalModuleLike>(
       "src/core/missionApproval.ts",
       "MissionApproval",
-      ["ApprovalDesk", "hashApprovalCommand", "mintCrossDeviceApprovalToken"],
+      ["ApprovalDesk"],
     );
     const initMod = await probeTargetModule<InitiativeModuleLike>(
       "src/core/initiative.ts",
@@ -1767,7 +1767,6 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
     expect(critDecision.notifyMobile).toBe(true);
     expect(critDecision.wakeGpu).toBe(false);
 
-    const tokenSecret = "t4-e06-watch-tap-secret";
     const stationRef: { current: (TestStationHandle & { station: CustomStationInstance }) | null } =
       {
         current: null,
@@ -1787,7 +1786,6 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
         answer: (id: string, allow: boolean, device: { name: string }) =>
           approvals.answerFromDevice(id, allow, device.name),
       },
-      approvalTokenSecret: tokenSecret,
     });
     stationRef.current = stationHandle;
     const auth = await pairAndSignInStation(stationHandle, { deviceName: "Astra Watch" });
@@ -1829,19 +1827,12 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       }
     });
     const card = (JSON.parse(approvalEv.data) as { card: { id: string; command: string } }).card;
-    const watchToken = approvalMod.mintCrossDeviceApprovalToken({
-      approvalId: card.id,
-      actionDigest: approvalMod.hashApprovalCommand(card.command),
-      deviceId: auth.deviceId,
-      attestationType: "watch_tap",
-      secret: tokenSecret,
-    });
     const approveRes = await requestStation(stationHandle.port, "/approve", {
       method: "POST",
       bearerToken: auth.token,
       sessionToken: auth.session,
       expectedServerCertSha256: stationHandle.certSha256 ?? undefined,
-      body: { id: card.id, allow: true, approvalToken: watchToken },
+      body: { id: card.id, allow: true },
     });
     expect(approveRes.status).toBe(200);
     const outcome = await askPromise;
@@ -2217,7 +2208,8 @@ describe("Tier 4 — Real-World Ecosystem Workloads (T4-E01..T4-E10)", () => {
       expectedServerCertSha256: stationA.certSha256 ?? undefined,
       body: { command: "ping", args: {} },
     });
-    expect(ownerCmd.status).toBe(202);
+    // Past the role gate (a member got 403): refused only because nothing carries out "ping".
+    expect(ownerCmd.status).toBe(501);
 
     // Station-to-station Ed25519 Federation
     const kpA = generateKeyPairSync("ed25519", {

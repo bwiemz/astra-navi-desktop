@@ -2064,7 +2064,7 @@ export class McpHub {
   readonly lockfile: McpLockfileStore;
   readonly sequenceGuard: ToolSequenceGuard;
   private readonly lockfileMode: McpLockfileMode;
-  private lockfileLoaded = false;
+  private lockfileLoading: Promise<void> | null = null;
   private readonly clients = new Map<string, McpClient>();
   private readonly configSnapshots = new Map<string, string>();
   private readonly lastErrors = new Map<string, string>();
@@ -2092,12 +2092,22 @@ export class McpHub {
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard();
   }
 
-  private async ensureLockfileLoaded(): Promise<void> {
-    if (this.lockfileLoaded) return;
-    this.lockfileLoaded = true;
-    if (this.lockfile.filePath) {
-      await this.lockfile.load();
+  /**
+   * Loads the lockfile once. A load that fails is not remembered as done: the next caller
+   * tries again and fails again. Taking it as loaded would leave nothing pinned, and the
+   * next connect would pin whatever each server offers by then.
+   */
+  private ensureLockfileLoaded(): Promise<void> {
+    if (!this.lockfileLoading) {
+      const loading = this.lockfile.filePath
+        ? this.lockfile.load().then(() => undefined)
+        : Promise.resolve();
+      this.lockfileLoading = loading.catch((error: unknown) => {
+        this.lockfileLoading = null;
+        throw error;
+      });
     }
+    return this.lockfileLoading;
   }
 
   private scopeFor(client: McpClient | undefined): McpToolScopeOptions | undefined {
