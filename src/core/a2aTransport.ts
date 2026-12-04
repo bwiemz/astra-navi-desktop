@@ -108,6 +108,11 @@ export interface A2aTransportOptions {
    */
   pinnedPeersOnly?: boolean;
   /**
+   * Accept only the inbound tokens in `peerInboundTokens` (with no peer enrolled yet the
+   * listener runs and refuses every client). `bearerToken` and `tokens` are ignored.
+   */
+  peerTokensOnly?: boolean;
+  /**
    * Run every reply through `policyEngine` as an outbound disclosure to the sender, so the
    * peer's disclosure rules (for example `free_busy_only`) decide what leaves this node.
    */
@@ -405,6 +410,7 @@ export class A2aTransport {
   private readonly peerInboundTokens = new Map<string, string>();
   private readonly baseTokenEntries: readonly ListenerTokenInput[];
   private readonly pinnedPeersOnly: boolean;
+  private readonly peerTokensOnly: boolean;
   private readonly filterResponsesWithPolicy: boolean;
   private tokenRegistry: ListenerTokenRegistry;
   private readonly preAuthLimiter: PerClientRateLimiter;
@@ -472,6 +478,7 @@ export class A2aTransport {
       }
     }
     this.pinnedPeersOnly = options.pinnedPeersOnly === true;
+    this.peerTokensOnly = options.peerTokensOnly === true;
     this.filterResponsesWithPolicy = options.filterResponsesWithPolicy === true;
     this.tls = options.tls;
     this.relayUrl = options.relayUrl;
@@ -480,8 +487,10 @@ export class A2aTransport {
     this.trustedRelays = options.trustedRelays;
     this.mode = options.mode ?? "https";
 
-    const tokenEntries: ListenerTokenInput[] = [...(options.tokens ?? [])];
-    if (options.bearerToken && options.bearerToken.trim()) {
+    const tokenEntries: ListenerTokenInput[] = this.peerTokensOnly
+      ? []
+      : [...(options.tokens ?? [])];
+    if (!this.peerTokensOnly && options.bearerToken && options.bearerToken.trim()) {
       tokenEntries.push({
         id: "a2a_primary",
         label: "Primary A2A Token",
@@ -565,7 +574,7 @@ export class A2aTransport {
         "A2aTransport mTLS requires tls.caPem or at least one pinned peer/client certificate.",
       );
     }
-    if (this.tokenRegistry.size === 0 && !this.pinnedPeersOnly) {
+    if (this.tokenRegistry.size === 0 && !this.pinnedPeersOnly && !this.peerTokensOnly) {
       throw new Error("A2aTransport requires a non-empty bearerToken or tokens list.");
     }
   }

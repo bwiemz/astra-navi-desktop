@@ -1590,7 +1590,6 @@ export function registerEcosystemSubsystem(
                 port: ac.port,
                 lanOptIn: ac.lanOptIn,
                 allowPublicRelay: ac.allowPublicRelay,
-                bearerToken: ac.bearerToken.trim(),
                 ...(ac.caPem?.trim() ? { caPem: ac.caPem.trim() } : {}),
                 ...(ac.allowedClientCertSha256?.length
                   ? { allowedClientCertSha256: ac.allowedClientCertSha256 }
