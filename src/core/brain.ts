@@ -829,6 +829,15 @@ export class Brain {
   }
 
   /** True while a chat turn is actively running. */
+  /**
+   * True while this conversation holds text from outside (a web page, a file, a command's
+   * output). Listeners that hand her data to other programs read it to apply the taint
+   * latch; it clears only when a new conversation starts.
+   */
+  hasReadOutsideText(): boolean {
+    return this.readOutsideText;
+  }
+
   isTurnActive(): boolean {
     return this.turnActive;
   }

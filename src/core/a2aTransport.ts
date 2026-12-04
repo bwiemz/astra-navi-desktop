@@ -637,6 +637,12 @@ export class A2aTransport {
         body: { ok: false, error: "Active visual taint latch blocks A2A exchange." },
       };
     }
+    if (ctx?.readOutsideText === true) {
+      return {
+        status: 403,
+        body: { ok: false, error: "Active taint latch blocks A2A exchange." },
+      };
+    }
 
     if (
       !envelope ||

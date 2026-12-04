@@ -1336,8 +1336,16 @@ export function registerEcosystemSubsystem(
       privateDirs: [ctx.dataDir],
       handsOff: daemon.getConfigStore().value.handsOff,
       sight: daemon.getSight() ?? undefined,
+      // The conversation's taint latch (SECURITY.md §5a): while she holds outside text,
+      // listeners refuse to hand her data to other programs.
+      readOutsideText: daemon.getBrain()?.hasReadOutsideText() === true,
     });
   };
+  /** Wyoming satellites feed her voice input; with her hands off they are refused. */
+  const wyomingGate = (): string | null =>
+    daemon.getConfigStore().value.handsOff
+      ? "Hands-off mode is on: satellite input is refused until it is turned off."
+      : null;
 
   const syncFromConfig = async (cfg: Config, throwOnError = true): Promise<void> => {
     if (!ctxRef) return;
@@ -1555,6 +1563,7 @@ export function registerEcosystemSubsystem(
                     lanOptIn: wc.lanOptIn,
                     authToken: wc.authToken.trim(),
                     bus: eventBus,
+                    inputGate: wyomingGate,
                   });
                 })();
             await nextWyoming.start();
