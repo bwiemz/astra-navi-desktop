@@ -578,7 +578,9 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
     store.settle();
     store.close();
 
-    // 1. Attempt to overwrite & unpin existing owner_direct/pinned memory claiming provenanceClass: "owner_direct"
+    // 1. Attempt to overwrite & unpin existing owner_direct/pinned memory claiming provenanceClass:
+    // "owner_direct": a note already here is never replaced; it is skipped and counted (the
+    // owner's note is checked unchanged and pinned at the end).
     await expect(
       importMemoryBundle({
         dataDir: dir,
@@ -596,7 +598,7 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
           ],
         },
       }),
-    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    ).resolves.toMatchObject({ importedMemories: 0, skippedMemories: 1 });
 
     // 2. Reject ChatML <|im_start|> payload even with owner_direct claim
     await expect(

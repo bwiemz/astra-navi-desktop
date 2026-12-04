@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
 import {
   detectExistingCiphertextSync,
@@ -20,11 +22,9 @@ import {
   MemoryContractError,
   MemoryStore,
   parseReviewDecision,
-  PROVENANCE_CLASSES,
   type BiTemporalEdge,
   type Memory,
   type MemoryKind,
-  type ProvenanceClass,
 } from "./memory.ts";
 import type { MemoryConnectorManager } from "./memoryConnectors/index.ts";
 import {
@@ -37,6 +37,16 @@ import type { MemorySyncBridge } from "./sync/memorySyncBridge.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
 
 export const MEMORY_BUNDLE_SCHEMA = "astra.memory.v1";
+
+/** The JSON-LD `@context` the export writes; a YAML bundle is read as if it carried it. */
+const MEMORY_BUNDLE_CONTEXT = {
+  "@vocab": "https://astranavi.app/schema/memory/v1#",
+  schema: "https://schema.org/",
+  memories: "schema:itemListElement",
+  episodes: "schema:Event",
+  validFrom: "schema:startDate",
+  validUntil: "schema:endDate",
+};
 
 export type MemoryExportFormat = "jsonld" | "markdown" | "yaml";
 
@@ -65,7 +75,6 @@ export interface ImportMemoryBundleOptions {
   secretBackend?: LocalSecretBackendProbe;
   passphrase?: string;
   exclusionPolicy?: ExclusionPolicy;
-  preserveProvenance?: boolean;
 }
 
 export interface MemorySubsystemDeps {
@@ -324,14 +333,7 @@ export async function exportMemoryBundle(
 
     return {
       schema: MEMORY_BUNDLE_SCHEMA,
-      "@context": {
-        "@vocab": "https://astranavi.app/schema/memory/v1#",
-        schema: "https://schema.org/",
-        memories: "schema:itemListElement",
-        episodes: "schema:Event",
-        validFrom: "schema:startDate",
-        validUntil: "schema:endDate",
-      },
+      "@context": { ...MEMORY_BUNDLE_CONTEXT },
       exportedAt,
       memories: exportedMemories,
       edges,
@@ -345,18 +347,208 @@ export async function exportMemoryBundle(
   }
 }
 
+/** Kinds of episode this app records; a bundle naming another is refused. */
+const EPISODE_KINDS: readonly EpisodeKind[] = [
+  "proactive_alert",
+  "reminder",
+  "standing_order",
+  "window_action",
+  "routine_offer",
+  "memory_mutation",
+  "dream_consolidation",
+  "contextual_event",
+];
+
+/** Said when asked to import the Markdown export, which is written for reading only. */
+export const MARKDOWN_EXPORT_NOT_IMPORTABLE =
+  "The Markdown export is a copy for reading and cannot be imported. Export as JSON-LD (astra memory export) or YAML (astra memory export --format yaml) to move notes.";
+
+/** The largest exported file `memory.import` reads from a path. */
+const MAX_IMPORT_FILE_BYTES = 64 * 1024 * 1024;
+
+/** The keys the YAML export writes for each list item; any other key is refused. */
+const YAML_ITEM_KEYS: Record<"memories" | "episodes", ReadonlySet<string>> = {
+  memories: new Set(["id", "kind", "text", "provenanceClass", "pinned", "validFrom", "validUntil"]),
+  episodes: new Set(["id", "at", "kind", "summary"]),
+};
+
+function yamlLineError(lineNo: number, what: string): Error {
+  return new Error(`Invalid YAML memory bundle: line ${lineNo} ${what}.`);
+}
+
 /**
- * Validates and imports an `astra.memory.v1` JSON-LD bundle, rejecting malformed schemas,
- * missing `@context`, invalid bi-temporal timestamps, and any `detectMemoryPoisoning` hit
- * before touching disk or SQLite.
+ * Reads the YAML `exportMemoryBundle` writes, and only that: top-level `schema`, `exportedAt`,
+ * `memories` and `episodes`, list items with the keys it writes, every value a JSON scalar.
+ * Anything else is refused by line number, never quoted.
+ */
+function parseYamlBundle(text: string): Record<string, unknown> {
+  const top = new Map<string, unknown>();
+  const lists: Record<"memories" | "episodes", Record<string, unknown>[]> = {
+    memories: [],
+    episodes: [],
+  };
+  const emptied = new Set<string>();
+  let section: "memories" | "episodes" | null = null;
+  let item: Record<string, unknown> | null = null;
+  const scalar = (raw: string, lineNo: number): unknown => {
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      throw yamlLineError(lineNo, "has a value this app does not write");
+    }
+  };
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const lineNo = index + 1;
+    if (line.trim() === "") continue;
+    const topKey = /^([A-Za-z]+):(?: (.+))?$/.exec(line);
+    if (topKey) {
+      const [, key = "", value] = topKey;
+      if (top.has(key)) throw yamlLineError(lineNo, "repeats a top-level key");
+      item = null;
+      if (key === "memories" || key === "episodes") {
+        if (value !== undefined) throw yamlLineError(lineNo, "should start a list");
+        top.set(key, lists[key]);
+        section = key;
+      } else if (key === "schema" || key === "exportedAt") {
+        if (value === undefined) throw yamlLineError(lineNo, "has no value");
+        top.set(key, scalar(value, lineNo));
+        section = null;
+      } else {
+        throw yamlLineError(lineNo, "has a top-level key this app does not write");
+      }
+      continue;
+    }
+    if (section === null || emptied.has(section)) {
+      throw yamlLineError(lineNo, "is not in the form this app writes");
+    }
+    if (line === "  []") {
+      if (lists[section].length > 0) {
+        throw yamlLineError(lineNo, "is not in the form this app writes");
+      }
+      emptied.add(section);
+      continue;
+    }
+    const entry = /^( {2}- | {4})([A-Za-z]+): (.+)$/.exec(line);
+    if (!entry) throw yamlLineError(lineNo, "is not in the form this app writes");
+    const [, lead, key = "", value = ""] = entry;
+    if (lead === "  - ") {
+      item = {};
+      lists[section].push(item);
+    } else if (item === null) {
+      throw yamlLineError(lineNo, "is not inside a list item");
+    }
+    if (!YAML_ITEM_KEYS[section].has(key)) {
+      throw yamlLineError(lineNo, `has a key this app does not write in ${section}`);
+    }
+    if (Object.hasOwn(item, key)) throw yamlLineError(lineNo, "repeats a key");
+    item[key] = scalar(value, lineNo);
+  }
+  if (!top.has("schema") || !top.has("memories")) {
+    throw new Error('Invalid YAML memory bundle: it needs "schema" and "memories".');
+  }
+  // Episode ids in the file are the exporting device's row numbers; the importer never reads them.
+  return {
+    schema: top.get("schema"),
+    "@context": MEMORY_BUNDLE_CONTEXT,
+    memories: lists.memories,
+    episodes: lists.episodes,
+  };
+}
+
+/**
+ * Reads the text of a file `astra memory export` wrote: JSON-LD (or the JSON the `memory.export`
+ * RPC returns, for any format) or YAML. The Markdown export is refused: it is for reading.
+ */
+export function parseMemoryBundleText(text: string): unknown {
+  const body = text.replace(/^\uFEFF/, "");
+  const start = body.trimStart();
+  if (start.startsWith("{")) {
+    try {
+      return JSON.parse(body) as unknown;
+    } catch {
+      // The parser's own message can quote the file; say only what is wrong with it.
+      throw new Error("Invalid memory bundle: the file is not valid JSON.");
+    }
+  }
+  if (start.startsWith("schema:")) return { format: "yaml", yaml: body };
+  if (start.startsWith("#")) throw new Error(MARKDOWN_EXPORT_NOT_IMPORTABLE);
+  throw new Error(
+    "Not a memory bundle: expected the JSON-LD or YAML that astra memory export writes.",
+  );
+}
+
+/** The bundle as an object, whichever form the export took. */
+function normalizeBundleInput(input: unknown): {
+  bundle: Record<string, unknown>;
+  format: "jsonld" | "yaml";
+} {
+  const parsed = typeof input === "string" ? parseMemoryBundleText(input) : input;
+  if (!isRecord(parsed)) {
+    throw new Error("Invalid memory bundle: expected JSON-LD object.");
+  }
+  if (parsed["format"] === "markdown") throw new Error(MARKDOWN_EXPORT_NOT_IMPORTABLE);
+  if (parsed["format"] === "yaml") {
+    if (typeof parsed["yaml"] !== "string") {
+      throw new Error('Invalid memory bundle: "yaml" must be the exported YAML text.');
+    }
+    return { bundle: parseYamlBundle(parsed["yaml"]), format: "yaml" };
+  }
+  return { bundle: parsed, format: "jsonld" };
+}
+
+/** A link to leave out because the policy excludes either end or the fact it states. */
+function edgeExcludedBy(policy: ExclusionPolicy, edge: BiTemporalEdge): boolean {
+  return (
+    isGraphEdgeExcluded(policy, edge) ||
+    policy.isMemoryExcluded({
+      tags: [edge.sourceEntity, edge.targetEntity],
+      text: `${edge.sourceEntity} ${edge.relation} ${edge.targetEntity}`,
+    }) ||
+    policy.isExcluded({ path: edge.sourceEntity }) ||
+    policy.isExcluded({ path: edge.targetEntity }) ||
+    policy.isExcluded({ url: edge.sourceEntity }) ||
+    policy.isExcluded({ url: edge.targetEntity })
+  );
+}
+
+/** What `importMemoryBundle` did with a bundle. */
+export interface ImportMemoryBundleResult {
+  /** The form the bundle was in. */
+  format: "jsonld" | "yaml";
+  importedMemories: number;
+  importedEdges: number;
+  importedEpisodes: number;
+  /**
+   * Notes left as they are here: a note with the same id is already here, the note is excluded,
+   * or a pinned or owner-written note here holds the same subject and field.
+   */
+  skippedMemories: number;
+  /** Links left out: already here, excluded, or not on a note imported now. */
+  skippedEdges: number;
+  /** Episodes left out: already here (same time and summary), excluded, or empty. */
+  skippedEpisodes: number;
+  /** Owner rules in the bundle: exported for reading, never imported. */
+  ownerRulesNotImported: number;
+}
+
+/**
+ * Imports a bundle `exportMemoryBundle` wrote: JSON-LD (the object or its text) or YAML
+ * (`{ format: "yaml", yaml }` or its text). The Markdown export is refused: it is for reading.
+ *
+ * The whole bundle is checked before anything is written, and refused whole when anything in it
+ * is malformed, poisoned, tainted, or marked untrusted, local-only, quarantined or from a
+ * connector. What comes in is marked imported (`source` and `provenanceClass` "imported",
+ * whatever the file claims) and unpinned, so a file never gives its notes trust they did not
+ * have. Nothing here is replaced: a note or link whose id is already here, and a note on the
+ * same subject and field as a pinned or owner-written note here, is skipped and counted. Links
+ * come only with the notes they belong to. Owner rules are never imported. A write that fails
+ * part-way takes out what this import wrote.
  */
 export async function importMemoryBundle(
   options: ImportMemoryBundleOptions,
-): Promise<{ importedMemories: number; importedEdges: number; importedEpisodes: number }> {
-  const raw = options.bundle;
-  if (!isRecord(raw)) {
-    throw new Error("Invalid memory bundle: expected JSON-LD object.");
-  }
+): Promise<ImportMemoryBundleResult> {
+  const { bundle: raw, format } = normalizeBundleInput(options.bundle);
   if (raw["schema"] !== MEMORY_BUNDLE_SCHEMA) {
     throw new Error(
       `Unsupported memory bundle schema "${String(raw["schema"] ?? "")}": expected "${MEMORY_BUNDLE_SCHEMA}".`,
@@ -376,6 +568,7 @@ export async function importMemoryBundle(
   }
 
   const validatedMemories: Memory[] = [];
+  const bundleIds = new Set<string>();
   for (const item of raw["memories"]) {
     if (!isRecord(item)) {
       throw new Error("Invalid memory entry in bundle.");
@@ -430,25 +623,43 @@ export async function importMemoryBundle(
       );
     }
 
-    const rawProv = typeof item["provenanceClass"] === "string" ? item["provenanceClass"] : undefined;
-    if (rawProv === "outside_tainted") {
+    if (item["provenanceClass"] === "outside_tainted") {
       throw new MemoryContractError(
         "TAINTED_WRITE_BLOCKED",
         "Blocked importing outside_tainted memory entry.",
       );
     }
-    const provenanceClass: ProvenanceClass =
-      options.preserveProvenance !== false &&
-      rawProv &&
-      (PROVENANCE_CLASSES as readonly string[]).includes(rawProv)
-        ? (rawProv as ProvenanceClass)
-        : "imported";
+    // The export never writes these; a file that has them did not come from it, and importing
+    // the note without its mark would let it reach a prompt, a peer or the cloud.
+    if (
+      item["quarantined"] === true ||
+      item["tainted"] === true ||
+      item["trust"] === "untrusted" ||
+      item["classification"] === "local-only" ||
+      item["connectorKind"] !== undefined ||
+      isUntrustedOrLocalOnlyMemory({ kind: kindRaw as MemoryKind, tags })
+    ) {
+      throw new MemoryContractError(
+        "TAINTED_WRITE_BLOCKED",
+        "Blocked importing a note marked untrusted, tainted, local-only, quarantined or from a connector.",
+      );
+    }
+
+    const id =
+      typeof item["id"] === "string" && item["id"].trim()
+        ? item["id"].trim()
+        : randomBytes(4).toString("hex");
+    if (bundleIds.has(id)) {
+      throw new Error(`Invalid memory bundle: note "${id}" appears more than once.`);
+    }
+    bundleIds.add(id);
 
     const nowIso = new Date().toISOString();
     const createdAt = typeof item["createdAt"] === "string" ? item["createdAt"] : nowIso;
     const updatedAt = typeof item["updatedAt"] === "string" ? item["updatedAt"] : createdAt;
+    // Marked imported and unpinned, whatever the file claims: a file is not the owner's word.
     validatedMemories.push({
-      id: typeof item["id"] === "string" && item["id"].trim() ? item["id"].trim() : `imp-${validatedMemories.length + 1}`,
+      id,
       kind: kindRaw as MemoryKind,
       text,
       points,
@@ -456,14 +667,13 @@ export async function importMemoryBundle(
       createdAt,
       updatedAt,
       hits: typeof item["hits"] === "number" && Number.isFinite(item["hits"]) ? item["hits"] : 0,
-      ...(typeof item["pinned"] === "boolean" ? { pinned: item["pinned"] } : {}),
       source: "imported",
-      provenanceClass,
+      provenanceClass: "imported",
       ...(reason ? { reason } : {}),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
       ...(typeof item["namespace"] === "string" ? { namespace: item["namespace"] } : {}),
-      ...(typeof item["subject"] === "string" ? { subject: item["subject"] } : {}),
-      ...(typeof item["field"] === "string" ? { field: item["field"] } : {}),
+      ...(subject !== undefined ? { subject } : {}),
+      ...(field !== undefined ? { field } : {}),
       ...(value !== undefined ? { value } : {}),
       validFrom: typeof item["validFrom"] === "string" ? item["validFrom"] : createdAt,
       validUntil: typeof item["validUntil"] === "string" ? item["validUntil"] : null,
@@ -494,6 +704,10 @@ export async function importMemoryBundle(
     if (!summary) continue;
     if (ep["at"] !== undefined && !isValidIsoTimestamp(ep["at"])) {
       throw new Error('Invalid ISO timestamp for episode "at" in bundle.');
+    }
+    const epKind = ep["kind"] ?? "contextual_event";
+    if (typeof epKind !== "string" || !(EPISODE_KINDS as readonly string[]).includes(epKind)) {
+      throw new Error("Unsupported episode kind in bundle.");
     }
     if (ep["provenanceClass"] === "outside_tainted") {
       throw new MemoryContractError(
@@ -562,7 +776,7 @@ export async function importMemoryBundle(
 
     validatedEpisodes.push({
       at: typeof ep["at"] === "string" ? ep["at"] : new Date().toISOString(),
-      kind: (typeof ep["kind"] === "string" ? ep["kind"] : "contextual_event") as EpisodeKind,
+      kind: epKind as EpisodeKind,
       contextBucket:
         typeof ep["contextBucket"] === "string" ? ep["contextBucket"] : "imported:general:any",
       activeApp,
@@ -578,6 +792,7 @@ export async function importMemoryBundle(
   }
   const rawEdges = Array.isArray(raw["edges"]) ? raw["edges"] : [];
   const validatedEdges: BiTemporalEdge[] = [];
+  const bundleEdgeIds = new Set<string>();
   for (const rawEdge of rawEdges) {
     const parsedEdge = BiTemporalEdgeSchema.safeParse(rawEdge);
     if (!parsedEdge.success) {
@@ -606,8 +821,14 @@ export async function importMemoryBundle(
         `Blocked poisoned graph edge during bundle import (${edgePoison.category}).`,
       );
     }
-    validatedEdges.push(edge);
+    if (bundleEdgeIds.has(edge.id)) {
+      throw new Error(`Invalid memory bundle: link "${edge.id}" appears more than once.`);
+    }
+    bundleEdgeIds.add(edge.id);
+    validatedEdges.push({ ...edge, provenanceClass: "imported" });
   }
+  const ownerRulesNotImported = Array.isArray(raw["ownerRules"]) ? raw["ownerRules"].length : 0;
+  const emptyEpisodes = rawEpisodes.length - validatedEpisodes.length;
 
   const dataDir = resolve(options.dataDir);
   const dbPath = join(dataDir, "her.db");
@@ -645,67 +866,135 @@ export async function importMemoryBundle(
       await memoryStore.load();
     }
     const episodic = options.episodicGraph ?? new EpisodicGraph(store);
+    const policies = [options.exclusionPolicy, memoryStore.getExclusionPolicy()].filter(
+      (p): p is ExclusionPolicy => p !== undefined && p !== null,
+    );
 
-    let importedMemories = 0;
-    const excludedMemoryIds = new Set<string>();
-    for (const mem of validatedMemories) {
-      if (options.exclusionPolicy?.isMemoryExcluded(mem)) {
-        excludedMemoryIds.add(mem.id);
-        continue;
-      }
-      await memoryStore.applyExternalRecord(mem, { allowOverwriteProtected: false });
-      importedMemories += 1;
-    }
+    // Everything to write is decided before the first write.
+    const here = memoryStore.allHistory();
+    const idsHere = new Set(here.map((m) => m.id));
+    const slotOf = (m: Memory): string | null =>
+      m.subject && m.field ? JSON.stringify([m.namespace ?? "", m.subject, m.field]) : null;
+    const protectedSlots = new Set(
+      here
+        .filter(
+          (m) =>
+            isActiveMemory(m) && (m.pinned === true || inferProvenanceClass(m) === "owner_direct"),
+        )
+        .map(slotOf)
+        .filter((slot): slot is string => slot !== null),
+    );
+    const nowMs = Date.now();
+    const memoriesToWrite = validatedMemories.filter((mem) => {
+      if (idsHere.has(mem.id)) return false;
+      if (policies.some((p) => p.isMemoryExcluded(mem))) return false;
+      const until = mem.validUntil ? Date.parse(mem.validUntil) : Number.POSITIVE_INFINITY;
+      const slot = until > nowMs ? slotOf(mem) : null;
+      return slot === null || !protectedSlots.has(slot);
+    });
 
-    let importedEdges = 0;
-    for (const edge of validatedEdges) {
-      if (edge.factId !== null && excludedMemoryIds.has(edge.factId)) continue;
-      if (
-        options.exclusionPolicy &&
-        (options.exclusionPolicy.isMemoryExcluded({
-          tags: [edge.sourceEntity, edge.targetEntity],
-          text: `${edge.sourceEntity} ${edge.relation} ${edge.targetEntity}`,
-        }) ||
-          options.exclusionPolicy.isExcluded({ path: edge.sourceEntity }) ||
-          options.exclusionPolicy.isExcluded({ path: edge.targetEntity }) ||
-          options.exclusionPolicy.isExcluded({ url: edge.sourceEntity }) ||
-          options.exclusionPolicy.isExcluded({ url: edge.targetEntity }))
-      ) {
-        continue;
-      }
-      await memoryStore.restoreEdgeRecord(edge);
-      importedEdges += 1;
-    }
+    const importingIds = new Set(memoriesToWrite.map((m) => m.id));
+    const edgeIdsHere = new Set(
+      memoryStore
+        .getEdges({
+          includeInvalidated: true,
+          includeQuarantined: true,
+          includeOutsideTainted: true,
+          includeExcluded: true,
+        })
+        .map((e) => e.id),
+    );
+    const edgesToWrite = validatedEdges.filter(
+      (edge) =>
+        edge.factId !== null &&
+        importingIds.has(edge.factId) &&
+        !edgeIdsHere.has(edge.id) &&
+        !policies.some((p) => edgeExcludedBy(p, edge)),
+    );
 
-    let importedEpisodes = 0;
-    const existingEps = episodic.queryEpisodes({ includeInvalidated: true, limit: 500 });
-    for (const ep of validatedEpisodes) {
-      if (options.exclusionPolicy?.isEpisodeExcluded(ep)) {
-        continue;
+    const episodeKey = (ep: { at: string; summary: string }): string =>
+      JSON.stringify([ep.at, ep.summary]);
+    const episodesHere = new Set(
+      episodic.queryEpisodes({ includeInvalidated: true, limit: 500 }).map(episodeKey),
+    );
+    const episodesToWrite = validatedEpisodes.filter((ep) => {
+      const key = episodeKey(ep);
+      if (episodesHere.has(key) || policies.some((p) => p.isEpisodeExcluded(ep))) return false;
+      episodesHere.add(key);
+      return true;
+    });
+
+    const writtenMemoryIds: string[] = [];
+    const writtenEpisodeIds: number[] = [];
+    try {
+      for (const mem of memoriesToWrite) {
+        // Noted first: a note put in before its write failed is taken out too.
+        writtenMemoryIds.push(mem.id);
+        await memoryStore.applyExternalRecord(mem, { allowOverwriteProtected: false });
       }
-      const dup = existingEps.some((e) => e.at === ep.at && e.summary === ep.summary);
-      if (dup) continue;
-      episodic.recordEpisode({
-        at: ep.at,
-        kind: ep.kind,
-        contextBucket: ep.contextBucket,
-        activeApp: ep.activeApp,
-        mode: ep.mode,
-        summary: ep.summary,
-        actionKey: ep.actionKey,
-        provenanceClass: "imported",
-        context: ep.context,
-      });
-      importedEpisodes += 1;
+      for (const edge of edgesToWrite) {
+        await memoryStore.restoreEdgeRecord(edge);
+      }
+      for (const ep of episodesToWrite) {
+        writtenEpisodeIds.push(episodic.recordEpisode({ ...ep, provenanceClass: "imported" }));
+      }
+    } catch (error) {
+      // Only I/O is left to fail after the checks above. Take out what this import wrote (every
+      // id here was new, and links go with their notes), then report the failure itself.
+      for (const id of writtenEpisodeIds) {
+        try {
+          episodic.deleteEpisode(id);
+        } catch {
+          // The write failure rethrown below is what the caller needs to see.
+        }
+      }
+      await memoryStore.forgetIds(writtenMemoryIds).catch(() => undefined);
+      throw error;
     }
 
     store.settle();
-    return { importedMemories, importedEdges, importedEpisodes };
+    return {
+      format,
+      importedMemories: memoriesToWrite.length,
+      importedEdges: edgesToWrite.length,
+      importedEpisodes: episodesToWrite.length,
+      skippedMemories: validatedMemories.length - memoriesToWrite.length,
+      skippedEdges: validatedEdges.length - edgesToWrite.length,
+      skippedEpisodes: emptyEpisodes + validatedEpisodes.length - episodesToWrite.length,
+      ownerRulesNotImported,
+    };
   } finally {
     if (localStore && localStore.isOpen) {
       localStore.close();
     }
   }
+}
+
+/**
+ * Reads what `memory.import` was given: an absolute `path` to an exported file (read here, up to
+ * 64 MiB, so a large export need not fit in one IPC frame), or the `bundle` itself.
+ */
+export async function readMemoryImportParams(params: Record<string, unknown>): Promise<unknown> {
+  const path = params["path"];
+  const bundle = params["bundle"];
+  if (path !== undefined && bundle !== undefined) {
+    throw new Error('memory.import takes "path" or "bundle", not both.');
+  }
+  if (path !== undefined) {
+    if (typeof path !== "string" || !isAbsolute(path)) {
+      throw new Error('memory.import "path" must be an absolute path to an exported file.');
+    }
+    const info = await stat(path);
+    if (!info.isFile()) throw new Error(`${path} is not a file.`);
+    if (info.size > MAX_IMPORT_FILE_BYTES) {
+      throw new Error(`${path} is larger than the 64 MiB a memory export can be.`);
+    }
+    return parseMemoryBundleText(await readFile(path, "utf8"));
+  }
+  if (bundle === undefined) {
+    throw new Error('memory.import needs "path" (an exported file) or "bundle".');
+  }
+  return bundle;
 }
 
 function getEpisodic(daemon: AstraDaemon, store: HerStore): EpisodicGraph {
@@ -715,7 +1004,7 @@ function getEpisodic(daemon: AstraDaemon, store: HerStore): EpisodicGraph {
 /**
  * Registers the M2 Owned Memory subsystem (`"memory"`) onto `AstraDaemon`, exposing
  * `memory.search`, `memory.inspect`, `memory.edit`, `memory.episodes`, `memory.export`,
- * and `memory.sync` RPC handlers without modifying `src/daemon/runtime.ts`.
+ * `memory.import`, and `memory.sync` RPC handlers without modifying `src/daemon/runtime.ts`.
  */
 export function registerMemorySubsystem(
   daemon: AstraDaemon,
@@ -962,6 +1251,27 @@ export function registerMemorySubsystem(
             deps.encryptedStore ??
             undefined,
         });
+      },
+
+      // `astra memory import <file>`: what comes in is marked imported and unpinned, nothing here
+      // is replaced, and a file with anything wrong in it is refused before anything is written.
+      "memory.import": async (params) => {
+        const { store, memory, dataDir } = resolveContext();
+        const bundle = await readMemoryImportParams(params);
+        const result = await importMemoryBundle({
+          dataDir,
+          bundle,
+          store,
+          memoryStore: memory,
+          episodicGraph: getEpisodic(daemon, store),
+          exclusionPolicy: deps.exclusionPolicy,
+          encryptedStore:
+            store.getEncryptedStore() ??
+            memory.getEncryptedStore() ??
+            deps.encryptedStore ??
+            undefined,
+        });
+        return { ok: true, ...result };
       },
 
       "memory.sync": async () => {

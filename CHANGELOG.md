@@ -30,6 +30,7 @@ Each fix has a regression test that failed before the fix.
   - Local-only work never reaches an off-machine OpenAI-compatible server.
   - Scrubbing now also covers card numbers, SSNs, IBANs and stated passwords.
 - **Sync:** pairing with a one-time code works end to end between two daemons. Device ids are bound to signing keys. Forgets propagate.
+- **Memory import:** there is now a way to use it: `astra memory import <file>` (the `memory.import` RPC), with `astra memory export [--format jsonld|yaml|markdown] [--out <file>]` to make the file. JSON-LD and YAML exports import; the Markdown export is for reading and is refused with a message. Imported notes, links and episodes are marked `imported` and arrive unpinned, whatever the file claims. A note already here is never replaced, owner rules are not imported, and a file with anything malformed, poisoned or marked untrusted or `local-only` is refused before anything is written.
 - **Workflows and agent queue:**
   - A step runs exactly the invocation that was approved.
   - Pause, cancel, takeover and a 30-minute default timeout stop the running job.
