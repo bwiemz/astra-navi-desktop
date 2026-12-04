@@ -1062,7 +1062,10 @@ export class A2aTransport {
         return;
       }
 
-      const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+      // Only failed sign-ins (bad or missing certificate or token) spend this per-address
+      // budget, so one busy enrolled peer cannot lock out others behind the same address.
+      const preAuthKey = `ip:${clientIp}`;
+      const preAuthRate = this.preAuthLimiter.check(preAuthKey);
       if (!preAuthRate.allowed) {
         sendJson(
           res,
@@ -1075,11 +1078,13 @@ export class A2aTransport {
 
       const tlsSocket = req.socket as TLSSocket;
       if (tlsCfg.caPem && !tlsSocket.authorized) {
+        this.preAuthLimiter.consume(preAuthKey);
         sendJson(res, 401, { ok: false, error: "Client mTLS certificate required or untrusted." });
         return;
       }
       const peerCert = tlsSocket.getPeerCertificate?.(true);
       if (!peerCert || !Buffer.isBuffer(peerCert.raw) || peerCert.raw.length === 0) {
+        this.preAuthLimiter.consume(preAuthKey);
         sendJson(res, 401, { ok: false, error: "Client mTLS certificate required." });
         return;
       }
@@ -1089,12 +1094,14 @@ export class A2aTransport {
         this.allowedClientCertSha256.size > 0 ||
         this.trustedPeerCerts.size > 0;
       if (mustVerifyPins && !this.isPinnedClientCertAllowed(clientCertSha)) {
+        this.preAuthLimiter.consume(preAuthKey);
         sendJson(res, 403, { ok: false, error: "Client mTLS certificate is not authorized." });
         return;
       }
 
       const authIdentity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
       if (!authIdentity) {
+        this.preAuthLimiter.consume(preAuthKey);
         sendJson(res, 401, { ok: false, error: "Unauthorized" });
         return;
       }

@@ -2003,7 +2003,10 @@ export class McpServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
+    // must not lock out the others sharing its address (every loopback client does).
+    const preAuthKey = `ip:${clientIp}`;
+    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
     if (!preAuthRate.allowed) {
       this.sendHttpJson(
         res,
@@ -2016,6 +2019,7 @@ export class McpServer {
 
     const authIdentity = this.authenticateHttpRequest(req.headers.authorization);
     if (!authIdentity) {
+      this.preAuthLimiter.consume(preAuthKey);
       this.sendHttpJson(res, 401, { error: "Unauthorized" });
       return;
     }

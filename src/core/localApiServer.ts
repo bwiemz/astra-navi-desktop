@@ -25,7 +25,13 @@ import {
   type ExclusionPolicy,
 } from "./exclusionPolicy.ts";
 import {
+  ListenerClientTokens,
+  isClientTokenListener,
+  type ClientTokenListener,
+} from "./listenerClientTokens.ts";
+import {
   ALL_LOCAL_API_SCOPES,
+  ALL_MCP_SERVER_SCOPES,
   DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
   ListenerTokenRegistry,
   MCP_STDIO_IN_DAEMON_ERROR,
@@ -820,7 +826,10 @@ export class LocalApiServer {
     }
 
     const clientIp = normalizeClientIp(req.socket?.remoteAddress);
-    const preAuthRate = this.preAuthLimiter.consume(`ip:${clientIp}`);
+    // Only failed sign-ins spend this per-address budget: a busy client with a valid token
+    // must not lock out the others sharing its address (every loopback client does).
+    const preAuthKey = `ip:${clientIp}`;
+    const preAuthRate = this.preAuthLimiter.check(preAuthKey);
     if (!preAuthRate.allowed) {
       this.sendJson(
         res,
@@ -833,6 +842,7 @@ export class LocalApiServer {
 
     const identity = this.tokenRegistry.verify(extractBearerToken(req.headers.authorization));
     if (!identity) {
+      this.preAuthLimiter.consume(preAuthKey);
       this.sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
@@ -1368,6 +1378,26 @@ export function registerEcosystemSubsystem(
     if (!ctxRef) throw new Error("The ecosystem subsystem has not started.");
     return ensureA2aWiring(ctxRef);
   };
+  let clientTokens: ListenerClientTokens | null = null;
+  /** Sealed per-client tokens; null when the daemon has no encrypted store to seal them. */
+  const listenerClients = (ctx: DaemonSubsystemContext): ListenerClientTokens | null => {
+    if (clientTokens) return clientTokens;
+    const encryptedStore = ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined;
+    if (!encryptedStore) return null;
+    clientTokens = new ListenerClientTokens({ encryptedStore });
+    return clientTokens;
+  };
+  const requireListenerClients = (): ListenerClientTokens => {
+    const clients = ctxRef ? listenerClients(ctxRef) : null;
+    if (!clients) throw new Error("Client tokens need the daemon's encrypted store.");
+    return clients;
+  };
+  const clientTokenListener = (raw: unknown): ClientTokenListener => {
+    if (!isClientTokenListener(raw)) {
+      throw new Error('listener must be "localApi", "mcpServer" or "wyoming".');
+    }
+    return raw;
+  };
   const activeA2aPolicy = (): A2aPolicyEngine | null =>
     deps.a2aPolicy ?? a2aWiring?.policy ?? null;
 
@@ -1400,6 +1430,7 @@ export function registerEcosystemSubsystem(
           mc.bearerToken,
           mc.allowedNamespaces,
           mc.allowedVisibilities,
+          listenerClients(ctx)?.signature("mcpServer") ?? "",
         ]);
         if (!mcpServer || sig !== activeMcpSig) {
           if (mcpServer) {
@@ -1416,15 +1447,22 @@ export function registerEcosystemSubsystem(
             if (!mc.bearerToken.trim()) {
               throw new Error("MCP HTTP server requires an explicit bearer token before enabling.");
             }
+            const mcpMemoryScope = {
+              namespaces: mc.allowedNamespaces,
+              visibilities: mc.allowedVisibilities,
+            };
             const nextMcp = new McpServer({
               transport: "http",
               host: normalizedHost,
               port: mc.port,
               bearerToken: mc.bearerToken.trim(),
-              bearerTokenMemoryScope: {
-                namespaces: mc.allowedNamespaces,
-                visibilities: mc.allowedVisibilities,
-              },
+              bearerTokenMemoryScope: mcpMemoryScope,
+              // Each issued client has its own token, identity and rate budget.
+              tokens:
+                listenerClients(ctx)?.tokenInputs("mcpServer", {
+                  scopes: ALL_MCP_SERVER_SCOPES,
+                  memoryScope: mcpMemoryScope,
+                }) ?? [],
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
@@ -1550,7 +1588,13 @@ export function registerEcosystemSubsystem(
         activeWyomingSig = "";
         listenerErrors.wyoming = null;
       } else {
-        const sig = JSON.stringify([wc.lanOptIn, wc.host, wc.port, wc.authToken]);
+        const sig = JSON.stringify([
+          wc.lanOptIn,
+          wc.host,
+          wc.port,
+          wc.authToken,
+          listenerClients(ctx)?.signature("wyoming") ?? "",
+        ]);
         if (!wyomingBridge || sig !== activeWyomingSig) {
           if (wyomingBridge) {
             await wyomingBridge.stop().catch(() => undefined);
@@ -1579,6 +1623,7 @@ export function registerEcosystemSubsystem(
                     port: wc.port,
                     lanOptIn: wc.lanOptIn,
                     authToken: wc.authToken.trim(),
+                    tokens: listenerClients(ctx)?.tokenInputs("wyoming") ?? [],
                     bus: eventBus,
                     inputGate: wyomingGate,
                   });
@@ -1613,6 +1658,7 @@ export function registerEcosystemSubsystem(
           lc.bearerToken,
           lc.allowedNamespaces,
           lc.allowedVisibilities,
+          listenerClients(ctx)?.signature("localApi") ?? "",
         ]);
         if (!localApiServer || sig !== activeLocalApiSig) {
           if (localApiServer) {
@@ -1625,14 +1671,21 @@ export function registerEcosystemSubsystem(
             if (!lc.bearerToken.trim()) {
               throw new Error("Local API listener requires an explicit bearer token before enabling.");
             }
+            const apiMemoryScope = {
+              namespaces: lc.allowedNamespaces,
+              visibilities: lc.allowedVisibilities,
+            };
             const nextLocalApi = new LocalApiServer({
               host: bindCheck.host,
               port: lc.port,
               bearerToken: lc.bearerToken.trim(),
-              bearerTokenMemoryScope: {
-                namespaces: lc.allowedNamespaces,
-                visibilities: lc.allowedVisibilities,
-              },
+              bearerTokenMemoryScope: apiMemoryScope,
+              // Each issued client has its own token, identity and rate budget.
+              tokens:
+                listenerClients(ctx)?.tokenInputs("localApi", {
+                  scopes: ALL_LOCAL_API_SCOPES,
+                  memoryScope: apiMemoryScope,
+                }) ?? [],
               dataDir: ctx.dataDir,
               encryptedStore: ctx.encryptedStore ?? ctx.store.getEncryptedStore() ?? undefined,
               memory: ctx.memory,
@@ -1905,6 +1958,26 @@ export function registerEcosystemSubsystem(
             : {};
         localApiServer?.emitEvent(eventName, data);
         return { ok: true };
+      },
+      "ecosystem.listeners.clients.list": async (params) => ({
+        clients: requireListenerClients().list(clientTokenListener(params["listener"])),
+      }),
+      "ecosystem.listeners.clients.issue": async (params) => {
+        const issued = requireListenerClients().issue(
+          clientTokenListener(params["listener"]),
+          params["label"],
+        );
+        // Restart the listener so the new token is accepted.
+        if (ctxRef) await syncFromConfig(ctxRef.config.value, false);
+        return issued;
+      },
+      "ecosystem.listeners.clients.revoke": async (params) => {
+        const revoked = requireListenerClients().revoke(
+          clientTokenListener(params["listener"]),
+          String(params["id"] ?? ""),
+        );
+        if (revoked && ctxRef) await syncFromConfig(ctxRef.config.value, false);
+        return { revoked };
       },
       "ecosystem.a2a.card": async () => requireA2aWiring().card(),
       "ecosystem.a2a.peers": async () => ({ peers: requireA2aWiring().trust.summaries() }),

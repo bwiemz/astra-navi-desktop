@@ -790,6 +790,27 @@ export class PerClientRateLimiter {
     };
   }
 
+  /**
+   * Reports whether `key` is over its limit without counting this call. Lets a listener
+   * refuse a client that has used up its budget of failed sign-ins, while signed-in
+   * requests never spend that shared per-address budget.
+   */
+  check(key: string): RateLimitResult {
+    const now = this.nowFn();
+    const kept = this.pruneKey(key, now);
+    const oldest = kept[0] ?? now;
+    const resetAtMs = oldest + this.windowMs;
+    if (kept.length >= this.limit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil((resetAtMs - now) / 1000)),
+        resetAtMs,
+      };
+    }
+    return { allowed: true, remaining: this.limit - kept.length, retryAfterSeconds: 0, resetAtMs };
+  }
+
   get trackedKeyCount(): number {
     return this.buckets.size;
   }
