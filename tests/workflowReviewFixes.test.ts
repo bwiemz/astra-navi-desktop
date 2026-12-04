@@ -632,6 +632,57 @@ describe("review: the agent queue can stop work", () => {
     expect(existsSync(late)).toBe(false);
   });
 
+  it("binds a bare step id given to a queued job to the step as it was when queued", async () => {
+    const { dataDir, workspaceDir } = await makeDirs();
+    const cards: StepCard[] = [];
+    const { daemon, rpc } = await startDaemon(dataDir, workspaceDir, {
+      onAskUserStep: async (card) => {
+        cards.push(card);
+        return false;
+      },
+    });
+    const recorder = must(daemon.getWorkflowRecorder(), "recorder");
+    const out = join(workspaceDir, "out.txt");
+    const wf = await saveWorkflow(recorder, "Write Out", [
+      {
+        id: "write",
+        tier: "os_api",
+        tool: "run_command",
+        args: { command: `printf approved > ${JSON.stringify(out)}` },
+      },
+    ]);
+    const list = rpc("queue.list");
+    const queueHeld = async (id: string) =>
+      rpc("queue.enqueue")(
+        { id, title: id, workflowId: wf.id, approvedStepIds: ["write"], requiresApproval: true },
+        RPC_CTX,
+      );
+
+    // Unchanged between queueing and running: the approval covers the step.
+    await queueHeld("job-same");
+    await rpc("queue.resume")({ id: "job-same" }, RPC_CTX);
+    await vi.waitFor(async () => expect((await jobState(list, "job-same"))?.state).toBe("done"));
+    expect(cards).toHaveLength(0);
+    expect(await readFile(out, "utf8")).toBe("approved");
+    await rm(out);
+
+    // Edited (same id, same place) after queueing: not covered; the user is asked, says no.
+    await queueHeld("job-edited");
+    const current = must(await recorder.load(wf.id), "workflow");
+    const step = must(current.steps[0], "step");
+    await recorder.save({
+      ...current,
+      steps: [{ ...step, args: { command: `printf swapped > ${JSON.stringify(out)}` } }],
+    });
+    await rpc("queue.resume")({ id: "job-edited" }, RPC_CTX);
+    await vi.waitFor(async () =>
+      expect((await jobState(list, "job-edited"))?.state).toBe("failed"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.command).toContain("swapped");
+    expect(existsSync(out)).toBe(false);
+  });
+
   it("frees the slots of stopped jobs whose approval question nobody answered", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
     const cards: StepCard[] = [];

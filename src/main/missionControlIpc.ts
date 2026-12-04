@@ -931,6 +931,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 message: "Task runner unavailable for queued task.",
               };
             }
+            // Step approvals are bound now, to what the steps hold when the job is queued: the
+            // job may run much later, and an edit made meanwhile must not ride on them.
+            const approvedStepIds =
+              workflowId && wfRt && req.approvedStepIds
+                ? wfRt.bindStepApprovals
+                  ? await wfRt.bindStepApprovals(workflowId, req.params, req.approvedStepIds)
+                  : req.approvedStepIds
+                : undefined;
             // Steps already finished by an earlier run of this job are not done again on resume.
             let nextStep = 0;
             const run =
@@ -938,7 +946,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 ? async ({ signal }: { signal: AbortSignal }) => {
                     const res = (await wfRt.run(workflowId, req.params ?? {}, {
                       ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
-                      ...(req.approvedStepIds ? { approvedStepIds: req.approvedStepIds } : {}),
+                      ...(approvedStepIds ? { approvedStepIds } : {}),
                       signal,
                       startAtStep: nextStep,
                       onStepComplete: (index) => {

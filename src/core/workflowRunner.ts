@@ -536,6 +536,55 @@ function invocationFingerprint(invocation: WorkflowStepInvocation): string {
  * approval given with this key covers that step and no other, and stops covering it as soon
  * as what it would run changes (other parameters, an edited or repaired step).
  */
+/** True for a key from `workflow.preview` (`<index>:<stepId>@<digest>`), not a bare step id. */
+export function isStepApprovalKey(value: string): boolean {
+  return /^\d+:.+@[0-9a-f]{24}$/.test(value);
+}
+
+/**
+ * Renders a step with these parameters and plans what it would run. `subject` is what an
+ * approval key is computed over: the planned invocation, or for a step that names nothing to
+ * run, its bare args. `subject` is null when the step is refused outright.
+ */
+function renderStepPlan(
+  workflowId: string,
+  step: WorkflowStep,
+  params: Readonly<Record<string, unknown>>,
+): {
+  renderedArgs: Record<string, string | number | boolean>;
+  renderedAction?: string;
+  renderedCommand?: string;
+  plan: ReturnType<typeof planWorkflowStepInvocation>;
+  invocation: WorkflowStepInvocation | null;
+  subject: WorkflowStepInvocation | null;
+} {
+  const renderedArgs = validateAndSubstituteArgs(step, params);
+  const renderedAction = step.action
+    ? substituteTemplateString(step.action, step.id, params)
+    : undefined;
+  const renderedCommand = step.command
+    ? substituteTemplateString(step.command, step.id, params)
+    : undefined;
+  const plan = planWorkflowStepInvocation(
+    workflowId,
+    step,
+    renderedArgs,
+    renderedAction,
+    renderedCommand,
+  );
+  const invocation = plan.ok ? plan.invocation : null;
+  const subject =
+    invocation ?? (plan.ok || plan.nothingToRun ? { tool: "", input: { ...renderedArgs } } : null);
+  return {
+    renderedArgs,
+    ...(renderedAction !== undefined ? { renderedAction } : {}),
+    ...(renderedCommand !== undefined ? { renderedCommand } : {}),
+    plan,
+    invocation,
+    subject,
+  };
+}
+
 export function workflowStepApprovalKey(
   workflowId: string,
   stepIndex: number,
@@ -1749,13 +1798,8 @@ export class WorkflowRunner {
         asks: Verdict[];
       }
   > {
-    const renderedArgs = validateAndSubstituteArgs(step, params);
-    const renderedAction = step.action
-      ? substituteTemplateString(step.action, step.id, params)
-      : undefined;
-    const renderedCommand = step.command
-      ? substituteTemplateString(step.command, step.id, params)
-      : undefined;
+    const { renderedArgs, renderedAction, renderedCommand, plan, invocation, subject } =
+      renderStepPlan(workflow.id, step, params);
     const basePolicy = this.policyContext();
     const overridePolicy =
       typeof options.policyContext === "function"
@@ -1774,16 +1818,8 @@ export class WorkflowRunner {
       reason: `Permission gate blocked step "${step.id}": ${why}`,
     });
 
-    const plan = planWorkflowStepInvocation(
-      workflow.id,
-      step,
-      renderedArgs,
-      renderedAction,
-      renderedCommand,
-    );
     if (!plan.ok && plan.nothingToRun !== true) return refuse(plan.reason);
-    const invocation = plan.ok ? plan.invocation : null;
-    const subject: WorkflowStepInvocation = invocation ?? { tool: "", input: { ...renderedArgs } };
+    if (!subject) return refuse(plan.ok ? "nothing to run." : plan.reason);
 
     if (options.enforcedPathGlobs && options.enforcedPathGlobs.length > 0) {
       const stepPaths = extractPolicyRequestPaths([
@@ -2140,6 +2176,39 @@ export class WorkflowRunner {
     }
 
     return { ok: true, output: execRes.output };
+  }
+
+  /**
+   * Binds step approvals to what each step holds now. A preview key is kept as it is. A bare
+   * step id that names exactly one step becomes that step's key for its current content and
+   * these parameters, so an approval given now does not cover the step once it is edited,
+   * re-recorded or repaired. An id that names no step, or several, approves nothing.
+   * Call this when the approval is given (a queued job runs later), not when the step runs.
+   */
+  async bindStepApprovals(
+    workflowId: string,
+    params: Readonly<Record<string, unknown>>,
+    approvals: readonly string[],
+  ): Promise<string[]> {
+    const keys = new Set(approvals.filter(isStepApprovalKey));
+    const bare = new Set(approvals.filter((a) => !isStepApprovalKey(a)));
+    if (bare.size === 0) return [...keys];
+    const workflow = await this.recorder.load(workflowId);
+    if (!workflow) return [...keys];
+    validateWorkflowParams(workflow, params);
+    for (const id of bare) {
+      const indexes = workflow.steps.flatMap((s, i) => (s.id === id ? [i] : []));
+      const index = indexes[0];
+      const step = index === undefined ? undefined : workflow.steps[index];
+      if (indexes.length !== 1 || index === undefined || !step) continue;
+      try {
+        const { subject } = renderStepPlan(workflow.id, step, params);
+        if (subject) keys.add(workflowStepApprovalKey(workflow.id, index, step.id, subject));
+      } catch {
+        // A step that cannot be rendered with these parameters is not approved.
+      }
+    }
+    return [...keys];
   }
 
   /**
@@ -3198,19 +3267,10 @@ export function registerWorkspaceWorkflowSubsystem(
     if (!approvedStepIds || approvedStepIds.length === 0) {
       return fallback;
     }
-    const allowedSet = new Set(approvedStepIds);
-    return async (ctx) => {
-      // A key from workflow.preview names this step with exactly this content.
-      if (allowedSet.has(ctx.approvalKey)) return true;
-      // A bare id approves only when it names one step: an id two steps share approves neither.
-      if (
-        allowedSet.has(ctx.step.id) &&
-        ctx.workflow.steps.filter((s) => s.id === ctx.step.id).length === 1
-      ) {
-        return true;
-      }
-      return fallback(ctx);
-    };
+    // Only keys count here: a bare id must be bound to the step's content first
+    // (`bindStepApprovals`), when the approval is given rather than when the step runs.
+    const allowedKeys = new Set(approvedStepIds.filter(isStepApprovalKey));
+    return async (ctx) => (allowedKeys.has(ctx.approvalKey) ? true : fallback(ctx));
   };
 
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
@@ -3277,17 +3337,29 @@ export function registerWorkspaceWorkflowSubsystem(
               stepCount: w.steps.length,
               updatedAt: w.updatedAt,
             })),
-          run: (workflowId, params, options) =>
-            ready.runner.execute(workflowId, params ?? {}, {
+          run: async (workflowId, params, options) => {
+            // Bare ids not bound earlier (by bindStepApprovals) are bound to what the steps
+            // hold now, which is what this run executes.
+            const approvals = options?.approvedStepIds
+              ? await ready.runner.bindStepApprovals(
+                  workflowId,
+                  params ?? {},
+                  options.approvedStepIds,
+                )
+              : undefined;
+            return ready.runner.execute(workflowId, params ?? {}, {
               ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
               ...(options?.signal ? { signal: options.signal } : {}),
               ...(options?.startAtStep !== undefined ? { startAtStep: options.startAtStep } : {}),
               ...(options?.onStepComplete ? { onStepComplete: options.onStepComplete } : {}),
               approveStep: buildApproveStepForIds(
-                options?.approvedStepIds,
+                approvals,
                 options?.approveStep as StepApprovalFn | undefined,
               ),
-            }),
+            });
+          },
+          bindStepApprovals: (workflowId, params, approvals) =>
+            ready.runner.bindStepApprovals(workflowId, params ?? {}, approvals),
           ratifyWorkflow: (workflowId) => ready.runner.ratifyWorkflow(workflowId),
           diff: (workflowId, fromVersion, toVersion) =>
             ready.runner.diff(workflowId, fromVersion, toVersion),
@@ -3375,9 +3447,15 @@ export function registerWorkspaceWorkflowSubsystem(
             ? (params["params"] as Record<string, unknown>)
             : {};
         const dryRun = params["dryRun"] === true;
-        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+        const rawApprovals = Array.isArray(params["approvedStepIds"])
           ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
           : undefined;
+        // Bound now, to what the steps hold when the job is queued: the job may run much
+        // later, and an edit made meanwhile must not ride on this approval.
+        const approvedStepIds =
+          workflowId && rawApprovals
+            ? await r.bindStepApprovals(workflowId, wfParams, rawApprovals)
+            : undefined;
         const principal = rpcCtx?.principal;
 
         // Steps finished in an earlier run of this job: a resume after a pause or a
@@ -3468,8 +3546,11 @@ export function registerWorkspaceWorkflowSubsystem(
             ? (params["params"] as Record<string, unknown>)
             : {};
         const dryRun = params["dryRun"] === true;
-        const approvedStepIds = Array.isArray(params["approvedStepIds"])
+        const rawApprovals = Array.isArray(params["approvedStepIds"])
           ? params["approvedStepIds"].filter((x): x is string => typeof x === "string")
+          : undefined;
+        const approvedStepIds = rawApprovals
+          ? await r.bindStepApprovals(wfId, wfParams, rawApprovals)
           : undefined;
         return principalContextStore.run({ principal: rpcCtx?.principal }, () =>
           r.execute(wfId, wfParams, {

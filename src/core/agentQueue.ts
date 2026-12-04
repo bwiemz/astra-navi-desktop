@@ -481,7 +481,9 @@ export interface WorkspaceWorkflowRuntimeRef {
         dryRun?: boolean;
         /**
          * Step approvals: a key from `workflow.preview` (bound to that step and its exact
-         * content), or a bare step id that names exactly one step of the workflow.
+         * content), or a bare step id that names exactly one step of the workflow. A bare id
+         * is bound to the step's content when `run` is called; for a run that happens later
+         * (a queued job), bind it when the approval is given, with `bindStepApprovals`.
          */
         approvedStepIds?: readonly string[];
         /** Stops the run between and within steps. */
@@ -504,6 +506,15 @@ export interface WorkspaceWorkflowRuntimeRef {
     diff(workflowId: string, fromVersion: number, toVersion: number): Promise<unknown>;
     exportWorkflow(workflowId: string): Promise<string>;
     importWorkflow(rawOrPath: string): Promise<unknown>;
+    /**
+     * Binds bare step ids to the steps' current content (keys pass unchanged), so an approval
+     * given now does not cover a step edited before the run.
+     */
+    bindStepApprovals?(
+      workflowId: string,
+      params: Record<string, unknown> | undefined,
+      approvals: readonly string[],
+    ): Promise<string[]>;
   };
   runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
 }
