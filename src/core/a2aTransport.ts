@@ -493,7 +493,7 @@ export class A2aTransport {
       options.requestTimeoutMs ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
     );
     this.keepAliveTimeoutMs = options.keepAliveTimeoutMs;
-    this.maxConnections = Math.max(4, options.maxConnections ?? 64);
+    this.maxConnections = Math.max(1, Math.trunc(options.maxConnections ?? 64));
 
     const rateLimitPerMinute = Math.max(
       1,

@@ -2292,4 +2292,506 @@ describe("M1.4 Data Routing, Per-Step Policy, Scrubbing & CostAudit Integration 
       }
     }
   });
+
+  it("Tier-5 GAP-3 & GAP-4: LocalEngine.sideQuestion blocks %25%32%66, multi-label, and ASCII-whitespace-split banking URLs off-machine while allowing benign multi-line/tabbed prose", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(dir, "ws");
+    await mkdir(home, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    let cloudFetchCount = 0;
+    const cloudFetchSpy = async (): Promise<Response> => {
+      cloudFetchCount += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-gap34",
+      },
+      dataRoutingPolicy,
+      exclusionPolicy,
+      home,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    for (const blockedPrompt of [
+      "Check https://%25%32%66chase.com/login",
+      "Check target:url://chase.com/login",
+      "Check a:b:https://chase.com/login",
+      "Check https://cha\tse.com/login",
+      "Check https://cha\nse.com/login",
+      "Check https://cha\r\nse.com/login",
+      "Check http://cha\tse.com/login",
+      "Check target://cha\tse.com/login",
+      "Check //cha\tse.com/login",
+    ]) {
+      await expect(engine.sideQuestion("Summarize", blockedPrompt)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    expect(cloudFetchCount).toBe(0);
+
+    // Positive controls: benign multi-line & tabbed prose succeed
+    expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
+      "cloud-ok",
+    );
+    expect(await engine.sideQuestion("Summarize", "https://safe.com\tnotes")).toBe("cloud-ok");
+    expect(cloudFetchCount).toBe(2);
+  });
+
+  it("Tier-5 GAP-5: LocalEngine.sideQuestion blocks WHATWG-whitespace, labeled, and nested hex-encoded file: URIs off-machine while allowing benign file:///tmp/pub/readme.md prose", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(dir, "ws");
+    await mkdir(home, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, paths: ["~/finance/**"] });
+    const dataRoutingPolicy = new DataRoutingPolicy({ home, workspace });
+    let cloudFetchCount = 0;
+    const cloudFetchSpy = async (): Promise<Response> => {
+      cloudFetchCount += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "cloud-ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 60_000,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://api.example.invalid/v1",
+        model: "gpt-test",
+        apiKey: "sk-test-gap5",
+      },
+      dataRoutingPolicy,
+      exclusionPolicy,
+      home,
+      userName: "alice",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    for (const blockedPrompt of [
+      `Check f\tile://${home}/.ssh/id_rsa`,
+      `Check f\rile://${home}/.ssh/id_rsa`,
+      `Check f\nile://${home}/.ssh/id_rsa`,
+      `See!\nf\tile://${home}/.ssh/id_rsa`,
+      `Check file://${home}/fi\tnance/q4.csv`,
+      `Check target:file://${home}/.ssh/id_rsa`,
+      `Check a:b:file://${home}/.ssh/id_rsa`,
+      `Check file%3a///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file%253a///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:/%2f%2f${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:%25%35%63%25%35%63%25%35%63${homeNoSlash}/.ssh/id_rsa`,
+      `Check file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      `See\nf\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+    ]) {
+      await expect(engine.sideQuestion("Summarize", blockedPrompt)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    expect(cloudFetchCount).toBe(0);
+
+    expect(await engine.sideQuestion("Summarize", "See\nfile:///tmp/pub/readme.md")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "See\nfile:\\\\\\tmp\\pub\\readme.md")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "Check \\\\server\\share\\public.txt")).toBe("cloud-ok");
+    expect(await engine.sideQuestion("Summarize", "Visit https://example.com\nand read docs")).toBe(
+      "cloud-ok",
+    );
+    expect(cloudFetchCount).toBe(4);
+  });
+
+  it("Tier-5 GAP-7D: blocks incognito titles, bare banking domains, percent-encoded password managers, and custom ExclusionPolicy rules across Brain.runTurn, sideQuestion, openWorker, and filterHistoryForCloud", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, dataDir: dir });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+    const policy = new DataRoutingPolicy({ home, workspace });
+
+    let cloudCalls = 0;
+    const cloudBodies: string[] = [];
+    const fetchSpy: typeof fetch = async (_input, init) => {
+      cloudCalls += 1;
+      const body = typeof init?.body === "string" ? init.body : "";
+      cloudBodies.push(body);
+      if (body.includes('"stream":false') && body.includes("claimed")) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.includes('"stream":true')) {
+        return sseJsonResponse({ choices: [{ delta: { content: "[[neutral]] Cloud ok." } }] });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-side-ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-openai-gap7d-1234",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const router = new ModelRouter({
+      dataRoutingPolicy: policy,
+      exclusionPolicy,
+      home,
+      userName: "AliceOwner",
+    });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-openai-gap7d-1234",
+        fetchImpl: fetchSpy,
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const brainEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      providerConfigs: () => config.value.providers,
+      home,
+      userName: "AliceOwner",
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    // Seed local history with GAP-7D vectors + 1 clean coding turn to test filterHistoryForCloud
+    await writeFile(
+      join(dir, "history.json"),
+      JSON.stringify([
+        { type: "user", text: "Summarize My Bank - Incognito" },
+        { type: "model", response: ["PRIVATE_TAB_SECRET_CANARY"] },
+        { type: "user", text: "Check chase.com balance" },
+        { type: "model", response: ["CHASE_BARE_SECRET_CANARY"] },
+        { type: "user", text: "Open Kee%50assXC" },
+        { type: "model", response: ["KEEPASS_PCT_SECRET_CANARY"] },
+        { type: "user", text: "Open CustomSecretApp at secret-corp.internal/admin" },
+        { type: "model", response: ["CUSTOM_EXCL_SECRET_CANARY"] },
+        { type: "user", text: "Explain TypeScript generics" },
+        { type: "model", response: ["Generics parameterize types cleanly."] },
+      ]),
+      "utf8",
+    );
+
+    const brainErrors: string[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine: brainEngine,
+      historyFile: join(dir, "history.json"),
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      canPromptOffMachineConsent: false,
+      emit: (ev) => {
+        if (ev.type === "error") brainErrors.push(ev.message);
+      },
+    });
+
+    const attackVectors = [
+      "Summarize My Bank - Incognito",
+      "Check chase.com",
+      "Open Kee%50assXC",
+      "Open CustomSecretApp",
+      "Inspect secret-corp.internal/admin",
+    ];
+    for (const vec of attackVectors) {
+      const beforeErrs = brainErrors.length;
+      brain.send(vec, { cloudConsent: true });
+      await brain.whenIdle();
+      expect(brainErrors.length, vec).toBe(beforeErrs + 1);
+    }
+    expect(cloudCalls).toBe(0);
+
+    // Consented benign turn with allowHistoryTransfer: true transfers ONLY the clean coding turn
+    brain.send("Continue helping with TypeScript generics", {
+      cloudConsent: true,
+      allowHistoryTransfer: true,
+    });
+    await brain.whenIdle();
+    const sentPromptBodies = cloudBodies.filter((b) => !b.includes('"stream":false'));
+    expect(sentPromptBodies).toHaveLength(1);
+    expect(sentPromptBodies[0]).toContain("Explain TypeScript generics");
+    expect(sentPromptBodies[0]).not.toContain("PRIVATE_TAB_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("CHASE_BARE_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("KEEPASS_PCT_SECRET_CANARY");
+    expect(sentPromptBodies[0]).not.toContain("CUSTOM_EXCL_SECRET_CANARY");
+    await brain.dispose();
+
+    // Direct openAi-compatible LocalEngine sideQuestion & openWorker also block all GAP-7D vectors
+    const directCallsBefore = cloudCalls;
+    const remoteEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-gap7d.example.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-remote-gap7d-1234",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      home,
+      userName: "AliceOwner",
+      fetchImpl: fetchSpy,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    for (const vec of attackVectors) {
+      await expect(remoteEngine.sideQuestion("Summarize", vec)).rejects.toThrow(
+        DataRoutingPolicyViolationError,
+      );
+    }
+    const worker = await remoteEngine.openWorker("Research assistant instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      for (const vec of attackVectors) {
+        await expect(worker.session.prompt(vec)).rejects.toThrow(DataRoutingPolicyViolationError);
+      }
+      expect(cloudCalls).toBe(directCallsBefore);
+      const safeSide = await remoteEngine.sideQuestion("Summarize", "Clean TypeScript notes");
+      expect(safeSide).toBe("cloud-side-ok");
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it("Tier-5 GAP-8A: blocks @/%40 + percent-encoded domains across Brain.runTurn, filterHistoryForCloud, assertOffMachinePayloadAllowed, sideQuestion, and openWorker while allowing benign email+domain", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const workspace = join(home, "workspace");
+    await mkdir(workspace, { recursive: true });
+
+    const cloudBodies: string[] = [];
+    let cloudCalls = 0;
+    const fetchSpy = (async (_input: string | URL | Request, init?: RequestInit) => {
+      cloudCalls += 1;
+      const body = typeof init?.body === "string" ? init.body : "";
+      cloudBodies.push(body);
+      if (body.includes('"response_format"') || body.includes("claimed")) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.includes('"stream":true')) {
+        return sseJsonResponse({ choices: [{ delta: { content: "Cloud ok." } }] });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-side-ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const policy = new DataRoutingPolicy({ home, workspace });
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace, urls: ["secret-corp.internal"] });
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      providers: {
+        ...config.value.providers,
+        openai: {
+          ...config.value.providers.openai,
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-4.1",
+          apiKey: "sk-openai-gap8a-1234",
+        },
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const router = new ModelRouter({ dataRoutingPolicy: policy, exclusionPolicy, home });
+    router.registerProvider(
+      new OpenAiAdapter({
+        baseUrl: "https://api.openai.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-openai-gap8a-1234",
+        fetchImpl: fetchSpy,
+      }),
+    );
+    router.bindTask({ taskId: "default", provider: "openai", modelId: "gpt-4.1" });
+
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      providerConfigs: () => config.value.providers,
+      home,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+
+    const gap8Vectors = [
+      "Email alice@example.com about ch%61se.com/login",
+      "Contact alice@example.com re secret-corp%2einternal/admin",
+      "User%40host check ch%61se.com/account",
+    ];
+    const benignControl = "Email alice@example.com about example.com/docs";
+
+    // 1. filterHistoryForCloud & assertOffMachinePayloadAllowed
+    const filtered = await (
+      engine as unknown as {
+        filterHistoryForCloud(
+          h: unknown[],
+          p: string,
+          l: string,
+        ): Promise<Array<{ type: string; text?: string }>>;
+      }
+    ).filterHistoryForCloud(
+      [...gap8Vectors.map((text) => ({ type: "user" as const, text })), { type: "user" as const, text: benignControl }],
+      "openai",
+      "remote-internet",
+    );
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]?.text).toBe(benignControl);
+
+    for (const vec of gap8Vectors) {
+      await expect(
+        (
+          engine as unknown as {
+            assertOffMachinePayloadAllowed(scope: "remote-internet", values: unknown[]): Promise<void>;
+          }
+        ).assertOffMachinePayloadAllowed("remote-internet", [vec]),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+    }
+
+    // 2. Brain.runTurn blocks all GAP-8A vectors before fetch, while allowing benign control
+    const brainErrors: string[] = [];
+    const brain = new Brain({
+      config,
+      memory,
+      environment: makeEnv(home, workspace),
+      engine,
+      historyFile: join(dir, "history.json"),
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      canPromptOffMachineConsent: false,
+      emit: (ev) => {
+        if (ev.type === "error") brainErrors.push(ev.message);
+      },
+    });
+    for (const vec of gap8Vectors) {
+      const prev = brainErrors.length;
+      brain.send(vec, { cloudConsent: true });
+      await brain.whenIdle();
+      expect(brainErrors.length, vec).toBe(prev + 1);
+    }
+    expect(cloudCalls).toBe(0);
+
+    brain.send(benignControl, { cloudConsent: true });
+    await brain.whenIdle();
+    expect(cloudCalls).toBeGreaterThanOrEqual(1);
+    expect(cloudBodies.join("\n")).not.toContain("alice@example.com");
+    await brain.dispose();
+
+    // 3. OpenAI-compatible LocalEngine sideQuestion & openWorker block GAP-8A vectors before fetch
+    const callsAfterBrain = cloudCalls;
+    const remoteEngine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 4096,
+      idleUnloadMs: 0,
+      inference: {
+        provider: "openai-compatible",
+        preset: "custom",
+        baseUrl: "https://remote-gap8a.example.com/v1",
+        model: "gpt-4.1",
+        apiKey: "sk-remote-gap8a-1234",
+      },
+      exclusionPolicy,
+      dataRoutingPolicy: policy,
+      home,
+      fetchImpl: fetchSpy,
+      onStatus: () => undefined,
+      onDownloadUpdate: () => undefined,
+    });
+    const worker = await remoteEngine.openWorker("Research assistant instructions");
+    if (!worker) throw new Error("Expected worker");
+    try {
+      for (const vec of gap8Vectors) {
+        await expect(remoteEngine.sideQuestion("Summarize", vec)).rejects.toThrow(
+          DataRoutingPolicyViolationError,
+        );
+        await expect(worker.session.prompt(vec)).rejects.toThrow(DataRoutingPolicyViolationError);
+      }
+      expect(cloudCalls).toBe(callsAfterBrain);
+      const okSide = await remoteEngine.sideQuestion("Summarize", benignControl);
+      expect(okSide).toBe("cloud-side-ok");
+      expect(cloudBodies[cloudBodies.length - 1]).not.toContain("alice@example.com");
+    } finally {
+      await worker.close();
+    }
+  });
 });

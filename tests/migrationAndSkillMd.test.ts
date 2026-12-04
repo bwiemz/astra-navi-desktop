@@ -9,6 +9,7 @@ import { parseImportCliArgs, runImportCli } from "../scripts/import-agent.ts";
 import { runAgentMigration } from "../src/core/migrationImport.ts";
 import {
   AGENTSKILLS_RELATIVE_DIR,
+  defaultSkillSearchRoots,
   scanMcpServerSecurity,
   scanTextSecurity,
   SkillMdLoader,
@@ -460,5 +461,67 @@ describe("OpenClaw & Hermes Migration Wizard (`astranavi import --from openclaw|
       "Prefers concise technical summaries",
       "Works on TypeScript desktop apps",
     ]);
+  });
+
+  it("honors explicit ASTRA_NAVI_DATA_DIR even when options.home is passed to SkillMdLoader", async () => {
+    const root = await makeTempDir();
+    const isolatedData = join(root, "data-dir");
+    const isolatedHome = join(root, "custom-home");
+    const isolatedWorkspace = join(root, "workspace");
+    const skillDir = join(isolatedData, AGENTSKILLS_RELATIVE_DIR, "env-data-skill");
+    await mkdir(skillDir, { recursive: true });
+    await mkdir(isolatedHome, { recursive: true });
+    await mkdir(isolatedWorkspace, { recursive: true });
+    await writeFile(
+      join(skillDir, "SKILL.md"),
+      [
+        "---",
+        "name: env-data-skill",
+        "description: Discovered from explicit ASTRA_NAVI_DATA_DIR with home set.",
+        "---",
+        "Check environment paths cleanly.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const prevAstra = process.env["ASTRA_NAVI_DATA_DIR"];
+    const prevAiChan = process.env["AI_CHAN_DATA_DIR"];
+    try {
+      process.env["ASTRA_NAVI_DATA_DIR"] = isolatedData;
+      delete process.env["AI_CHAN_DATA_DIR"];
+
+      const rootsWithEnv = defaultSkillSearchRoots({
+        workspaceDir: isolatedWorkspace,
+        home: isolatedHome,
+      });
+      expect(rootsWithEnv).toContain(join(isolatedData, AGENTSKILLS_RELATIVE_DIR));
+
+      const loader = new SkillMdLoader({
+        workspaceDir: isolatedWorkspace,
+        home: isolatedHome,
+      });
+      const index = await loader.discoverIndex();
+      const entry = index.find((s) => s.name === "env-data-skill");
+      expect(entry).toBeDefined();
+      expect(entry?.activatable).toBe(true);
+      expect(entry?.untrusted).toBe(true);
+      expect(entry?.tainted).toBe(true);
+
+      // When neither env var is set and options.home is provided, real user dataDir() stays excluded.
+      delete process.env["ASTRA_NAVI_DATA_DIR"];
+      const rootsWithoutEnv = defaultSkillSearchRoots({
+        workspaceDir: isolatedWorkspace,
+        home: isolatedHome,
+      });
+      expect(rootsWithoutEnv).toEqual([
+        join(isolatedWorkspace, AGENTSKILLS_RELATIVE_DIR),
+        join(isolatedHome, AGENTSKILLS_RELATIVE_DIR),
+      ]);
+    } finally {
+      if (prevAstra === undefined) delete process.env["ASTRA_NAVI_DATA_DIR"];
+      else process.env["ASTRA_NAVI_DATA_DIR"] = prevAstra;
+      if (prevAiChan === undefined) delete process.env["AI_CHAN_DATA_DIR"];
+      else process.env["AI_CHAN_DATA_DIR"] = prevAiChan;
+    }
   });
 });

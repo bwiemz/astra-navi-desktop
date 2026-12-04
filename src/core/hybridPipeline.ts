@@ -1,11 +1,25 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
-import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import {
+  collectOffMachinePrivacySignals,
+  collectPrivacySignalsFromValue,
+  extractDomainCandidates,
+  extractMemoryPathRefs,
+  findExclusionPolicyViolation,
+  type ExclusionPolicy,
+  type PrivacySignalBuckets,
+} from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
-import type { ProviderAdapter, ProviderResponse } from "./providers/types.ts";
+import { isBankingUrl } from "./privacyDefaults.ts";
+import {
+  isLocalOnlyLocality,
+  type ProviderAdapter,
+  type ProviderResponse,
+} from "./providers/types.ts";
 import type { Recall } from "./recall.ts";
+import { safePercentDecode } from "./riskRules.ts";
 import { PRIVATE_KEY_BLOCK_RE, withoutSecrets } from "./secrets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 import type { VaultRagIndex } from "./vaultRag.ts";
@@ -15,8 +29,13 @@ export interface HybridContextItem {
   sourceKind: "screen" | "vault" | "memory" | "document";
   path?: string;
   candidatePaths?: readonly string[];
+  policyPaths?: readonly string[];
   app?: string;
+  apps?: readonly string[];
+  urls?: readonly string[];
+  titles?: readonly string[];
   dataKind?: string;
+  dataKinds?: readonly string[];
   provenance?: ProvenanceClass;
   text: string;
 }
@@ -27,6 +46,8 @@ export interface HybridPipelineRequest {
   items?: readonly HybridContextItem[];
   taskPaths?: readonly string[];
   taskApps?: readonly string[];
+  taskUrls?: readonly string[];
+  taskTitles?: readonly string[];
   taskDataKinds?: readonly string[];
   useVault?: boolean;
   useRecall?: boolean;
@@ -54,13 +75,43 @@ export interface HybridPipelineOptions {
   cloudAdapter?: ProviderAdapter;
   getCloudAdapter?: () => ProviderAdapter | undefined;
   dataRoutingPolicy?: DataRoutingPolicy;
+  exclusionPolicy?: ExclusionPolicy;
   offlineCoordinator?: OfflineCoordinator;
   vaultRag?: VaultRagIndex;
   vaultRoots?: readonly string[];
   recall?: Recall;
-  readLocalScreen?: () => Promise<{ app?: string; title?: string; text: string } | null>;
+  readLocalScreen?: () => Promise<{ app?: string; title?: string; url?: string; text: string } | null>;
   home?: string;
   userName?: string;
+}
+
+function extractUrlsFromTextFields(fields: readonly (string | undefined)[]): string[] {
+  const urls = new Set<string>();
+  for (const field of fields) {
+    const trimmed = field?.trim();
+    if (!trimmed) continue;
+    const decoded = safePercentDecode(trimmed);
+    const variants = decoded !== trimmed ? [trimmed, decoded] : [trimmed];
+    for (const variant of variants) {
+      for (const r of extractMemoryPathRefs({ sourceExcerpt: variant })) {
+        if (r.isUrlField && r.ref.trim()) {
+          urls.add(r.ref.trim());
+        }
+      }
+      for (const m of variant.matchAll(
+        /(?:https?:\/\/|file:(?:\/\/|\/|(?:~|%7e))|file%3a)[^\s"'`()<>[\]{},;]+/gi,
+      )) {
+        const val = m[0]?.trim();
+        if (val) urls.add(val);
+      }
+      for (const candidate of extractDomainCandidates(variant)) {
+        if (isBankingUrl(candidate)) {
+          urls.add(candidate);
+        }
+      }
+    }
+  }
+  return [...urls];
 }
 
 function escapeRegExpLiteral(value: string): string {
@@ -151,6 +202,7 @@ export class HybridPipeline {
   private defaultCloudAdapter?: ProviderAdapter;
   private readonly getCloudAdapter?: () => ProviderAdapter | undefined;
   private readonly policy: DataRoutingPolicy;
+  private exclusionPolicy?: ExclusionPolicy;
   private readonly offlineCoordinator?: OfflineCoordinator;
   private vaultRag?: VaultRagIndex;
   private vaultRoots: readonly string[];
@@ -158,6 +210,7 @@ export class HybridPipeline {
   private readLocalScreen?: () => Promise<{
     app?: string;
     title?: string;
+    url?: string;
     text: string;
   } | null>;
   private readonly home: string;
@@ -168,6 +221,7 @@ export class HybridPipeline {
     this.defaultCloudAdapter = options.cloudAdapter;
     this.getCloudAdapter = options.getCloudAdapter;
     this.policy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
+    this.exclusionPolicy = options.exclusionPolicy;
     this.offlineCoordinator = options.offlineCoordinator;
     this.vaultRag = options.vaultRag;
     this.vaultRoots = options.vaultRoots ?? [];
@@ -181,13 +235,19 @@ export class HybridPipeline {
     this.defaultCloudAdapter = cloudAdapter;
   }
 
+  setExclusionPolicy(exclusionPolicy: ExclusionPolicy | undefined): void {
+    this.exclusionPolicy = exclusionPolicy;
+  }
+
   setVaultRag(vaultRag: VaultRagIndex | undefined, vaultRoots: readonly string[] = []): void {
     this.vaultRag = vaultRag;
     this.vaultRoots = [...vaultRoots];
   }
 
   setReadLocalScreen(
-    reader: (() => Promise<{ app?: string; title?: string; text: string } | null>) | undefined,
+    reader:
+      | (() => Promise<{ app?: string; title?: string; url?: string; text: string } | null>)
+      | undefined,
   ): void {
     this.readLocalScreen = reader;
   }
@@ -239,10 +299,39 @@ export class HybridPipeline {
     if (req.useScreen && this.readLocalScreen) {
       const screen = await this.readLocalScreen().catch(() => null);
       if (screen && screen.text.trim()) {
+        const screenApp = screen.app?.trim();
+        const screenTitle = screen.title?.trim();
+        const screenUrlField = typeof screen.url === "string" ? screen.url.trim() : "";
+        const screenUrls = new Set<string>(
+          extractUrlsFromTextFields([screenUrlField, screenTitle, screen.text]),
+        );
+        if (screenUrlField) {
+          screenUrls.add(screenUrlField);
+        }
+        const screenTitles: string[] = [];
+        if (screenTitle) screenTitles.push(screenTitle);
+        if (screen.text.trim()) screenTitles.push(screen.text.trim());
+        const uniqueScreenTitles = [...new Set(screenTitles)];
+        const screenPolicyPaths = new Set<string>();
+        for (const src of [screenTitle, screen.text]) {
+          if (!src || !src.trim()) continue;
+          for (const r of extractMemoryPathRefs({ sourceExcerpt: src })) {
+            const ref = r.ref.trim();
+            if (!ref) continue;
+            if (r.isUrlField) {
+              screenUrls.add(ref);
+            } else {
+              screenPolicyPaths.add(ref);
+            }
+          }
+        }
         collected.push({
           id: "screen-front",
           sourceKind: "screen",
-          app: screen.app,
+          ...(screenApp ? { app: screenApp, apps: [screenApp] } : {}),
+          ...(uniqueScreenTitles.length > 0 ? { titles: uniqueScreenTitles } : {}),
+          ...(screenUrls.size > 0 ? { urls: [...screenUrls] } : {}),
+          ...(screenPolicyPaths.size > 0 ? { policyPaths: [...screenPolicyPaths] } : {}),
           provenance: "outside_tainted",
           text: `${screen.title ? `Window "${screen.title}": ` : ""}${screen.text}`,
         });
@@ -272,11 +361,31 @@ export class HybridPipeline {
           (roots.length === 1 && roots[0]
             ? resolve(roots[0], hit.relativePath)
             : hit.relativePath);
+        const vaultFields = [hit.heading ?? undefined, hit.snippet]
+          .map((f) => f?.trim())
+          .filter((f): f is string => Boolean(f && f.length > 0));
+        const vaultUrls = new Set<string>(extractUrlsFromTextFields(vaultFields));
+        const vaultTitles = [...new Set(vaultFields)];
+        const vaultPolicyPaths = new Set<string>();
+        for (const field of vaultFields) {
+          for (const r of extractMemoryPathRefs({ sourceExcerpt: field })) {
+            const ref = r.ref.trim();
+            if (!ref) continue;
+            if (r.isUrlField) {
+              vaultUrls.add(ref);
+            } else {
+              vaultPolicyPaths.add(ref);
+            }
+          }
+        }
         collected.push({
           id: `vault:${hit.chunkId}`,
           sourceKind: "vault",
           path: primaryPath,
           candidatePaths,
+          ...(vaultPolicyPaths.size > 0 ? { policyPaths: [...vaultPolicyPaths] } : {}),
+          ...(vaultUrls.size > 0 ? { urls: [...vaultUrls] } : {}),
+          ...(vaultTitles.length > 0 ? { titles: vaultTitles } : {}),
           provenance: "outside_tainted",
           text: hit.snippet,
         });
@@ -293,12 +402,27 @@ export class HybridPipeline {
       for (const item of recalled) {
         const mem = item.memory;
         const candidateSet = new Set<string>();
+        const urlSet = new Set<string>();
+        if (typeof mem.connectorUri === "string" && mem.connectorUri.trim()) {
+          const uri = mem.connectorUri.trim();
+          candidateSet.add(uri);
+          if (/^(?:https?|file):/i.test(uri) || /^file%3a/i.test(uri) || isBankingUrl(uri)) {
+            urlSet.add(uri);
+          }
+          for (const u of extractUrlsFromTextFields([uri])) {
+            urlSet.add(u);
+          }
+        }
         for (const r of extractMemoryPathRefs({
           tags: mem.tags,
           sourceExcerpt: mem.sourceExcerpt,
         })) {
-          if (!r.isUrlField && r.ref.trim()) {
-            candidateSet.add(r.ref.trim());
+          const ref = r.ref.trim();
+          if (!ref) continue;
+          if (r.isUrlField) {
+            urlSet.add(ref);
+          } else {
+            candidateSet.add(ref);
           }
         }
         const textSources = [
@@ -313,23 +437,113 @@ export class HybridPipeline {
         );
         for (const textSrc of textSources) {
           for (const r of extractMemoryPathRefs({ sourceExcerpt: textSrc })) {
-            if (!r.isUrlField && r.ref.trim()) {
-              candidateSet.add(r.ref.trim());
+            const ref = r.ref.trim();
+            if (!ref) continue;
+            if (r.isUrlField) {
+              urlSet.add(ref);
+            } else {
+              candidateSet.add(ref);
             }
           }
         }
-        const appTags = mem.tags
-          .map((t) => t.trim())
-          .filter((t) => t.toLowerCase().startsWith("app:"))
-          .map((t) => t.slice(4).trim())
-          .filter(Boolean);
+        for (const u of extractUrlsFromTextFields([mem.sourceExcerpt, ...textSources])) {
+          urlSet.add(u);
+        }
+        const appTags = [
+          ...new Set(
+            mem.tags
+              .map((t) => t.trim())
+              .filter((t) => t.toLowerCase().startsWith("app:"))
+              .map((t) => t.slice(4).trim())
+              .filter(Boolean),
+          ),
+        ];
+        const titleSet = new Set<string>();
+        for (const rawTag of mem.tags) {
+          const trimmedTag = rawTag.trim();
+          if (!trimmedTag) continue;
+          const decodedTag = safePercentDecode(trimmedTag);
+          const tagVariants = decodedTag !== trimmedTag ? [decodedTag, trimmedTag] : [trimmedTag];
+          for (const tagVariant of tagVariants) {
+            const lowerTag = tagVariant.toLowerCase();
+            if (lowerTag.startsWith("app:") || lowerTag.startsWith("path:")) continue;
+            if (lowerTag.startsWith("url:")) {
+              const payload = tagVariant.slice(4).trim();
+              if (payload) urlSet.add(payload);
+            } else if (lowerTag.startsWith("uri:")) {
+              const payload = tagVariant.slice(4).trim();
+              if (payload) {
+                if (
+                  /^(?:https?|file):/i.test(payload) ||
+                  /^file%3a/i.test(payload) ||
+                  isBankingUrl(payload)
+                ) {
+                  urlSet.add(payload);
+                }
+                for (const u of extractUrlsFromTextFields([payload])) {
+                  urlSet.add(u);
+                }
+              }
+            } else if (lowerTag.startsWith("title:")) {
+              const payload = tagVariant.slice(6).trim();
+              if (payload) titleSet.add(payload);
+            } else {
+              titleSet.add(tagVariant);
+              for (const u of extractUrlsFromTextFields([tagVariant])) {
+                urlSet.add(u);
+              }
+            }
+          }
+        }
+        if (typeof mem.sourceExcerpt === "string" && mem.sourceExcerpt.trim()) {
+          titleSet.add(mem.sourceExcerpt.trim());
+        }
+        for (const textSrc of textSources) {
+          titleSet.add(textSrc.trim());
+        }
+        const itemDataKinds: string[] = [];
+        if (mem.classification === "local-only") {
+          itemDataKinds.push("local-only");
+        }
+        if (mem.connectorKind) {
+          itemDataKinds.push("connector", `connector:${mem.connectorKind}`);
+          if (mem.connectorKind === "screen_timeline") {
+            itemDataKinds.push("screen_timeline");
+          }
+        }
+        if (mem.tainted === true || mem.trust === "untrusted") {
+          itemDataKinds.push("local-only");
+        }
+        for (const tag of mem.tags) {
+          const lower = tag.trim().toLowerCase();
+          if (
+            lower === "connector" ||
+            lower.startsWith("connector:") ||
+            lower === "screen_timeline" ||
+            lower === "local-only" ||
+            lower === "dreaming"
+          ) {
+            itemDataKinds.push(lower);
+          }
+        }
+        const uniqueDataKinds = [...new Set(itemDataKinds)];
+        const itemProvenance: ProvenanceClass =
+          mem.provenanceClass ??
+          (mem.tainted === true || mem.trust === "untrusted" ? "outside_tainted" : "agent_inferred");
         const candidatePaths = [...candidateSet];
+        const urls = [...urlSet];
+        const titles = [...titleSet];
         collected.push({
           id: `memory:${mem.id}`,
           sourceKind: "memory",
           ...(candidatePaths.length > 0 ? { candidatePaths } : {}),
-          ...(appTags[0] ? { app: appTags[0] } : {}),
-          provenance: mem.provenanceClass ?? "agent_inferred",
+          ...(appTags.length > 0 ? { app: appTags[0], apps: appTags } : {}),
+          ...(urls.length > 0 ? { urls } : {}),
+          ...(titles.length > 0 ? { titles } : {}),
+          ...(uniqueDataKinds.length > 0
+            ? { dataKind: uniqueDataKinds[0], dataKinds: uniqueDataKinds }
+            : {}),
+          provenance: itemProvenance,
           text: mem.text,
         });
       }
@@ -347,18 +561,75 @@ export class HybridPipeline {
       (this.offlineCoordinator !== undefined &&
         !this.offlineCoordinator.isProviderLocalityAvailable(cloudAdapter.locality));
 
-    // Check whether the task itself touches local-only paths/apps/dataKinds.
-    const taskDecision = cloudAdapter
-      ? await this.policy.evaluateAsync({
-          paths: req.taskPaths,
-          apps: req.taskApps,
-          dataKinds: req.taskDataKinds,
-          targetProvider: cloudAdapter.id,
-          targetLocality: cloudAdapter.locality,
-        })
-      : null;
+    if (!cloudAdapter || offlineBlocked) {
+      return this.runLocalFallback(req, sorted.slice(0, maxItems), sorted.length, []);
+    }
 
-    if (!cloudAdapter || offlineBlocked || (taskDecision && !taskDecision.allowed)) {
+    const activeExclusion =
+      this.exclusionPolicy ??
+      (this.recall && typeof this.recall.getExclusionPolicy === "function"
+        ? this.recall.getExclusionPolicy()
+        : null) ??
+      null;
+    const cloudLeavesMachine = !isLocalOnlyLocality(cloudAdapter.locality);
+
+    const expandPercentDecodedStrings = (values?: readonly string[]): string[] => {
+      const out: string[] = [];
+      for (const raw of values ?? []) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        out.push(trimmed);
+        const decoded = safePercentDecode(trimmed).trim();
+        if (decoded && decoded !== trimmed) out.push(decoded);
+      }
+      return out;
+    };
+
+    // Screen the task metadata AND req.query for local-only / excluded paths, URLs, apps, titles, and dataKinds.
+    const taskBuckets: PrivacySignalBuckets = {
+      paths: new Set<string>(req.taskPaths?.map((p) => p.trim()).filter(Boolean) ?? []),
+      urls: new Set<string>(req.taskUrls?.map((u) => u.trim()).filter(Boolean) ?? []),
+      apps: new Set<string>(expandPercentDecodedStrings(req.taskApps)),
+      titles: new Set<string>(expandPercentDecodedStrings(req.taskTitles)),
+      dataKinds: new Set<string>(req.taskDataKinds?.map((k) => k.trim()).filter(Boolean) ?? []),
+    };
+    if (req.taskTitles && req.taskTitles.length > 0) {
+      collectOffMachinePrivacySignals(req.taskTitles, taskBuckets, activeExclusion);
+    }
+    const trimmedQuery = req.query.trim();
+    if (trimmedQuery) {
+      collectOffMachinePrivacySignals([trimmedQuery], taskBuckets, activeExclusion);
+      const decodedQuery = safePercentDecode(trimmedQuery).trim();
+      if (decodedQuery && decodedQuery !== trimmedQuery) {
+        collectPrivacySignalsFromValue(decodedQuery, taskBuckets, {
+          treatStringsAsTitles: true,
+          scanAppsInStrings: true,
+          ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
+        });
+      }
+      for (const u of extractUrlsFromTextFields([trimmedQuery])) {
+        taskBuckets.urls.add(u);
+      }
+    }
+
+    const taskDecision = await this.policy.evaluateAsync({
+      paths: taskBuckets.paths.size > 0 ? [...taskBuckets.paths] : undefined,
+      apps: taskBuckets.apps.size > 0 ? [...taskBuckets.apps] : undefined,
+      urls: taskBuckets.urls.size > 0 ? [...taskBuckets.urls] : undefined,
+      titles: taskBuckets.titles.size > 0 ? [...taskBuckets.titles] : undefined,
+      dataKinds: taskBuckets.dataKinds.size > 0 ? [...taskBuckets.dataKinds] : undefined,
+      targetProvider: cloudAdapter.id,
+      targetLocality: cloudAdapter.locality,
+    });
+
+    const taskExcludedByPolicy =
+      cloudLeavesMachine &&
+      activeExclusion !== null &&
+      (findExclusionPolicyViolation(taskBuckets, activeExclusion) !== null ||
+        (trimmedQuery.length > 0 &&
+          activeExclusion.isMemoryExcluded({ text: trimmedQuery, sourceExcerpt: trimmedQuery })));
+
+    if (!taskDecision.allowed || taskExcludedByPolicy) {
       return this.runLocalFallback(req, sorted.slice(0, maxItems), sorted.length, []);
     }
 
@@ -366,26 +637,109 @@ export class HybridPipeline {
     const excludedPaths: string[] = [];
     const eligibleForCloud: HybridContextItem[] = [];
     for (const item of sorted) {
-      const evalPaths =
+      const basePaths =
         item.candidatePaths && item.candidatePaths.length > 0
           ? item.candidatePaths
           : item.path
             ? [item.path]
-            : undefined;
+            : [];
+      const textUrlSet = new Set<string>(extractUrlsFromTextFields([item.text, ...(item.titles ?? [])]));
+      const textExtractedPathsForItem: string[] = [];
+      const itemTextApps = new Set<string>();
+      const itemTextTitles = new Set<string>();
+      if (item.text.trim() || (item.titles && item.titles.length > 0)) {
+        const textBuckets: PrivacySignalBuckets = {
+          paths: new Set<string>(),
+          urls: textUrlSet,
+          apps: itemTextApps,
+          titles: itemTextTitles,
+          dataKinds: new Set<string>(),
+        };
+        collectOffMachinePrivacySignals([item.text, ...(item.titles ?? [])], textBuckets, activeExclusion);
+        const decodedText = safePercentDecode(item.text).trim();
+        if (decodedText && decodedText !== item.text.trim()) {
+          collectPrivacySignalsFromValue(decodedText, textBuckets, {
+            scanAppsInStrings: true,
+            ...(activeExclusion ? { exclusionPolicy: activeExclusion } : {}),
+          });
+        }
+        for (const p of textBuckets.paths) {
+          textExtractedPathsForItem.push(p);
+        }
+      }
+      const mergedPaths = [
+        ...new Set(
+          [...basePaths, ...(item.policyPaths ?? []), ...textExtractedPathsForItem]
+            .map((p) => p.trim())
+            .filter(Boolean),
+        ),
+      ];
+      const evalPaths = mergedPaths.length > 0 ? mergedPaths : undefined;
+      const evalDataKinds = [
+        ...(item.dataKind ? [item.dataKind] : []),
+        ...(item.dataKinds ?? []),
+      ];
+      const evalApps = [
+        ...new Set([
+          ...expandPercentDecodedStrings([
+            ...(item.app ? [item.app] : []),
+            ...(item.apps ?? []),
+          ]),
+          ...itemTextApps,
+        ]),
+      ];
+      const evalUrls = [
+        ...new Set(
+          [...(item.urls ?? []), ...textUrlSet]
+            .map((u) => u.trim())
+            .filter(Boolean),
+        ),
+      ];
+      const evalTitles = [
+        ...new Set([
+          ...expandPercentDecodedStrings(item.titles),
+          ...(item.text.trim() ? [item.text.trim()] : []),
+          ...itemTextTitles,
+        ]),
+      ];
       const itemDecision = await this.policy.evaluateAsync({
         paths: evalPaths,
-        apps: item.app ? [item.app] : undefined,
-        dataKinds: item.dataKind ? [item.dataKind] : undefined,
+        apps: evalApps.length > 0 ? evalApps : undefined,
+        urls: evalUrls.length > 0 ? evalUrls : undefined,
+        titles: evalTitles.length > 0 ? evalTitles : undefined,
+        dataKinds: evalDataKinds.length > 0 ? [...new Set(evalDataKinds)] : undefined,
         provenance: item.provenance ? [item.provenance] : undefined,
         targetProvider: cloudAdapter.id,
         targetLocality: cloudAdapter.locality,
       });
-      if (!itemDecision.allowed) {
+      const itemExcludedByPolicy =
+        cloudLeavesMachine &&
+        activeExclusion !== null &&
+        ((evalPaths !== undefined && evalPaths.some((p) => activeExclusion.isExcluded({ path: p }))) ||
+          evalApps.some((a) => activeExclusion.isExcluded({ app: a })) ||
+          evalUrls.some((u) => activeExclusion.isExcluded({ url: u })) ||
+          evalTitles.some((t) => activeExclusion.isExcluded({ title: t })) ||
+          (item.text.trim().length > 0 &&
+            activeExclusion.isMemoryExcluded({ text: item.text, sourceExcerpt: item.text })));
+      if (!itemDecision.allowed || itemExcludedByPolicy) {
         const firstCandidate = item.candidatePaths?.[0];
+        const matchedBankUrl =
+          itemDecision.matchedRuleId === "default-banking-sites"
+            ? (evalUrls.find((u) => isBankingUrl(u)) ?? evalUrls[0])
+            : undefined;
         if (item.path) excludedPaths.push(item.path);
+        else if (matchedBankUrl) excludedPaths.push(matchedBankUrl);
         else if (firstCandidate) excludedPaths.push(firstCandidate);
-        else if (item.app) excludedPaths.push(`app:${item.app}`);
-        else excludedPaths.push(item.id);
+        else if (evalApps[0]) excludedPaths.push(`app:${evalApps[0]}`);
+        else if (evalUrls[0]) excludedPaths.push(evalUrls[0]);
+        else if (
+          item.policyPaths?.[0] &&
+          itemDecision.matchedRuleId !== "default-private-windows" &&
+          itemDecision.matchedRuleId !== "default-banking-sites" &&
+          itemDecision.matchedRuleId !== "default-password-managers"
+        ) {
+          excludedPaths.push(item.policyPaths[0]);
+        } else excludedPaths.push(item.id);
         continue;
       }
       eligibleForCloud.push(item);

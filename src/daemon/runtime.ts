@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -480,8 +480,8 @@ export class AstraDaemon {
 
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
-    this.dataPath = options.dataDirOverride ?? dataDir();
-    this.workspacePath = options.workspaceDirOverride ?? workspaceDir();
+    this.dataPath = options.dataDirOverride?.trim() || dataDir();
+    this.workspacePath = options.workspaceDirOverride?.trim() || workspaceDir();
     this.bundledRoot =
       options.bundledRoot ?? resolveBundledRoot(options.appRoot ?? process.cwd());
     this.appName = options.appName ?? "Astra Navi";
@@ -1113,6 +1113,7 @@ export class AstraDaemon {
         error: `Hands-off mode blocks plugin execution ("${pluginId}").`,
       };
     }
+    const configuredVaultRoots = this.config.value.wave2.vaultRoots;
     return this.pluginSandbox.execute({
       manifest: verified.manifest,
       signature: verified.signature,
@@ -1120,6 +1121,7 @@ export class AstraDaemon {
       entryPath: verified.entryPath,
       action: toolName,
       input,
+      ...(configuredVaultRoots.length > 0 ? { approvedRoots: configuredVaultRoots } : {}),
       taskId,
       trustMode: "bundled",
       evalContext: policyCtx,
@@ -1983,6 +1985,7 @@ export class AstraDaemon {
     this.compiledSkills = new CompiledSkillStore(join(this.dataPath, "compiled-skills.json"));
     await this.compiledSkills.load();
 
+    await mkdir(this.workspacePath, { recursive: true });
     this.environment = await detectEnvironment(this.workspacePath);
 
     this.portal = new XdgDesktopPortalAdapter();
@@ -2018,9 +2021,20 @@ export class AstraDaemon {
       onStateChange: (state) => this.ipcServer?.broadcastEvent("offline:state", state),
     });
     await this.offlineCoordinator.load();
+    if (this.config.value.offline.autoDetect) {
+      this.offlineCoordinator.refreshFromNetworkInterfaces(this.options.networkInterfaces);
+    }
+
+    const exclusionPolicy = new ExclusionPolicy({
+      home: this.environment.home,
+      workspace: this.environment.workspace,
+      dataDir: this.dataPath,
+    });
+    memory.setExclusionPolicy(exclusionPolicy);
 
     this.modelRouter = new ModelRouter({
       dataRoutingPolicy: this.dataRoutingPolicy,
+      exclusionPolicy,
       offlineCoordinator: this.offlineCoordinator,
       cascadeConfig: {
         enabled: this.config.value.routing.cascadeEnabled || this.config.value.tier10.modelCascade,
@@ -2030,6 +2044,8 @@ export class AstraDaemon {
         escalateOnClaimFlag: true,
       },
       userAddress: () => this.config.value.character.userAddress,
+      home: this.environment.home,
+      userName: this.environment.userName,
       fetchImpl: this.options.fetchImpl,
     });
 
@@ -2037,12 +2053,6 @@ export class AstraDaemon {
       this.platformAdapter
         ? this.platformAdapter.gameDetector.activeFullscreenGame()
         : cardGameOnCard();
-
-    const exclusionPolicy = new ExclusionPolicy({
-      home: this.environment.home,
-      workspace: this.environment.workspace,
-      dataDir: this.dataPath,
-    });
 
     this.engine = new LocalEngine({
       modelsDir: modelsDir(this.dataPath),
@@ -2492,6 +2502,7 @@ export class AstraDaemon {
         cloudAdapter: this.resolvePreferredCloudAdapter(),
         getCloudAdapter: () => this.resolvePreferredCloudAdapter(),
         dataRoutingPolicy: this.dataRoutingPolicy,
+        exclusionPolicy,
         offlineCoordinator: this.offlineCoordinator,
         ...(initialVaultRag
           ? {
@@ -3802,6 +3813,18 @@ export class AstraDaemon {
           taskId,
           ...(Array.isArray(params["taskPaths"])
             ? { taskPaths: params["taskPaths"].filter((p): p is string => typeof p === "string") }
+            : {}),
+          ...(Array.isArray(params["taskApps"])
+            ? { taskApps: params["taskApps"].filter((a): a is string => typeof a === "string") }
+            : {}),
+          ...(Array.isArray(params["taskUrls"])
+            ? { taskUrls: params["taskUrls"].filter((u): u is string => typeof u === "string") }
+            : {}),
+          ...(Array.isArray(params["taskTitles"])
+            ? { taskTitles: params["taskTitles"].filter((t): t is string => typeof t === "string") }
+            : {}),
+          ...(Array.isArray(params["taskDataKinds"])
+            ? { taskDataKinds: params["taskDataKinds"].filter((k): k is string => typeof k === "string") }
             : {}),
           ...(typeof params["useVault"] === "boolean" ? { useVault: params["useVault"] } : {}),
           ...(typeof params["useRecall"] === "boolean" ? { useRecall: params["useRecall"] } : {}),

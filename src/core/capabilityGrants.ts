@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
+import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
 import {
   decodeFileUriInput,
@@ -123,34 +123,122 @@ function expandHomePath(raw: string, home: string): string {
 }
 
 function canonicalizeAbsPathSync(absPath: string): string {
-  let current = absPath;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        const real = realpathSync.native(probe);
-        next = tail.length > 0 ? join(real, ...tail) : real;
+  const finish = (p: string): string => {
+    const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
+  };
+  if (existsSync(absPath)) {
+    try {
+      return finish(realpathSync.native(absPath));
+    } catch {
+      // Fall through to top-down symlink walk.
+    }
+  }
+  const clean = absPath.replace(/\\/g, "/");
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return finish(candidate);
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return finish(candidate);
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) {
-      const posix = next.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-      return process.platform === "win32" ? posix.toLowerCase() : posix;
-    }
-    current = next;
   }
-  const posix = current.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
-  return process.platform === "win32" ? posix.toLowerCase() : posix;
+
+  return finish(buildPath(resolvedSegs));
 }
 
 export function canonicalizeGrantPathSync(

@@ -1403,4 +1403,326 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
     expect(sseBuf).toContain("system.keepalive");
     sseController.abort();
   });
+
+  it("Tier-5 T5-01: blocks arbitrary label:/%2f... excluded banking URLs in memories and episodes", async () => {
+    const dir = await makeTempDir("astra-local-api-t5-01-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+
+    await memory.save({
+      kind: "fact",
+      text: "T5_ALLOWED_FACT",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_TARGET_BYPASS target:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_LINK_BYPASS link:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_EP_HREF href:/%2fchase.com/login",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-ok",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_EP_ALLOWED target:/%2fexample.com/docs",
+    });
+
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const searchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ query: "T5_", limit: 20 }),
+    });
+    expect(searchRes.status).toBe(200);
+    const bodyText = await searchRes.text();
+    expect(bodyText).toContain("T5_ALLOWED_FACT");
+    expect(bodyText).toContain("T5_EP_ALLOWED");
+    expect(bodyText).not.toContain("T5_TARGET_BYPASS");
+    expect(bodyText).not.toContain("T5_LINK_BYPASS");
+    expect(bodyText).not.toContain("T5_EP_HREF");
+  });
+
+  it("Tier-5 GAP-5: filters WHATWG-whitespace, labeled, and nested hex-encoded file: URIs and falls back to memory.getExclusionPolicy()", async () => {
+    const dir = await makeTempDir("astra-local-api-gap5-");
+    const home = join(dir, "home");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+    const rawMemory = new MemoryStore(join(dir, "memory.json"), store);
+    await rawMemory.load();
+    const episodic = new EpisodicGraph(store);
+
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_SAFE_BS See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_TAB_SCHEME",
+      tags: [`f\tile://${home}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_TAB_FINANCE",
+      tags: [`file://${home}/fi\tnance/q4.csv`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_LABEL target:file://${home}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_HEX file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: "GAP5_API_BS_TAB",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_TARGET target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_PCT5C file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await rawMemory.save({
+      kind: "fact",
+      text: `GAP5_API_BS_ALL file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-tab",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_API_EP_TAB f\tile://${home}/.ssh/id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-bs",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_API_EP_BS file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-ok",
+      activeApp: "editor",
+      mode: "active",
+      summary: "GAP5_API_EP_SAFE See\nfile:///tmp/pub/readme.md",
+    });
+
+    // Omit explicit exclusionPolicy on LocalApiServer; verify fallback to memory.getExclusionPolicy()
+    const policiedMemory = new MemoryStore(join(dir, "memory.json"), store, { exclusionPolicy });
+    await policiedMemory.load();
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      memory: policiedMemory,
+      episodicGraph: episodic,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const searchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ query: "GAP5_API_", limit: 20 }),
+    });
+    expect(searchRes.status).toBe(200);
+    const bodyText = await searchRes.text();
+    expect(bodyText).toContain("GAP5_API_SAFE");
+    expect(bodyText).toContain("GAP5_API_SAFE_BS");
+    expect(bodyText).toContain("GAP5_API_EP_SAFE");
+    expect(bodyText).not.toContain("GAP5_API_TAB_SCHEME");
+    expect(bodyText).not.toContain("GAP5_API_TAB_FINANCE");
+    expect(bodyText).not.toContain("GAP5_API_LABEL");
+    expect(bodyText).not.toContain("GAP5_API_HEX");
+    expect(bodyText).not.toContain("GAP5_API_BS1");
+    expect(bodyText).not.toContain("GAP5_API_BS3");
+    expect(bodyText).not.toContain("GAP5_API_BS_TAB");
+    expect(bodyText).not.toContain("GAP5_API_BS_TARGET");
+    expect(bodyText).not.toContain("GAP5_API_BS_PCT5C");
+    expect(bodyText).not.toContain("GAP5_API_BS_ALL");
+    expect(bodyText).not.toContain("GAP5_API_EP_TAB");
+    expect(bodyText).not.toContain("GAP5_API_EP_BS");
+  });
+
+  it("Tier-5 Mixed-Case Tags: blocks MemoryStore.save and filters tag-only backslash/obfuscated file: URI records under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const dir = await makeTempDir("astra-local-api-mixed-");
+    const home = join(dir, "HomeMixed");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    const mixedVectors = [
+      `file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlash}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlash}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlash}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlash}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    const policiedMemory = new MemoryStore(join(dir, "policied-memory.json"), store, {
+      exclusionPolicy,
+    });
+    await policiedMemory.load();
+    for (const tag of mixedVectors) {
+      await expect(
+        policiedMemory.save({
+          kind: "fact",
+          text: "Saved bookmark",
+          tags: [tag],
+          provenanceClass: "owner_direct",
+        }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+
+    const rawMemory = new MemoryStore(join(dir, "memory.json"), store);
+    await rawMemory.load();
+    for (const [idx, tag] of benignControls.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_API_SAFE_${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+    for (const [idx, tag] of mixedVectors.entries()) {
+      await rawMemory.save({
+        kind: "fact",
+        text: `MIXED_API_BLOCK_${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const token = generateListenerToken();
+    const api = new LocalApiServer({
+      memory: rawMemory,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await api.stop();
+      store.close();
+    });
+    await api.start();
+
+    const searchRes = await fetch(`${api.baseUrl}/v1/memory/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ query: "MIXED_API_", limit: 50 }),
+    });
+    expect(searchRes.status).toBe(200);
+    const bodyText = await searchRes.text();
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(bodyText).toContain(`MIXED_API_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(bodyText).not.toContain(`MIXED_API_BLOCK_${idx}`);
+    }
+  });
 });

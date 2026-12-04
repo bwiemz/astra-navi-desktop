@@ -18,7 +18,11 @@ import type { CostAuditLog } from "./costAudit.ts";
 import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import { LocalEventBus } from "./eventBus.ts";
-import { getCrossSlashAtPlusVariants, type ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  extractUrlCandidateFromRef,
+  getCrossSlashAtPlusVariants,
+  type ExclusionPolicy,
+} from "./exclusionPolicy.ts";
 import {
   ALL_LOCAL_API_SCOPES,
   DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
@@ -263,6 +267,10 @@ export class LocalApiServer {
     }
   }
 
+  private getExclusionPolicy(): ExclusionPolicy | undefined {
+    return this.options.exclusionPolicy ?? this.memory?.getExclusionPolicy?.() ?? undefined;
+  }
+
   private isMemoryAllowed(
     m: Memory,
     ctx: PolicyContext = this.resolvePolicyContext(),
@@ -270,7 +278,7 @@ export class LocalApiServer {
   ): boolean {
     if (!isActiveMemory(m) || isUntrustedOrLocalOnlyMemory(m)) return false;
     if (identity && !isMemoryInAccessScope(m, identity.memoryScope)) return false;
-    if (this.options.exclusionPolicy?.isMemoryExcluded(m)) return false;
+    if (this.getExclusionPolicy()?.isMemoryExcluded(m)) return false;
     for (const { ref, isUrlField } of extractMemoryPathRefs(m)) {
       if (!this.isEpisodeRefAllowed(ref, isUrlField, ctx)) {
         return false;
@@ -348,21 +356,29 @@ export class LocalApiServer {
         return false;
       }
     }
-    if (this.options.exclusionPolicy) {
+    const exclusionPolicy = this.getExclusionPolicy();
+    if (exclusionPolicy) {
+      const urlCand = extractUrlCandidateFromRef(rawRef) ?? extractUrlCandidateFromRef(decodedPct);
       if (
         (isUrlField ||
+          urlCand !== null ||
           /^[a-z][a-z0-9+.-]*:\/\//i.test(rawRef) ||
           /^file:(?:\/|~|[A-Za-z]:)/i.test(rawRef) ||
           /^file:/i.test(decodedPct)) &&
-        (this.options.exclusionPolicy.isExcluded({ url: rawRef }) ||
-          this.options.exclusionPolicy.isExcluded({ url: decodedPct }))
+        (exclusionPolicy.isExcluded({ url: rawRef }) ||
+          exclusionPolicy.isExcluded({ url: decodedPct }) ||
+          (urlCand !== null && exclusionPolicy.isExcluded({ url: urlCand })))
       ) {
         return false;
       }
-      for (const candidate of variants) {
-        if (this.options.exclusionPolicy.isExcluded({ path: candidate })) {
-          return false;
-        }
+      if (exclusionPolicy.isExcluded({ path: rawRef })) {
+        return false;
+      }
+      if (
+        decodedPct !== rawRef &&
+        exclusionPolicy.isExcluded({ path: decodedPct })
+      ) {
+        return false;
       }
     }
     return true;
@@ -375,7 +391,7 @@ export class LocalApiServer {
     ) {
       return false;
     }
-    if (this.options.exclusionPolicy?.isEpisodeExcluded(ep)) {
+    if (this.getExclusionPolicy()?.isEpisodeExcluded(ep)) {
       return false;
     }
     const fileUri = ep.context?.fileUri?.trim();
@@ -839,26 +855,36 @@ export class LocalApiServer {
           : 10;
 
       const seenIds = new Set<string>();
+      const rejectedIds = new Set<string>();
       const results: Record<string, unknown>[] = [];
       if (this.memory) {
         for (const hit of this.memory.search(query, limit * 2)) {
-          if (!this.isMemoryAllowed(hit, ctx, identity) || seenIds.has(hit.id)) continue;
+          if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+          if (!this.isMemoryAllowed(hit, ctx, identity)) {
+            rejectedIds.add(hit.id);
+            continue;
+          }
           seenIds.add(hit.id);
           results.push(this.sanitizeMemory(hit));
         }
         const lowerQ = query.trim().toLowerCase();
         for (const candidate of this.memory.all()) {
           if (results.length >= limit) break;
-          if (!this.isMemoryAllowed(candidate, ctx, identity) || seenIds.has(candidate.id)) {
+          if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) {
             continue;
           }
           if (
-            candidate.text.toLowerCase().includes(lowerQ) ||
-            candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+            !candidate.text.toLowerCase().includes(lowerQ) &&
+            !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
           ) {
-            seenIds.add(candidate.id);
-            results.push(this.sanitizeMemory(candidate));
+            continue;
           }
+          if (!this.isMemoryAllowed(candidate, ctx, identity)) {
+            rejectedIds.add(candidate.id);
+            continue;
+          }
+          seenIds.add(candidate.id);
+          results.push(this.sanitizeMemory(candidate));
         }
       }
 
@@ -870,7 +896,7 @@ export class LocalApiServer {
                 limit: Math.min(200, limit * 5),
                 includeInvalidated: false,
                 includeOutsideTainted: false,
-                exclusionPolicy: this.options.exclusionPolicy,
+                exclusionPolicy: this.getExclusionPolicy(),
               })
               .filter((ep) => this.isEpisodeAllowed(ep, ctx))
               .slice(0, limit)

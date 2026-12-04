@@ -1,21 +1,22 @@
-import { realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
+import { isAbsolute, join, parse, resolve, sep } from "node:path";
+import { extractUrlCandidateFromRef, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   CANONICAL_PRIVATE_APPS,
   isBankingUrl,
   isPrivateWindowTitle,
+  normalizeFileUriCandidate,
 } from "./privacyDefaults.ts";
 import type { ProviderKind, ProviderLocality } from "./providers/types.ts";
 import {
-  canonical,
   decodeFileUriInput,
+  expandWindowsEnvPathPrefix,
   isPrivatePath,
   isSensitivePath,
-  resolvePath,
   safePercentDecode,
 } from "./riskRules.ts";
 
@@ -126,6 +127,30 @@ export const DEFAULT_LOCKED_ROUTING_RULES: readonly DataRoutingRule[] = [
     reason: "Banking and financial sites are hard-locked to local execution.",
   },
   {
+    id: "default-dreaming-lock",
+    priority: 1000,
+    dataKinds: ["dreaming"],
+    mode: "local-only",
+    reason: "Idle dreaming consolidation is strictly local-only and never runs on cloud inference.",
+  },
+  {
+    id: "default-connectors-lock",
+    priority: 1000,
+    dataKinds: [
+      "connector",
+      "connector:files",
+      "connector:email",
+      "connector:chat",
+      "connector:browser",
+      "connector:calendar",
+      "connector:transcript",
+      "connector:screen_timeline",
+      "screen_timeline",
+    ],
+    mode: "local-only",
+    reason: "Memory connector content and screen timeline metadata are hard-locked to local-only execution.",
+  },
+  {
     id: "default-tainted-local-or-redacted",
     priority: 500,
     provenanceClasses: ["outside_tainted"],
@@ -158,13 +183,15 @@ function decodeAndNormalizePathInput(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const trimmed = rawPath.trim();
-  const uriDecoded = decodeFileUriInput(trimmed);
-  let val = uriDecoded !== trimmed ? uriDecoded : safePercentDecode(trimmed);
+  const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+  const effectiveInput = normalizedFileUri ?? trimmed;
+  const uriDecoded = decodeFileUriInput(effectiveInput);
+  let val = uriDecoded !== effectiveInput ? uriDecoded : safePercentDecode(effectiveInput);
   const reDecoded = decodeFileUriInput(val);
   if (reDecoded !== val) {
     val = reDecoded;
   }
-  let slashNorm = val
+  let slashNorm = expandWindowsEnvPathPrefix(val)
     .replace(/\\/g, "/")
     .replace(/^\/([A-Za-z]:\/)/, "$1")
     .replace(/^\/+(?=~(?:\/|$))/, "");
@@ -176,50 +203,279 @@ function decodeAndNormalizePathInput(
   return slashNorm;
 }
 
-function canonicalAbsSync(rawAbs: string): string {
-  let current = rawAbs;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        next = join(realpathSync.native(probe), ...tail);
+interface CanonicalAbsResult {
+  path: string;
+  symlinkLoop: boolean;
+}
+
+function canonicalAbsSync(rawAbs: string): CanonicalAbsResult {
+  const normalizedInput =
+    isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  if (existsSync(normalizedInput)) {
+    try {
+      return { path: realpathSync.native(normalizedInput), symlinkLoop: false };
+    } catch {
+      // Fall through to top-down walk if target disappeared or raised EACCES/ELOOP.
+    }
+  }
+  const clean = normalizedInput.replace(/\\/g, "/");
+  const initialRoot =
+    parse(clean).root || (/^[A-Za-z]:\//.test(clean) ? clean.slice(0, 3) : "/");
+  let currentRoot = initialRoot.replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string => {
+    const joined = segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+    return sep === "\\" ? joined.replace(/\//g, "\\") : joined;
+  };
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { path: candidate, symlinkLoop: true };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { path: candidate, symlinkLoop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot =
+        parse(targetNorm).root || (/^[A-Za-z]:\//.test(targetNorm) ? targetNorm.slice(0, 3) : "");
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        currentRoot = "/";
+        currentRootPrefix = "/";
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) {
-      return next;
-    }
-    current = next;
   }
-  return current;
+
+  return { path: buildPath(resolvedSegs), symlinkLoop: false };
+}
+
+async function canonicalAbsAsync(rawAbs: string): Promise<CanonicalAbsResult> {
+  const normalizedInput =
+    isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  try {
+    return { path: await realpath(normalizedInput), symlinkLoop: false };
+  } catch {
+    // Fall through to top-down symlink resolution for dangling targets or symlink loops.
+  }
+  const clean = normalizedInput.replace(/\\/g, "/");
+  const initialRoot =
+    parse(clean).root || (/^[A-Za-z]:\//.test(clean) ? clean.slice(0, 3) : "/");
+  let currentRoot = initialRoot.replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string => {
+    const joined = segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+    return sep === "\\" ? joined.replace(/\//g, "\\") : joined;
+  };
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = await lstat(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
+        }
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { path: candidate, symlinkLoop: true };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = await readlink(candidate);
+      } catch {
+        return { path: candidate, symlinkLoop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot =
+        parse(targetNorm).root || (/^[A-Za-z]:\//.test(targetNorm) ? targetNorm.slice(0, 3) : "");
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        currentRoot = "/";
+        currentRootPrefix = "/";
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
+    }
+  }
+
+  return { path: buildPath(resolvedSegs), symlinkLoop: false };
 }
 
 function canonicalSync(
   rawPath: string,
   home: string,
   workspace: string,
-): { logical: string; real: string } {
-  const expanded = decodeAndNormalizePathInput(rawPath, home);
-  const logical = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
+  platform: NodeJS.Platform = process.platform,
+): { logical: string; real: string; symlinkLoop: boolean } {
+  const expanded = decodeAndNormalizePathInput(rawPath, home, platform);
+  const absExpanded = isAbsolute(expanded) || (platform === "win32" && /^[A-Za-z]:[/\\]/.test(expanded));
+  const logical = absExpanded ? (isAbsolute(expanded) ? resolve(expanded) : expanded) : resolve(workspace, expanded);
   let rawAbs: string;
-  if (isAbsolute(expanded)) {
+  let wsLoop = false;
+  if (absExpanded) {
     rawAbs = expanded;
   } else {
     const resolvedWorkspace = canonicalAbsSync(resolve(workspace));
-    const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+    wsLoop = resolvedWorkspace.symlinkLoop;
+    const base =
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
     rawAbs = `${base}/${expanded}`;
   }
-  return { logical, real: canonicalAbsSync(rawAbs) };
+  const resolved = canonicalAbsSync(rawAbs);
+  return { logical, real: resolved.path, symlinkLoop: wsLoop || resolved.symlinkLoop };
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
@@ -380,6 +636,14 @@ export class DataRoutingPolicy {
     return [...byId.values()].sort((a, b) => b.priority - a.priority);
   }
 
+  getHome(): string {
+    return this.home;
+  }
+
+  getWorkspace(): string {
+    return this.workspace;
+  }
+
   getRules(): DataRoutingRule[] {
     return this.rules.map((r) => cloneRule(r));
   }
@@ -419,12 +683,13 @@ export class DataRoutingPolicy {
   private evaluateWithCanonicalPaths(
     canonicalPaths: readonly string[],
     input: DataRoutingEvaluationInput,
+    symlinkLoopPaths: readonly string[] = [],
   ): DataRoutingDecision {
     let strictestMode: RoutingMode = "cloud-allowed";
     let matchedRule: DataRoutingRule | undefined;
 
     // Built-in sensitive/private path invariant from riskRules.ts always locks to local-only.
-    for (const p of canonicalPaths) {
+    for (const p of [...canonicalPaths, ...(input.paths ?? [])]) {
       const sensitiveHit = this.policyContext
         ? isPrivatePath(p, this.policyContext)
         : isSensitivePath(p);
@@ -440,7 +705,28 @@ export class DataRoutingPolicy {
       }
     }
 
-    const appsLower = (input.apps ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean);
+    if (strictestMode !== "local-only" && symlinkLoopPaths.length > 0) {
+      strictestMode = "local-only";
+      matchedRule = {
+        id: "builtin-symlink-loop",
+        priority: 2000,
+        mode: "local-only",
+        reason: `Unresolvable symlink loop at "${symlinkLoopPaths[0]}" is restricted to local-only execution.`,
+      };
+    }
+
+    const appsLower = [
+      ...new Set(
+        (input.apps ?? []).flatMap((a) => {
+          const trimmed = a.trim();
+          if (!trimmed) return [];
+          const decoded = safePercentDecode(trimmed).trim();
+          return decoded && decoded !== trimmed
+            ? [trimmed.toLowerCase(), decoded.toLowerCase()]
+            : [trimmed.toLowerCase()];
+        }),
+      ),
+    ];
     const dataKindsLower = (input.dataKinds ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);
     const provLower = (input.provenance ?? []).map((p) => String(p).trim().toLowerCase()).filter(Boolean);
     const provSet = new Set(input.provenance ?? []);
@@ -486,7 +772,13 @@ export class DataRoutingPolicy {
 
         if (!matches && rule.dataKinds && rule.dataKinds.length > 0 && dataKindsLower.length > 0) {
           const ruleKinds = rule.dataKinds.map((k) => k.trim().toLowerCase());
-          if (dataKindsLower.some((dk) => ruleKinds.includes(dk))) {
+          if (
+            dataKindsLower.some(
+              (dk) =>
+                ruleKinds.includes(dk) ||
+                (rule.id === "default-connectors-lock" && dk.startsWith("connector:")),
+            )
+          ) {
             matches = true;
           }
         }
@@ -535,11 +827,19 @@ export class DataRoutingPolicy {
 
   evaluate(input: DataRoutingEvaluationInput): DataRoutingDecision {
     const candidateSet = new Set<string>();
+    const symlinkLoopPaths: string[] = [];
     const expandedInputs = new Set<string>();
+    const extraUrls = new Set<string>();
     for (const raw of input.paths ?? []) {
       const trimmed = raw.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const normFileUri = normalizeFileUriCandidate(trimmed);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      }
+      const urlCand = extractUrlCandidateFromRef(trimmed);
+      if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
         if (variant) expandedInputs.add(variant);
       }
@@ -547,38 +847,60 @@ export class DataRoutingPolicy {
     for (const u of input.urls ?? []) {
       const trimmedUrl = u.trim();
       if (!trimmedUrl) continue;
-      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+      const normFileUri = normalizeFileUriCandidate(trimmedUrl);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      } else if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
         expandedInputs.add(trimmedUrl);
       }
     }
     for (const trimmed of expandedInputs) {
       const expanded = decodeAndNormalizePathInput(trimmed, this.home, this.platform);
-      const { logical, real } = canonicalSync(expanded, this.home, this.workspace);
+      const { logical, real, symlinkLoop } = canonicalSync(
+        expanded,
+        this.home,
+        this.workspace,
+        this.platform,
+      );
       candidateSet.add(normalizePosix(logical, this.caseInsensitivePaths));
       candidateSet.add(normalizePosix(real, this.caseInsensitivePaths));
+      if (symlinkLoop) symlinkLoopPaths.push(trimmed);
       if (this.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
         const stripped = expanded.replace(/^[A-Za-z]:/, "");
         if (stripped) {
           const strippedExpanded = decodeAndNormalizePathInput(stripped, this.home, this.platform);
-          const strippedCanon = canonicalSync(strippedExpanded, this.home, this.workspace);
+          const strippedCanon = canonicalSync(
+            strippedExpanded,
+            this.home,
+            this.workspace,
+            this.platform,
+          );
           candidateSet.add(normalizePosix(strippedCanon.logical, this.caseInsensitivePaths));
           candidateSet.add(normalizePosix(strippedCanon.real, this.caseInsensitivePaths));
+          if (strippedCanon.symlinkLoop) symlinkLoopPaths.push(trimmed);
         }
       }
     }
-    return this.evaluateWithCanonicalPaths([...candidateSet], input);
+    const effectiveInput =
+      extraUrls.size > 0
+        ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
+        : input;
+    return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput, symlinkLoopPaths);
   }
 
   async evaluateAsync(input: DataRoutingEvaluationInput): Promise<DataRoutingDecision> {
-    const ctx: PolicyContext = this.policyContext ?? {
-      workspace: this.workspace,
-      home: this.home,
-    };
     const expandedInputs = new Set<string>();
+    const extraUrls = new Set<string>();
     for (const p of input.paths ?? []) {
       const trimmed = p.trim();
       if (!trimmed) continue;
       expandedInputs.add(trimmed);
+      const normFileUri = normalizeFileUriCandidate(trimmed);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      }
+      const urlCand = extractUrlCandidateFromRef(trimmed);
+      if (urlCand) extraUrls.add(urlCand);
       for (const variant of getCrossSlashAtPlusVariants(trimmed)) {
         if (variant) expandedInputs.add(variant);
       }
@@ -586,26 +908,36 @@ export class DataRoutingPolicy {
     for (const u of input.urls ?? []) {
       const trimmedUrl = u.trim();
       if (!trimmedUrl) continue;
-      if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
+      const normFileUri = normalizeFileUriCandidate(trimmedUrl);
+      if (normFileUri) {
+        expandedInputs.add(normFileUri);
+      } else if (/^file:/i.test(trimmedUrl) || /^file%3a/i.test(trimmedUrl)) {
         expandedInputs.add(trimmedUrl);
       }
     }
     const rawPaths = [...expandedInputs];
     const candidateSet = new Set<string>();
-    const resolvedWorkspace = await canonical(resolve(this.workspace)).catch(() =>
-      resolve(this.workspace),
-    );
-    const wsBase = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
+    const symlinkLoopPaths: string[] = [];
+    const resolvedWorkspace = await canonicalAbsAsync(resolve(this.workspace));
+    const wsBase =
+      resolvedWorkspace.path === "/" ? "" : resolvedWorkspace.path.replace(/[/\\]+$/, "");
     await Promise.all(
       rawPaths.map(async (p) => {
         const normalized = decodeAndNormalizePathInput(p, this.home, this.platform);
-        const rawAbs = isAbsolute(normalized) ? normalized : `${wsBase}/${normalized}`;
-        const logical = isAbsolute(normalized)
-          ? resolve(normalized)
+        const absNorm =
+          isAbsolute(normalized) || (this.platform === "win32" && /^[A-Za-z]:[/\\]/.test(normalized));
+        const rawAbs = absNorm ? normalized : `${wsBase}/${normalized}`;
+        const logical = absNorm
+          ? isAbsolute(normalized)
+            ? resolve(normalized)
+            : normalized
           : resolve(this.workspace, normalized);
-        const resolved = await resolvePath(normalized, ctx).catch(() => canonical(rawAbs));
+        const resolved = await canonicalAbsAsync(rawAbs);
         candidateSet.add(normalizePosix(logical, this.caseInsensitivePaths));
-        candidateSet.add(normalizePosix(resolved, this.caseInsensitivePaths));
+        candidateSet.add(normalizePosix(resolved.path, this.caseInsensitivePaths));
+        if (resolved.symlinkLoop || (!absNorm && resolvedWorkspace.symlinkLoop)) {
+          symlinkLoopPaths.push(p);
+        }
         if (this.platform !== "win32" && /^[A-Za-z]:/.test(normalized)) {
           const strippedRaw = normalized.replace(/^[A-Za-z]:/, "");
           if (strippedRaw) {
@@ -618,16 +950,21 @@ export class DataRoutingPolicy {
             const logicalStripped = isAbsolute(stripped)
               ? resolve(stripped)
               : resolve(this.workspace, stripped);
-            const resolvedStripped = await resolvePath(stripped, ctx).catch(() =>
-              canonical(strippedAbs),
-            );
+            const resolvedStripped = await canonicalAbsAsync(strippedAbs);
             candidateSet.add(normalizePosix(logicalStripped, this.caseInsensitivePaths));
-            candidateSet.add(normalizePosix(resolvedStripped, this.caseInsensitivePaths));
+            candidateSet.add(normalizePosix(resolvedStripped.path, this.caseInsensitivePaths));
+            if (resolvedStripped.symlinkLoop || (!isAbsolute(stripped) && resolvedWorkspace.symlinkLoop)) {
+              symlinkLoopPaths.push(p);
+            }
           }
         }
       }),
     );
-    return this.evaluateWithCanonicalPaths([...candidateSet], input);
+    const effectiveInput =
+      extraUrls.size > 0
+        ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
+        : input;
+    return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput, symlinkLoopPaths);
   }
 
   assertAllowed(input: DataRoutingEvaluationInput): DataRoutingDecision {

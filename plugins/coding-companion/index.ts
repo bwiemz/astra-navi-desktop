@@ -5,9 +5,203 @@
  * approved workspace plus an approval-gated test runner trigger.
  */
 
-import { existsSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { isInside } from "../../src/core/riskRules.ts";
+import { lstatSync, readlinkSync } from "node:fs";
+import { isAbsolute, join, parse, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+function safePercentDecode(raw: string, maxPasses = 64): string {
+  let cur = raw;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = cur.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (one) => {
+          try {
+            return decodeURIComponent(one);
+          } catch {
+            return one;
+          }
+        });
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+const FILE_URI_PREFIX_RE =
+  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+
+function decodeFileUriInput(raw: string): string {
+  const trimmed = raw.trim();
+  let candidate = trimmed;
+  if (!FILE_URI_PREFIX_RE.test(candidate)) {
+    if (!/^file%3a/i.test(candidate)) return raw;
+    candidate = safePercentDecode(candidate);
+    if (!FILE_URI_PREFIX_RE.test(candidate)) return raw;
+  }
+  let decodedPath: string;
+  const afterScheme = candidate.slice(5);
+  if (/^\/\/(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^\/\/(?:~|%7e)/i, "")}`;
+  } else if (/^(?:~|%7e)(?:[\\/]|%2f|%5c|$)/i.test(afterScheme)) {
+    decodedPath = `~${afterScheme.replace(/^(?:~|%7e)/i, "")}`;
+  } else {
+    try {
+      decodedPath = fileURLToPath(candidate);
+    } catch {
+      try {
+        const parsed = new URL(candidate);
+        const host = safePercentDecode(parsed.hostname || "");
+        if (host === "~") {
+          const p = parsed.pathname === "/" && !/\/$/.test(candidate) ? "" : parsed.pathname;
+          decodedPath = `~${p}`;
+        } else {
+          decodedPath =
+            parsed.pathname || candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+        }
+      } catch {
+        decodedPath = candidate.replace(/^file:\/\/(?:localhost)?|^file:/i, "");
+      }
+    }
+  }
+  let decoded = safePercentDecode(decodedPath);
+  const slashNorm = decoded.replace(/\\/g, "/");
+  if (/^\/+~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/+(?=~(?:\/|$))/, "");
+  } else if (/^~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm;
+  } else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) {
+    decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
+  }
+  return decoded;
+}
+
+function resolveCanonicalSync(inputPath: string): { path: string; loop: boolean } {
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return { path: clean, loop: false };
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
+        }
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return { path: candidate, loop: true };
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return { path: candidate, loop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
+    }
+  }
+
+  return { path: buildPath(resolvedSegs), loop: false };
+}
+
+function canonicalSync(path: string): string {
+  return resolveCanonicalSync(path).path;
+}
+
+function normalizeComparePath(path: string): string {
+  const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return process.platform === "win32" ? canon.toLowerCase() : canon;
+}
+
+function isInside(path: string, folder: string): boolean {
+  const p = normalizeComparePath(path);
+  const f = normalizeComparePath(folder);
+  return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
+}
 
 export interface DiagnosticSummaryItem {
   severity: "error" | "warning" | "info";
@@ -53,19 +247,16 @@ function isAllowedTestCommand(cmd: string): boolean {
 }
 
 function isInsideRealWorkspace(targetPath: string, workspaceDir: string): boolean {
+  const cleanTarget = decodeFileUriInput(targetPath);
   const wsResolved = resolve(workspaceDir);
-  const targetResolved = resolve(wsResolved, targetPath);
+  const targetResolved = resolve(wsResolved, cleanTarget);
   if (!isInside(targetResolved, wsResolved)) return false;
-  try {
-    const wsReal = existsSync(wsResolved) ? realpathSync(wsResolved) : wsResolved;
-    if (existsSync(targetResolved)) {
-      const targetReal = realpathSync(targetResolved);
-      return isInside(targetReal, wsReal);
-    }
-  } catch {
-    return false;
-  }
-  return true;
+  const wsRealRes = resolveCanonicalSync(wsResolved);
+  if (wsRealRes.loop) return false;
+  const rawJoined = isAbsolute(cleanTarget) ? cleanTarget : join(wsResolved, cleanTarget);
+  const targetRealRes = resolveCanonicalSync(rawJoined);
+  if (targetRealRes.loop) return false;
+  return isInside(targetRealRes.path, wsRealRes.path);
 }
 
 export function summarizeGitDiffStat(diffText: string): {
@@ -125,6 +316,7 @@ export function createCodingCompanionPlugin(deps: CodingCompanionDeps) {
 
 export interface PluginExecuteContext {
   action?: string;
+  workspaceDir?: string;
 }
 
 export async function execute(
@@ -142,8 +334,8 @@ export async function execute(
         ? input["tool"].trim()
         : "plugin:code.git_diff_summary";
   const workspace =
-    typeof args["workspace"] === "string" && args["workspace"].trim()
-      ? args["workspace"].trim()
+    typeof context.workspaceDir === "string" && context.workspaceDir.trim()
+      ? context.workspaceDir.trim()
       : process.cwd();
   const plugin = createCodingCompanionPlugin({
     workspace,

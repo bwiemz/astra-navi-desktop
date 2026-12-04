@@ -1209,4 +1209,531 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("Tier-5 GAP-2: MemorySyncBridge and MemoryStore reject/skip encoded multi-slash banking URLs while exporting benign POSIX path records", async () => {
+    const dirA = await makeTempDir("astra-sync-gap2-a-");
+    const dirB = await makeTempDir("astra-sync-gap2-b-");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    await memA.load();
+
+    // Bypass save-time exclusion via un-policied store to also test retroactive MemorySyncBridge pushLocalChanges() filtering
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync public note //usr/bin/env /var/www/README.md",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync banking bypass target:/%2f%2fchase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "sync banking bypass https:/%2f%2fchase.com/login",
+      provenanceClass: "owner_direct",
+    });
+
+    // Save-time enforcement with exclusionPolicy also rejects GAP-2 vectors directly
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "direct save target:/%2f%2fchase.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const idA = loadOrCreateUserSyncIdentity("node-a", dirA);
+    const idB = loadOrCreateUserSyncIdentity("node-b", dirB);
+    const secret = deriveSharedSecretFromX25519(idA.x25519PrivateKeyPem, idB.x25519PublicKeyPem);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-a",
+      sharedSecret: secret,
+      privateKeyPem: idA.ed25519PrivateKeyPem,
+      publicKeyPem: idA.ed25519PublicKeyPem,
+    });
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(2);
+    const exportedJson = JSON.stringify(engineA.allRecords(false));
+    expect(exportedJson).toContain("sync public note");
+    expect(exportedJson).not.toContain("chase.com");
+    storeA.close();
+  });
+
+  it("Tier-5 GAP-3 & GAP-4: MemorySyncBridge pushLocalChanges & applyRemoteChanges block %25%32%66, multi-label, and ASCII-whitespace-split banking URLs while allowing benign multi-line prose", async () => {
+    const dirA = await makeTempDir("astra-sync-gap34-a-");
+    const dirB = await makeTempDir("astra-sync-gap34-b-");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const storeB = new HerStore(join(dirB, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    const memB = new MemoryStore(join(dirB, "memory.json"), storeB, { exclusionPolicy: excl });
+    await memA.load();
+    await memB.load();
+
+    // Seed un-policied store on A with raw GAP-3 & GAP-4 records + benign multi-line prose
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    const benignSaved = await rawMemA.save({
+      kind: "fact",
+      text: "Visit https://example.com\nand read docs",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP3 hex https://%25%32%66chase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP3 multilabel target:url://chase.com/login",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP4 tab-in-url tag record",
+      tags: ["https://cha\tse.com/login"],
+      provenanceClass: "owner_direct",
+    });
+
+    // Save-time enforcement with exclusionPolicy rejects GAP-3 & GAP-4 directly
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "Login at https://cha\tse.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: "Login at https://cha\nse.com/login",
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const kpA = generatePeerKeypair("node-gap34-a");
+    const kpB = generatePeerKeypair("node-gap34-b");
+    const shared = new Uint8Array(32).fill(0x55);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-gap34-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-gap34-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-gap34-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-gap34-a": kpA.publicKeyPem },
+    });
+
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: dirB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: excl,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(1);
+    expect(pushed.skipped).toBe(3);
+
+    // Inject crafted remote records directly on peer A to verify applyRemoteChanges() rejects GAP-3 & GAP-4
+    const now = Date.now();
+    engineA.put(
+      "remote-gap3-hex",
+      "memory",
+      { id: "remote-gap3-hex", kind: "fact", text: "Check https://%25%32%66chase.com/login" },
+      now + 1,
+    );
+    engineA.put(
+      "remote-gap3-multi",
+      "memory",
+      { id: "remote-gap3-multi", kind: "fact", text: "Check target:url://chase.com/login" },
+      now + 2,
+    );
+    engineA.put(
+      "remote-gap4-tab",
+      "memory",
+      { id: "remote-gap4-tab", kind: "fact", text: "Login https://cha\tse.com/login" },
+      now + 3,
+    );
+    engineA.put(
+      "remote-gap4-crlf",
+      "memory",
+      { id: "remote-gap4-crlf", kind: "fact", text: "Login https://cha\r\nse.com/login" },
+      now + 4,
+    );
+    engineA.put(
+      "remote-safe-tab",
+      "memory",
+      { id: "remote-safe-tab", kind: "fact", text: "https://safe.com\tnotes" },
+      now + 5,
+    );
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(2);
+    expect(applied.rejected).toBe(4);
+    expect(memB.get(benignSaved.memory.id)).toBeDefined();
+    expect(memB.get("remote-safe-tab")).toBeDefined();
+    expect(memB.get("remote-gap3-hex")).toBeUndefined();
+    expect(memB.get("remote-gap3-multi")).toBeUndefined();
+    expect(memB.get("remote-gap4-tab")).toBeUndefined();
+    expect(memB.get("remote-gap4-crlf")).toBeUndefined();
+
+    storeA.close();
+    storeB.close();
+  });
+
+  it("Tier-5 GAP-5: MemorySyncBridge pushLocalChanges & applyRemoteChanges block WHATWG-whitespace, labeled, and nested hex-encoded file: URIs while allowing benign file:///tmp/pub/readme.md", async () => {
+    const dirA = await makeTempDir("astra-sync-gap5-a-");
+    const dirB = await makeTempDir("astra-sync-gap5-b-");
+    const homeNoSlash = dirA.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const excl = new ExclusionPolicy({ home: dirA, workspace: dirA, paths: ["~/finance/**"] });
+    const storeA = new HerStore(join(dirA, "her.db"));
+    const storeB = new HerStore(join(dirB, "her.db"));
+    const memA = new MemoryStore(join(dirA, "memory.json"), storeA, { exclusionPolicy: excl });
+    const memB = new MemoryStore(join(dirB, "memory.json"), storeB, { exclusionPolicy: excl });
+    await memA.load();
+    await memB.load();
+
+    const rawMemA = new MemoryStore(join(dirA, "memory.json"), storeA);
+    await rawMemA.load();
+    const benignSaved = await rawMemA.save({
+      kind: "fact",
+      text: "See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+    });
+    const benignBsSaved = await rawMemA.save({
+      kind: "fact",
+      text: "See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 tab scheme",
+      tags: [`f\tile://${dirA}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 tab finance",
+      tags: [`file://${dirA}/fi\tnance/q4.csv`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 labeled target:file://${dirA}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 hex file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: "GAP5 bs_tab",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_target target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_pct5c file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+    await rawMemA.save({
+      kind: "fact",
+      text: `GAP5 bs_all file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+    });
+
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: `Save f\tile://${dirA}/.ssh/id_rsa`,
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    await expect(
+      memA.save({
+        kind: "fact",
+        text: `Save file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+        provenanceClass: "owner_direct",
+      }),
+    ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+
+    await memA.load();
+    const kpA = generatePeerKeypair("node-gap5-a");
+    const kpB = generatePeerKeypair("node-gap5-b");
+    const shared = new Uint8Array(32).fill(0x56);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-gap5-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-gap5-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-gap5-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-gap5-a": kpA.publicKeyPem },
+    });
+
+    const bridgeA = new MemorySyncBridge({
+      dataDir: dirA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: excl,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: dirB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: excl,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(2);
+    expect(pushed.skipped).toBe(10);
+
+    const now = Date.now();
+    const dirBNoSlash = dirB.replace(/^\/+/, "");
+    const dirBBs = dirBNoSlash.replace(/\//g, "\\");
+    engineA.put(
+      "remote-gap5-tab",
+      "memory",
+      { id: "remote-gap5-tab", kind: "fact", text: `Read f\tile://${dirB}/.ssh/id_rsa` },
+      now + 1,
+    );
+    engineA.put(
+      "remote-gap5-label",
+      "memory",
+      { id: "remote-gap5-label", kind: "fact", text: `Read target:file://${dirB}/.ssh/id_rsa` },
+      now + 2,
+    );
+    engineA.put(
+      "remote-gap5-hex",
+      "memory",
+      {
+        id: "remote-gap5-hex",
+        kind: "fact",
+        text: `Read file%25%33%61///${dirBNoSlash}/.ssh/id_rsa`,
+      },
+      now + 3,
+    );
+    engineA.put(
+      "remote-gap5-bs3",
+      "memory",
+      { id: "remote-gap5-bs3", kind: "fact", text: `Read file:\\\\\\${dirBBs}\\.ssh\\id_rsa` },
+      now + 4,
+    );
+    engineA.put(
+      "remote-gap5-pct5c",
+      "memory",
+      { id: "remote-gap5-pct5c", kind: "fact", text: `Read file:%5c%5c%5c${dirBNoSlash}/.ssh/id_rsa` },
+      now + 5,
+    );
+    engineA.put(
+      "remote-gap5-safe",
+      "memory",
+      { id: "remote-gap5-safe", kind: "fact", text: "See\nfile:///tmp/pub/readme.md" },
+      now + 6,
+    );
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(3);
+    expect(applied.rejected).toBe(5);
+    expect(memB.get(benignSaved.memory.id)).toBeDefined();
+    expect(memB.get(benignBsSaved.memory.id)).toBeDefined();
+    expect(memB.get("remote-gap5-safe")).toBeDefined();
+    expect(memB.get("remote-gap5-tab")).toBeUndefined();
+    expect(memB.get("remote-gap5-label")).toBeUndefined();
+    expect(memB.get("remote-gap5-hex")).toBeUndefined();
+    expect(memB.get("remote-gap5-bs3")).toBeUndefined();
+    expect(memB.get("remote-gap5-pct5c")).toBeUndefined();
+
+    storeA.close();
+    storeB.close();
+  });
+
+  it("Tier-5 Mixed-Case Tags: MemoryStore.save and MemorySyncBridge block backslash/obfuscated file: URI tags under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const rootA = await makeTempDir("astra-sync-mixed-a-");
+    const rootB = await makeTempDir("astra-sync-mixed-b-");
+    const homeA = join(rootA, "HomeMixed");
+    const homeB = join(rootB, "HomeMixed");
+    await mkdir(join(homeA, "finance"), { recursive: true });
+    await mkdir(join(homeB, "finance"), { recursive: true });
+
+    const homeNoSlashA = homeA.replace(/^\/+/, "");
+    const homeBsA = homeNoSlashA.replace(/\//g, "\\");
+    const homeNoSlashB = homeB.replace(/^\/+/, "");
+    const homeBsB = homeNoSlashB.replace(/\//g, "\\");
+
+    const exclA = new ExclusionPolicy({ home: homeA, workspace: homeA, paths: ["~/finance/**"] });
+    const exclB = new ExclusionPolicy({ home: homeB, workspace: homeB, paths: ["~/finance/**"] });
+
+    const storeA = new HerStore(join(rootA, "her.db"));
+    const storeB = new HerStore(join(rootB, "her.db"));
+    const memA = new MemoryStore(join(rootA, "memory.json"), storeA, { exclusionPolicy: exclA });
+    const memB = new MemoryStore(join(rootB, "memory.json"), storeB, { exclusionPolicy: exclB });
+    await memA.load();
+    await memB.load();
+
+    const mixedVectorsA = [
+      `file:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlashA}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlashA}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBsA}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlashA}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlashA}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    for (const tag of mixedVectorsA) {
+      await expect(
+        memA.save({ kind: "fact", text: "Saved bookmark", tags: [tag], provenanceClass: "owner_direct" }),
+      ).rejects.toMatchObject({ code: "PROVENANCE_VIOLATION" });
+    }
+    for (const [idx, tag] of benignControls.entries()) {
+      const saved = await memA.save({
+        kind: "fact",
+        text: `Saved benign bookmark ${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+      });
+      expect(saved.memory.tags).toEqual([tag, "project"]);
+    }
+
+    // Seed raw un-policied store on A with tag-only mixedVectorsA to verify retroactive MemorySyncBridge push filtering
+    const rawMemA = new MemoryStore(join(rootA, "memory.json"), storeA);
+    await rawMemA.load();
+    for (const [idx, tag] of mixedVectorsA.entries()) {
+      await rawMemA.save({
+        kind: "fact",
+        text: `Saved bookmark seeded ${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+      });
+    }
+    await memA.load();
+
+    const kpA = generatePeerKeypair("node-mixed-a");
+    const kpB = generatePeerKeypair("node-mixed-b");
+    const shared = new Uint8Array(32).fill(0x57);
+    const engineA = new PeerStateSyncEngine({
+      nodeId: "node-mixed-a",
+      sharedSecret: shared,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      trustedPeers: { "node-mixed-b": kpB.publicKeyPem },
+    });
+    const engineB = new PeerStateSyncEngine({
+      nodeId: "node-mixed-b",
+      sharedSecret: shared,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      trustedPeers: { "node-mixed-a": kpA.publicKeyPem },
+    });
+    const bridgeA = new MemorySyncBridge({
+      dataDir: rootA,
+      store: storeA,
+      memoryStore: memA,
+      syncEngine: engineA,
+      exclusionPolicy: exclA,
+    });
+    const bridgeB = new MemorySyncBridge({
+      dataDir: rootB,
+      store: storeB,
+      memoryStore: memB,
+      syncEngine: engineB,
+      exclusionPolicy: exclB,
+    });
+
+    const pushed = await bridgeA.pushLocalChanges();
+    expect(pushed.exported).toBe(benignControls.length);
+    expect(pushed.skipped).toBe(mixedVectorsA.length);
+
+    const mixedVectorsB = [
+      `file:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlashB}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlashB}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBsB}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlashB}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlashB}/finance/q4.csv`,
+    ];
+    const now = Date.now();
+    for (const [idx, tag] of mixedVectorsB.entries()) {
+      engineA.put(
+        `remote-mixed-block-${idx}`,
+        "memory",
+        { id: `remote-mixed-block-${idx}`, kind: "fact", text: "Saved bookmark", tags: [tag] },
+        now + idx + 1,
+      );
+    }
+
+    expect(engineB.importEncryptedEnvelope(engineA.exportEncryptedEnvelope()).ok).toBe(true);
+    const applied = await bridgeB.applyRemoteChanges();
+    expect(applied.applied).toBe(benignControls.length);
+    expect(applied.rejected).toBe(mixedVectorsB.length);
+    for (let idx = 0; idx < mixedVectorsB.length; idx += 1) {
+      expect(memB.get(`remote-mixed-block-${idx}`)).toBeUndefined();
+    }
+
+    storeA.close();
+    storeB.close();
+  });
 });

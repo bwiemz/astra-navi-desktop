@@ -207,8 +207,11 @@ describe("OfflineCoordinator reduced mode & outbox replay", () => {
     await daemon.start();
     try {
       expect(fetchCalls).toBe(0);
-      expect(daemon.getOfflineCoordinator()?.getState().mode).toBe("offline_reduced");
-      expect(daemon.getOfflineCoordinator()?.getState().autoDetect).toBe(true);
+      const bootState = daemon.getOfflineCoordinator()?.getState();
+      expect(bootState?.mode).toBe("offline_reduced");
+      expect(bootState?.autoDetect).toBe(true);
+      expect(typeof bootState?.lastCheckedAt).toBe("string");
+      expect((bootState?.lastCheckedAt ?? "").length).toBeGreaterThan(0);
 
       // Reconnect NIC + probe -> offline.check transitions back to normal.
       nicUp = true;

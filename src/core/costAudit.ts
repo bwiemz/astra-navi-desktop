@@ -739,9 +739,15 @@ export function registerSafetySubsystem(
       });
     }
     if (!quarantinedReader) {
+      const daemonEnv = ctx.daemon.getEnvironment();
       quarantinedReader = new QuarantinedReader({
         client: ctx.modelRouter,
         costAudit,
+        dataRoutingPolicy: ctx.dataRoutingPolicy,
+        exclusionPolicy:
+          ctx.modelRouter.getExclusionPolicy() ?? ctx.memory.getExclusionPolicy() ?? undefined,
+        ...(daemonEnv?.home ? { home: daemonEnv.home } : {}),
+        ...(daemonEnv?.userName ? { userName: daemonEnv.userName } : {}),
       });
     }
     attachedBrain = ctx.brain;

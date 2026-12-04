@@ -1,14 +1,26 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { CostAuditLog } from "./costAudit.ts";
+import {
+  DataRoutingPolicy,
+  DataRoutingPolicyViolationError,
+} from "./dataRoutingPolicy.ts";
+import {
+  collectOffMachinePrivacySignals,
+  ExclusionPolicy,
+  findExclusionPolicyViolation,
+  type PrivacySignalBuckets,
+} from "./exclusionPolicy.ts";
+import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
-import type {
-  DataClassification,
-  ProviderAdapter,
-  ProviderCompletionRequest,
-  ProviderKind,
-  ProviderLocality,
-  ProviderResponse,
+import {
+  isLocalOnlyLocality,
+  type DataClassification,
+  type ProviderAdapter,
+  type ProviderCompletionRequest,
+  type ProviderKind,
+  type ProviderLocality,
+  type ProviderResponse,
 } from "./providers/types.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
@@ -64,6 +76,10 @@ export type QuarantinedLlmClient =
 export interface QuarantinedReaderOptions {
   client: QuarantinedLlmClient;
   costAudit?: CostAuditLog;
+  dataRoutingPolicy?: DataRoutingPolicy;
+  exclusionPolicy?: ExclusionPolicy;
+  home?: string;
+  userName?: string;
   defaultMaxContentChars?: number;
   maxTokens?: number;
 }
@@ -224,12 +240,20 @@ function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sour
 export class QuarantinedReader {
   private readonly client: QuarantinedLlmClient;
   private readonly costAudit: CostAuditLog | undefined;
+  private readonly dataRoutingPolicy: DataRoutingPolicy | undefined;
+  private readonly exclusionPolicy: ExclusionPolicy | undefined;
+  private readonly home: string | undefined;
+  private readonly userName: string | undefined;
   private readonly defaultMaxContentChars: number;
   private readonly maxTokens: number;
 
   constructor(options: QuarantinedReaderOptions) {
     this.client = options.client;
     this.costAudit = options.costAudit;
+    this.dataRoutingPolicy = options.dataRoutingPolicy;
+    this.exclusionPolicy = options.exclusionPolicy;
+    this.home = options.home;
+    this.userName = options.userName;
     this.defaultMaxContentChars = options.defaultMaxContentChars ?? DEFAULT_MAX_CONTENT_CHARS;
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
   }
@@ -262,6 +286,28 @@ export class QuarantinedReader {
     ].join("\n");
 
     const taskId = req.taskId ?? "quarantined_extract";
+    const buckets: PrivacySignalBuckets = {
+      paths: new Set<string>(
+        req.sourceRef && (req.source === "file" || req.source === "ocr") ? [req.sourceRef] : [],
+      ),
+      urls: new Set<string>(),
+      apps: new Set<string>(),
+      titles: new Set<string>(),
+      dataKinds: new Set<string>([req.source]),
+    };
+    if (req.classification === "local-only") {
+      buckets.dataKinds.add("local-only");
+    }
+    collectOffMachinePrivacySignals(
+      [
+        req.extractionGoal,
+        req.content,
+        preSanitized,
+        ...(req.sourceRef && req.source !== "file" && req.source !== "ocr" ? [req.sourceRef] : []),
+      ],
+      buckets,
+      this.exclusionPolicy,
+    );
     const completionReq: ProviderCompletionRequest &
       TaskRoutingContext & { providerOverride?: ProviderKind } = {
       taskId,
@@ -274,17 +320,85 @@ export class QuarantinedReader {
       maxTokens: this.maxTokens,
       temperature: 0,
       ...(req.signal ? { signal: req.signal } : {}),
-      ...(req.sourceRef && (req.source === "file" || req.source === "ocr") ? { paths: [req.sourceRef] } : {}),
+      ...(buckets.paths.size > 0 ? { paths: [...buckets.paths] } : {}),
+      ...(buckets.apps.size > 0 ? { apps: [...buckets.apps] } : {}),
+      ...(buckets.urls.size > 0 ? { urls: [...buckets.urls] } : {}),
+      ...(buckets.titles.size > 0 ? { titles: [...buckets.titles] } : {}),
       provenance: ["outside_tainted"],
-      dataKinds: [req.source],
+      dataKinds: [...buckets.dataKinds],
       ...(req.providerOverride ? { providerOverride: req.providerOverride } : {}),
     };
 
     let response: ProviderResponse;
     try {
-      response = isModelRouterClient(this.client)
-        ? await this.client.dispatch(completionReq)
-        : await this.client.complete(completionReq);
+      if (isModelRouterClient(this.client)) {
+        response = await this.client.dispatch(completionReq);
+      } else {
+        const adapterLocality =
+          "locality" in this.client && typeof (this.client as ProviderAdapter).locality === "string"
+            ? (this.client as ProviderAdapter).locality
+            : undefined;
+        const adapterId =
+          "id" in this.client && typeof (this.client as ProviderAdapter).id === "string"
+            ? (this.client as ProviderAdapter).id
+            : req.providerOverride;
+        const effectiveLocality: ProviderLocality = adapterLocality ?? "remote-internet";
+        if (!isLocalOnlyLocality(effectiveLocality)) {
+          if (req.classification === "local-only") {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: "Explicit local-only classification cannot leave device.",
+              },
+              effectiveLocality,
+              adapterId,
+            );
+          }
+          const policy =
+            this.dataRoutingPolicy ??
+            new DataRoutingPolicy(this.home ? { home: this.home } : undefined);
+          await policy.assertAllowedAsync({
+            paths: [...buckets.paths],
+            apps: [...buckets.apps],
+            urls: [...buckets.urls],
+            titles: [...buckets.titles],
+            provenance: ["outside_tainted"],
+            dataKinds: [...buckets.dataKinds],
+            targetProvider: adapterId,
+            targetLocality: effectiveLocality,
+          });
+          const excl =
+            this.exclusionPolicy ??
+            new ExclusionPolicy(this.home ? { home: this.home } : undefined);
+          const violation = findExclusionPolicyViolation(buckets, excl);
+          if (violation) {
+            throw new DataRoutingPolicyViolationError(
+              {
+                allowed: false,
+                mode: "local-only",
+                reason: violation.reason,
+                matchedRuleId: "exclusion-policy",
+              },
+              effectiveLocality,
+              adapterId,
+            );
+          }
+        }
+        const outboundReq = !isLocalOnlyLocality(effectiveLocality)
+          ? {
+              ...completionReq,
+              systemPrompt: scrubTextForCloud(systemPrompt, new Map(), this.home, this.userName),
+              messages: [
+                {
+                  role: "user" as const,
+                  content: scrubTextForCloud(userContent, new Map(), this.home, this.userName),
+                },
+              ],
+            }
+          : completionReq;
+        response = await this.client.complete(outboundReq);
+      }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       return {

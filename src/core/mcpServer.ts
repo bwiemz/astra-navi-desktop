@@ -19,6 +19,7 @@ import { EncryptedStore, type KeyringSecretBackend } from "./encryptedStore.ts";
 import { EpisodicGraph, type EpisodeRecord } from "./episodic.ts";
 import {
   extractMemoryPathRefs,
+  extractUrlCandidateFromRef,
   getCrossSlashAtPlusVariants,
   type ExclusionPolicy,
   type MemoryRefTarget,
@@ -634,20 +635,24 @@ export class McpServer {
     }
     const exclusionPolicy = this.getExclusionPolicy();
     if (exclusionPolicy) {
+      const urlCand = extractUrlCandidateFromRef(rawRef) ?? extractUrlCandidateFromRef(decodedPct);
       if (
         (isUrlField ||
+          urlCand !== null ||
           /^[a-z][a-z0-9+.-]*:\/\//i.test(rawRef) ||
           /^file:(?:\/|~|[A-Za-z]:)/i.test(rawRef) ||
           /^file:/i.test(decodedPct)) &&
         (exclusionPolicy.isExcluded({ url: rawRef }) ||
-          exclusionPolicy.isExcluded({ url: decodedPct }))
+          exclusionPolicy.isExcluded({ url: decodedPct }) ||
+          (urlCand !== null && exclusionPolicy.isExcluded({ url: urlCand })))
       ) {
         return { allowed: false, isPathLike, canon };
       }
-      for (const candidate of variants) {
-        if (exclusionPolicy.isExcluded({ path: candidate })) {
-          return { allowed: false, isPathLike, canon };
-        }
+      if (exclusionPolicy.isExcluded({ path: rawRef })) {
+        return { allowed: false, isPathLike, canon };
+      }
+      if (decodedPct !== rawRef && exclusionPolicy.isExcluded({ path: decodedPct })) {
+        return { allowed: false, isPathLike, canon };
       }
     }
     return { allowed: true, isPathLike, canon };
@@ -761,10 +766,15 @@ export class McpServer {
     const ctxTaskId = ctx.taskId?.trim() || undefined;
     const sessionTaskId = session?.taskId?.trim() || authIdentity?.taskId?.trim() || undefined;
     const reqTaskId = requestTaskId?.trim() || undefined;
+    if (reqTaskId) {
+      return {
+        ok: false,
+        reason: "Client-supplied taskId is not permitted for MCP CapabilityGrant.",
+      };
+    }
     if (
       this.transport === "http" &&
       !sessionId &&
-      !reqTaskId &&
       !optionsTaskId &&
       !ctxTaskId &&
       !sessionTaskId &&
@@ -782,7 +792,7 @@ export class McpServer {
       return { ok: true };
     }
 
-    const providedTaskIds = [optionsTaskId, ctxTaskId, sessionTaskId, reqTaskId].filter(
+    const providedTaskIds = [optionsTaskId, ctxTaskId, sessionTaskId].filter(
       (t): t is string => typeof t === "string" && t.length > 0,
     );
     if (new Set(providedTaskIds).size > 1) {
@@ -1038,6 +1048,19 @@ export class McpServer {
     }
 
     if (method === "tools/list") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in tools/list.",
+            },
+          },
+        };
+      }
       if (sessionId !== undefined) {
         const session = this.sessionAuth.get(sessionId);
         if (!session) {
@@ -1090,6 +1113,19 @@ export class McpServer {
     }
 
     if (method === "resources/list") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in resources/list.",
+            },
+          },
+        };
+      }
       const ctx = this.resolvePolicyContext();
       const blockReason = this.getRpcBlockReason(ctx);
       if (blockReason) {
@@ -1188,6 +1224,19 @@ export class McpServer {
     }
 
     if (method === "resources/read") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in resources/read.",
+            },
+          },
+        };
+      }
       const uri = typeof params["uri"] === "string" ? params["uri"].trim() : "";
       const ctx = this.resolvePolicyContext();
       const blockReason = this.getRpcBlockReason(ctx);
@@ -1357,6 +1406,19 @@ export class McpServer {
     }
 
     if (method === "tools/call") {
+      if (this.extractRequestTaskId(params) !== undefined) {
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: client-supplied taskId is not permitted in tools/call.",
+            },
+          },
+        };
+      }
       const toolName = typeof params["name"] === "string" ? params["name"].trim() : "";
       const args =
         typeof params["arguments"] === "object" &&
@@ -1376,6 +1438,30 @@ export class McpServer {
             error: {
               code: -32601,
               message: `Tool "${toolName}" is not exposed by Astra McpServer.`,
+            },
+          },
+        };
+      }
+      const exposedProps =
+        typeof exposed.inputSchema["properties"] === "object" &&
+        exposed.inputSchema["properties"] !== null &&
+        !Array.isArray(exposed.inputSchema["properties"])
+          ? (exposed.inputSchema["properties"] as Record<string, unknown>)
+          : {};
+      if (
+        !Object.prototype.hasOwnProperty.call(exposedProps, "taskId") &&
+        Object.prototype.hasOwnProperty.call(args, "taskId") &&
+        args["taskId"] !== undefined
+      ) {
+        this.recordAudit(`mcp_server:${toolName}`, "Client-supplied arguments.taskId rejected", "refused");
+        return {
+          hasResponse: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Invalid params: client-supplied arguments.taskId is not permitted for "${toolName}".`,
             },
           },
         };
@@ -1512,26 +1598,34 @@ export class McpServer {
             : DEFAULT_SEARCH_LIMIT;
 
         const seenIds = new Set<string>();
+        const rejectedIds = new Set<string>();
         const matches: Record<string, unknown>[] = [];
         if (this.memory && query) {
           for (const hit of this.memory.search(query, limit * 2)) {
-            if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity) || seenIds.has(hit.id)) {
+            if (seenIds.has(hit.id) || rejectedIds.has(hit.id)) continue;
+            if (!this.isMemoryAllowed(hit, ctx, grantCheck.pathGlobs, identity)) {
+              rejectedIds.add(hit.id);
               continue;
             }
             seenIds.add(hit.id);
             matches.push(this.sanitizeMemoryRecord(hit));
           }
           const lowerQ = query.toLowerCase();
-          for (const candidate of this.listFilteredMemories(ctx, grantCheck.pathGlobs, identity)) {
+          for (const candidate of this.memory.all()) {
             if (matches.length >= limit) break;
-            if (seenIds.has(candidate.id)) continue;
+            if (seenIds.has(candidate.id) || rejectedIds.has(candidate.id)) continue;
             if (
-              candidate.text.toLowerCase().includes(lowerQ) ||
-              candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
+              !candidate.text.toLowerCase().includes(lowerQ) &&
+              !candidate.tags.some((t) => t.toLowerCase().includes(lowerQ))
             ) {
-              seenIds.add(candidate.id);
-              matches.push(this.sanitizeMemoryRecord(candidate));
+              continue;
             }
+            if (!this.isMemoryAllowed(candidate, ctx, grantCheck.pathGlobs, identity)) {
+              rejectedIds.add(candidate.id);
+              continue;
+            }
+            seenIds.add(candidate.id);
+            matches.push(this.sanitizeMemoryRecord(candidate));
           }
         }
 

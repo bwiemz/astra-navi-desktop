@@ -27,6 +27,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -35,6 +36,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
     }): CapabilityGrantRecordLike;
     match(query: {
       taskId: string;
+      principal?: string;
       toolName: string;
       paths?: readonly string[];
       requiresPathMatch?: boolean;
@@ -199,6 +201,7 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t5-space-task",
+      principal: "mcp:t5-space",
       tools: ["files_read", "memory_search"],
       pathGlobs: [join(wsWithSpaces, "**")],
       workspace: wsWithSpaces,
@@ -219,6 +222,7 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
       expect(
         grants.match({
           taskId: "t5-space-task",
+          principal: "mcp:t5-space",
           toolName: "files_read",
           paths: [p],
           requiresPathMatch: true,
@@ -242,6 +246,7 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
       expect(
         grants.match({
           taskId: "t5-space-task",
+          principal: "mcp:t5-space",
           toolName: "files_read",
           paths: [chained],
           requiresPathMatch: true,
@@ -267,7 +272,9 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: bearerA,
+      tokenBindings: {
+        [bearerA]: { principal: "mcp:t5-space", taskId: "t5-space-task" },
+      },
       memory,
       grants,
       policyContext: { workspace: wsWithSpaces, home: sb.homeDir },
@@ -294,7 +301,6 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-space-task",
               arguments: { query: "alpha", path: allowedPath },
             },
           },
@@ -318,7 +324,6 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
             method: "tools/call",
             params: {
               name: "memory_search",
-              taskId: "t5-space-task",
               arguments: { query: "alpha", path: blockedPath },
             },
           },
@@ -330,6 +335,7 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
     // Standalone activeGrant (without grants store) in McpServer
     const standaloneGrant = grants.issue({
       taskId: "t5-standalone",
+      principal: "mcp:t5-standalone",
       tools: ["memory_search"],
       pathGlobs: [join(wsWithSpaces, "**")],
       workspace: wsWithSpaces,
@@ -342,7 +348,9 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken: bearerB,
+      tokenBindings: {
+        [bearerB]: { principal: "mcp:t5-standalone", taskId: "t5-standalone" },
+      },
       memory,
       activeGrant: standaloneGrant,
       policyContext: { workspace: wsWithSpaces, home: sb.homeDir },
@@ -364,7 +372,6 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
           method: "tools/call",
           params: {
             name: "memory_search",
-            taskId: "t5-standalone",
             arguments: { query: "alpha", path: join(pubDir, "c++", "notes.txt") },
           },
         },
@@ -384,7 +391,6 @@ describe("Tier 5 Adversarial — Grant Chains in Space Workspaces, Graph Edge/Up
           method: "tools/call",
           params: {
             name: "memory_search",
-            taskId: "t5-standalone",
             arguments: { query: "alpha", path: `${pubDir}/a.txt+b:%7e/finance/tax.pdf` },
           },
         },

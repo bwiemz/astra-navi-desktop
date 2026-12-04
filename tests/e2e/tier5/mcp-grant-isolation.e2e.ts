@@ -85,18 +85,26 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const taskAGrant = grants.issue({
       taskId: "task-A",
+      principal: "mcp:task-a",
       tools: ["memory_search", "memory_read"],
       maxInvocations: 1,
     });
     expect(taskAGrant.remainingInvocations).toBe(1);
 
     const bearerToken = "t5-mcp-grant-iso-token";
+    const tokenUnscoped = `${bearerToken}-unscoped`;
+    const tokenB = `${bearerToken}-task-b`;
+    const tokenA = `${bearerToken}-task-a`;
     const srv = await mcpMod.createMcpServer({
       host: "127.0.0.1",
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [tokenUnscoped]: { principal: "mcp:unscoped" },
+        [tokenB]: { principal: "mcp:task-b", taskId: "task-B" },
+        [tokenA]: { principal: "mcp:task-a", taskId: "task-A" },
+      },
       memory,
       grants,
       policyContext: { workspace: sb.workspaceDir, home: sb.homeDir },
@@ -113,7 +121,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: tokenUnscoped,
         body: {
           jsonrpc: "2.0",
           id: 1,
@@ -127,18 +135,18 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(grants.get(taskAGrant.grantId)?.remainingInvocations).toBe(1);
     expect(grants.listActive()).toHaveLength(1);
 
-    // 2. Cross-task tools/call (task-B) must be rejected and leave task-A grant untouched
+    // 2. Cross-task tools/call (server-bound task-B AND explicit params.taskId spoof) must be rejected
     const taskBRes = await requestLocalApi<{ error?: { message: string }; result?: unknown }>(
       baseUrl,
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: tokenB,
         body: {
           jsonrpc: "2.0",
           id: 2,
           method: "tools/call",
-          params: { taskId: "task-B", name: "memory_search", arguments: { query: "alpha" } },
+          params: { name: "memory_search", arguments: { query: "alpha" } },
         },
       },
     );
@@ -146,18 +154,35 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     expect(taskBRes.json().result).toBeUndefined();
     expect(grants.get(taskAGrant.grantId)?.remainingInvocations).toBe(1);
 
-    // 3. Explicit task-A call succeeds once, consumes the quota, and fails on 2nd call
+    const taskBSpoofRes = await requestLocalApi<{
+      error?: { code?: number; message: string };
+      result?: unknown;
+    }>(baseUrl, "", {
+      method: "POST",
+      bearerToken: tokenB,
+      body: {
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: { taskId: "task-A", name: "memory_search", arguments: { query: "alpha" } },
+      },
+    });
+    expect(taskBSpoofRes.json().error?.code).toBe(-32602);
+    expect(taskBSpoofRes.json().result).toBeUndefined();
+    expect(grants.get(taskAGrant.grantId)?.remainingInvocations).toBe(1);
+
+    // 3. Server-bound task-A call succeeds once, consumes the quota, and fails on 2nd call
     const taskARes1 = await requestLocalApi<{ error?: { message: string }; result?: unknown }>(
       baseUrl,
       "",
       {
         method: "POST",
-        bearerToken,
+        bearerToken: tokenA,
         body: {
           jsonrpc: "2.0",
           id: 3,
           method: "tools/call",
-          params: { taskId: "task-A", name: "memory_search", arguments: { query: "alpha" } },
+          params: { name: "memory_search", arguments: { query: "alpha" } },
         },
       },
     );
@@ -167,29 +192,35 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
 
     const taskARes2 = await requestLocalApi<{ error?: { message: string } }>(baseUrl, "", {
       method: "POST",
-      bearerToken,
+      bearerToken: tokenA,
       body: {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { taskId: "task-A", name: "memory_search", arguments: { query: "alpha" } },
+        params: { name: "memory_search", arguments: { query: "alpha" } },
       },
     });
     expect(taskARes2.json().error).toBeDefined();
 
-    // 4. Path-restricted activeGrant must reject calls without matching paths AND task-B overrides
+    // 4. Path-restricted activeGrant must reject calls without matching paths, server-bound cross-task calls, AND params.taskId spoofs
     const pathGrant = grants.issue({
       taskId: "task-path",
+      principal: "mcp:path",
       tools: ["memory_search"],
       pathGlobs: [sb.workspaceDir + "/allowed/**"],
       maxInvocations: 2,
     });
+    const tokenPath = `${bearerToken}-path`;
+    const tokenOther = `${bearerToken}-other`;
     const pathSrv = await mcpMod.createMcpServer({
       host: "127.0.0.1",
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [tokenPath]: { principal: "mcp:path", taskId: "task-path" },
+        [tokenOther]: { principal: "mcp:other", taskId: "task-other" },
+      },
       memory,
       grants,
       activeGrant: pathGrant,
@@ -203,25 +234,24 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
 
     const noPathRes = await requestLocalApi<{ error?: { message: string } }>(pathUrl, "", {
       method: "POST",
-      bearerToken,
+      bearerToken: tokenPath,
       body: {
         jsonrpc: "2.0",
         id: 5,
         method: "tools/call",
-        params: { taskId: "task-path", name: "memory_search", arguments: { query: "alpha" } },
+        params: { name: "memory_search", arguments: { query: "alpha" } },
       },
     });
     expect(noPathRes.json().error).toBeDefined();
 
     const wrongTaskRes = await requestLocalApi<{ error?: { message: string } }>(pathUrl, "", {
       method: "POST",
-      bearerToken,
+      bearerToken: tokenOther,
       body: {
         jsonrpc: "2.0",
         id: 6,
         method: "tools/call",
         params: {
-          taskId: "task-other",
           name: "memory_search",
           paths: [sb.workspaceDir + "/allowed/doc.md"],
           arguments: { query: "alpha" },
@@ -229,6 +259,28 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       },
     });
     expect(wrongTaskRes.json().error).toBeDefined();
+    expect(grants.get(pathGrant.grantId)?.remainingInvocations).toBe(2);
+
+    const spoofTaskRes = await requestLocalApi<{ error?: { code?: number; message: string } }>(
+      pathUrl,
+      "",
+      {
+        method: "POST",
+        bearerToken: tokenPath,
+        body: {
+          jsonrpc: "2.0",
+          id: 601,
+          method: "tools/call",
+          params: {
+            taskId: "task-other",
+            name: "memory_search",
+            paths: [sb.workspaceDir + "/allowed/doc.md"],
+            arguments: { query: "alpha" },
+          },
+        },
+      },
+    );
+    expect(spoofTaskRes.json().error?.code).toBe(-32602);
     expect(grants.get(pathGrant.grantId)?.remainingInvocations).toBe(2);
 
     // 5. Reject client-supplied taskId at initialize AND isolate server-bound token principals
@@ -342,6 +394,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const epGrants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     const epGrant = epGrants.issue({
       taskId: "task-ep",
+      principal: "mcp:ep",
       tools: ["episodic_search"],
       pathGlobs: [`${publicDir}/**`],
       maxInvocations: 10,
@@ -351,7 +404,9 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [bearerToken]: { principal: "mcp:ep", taskId: "task-ep" },
+      },
       memory,
       episodicGraph: episodic,
       grants: epGrants,
@@ -375,7 +430,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 20,
           method: "tools/call",
           params: {
-            taskId: "task-ep",
             name: "episodic_search",
             paths: [join(publicDir, "ok")],
             arguments: { filePattern: "*id_rsa*" },
@@ -398,7 +452,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 21,
           method: "tools/call",
           params: {
-            taskId: "task-ep",
             name: "episodic_search",
             paths: [join(publicDir, "ok")],
             arguments: { query: "Edited" },
@@ -406,6 +459,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
         },
       },
     );
+    expect(filteredEpisodesRes.json().error).toBeUndefined();
     const filteredText = JSON.stringify(filteredEpisodesRes.json().result ?? {});
     expect(filteredText).toContain("Edited public readme");
     expect(filteredText).not.toContain("Edited private SSH key");
@@ -911,6 +965,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const escapeGrant = {
       grantId: "standalone-ws-grant",
       taskId: "task-standalone-ws",
+      principal: "mcp:standalone-ws",
       tools: ["episodic_search"],
       pathGlobs: [`${sb.workspaceDir}/**`],
       expiresAt: Date.now() + 60_000,
@@ -924,7 +979,9 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [bearerToken]: { principal: "mcp:standalone-ws", taskId: "task-standalone-ws" },
+      },
       memory,
       episodicGraph: hardEpisodic,
       activeGrant: escapeGrant,
@@ -947,7 +1004,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 70,
           method: "tools/call",
           params: {
-            taskId: "task-standalone-ws",
             name: "episodic_search",
             arguments: {
               filePattern: `file://${sb.workspaceDir}/%252e%252e/home/Documents/*`,
@@ -1020,6 +1076,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "task-mem-pub",
+      principal: "mcp:mem-pub",
       tools: ["memory_search", "memory_get", "memory_read"],
       pathGlobs: [`${publicDir}/**`],
       maxInvocations: 20,
@@ -1031,7 +1088,9 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [bearerToken]: { principal: "mcp:mem-pub", taskId: "task-mem-pub" },
+      },
       memory: isoMemory,
       grants,
       policyContext: {
@@ -1059,7 +1118,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 100,
           method: "tools/call",
           params: {
-            taskId: "task-mem-pub",
             name: "memory_search",
             paths: [publicPath],
             arguments: { query: "mem_iso_probe", limit: 10 },
@@ -1086,7 +1144,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           jsonrpc: "2.0",
           id: 101,
           method: "resources/list",
-          params: { taskId: "task-mem-pub", paths: [publicPath] },
+          params: { paths: [publicPath] },
         },
       },
     );
@@ -1111,7 +1169,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 102,
             method: "tools/call",
             params: {
-              taskId: "task-mem-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: blockedId },
@@ -1133,7 +1190,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 103,
             method: "resources/read",
             params: {
-              taskId: "task-mem-pub",
               paths: [publicPath],
               uri: `astra://memory/${blockedId}`,
             },
@@ -1156,7 +1212,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 104,
             method: "tools/call",
             params: {
-              taskId: "task-mem-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: allowedId },
@@ -1178,7 +1233,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 105,
             method: "resources/read",
             params: {
-              taskId: "task-mem-pub",
               paths: [publicPath],
               uri: `astra://memory/${allowedId}`,
             },
@@ -1525,6 +1579,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "task-edge-pub",
+      principal: "mcp:edge-pub",
       tools: ["memory_search", "memory_get", "memory_read"],
       pathGlobs: [`${publicDir}/**`],
       maxInvocations: 200,
@@ -1536,7 +1591,9 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [bearerToken]: { principal: "mcp:edge-pub", taskId: "task-edge-pub" },
+      },
       memory: edgeMemory,
       exclusionPolicy,
       grants,
@@ -1564,7 +1621,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 200,
           method: "tools/call",
           params: {
-            taskId: "task-edge-pub",
             name: "memory_search",
             paths: [publicPath],
             arguments: { query: "edge_ref_probe", limit: 100 },
@@ -1641,7 +1697,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           jsonrpc: "2.0",
           id: 201,
           method: "resources/list",
-          params: { taskId: "task-edge-pub", paths: [publicPath] },
+          params: { paths: [publicPath] },
         },
       },
     );
@@ -1672,7 +1728,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 202,
             method: "tools/call",
             params: {
-              taskId: "task-edge-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: mem.id },
@@ -1694,7 +1749,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 203,
             method: "resources/read",
             params: {
-              taskId: "task-edge-pub",
               paths: [publicPath],
               uri: `astra://memory/${mem.id}`,
             },
@@ -1727,7 +1781,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 204,
             method: "tools/call",
             params: {
-              taskId: "task-edge-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: okMem.id },
@@ -1900,6 +1953,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "task-gap2-pub",
+      principal: "mcp:gap2-pub",
       tools: ["memory_search", "memory_get", "memory_read"],
       pathGlobs: [`${publicDir}/**`],
       maxInvocations: 200,
@@ -1911,7 +1965,9 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
       port: 0,
       transport: "http",
       dataDir: sb.dataDir,
-      bearerToken,
+      tokenBindings: {
+        [bearerToken]: { principal: "mcp:gap2-pub", taskId: "task-gap2-pub" },
+      },
       memory: gapMemory,
       exclusionPolicy,
       grants,
@@ -1940,7 +1996,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           id: 300,
           method: "tools/call",
           params: {
-            taskId: "task-gap2-pub",
             name: "memory_search",
             paths: [publicPath],
             arguments: { query: "gap2_mcp_probe", limit: 25 },
@@ -1972,7 +2027,7 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
           jsonrpc: "2.0",
           id: 301,
           method: "resources/list",
-          params: { taskId: "task-gap2-pub", paths: [publicPath] },
+          params: { paths: [publicPath] },
         },
       },
     );
@@ -1997,7 +2052,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 302,
             method: "tools/call",
             params: {
-              taskId: "task-gap2-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: blk.memory.id },
@@ -2019,7 +2073,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 303,
             method: "resources/read",
             params: {
-              taskId: "task-gap2-pub",
               paths: [publicPath],
               uri: `astra://memory/${blk.memory.id}`,
             },
@@ -2042,7 +2095,6 @@ describe("Tier 5 Adversarial — McpServer Cross-Task CapabilityGrant Isolation"
             id: 304,
             method: "tools/call",
             params: {
-              taskId: "task-gap2-pub",
               name: "memory_get",
               paths: [publicPath],
               arguments: { id: ok.memory.id },

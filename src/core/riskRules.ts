@@ -1,10 +1,11 @@
-import { realpathSync } from "node:fs";
-import { readlink, realpath } from "node:fs/promises";
+import { lstatSync, readlinkSync } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
+import { isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PolicyContext, RequestSummary } from "./permissions.ts";
+import { normalizeFileUriCandidate } from "./privacyDefaults.ts";
 import { analyzeCommandSnapshotTargets, hasShellExpansion } from "./shellSnapshotTargets.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 
@@ -54,9 +55,10 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /^\/private\/var\/db\/SystemKeychain(\/|$)/i,
   /(^|\/)Library\/Messages(\/|$)/i,
   /(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
-  // Windows Credentials, Vault, DPAPI Protect, and browser profile stores.
+  // Windows Credentials, Vault, DPAPI Protect, OpenSSH, and browser profile stores.
   /(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
   /(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+  /(^|\/)ProgramData\/ssh(\/|$)/i,
   /(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
   /(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
   /(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -108,11 +110,12 @@ export function safePercentDecode(raw: string, maxPasses = 64): string {
 }
 
 const FILE_URI_PREFIX_RE =
-  /^file:(?:\/\/|\/|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
+  /^file:(?:\/\/|[\\/]|(?:~|%7e)(?:[\\/]|%2f|%5c|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i;
 
 export function decodeFileUriInput(raw: string): string {
   const trimmed = raw.trim();
-  let candidate = trimmed;
+  const normalizedFileUri = normalizeFileUriCandidate(trimmed);
+  let candidate = normalizedFileUri ?? trimmed;
   if (!FILE_URI_PREFIX_RE.test(candidate)) {
     if (!/^file%3a/i.test(candidate)) return raw;
     candidate = safePercentDecode(candidate);
@@ -158,29 +161,110 @@ export function decodeFileUriInput(raw: string): string {
 function canonicalSync(path: string): string {
   const clean = decodeFileUriInput(path).replace(/\\/g, "/");
   if (!isAbsolute(clean)) return clean;
-  let current = clean;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        next = join(realpathSync.native(probe), ...tail);
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return candidate;
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(candidate);
+      } catch {
+        return candidate;
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) return next;
-    current = next;
   }
-  return current;
+
+  return buildPath(resolvedSegs);
 }
 
 function normalizeComparePath(path: string): string {
@@ -192,10 +276,22 @@ function hasWindowsPathSyntax(candidate: string): boolean {
   return (
     process.platform === "win32" ||
     candidate.includes("\\") ||
-    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(
+    /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(
       candidate.trim(),
     )
   );
+}
+
+export function expandWindowsEnvPathPrefix(raw: string): string {
+  return raw
+    .replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=[\\/]|$)/i, "~/AppData/Local")
+    .replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=[\\/]|$)/i, "~/AppData/Roaming")
+    .replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=[\\/]|$)/i, "~")
+    .replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=[\\/]|$)/i, "/ProgramData")
+    .replace(
+      /^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=[\\/]|$)/i,
+      "/Windows",
+    );
 }
 
 function normalizeWindowsEnvAndPrefixes(raw: string): string {
@@ -208,12 +304,7 @@ function normalizeWindowsEnvAndPrefixes(raw: string): string {
   }
   out = out.replace(/\\/g, "/");
   // Normalize common Windows user/system environment variables so cross-OS tests and Windows paths match.
-  out = out
-    .replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local")
-    .replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming")
-    .replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~")
-    .replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData")
-    .replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+  out = expandWindowsEnvPathPrefix(out);
   // Collapse duplicate slashes (while keeping a single leading `/` or `~/`).
   out = out.replace(/\/{2,}/g, "/");
   return out;
@@ -478,31 +569,122 @@ function expandHome(path: string, home: string): string {
   return path;
 }
 
-/** Resolves symlinks in the deepest part of the path that exists, so a link cannot dodge the rules. */
+/** Resolves symlinks in the deepest part of the path that exists, including dangling symlinks, so a link cannot dodge the rules. */
 export async function canonical(path: string): Promise<string> {
-  let current = path;
-  for (let pass = 0; pass < 64; pass += 1) {
-    let probe = current;
-    const tail: string[] = [];
-    let next: string;
-    for (;;) {
-      try {
-        next = join(await realpath(probe), ...tail);
+  const cleanRaw = path.replace(/\\/g, "/");
+  const absInput = isAbsolute(cleanRaw) ? cleanRaw : resolve(path).replace(/\\/g, "/");
+  try {
+    return await realpath(absInput);
+  } catch {
+    // Fall through to top-down symlink resolution for nonexistent or dangling targets.
+  }
+
+  let currentRoot = (parse(absInput).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string => {
+    const joined = segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+    return sep === "\\" ? joined.replace(/\//g, "\\") : joined;
+  };
+
+  const queue = absInput
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
         break;
-      } catch {
-        const parent = dirname(probe);
-        if (parent === probe) {
-          next = resolve(current);
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = await lstat(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
           break;
         }
-        tail.unshift(basename(probe));
-        probe = parent;
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) {
+        return candidate;
+      }
+      let rawTarget: string;
+      try {
+        rawTarget = await readlink(candidate);
+      } catch {
+        return candidate;
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
       }
     }
-    if (next === current) return next;
-    current = next;
   }
-  return current;
+
+  return buildPath(resolvedSegs);
 }
 
 export async function resolvePath(raw: string, context: PolicyContext): Promise<string> {
@@ -1219,7 +1401,7 @@ export async function classifyCommand(
       candidates.push(dequotedSeg.slice(firstSpace + 1).trim());
     }
     const rootMatches = dequotedSeg.matchAll(
-      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)[^\n;|&<>]*)/gi,
+      /(?:^|\s)((?:[A-Za-z]:(?:[\\/]|[^\s:/])|\\\\|~[\\/]|\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))[^\n;|&<>]*)/gi,
     );
     for (const m of rootMatches) {
       if (m[1]) candidates.push(m[1].trim());

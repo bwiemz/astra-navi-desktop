@@ -1,16 +1,195 @@
-import { LocalEventBus, parseMqttPublishPacket } from "../../src/core/eventBus.ts";
-import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
 import {
   WyomingBridgeServer,
   WyomingFrameParser,
   WyomingTcpClient,
   encodeWyomingEvent,
+  isPrivateLanHost,
   WYOMING_PROTOCOL_VERSION,
   type WyomingAudioFormat,
   type WyomingBridgeOptions,
   type WyomingEvent,
   type WyomingServiceInfo,
 } from "./wyoming.ts";
+
+type PushEventSource =
+  | "inotify"
+  | "ssh-journal"
+  | "dbus"
+  | "webhook"
+  | "mqtt"
+  | "ecosystem"
+  | "api";
+
+interface PushEvent {
+  source: PushEventSource;
+  topic: string;
+  payload: Record<string, unknown>;
+  at: number;
+  coalescedCount?: number;
+}
+
+interface EventRule {
+  id: string;
+  source?: PushEventSource;
+  topicPattern?: string;
+  debounceMs?: number;
+  maxPerMinute?: number;
+  handler(event: PushEvent): void;
+}
+
+function topicMatches(pattern: string | undefined, topic: string): boolean {
+  if (!pattern || pattern === "*") return true;
+  if (pattern.endsWith("*")) {
+    return topic.startsWith(pattern.slice(0, -1));
+  }
+  return pattern === topic;
+}
+
+class LocalEventBus {
+  private readonly now: () => number;
+  private enabled: boolean;
+  private readonly rules = new Map<
+    string,
+    {
+      rule: EventRule;
+      timer: NodeJS.Timeout | null;
+      pending: PushEvent | null;
+      hits: number[];
+    }
+  >();
+
+  constructor(options?: { enabled?: boolean; now?: () => number }) {
+    this.enabled = options?.enabled ?? false;
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+    if (!on) {
+      for (const state of this.rules.values()) {
+        if (state.timer) clearTimeout(state.timer);
+        state.timer = null;
+        state.pending = null;
+      }
+    }
+  }
+
+  subscribe(rule: EventRule): () => void {
+    this.unsubscribe(rule.id);
+    this.rules.set(rule.id, { rule, timer: null, pending: null, hits: [] });
+    return () => this.unsubscribe(rule.id);
+  }
+
+  subscribeAll(id: string, handler: (event: PushEvent) => void, maxPerMinute = 600): () => void {
+    return this.subscribe({
+      id,
+      topicPattern: "*",
+      maxPerMinute,
+      handler,
+    });
+  }
+
+  unsubscribe(id: string): void {
+    const state = this.rules.get(id);
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    this.rules.delete(id);
+  }
+
+  emit(input: Omit<PushEvent, "at"> & { at?: number }): boolean {
+    if (!this.enabled) return false;
+    const at = input.at ?? this.now();
+    const baseEvent: PushEvent = { ...input, at };
+    let matchedAny = false;
+
+    for (const state of this.rules.values()) {
+      const { rule } = state;
+      if (rule.source && rule.source !== baseEvent.source) continue;
+      if (!topicMatches(rule.topicPattern, baseEvent.topic)) continue;
+      matchedAny = true;
+
+      const maxPerMin = rule.maxPerMinute ?? 60;
+      const cutoff = at - 60_000;
+      state.hits = state.hits.filter((t) => t > cutoff);
+      if (state.hits.length >= maxPerMin) continue;
+
+      const debounceMs = rule.debounceMs ?? 0;
+      if (debounceMs <= 0) {
+        state.hits.push(at);
+        rule.handler({ ...baseEvent, coalescedCount: 1 });
+        continue;
+      }
+
+      const prevCount = state.pending?.coalescedCount ?? 0;
+      state.pending = { ...baseEvent, coalescedCount: prevCount + 1 };
+      if (!state.timer) {
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          const ready = state.pending;
+          state.pending = null;
+          if (!ready || !this.enabled) return;
+          const fireAt = this.now();
+          state.hits = state.hits.filter((t) => t > fireAt - 60_000);
+          if (state.hits.length >= maxPerMin) return;
+          state.hits.push(fireAt);
+          rule.handler(ready);
+        }, debounceMs);
+        state.timer.unref?.();
+      }
+    }
+    return matchedAny;
+  }
+
+  dispose(): void {
+    for (const state of this.rules.values()) {
+      if (state.timer) clearTimeout(state.timer);
+    }
+    this.rules.clear();
+  }
+}
+
+function parseMqttPublishPacket(
+  packet: Buffer,
+): { topic: string; payload: string; qos: number } | null {
+  if (packet.length < 4) return null;
+  const first = packet.readUInt8(0);
+  const packetType = first >> 4;
+  if (packetType !== 3) return null;
+  const qos = (first >> 1) & 0x03;
+  if (qos > 2) return null;
+
+  let multiplier = 1;
+  let remaining = 0;
+  let offset = 1;
+  let encoded: number;
+  do {
+    if (offset >= packet.length || offset > 4) return null;
+    encoded = packet.readUInt8(offset);
+    offset += 1;
+    remaining += (encoded & 127) * multiplier;
+    multiplier *= 128;
+  } while ((encoded & 128) !== 0);
+
+  if (offset + remaining > packet.length) return null;
+  const end = offset + remaining;
+  if (offset + 2 > end) return null;
+  const topicLen = packet.readUInt16BE(offset);
+  offset += 2;
+  if (offset + topicLen > end) return null;
+  const topic = packet.subarray(offset, offset + topicLen).toString("utf8");
+  offset += topicLen;
+  if (qos > 0) {
+    if (offset + 2 > end) return null;
+    offset += 2;
+  }
+  const payload = packet.subarray(offset, end).toString("utf8");
+  if (!topic) return null;
+  return { topic, payload, qos };
+}
 
 export {
   WyomingBridgeServer,

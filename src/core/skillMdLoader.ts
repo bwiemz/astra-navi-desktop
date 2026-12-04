@@ -651,11 +651,20 @@ export function parseSkillMd(rawContent: string, filePath: string): ParsedSkillM
  * Returns default `agentskills.io` search roots (`.agents/skills` in workspace, Astra Navi dataDir,
  * and user home). Never scans third-party agent folders (`~/.openclaw`, `~/.hermes`, etc.).
  */
+function resolveEffectiveSkillDataDir(options: { dataDir?: string; home?: string }): string | undefined {
+  if (options.dataDir) return options.dataDir;
+  const hasExplicitDataDirEnv = Boolean(
+    process.env["ASTRA_NAVI_DATA_DIR"]?.trim() || process.env["AI_CHAN_DATA_DIR"]?.trim(),
+  );
+  if (options.home && !hasExplicitDataDirEnv) return undefined;
+  return dataDir();
+}
+
 export function defaultSkillSearchRoots(
   options: { workspaceDir?: string; dataDir?: string; home?: string } = {},
 ): string[] {
   const home = options.home ?? homedir();
-  const effectiveDataDir = options.dataDir ?? (options.home ? undefined : dataDir());
+  const effectiveDataDir = resolveEffectiveSkillDataDir(options);
   const roots: string[] = [];
   if (options.workspaceDir) {
     roots.push(join(options.workspaceDir, AGENTSKILLS_RELATIVE_DIR));
@@ -723,7 +732,7 @@ export class SkillMdLoader {
   private index = new Map<string, SkillIndexEntry>();
 
   constructor(options: SkillMdLoaderOptions = {}) {
-    const effectiveDataDir = options.dataDir ?? (options.home ? undefined : dataDir());
+    const effectiveDataDir = resolveEffectiveSkillDataDir(options);
     this.dataSkillRoot = effectiveDataDir
       ? join(effectiveDataDir, AGENTSKILLS_RELATIVE_DIR)
       : null;

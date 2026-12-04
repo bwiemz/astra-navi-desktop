@@ -519,6 +519,26 @@ describe("listenerSecurity", () => {
       expect(server.maxHeadersCount).toBe(40);
       expect(server.maxConnections).toBe(64);
 
+      const cappedServer = {
+        headersTimeout: 0,
+        requestTimeout: 0,
+        keepAliveTimeout: 0,
+        maxHeadersCount: 0,
+        maxConnections: 0,
+      };
+      applyHardenedHttpServerTimeouts(cappedServer as never, { maxConnections: 2 });
+      expect(cappedServer.maxConnections).toBe(2);
+
+      const minCappedServer = {
+        headersTimeout: 0,
+        requestTimeout: 0,
+        keepAliveTimeout: 0,
+        maxHeadersCount: 0,
+        maxConnections: 0,
+      };
+      applyHardenedHttpServerTimeouts(minCappedServer as never, { maxConnections: 0 });
+      expect(minCappedServer.maxConnections).toBe(1);
+
       const calls: number[] = [];
       disableSocketTimeoutForSse(
         { setTimeout: (ms: number) => calls.push(ms), socket: { setTimeout: (ms: number) => calls.push(ms) } } as never,

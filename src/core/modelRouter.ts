@@ -1,3 +1,4 @@
+import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   buildStitchPrompt,
   DEFAULT_CASCADE_CONFIG,
@@ -11,7 +12,12 @@ import {
   DataRoutingPolicyViolationError,
   type DataRoutingDecision,
 } from "./dataRoutingPolicy.ts";
-import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
+import {
+  collectOffMachinePrivacySignals,
+  ExclusionPolicy,
+  findExclusionPolicyViolation,
+  type PrivacySignalBuckets,
+} from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
@@ -48,8 +54,11 @@ export interface ModelBinding {
 export interface TaskRoutingContext {
   paths?: readonly string[];
   apps?: readonly string[];
+  urls?: readonly string[];
+  titles?: readonly string[];
   provenance?: readonly ProvenanceClass[];
   dataKinds?: readonly string[];
+  dataClassification?: DataClassification;
   strictPinned?: boolean;
 }
 
@@ -68,11 +77,14 @@ export interface ResolvedTaskRoute {
 export interface ModelRouterOptions {
   providers?: readonly ProviderAdapter[];
   dataRoutingPolicy?: DataRoutingPolicy;
+  exclusionPolicy?: ExclusionPolicy;
   offlineCoordinator?: OfflineCoordinator;
   initialBindings?: readonly ModelBinding[];
   cascadeConfig?: CascadeConfig;
   escalationTarget?: { provider: ProviderKind; modelId: string };
   userAddress?: () => string;
+  home?: string;
+  userName?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -103,6 +115,8 @@ class CascadeAwareSession implements ChatSessionLike {
   } | null>;
   private readonly cascadeConfig: CascadeConfig;
   private readonly userAddress?: () => string;
+  private readonly home?: string;
+  private readonly userName?: string;
 
   constructor(
     primary: ChatSessionLike,
@@ -113,11 +127,15 @@ class CascadeAwareSession implements ChatSessionLike {
       toolResults: readonly { tool: string; result: string }[];
     }) => Promise<{ session: ChatSessionLike; targetLabel: string; leavesMachine: boolean } | null>,
     userAddress?: () => string,
+    home?: string,
+    userName?: string,
   ) {
     this.primary = primary;
     this.cascadeConfig = cascadeConfig;
     this.escalateSessionFactory = escalateSessionFactory;
     this.userAddress = userAddress;
+    this.home = home;
+    this.userName = userName;
   }
 
   getChatHistory() {
@@ -179,7 +197,7 @@ class CascadeAwareSession implements ChatSessionLike {
         this.userAddress?.(),
       );
       const stitchedPrompt = target.leavesMachine
-        ? scrubTextForCloud(rawStitchedPrompt)
+        ? scrubTextForCloud(rawStitchedPrompt, new Map(), this.home, this.userName)
         : rawStitchedPrompt;
       const escalatedReply = await target.session.prompt(stitchedPrompt, options);
       if (!target.leavesMachine) {
@@ -216,18 +234,29 @@ export class ModelRouter {
   private readonly scopedAdapters = new Map<string, ProviderAdapter>();
   private readonly bindings = new Map<string, ModelBinding>();
   private readonly dataRoutingPolicy: DataRoutingPolicy;
+  private exclusionPolicy: ExclusionPolicy;
   private readonly offlineCoordinator?: OfflineCoordinator;
   private cascadeConfig: CascadeConfig;
   private escalationTarget?: { provider: ProviderKind; modelId: string };
   private readonly userAddress?: () => string;
+  private readonly home?: string;
+  private readonly userName?: string;
   private readonly fetchImpl?: typeof fetch;
 
   constructor(options: ModelRouterOptions = {}) {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? new DataRoutingPolicy();
+    this.exclusionPolicy =
+      options.exclusionPolicy ??
+      new ExclusionPolicy({
+        home: this.dataRoutingPolicy.getHome(),
+        workspace: this.dataRoutingPolicy.getWorkspace(),
+      });
     this.offlineCoordinator = options.offlineCoordinator;
     this.cascadeConfig = options.cascadeConfig ?? { ...DEFAULT_CASCADE_CONFIG };
     this.escalationTarget = options.escalationTarget;
     this.userAddress = options.userAddress;
+    this.home = options.home ?? this.dataRoutingPolicy.getHome();
+    this.userName = options.userName;
     this.fetchImpl = options.fetchImpl;
 
     for (const adapter of options.providers ?? []) {
@@ -305,6 +334,59 @@ export class ModelRouter {
 
   getDataRoutingPolicy(): DataRoutingPolicy {
     return this.dataRoutingPolicy;
+  }
+
+  setExclusionPolicy(exclusionPolicy: ExclusionPolicy | undefined): void {
+    this.exclusionPolicy =
+      exclusionPolicy ??
+      new ExclusionPolicy({
+        home: this.dataRoutingPolicy.getHome(),
+        workspace: this.dataRoutingPolicy.getWorkspace(),
+      });
+  }
+
+  getExclusionPolicy(): ExclusionPolicy {
+    return this.exclusionPolicy;
+  }
+
+  private scrubRequestForOffMachine<T extends ProviderCompletionRequest>(request: T): T {
+    const scrub = (raw: string): string =>
+      scrubTextForCloud(raw, new Map(), this.home, this.userName);
+    const scrubbedSystem =
+      typeof request.systemPrompt === "string"
+        ? scrub(stripMemoriesForCloud(request.systemPrompt))
+        : request.systemPrompt;
+    const scrubbedMessages = request.messages.map((item) => {
+      if ("role" in item) {
+        const cleaned =
+          item.role === "system" ? stripMemoriesForCloud(item.content) : stripNotesForCloud(item.content);
+        return { ...item, content: scrub(cleaned) };
+      }
+      if (item.type === "system") {
+        return {
+          ...item,
+          text: typeof item.text === "string" ? scrub(stripMemoriesForCloud(item.text)) : item.text,
+        };
+      }
+      if (item.type === "user") {
+        return {
+          ...item,
+          text: typeof item.text === "string" ? scrub(stripNotesForCloud(item.text)) : item.text,
+        };
+      }
+      if (item.type === "model") {
+        return {
+          ...item,
+          response: item.response.map((part) => (typeof part === "string" ? scrub(part) : part)),
+        };
+      }
+      return item;
+    }) as ChatHistoryItem[] | T["messages"];
+    return {
+      ...request,
+      ...(scrubbedSystem !== undefined ? { systemPrompt: scrubbedSystem } : {}),
+      messages: scrubbedMessages,
+    };
   }
 
   setCascadeConfig(config: Partial<CascadeConfig>, target?: { provider: ProviderKind; modelId: string }): void {
@@ -434,6 +516,11 @@ export class ModelRouter {
     const preferred = registered
       ? this.resolveScopedAdapter(registered, binding)
       : this.resolveExplicitLoopbackOpenAi(binding);
+    const effectiveDataKinds =
+      context.dataClassification === "local-only" &&
+      !(context.dataKinds ?? []).some((k) => k.trim().toLowerCase() === "local-only")
+        ? [...(context.dataKinds ?? []), "local-only"]
+        : context.dataKinds;
     if (!preferred) {
       const localFallback = this.pickLocalFallbackAdapter();
       if (!localFallback || context.strictPinned) {
@@ -442,8 +529,10 @@ export class ModelRouter {
       const decision = this.dataRoutingPolicy.evaluate({
         paths: context.paths,
         apps: context.apps,
+        urls: context.urls,
+        titles: context.titles,
         provenance: context.provenance,
-        dataKinds: context.dataKinds,
+        dataKinds: effectiveDataKinds,
         targetProvider: localFallback.id,
         targetLocality: localFallback.locality,
       });
@@ -460,14 +549,36 @@ export class ModelRouter {
       };
     }
 
-    const decision = this.dataRoutingPolicy.evaluate({
+    const rawDecision = this.dataRoutingPolicy.evaluate({
       paths: context.paths,
       apps: context.apps,
+      urls: context.urls,
+      titles: context.titles,
       provenance: context.provenance,
-      dataKinds: context.dataKinds,
+      dataKinds: effectiveDataKinds,
       targetProvider: preferred.id,
       targetLocality: preferred.locality,
     });
+
+    const contextBuckets: PrivacySignalBuckets = {
+      paths: new Set((context.paths ?? []).map((p) => p.trim()).filter(Boolean)),
+      urls: new Set((context.urls ?? []).map((u) => u.trim()).filter(Boolean)),
+      apps: new Set((context.apps ?? []).map((a) => a.trim()).filter(Boolean)),
+      titles: new Set((context.titles ?? []).map((t) => t.trim()).filter(Boolean)),
+      dataKinds: new Set((effectiveDataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
+    };
+    const exclViolation =
+      rawDecision.allowed && !isLocalOnlyLocality(preferred.locality)
+        ? findExclusionPolicyViolation(contextBuckets, this.exclusionPolicy)
+        : null;
+    const decision: DataRoutingDecision = exclViolation
+      ? {
+          allowed: false,
+          mode: "local-only",
+          reason: exclViolation.reason,
+          matchedRuleId: "exclusion-policy",
+        }
+      : rawDecision;
 
     const offlineBlocked =
       this.offlineCoordinator !== undefined &&
@@ -494,8 +605,10 @@ export class ModelRouter {
       const fallbackDecision = this.dataRoutingPolicy.evaluate({
         paths: context.paths,
         apps: context.apps,
+        urls: context.urls,
+        titles: context.titles,
         provenance: context.provenance,
-        dataKinds: context.dataKinds,
+        dataKinds: effectiveDataKinds,
         targetProvider: localFallback.id,
         targetLocality: localFallback.locality,
       });
@@ -541,35 +654,75 @@ export class ModelRouter {
         allowFallback?: boolean;
       },
   ): Promise<ProviderResponse> {
+    const buckets: PrivacySignalBuckets = {
+      paths: new Set((request.paths ?? []).map((p) => p.trim()).filter(Boolean)),
+      urls: new Set((request.urls ?? []).map((u) => u.trim()).filter(Boolean)),
+      apps: new Set((request.apps ?? []).map((a) => a.trim()).filter(Boolean)),
+      titles: new Set((request.titles ?? []).map((t) => t.trim()).filter(Boolean)),
+      dataKinds: new Set((request.dataKinds ?? []).map((k) => k.trim()).filter(Boolean)),
+    };
+    if (request.dataClassification === "local-only") {
+      buckets.dataKinds.add("local-only");
+    }
+    collectOffMachinePrivacySignals(
+      [request.systemPrompt, request.messages],
+      buckets,
+      this.exclusionPolicy,
+    );
+    const screenContext: TaskRoutingContext = {
+      paths: [...buckets.paths],
+      apps: [...buckets.apps],
+      urls: [...buckets.urls],
+      titles: [...buckets.titles],
+      provenance: request.provenance,
+      dataKinds: [...buckets.dataKinds],
+      dataClassification: request.dataClassification,
+      strictPinned: request.allowFallback === false,
+    };
+
     if (request.providerOverride) {
       const target = this.providers.get(request.providerOverride);
       if (!target) {
         throw new Error(`Provider "${request.providerOverride}" is not registered.`);
       }
       const decision = await this.dataRoutingPolicy.evaluateAsync({
-        paths: request.paths,
-        apps: request.apps,
-        provenance: request.provenance,
-        dataKinds: request.dataKinds,
+        paths: screenContext.paths,
+        apps: screenContext.apps,
+        urls: screenContext.urls,
+        titles: screenContext.titles,
+        provenance: screenContext.provenance,
+        dataKinds: screenContext.dataKinds,
         targetProvider: target.id,
         targetLocality: target.locality,
       });
       if (!decision.allowed) {
         throw new DataRoutingPolicyViolationError(decision, target.locality, target.id);
       }
-      if (
-        request.dataClassification === "local-only" &&
-        !isLocalOnlyLocality(target.locality)
-      ) {
-        throw new DataRoutingPolicyViolationError(
-          {
-            allowed: false,
-            mode: "local-only",
-            reason: "Explicit local-only classification cannot leave device.",
-          },
-          target.locality,
-          target.id,
-        );
+      if (!isLocalOnlyLocality(target.locality)) {
+        const exclViolation = findExclusionPolicyViolation(buckets, this.exclusionPolicy);
+        if (exclViolation) {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: exclViolation.reason,
+              matchedRuleId: "exclusion-policy",
+            },
+            target.locality,
+            target.id,
+          );
+        }
+        if (request.dataClassification === "local-only") {
+          throw new DataRoutingPolicyViolationError(
+            {
+              allowed: false,
+              mode: "local-only",
+              reason: "Explicit local-only classification cannot leave device.",
+            },
+            target.locality,
+            target.id,
+          );
+        }
       }
       if (
         this.offlineCoordinator &&
@@ -579,27 +732,55 @@ export class ModelRouter {
           `Offline reduced mode blocks dispatch to "${target.id}" (${target.locality}).`,
         );
       }
-      return target.complete(request);
+      const outbound = !isLocalOnlyLocality(target.locality)
+        ? this.scrubRequestForOffMachine(request)
+        : request;
+      return target.complete(outbound);
     }
 
-    const route = this.resolveForTask(request.taskId, {
-      paths: request.paths,
-      apps: request.apps,
-      provenance: request.provenance,
-      dataKinds: request.dataKinds,
-      strictPinned: request.allowFallback === false,
-    });
+    const route = this.resolveForTask(request.taskId, screenContext);
     // Fail-closed async symlink verification before dispatch.
     await this.dataRoutingPolicy.assertAllowedAsync({
-      paths: request.paths,
-      apps: request.apps,
-      provenance: request.provenance,
-      dataKinds: request.dataKinds,
+      paths: screenContext.paths,
+      apps: screenContext.apps,
+      urls: screenContext.urls,
+      titles: screenContext.titles,
+      provenance: screenContext.provenance,
+      dataKinds: screenContext.dataKinds,
       targetProvider: route.adapter.id,
       targetLocality: route.adapter.locality,
     });
+    if (!isLocalOnlyLocality(route.adapter.locality)) {
+      if (request.dataClassification === "local-only") {
+        throw new DataRoutingPolicyViolationError(
+          {
+            allowed: false,
+            mode: "local-only",
+            reason: "Explicit local-only classification cannot leave device.",
+          },
+          route.adapter.locality,
+          route.adapter.id,
+        );
+      }
+      const exclViolation = findExclusionPolicyViolation(buckets, this.exclusionPolicy);
+      if (exclViolation) {
+        throw new DataRoutingPolicyViolationError(
+          {
+            allowed: false,
+            mode: "local-only",
+            reason: exclViolation.reason,
+            matchedRuleId: "exclusion-policy",
+          },
+          route.adapter.locality,
+          route.adapter.id,
+        );
+      }
+    }
+    const outbound = !isLocalOnlyLocality(route.adapter.locality)
+      ? this.scrubRequestForOffMachine(request)
+      : request;
     return route.adapter.complete({
-      ...request,
+      ...outbound,
       modelId: request.modelId ?? route.binding.modelId,
       dataClassification:
         route.decision.mode === "local-only" ? "local-only" : request.dataClassification,
@@ -630,36 +811,47 @@ export class ModelRouter {
       async (escalationInput) => {
         const targetAdapter = this.providers.get(escTarget.provider);
         if (!targetAdapter) return null;
-        const dynamicPaths = new Set<string>(options.context?.paths ?? []);
-        const dynamicUrls = new Set<string>();
+        const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
+        const buckets: PrivacySignalBuckets = {
+          paths: new Set<string>(options.context?.paths ?? []),
+          urls: new Set<string>(options.context?.urls ?? []),
+          apps: new Set<string>(options.context?.apps ?? []),
+          titles: new Set<string>(options.context?.titles ?? []),
+          dataKinds: new Set<string>(options.context?.dataKinds ?? []),
+        };
+        if (
+          options.context?.dataClassification === "local-only" ||
+          route.dataClassification === "local-only"
+        ) {
+          buckets.dataKinds.add("local-only");
+        }
         const sources = [
           escalationInput.text,
           escalationInput.primaryReply,
           ...escalationInput.toolResults.map((t) => `${t.tool} ${t.result}`),
+          leavesMachine ? stripMemoriesForCloud(options.systemPrompt) : options.systemPrompt,
         ];
-        for (const src of sources) {
-          for (const ref of extractMemoryPathRefs({ sourceExcerpt: src })) {
-            if (ref.isUrlField) dynamicUrls.add(ref.ref);
-            else dynamicPaths.add(ref.ref);
-          }
-        }
+        collectOffMachinePrivacySignals(sources, buckets, this.exclusionPolicy);
         const decision = await this.dataRoutingPolicy.evaluateAsync({
-          paths: [...dynamicPaths],
-          urls: [...dynamicUrls],
-          apps: options.context?.apps,
+          paths: [...buckets.paths],
+          urls: [...buckets.urls],
+          apps: [...buckets.apps],
+          titles: [...buckets.titles],
           provenance: options.context?.provenance,
-          dataKinds: options.context?.dataKinds,
+          dataKinds: [...buckets.dataKinds],
           targetProvider: targetAdapter.id,
           targetLocality: targetAdapter.locality,
         });
         if (!decision.allowed) return null;
+        if (leavesMachine && findExclusionPolicyViolation(buckets, this.exclusionPolicy) !== null) {
+          return null;
+        }
         if (
           this.offlineCoordinator &&
           !this.offlineCoordinator.isProviderLocalityAvailable(targetAdapter.locality)
         ) {
           return null;
         }
-        const leavesMachine = !isLocalOnlyLocality(targetAdapter.locality);
         return {
           targetLabel: `${targetAdapter.id}:${escTarget.modelId}`,
           leavesMachine,
@@ -667,13 +859,15 @@ export class ModelRouter {
             taskId: options.taskId,
             modelId: escTarget.modelId,
             systemPrompt: leavesMachine
-              ? scrubTextForCloud(stripMemoriesForCloud(options.systemPrompt))
+              ? scrubTextForCloud(stripMemoriesForCloud(options.systemPrompt), new Map(), this.home, this.userName)
               : options.systemPrompt,
             dataClassification: decision.mode === "local-only" ? "local-only" : "workspace",
           }),
         };
       },
       this.userAddress,
+      this.home,
+      this.userName,
     );
 
     return { session: wrapped, route };

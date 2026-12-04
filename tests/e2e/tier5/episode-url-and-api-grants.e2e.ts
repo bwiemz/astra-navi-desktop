@@ -46,6 +46,7 @@ interface CapabilityGrantsModuleLike extends Record<string, unknown> {
   CapabilityGrantStore?: new (options?: { home?: string }) => {
     issue(input: {
       taskId: string;
+      principal?: string;
       tools: readonly string[];
       pathGlobs?: readonly string[];
       maxInvocations?: number;
@@ -221,6 +222,7 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
     const grants = new grantsMod.CapabilityGrantStore({ home: sb.homeDir });
     grants.issue({
       taskId: "t5-ep-url-task",
+      principal: "mcp:t5-ep-url",
       tools: ["memory_search", "episodic_search"],
       pathGlobs: [`${publicDir}/**`],
       maxInvocations: 10,
@@ -230,7 +232,9 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
       host: "127.0.0.1",
       port: 0,
       transport: "http",
-      bearerToken: mcpToken,
+      tokenBindings: {
+        [mcpToken]: { principal: "mcp:t5-ep-url", taskId: "t5-ep-url-task" },
+      },
       memory,
       episodicGraph: episodic,
       exclusionPolicy,
@@ -255,7 +259,6 @@ describe("Tier 5 Adversarial — Episode context.url Filtering & LocalApiServer 
           id: toolName,
           method: "tools/call",
           params: {
-            taskId: "t5-ep-url-task",
             paths: [join(publicDir, "readme.md")],
             name: toolName,
             arguments: { query: "url_probe", limit: 20 },

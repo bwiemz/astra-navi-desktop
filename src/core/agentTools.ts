@@ -792,6 +792,9 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         (input) => input.why || "Running a command",
         async (input) => {
           const policy = host.policy();
+          if (policy.workspace) {
+            await mkdir(policy.workspace, { recursive: true });
+          }
           let capturedSnapshotId: string | undefined;
           let undoWarning = "";
           let partialSnapWarning = "";

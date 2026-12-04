@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { detectMemoryPoisoning, type ProvenanceClass } from "../memory.ts";
-import { isInside, isPrivatePath, isSensitivePath } from "../riskRules.ts";
+import { isInside, isPrivatePath, isSensitivePath, safePercentDecode } from "../riskRules.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { withoutUnseen } from "../unseen.ts";
 
@@ -262,8 +262,50 @@ export function makeConnectorRecordId(
 }
 
 export function hasRawTraversalSegment(rawPath: string): boolean {
-  const clean = rawPath.replace(/\\/g, "/");
-  return clean.split("/").some((seg) => seg === "..");
+  const hasDotDot = (value: string): boolean => {
+    const clean = value.replace(/\\/g, "/");
+    return clean.split("/").some((seg) => seg === "..");
+  };
+  if (hasDotDot(rawPath)) {
+    return true;
+  }
+  const decoded = safePercentDecode(rawPath);
+  return decoded !== rawPath && hasDotDot(decoded);
+}
+
+function isLexicallyInside(childPath: string, parentPath: string): boolean {
+  const norm = (p: string): string => {
+    const s = resolve(p).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    return process.platform === "win32" ? s.toLowerCase() : s;
+  };
+  const c = norm(childPath);
+  const p = norm(parentPath);
+  return c === p || c.startsWith(p === "/" ? "/" : `${p}/`);
+}
+
+function isFromWorkspace(absPath: string, logicalWorkspace: string, realWorkspace: string): boolean {
+  if (isLexicallyInside(absPath, logicalWorkspace) || isLexicallyInside(absPath, realWorkspace)) {
+    return true;
+  }
+  let current = dirname(resolve(absPath));
+  const normRealWs = realWorkspace.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const cmpRealWs = process.platform === "win32" ? normRealWs.toLowerCase() : normRealWs;
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const resolvedDir = realpathSync(current);
+      const normDir = resolvedDir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+      const cmpDir = process.platform === "win32" ? normDir.toLowerCase() : normDir;
+      if (cmpDir === cmpRealWs) {
+        return true;
+      }
+    } catch {
+      // Ignore unresolvable intermediate segments
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
 }
 
 export function validateLocalSourcePath(
@@ -273,6 +315,10 @@ export function validateLocalSourcePath(
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0")) {
     return { ok: false, reason: "Empty or null-byte source path." };
+  }
+  const decodedPrefix = safePercentDecode(trimmed);
+  if (/^file:/i.test(trimmed) || /^file%3a/i.test(trimmed) || /^file:/i.test(decodedPrefix)) {
+    return { ok: false, reason: `Refused file URI source path "${rawPath}".` };
   }
   if (hasRawTraversalSegment(trimmed)) {
     return { ok: false, reason: `Refused path traversal segment in "${rawPath}".` };
@@ -308,6 +354,22 @@ export function validateLocalSourcePath(
         return { ok: false, reason: `Symlink target "${realPath}" is sensitive.` };
       }
     }
+    if (context.workspaceDir && !(context.approvedRoots && context.approvedRoots.length > 0)) {
+      const logicalWorkspace = resolve(context.workspaceDir);
+      let realWorkspace: string;
+      try {
+        realWorkspace = realpathSync(logicalWorkspace);
+      } catch {
+        realWorkspace = logicalWorkspace;
+      }
+      const fromWorkspace = isFromWorkspace(abs, logicalWorkspace, realWorkspace);
+      if ((lst.isSymbolicLink() || fromWorkspace) && !isInside(realPath, realWorkspace)) {
+        return {
+          ok: false,
+          reason: `Symlink target "${realPath}" escapes workspaceDir.`,
+        };
+      }
+    }
   } catch {
     return { ok: false, reason: `Could not resolve "${rawPath}".` };
   }
@@ -316,11 +378,24 @@ export function validateLocalSourcePath(
   if (FORBIDDEN_PATH_RE.test(realNorm) || FORBIDDEN_EXT_RE.test(realNorm) || isSensitivePath(realPath)) {
     return { ok: false, reason: `Resolved path "${realPath}" is sensitive.` };
   }
+  if (isPrivatePath(realPath, { workspace: context.workspaceDir ?? process.cwd() })) {
+    return { ok: false, reason: `Resolved path "${realPath}" is private.` };
+  }
   if (context.exclusionPolicy?.isExcluded({ path: realPath })) {
     return { ok: false, reason: `Resolved path "${realPath}" matches ExclusionPolicy.` };
   }
   if (context.approvedRoots && context.approvedRoots.length > 0) {
-    if (!context.approvedRoots.some((root) => isInside(realPath, root))) {
+    const matchesApprovedRoot = context.approvedRoots.some((root) => {
+      const resolvedRoot = resolve(root);
+      let realRoot: string;
+      try {
+        realRoot = realpathSync(resolvedRoot);
+      } catch {
+        realRoot = resolvedRoot;
+      }
+      return isInside(realPath, realRoot);
+    });
+    if (!matchesApprovedRoot) {
       return { ok: false, reason: `Source "${basename(realPath)}" is outside approved roots.` };
     }
   }

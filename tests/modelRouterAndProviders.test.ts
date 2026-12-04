@@ -1,10 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
-import { DataRoutingPolicy } from "../src/core/dataRoutingPolicy.ts";
+import { DataRoutingPolicy, DataRoutingPolicyViolationError } from "../src/core/dataRoutingPolicy.ts";
 import { LocalEngine } from "../src/core/engine.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
@@ -458,5 +459,483 @@ describe("ModelRouter & multi-provider adapters", () => {
     ).rejects.toThrow(/Fail-closed routing violation/i);
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("Tier-5 T5-01: CascadeAwareSession blocks cloud escalation when prompts/tool results contain arbitrary label:/%2f... banking URLs", async () => {
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ content: [{ type: "text", text: "cloud-escalated" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-t5-cascade",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: new DataRoutingPolicy(),
+      initialBindings: [
+        {
+          taskId: "default",
+          provider: "local-llama",
+          modelId: "local-9b",
+          pinnedAt: new Date().toISOString(),
+        },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    for (const label of ["target", "link", "href", "note"]) {
+      const { session } = router.createSessionForTask({
+        taskId: `t5-cascade-${label}`,
+        systemPrompt: "sys",
+      });
+      await session.prompt(`First inspect ${label}:/%2fchase.com/login and then summarize step by step`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Non-excluded benign label:/%2fexample.com/docs still escalates normally
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "t5-cascade-benign",
+      systemPrompt: "sys",
+    });
+    const okReply = await benignSession.prompt("First inspect target:/%2fexample.com/docs and then summarize step by step");
+    expect(okReply).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tier-5 GAP-1 & GAP-2: blocks dangling workspace symlinks and symlink loops in resolveForTask/createSessionForTask and blocks multi-slash encoded URL escalation", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const ws = join(home, "ws");
+    await mkdir(join(ws, "sub"), { recursive: true });
+    await mkdir(join(home, "finance"), { recursive: true });
+    await mkdir(join(home, ".ssh"), { recursive: true });
+
+    const budgetLink = join(ws, "budget-link");
+    const relFinance = join(ws, "sub", "rel-finance");
+    const sshDangling = join(ws, "ssh-dangling-link");
+    const loopA = join(ws, "loopA");
+    const loopB = join(ws, "loopB");
+    await symlink(join(home, "finance", "q4-taxes.csv"), budgetLink);
+    await symlink("../../finance/q4-taxes.csv", relFinance);
+    await symlink(join(home, ".ssh", "nonexistent_key"), sshDangling);
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+    await writeFile(join(ws, "safe.txt"), "safe", "utf8");
+
+    const cloudFetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: "cloud-escalated" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const openai = new OpenAiAdapter({
+      apiKey: "sk-openai-gap12",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+    const drp = new DataRoutingPolicy({ home, workspace: ws });
+    const router = new ModelRouter({
+      providers: [local, openai],
+      dataRoutingPolicy: drp,
+      initialBindings: [
+        { taskId: "cloud-t", provider: "openai", modelId: "gpt-4o", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "openai", modelId: "gpt-4o" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    for (const badPath of [budgetLink, relFinance, sshDangling, loopA]) {
+      expect(() =>
+        router.resolveForTask("cloud-t", { paths: [badPath], strictPinned: true }),
+      ).toThrow(/Data routing policy blocked|local-only/i);
+
+      const created = router.createSessionForTask({
+        taskId: "cloud-t",
+        systemPrompt: "sys",
+        context: { paths: [badPath] },
+      });
+      expect(created.route.adapter.id).toBe("local-llama");
+      expect(created.route.decision.mode).toBe("local-only");
+      expect(await created.session.prompt("hello")).toBe("local-draft");
+    }
+
+    for (const u of [
+      "target:/%2f%2fchase.com/login",
+      "url:/%2f%2fchase.com/login",
+      "href:/%2f%2fchase.com/login",
+      "target:/%2f%5cchase.com/login",
+      "target:%2f%2f%2fchase.com/login",
+      "target:/%252f%252fchase.com/login",
+      "https:/%2f%2fchase.com/login",
+      "https://%2fchase.com/login",
+      "target:https:/%2f%2fchase.com/login",
+      "https:/%2fchase.com/login",
+      "http:/%2f%2fchase.com/login",
+      "https://%5cchase.com/login",
+    ]) {
+      const { session } = router.createSessionForTask({
+        taskId: "local-t",
+        systemPrompt: "sys",
+      });
+      await session.prompt(`First inspect ${u} and then summarize step by step`);
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // Positive control: benign POSIX path still escalates
+    const { session: okSession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+    });
+    const escalated = await okSession.prompt(
+      "First inspect /%2fusr/bin/env and /var/www/README.md and then summarize step by step",
+    );
+    expect(escalated).toBe("cloud-escalated");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tier-5 GAP-7B & GAP-7C: ModelRouter.dispatch and CascadeAwareSession enforce privacy signals, ExclusionPolicy, and cloud scrubbing", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const ws = join(home, "ws");
+    await mkdir(ws, { recursive: true });
+
+    const cloudBodies: string[] = [];
+    const cloudFetchSpy = vi.fn(async (_url: string, init?: RequestInit) => {
+      cloudBodies.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(
+        JSON.stringify({ content: [{ type: "text", text: "cloud-ok" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const cloud = new AnthropicAdapter({
+      apiKey: "sk-ant-gap7bc-test",
+      fetchImpl: cloudFetchSpy as unknown as typeof fetch,
+    });
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => "local-draft",
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => "local-fallback",
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace: ws });
+    exclusionPolicy.addRule({
+      apps: ["CustomSecretApp"],
+      urls: ["secret-corp.internal"],
+      paths: ["~/CustomVault/**"],
+    });
+    const router = new ModelRouter({
+      providers: [local, cloud],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      userName: "AliceOwner",
+      initialBindings: [
+        { taskId: "cloud-t", provider: "anthropic", modelId: "claude-sonnet-4-6", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    // GAP-7B: dispatch() blocks providerOverride and downgrades non-strict cloud route on sensitive messages/systemPrompt
+    const sensitivePayloads = [
+      "Summarize ~/finance/q4.csv",
+      "Read ~/.ssh/id_rsa",
+      "Visit https://chase.com/login",
+      "Check chase.com",
+      "My Bank - Incognito",
+      "Open KeePassXC",
+      "Open Kee%50assXC",
+      "Open CustomSecretApp",
+      "Visit secret-corp.internal/admin",
+      "Read ~/CustomVault/ledger.md",
+    ];
+    for (const payload of sensitivePayloads) {
+      await expect(
+        router.dispatch({
+          taskId: "cloud-t",
+          providerOverride: "anthropic",
+          messages: [{ role: "user", content: payload }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      await expect(
+        router.dispatch({
+          taskId: "cloud-t",
+          providerOverride: "anthropic",
+          systemPrompt: payload,
+          messages: [{ role: "user", content: "hi" }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      const downgraded = await router.dispatch({
+        taskId: "cloud-t",
+        messages: [{ role: "user", content: payload }],
+        dataClassification: "workspace",
+      });
+      expect(downgraded.provider).toBe("local-llama");
+    }
+    expect(cloudFetchSpy).not.toHaveBeenCalled();
+
+    // GAP-7B: benign dispatch succeeds and scrubs secrets/emails/home path
+    const okDispatch = await router.dispatch({
+      taskId: "cloud-t",
+      providerOverride: "anthropic",
+      messages: [
+        {
+          role: "user",
+          content: `Summarize ${home}/notes.txt for alice@example.com without sk-ant-api03-SECRETKEY1234567890`,
+        },
+      ],
+      dataClassification: "workspace",
+    });
+    expect(okDispatch.text).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+    expect(cloudBodies[0]).not.toContain(home);
+    expect(cloudBodies[0]).not.toContain("alice@example.com");
+    expect(cloudBodies[0]).not.toContain("SECRETKEY1234567890");
+
+    // GAP-7C: CascadeAwareSession never escalates to cloud on private titles, password managers, bare banking domains, or custom rules
+    for (const prompt of [
+      "Summarize My Bank - Incognito step by step",
+      "Summarize KeePassXC step by step",
+      "Summarize LastPass step by step",
+      "Summarize Kee%50assXC step by step",
+      "Check chase.com step by step",
+      "Inspect CustomSecretApp step by step",
+      "Inspect secret-corp.internal/admin step by step",
+      "Summarize ~/CustomVault/ledger.md step by step",
+    ]) {
+      const { session } = router.createSessionForTask({
+        taskId: "local-t",
+        systemPrompt: "sys",
+      });
+      const reply = await session.prompt(prompt);
+      expect(reply).toBe("local-draft");
+    }
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+
+    // Positive control: benign multi-step prompt escalates cleanly
+    const { session: benignSession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+    });
+    const escalatedReply = await benignSession.prompt(
+      "Analyze TypeScript module boundaries step by step",
+    );
+    expect(escalatedReply).toBe("cloud-ok");
+    expect(cloudFetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("Tier-5 GAP-8A & GAP-8C: enforces local-only downgrade/fail-closed in task-routed dispatch, resolveForTask, CascadeAwareSession, and @+encoded domain vectors", async () => {
+    const dir = await makeTempDir();
+    const home = join(dir, "home");
+    const ws = join(home, "ws");
+    await mkdir(ws, { recursive: true });
+
+    let customRemoteCalls = 0;
+    const customRemoteBodies: string[] = [];
+    const customRemoteAdapter = {
+      id: "openai" as const,
+      locality: "remote-internet" as const,
+      getModelSpec: (modelId: string) => ({
+        provider: "openai" as const,
+        modelId,
+        label: modelId,
+        locality: "remote-internet" as const,
+        supportsTools: true,
+        supportsVision: false,
+        supportsStructuredOutput: true,
+        contextWindow: 128_000,
+      }),
+      isAvailable: async () => ({ ok: true }),
+      createSession: () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => {
+          customRemoteCalls += 1;
+          return "cloud-escalated";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      complete: async (req: { messages: readonly unknown[] }) => {
+        customRemoteCalls += 1;
+        customRemoteBodies.push(JSON.stringify(req.messages));
+        return {
+          text: "cloud-ok",
+          provider: "openai" as const,
+          modelId: "gpt-4.1",
+          locality: "remote-internet" as const,
+        };
+      },
+    };
+
+    let localCalls = 0;
+    const local = new LocalLlamaAdapter({
+      createNativeSession: async () => ({
+        getChatHistory: () => [],
+        setChatHistory: () => undefined,
+        prompt: async () => {
+          localCalls += 1;
+          return "local-draft";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+        dispose: () => undefined,
+      }),
+      sideQuestion: async () => {
+        localCalls += 1;
+        return "local-ok";
+      },
+      isAvailable: async () => ({ ok: true }),
+      getModelLabel: () => "Local 9B",
+      getContextWindow: () => 16384,
+    });
+
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace: ws });
+    exclusionPolicy.addRule({
+      urls: ["secret-corp.internal"],
+    });
+
+    const router = new ModelRouter({
+      providers: [local, customRemoteAdapter],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      initialBindings: [
+        { taskId: "quarantined_extract", provider: "openai", modelId: "gpt-4.1", pinnedAt: new Date().toISOString() },
+        { taskId: "local-t", provider: "local-llama", modelId: "local-9b", pinnedAt: new Date().toISOString() },
+      ],
+      escalationTarget: { provider: "openai", modelId: "gpt-4.1" },
+      cascadeConfig: { ...DEFAULT_CASCADE_CONFIG, enabled: true, escalateOnMultiStep: true },
+    });
+
+    // GAP-8C: task-routed dispatch with dataClassification: "local-only" downgrades cleanly to local-llama
+    const downgraded = await router.dispatch({
+      taskId: "quarantined_extract",
+      messages: [{ role: "user", content: "Private local draft" }],
+      dataClassification: "local-only",
+    });
+    expect(downgraded.provider).toBe("local-llama");
+    expect(localCalls).toBe(1);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: strictPinned (allowFallback: false) fails closed without touching remote adapter
+    await expect(
+      router.dispatch({
+        taskId: "quarantined_extract",
+        allowFallback: false,
+        messages: [{ role: "user", content: "Private local draft" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: resolveForTask & CascadeAwareSession also honor context.dataClassification: "local-only"
+    const resolvedLocalOnly = router.resolveForTask("quarantined_extract", {
+      dataClassification: "local-only",
+    });
+    expect(resolvedLocalOnly.adapter.id).toBe("local-llama");
+    expect(resolvedLocalOnly.dataClassification).toBe("local-only");
+
+    const { session: localOnlySession } = router.createSessionForTask({
+      taskId: "local-t",
+      systemPrompt: "sys",
+      context: { dataClassification: "local-only" },
+    });
+    expect(await localOnlySession.prompt("Analyze architecture step by step")).toBe("local-draft");
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8C: without any local adapter registered, task-routed local-only fails closed
+    const remoteOnlyRouter = new ModelRouter({
+      providers: [customRemoteAdapter],
+      dataRoutingPolicy: new DataRoutingPolicy({ home, workspace: ws }),
+      exclusionPolicy,
+      home,
+      initialBindings: [
+        { taskId: "quarantined_extract", provider: "openai", modelId: "gpt-4.1", pinnedAt: new Date().toISOString() },
+      ],
+    });
+    await expect(
+      remoteOnlyRouter.dispatch({
+        taskId: "quarantined_extract",
+        messages: [{ role: "user", content: "Private local draft" }],
+        dataClassification: "local-only",
+      }),
+    ).rejects.toThrow(DataRoutingPolicyViolationError);
+    expect(customRemoteCalls).toBe(0);
+
+    // GAP-8A: @ and %40 combined with percent-encoded domains are blocked across dispatch & CascadeAwareSession
+    for (const vec of [
+      "Email alice@example.com about ch%61se.com/login",
+      "Contact alice@example.com re secret-corp%2einternal/admin",
+      "User%40host check ch%61se.com/account",
+    ]) {
+      await expect(
+        router.dispatch({
+          taskId: "quarantined_extract",
+          providerOverride: "openai",
+          messages: [{ role: "user", content: vec }],
+          dataClassification: "workspace",
+        }),
+      ).rejects.toThrow(DataRoutingPolicyViolationError);
+
+      const { session } = router.createSessionForTask({ taskId: "local-t", systemPrompt: "sys" });
+      expect(await session.prompt(`${vec} step by step`), vec).toBe("local-draft");
+    }
+    expect(customRemoteCalls).toBe(0);
+
+    // Benign @ + domain control routes to cloud and scrubs email
+    const okRes = await router.dispatch({
+      taskId: "quarantined_extract",
+      providerOverride: "openai",
+      messages: [{ role: "user", content: "Email alice@example.com about example.com/docs" }],
+      dataClassification: "workspace",
+    });
+    expect(okRes.text).toBe("cloud-ok");
+    expect(customRemoteCalls).toBe(1);
+    expect(customRemoteBodies[0]).not.toContain("alice@example.com");
   });
 });

@@ -21,6 +21,17 @@ export function resolveBundledRoot(
   return fallbackRoot;
 }
 
+function firstNonEmptyTrimmedEnv(...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = process.env[key];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Where the app keeps everything it writes. Kept outside the project folder so the
  * repository never contains user data or the character model.
@@ -28,10 +39,10 @@ export function resolveBundledRoot(
  * folder so prior models, config, and databases keep working seamlessly.
  */
 export function dataDir(): string {
-  const override = process.env["ASTRA_NAVI_DATA_DIR"] ?? process.env["AI_CHAN_DATA_DIR"];
+  const override = firstNonEmptyTrimmedEnv("ASTRA_NAVI_DATA_DIR", "AI_CHAN_DATA_DIR");
   if (override) return override;
-  const xdg = process.env["XDG_DATA_HOME"];
-  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".local", "share");
+  const xdg = firstNonEmptyTrimmedEnv("XDG_DATA_HOME");
+  const base = xdg ?? join(homedir(), ".local", "share");
   const primary = join(base, "astra-navi");
   const legacy = join(base, "ai-chan");
   if (!existsSync(primary) && existsSync(legacy)) return legacy;
@@ -152,10 +163,10 @@ export function deckLogFile(wsDir = workspaceDir()): string {
 
 /** Downloaded AI models (language, speech). Large; safe to delete, they download again. */
 export function modelsDir(rootDir?: string): string {
+  const effectiveRoot = rootDir?.trim() || dataDir();
   return (
-    process.env["ASTRA_NAVI_MODELS_DIR"] ??
-    process.env["AI_CHAN_MODELS_DIR"] ??
-    join(rootDir ?? dataDir(), "models")
+    firstNonEmptyTrimmedEnv("ASTRA_NAVI_MODELS_DIR", "AI_CHAN_MODELS_DIR") ??
+    join(effectiveRoot, "models")
   );
 }
 
@@ -164,12 +175,12 @@ export function voiceEnvPython(
   platform: NodeJS.Platform = process.platform,
   rootDir = dataDir(),
 ): string {
+  const effectiveRoot = rootDir.trim() || dataDir();
   return (
-    process.env["ASTRA_NAVI_VOICE_PYTHON"] ??
-    process.env["AI_CHAN_VOICE_PYTHON"] ??
+    firstNonEmptyTrimmedEnv("ASTRA_NAVI_VOICE_PYTHON", "AI_CHAN_VOICE_PYTHON") ??
     (platform === "win32"
-      ? join(rootDir, "voice-env", "Scripts", "python.exe")
-      : join(rootDir, "voice-env", "bin", "python"))
+      ? join(effectiveRoot, "voice-env", "Scripts", "python.exe")
+      : join(effectiveRoot, "voice-env", "bin", "python"))
   );
 }
 
@@ -187,7 +198,12 @@ export function modelBundleFile(rootDir = dataDir()): string {
 
 /** Default folder for documents and other files the assistant creates. */
 export function workspaceDir(): string {
-  const override = process.env["ASTRA_NAVI_WORKSPACE"] ?? process.env["AI_CHAN_WORKSPACE"];
+  const override = firstNonEmptyTrimmedEnv(
+    "ASTRA_NAVI_WORKSPACE",
+    "AI_CHAN_WORKSPACE",
+    "ASTRA_NAVI_WORKSPACE_DIR",
+    "AI_CHAN_WORKSPACE_DIR",
+  );
   if (override) return override;
   const primary = join(homedir(), "Documents", "Astra-Navi");
   const legacy = join(homedir(), "Documents", "AI-chan");

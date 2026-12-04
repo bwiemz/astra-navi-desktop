@@ -1,15 +1,7 @@
-import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
-import { realpathSync } from "node:fs";
-import { BlockList } from "node:net";
+import { lstatSync, readlinkSync } from "node:fs";
+import { isAbsolute, join, parse, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-// src/core/riskRules.ts
-/**
-* What makes a thing she might touch risky: a path where passwords, keys or sign-in
-* data are kept, a shell command that reaches such a place or cannot be read, a web
-* address that points back at this computer or network. `permissions.ts` turns these
-* into allow or ask; nothing here decides.
-*/
-/** Places that hold passwords, keys, tokens, messages or browser sessions. Touching them always asks. */
+// plugins/creative-pipeline/index.ts
 const SENSITIVE_PATTERNS = [
 	/(^|\/)\.ssh(\/|$)/,
 	/(^|\/)\.gnupg(\/|$)/,
@@ -43,6 +35,7 @@ const SENSITIVE_PATTERNS = [
 	/(^|\/)Library\/Application Support\/(?:Google\/Chrome|Chromium|Microsoft Edge|BraveSoftware\/Brave-Browser|Vivaldi|com\.operasoftware\.Opera|Firefox)(\/|$)/i,
 	/(^|\/)AppData\/(?:Local|Roaming)\/Microsoft\/(?:Credentials|Vault|Protect)(\/|$)/i,
 	/(^|\/)ProgramData\/Microsoft\/(?:Credentials|Vault)(\/|$)/i,
+	/(^|\/)ProgramData\/ssh(\/|$)/i,
 	/(^|\/)AppData\/(?:Local|Roaming)\/(?:Google\/Chrome|Chromium|Microsoft\/Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)(\/|$)/i,
 	/(^|\/)AppData\/Roaming\/Mozilla\/Firefox(\/|$)/i,
 	/(^|\/)(?:Google\/Chrome|Chromium|Microsoft(?:\/| )Edge|BraveSoftware\/Brave-Browser|Vivaldi|Opera Software)\/(?:User Data\/)?(?:Default|Profile \d+|Guest Profile|System Profile)\/Login Data(?:\s+For\s+Account)?(?:-journal|-wal|-shm)?$/i,
@@ -104,44 +97,118 @@ function decodeFileUriInput(raw) {
 	else if (process.platform !== "win32" && /^\/?[A-Za-z]:~(?:\/|$)/.test(slashNorm)) decoded = slashNorm.replace(/^\/?[A-Za-z]:(?=~(?:\/|$))/, "");
 	return decoded;
 }
-function canonicalSync(path) {
-	const clean = decodeFileUriInput(path).replace(/\\/g, "/");
-	if (!isAbsolute(clean)) return clean;
-	let current = clean;
-	for (let pass = 0; pass < 64; pass += 1) {
-		let probe = current;
-		const tail = [];
-		let next;
-		for (;;) try {
-			next = join(realpathSync.native(probe), ...tail);
-			break;
-		} catch {
-			const parent = dirname(probe);
-			if (parent === probe) {
-				next = resolve(current);
+function resolveCanonicalSync(inputPath) {
+	const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+	if (!isAbsolute(clean)) return {
+		path: clean,
+		loop: false
+	};
+	let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+	let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+	const buildPath = (segs) => segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+	const queue = clean.slice(currentRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+	let dotDotCount = 0;
+	for (const s of queue) if (s === "..") dotDotCount += 1;
+	const resolvedSegs = [];
+	let missingDepth = 0;
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift();
+		if (seg === void 0 || seg === ".") continue;
+		if (seg === "..") {
+			dotDotCount -= 1;
+			if (missingDepth > 0) missingDepth -= 1;
+			if (resolvedSegs.length > 0) resolvedSegs.pop();
+			continue;
+		}
+		if (missingDepth > 0) {
+			if (dotDotCount === 0) {
+				resolvedSegs.push(seg, ...queue);
 				break;
 			}
-			tail.unshift(basename(probe));
-			probe = parent;
+			resolvedSegs.push(seg);
+			missingDepth += 1;
+			continue;
 		}
-		if (next === current) return next;
-		current = next;
+		resolvedSegs.push(seg);
+		const candidate = buildPath(resolvedSegs);
+		let st;
+		try {
+			st = lstatSync(candidate);
+		} catch (err) {
+			const code = err?.code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				missingDepth = 1;
+				if (dotDotCount === 0 && queue.length > 0) {
+					resolvedSegs.push(...queue);
+					break;
+				}
+			}
+			continue;
+		}
+		if (st.isSymbolicLink()) {
+			hops += 1;
+			if (hops > 64) return {
+				path: candidate,
+				loop: true
+			};
+			let rawTarget;
+			try {
+				rawTarget = readlinkSync(candidate);
+			} catch {
+				return {
+					path: candidate,
+					loop: true
+				};
+			}
+			let targetNorm = rawTarget.replace(/\\/g, "/");
+			if (/^\/\/\?\/UNC\//i.test(targetNorm)) targetNorm = `//${targetNorm.slice(8)}`;
+			else if (/^\/\/[?.]\//.test(targetNorm)) targetNorm = targetNorm.slice(4);
+			const targetRoot = parse(targetNorm).root;
+			if (targetRoot) {
+				currentRoot = targetRoot.replace(/\\/g, "/");
+				currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.slice(targetRoot.length).split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else if (targetNorm.startsWith("/")) {
+				resolvedSegs.length = 0;
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			} else {
+				resolvedSegs.pop();
+				missingDepth = 0;
+				const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+				for (const ts of targetSegs) if (ts === "..") dotDotCount += 1;
+				queue.unshift(...targetSegs);
+			}
+		}
 	}
-	return current;
+	return {
+		path: buildPath(resolvedSegs),
+		loop: false
+	};
+}
+function canonicalSync(path) {
+	return resolveCanonicalSync(path).path;
 }
 function normalizeComparePath(path) {
 	const canon = canonicalSync(path).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
 	return process.platform === "win32" ? canon.toLowerCase() : canon;
 }
 function hasWindowsPathSyntax(candidate) {
-	return process.platform === "win32" || candidate.includes("\\") || /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b)/i.test(candidate.trim());
+	return process.platform === "win32" || candidate.includes("\\") || /^(?:[a-zA-Z]:(?:[/\\]|[^/\s:]|$)|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)%|\$(?:\{env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\}|env:(?:USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT)\b))/i.test(candidate.trim());
 }
 function normalizeWindowsEnvAndPrefixes(raw) {
 	let out = raw.trim();
 	if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(out)) out = `//${out.slice(8)}`;
 	else if (/^(?:\\\\[?.]\\|\/\/[?.]\/)/.test(out)) out = out.slice(4);
 	out = out.replace(/\\/g, "/");
-	out = out.replace(/^(?:%LOCALAPPDATA%|\$env:LOCALAPPDATA)(?=\/|$)/i, "~/AppData/Local").replace(/^(?:%APPDATA%|\$env:APPDATA)(?=\/|$)/i, "~/AppData/Roaming").replace(/^(?:%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i, "~").replace(/^(?:%PROGRAMDATA%|\$env:PROGRAMDATA)(?=\/|$)/i, "/ProgramData").replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$env:WINDIR|\$env:SYSTEMROOT)(?=\/|$)/i, "/Windows");
+	out = out.replace(/^(?:%LOCALAPPDATA%|\$(?:env:LOCALAPPDATA|\{env:LOCALAPPDATA\}))(?=\/|$)/i, "~/AppData/Local").replace(/^(?:%APPDATA%|\$(?:env:APPDATA|\{env:APPDATA\}))(?=\/|$)/i, "~/AppData/Roaming").replace(/^(?:%USERPROFILE%|\$(?:env:USERPROFILE|\{env:USERPROFILE\}))(?=\/|$)/i, "~").replace(/^(?:%PROGRAMDATA%|\$(?:env:PROGRAMDATA|\{env:PROGRAMDATA\}))(?=\/|$)/i, "/ProgramData").replace(/^(?:%WINDIR%|%SYSTEMROOT%|\$(?:env:WINDIR|env:SYSTEMROOT|\{env:WINDIR\}|\{env:SYSTEMROOT\}))(?=\/|$)/i, "/Windows");
 	out = out.replace(/\/{2,}/g, "/");
 	return out;
 }
@@ -178,50 +245,45 @@ function isInside(path, folder) {
 	const f = normalizeComparePath(folder);
 	return p === f || p.startsWith(f.endsWith("/") ? f : `${f}/`);
 }
-const GIT_GLOBAL_OPTS = "(?:\\s+(?:-[Cc](?:\\s+\\S+|\\S+)|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|no-replace-objects|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-lazy-fetch)|-[pP]))*";
-const GIT_DESTRUCTIVE_SOURCE = `\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n;|&]*(?:--force(?:-with-lease)?|\\s-f(?:\\s|$))|reset\\s+--hard\\b|clean\\b[^\\n;|&]*-[a-zA-Z]*f)`;
-new RegExp(GIT_DESTRUCTIVE_SOURCE, "i");
-new RegExp(`\\bgit${GIT_GLOBAL_OPTS}\\s+(?:push\\b[^\\n]*(?:--force(?:-with-lease)?|\\s-f\\b)|reset\\s+--hard|clean\\b)`, "i");
-new BlockList().addSubnet("2000::", 3, "ipv6");
-/** Ranges inside the global block that are tunnels or reserved, and can lead back to a private IPv4 address. */
-const NOT_REALLY_GLOBAL = new BlockList();
-NOT_REALLY_GLOBAL.addSubnet("2002::", 16, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001::", 32, "ipv6");
-NOT_REALLY_GLOBAL.addSubnet("2001:db8::", 32, "ipv6");
-Object.freeze([]);
-[.../* @__PURE__ */ new Set([
-	"psql",
-	"sqlite3",
-	"mysql",
-	"mariadb",
-	"duckdb",
-	"sqlcmd",
-	"usql",
-	"pgcli",
-	"mycli"
-])];
-new RegExp(`(?:^|[;&|(\\n]\\s*)(?:rm|rmdir|mv|dd|mkfs(?:\\.[a-z0-9]+)?|shred|truncate|killall|pkill|format|diskpart)\\b|(?:^|[;&|(\\n]\\s*)kill\\s+-9\\b|(?:^|[;&|(\\n]\\s*)find\\b[^\\n;|&]*(?:\\s-delete\\b|\\s-(?:exec|execdir|ok|okdir)\\s+(?:[^\\s;|&]*\\/)?(?:rm|rmdir|mv|shred|truncate|dd)\\b)|${GIT_DESTRUCTIVE_SOURCE}|\\b(?:chmod|chown)\\b[^\\n;|&]*(?:\\s-[a-zA-Z]*[rR][a-zA-Z]*\\b|\\s--recursive\\b)|\\bsystemctl\\s+(?:stop|disable|mask)\\b|\\b(?:DROP\\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\\s+TABLE|DELETE\\s+FROM)\\b`, "i");
-// plugins/creative-pipeline/index.ts
 function createCreativePipelinePlugin(deps) {
 	const jobs = /* @__PURE__ */ new Map();
 	function validateOutputDir(dirPath) {
 		const clean = dirPath.trim();
-		if (!clean) return {
+		if (!clean || clean.includes("\0")) return {
 			ok: false,
 			reason: "Empty output directory."
 		};
-		const abs = resolve(clean);
-		if (isSensitivePath(abs)) return {
+		if (isSensitivePath(clean)) return {
 			ok: false,
 			reason: `Refused sensitive output path "${clean}".`
 		};
-		if (!deps.approvedRenderRoots.some((root) => isInside(abs, resolve(root)))) return {
+		const baseRoot = deps.approvedRenderRoots[0] ? resolve(deps.approvedRenderRoots[0]) : process.cwd();
+		const decodedClean = decodeFileUriInput(clean);
+		const abs = isAbsolute(decodedClean) ? resolve(decodedClean) : resolve(baseRoot, decodedClean);
+		const realRes = resolveCanonicalSync(isAbsolute(decodedClean) ? decodedClean : join(baseRoot, decodedClean));
+		if (realRes.loop) return {
+			ok: false,
+			reason: `Refused unresolvable symlink output path "${clean}".`
+		};
+		const realAbs = realRes.path;
+		if (isSensitivePath(abs) || isSensitivePath(realAbs)) return {
+			ok: false,
+			reason: `Refused sensitive output path "${clean}".`
+		};
+		if (!deps.approvedRenderRoots.some((root) => {
+			const resolvedRoot = resolve(root);
+			const realRootRes = resolveCanonicalSync(resolvedRoot);
+			if (realRootRes.loop) return false;
+			const realRoot = realRootRes.path;
+			if (isSensitivePath(resolvedRoot) || isSensitivePath(realRoot)) return false;
+			return isInside(abs, resolvedRoot) && isInside(realAbs, realRoot);
+		})) return {
 			ok: false,
 			reason: `Render output "${clean}" lies outside approved render roots.`
 		};
 		return {
 			ok: true,
-			resolved: abs
+			resolved: realAbs
 		};
 	}
 	return {
@@ -268,6 +330,7 @@ function createCreativePipelinePlugin(deps) {
 async function execute(input = {}, context = {}) {
 	const args = typeof input["args"] === "object" && input["args"] !== null && !Array.isArray(input["args"]) ? input["args"] : input;
 	const rawAction = typeof context.action === "string" && context.action.trim() && context.action !== "run" ? context.action.trim() : typeof input["tool"] === "string" && input["tool"].trim() ? input["tool"].trim() : "plugin:creative.render_progress";
-	return createCreativePipelinePlugin({ approvedRenderRoots: Array.isArray(args["approvedRenderRoots"]) ? args["approvedRenderRoots"].filter((v) => typeof v === "string" && v.trim().length > 0) : [process.cwd()] }).handleTool(rawAction, args);
+	const contextRoots = Array.isArray(context.approvedRenderRoots) ? context.approvedRenderRoots.filter((v) => typeof v === "string" && v.trim().length > 0) : [];
+	return createCreativePipelinePlugin({ approvedRenderRoots: contextRoots.length > 0 ? contextRoots : typeof context.workspaceDir === "string" && context.workspaceDir.trim() ? [context.workspaceDir.trim()] : [process.cwd()] }).handleTool(rawAction, args);
 }
 export { createCreativePipelinePlugin, execute as default, execute };

@@ -10,6 +10,10 @@ import {
   readFileNoFollow,
 } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  normalizeFileUriCandidate,
+  normalizeLeadingEncodedUrlPrefix,
+} from "./privacyDefaults.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
 import { hasUnseen } from "./unseen.ts";
@@ -328,6 +332,19 @@ export function isTrustedProvenance(cls: ProvenanceClass): boolean {
   return cls === "owner_direct" || cls === "agent_inferred";
 }
 
+function hasConnectorOrLocalOnlyTag(tags: readonly string[] | undefined): boolean {
+  if (!Array.isArray(tags)) return false;
+  return tags.some((tag) => {
+    const lower = tag.trim().toLowerCase();
+    return (
+      lower === "connector" ||
+      lower.startsWith("connector:") ||
+      lower === "screen_timeline" ||
+      lower === "local-only"
+    );
+  });
+}
+
 /** True for untrusted, tainted, connector-originated, or local-only memories excluded from auto-prompts & sync. */
 export function isUntrustedOrLocalOnlyMemory(
   memory: Pick<
@@ -342,7 +359,7 @@ export function isUntrustedOrLocalOnlyMemory(
     memory.classification === "local-only" ||
     memory.connectorKind !== undefined ||
     inferProvenanceClass({ ...memory, kind: memory.kind ?? "fact" }) === "outside_tainted" ||
-    (Array.isArray(memory.tags) && memory.tags.includes("connector"))
+    hasConnectorOrLocalOnlyTag(memory.tags)
   );
 }
 
@@ -541,7 +558,10 @@ function isPathOrUrlTag(trimmed: string): boolean {
     trimmed.startsWith("/") ||
     /^[a-zA-Z]:[\\/]/.test(trimmed) ||
     /^https?:\/\//i.test(trimmed) ||
-    /^file:(?:\/\/|\/|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(trimmed)
+    /^file:(?:\/\/|[\\/]|~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|~(?:[\\/]|$)))/i.test(trimmed) ||
+    /^(?:\\\\|\/\/[^/\s])/.test(trimmed) ||
+    normalizeFileUriCandidate(trimmed) !== null ||
+    normalizeLeadingEncodedUrlPrefix(trimmed) !== trimmed
   );
 }
 
@@ -1207,11 +1227,16 @@ export class MemoryStore {
         (memory.tainted === true ||
           memory.trust === "untrusted" ||
           memory.connectorKind !== undefined ||
-          (Array.isArray(memory.tags) && memory.tags.includes("connector")))
+          hasConnectorOrLocalOnlyTag(memory.tags))
       ) {
         return false;
       }
-      if (!options.includeLocalOnly && memory.classification === "local-only") {
+      if (
+        !options.includeLocalOnly &&
+        (memory.classification === "local-only" ||
+          (Array.isArray(memory.tags) &&
+            memory.tags.some((tag) => tag.trim().toLowerCase() === "local-only")))
+      ) {
         return false;
       }
       if (!options.includeExcluded && this.exclusionPolicy?.isMemoryExcluded(memory)) {
@@ -1383,6 +1408,16 @@ export class MemoryStore {
     ];
 
     if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        sourceExcerpt: input.sourceExcerpt,
+        tags: input.tags,
+        text: input.text,
+        points: input.points,
+        reason: input.reason,
+        value: input.value,
+        subject: input.subject,
+        field: input.field,
+      }) ||
       this.exclusionPolicy?.isMemoryExcluded({
         sourceExcerpt: input.sourceExcerpt,
         tags,
@@ -1598,6 +1633,15 @@ export class MemoryStore {
 
     if (
       relationExcluded ||
+      this.exclusionPolicy?.isMemoryExcluded({
+        tags: [...(mutation.tags ?? []), ...relationStrings],
+        text: rawDisplayText,
+        points: relationStrings.length > 0 ? relationStrings : undefined,
+        reason: mutation.reason,
+        subject: mutation.subject,
+        field: mutation.field,
+        value: mutation.value,
+      }) ||
       this.exclusionPolicy?.isMemoryExcluded({
         tags: [...(mutation.tags ?? []), ...relationStrings],
         text: displayText,
@@ -2334,6 +2378,12 @@ export class MemoryStore {
     const cleanExcerpt = options.sourceExcerpt ? oneLine(options.sourceExcerpt).slice(0, 240) : "";
 
     if (
+      this.exclusionPolicy?.isMemoryExcluded({
+        text: title,
+        points,
+        reason: options.reason,
+        sourceExcerpt: options.sourceExcerpt,
+      }) ||
       this.exclusionPolicy?.isMemoryExcluded({
         text: cleanTitle,
         points: cleanPoints,

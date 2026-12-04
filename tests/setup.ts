@@ -11,6 +11,19 @@ const rawCallerDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
 const hasCallerDataDir = typeof rawCallerDataDir === "string" && rawCallerDataDir.length > 0;
 const callerDataDir = hasCallerDataDir ? rawCallerDataDir : undefined;
 
+const rawCallerWorkspace = process.env["ASTRA_NAVI_WORKSPACE"];
+const hasCallerWorkspace =
+  typeof rawCallerWorkspace === "string" && rawCallerWorkspace.trim().length > 0;
+const callerWorkspace = hasCallerWorkspace ? rawCallerWorkspace : undefined;
+const hasAnyCallerWorkspace =
+  hasCallerWorkspace ||
+  (typeof process.env["AI_CHAN_WORKSPACE"] === "string" &&
+    process.env["AI_CHAN_WORKSPACE"].trim().length > 0) ||
+  (typeof process.env["ASTRA_NAVI_WORKSPACE_DIR"] === "string" &&
+    process.env["ASTRA_NAVI_WORKSPACE_DIR"].trim().length > 0) ||
+  (typeof process.env["AI_CHAN_WORKSPACE_DIR"] === "string" &&
+    process.env["AI_CHAN_WORKSPACE_DIR"].trim().length > 0);
+
 const rawCallerPassphrase = process.env["ASTRA_NAVI_PASSPHRASE"];
 const hasCallerPassphrase = typeof rawCallerPassphrase === "string" && rawCallerPassphrase.length > 0;
 const ownedPassphrase = hasCallerPassphrase
@@ -29,11 +42,26 @@ if (ownedTempDir) {
   process.env["ASTRA_NAVI_DATA_DIR"] = ownedTempDir;
 }
 
+let ownedWorkspaceTempDir: string | null = hasAnyCallerWorkspace
+  ? null
+  : mkdtempSync(join(tmpdir(), "astra-navi-vitest-ws-"));
+
+if (ownedWorkspaceTempDir) {
+  process.env["ASTRA_NAVI_WORKSPACE"] = ownedWorkspaceTempDir;
+}
+
 function ensureOwnedTempDir(): string {
   if (!ownedTempDir || !existsSync(ownedTempDir)) {
     ownedTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-data-"));
   }
   return ownedTempDir;
+}
+
+function ensureOwnedWorkspaceTempDir(): string {
+  if (!ownedWorkspaceTempDir || !existsSync(ownedWorkspaceTempDir)) {
+    ownedWorkspaceTempDir = mkdtempSync(join(tmpdir(), "astra-navi-vitest-ws-"));
+  }
+  return ownedWorkspaceTempDir;
 }
 
 function applyIsolatedDataDir(): void {
@@ -42,6 +70,11 @@ function applyIsolatedDataDir(): void {
     process.env["ASTRA_NAVI_DATA_DIR"] = callerDataDir;
   } else {
     process.env["ASTRA_NAVI_DATA_DIR"] = ensureOwnedTempDir();
+  }
+  if (callerWorkspace !== undefined) {
+    process.env["ASTRA_NAVI_WORKSPACE"] = callerWorkspace;
+  } else if (!hasAnyCallerWorkspace) {
+    process.env["ASTRA_NAVI_WORKSPACE"] = ensureOwnedWorkspaceTempDir();
   }
   process.env["ASTRA_NAVI_PASSPHRASE"] = ownedPassphrase;
 }
@@ -60,12 +93,24 @@ afterAll(() => {
     ownedTempDir = null;
     rmSync(dirToRemove, { recursive: true, force: true });
   }
+  if (ownedWorkspaceTempDir) {
+    const wsToRemove = ownedWorkspaceTempDir;
+    ownedWorkspaceTempDir = null;
+    rmSync(wsToRemove, { recursive: true, force: true });
+  }
   if (callerDataDir !== undefined) {
     process.env["ASTRA_NAVI_DATA_DIR"] = callerDataDir;
   } else if (rawCallerDataDir === undefined) {
     delete process.env["ASTRA_NAVI_DATA_DIR"];
   } else {
     process.env["ASTRA_NAVI_DATA_DIR"] = rawCallerDataDir;
+  }
+  if (callerWorkspace !== undefined) {
+    process.env["ASTRA_NAVI_WORKSPACE"] = callerWorkspace;
+  } else if (rawCallerWorkspace === undefined) {
+    delete process.env["ASTRA_NAVI_WORKSPACE"];
+  } else {
+    process.env["ASTRA_NAVI_WORKSPACE"] = rawCallerWorkspace;
   }
   if (hasCallerPassphrase) {
     process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;

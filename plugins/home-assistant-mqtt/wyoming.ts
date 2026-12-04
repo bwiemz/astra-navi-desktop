@@ -1,24 +1,569 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   createConnection,
   createServer,
+  isIP,
   type AddressInfo,
   type Server,
   type Socket,
 } from "node:net";
-import type { LocalEventBus } from "../../src/core/eventBus.ts";
-import {
-  ListenerTokenRegistry,
-  PerClientRateLimiter,
-  extractBearerToken,
-  isStrictLoopbackHost,
-  normalizeClientIp,
-  scrubSecretsRecursive,
-  validateListenerBindHost,
-  type ListenerTokenInput,
-  type VerifiedListenerToken,
-} from "../../src/core/listenerSecurity.ts";
-import { withoutSecrets } from "../../src/core/secrets.ts";
-import { isPrivateLanHost } from "../../src/core/workerMesh.ts";
+
+export type WyomingPushEventSource =
+  | "inotify"
+  | "ssh-journal"
+  | "dbus"
+  | "webhook"
+  | "mqtt"
+  | "ecosystem"
+  | "api";
+
+export interface WyomingEventBusLike {
+  emit(input: {
+    source: WyomingPushEventSource;
+    topic: string;
+    payload: Record<string, unknown>;
+    at?: number;
+  }): boolean;
+}
+
+export type ListenerKind = "localApi" | "mcpServer" | "a2a" | "wyoming" | "sync";
+export type MemoryVisibility = "public" | "shared" | "private";
+export type MemoryKind =
+  | "profile"
+  | "preference"
+  | "project"
+  | "fact"
+  | "episode"
+  | "topic"
+  | "skill";
+
+export interface MemoryAccessScope {
+  namespaces?: readonly string[];
+  visibilities?: readonly MemoryVisibility[];
+  kinds?: readonly MemoryKind[];
+  allowEpisodes?: boolean;
+}
+
+export interface NormalizedMemoryAccessScope {
+  readonly namespaces: readonly string[];
+  readonly allowAllNamespaces: boolean;
+  readonly visibilities: readonly MemoryVisibility[];
+  readonly kinds: readonly MemoryKind[] | null;
+  readonly allowEpisodes: boolean;
+}
+
+export interface ListenerTokenInput {
+  id?: string;
+  label?: string;
+  token: string;
+  scopes?: readonly string[];
+  memoryScope?: MemoryAccessScope;
+  principal?: string;
+  taskId?: string;
+}
+
+export interface VerifiedListenerToken {
+  readonly id: string;
+  readonly label: string;
+  readonly principal: string;
+  readonly taskId?: string;
+  readonly scopes: readonly string[];
+  readonly memoryScope: NormalizedMemoryAccessScope;
+}
+
+type BindHostValidationResult =
+  | { ok: true; host: string; scope: "loopback" | "lan" | "public" }
+  | { ok: false; reason: string };
+
+const DEFAULT_MEMORY_VISIBILITIES: readonly MemoryVisibility[] = ["public", "shared"];
+const DEFAULT_MEMORY_NAMESPACES: readonly string[] = [""];
+
+const PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
+const PRIVATE_KEY_HEADER_RE =
+  /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----/g;
+
+function withoutSecrets(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [hidden]")
+    .replace(
+      /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+      "$1[hidden]",
+    )
+    .replace(
+      /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+      '$1"[hidden]"',
+    )
+    .replace(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "$1[hidden]")
+    .replace(/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[hidden]@")
+    .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
+    .replace(/\bastra_tok_[A-Za-z0-9_-]{16,}\b/g, "[hidden]")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[hidden]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[hidden]")
+    .replace(PRIVATE_KEY_BLOCK_RE, "[redacted-private-key]")
+    .replace(PRIVATE_KEY_HEADER_RE, "[redacted-private-key]")
+    .replace(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]");
+}
+
+function isPrivateIpv4(address: string): boolean {
+  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+  if (!parts) return false;
+  const [a, b] = [Number(parts[1]), Number(parts[2])];
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function parseIpv6Groups(rawHost: string): number[] | null {
+  const stripped = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  let addr = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  if (!addr || !addr.includes(":")) return null;
+  const lastColon = addr.lastIndexOf(":");
+  const tail = addr.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+    if (!v4) return null;
+    const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    const hi = (((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16);
+    const lo = (((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const doubleColons = addr.split("::");
+  if (doubleColons.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out: number[] = [];
+    for (const s of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+      out.push(Number.parseInt(s, 16));
+    }
+    return out;
+  };
+  if (doubleColons.length === 2) {
+    const left = parsePart(doubleColons[0] ?? "");
+    const right = parsePart(doubleColons[1] ?? "");
+    if (!left || !right || left.length + right.length >= 8) return null;
+    const zeros = new Array<number>(8 - left.length - right.length).fill(0);
+    return [...left, ...zeros, ...right];
+  }
+  const groups = parsePart(addr);
+  if (!groups || groups.length !== 8) return null;
+  return groups;
+}
+
+function isNonMetadataPrivateIpv4(addr: string): boolean {
+  if (isIP(addr) !== 4 || !isPrivateIpv4(addr)) return false;
+  const first = Number.parseInt(addr.split(".")[0] ?? "-1", 10);
+  if (first === 0 || first >= 224) return false;
+  if (addr.startsWith("169.254.")) return false;
+  return true;
+}
+
+export function isPrivateLanHost(host: string): boolean {
+  const stripped = host.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const clean = (stripped.split("%")[0] ?? stripped).replace(/\.+$/, "");
+  if (!clean) return false;
+  if (clean === "localhost" || clean.endsWith(".local")) return true;
+  if (isIP(clean) === 4) {
+    return isNonMetadataPrivateIpv4(clean);
+  }
+  const groups = parseIpv6Groups(clean);
+  if (!groups) return false;
+  const g0 = groups[0] ?? 0;
+  const g1 = groups[1] ?? 0;
+  const g2 = groups[2] ?? 0;
+  const g3 = groups[3] ?? 0;
+  const g4 = groups[4] ?? 0;
+  const g5 = groups[5] ?? 0;
+  const g6 = groups[6] ?? 0;
+  const g7 = groups[7] ?? 0;
+  const allZeroPrefix4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  const allZeroPrefix5 = allZeroPrefix4 && g4 === 0;
+  const formatV4 = (hi: number, lo: number): string =>
+    `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  if (allZeroPrefix5 && g5 === 0) {
+    if (g6 === 0 && g7 === 0) return false;
+    if (g6 === 0 && g7 === 1) return true;
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (allZeroPrefix5 && g5 === 0xffff) {
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (allZeroPrefix4 && g4 === 0xffff && g5 === 0) {
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (g0 === 0x2002) {
+    return isNonMetadataPrivateIpv4(formatV4(g1, g2));
+  }
+  if (
+    g0 === 0x0064 &&
+    g1 === 0xff9b &&
+    ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)
+  ) {
+    return isNonMetadataPrivateIpv4(formatV4(g6, g7));
+  }
+  if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8)) {
+    return false;
+  }
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) {
+    return false;
+  }
+  if ((g0 & 0xffc0) === 0xfec0) {
+    return false;
+  }
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+    return false;
+  }
+  return (g0 & 0xfe00) === 0xfc00;
+}
+
+function formatMappedIpv4(hi: number, lo: number): string {
+  return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function isLoopbackIpv4(addr: string): boolean {
+  if (isIP(addr) !== 4) return false;
+  const first = Number.parseInt(addr.split(".")[0] ?? "-1", 10);
+  return first === 127;
+}
+
+function isLinkLocalOrUnspecifiedOrMulticast(rawClean: string): boolean {
+  if (rawClean === "0.0.0.0" || rawClean === "::") return true;
+  if (isIP(rawClean) === 4) {
+    const first = Number.parseInt(rawClean.split(".")[0] ?? "-1", 10);
+    if (first === 0 || first >= 224) return true;
+    if (rawClean.startsWith("169.254.")) return true;
+    return false;
+  }
+  const groups = parseIpv6Groups(rawClean);
+  if (!groups) return false;
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  const allZero4 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  const allZero5 = allZero4 && g4 === 0;
+  if (allZero5 && g5 === 0) {
+    if (g6 === 0 && g7 === 0) return true;
+    if (g6 === 0 && g7 === 1) return false;
+    return isLinkLocalOrUnspecifiedOrMulticast(formatMappedIpv4(g6, g7));
+  }
+  if (allZero5 && g5 === 0xffff) {
+    return isLinkLocalOrUnspecifiedOrMulticast(formatMappedIpv4(g6, g7));
+  }
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeHostLiteral(rawHost: string): string {
+  const trimmed = rawHost.trim().replace(/\.+$/, "");
+  if (!trimmed) return "";
+  const unbracketed = trimmed.replace(/^\[(.*)\]$/, "$1");
+  const withoutZone = unbracketed.split("%")[0] ?? unbracketed;
+  const clean = withoutZone.replace(/\.+$/, "").toLowerCase();
+  if (!clean) return "";
+  if (isIP(clean) === 4) return clean;
+  const groups = parseIpv6Groups(clean);
+  if (!groups) return clean;
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  const allZero5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (allZero5 && g5 === 0) {
+    if (g6 === 0 && g7 === 0) return "::";
+    if (g6 === 0 && g7 === 1) return "::1";
+    const embedded = formatMappedIpv4(g6, g7);
+    if (isLoopbackIpv4(embedded)) return embedded;
+  }
+  if (allZero5 && g5 === 0xffff) {
+    return formatMappedIpv4(g6, g7);
+  }
+  return clean;
+}
+
+function isStrictLoopbackHost(rawHost: string): boolean {
+  if (typeof rawHost !== "string") return false;
+  const trimmed = rawHost.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("@") || trimmed.includes("/") || trimmed.includes("\\")) return false;
+  const norm = normalizeHostLiteral(trimmed);
+  if (!norm) return false;
+  if (norm === "localhost" || norm === "::1") return true;
+  if (isIP(norm) === 4) {
+    return isLoopbackIpv4(norm);
+  }
+  return false;
+}
+
+function validateListenerBindHost(
+  listener: ListenerKind,
+  rawHost: string,
+  options: { lanOptIn?: boolean; allowPublicHostPolicy?: boolean } = {},
+): BindHostValidationResult {
+  const trimmed = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!trimmed) {
+    return { ok: false, reason: `${listener} bind host must not be empty.` };
+  }
+  if (/[\s@/?#\\]/.test(trimmed)) {
+    return { ok: false, reason: `${listener} bind host contains invalid characters.` };
+  }
+  const normalized = normalizeHostLiteral(trimmed);
+  if (!normalized) {
+    return { ok: false, reason: `${listener} bind host is invalid.` };
+  }
+  if (isStrictLoopbackHost(normalized)) {
+    return { ok: true, host: normalized, scope: "loopback" };
+  }
+  if (listener === "localApi" || listener === "mcpServer") {
+    return {
+      ok: false,
+      reason: `${listener} is loopback-only and cannot bind to non-loopback host "${trimmed}".`,
+    };
+  }
+  if (isLinkLocalOrUnspecifiedOrMulticast(normalized)) {
+    return {
+      ok: false,
+      reason: `${listener} cannot bind to unspecified, link-local, metadata, or multicast address "${trimmed}".`,
+    };
+  }
+  if (isPrivateLanHost(normalized)) {
+    if (options.lanOptIn !== true) {
+      return {
+        ok: false,
+        reason: `${listener} LAN bind to "${trimmed}" requires explicit lanOptIn: true.`,
+      };
+    }
+    return { ok: true, host: normalized, scope: "lan" };
+  }
+  if (options.allowPublicHostPolicy === true) {
+    return { ok: true, host: normalized, scope: "public" };
+  }
+  return {
+    ok: false,
+    reason: `${listener} rejects non-LAN/public bind host "${trimmed}" without explicit policy.`,
+  };
+}
+
+function extractBearerToken(authorizationHeader: string | string[] | undefined): string | null {
+  if (typeof authorizationHeader !== "string") return null;
+  const trimmed = authorizationHeader.trim();
+  const match = /^Bearer\s+(.+)$/i.exec(trimmed);
+  if (!match) return null;
+  const token = match[1]?.trim() ?? "";
+  return token.length > 0 ? token : null;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function normalizeMemoryAccessScope(input?: MemoryAccessScope): NormalizedMemoryAccessScope {
+  const rawNamespaces = input?.namespaces
+    ? [...new Set(input.namespaces.map((n) => n.trim()))]
+    : [...DEFAULT_MEMORY_NAMESPACES];
+  const allowAllNamespaces = rawNamespaces.includes("*");
+  const namespaces = rawNamespaces.length > 0 ? rawNamespaces : [...DEFAULT_MEMORY_NAMESPACES];
+
+  const validVisibilities: readonly MemoryVisibility[] = ["public", "shared", "private"];
+  const rawVisibilities = input?.visibilities
+    ? input.visibilities.filter((v): v is MemoryVisibility => validVisibilities.includes(v))
+    : [...DEFAULT_MEMORY_VISIBILITIES];
+  const visibilities = [...new Set(rawVisibilities)];
+
+  const kinds =
+    input?.kinds && input.kinds.length > 0 ? ([...new Set(input.kinds)] as MemoryKind[]) : null;
+
+  const hasDefaultOrWildcardNamespace = allowAllNamespaces || namespaces.includes("");
+  const hasSharedVisibility = visibilities.includes("shared");
+  const defaultAllowEpisodes = hasDefaultOrWildcardNamespace && hasSharedVisibility;
+
+  return {
+    namespaces,
+    allowAllNamespaces,
+    visibilities,
+    kinds,
+    allowEpisodes: input?.allowEpisodes ?? defaultAllowEpisodes,
+  };
+}
+
+interface StoredTokenRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly principal: string;
+  readonly taskId?: string;
+  readonly tokenDigest: Buffer;
+  readonly scopes: readonly string[];
+  readonly memoryScope: NormalizedMemoryAccessScope;
+}
+
+class ListenerTokenRegistry {
+  private readonly records: StoredTokenRecord[] = [];
+  private readonly defaultScopes: readonly string[];
+
+  constructor(
+    entries: readonly ListenerTokenInput[],
+    options: { defaultScopes?: readonly string[] } = {},
+  ) {
+    this.defaultScopes = options.defaultScopes ?? ["read:health"];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry.token !== "string" || entry.token.trim().length === 0) {
+        throw new Error(`ListenerTokenRegistry entry at index ${i} must have a non-empty token.`);
+      }
+      const token = entry.token.trim();
+      const digest = createHash("sha256").update(token, "utf8").digest();
+      const id = entry.id?.trim() || `tok_${sha256Hex(token).slice(0, 12)}`;
+      const label = entry.label?.trim() || id;
+      const principal = entry.principal?.trim() || id;
+      const scopes = entry.scopes ? [...new Set(entry.scopes)] : [...this.defaultScopes];
+      const memoryScope = normalizeMemoryAccessScope(entry.memoryScope);
+      this.records.push({
+        id,
+        label,
+        principal,
+        ...(entry.taskId ? { taskId: entry.taskId } : {}),
+        tokenDigest: digest,
+        scopes,
+        memoryScope,
+      });
+    }
+  }
+
+  get size(): number {
+    return this.records.length;
+  }
+
+  verify(presentedToken: string | null | undefined): VerifiedListenerToken | null {
+    if (!presentedToken || typeof presentedToken !== "string") return null;
+    const trimmed = presentedToken.trim();
+    if (!trimmed) return null;
+    const candidateDigest = createHash("sha256").update(trimmed, "utf8").digest();
+    let matched: StoredTokenRecord | null = null;
+    for (const record of this.records) {
+      if (
+        record.tokenDigest.length === candidateDigest.length &&
+        timingSafeEqual(record.tokenDigest, candidateDigest)
+      ) {
+        matched = record;
+      }
+    }
+    if (!matched) return null;
+    return {
+      id: matched.id,
+      label: matched.label,
+      principal: matched.principal,
+      ...(matched.taskId ? { taskId: matched.taskId } : {}),
+      scopes: matched.scopes,
+      memoryScope: matched.memoryScope,
+    };
+  }
+}
+
+function normalizeClientIp(rawIp: string | undefined): string {
+  if (!rawIp || typeof rawIp !== "string") return "unknown";
+  const norm = normalizeHostLiteral(rawIp);
+  return norm || "unknown";
+}
+
+class PerClientRateLimiter {
+  private readonly limit: number;
+  private readonly windowMs: number;
+  private readonly maxKeys: number;
+  private readonly nowFn: () => number;
+  private readonly buckets = new Map<string, number[]>();
+
+  constructor(options: { limit: number; windowMs?: number; maxKeys?: number; now?: () => number }) {
+    this.limit = Math.max(1, Math.floor(options.limit));
+    this.windowMs = Math.max(1_000, Math.floor(options.windowMs ?? 60_000));
+    this.maxKeys = Math.max(16, Math.floor(options.maxKeys ?? 2048));
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  private pruneKey(key: string, now: number): number[] {
+    const existing = this.buckets.get(key);
+    if (!existing || existing.length === 0) {
+      if (existing) this.buckets.delete(key);
+      return [];
+    }
+    const cutoff = now - this.windowMs;
+    const kept = existing.filter((ts) => ts > cutoff);
+    if (kept.length > 0) {
+      this.buckets.set(key, kept);
+    } else {
+      this.buckets.delete(key);
+    }
+    return kept;
+  }
+
+  private evictIfNeeded(now: number): void {
+    if (this.buckets.size < this.maxKeys) return;
+    for (const key of [...this.buckets.keys()]) {
+      this.pruneKey(key, now);
+    }
+    while (this.buckets.size >= this.maxKeys) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+  }
+
+  consume(key: string): { allowed: boolean; remaining: number; retryAfterSeconds: number; resetAtMs: number } {
+    const now = this.nowFn();
+    const kept = this.pruneKey(key, now);
+    if (kept.length >= this.limit) {
+      const oldest = kept[0] ?? now;
+      const resetAtMs = oldest + this.windowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((resetAtMs - now) / 1000));
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds,
+        resetAtMs,
+      };
+    }
+
+    if (!this.buckets.has(key)) {
+      this.evictIfNeeded(now);
+    }
+    kept.push(now);
+    this.buckets.set(key, kept);
+    const oldest = kept[0] ?? now;
+    return {
+      allowed: true,
+      remaining: Math.max(0, this.limit - kept.length),
+      retryAfterSeconds: 0,
+      resetAtMs: oldest + this.windowMs,
+    };
+  }
+}
+
+function scrubSecretsRecursive(
+  value: unknown,
+  scrubber: (text: string) => string,
+  depth = 0,
+): unknown {
+  if (depth > 16) return "[truncated]";
+  if (typeof value === "string") return scrubber(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubSecretsRecursive(item, scrubber, depth + 1));
+  }
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubSecretsRecursive(v, scrubber, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 /**
  * Wyoming Protocol JSON-over-TCP Server & Client Bridge for ESP32 / RPi Voice Satellites
@@ -106,7 +651,7 @@ export interface WyomingBridgeOptions {
   maxTtsAudioBytes?: number;
   maxTranscriptBytes?: number;
   maxSocketBackpressureBytes?: number;
-  bus?: LocalEventBus;
+  bus?: WyomingEventBusLike;
   info?: Partial<WyomingServiceInfo>;
   /** Handles satellite ASR utterance audio (`pcm16le` buffer + audio format) -> transcript text. */
   onTranscribe?: (
@@ -298,7 +843,7 @@ export class WyomingBridgeServer {
   private readonly host: string;
   private readonly lanOptIn: boolean;
   private readonly requestedPort: number;
-  private readonly bus?: LocalEventBus;
+  private readonly bus?: WyomingEventBusLike;
   private readonly info: WyomingServiceInfo;
   private readonly tokenRegistry: ListenerTokenRegistry;
   private readonly maxConnections: number;

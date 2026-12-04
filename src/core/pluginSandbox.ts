@@ -26,6 +26,9 @@ export interface PluginSandboxOptions {
   workspaceDir?: string;
   homeDir?: string;
   pluginsDir?: string;
+  approvedTelemetryDirs?: readonly string[];
+  approvedRoots?: readonly string[];
+  approvedRenderRoots?: readonly string[];
   timeoutMs?: number;
   memoryMb?: number;
   cpuSeconds?: number;
@@ -47,6 +50,9 @@ export interface PluginSandboxExecuteRequest {
   entryPath?: string;
   action?: string;
   input?: Record<string, unknown>;
+  approvedTelemetryDirs?: readonly string[];
+  approvedRoots?: readonly string[];
+  approvedRenderRoots?: readonly string[];
   timeoutMs?: number;
   taskId?: string;
   trustMode?: PluginTrustMode;
@@ -990,6 +996,9 @@ export class PluginSandbox {
   private readonly workspaceDir?: string;
   private readonly homeDir?: string;
   private readonly pluginsDir?: string;
+  private readonly approvedTelemetryDirs?: string[];
+  private readonly approvedRoots?: string[];
+  private readonly approvedRenderRoots?: string[];
   private readonly timeoutMs: number;
   private readonly memoryMb: number;
   private readonly cpuSeconds: number;
@@ -1010,6 +1019,15 @@ export class PluginSandbox {
     this.workspaceDir = options.workspaceDir;
     this.homeDir = options.homeDir;
     this.pluginsDir = options.pluginsDir;
+    this.approvedTelemetryDirs = options.approvedTelemetryDirs?.filter(
+      (v) => typeof v === "string" && v.trim().length > 0,
+    );
+    this.approvedRoots = options.approvedRoots?.filter(
+      (v) => typeof v === "string" && v.trim().length > 0,
+    );
+    this.approvedRenderRoots = options.approvedRenderRoots?.filter(
+      (v) => typeof v === "string" && v.trim().length > 0,
+    );
     this.timeoutMs = Math.max(
       100,
       Math.min(MAX_TIMEOUT_MS, Math.trunc(options.timeoutMs ?? DEFAULT_TIMEOUT_MS)),
@@ -1191,18 +1209,69 @@ export class PluginSandbox {
 
       this.recordAudit(verifiedManifest, request);
 
+      const sanitizeConfiguredRoots = async (
+        rawRoots: readonly string[] | undefined,
+      ): Promise<string[]> => {
+        if (!rawRoots || rawRoots.length === 0) return [];
+        const out: string[] = [];
+        for (const raw of rawRoots) {
+          const trimmed = raw.trim();
+          if (!trimmed) continue;
+          const resolved = resolve(trimmed);
+          const real = await realpath(resolved).catch(() => resolved);
+          if (isPrivatePath(trimmed, ctx) || isPrivatePath(resolved, ctx) || isPrivatePath(real, ctx)) {
+            throw new Error(`Refused private configured plugin root "${trimmed}".`);
+          }
+          if (!out.includes(resolved)) out.push(resolved);
+        }
+        return out;
+      };
+
+      const resolvedWorkspace =
+        allowReadWs && this.workspaceDir ? resolve(this.workspaceDir) : undefined;
+      const telemetryDirs = allowReadWs
+        ? await sanitizeConfiguredRoots(request.approvedTelemetryDirs ?? this.approvedTelemetryDirs)
+        : [];
+      const configuredVaultRoots = await sanitizeConfiguredRoots(
+        request.approvedRoots ?? this.approvedRoots,
+      );
+      const vaultRoots =
+        allowReadWs && configuredVaultRoots.length > 0
+          ? configuredVaultRoots
+          : resolvedWorkspace
+            ? [resolvedWorkspace]
+            : undefined;
+      const configuredRenderRoots = await sanitizeConfiguredRoots(
+        request.approvedRenderRoots ?? this.approvedRenderRoots,
+      );
+      const renderRoots =
+        allowReadWs && configuredRenderRoots.length > 0
+          ? configuredRenderRoots
+          : resolvedWorkspace
+            ? [resolvedWorkspace]
+            : undefined;
+
+      const execContext = {
+        action: request.action ?? "run",
+        ...(resolvedWorkspace ? { workspaceDir: resolvedWorkspace } : {}),
+        ...(telemetryDirs.length > 0 ? { approvedTelemetryDirs: telemetryDirs } : {}),
+        ...(vaultRoots && vaultRoots.length > 0 ? { approvedRoots: vaultRoots } : {}),
+        ...(renderRoots && renderRoots.length > 0 ? { approvedRenderRoots: renderRoots } : {}),
+      };
+
       const runnerSrc = [
         guardSrc,
         `import { writeFileSync } from "node:fs";`,
         `const payload = ${JSON.stringify({
           action: request.action ?? "run",
           input: request.input ?? {},
+          context: execContext,
         })};`,
         `try {`,
         `  const mod = await import(${JSON.stringify(`/work/${entryFilename}`)});`,
         `  const fn = typeof mod.execute === "function" ? mod.execute : typeof mod.run === "function" ? mod.run : typeof mod.default === "function" ? mod.default : null;`,
         `  if (!fn) throw new Error("Plugin module does not export an execute/run/default function.");`,
-        `  const out = await fn(payload.input, { action: payload.action });`,
+        `  const out = await fn(payload.input, payload.context);`,
         `  writeFileSync(${JSON.stringify(`/work/${resultFilename}`)}, JSON.stringify({ ok: true, result: out }), "utf8");`,
         `} catch (err) {`,
         `  const baseMsg = err instanceof Error ? (err.message || (Array.isArray(err.errors) ? err.errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ") : "") || err.code || err.name) : String(err);`,
@@ -1262,6 +1331,44 @@ export class PluginSandbox {
         if (allowWriteWs) {
           allowFsWrite.push(resolvedWs);
           if (realWs !== resolvedWs) allowFsWrite.push(realWs);
+        }
+      }
+
+      if (allowReadWs) {
+        const extraHostRoots = new Set<string>([
+          ...telemetryDirs,
+          ...configuredVaultRoots,
+          ...configuredRenderRoots,
+        ]);
+        for (const dir of extraHostRoots) {
+          if (!existsSync(dir)) continue;
+          const resolvedDir = resolve(dir);
+          const realDir = await realpath(resolvedDir).catch(() => resolvedDir);
+          if (
+            resolvedWorkspace &&
+            (isInside(resolvedDir, resolvedWorkspace) || isInside(realDir, resolvedWorkspace))
+          ) {
+            continue;
+          }
+          const dirWrite = allowWriteWs && configuredRenderRoots.includes(dir);
+          extraBinds.push({
+            hostPath: realDir,
+            containerPath: resolvedDir,
+            readOnly: !dirWrite,
+          });
+          allowFsRead.push(resolvedDir);
+          if (realDir !== resolvedDir) {
+            extraBinds.push({
+              hostPath: realDir,
+              containerPath: realDir,
+              readOnly: !dirWrite,
+            });
+            allowFsRead.push(realDir);
+          }
+          if (dirWrite) {
+            allowFsWrite.push(resolvedDir);
+            if (realDir !== resolvedDir) allowFsWrite.push(realDir);
+          }
         }
       }
 

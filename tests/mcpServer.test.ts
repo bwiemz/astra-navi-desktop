@@ -540,6 +540,167 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     expect(aliceDelete.status).toBe(204);
   });
 
+  it("F04: rejects client-supplied taskId in tools/call, resources/read, and resources/list on both HTTP and stdio without consuming unbound grants", async () => {
+    const dir = await makeTempDir("astra-mcp-f04-spoof-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const saved = await memory.save({
+      kind: "fact",
+      text: "Project codename is Helios",
+      provenanceClass: "owner_direct",
+    });
+
+    const grants = new CapabilityGrantStore({ home: dir });
+    const victimGrant = grants.issue({
+      taskId: "victim-task",
+      tools: ["memory_search", "memory_read"],
+      maxInvocations: 10,
+      home: dir,
+      workspace: dir,
+    });
+
+    const bearerToken = "mcp-unbound-auth-token";
+    const srv = await createMcpServer({
+      transport: "http",
+      dataDir: dir,
+      memory,
+      grants,
+      bearerToken,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const initRes = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearerToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get("mcp-session-id") ?? "";
+    expect(sessionId.length).toBeGreaterThan(0);
+
+    const postRpc = async (id: number, method: string, params: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+          "Mcp-Session-Id": sessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+      return (await res.json()) as { error?: { code: number; message: string }; result?: unknown };
+    };
+
+    // HTTP tools/call with params.taskId, _meta.taskId, and arguments.taskId
+    const httpToolSpoof = await postRpc(2, "tools/call", {
+      name: "memory_search",
+      taskId: "victim-task",
+      _meta: { taskId: "victim-task" },
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    expect(httpToolSpoof.error?.code).toBe(-32602);
+    expect(httpToolSpoof.result).toBeUndefined();
+
+    // HTTP tools/call with ONLY arguments.taskId (schema does not declare taskId)
+    const httpArgsTaskId = await postRpc(3, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    expect(httpArgsTaskId.error?.code).toBe(-32602);
+    expect(httpArgsTaskId.result).toBeUndefined();
+
+    // HTTP resources/read and resources/list with taskId / _meta.taskId
+    const httpResReadSpoof = await postRpc(4, "resources/read", {
+      uri: `astra://memory/${saved.memory.id}`,
+      taskId: "victim-task",
+    });
+    expect(httpResReadSpoof.error?.code).toBe(-32602);
+
+    const httpResListSpoof = await postRpc(5, "resources/list", {
+      _meta: { taskId: "victim-task" },
+    });
+    expect(httpResListSpoof.error?.code).toBe(-32602);
+
+    const httpToolsListSpoof = await postRpc(6, "tools/list", {
+      taskId: "victim-task",
+    });
+    expect(httpToolsListSpoof.error?.code).toBe(-32602);
+
+    const httpToolsListMetaSpoof = await postRpc(7, "tools/list", {
+      _meta: { taskId: "victim-task" },
+    });
+    expect(httpToolsListMetaSpoof.error?.code).toBe(-32602);
+
+    // Stdio transport must also reject spoofed taskId in tools/call & resources/read
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const responses: Record<string, unknown>[] = [];
+    let outBuf = "";
+    stdout.on("data", (chunk: Buffer) => {
+      outBuf += chunk.toString("utf8");
+      let nl = outBuf.indexOf("\n");
+      while (nl >= 0) {
+        const line = outBuf.slice(0, nl).trim();
+        outBuf = outBuf.slice(nl + 1);
+        if (line) responses.push(JSON.parse(line) as Record<string, unknown>);
+        nl = outBuf.indexOf("\n");
+      }
+    });
+
+    const stdioSrv = new McpServer({
+      transport: "stdio",
+      memory,
+      grants,
+      policyContext: { workspace: dir, home: dir },
+      stdin,
+      stdout,
+    });
+    closers.push(() => stdioSrv.close());
+    const servePromise = stdioSrv.serveStdio();
+
+    const sendStdio = (id: number, method: string, params: Record<string, unknown> = {}) => {
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    };
+    sendStdio(10, "initialize", {});
+    sendStdio(11, "tools/call", {
+      name: "memory_search",
+      taskId: "victim-task",
+      _meta: { taskId: "victim-task" },
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    sendStdio(12, "tools/call", {
+      name: "memory_search",
+      arguments: { query: "Helios", taskId: "victim-task" },
+    });
+    sendStdio(13, "resources/read", {
+      uri: `astra://memory/${saved.memory.id}`,
+      _meta: { taskId: "victim-task" },
+    });
+    sendStdio(14, "resources/list", {
+      taskId: "victim-task",
+    });
+    sendStdio(15, "tools/list", {
+      taskId: "victim-task",
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    stdin.end();
+    await servePromise;
+
+    const byId = new Map(responses.map((r) => [r["id"], r]));
+    expect((byId.get(11)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(12)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(13)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(14)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect((byId.get(15)?.["error"] as { code?: number } | undefined)?.code).toBe(-32602);
+    expect(grants.get(victimGrant.grantId)?.remainingInvocations).toBe(10);
+  });
+
   it("F14b: enforces Host/Origin/OPTIONS checks, raw-TCP duplicate header checks, scoped token permissions, and MemoryAccessScope isolation", async () => {
     const dir = await makeTempDir("astra-mcp-f14b-scope-");
     const store = new HerStore(join(dir, "her.db"));
@@ -1124,5 +1285,336 @@ describe("Outbound Authorized McpServer (F8.1 & F2.4-MCP)", () => {
     });
     expect(slowPost.elapsedMs).toBeLessThan(1500);
     expect(slowPost.data).toMatch(/^HTTP\/1\.1 408\b/);
+  });
+
+  it("Tier-5 T5-01: filters arbitrary label:/%2f... banking URLs and decoded //host path refs in memory_search and episodic_search", async () => {
+    const dir = await makeTempDir("astra-mcp-t5-01-");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({ home: dir, workspace: dir });
+
+    await memory.save({
+      kind: "fact",
+      text: "T5_MCP_ALLOWED",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "T5_MCP_TARGET_BANK target:/%2fchase.com/login",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_NOTE note:/%2fchase.com/login",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp-raw",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_RAW",
+      context: { fileUri: "/%2fchase.com/login" },
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:t5-mcp-ok",
+      activeApp: "browser",
+      mode: "active",
+      summary: "T5_MCP_EP_OK link:/%2fexample.com/docs",
+    });
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: dir, home: dir },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: name,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      return JSON.stringify(await res.json());
+    };
+
+    const memOut = await callTool("memory_search", { query: "T5_MCP_" });
+    expect(memOut).toContain("T5_MCP_ALLOWED");
+    expect(memOut).not.toContain("T5_MCP_TARGET_BANK");
+
+    const epOut = await callTool("episodic_search", { query: "T5_MCP_" });
+    expect(epOut).toContain("T5_MCP_EP_OK");
+    expect(epOut).not.toContain("T5_MCP_EP_NOTE");
+    expect(epOut).not.toContain("T5_MCP_EP_RAW");
+  });
+
+  it("Tier-5 GAP-5: filters WHATWG-whitespace, labeled, and nested hex-encoded file: URIs in memory_search and episodic_search", async () => {
+    const dir = await makeTempDir("astra-mcp-gap5-");
+    const home = join(dir, "home");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const episodic = new EpisodicGraph(store);
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_SAFE See\nfile:///tmp/pub/readme.md",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_SAFE_BS See\nfile:\\\\\\tmp\\pub\\readme.md and \\\\server\\share\\public.txt",
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_TAB_SCHEME",
+      tags: [`f\tile://${home}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_TAB_FINANCE",
+      tags: [`file://${home}/fi\tnance/q4.csv`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_LABEL target:file://${home}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_HEX file%25%33%61///${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS1 file:\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS3 file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "GAP5_MCP_BS_TAB",
+      tags: [`f\tile:\\\\\\${homeNoSlash}/.ssh/id_rsa`],
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_TARGET target:file:\\\\\\${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_PCT5C file:%5c%5c%5c${homeNoSlash}/.ssh/id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    await memory.save({
+      kind: "fact",
+      text: `GAP5_MCP_BS_ALL file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+      provenanceClass: "owner_direct",
+      visibility: "public",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-tab",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_MCP_EP_TAB f\tile://${home}/.ssh/id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-bs",
+      activeApp: "editor",
+      mode: "active",
+      summary: `GAP5_MCP_EP_BS file:\\\\\\${homeBs}\\.ssh\\id_rsa`,
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "work:gap5-mcp-ok",
+      activeApp: "editor",
+      mode: "active",
+      summary: "GAP5_MCP_EP_SAFE See\nfile:///tmp/pub/readme.md",
+    });
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      episodicGraph: episodic,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(srv.baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: name,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      return JSON.stringify(await res.json());
+    };
+
+    const memOut = await callTool("memory_search", { query: "GAP5_MCP_" });
+    expect(memOut).toContain("GAP5_MCP_SAFE");
+    expect(memOut).toContain("GAP5_MCP_SAFE_BS");
+    expect(memOut).not.toContain("GAP5_MCP_TAB_SCHEME");
+    expect(memOut).not.toContain("GAP5_MCP_TAB_FINANCE");
+    expect(memOut).not.toContain("GAP5_MCP_LABEL");
+    expect(memOut).not.toContain("GAP5_MCP_HEX");
+    expect(memOut).not.toContain("GAP5_MCP_BS1");
+    expect(memOut).not.toContain("GAP5_MCP_BS3");
+    expect(memOut).not.toContain("GAP5_MCP_BS_TAB");
+    expect(memOut).not.toContain("GAP5_MCP_BS_TARGET");
+    expect(memOut).not.toContain("GAP5_MCP_BS_PCT5C");
+    expect(memOut).not.toContain("GAP5_MCP_BS_ALL");
+
+    const epOut = await callTool("episodic_search", { query: "GAP5_MCP_" });
+    expect(epOut).toContain("GAP5_MCP_EP_SAFE");
+    expect(epOut).not.toContain("GAP5_MCP_EP_TAB");
+    expect(epOut).not.toContain("GAP5_MCP_EP_BS");
+  });
+
+  it("Tier-5 Mixed-Case Tags: filters tag-only backslash/obfuscated file: URI records under HomeMixed/finance/q4.csv while allowing benign controls", async () => {
+    const dir = await makeTempDir("astra-mcp-mixed-");
+    const home = join(dir, "HomeMixed");
+    const homeNoSlash = home.replace(/^\/+/, "");
+    const homeBs = homeNoSlash.replace(/\//g, "\\");
+    const store = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), store);
+    await memory.load();
+    const exclusionPolicy = new ExclusionPolicy({
+      home,
+      workspace: home,
+      paths: ["~/finance/**"],
+    });
+
+    const mixedVectors = [
+      `file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `f\tile:///${homeNoSlash}/finance/q4.csv`,
+      `f\tile:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `target:file:///${homeNoSlash}/finance/q4.csv`,
+      `target:file:\\\\\\${homeBs}\\finance\\q4.csv`,
+      `file%3a///${homeNoSlash}/finance/q4.csv`,
+      `file:%5c%5c%5c${homeNoSlash}/finance/q4.csv`,
+    ];
+    const benignControls = [
+      "file:///tmp/pub/readme.md",
+      "file:\\\\\\tmp\\pub\\readme.md",
+      "\\\\server\\share\\public.txt",
+      "\\\\?\\C:\\Users\\Public\\readme.txt",
+    ];
+
+    for (const [idx, tag] of benignControls.entries()) {
+      await memory.save({
+        kind: "fact",
+        text: `MIXED_MCP_SAFE_${idx}`,
+        tags: [tag, "Project"],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+    for (const [idx, tag] of mixedVectors.entries()) {
+      await memory.save({
+        kind: "fact",
+        text: `MIXED_MCP_BLOCK_${idx}`,
+        tags: [tag],
+        provenanceClass: "owner_direct",
+        visibility: "public",
+      });
+    }
+
+    const token = generateListenerToken();
+    const srv = await createMcpServer({
+      dataDir: dir,
+      memory,
+      exclusionPolicy,
+      bearerToken: token,
+      policyContext: { workspace: home, home },
+    });
+    closers.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const res = await fetch(srv.baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "MIXED_MCP_" } },
+      }),
+    });
+    const memOut = JSON.stringify(await res.json());
+    for (let idx = 0; idx < benignControls.length; idx += 1) {
+      expect(memOut).toContain(`MIXED_MCP_SAFE_${idx}`);
+    }
+    for (let idx = 0; idx < mixedVectors.length; idx += 1) {
+      expect(memOut).not.toContain(`MIXED_MCP_BLOCK_${idx}`);
+    }
   });
 });
