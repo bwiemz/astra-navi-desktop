@@ -74,6 +74,7 @@ import {
   detectExistingCiphertextSync,
   EncryptedStore,
   type KeyringSecretBackend,
+  parseRecoveryKey,
 } from "../src/core/encryptedStore.ts";
 import { hasRecoveryEnvelope } from "../src/core/keyRecovery.ts";
 import { MemoryStore } from "../src/core/memory.ts";
@@ -536,7 +537,20 @@ describe("Real Settings IPC Handlers (createSettingsController)", () => {
       const made = (await makeNew(event)) as { ok: boolean; recoveryKey?: string; error?: string };
       expect(made.error).toBeUndefined();
       expect(made.recoveryKey).toMatch(/^ANRK1-/);
-      if (mode === "os-keyring") expect(made.recoveryKey).not.toBe(enc.getRecoveryKey());
+      // Not the raw data key, in either mode: used as one, it opens nothing she sealed.
+      const sealedProbe = enc.sealField("recovery probe", "recovery-key-probe");
+      const openedAsDataKey = (key: Buffer): string =>
+        new EncryptedStore({
+          dataDir: join(dir, `raw-key-probe-${key.toString("hex").slice(0, 8)}`),
+          key,
+        }).openSealedField(sealedProbe, "recovery-key-probe");
+      expect(() => openedAsDataKey(parseRecoveryKey(made.recoveryKey ?? ""))).toThrow();
+      // Control: the data key the keyring holds does open it that way.
+      if (mode === "os-keyring") {
+        const [dataKey] = [...keyringMap.values()];
+        if (!dataKey) throw new Error("no data key in the keyring");
+        expect(openedAsDataKey(dataKey)).toBe("recovery probe");
+      }
       // It is the recovery slot's key: pending until confirmed, and confirming it works.
       expect(((await load(event)) as SettingsView).encryption?.recoveryKeyPending).toBe(true);
       const confirmed = (await acknowledge(event, { recoveryKey: made.recoveryKey })) as {

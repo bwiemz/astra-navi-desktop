@@ -2141,20 +2141,6 @@ export class EncryptedStore {
   }
 
   /**
-   * Exports the checksummed `ANRK1-...` recovery key for the active store when unlocked
-   * in OS keyring or raw-key mode. Refuses `passphrase` mode (which has no separate master key).
-   */
-  getRecoveryKey(): string {
-    this.verifyKeyAccess();
-    if (this.passphrase !== null || this.rawMasterKey === null) {
-      throw new Error(
-        "Recovery key export is only available when using OS keyring or raw-key mode; in passphrase mode, use the recovery key shown on first run.",
-      );
-    }
-    return formatRecoveryKey(this.rawMasterKey);
-  }
-
-  /**
    * Writes a `0o600` passphrase-wrapped `recovery-envelope.json` file in `dataDir` so the
    * user can recover access if the OS keyring secret is lost. Never stores plaintext key material.
    */
