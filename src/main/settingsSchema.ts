@@ -135,6 +135,8 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    /** Throws away a SOUL.md persona held from an import. */
+    discardImportedPersona: z.literal(true),
     inference: z
       .object({
         provider: z.enum(["local", "openai-compatible"]),

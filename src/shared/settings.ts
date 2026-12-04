@@ -380,6 +380,20 @@ export interface CharacterSettingsView {
   sourceName: string;
   untrusted?: boolean;
   characterBundle: string | null;
+  /**
+   * A persona read from another agent's SOUL.md, shown for the owner to read. None of it is
+   * in use; the owner adopts any of it by typing it into the fields above.
+   */
+  importedPersona: {
+    from: "openclaw" | "hermes";
+    importedAt: string;
+    displayName: string;
+    userAddress?: string;
+    greetingStyle: string;
+    traits: string[];
+    speakInThirdPerson: boolean;
+    bio: string;
+  } | null;
 }
 
 /** Local `llama-server` + `mmproj` native vision status shown in Settings. */
@@ -515,6 +529,8 @@ export interface SettingsPatch {
     speakInThirdPerson: boolean;
     bio: string;
   }>;
+  /** Throws away a SOUL.md persona held from an import. */
+  discardImportedPersona?: true;
   inference?: Partial<{
     provider: InferenceProvider;
     preset: OpenAiServerPreset;
@@ -748,7 +764,8 @@ export interface SettingsBridge {
     | {
         ok: true;
         report: MigrationImportReport & {
-          appliedSoul: boolean;
+          appliedSoul: false;
+          soulHeldForReview: boolean;
           appliedMemories: number;
           appliedMcpServers: number;
         };

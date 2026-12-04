@@ -164,6 +164,7 @@ import {
 import { SemanticResolver } from "../core/semanticBridge.ts";
 import { Sight } from "../core/sight.ts";
 import {
+  holdImportedPersona,
   removeLegacyImportStaging,
   runAgentMigration,
   type MigrationImportReport,
@@ -1638,7 +1639,10 @@ export class AstraDaemon {
     applyMcpServers?: boolean;
   }): Promise<
     MigrationImportReport & {
-      appliedSoul: boolean;
+      /** Always false: an imported SOUL.md never becomes her character. */
+      appliedSoul: false;
+      /** True when the SOUL.md persona was kept in `importedPersona` for the owner to read. */
+      soulHeldForReview: boolean;
       appliedMemories: number;
       appliedMcpServers: number;
     }
@@ -1651,27 +1655,12 @@ export class AstraDaemon {
     });
     await this.skillLoader?.discoverIndex();
 
-    let appliedSoul = false;
+    // An imported SOUL.md is another program's text: it is held for the owner to read and
+    // never becomes her character or reaches her instructions.
+    let soulHeldForReview = false;
     if (opts.applySoul && report.soul) {
-      await this.config.update({
-        character: {
-          ...this.config.value.character,
-          displayName: report.soul.displayName,
-          ...(report.soul.userAddress !== undefined
-            ? { userAddress: report.soul.userAddress }
-            : {}),
-          greetingStyle: report.soul.greetingStyle,
-          traits: [...report.soul.traits],
-          speakInThirdPerson: report.soul.speakInThirdPerson,
-          bio: report.soul.bio,
-          source: "custom",
-          sourceName: report.soul.sourceName,
-          untrusted: true,
-          wakeAliasMigrated: true,
-        },
-      });
-      this.brain?.markInstructionsDirty();
-      appliedSoul = true;
+      await this.config.update({ importedPersona: holdImportedPersona(report.soul, opts.from) });
+      soulHeldForReview = true;
     }
 
     let appliedMemories = 0;
@@ -1716,7 +1705,8 @@ export class AstraDaemon {
 
     return {
       ...report,
-      appliedSoul,
+      appliedSoul: false,
+      soulHeldForReview,
       appliedMemories,
       appliedMcpServers,
     };

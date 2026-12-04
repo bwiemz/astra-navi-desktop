@@ -345,6 +345,46 @@ export async function removeLegacyImportStaging(targetDir: string): Promise<bool
 
 // ---------- SOUL.md -> Astra Character Persona ----------
 
+/** An imported SOUL.md persona as it is held in config for the owner to read: never applied. */
+export interface HeldImportedPersona {
+  from: MigrationSourceKind;
+  importedAt: string;
+  sourceName: string;
+  displayName: string;
+  userAddress?: string;
+  greetingStyle: string;
+  traits: string[];
+  speakInThirdPerson: boolean;
+  bio: string;
+}
+
+/**
+ * The record kept when the owner asks to import a SOUL.md persona. It is untrusted text from
+ * another program, so it is held for the owner to read and never becomes her character.
+ */
+export function holdImportedPersona(
+  soul: ImportedSoulPersona,
+  from: MigrationSourceKind,
+  at: Date = new Date(),
+): HeldImportedPersona {
+  return {
+    from,
+    importedAt: at.toISOString(),
+    sourceName: sanitizePersonaText(soul.sourceName, 80),
+    displayName: sanitizePersonaText(soul.displayName, 40),
+    ...(soul.userAddress !== undefined
+      ? { userAddress: sanitizePersonaText(soul.userAddress, 40) }
+      : {}),
+    greetingStyle: sanitizePersonaText(soul.greetingStyle, 160),
+    traits: soul.traits
+      .map((trait) => sanitizePersonaText(trait, 160))
+      .filter(Boolean)
+      .slice(0, 8),
+    speakInThirdPerson: soul.speakInThirdPerson,
+    bio: sanitizePersonaText(soul.bio, 800),
+  };
+}
+
 function stripHtmlCommentsPreservingLines(raw: string): string {
   return raw.replace(/<!--[\s\S]*?(?:-->|$)/g, (block) => block.replace(/[^\r\n]/g, ""));
 }
@@ -1137,11 +1177,19 @@ export function formatMigrationReport(report: MigrationImportReport): string {
     "",
     `Persona (SOUL.md): ${
       report.soul
-        ? `ready (${report.soul.displayName}, ${report.soul.traits.length} trait(s))`
+        ? `found (${report.soul.displayName}, ${report.soul.traits.length} trait(s)); never applied. With --apply-soul it is kept in Settings > Character for you to read, and you copy in what you want.`
         : report.blockedSoul
           ? `BLOCKED (${report.blockedSoul.scanReport.findings.length} security finding(s))`
           : "none found"
     }`,
+    ...(report.soul
+      ? [
+          `  Name: ${report.soul.displayName}`,
+          ...(report.soul.greetingStyle ? [`  Greeting: ${report.soul.greetingStyle}`] : []),
+          ...report.soul.traits.map((trait) => `  - ${trait}`),
+          ...(report.soul.bio ? [`  Background: ${report.soul.bio}`] : []),
+        ]
+      : []),
     `Memories (MEMORY.md): ${report.importedMemories.length} clean, ${report.quarantinedMemories.length} quarantined`,
     `Skills (SKILL.md): ${report.importedSkills.length} clean, ${report.blockedSkills.length} blocked`,
     `MCP servers: ${report.importedMcpServers.length} clean (staged disabled), ${report.blockedMcpServers.length} blocked`,
