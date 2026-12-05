@@ -13,7 +13,8 @@ import {
   packModel,
   type ModelBundle,
 } from "../core/modelBundle.ts";
-import { modelKeyMaterial } from "../core/modelKey.ts";
+import type { EncryptedStore } from "../core/encryptedStore.ts";
+import { sealedModelKeyMaterial } from "../core/modelKey.ts";
 import { modelBundleFile, modelKeyFile } from "../core/paths.ts";
 import { UNOFFICIAL_NOTICE, type AppState } from "../shared/ipc.ts";
 import { oneAtATime } from "./once.ts";
@@ -28,6 +29,10 @@ import { buildAppPageCspHeader, type AppPageName } from "./windowSecurity.ts";
  * kept: the packed file is read with a key made for this computer and this account, its
  * parts are served only at the app's own address, to the app's own page, and are never
  * written anywhere as files.
+ *
+ * The secret that key is made from is kept sealed with her data (`model-key.enc`), never as
+ * a readable file. So while her data is not open (locked, or she is stopped) an imported
+ * model stays closed and none can be imported: nothing falls back to a readable key.
  */
 
 const MIME_TYPES: Record<string, string> = {
@@ -54,6 +59,8 @@ export interface ModelFilesDeps {
   appState(showNotice: boolean): AppState;
   /** Optional distributable loose .pmx fallback when no user-imported model bundle exists yet. */
   defaultModelPath?: string;
+  /** Her unlocked store, which keeps the model's key sealed; null while her data is not open. */
+  encryptedStore(): EncryptedStore | null;
 }
 
 export interface ModelFiles {
@@ -81,7 +88,11 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     modelBundle = null;
     modelRevision += 1;
     try {
-      const key = await modelKeyMaterial(modelKeyFile(), false);
+      const store = deps.encryptedStore();
+      if (!store && existsSync(modelBundleFile())) {
+        console.warn("[model] her data is not open, so the imported model stays closed for now.");
+      }
+      const key = store ? await sealedModelKeyMaterial(store, modelKeyFile(), false) : null;
       // No key means nothing was ever imported with this version; fall back to the bundled default if present.
       if (key) modelBundle = await openModelBundle(modelBundleFile(), key);
       if (!modelBundle && deps.defaultModelPath) {
@@ -97,7 +108,13 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
   }
 
   async function packIntoBundle(file: string): Promise<number> {
-    const key = await modelKeyMaterial(modelKeyFile(), true);
+    const store = deps.encryptedStore();
+    if (!store) {
+      throw new Error(
+        "Her data is not open right now (it is locked, or she is stopped), so the key for the model cannot be kept sealed. Open it and import the model again.",
+      );
+    }
+    const key = await sealedModelKeyMaterial(store, modelKeyFile(), true);
     if (!key) throw new Error("Could not create this computer's key for the model.");
     const { files } = await packModel(file, modelBundleFile(), key);
     return files;

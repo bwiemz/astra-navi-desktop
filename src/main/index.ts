@@ -27,7 +27,10 @@ import {
 } from "../core/encryptedStore.ts";
 import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
-import type { LocalSecretBackendProbe } from "../core/secrets.ts";
+import {
+  resolveDefaultEncryptedStoreOptions,
+  type LocalSecretBackendProbe,
+} from "../core/secrets.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
@@ -233,7 +236,11 @@ function sendToWindow(channel: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
+/** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
+let commandLineImportStore: EncryptedStore | null = null;
+
 const modelFiles = createModelFiles({
+  encryptedStore: () => daemon?.getEncryptedStore() ?? commandLineImportStore,
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
   rendererDir: RENDERER_DIR,
@@ -1061,6 +1068,20 @@ async function importFromCommandLine(): Promise<boolean> {
   const file = process.argv[flag + 1];
   try {
     if (!file) throw new Error('Usage: npm run import-model -- "/path/to/model.pmx"');
+    // The same store her daemon opens, so the model's key is sealed with her data. When it
+    // cannot unlock, this stops here: the key is never written readable instead.
+    const store = new EncryptedStore(
+      resolveDefaultEncryptedStoreOptions({
+        dataDir: dataDir(),
+        keyring: createElectronSafeStorageKeyring(
+          safeStorage,
+          join(app.getPath("userData"), "keystore"),
+        ),
+        secretBackend: probeElectronSafeStorage(safeStorage),
+      }),
+    );
+    store.verifyKeyAccess();
+    commandLineImportStore = store;
     const files = await packIntoBundle(file);
     console.log(`Packed ${files} files into ${join(dataDir(), "model.astranavi")}`);
     app.exit(0);
