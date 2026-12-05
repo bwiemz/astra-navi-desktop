@@ -97,8 +97,8 @@ with the release key (see [Signing on your own machine](#signing-on-your-own-mac
   1. stops if the secret `PLUGIN_RELEASE_KEY_PEM` is empty;
   2. writes the key to one file under `runner.temp`, mode 600;
   3. stops unless the key's public half is the pinned one (`sign-release.ts check-key`);
-  4. signs the plugins and stops unless that changed no file under `plugins/` (it runs
-     `git diff --exit-code`). An Ed25519 signature of the same manifest is always the same
+  4. signs the plugins and stops if that changed or added any file under `plugins/` (it
+     asks `git status`). An Ed25519 signature of the same manifest is always the same
      bytes, so this proves the signatures in the tag were made by this key;
   5. signs `SHA256SUMS.txt`, writing `SHA256SUMS.txt.sig`;
   6. deletes the key file, in a step that runs whatever happened before it;

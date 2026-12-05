@@ -11,6 +11,7 @@
  * prints a private key, and nothing here talks to the network.
  */
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "../src/core/pluginSigning.ts";
@@ -138,15 +139,28 @@ export async function verifyChecksumsFile(
   const named = parseChecksums(sums.toString("utf8"));
   const problems: string[] = [];
   for (const [name, expected] of named) {
-    const bytes = await readFile(join(dirname(sumsPath), name)).catch(() => null);
-    if (bytes === null) {
-      problems.push(`${name} is named in the list and is not there.`);
+    let actual: string;
+    try {
+      actual = await sha256OfFile(join(dirname(sumsPath), name));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+      problems.push(
+        code === "ENOENT"
+          ? `${name} is named in the list and is not there.`
+          : `${name} could not be read (${code}).`,
+      );
       continue;
     }
-    const actual = createHash("sha256").update(bytes).digest("hex");
     if (actual !== expected) problems.push(`${name} does not match its SHA-256 in the list.`);
   }
   return { ok: problems.length === 0, problems, files: named.size };
+}
+
+/** Read a piece at a time: an installer need not fit in memory to be checked. */
+async function sha256OfFile(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
 }
 
 function flag(name: string): string | null {

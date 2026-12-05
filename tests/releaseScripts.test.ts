@@ -162,11 +162,21 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(write).toBeLessThan(checkKey);
     expect(checkKey).toBeLessThan(signPlugins);
     expect(checkKey).toBeLessThan(signSums);
-    // The plugins signed again must be exactly what the tag holds, and verify.
+    // The plugins signed again must be exactly what the tag holds, and verify. A changed
+    // file and a new one both count: `git diff` alone would not see a new signature file.
     expectInOrder(steps[signPlugins] ?? "", [
       "sign-plugins.ts --key-file",
-      "git diff --exit-code -- plugins",
+      'changed="$(git status --porcelain -- plugins)"',
+      'if [[ -n "${changed}" ]]; then',
+      "exit 1",
       "npm run verify:plugins",
+    ]);
+    // A signature file must be there before it is checked and published.
+    expectInOrder(job, [
+      "sign-release.ts sign-checksums --key-file",
+      "test -s upload/SHA256SUMS.txt.sig",
+      "sign-release.ts verify-checksums",
+      "gh release create",
     ]);
     // Deleted whatever happened before, and before the release is created.
     expect(steps[remove]).toMatch(/\n\s+if: always\(\)\n/);

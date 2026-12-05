@@ -647,13 +647,19 @@ jobs:
           RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
         run: node scripts/sign-release.ts check-key --key-file "${RELEASE_KEY_FILE}"
       # Ed25519 gives the same signature for the same manifest every time, so signing again
-      # must change nothing. A difference means the tag holds a signature this key did not make.
+      # must change nothing. A changed file, or a new one (a plugin the tag holds without a
+      # signature), means the tag does not hold what this key signs.
       - name: Sign the plugins and stop unless the result is what the tag holds
         env:
           RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
         run: |
           node scripts/sign-plugins.ts --key-file "${RELEASE_KEY_FILE}"
-          git diff --exit-code -- plugins
+          changed="$(git status --porcelain -- plugins)"
+          if [[ -n "${changed}" ]]; then
+            echo "::error::Signing with the release key changed files under plugins/, so the tag does not hold this key's signatures."
+            printf '%s\n' "${changed}"
+            exit 1
+          fi
           npm run verify:plugins
       - name: Sign SHA256SUMS.txt with the release key
         env:
@@ -666,8 +672,11 @@ jobs:
         run: rm -f "${RELEASE_KEY_FILE}"
       # Without the key now: the list, its signature and every file it names, against the
       # pinned public key. This is the check anyone can repeat on a download.
+      # The first line does not take the scripts' word that a signature was written.
       - name: Check the signed checksum list against the pinned public key
-        run: node scripts/sign-release.ts verify-checksums --file upload/SHA256SUMS.txt
+        run: |
+          test -s upload/SHA256SUMS.txt.sig
+          node scripts/sign-release.ts verify-checksums --file upload/SHA256SUMS.txt
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
