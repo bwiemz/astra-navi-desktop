@@ -10,6 +10,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -141,6 +142,61 @@ async function waitFor<T>(
   }
 }
 
+/**
+ * Whether an X display can be reached from here, by its socket file or by the abstract socket
+ * of the same name. Run inside a sandbox with its own network namespace, the host's display
+ * (often only an abstract socket) cannot be, and a display server started in it may take the
+ * same number without touching the host's.
+ */
+async function xDisplayReachable(display: string | undefined): Promise<boolean> {
+  const number = /^:(\d+)(?:\.\d+)?$/.exec(display ?? "")?.[1];
+  if (number === undefined) return false;
+  for (const path of [`/tmp/.X11-unix/X${number}`, `\0/tmp/.X11-unix/X${number}`]) {
+    const reached = await new Promise<boolean>((resolve) => {
+      const socket = createConnection({ path });
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("error", () => resolve(false));
+    });
+    if (reached) return true;
+  }
+  return false;
+}
+
+/** The X lock and socket files there are now, with what each lock says, to tell ours apart. */
+async function xFilesNow(): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  for (const name of await readdir("/tmp").catch(() => [])) {
+    if (/^\.X\d+-lock$/.test(name)) {
+      files.set(`/tmp/${name}`, await readFile(`/tmp/${name}`, "utf8").catch(() => ""));
+    }
+  }
+  for (const name of await readdir("/tmp/.X11-unix").catch(() => [])) {
+    files.set(`/tmp/.X11-unix/${name}`, "");
+  }
+  return files;
+}
+
+/**
+ * The display's lock and socket files are gone, unless they were there before the workspace
+ * started (another server's, such as the host's), in which case they are as they were.
+ */
+async function expectXFilesCleared(display: string, before: Map<string, string>): Promise<void> {
+  const number = display.slice(1);
+  for (const path of [`/tmp/.X11-unix/X${number}`, `/tmp/.X${number}-lock`]) {
+    const was = before.get(path);
+    if (was === undefined) {
+      expect(existsSync(path), path).toBe(false);
+    } else if (path.endsWith("-lock")) {
+      expect(await readFile(path, "utf8"), path).toBe(was);
+    } else {
+      expect(existsSync(path), path).toBe(true);
+    }
+  }
+}
+
 /** Runs the app's own picture reader against a display; rejects with what it wrote to stderr. */
 function readPictureOf(env: Record<string, string>, args: readonly string[]): Promise<string> {
   return new Promise((resolveRead, rejectRead) => {
@@ -220,6 +276,9 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     const { client } = await startDaemon(root);
     // The daemon runs in this process, so what the workspace starts are children of it.
     const childrenBefore = new Set(await childrenOf(process.pid));
+    const hostDisplay = process.env["DISPLAY"];
+    const hostReachable = await xDisplayReachable(hostDisplay);
+    const xBefore = await xFilesNow();
 
     const reported = (await client.call("workspace.availability")) as { backend?: string };
     expect(reported.backend).toBe(availability.backend);
@@ -258,8 +317,10 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     expect(profileDir.startsWith(join(root, "data"))).toBe(false);
 
     // It is another display than the one this test runs on, and its environment names no
-    // Wayland display at all: a program started with it cannot land on the host's.
-    expect(display).not.toBe(process.env["DISPLAY"] ?? "");
+    // Wayland display at all: a program started with it cannot land on the host's. (A host
+    // display this test cannot reach, as in a sandbox without the host's network, is not one
+    // a program could land on, and may share the number.)
+    if (hostReachable) expect(display).not.toBe(hostDisplay);
     expect(ws.env["DISPLAY"]).toBe(display);
     expect(ws.env["WAYLAND_DISPLAY"]).toBeUndefined();
     expect(ws.env["XDG_RUNTIME_DIR"]).toBe(socketDir);
@@ -365,8 +426,7 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     expect((await readEvents()).filter((line) => !line.startsWith("ready "))).toEqual(received);
 
     // --- the display this test itself runs on was not touched: the window is not on it
-    const hostDisplay = process.env["DISPLAY"];
-    if (hostDisplay) {
+    if (hostDisplay && hostReachable) {
       const hostEnv: Record<string, string> = { PATH: process.env["PATH"] ?? "/usr/bin:/bin" };
       for (const key of ["DISPLAY", "XAUTHORITY", "HOME"] as const) {
         const value = process.env[key];
@@ -379,7 +439,9 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
         expect(hostTitles).not.toContain(TITLE);
       }
     } else {
-      process.stderr.write("[workspace] no host X display here; host window check not run\n");
+      process.stderr.write(
+        "[workspace] no host X display reachable here; host window check not run\n",
+      );
     }
 
     // --- stop: every process it started is gone, and so is every file it made
@@ -392,8 +454,7 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     expect(await watchdogProcesses(socketDir)).toEqual([]);
     expect(existsSync(socketDir)).toBe(false);
     expect(existsSync(profileDir)).toBe(false);
-    expect(existsSync(`/tmp/.X11-unix/X${display.slice(1)}`)).toBe(false);
-    expect(existsSync(`/tmp/.X${display.slice(1)}-lock`)).toBe(false);
+    await expectXFilesCleared(display, xBefore);
     const listed = (await client.call("workspace.list")) as { workspaces: unknown[] };
     expect(listed.workspaces).toEqual([]);
     await expect(client.call("workspace.frame", { id: ws.id })).rejects.toThrow(/stopped/i);
@@ -445,6 +506,7 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     await mkdir(join(root, "workspace"), { recursive: true });
     const { daemon, client } = await startDaemon(root);
     const childrenBefore = new Set(await childrenOf(process.pid));
+    const xBefore = await xFilesNow();
     const ws = (await client.call("workspace.create", {
       name: "left-open",
       width: 640,
@@ -464,12 +526,13 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     expect(await watchdogProcesses(socketDir)).toEqual([]);
     expect(existsSync(socketDir)).toBe(false);
     expect(existsSync(ws.profileDir ?? "")).toBe(false);
-    expect(existsSync(`/tmp/.X11-unix/X${display.slice(1)}`)).toBe(false);
+    await expectXFilesCleared(display, xBefore);
   }, 60_000);
 
   it("is cleaned up by its watchdog when the process that owns it is killed outright", async (ctx) => {
     await requireRealWorkspace(ctx);
     const root = await makeTempDir("astra-ws-real-kill-");
+    const xBefore = await xFilesNow();
     const host = spawn(
       process.execPath,
       [join(import.meta.dirname, "..", "..", "helpers", "workspaceCrashHost.ts"), join(root, "rt")],
@@ -514,7 +577,6 @@ describe("isolated workspace on a real display, through AstraDaemon", () => {
     expect(await watchdogProcesses(info.socketDir)).toEqual([]);
     expect(existsSync(info.socketDir)).toBe(false);
     expect(existsSync(info.profileDir)).toBe(false);
-    expect(existsSync(`/tmp/.X11-unix/X${info.display.slice(1)}`)).toBe(false);
-    expect(existsSync(`/tmp/.X${info.display.slice(1)}-lock`)).toBe(false);
+    await expectXFilesCleared(info.display, xBefore);
   }, 60_000);
 });
