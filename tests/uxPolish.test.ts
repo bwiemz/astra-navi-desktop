@@ -378,10 +378,11 @@ describe("Drop routing, download telemetry, forget-last-turn, Safe Mode & Tray l
   it("supports requesting Safe Mode for the next boot via StartupGuard", async () => {
     const dir = await makeTempDir();
     const guard = new StartupGuard(dir, 2);
-    await guard.requestSafeModeNextBoot("Requested via tray menu.");
+    // Kept as a code; the sentence is made from it when it is shown.
+    await guard.requestSafeModeNextBoot("tray");
     const boot = await guard.recordBootStart();
     expect(boot.safeMode).toBe(true);
-    expect(boot.reason).toContain("Requested via tray menu.");
+    expect(boot.reason).toContain("Restarted in Safe Mode from the system tray.");
   });
 
   it("contains all multi-monitor tray lifelines and Windows firewall hint", async () => {

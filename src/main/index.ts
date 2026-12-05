@@ -473,9 +473,7 @@ async function forceReleaseVram(): Promise<void> {
 }
 
 async function restartInSafeMode(): Promise<void> {
-  await daemon?.getStartupGuard()?.requestSafeModeNextBoot(
-    "Restarted in Safe Mode from the system tray. Optional background hooks are paused until you clear Safe Mode.",
-  );
+  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
   quitting = true;
   app.relaunch();
   app.exit(0);
