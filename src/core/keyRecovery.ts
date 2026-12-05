@@ -12,6 +12,7 @@ import {
   rmdir,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   detectExistingCiphertextSync,
   EncryptedStore,
@@ -109,6 +110,37 @@ export function isRecoveryEnvelopeTarget(name: string): boolean {
     name === "her.db-shm" ||
     name === RECOVERY_ENVELOPE_FILE
   );
+}
+
+/** SQLite's "database is locked": another connection holds what this one asked for. */
+const SQLITE_BUSY = 5;
+
+/**
+ * Whether her records (`her.db`) are open in another program right now: the app, her
+ * background service, or an `astra` command running on its own. Each of them keeps the file
+ * open while it runs, so an exclusive hold, asked for without waiting, is refused. The look
+ * changes nothing in the file and keeps nothing open. False when there is no her.db (or it is
+ * not a regular file, which the recovery itself refuses).
+ */
+export function herRecordsOpenElsewhere(dataDir: string): boolean {
+  const file = join(resolve(dataDir), "her.db");
+  try {
+    if (!lstatSync(file).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const db = new DatabaseSync(file, { timeout: 0 });
+  try {
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    return false;
+  } catch (error) {
+    const code = (error as { errcode?: unknown }).errcode;
+    if (typeof code === "number" && (code & 0xff) === SQLITE_BUSY) return true;
+    throw error;
+  } finally {
+    db.close();
+  }
 }
 
 /**
