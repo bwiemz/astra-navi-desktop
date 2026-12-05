@@ -83,6 +83,7 @@ import {
   exportProfileBackup,
   importProfileBackup,
   inspectProfileBackup,
+  ProfileRestoreRollbackError,
 } from "../core/profileBackup.ts";
 import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../core/qrCode.ts";
 import type { Reach } from "../core/reach.ts";
@@ -2064,18 +2065,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     );
     /**
      * A restore that stopped her and then could not go through: the user is told why, and
-     * the app restarts, since she cannot be started again in place.
+     * the app restarts, since she cannot be started again in place. `asItWas` is false when
+     * some files could not be put back; `why` then names them and where their copies are.
      */
     const restartAfterFailedRestore = async (
       owner: BrowserWindow | undefined,
       why: string,
+      asItWas = true,
     ): Promise<void> => {
       const told: Electron.MessageBoxOptions = {
         type: "error",
         buttons: ["Restart"],
         title: "Profile not restored",
         message: "Your profile was not restored. Astra Navi Desktop will now restart.",
-        detail: `${why}\n\nYour profile is as it was before.`,
+        detail: asItWas ? `${why}\n\nYour profile is as it was before.` : why,
         noLink: true,
       };
       await (owner ? dialog.showMessageBox(owner, told) : dialog.showMessageBox(told)).catch(
@@ -2194,7 +2197,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           // The restore put back what it had changed, but she is stopped and her data folder
           // frozen: the app has to restart to work again.
           if (stoppedForRestore) {
-            await restartAfterFailedRestore(owner, `Restore failed. ${why}`);
+            await restartAfterFailedRestore(
+              owner,
+              `Restore failed. ${why}`,
+              !(error instanceof ProfileRestoreRollbackError),
+            );
           }
           return { ok: false, canceled: false, error: why };
         }

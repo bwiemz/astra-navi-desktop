@@ -961,6 +961,29 @@ async function prepareLockedRecoveryImport(
 }
 
 /**
+ * A restore failed, and putting the profile back as it was failed too for some files: the
+ * folder is then neither the old profile nor the backup. `copiesIn` names the folders that
+ * still hold those files as they were before the restore.
+ */
+export class ProfileRestoreRollbackError extends Error {
+  readonly notPutBack: string[];
+  readonly copiesIn: string[];
+
+  constructor(cause: unknown, notPutBack: string[], copiesIn: string[]) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `${why} Putting the profile back as it was then failed for: ${notPutBack.join(", ")}.${
+        copiesIn.length > 0 ? ` They are kept, as they were, in ${copiesIn.join(" and ")}.` : ""
+      }`,
+      { cause },
+    );
+    this.name = "ProfileRestoreRollbackError";
+    this.notPutBack = notPutBack;
+    this.copiesIn = copiesIn;
+  }
+}
+
+/**
  * Validates archive magic, bounded gzip output, schema, filenames, duplicates, and per-file
  * SHA-256 BEFORE modifying any state, guards against symlinks/traversal, snapshots existing
  * files into `pre-restore-backups/<timestamp>`, and atomically restores with rollback on failure.
@@ -1034,6 +1057,8 @@ export async function importProfileBackup(
   /** Stale files taken out: those with a copy in `originals`, and those moved to the snapshot. */
   const removedNames: string[] = [];
   const movedToSnapshot: { name: string; from: string; to: string }[] = [];
+  /** The snapshot folder, once it holds a copy of anything. */
+  let copiesKeptIn: string | null = null;
 
   try {
     await assertNotSymlinkIfExists(targetDataDir, "target data directory");
@@ -1073,6 +1098,7 @@ export async function importProfileBackup(
         if (!snapshotCreated) {
           await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
           snapshotCreated = true;
+          copiesKeptIn = snapshotDir;
         }
         const dest = join(snapshotDir, name);
         await writeAtomicPrivate(dest, bytes);
@@ -1099,8 +1125,11 @@ export async function importProfileBackup(
       restoredFiles.push(file.name);
     }
 
+    // A backup that holds both forms of her notes: the sealed one is the one that counts.
+    // (A legacy memory.json of the old profile that the backup does not hold goes with the
+    // other stale files below, where a failure puts it back.)
     const restoredSet = new Set(restoredFiles);
-    if (restoredSet.has("memory.enc")) {
+    if (restoredSet.has("memory.enc") && restoredSet.has("memory.json")) {
       const legacyMemoryPath = resolve(realTargetDir, "memory.json");
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
@@ -1120,6 +1149,7 @@ export async function importProfileBackup(
       if (!snapshotCreated) {
         await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
         snapshotCreated = true;
+        copiesKeptIn = snapshotDir;
       }
       const to = join(snapshotDir, name);
       await rename(from, to);
@@ -1136,39 +1166,63 @@ export async function importProfileBackup(
       notes,
     };
   } catch (error) {
+    // Everything is put back as it was. What cannot be is named in the error thrown, with
+    // where its copy is: the caller must not be told the profile is as it was before.
+    const notPutBack = new Set<string>();
+    const copiesIn: string[] = copiesKeptIn ? [copiesKeptIn] : [];
+    const putBack = async (name: string, work: () => Promise<unknown>): Promise<void> => {
+      try {
+        await work();
+      } catch {
+        notPutBack.add(name);
+      }
+    };
     if (realTargetDir) {
+      const targetDir = realTargetDir;
       for (const moved of movedToSnapshot) {
-        await rename(moved.to, moved.from).catch(() => undefined);
+        await putBack(moved.name, () => rename(moved.to, moved.from));
       }
       for (const name of removedNames) {
         const prev = originals.get(name);
         if (prev) {
-          await writeAtomicPrivate(resolve(realTargetDir, name), prev).catch(() => undefined);
+          await putBack(name, () => writeAtomicPrivate(resolve(targetDir, name), prev));
         }
       }
       for (const name of committedNames) {
-        const dest = resolve(realTargetDir, name);
+        const dest = resolve(targetDir, name);
         const prev = originals.get(name);
-        if (prev) {
-          await writeAtomicPrivate(dest, prev).catch(() => undefined);
-        } else {
-          await rm(dest, { force: true }).catch(() => undefined);
-        }
+        await putBack(name, () =>
+          prev ? writeAtomicPrivate(dest, prev) : rm(dest, { force: true }),
+        );
       }
     }
     if (quarantineRes?.quarantineDir && quarantineRes.movedFiles.length > 0) {
-      const restoreRoot = realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      const quarantineDir = quarantineRes.quarantineDir;
+      const restoreRoot =
+        realTargetDir ?? (await realpath(targetDataDir).catch(() => resolve(targetDataDir)));
+      let allBack = true;
       for (const name of quarantineRes.movedFiles) {
-        await rename(join(quarantineRes.quarantineDir, name), join(restoreRoot, name)).catch(
-          () => undefined,
-        );
+        try {
+          await rename(join(quarantineDir, name), join(restoreRoot, name));
+        } catch {
+          allBack = false;
+          notPutBack.add(name);
+        }
       }
-      await rm(quarantineRes.quarantineDir, { recursive: true, force: true }).catch(() => undefined);
-      const qParent = dirname(quarantineRes.quarantineDir);
-      const remaining = await readdir(qParent).catch(() => null);
-      if (remaining && remaining.length === 0) {
-        await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+      if (allBack) {
+        await rm(quarantineDir, { recursive: true, force: true }).catch(() => undefined);
+        const qParent = dirname(quarantineDir);
+        const remaining = await readdir(qParent).catch(() => null);
+        if (remaining && remaining.length === 0) {
+          await rm(qParent, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } else {
+        // The only copy of a file that could not be moved back is in there: it stays.
+        copiesIn.push(quarantineDir);
       }
+    }
+    if (notPutBack.size > 0) {
+      throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);
     }
     throw error;
   }
