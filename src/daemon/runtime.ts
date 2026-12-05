@@ -4589,13 +4589,14 @@ export class AstraDaemon {
    */
   async hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
     const ears = this.herEars();
-    const samples = pcm16leTo16kMono(pcm, format);
-    if (samples.length < MIN_HEARD_SAMPLES) return { text: "" };
+    // Asked before the sound is read: turning it down must cost next to nothing.
     if (this.waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
       throw new Error(
         "She is still working through what she was already sent to hear. Try again in a moment.",
       );
     }
+    const samples = pcm16leTo16kMono(pcm, format);
+    if (samples.length < MIN_HEARD_SAMPLES) return { text: "" };
     this.waitingToBeHeard += 1;
     const heard = this.hearingTurn.then(() => {
       if (!this.voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
@@ -5693,10 +5694,14 @@ export class AstraDaemon {
     const voiceClosed = voice
       ? voice.then((built) => built.dispose()).catch(() => undefined)
       : Promise.resolve();
-    // Her hearing goes the same way: nothing waiting is heard, and the model is let go.
+    // Her hearing goes the same way: nothing waiting is heard, and the model is let go. A
+    // stretch being heard cannot be broken off, and a model in use is not let go, so the
+    // model goes once that stretch has ended (what waited behind it is refused at once).
     const ears = this.ears;
     this.ears = null;
-    const earsClosed = ears ? ears.rest().catch(() => undefined) : Promise.resolve();
+    const earsClosed = ears
+      ? this.hearingTurn.then(() => ears.rest()).catch(() => undefined)
+      : Promise.resolve();
 
     const closing = (async () => {
       // Stop registered subsystems in reverse registration order.
