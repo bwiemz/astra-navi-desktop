@@ -19,30 +19,35 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
  * The one file whose taking out is made to fail, as a full disk or a lost permission would
  * (moved, or removed once its sealed copy is kept); and one that cannot be put back while
  * the restore is being undone (moved back out of the snapshot folder, or written back).
+ *
+ * Files are found by the names in their path, split at either separator: the restore builds
+ * its paths with the system's own (`\` on Windows), and a match on `/name` alone never fired
+ * there, so the restore went through and these tests failed on Windows.
  */
-const { failing } = vi.hoisted(() => ({
+const { failing, partsOf } = vi.hoisted(() => ({
   failing: { name: null as string | null, back: null as string | null, hits: 0 },
+  partsOf: (path: unknown): string[] => String(path).split(/[\\/]+/),
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFsPromises>();
+  const named = (path: unknown, name: string | null): boolean =>
+    name !== null && partsOf(path).at(-1) === name;
   const rename: typeof actual.rename = (from, to) => {
-    if (failing.name !== null && String(from).endsWith(`/${failing.name}`)) {
+    if (named(from, failing.name)) {
       failing.hits += 1;
       return Promise.reject(new Error(`Simulated failure taking out "${failing.name}".`));
     }
     if (
-      failing.back !== null &&
-      ((String(from).includes("/pre-restore-backups/") &&
-        String(from).endsWith(`/${failing.back}`)) ||
-        (String(from).endsWith(".tmp") && String(to).endsWith(`/${failing.back}`)))
+      (named(from, failing.back) && partsOf(from).includes("pre-restore-backups")) ||
+      (String(from).endsWith(".tmp") && named(to, failing.back))
     ) {
       return Promise.reject(new Error(`Simulated failure putting "${failing.back}" back.`));
     }
     return actual.rename(from, to);
   };
   const rm: typeof actual.rm = (path, options) => {
-    if (failing.name !== null && String(path).endsWith(`/${failing.name}`)) {
+    if (named(path, failing.name)) {
       failing.hits += 1;
       return Promise.reject(new Error(`Simulated failure taking out "${failing.name}".`));
     }
@@ -129,6 +134,19 @@ async function twoProfiles(): Promise<{ archive: string; dirB: string; encB: Enc
 }
 
 describe("A restore that fails while the old profile's files are being taken out", () => {
+  it("makes its failure on Windows paths too (the injection is not tied to one separator)", () => {
+    // As the restore names them on Windows and elsewhere.
+    for (const path of [
+      "C:\\Users\\someone\\AppData\\Local\\astra-navi\\zz-last.enc",
+      "/home/someone/.local/share/astra-navi/zz-last.enc",
+    ]) {
+      expect(partsOf(path).at(-1)).toBe("zz-last.enc");
+    }
+    expect(
+      partsOf("C:\\data\\pre-restore-backups\\r-0123\\traces.enc").includes("pre-restore-backups"),
+    ).toBe(true);
+  });
+
   it("puts every file back as it was: the ones it replaced, removed and moved", async () => {
     const { archive, dirB, encB } = await twoProfiles();
     // Not in the backup: a profile state file (removed, with a copy kept), and two sealed

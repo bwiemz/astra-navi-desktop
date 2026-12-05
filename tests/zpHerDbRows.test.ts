@@ -207,13 +207,20 @@ describe("her.db rows say nothing readable", () => {
       readdirSync(dataDir).filter((name) => name.startsWith("pre-migration."));
 
     // No temporary folder to be had: neither the look at the database nor the copy works.
-    const tmpBefore = process.env["TMPDIR"];
-    process.env["TMPDIR"] = join(root, "no-such-folder");
+    // (Node takes it from TMPDIR first elsewhere, but only from TEMP or TMP on Windows.)
+    const noSuchFolder = join(root, "no-such-folder");
+    const tmpNames = ["TMPDIR", "TEMP", "TMP"] as const;
+    const tmpBefore = tmpNames.map((name) => process.env[name]);
+    for (const name of tmpNames) process.env[name] = noSuchFolder;
     try {
+      expect(tmpdir()).toBe(noSuchFolder);
       expect(() => new HerStore(file, { encryptedStore: enc })).toThrow();
     } finally {
-      if (tmpBefore === undefined) delete process.env["TMPDIR"];
-      else process.env["TMPDIR"] = tmpBefore;
+      for (const [i, name] of tmpNames.entries()) {
+        const before = tmpBefore[i];
+        if (before === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = before;
+      }
     }
     // Refused, and still the older layout with its columns: nothing was dropped.
     expect(layoutOf()).toBe(5);
