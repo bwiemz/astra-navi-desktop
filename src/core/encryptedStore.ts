@@ -759,9 +759,14 @@ function checkSqliteSymlinkError(dbPath: string): Error | null {
 /**
  * Sealed files whose owner copes with a damaged copy itself, by refusing only its own
  * feature with a way to reset it, so one that does not open does not stop the start:
- * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`).
+ * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`), and
+ * `config-rejected.enc` (`SealedConfigFile`: settings files that were not valid, kept to be
+ * looked at; one that does not open is moved aside at the start, and nothing runs on it).
  */
-export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set(["mcp-tools.lock.enc"]);
+export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
+  "mcp-tools.lock.enc",
+  "config-rejected.enc",
+]);
 
 function assertNoSymlinkFilesInDataDir(dataDir: string): void {
   if (!existsSync(dataDir)) return;

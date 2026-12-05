@@ -1,19 +1,35 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { constants as fsConstants, existsSync } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
-import {
-  collectConfigSecrets,
-  CONFIG_SECRETS_FILE,
-  mergeConfigSecrets,
-  withoutConfigSecrets,
-  type ConfigSecretVault,
-} from "./configSecrets.ts";
+import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
+import {
+  CONFIG_REJECTED_FILE,
+  CONFIG_SEALED_FILE,
+  getAtConfigPath,
+  MAX_PLAIN_CONFIG_BYTES,
+  mergeOverConfig,
+  setAtConfigPath,
+  splitConfigPath,
+  type RejectedConfig,
+  type SealedConfigStorage,
+} from "./sealedConfig.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 
 const CalendarSchema = z.object({
@@ -657,8 +673,99 @@ function newConfig(): Config {
   return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
 }
 
-/** Shown in Settings when a token is changed while the sealed settings cannot be read. */
-export const SECRET_CHANGE_WHILE_VAULT_UNREADABLE = `Tokens are kept sealed in ${CONFIG_SECRETS_FILE}, and it could not be read at start, so a token changed now would be lost. Nothing was saved. Restart once her data can be unlocked, then set it again.`;
+/** A new install's settings in memory: `newConfig()`, with nothing left for a later load to migrate. */
+function freshConfig(): Config {
+  const config = newConfig();
+  return { ...config, character: { ...config.character, wakeAliasMigrated: true } };
+}
+
+/** Shown in Settings when a setting is changed while her data is locked. */
+export const SETTINGS_LOCKED_NOTHING_SAVED = `Her settings are kept sealed in ${CONFIG_SEALED_FILE}, and her data is locked, so they could not be opened. What is shown are the built-in defaults; saving them would replace her settings. Nothing was saved. Unlock or recover her data, then change it again.`;
+
+/** Why a plain settings file is neither read nor written beside sealed settings. */
+function sealedBesideMessage(file: string): string {
+  return `The settings in ${dirname(file)} are sealed (${CONFIG_SEALED_FILE}). This tool keeps plain files and cannot open them: reading would show the built-in defaults, and saving would replace her settings at the next start. Nothing was read or saved. Use "astra config show" and "astra config set", or point ASTRA_NAVI_DATA_DIR at a folder of this tool's own.`;
+}
+
+/** Which settings failed, by name only: what a log may say of a file that is the owner's. */
+function issuePaths(error: z.ZodError): string {
+  const paths = [
+    ...new Set(error.issues.map((issue) => issue.path.join(".") || "(the whole file)")),
+  ];
+  return `not valid at ${paths.slice(0, 8).join(", ")}${paths.length > 8 ? ", ..." : ""}`;
+}
+
+/**
+ * Which settings failed and why, in the schema's words. Those name types and limits, and at
+ * most a listener's host; it is shown to the owner and sealed with the file, never logged.
+ */
+function issueText(error: z.ZodError): string {
+  return error.issues
+    .slice(0, 8)
+    .map((issue) => `${issue.path.join(".") || "(the whole file)"}: ${issue.message}`)
+    .join("; ");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Settings read from a file's text: sealed ones (`base` null), or a config.json laid over the
+ * sealed ones. A token the text leaves blank is filled from `secrets` (those of `base`, then
+ * those an older version sealed apart), never cleared: that is how a config.json with its
+ * tokens blanked has always been read. `why` is in the schema's words; `brief` names the
+ * settings only.
+ */
+function checkConfigText(
+  base: Config | null,
+  text: string,
+  legacySecrets: Record<string, string> = {},
+): { ok: true; config: Config } | { ok: false; why: string; brief: string } {
+  let given: unknown;
+  try {
+    given = JSON.parse(text);
+  } catch (error) {
+    // The parser's own message quotes the text around the fault, which can be part of a
+    // token. Only where the fault is gets kept.
+    const at = /position \d+(?: \(line \d+ column \d+\))?/.exec(
+      error instanceof Error ? error.message : "",
+    );
+    const where = at ? ` (at ${at[0]})` : "";
+    return { ok: false, why: `It is not JSON${where}.`, brief: `it is not JSON${where}` };
+  }
+  if (!isPlainObject(given)) {
+    return {
+      ok: false,
+      why: "It is not a JSON object of settings.",
+      brief: "it is not a JSON object of settings",
+    };
+  }
+  const parsed = ConfigSchema.safeParse(base ? mergeOverConfig(base, given) : given);
+  if (!parsed.success) {
+    return { ok: false, why: issueText(parsed.error), brief: issuePaths(parsed.error) };
+  }
+  const secrets = { ...(base ? collectConfigSecrets(base) : {}), ...legacySecrets };
+  return { ok: true, config: mergeConfigSecrets(parsed.data, secrets).config };
+}
+
+/** How many entries of the lists in `given` are missing from `kept`, the same value once checked. */
+function droppedEntries(given: unknown, kept: unknown): number {
+  if (Array.isArray(given)) {
+    if (!Array.isArray(kept)) return 0;
+    return (
+      Math.max(0, given.length - kept.length) +
+      given.reduce<number>((sum, entry, index) => sum + droppedEntries(entry, kept[index]), 0)
+    );
+  }
+  if (isPlainObject(given) && isPlainObject(kept)) {
+    return Object.entries(given).reduce(
+      (sum, [key, entry]) => sum + droppedEntries(entry, kept[key]),
+      0,
+    );
+  }
+  return 0;
+}
 
 /** The words of a character the owner can type, at their built-in values. */
 export function characterFreeTextDefaults(): Pick<
@@ -739,49 +846,255 @@ export class ConfigStore {
   private writeChain: Promise<void> = Promise.resolve();
   /** Called whenever a setting changes, so whatever shows the settings can be brought up to date. */
   onChange: (() => void) | null = null;
-  /** Where secret settings (listener tokens) are sealed instead of config.json. */
-  private vault: ConfigSecretVault | null = null;
-  /** True once the vault was read on load: only then may a write replace its contents. */
-  private vaultLoaded = false;
-  /** Secrets config.json held in plain text when loaded; kept there if the vault is unreadable. */
-  private plaintextOnDisk: Record<string, string> = {};
+  /**
+   * Where her settings are kept sealed (`config.enc`). Without it (her test rigs, the
+   * developer scripts) they are the plain file this store was made with.
+   */
+  private sealed: SealedConfigStorage | null = null;
+  /** True once the sealed settings were read on load: only then may a write replace them. */
+  private sealedLoaded = false;
 
   constructor(file: string) {
     this.file = file;
   }
 
   /**
-   * Keeps secret settings out of config.json: they are written to the vault and blanked
-   * on disk, and merged back in memory on load. Plain-text ones found on load are sealed.
+   * Keeps every setting sealed instead of in config.json. `load()` then reads the sealed
+   * settings, takes in a config.json found beside them (an older version's, or one put there
+   * by hand) and removes it; `update()` writes the sealed settings only.
    */
-  useSecretVault(vault: ConfigSecretVault | null): void {
-    this.vault = vault;
-    this.vaultLoaded = false;
-    this.plaintextOnDisk = {};
+  useSealedStorage(storage: SealedConfigStorage | null): void {
+    this.sealed = storage;
+    this.sealedLoaded = false;
   }
 
   /**
-   * Merges sealed secrets into the loaded config. Returns true when config.json held
-   * secrets in plain text that can now be sealed. When the vault cannot be read, nothing
-   * is merged and later writes leave the vault alone, so its tokens are never wiped.
+   * True when her settings are sealed and could not be opened at load (her data is locked).
+   * The built-in defaults are in effect, and every change is refused, so that they are never
+   * saved over the sealed settings.
    */
-  private mergeSealedSecrets(): boolean {
-    if (!this.vault) return false;
-    this.plaintextOnDisk = collectConfigSecrets(this.current);
-    let sealed: Record<string, string> = {};
-    try {
-      sealed = this.vault.read();
-      this.vaultLoaded = true;
-    } catch (error) {
-      this.vaultLoaded = false;
-      console.warn("[config] could not read sealed settings; leaving them untouched:", error);
+  get locked(): boolean {
+    return this.sealed !== null && !this.sealedLoaded;
+  }
+
+  /** The config.json files (and sealed settings) that failed validation and were set aside. */
+  async rejected(): Promise<RejectedConfig[]> {
+    return this.sealed && this.sealedLoaded ? this.sealed.listRejected() : [];
+  }
+
+  /** A plain store beside sealed settings would show defaults and, saved, replace them. */
+  private sealedSettingsBeside(): boolean {
+    return this.sealed === null && existsSync(join(dirname(this.file), CONFIG_SEALED_FILE));
+  }
+
+  /**
+   * The changes an older version's settings get once, each behind its own marker. Run on
+   * settings that were read, never on a new install's defaults.
+   */
+  private async runOneTimeChanges(): Promise<void> {
+    // An older version applied an imported SOUL.md straight into her character. It goes
+    // back to being held for the owner, so none of its words (not even the name she goes
+    // by or what she calls the owner) reach her instructions unless the owner types them.
+    if (this.current.character.untrusted) {
+      await this.update(holdLegacyAppliedPersona(this.current));
     }
-    const merged = mergeConfigSecrets(this.current, sealed);
-    this.current = merged.config;
-    return this.vaultLoaded && merged.plaintextFound;
+    // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
+    // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
+    // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
+    // `wakeAliasMigrated: true`. Once migrated, user-configured aliases are NEVER rewritten on load.
+    if (this.current.character.wakeAliasMigrated !== true) {
+      const cleanedExisting = sanitizeLegacyWakeAliases(this.current.voice.otherNames);
+      const aliasesCleaned =
+        cleanedExisting.length !== this.current.voice.otherNames.length ||
+        cleanedExisting.some((v, idx) => v !== this.current.voice.otherNames[idx]);
+      const legacyFirst = extractSafeLegacyFirstWordAlias(this.current.character.displayName);
+      const hasAlready =
+        legacyFirst !== null &&
+        cleanedExisting.some((name) => name.trim().toLowerCase() === legacyFirst.toLowerCase());
+      const nextOtherNames =
+        legacyFirst !== null && !hasAlready && cleanedExisting.length < 5
+          ? [...cleanedExisting, legacyFirst]
+          : cleanedExisting;
+      const voiceChanged = aliasesCleaned || nextOtherNames.length !== cleanedExisting.length;
+      await this.update({
+        ...(voiceChanged ? { voice: { ...this.current.voice, otherNames: nextOtherNames } } : {}),
+        character: { ...this.current.character, wakeAliasMigrated: true },
+      });
+    }
+    // ONE-TIME: offline auto-detection probes the network every minute and was on by
+    // default, so an older config's `true` was not chosen. It is turned off once; a
+    // later choice to turn it on is kept.
+    if (this.current.offline.autoDetectDefaultOff !== true) {
+      await this.update({
+        offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+      });
+    }
+  }
+
+  /**
+   * The config.json beside the sealed settings, when there is one to take in: an ordinary
+   * file of a settings file's size. Anything else (a link, a folder, something huge) is left
+   * exactly where it is and said so; it is never followed and never read.
+   */
+  private async readPlainFile(): Promise<string | null> {
+    const leftAlone = (): null => {
+      console.warn(
+        `[config] ${basename(this.file)} is not an ordinary settings file (a link, a folder, or larger than ${MAX_PLAIN_CONFIG_BYTES} bytes). It was not read and is left where it is.`,
+      );
+      return null;
+    };
+    try {
+      if (!(await lstat(this.file)).isFile()) return leftAlone();
+      // Opened without following a link put there since, and measured on the open file.
+      const handle = await open(
+        this.file,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const st = await handle.stat();
+        if (!st.isFile() || st.size > MAX_PLAIN_CONFIG_BYTES) return leftAlone();
+        return await handle.readFile("utf8");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return null;
+      if (code === "ELOOP") return leftAlone();
+      throw error;
+    }
+  }
+
+  /**
+   * Removes config.json once what it said is sealed, and the temporary copies an older
+   * version wrote beside it (`config.json.<pid>.<id>.tmp`): a crash between writing one and
+   * renaming it left a full readable copy that nothing else would ever remove.
+   */
+  private async removePlainFiles(removeConfig: boolean): Promise<void> {
+    if (removeConfig) await rm(this.file, { force: true });
+    const folder = dirname(this.file);
+    const stem = `${basename(this.file)}.`;
+    const names = await readdir(folder).catch(() => [] as string[]);
+    for (const name of names) {
+      if (name.startsWith(stem) && name.endsWith(".tmp")) {
+        await rm(join(folder, name), { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Loads the sealed settings, taking in whatever an older version (or the owner, by hand)
+   * left beside them:
+   *
+   * - `config.json` is checked and laid over the sealed settings (`mergeOverConfig`: what it
+   *   names changes, the rest stays), sealed, read back, and only then removed. A token it
+   *   leaves blank never clears a sealed one, as before. With no sealed settings yet it is
+   *   read exactly as an older version read it, with `config-secrets.enc` filling its blanks.
+   * - A config.json that is not valid is not used, which is the rule there has always been.
+   *   It is no longer left readable or written over: it is kept in `config-rejected.enc`
+   *   with the reason, and the readable file removed.
+   * - When the sealed settings cannot be opened (her data is locked) nothing is read, taken
+   *   in, written or removed: the built-in defaults are in effect until they can be.
+   */
+  private async loadSealed(sealed: SealedConfigStorage): Promise<Config> {
+    this.sealedLoaded = false;
+    let base: Config | null = null;
+    let sealedRejected: RejectedConfig | null = null;
+    try {
+      const text = await sealed.read();
+      if (text !== null) {
+        const checked = checkConfigText(null, text);
+        if (checked.ok) base = checked.config;
+        else {
+          sealedRejected = {
+            at: new Date().toISOString(),
+            from: CONFIG_SEALED_FILE,
+            why: checked.why,
+            text,
+          };
+        }
+      }
+    } catch (error) {
+      console.warn(
+        "[config] her sealed settings could not be opened; running on the built-in defaults and saving nothing:",
+        error instanceof Error ? error.message : error,
+      );
+      this.current = freshConfig();
+      return this.current;
+    }
+    // From here to the end a failure leaves the store locked, on the defaults: what is in
+    // memory is her settings only once every step below is done, and only then may a change
+    // be saved over the sealed ones.
+    this.current = freshConfig();
+    if (sealedRejected) {
+      // Sealed settings this version cannot use (written by a newer one, say). They are set
+      // aside before anything replaces them.
+      await sealed.keepRejected(sealedRejected);
+      console.warn(
+        `[config] the sealed settings are not valid for this version and were not used. They are kept sealed in ${CONFIG_REJECTED_FILE}; see "astra config rejected".`,
+      );
+    }
+
+    let legacy: Record<string, string> | null = null;
+    let legacyUnreadable = false;
+    try {
+      legacy = await sealed.readLegacySecrets();
+    } catch (error) {
+      // Left where it is, to be tried again at the next start.
+      legacyUnreadable = true;
+      console.warn(
+        "[config] could not read the tokens an older version sealed; leaving them untouched:",
+        error instanceof Error ? error.message : error,
+      );
+    }
+
+    const plain = await this.readPlainFile();
+    let next: Config | null = base;
+    if (plain !== null) {
+      const taken = checkConfigText(base, plain, legacy ?? {});
+      if (taken.ok) {
+        next = taken.config;
+      } else {
+        await sealed.keepRejected({
+          at: new Date().toISOString(),
+          from: basename(this.file),
+          why: taken.why,
+          text: plain,
+        });
+        console.warn(
+          `[config] ${basename(this.file)} was not used: ${taken.brief}. It is kept sealed in ${CONFIG_REJECTED_FILE} and the readable file is removed; see "astra config rejected".`,
+        );
+        if (legacy !== null) next = mergeConfigSecrets(base ?? freshConfig(), legacy).config;
+      }
+    } else if (legacy !== null) {
+      next = mergeConfigSecrets(base ?? freshConfig(), legacy).config;
+    }
+
+    const loaded = next ?? freshConfig();
+    if (plain !== null || legacy !== null || sealedRejected !== null) {
+      const text = JSON.stringify(loaded);
+      await sealed.write(text);
+      // The readable copy goes only once the sealed one is known to open and to say the same.
+      if ((await sealed.read()) !== text) {
+        throw new Error(
+          `Could not verify the sealed settings (${CONFIG_SEALED_FILE}); nothing was removed.`,
+        );
+      }
+      if (legacy !== null) await sealed.dropLegacySecrets();
+    }
+    await this.removePlainFiles(plain !== null);
+    if (legacyUnreadable && plain !== null) {
+      console.warn("[config] config.json was sealed without the tokens that could not be read.");
+    }
+    this.current = loaded;
+    this.sealedLoaded = true;
+    if (next !== null) await this.runOneTimeChanges();
+    return this.current;
   }
 
   async load(): Promise<Config> {
+    if (this.sealed) return this.loadSealed(this.sealed);
+    if (this.sealedSettingsBeside()) throw new Error(sealedBesideMessage(this.file));
     try {
       const raw = await readFile(this.file, "utf8");
       // A file written by an older version may be readable by other accounts.
@@ -789,74 +1102,59 @@ export class ConfigStore {
       const parsed = ConfigSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
         this.current = parsed.data;
-        const plaintextSecrets = this.mergeSealedSecrets();
-        // An older version applied an imported SOUL.md straight into her character. It goes
-        // back to being held for the owner, so none of its words (not even the name she goes
-        // by or what she calls the owner) reach her instructions unless the owner types them.
-        if (this.current.character.untrusted) {
-          await this.update(holdLegacyAppliedPersona(this.current));
-        }
-        // Genuine ONE-TIME migration gated behind `wakeAliasMigrated`: clean any bad punctuated
-        // aliases from earlier releases ("Dr.", "Lyra,"), preserve safe first-word alias for
-        // pre-existing multi-word custom character names ("Lyra Vance" -> "Lyra"), and mark
-        // `wakeAliasMigrated: true`. Once migrated, user-configured aliases are NEVER rewritten on load.
-        if (this.current.character.wakeAliasMigrated !== true) {
-          const cleanedExisting = sanitizeLegacyWakeAliases(this.current.voice.otherNames);
-          const aliasesCleaned =
-            cleanedExisting.length !== this.current.voice.otherNames.length ||
-            cleanedExisting.some((v, idx) => v !== this.current.voice.otherNames[idx]);
-          const legacyFirst = extractSafeLegacyFirstWordAlias(this.current.character.displayName);
-          const hasAlready =
-            legacyFirst !== null &&
-            cleanedExisting.some((name) => name.trim().toLowerCase() === legacyFirst.toLowerCase());
-          const nextOtherNames =
-            legacyFirst !== null && !hasAlready && cleanedExisting.length < 5
-              ? [...cleanedExisting, legacyFirst]
-              : cleanedExisting;
-          const voiceChanged =
-            aliasesCleaned || nextOtherNames.length !== cleanedExisting.length;
-          await this.update({
-            ...(voiceChanged
-              ? { voice: { ...this.current.voice, otherNames: nextOtherNames } }
-              : {}),
-            character: { ...this.current.character, wakeAliasMigrated: true },
-          });
-        }
-        // Tokens an earlier version wrote in plain text: seal them and blank config.json.
-        if (plaintextSecrets) await this.update({});
-        // ONE-TIME: offline auto-detection probes the network every minute and was on by
-        // default, so an older config's `true` was not chosen. It is turned off once; a
-        // later choice to turn it on is kept.
-        if (this.current.offline.autoDetectDefaultOff !== true) {
-          await this.update({
-            offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
-          });
-        }
+        await this.runOneTimeChanges();
       } else {
-        console.warn(`[config] ignoring invalid config file: ${parsed.error.message}`);
+        console.warn(`[config] ignoring invalid config file: ${issuePaths(parsed.error)}`);
         this.current = {
           ...this.current,
           character: { ...this.current.character, wakeAliasMigrated: true },
         };
-        // Keep the sealed tokens, so the next save does not replace them with nothing.
-        this.mergeSealedSecrets();
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        console.warn(`[config] could not read ${this.file}:`, error);
+        console.warn(
+          `[config] could not read ${this.file}:`,
+          error instanceof Error ? error.name : "error",
+        );
       }
       // Fresh install or unreadable config: mark migration complete in memory so it never spuriously re-runs.
       this.current = {
         ...this.current,
         character: { ...this.current.character, wakeAliasMigrated: true },
       };
-      this.mergeSealedSecrets();
     }
     return this.current;
   }
 
   get value(): Config {
     return this.current;
+  }
+
+  /**
+   * Sets one setting by its path ("character.userAddress", "fleet.machines.0.host"), as
+   * `astra config set` does. The settings as they would then be are checked against the
+   * schema first; a value it would refuse, or silently drop, is refused with the reason.
+   */
+  async setAtPath(path: string, value: unknown): Promise<void> {
+    const top = splitConfigPath(path)[0];
+    const candidate = setAtConfigPath(this.current as Record<string, unknown>, path, value);
+    const parsed = ConfigSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new Error(`That is not a valid value for "${path}": ${issueText(parsed.error)}`);
+    }
+    const kept = getAtConfigPath(parsed.data, path);
+    if (top === undefined || !kept.found || !(top in parsed.data)) {
+      throw new Error(`There is no setting "${path}".`);
+    }
+    // The schema drops a calendar or an MCP server it cannot use; here that is said instead.
+    const lost = droppedEntries(value, kept.value);
+    if (lost > 0) {
+      throw new Error(
+        `${lost} of the entries given for "${path}" ${lost === 1 ? "is" : "are"} not valid and would be dropped. Nothing was saved.`,
+      );
+    }
+    const key = top as keyof Config;
+    await this.update({ [key]: parsed.data[key] } as Partial<Config>);
   }
 
   update(patch: Partial<Config>): Promise<void> {
@@ -867,37 +1165,27 @@ export class ConfigStore {
       if (!checked.ok) return Promise.reject(new Error(checked.why));
       patch = { ...patch, mcp: { ...patch.mcp, servers: checked.servers } };
     }
-    const vault = this.vault;
-    const next = { ...this.current, ...patch };
-    // A token changed while the vault is unreadable could be kept nowhere: it is not
-    // written in plain text, and the vault is never overwritten without a read. Refuse,
-    // so Settings says so, instead of letting it vanish at the next start.
-    if (
-      vault !== null &&
-      !this.vaultLoaded &&
-      JSON.stringify(collectConfigSecrets(next)) !==
-        JSON.stringify(collectConfigSecrets(this.current))
-    ) {
-      return Promise.reject(new Error(SECRET_CHANGE_WHILE_VAULT_UNREADABLE));
+    const sealed = this.sealed;
+    // Her data is locked: what is in memory is the built-in defaults, not her settings. A
+    // change saved now would write those defaults over the sealed settings. Refuse, so
+    // Settings says so.
+    if (sealed !== null && !this.sealedLoaded) {
+      return Promise.reject(new Error(SETTINGS_LOCKED_NOTHING_SAVED));
     }
-    this.current = next;
+    if (this.sealedSettingsBeside()) {
+      return Promise.reject(new Error(sealedBesideMessage(this.file)));
+    }
+    this.current = { ...this.current, ...patch };
     this.onChange?.();
-    // Without a successful read the vault is never overwritten (that would wipe its tokens),
-    // and plain-text values already on disk stay as they were; nothing new is written plain.
-    const sealing = vault !== null && this.vaultLoaded;
-    const secrets = sealing ? collectConfigSecrets(this.current) : {};
-    const snapshot = JSON.stringify(
-      vault
-        ? withoutConfigSecrets(this.current, sealing ? {} : this.plaintextOnDisk)
-        : this.current,
-      null,
-      2,
-    );
+    if (sealed !== null) {
+      const text = JSON.stringify(this.current);
+      this.writeChain = this.writeChain.catch(() => undefined).then(() => sealed.write(text));
+      return this.writeChain;
+    }
+    const snapshot = JSON.stringify(this.current, null, 2);
     this.writeChain = this.writeChain
       .catch(() => undefined)
       .then(async () => {
-        // Sealed first, so a token is never blanked on disk before it is kept elsewhere.
-        if (sealing) vault.write(secrets);
         await mkdir(dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
         try {

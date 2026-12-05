@@ -638,11 +638,14 @@ describe("Key/Passphrase Recovery & Quarantine (F12)", () => {
     const res = await quarantineLockedDataDir(dir, { confirmQuarantine: true });
     expect(res.quarantineDir).not.toBeNull();
     expect(res.movedFiles).toEqual(
-      expect.arrayContaining(["memory.enc", "her.db", RECOVERY_ENVELOPE_FILE]),
+      expect.arrayContaining(["memory.enc", "her.db", "config.enc", RECOVERY_ENVELOPE_FILE]),
     );
     expect(detectExistingCiphertextSync(dir)).toEqual([]);
     expect(hasRecoveryEnvelope(dir)).toBe(false);
-    expect(existsSync(join(dir, "config.json"))).toBe(true);
+    // Her settings are sealed with the same key, so they are set aside with the rest (kept,
+    // not deleted), and no readable copy of them is left behind.
+    expect(existsSync(join(dir, "config.enc"))).toBe(false);
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
     for (const f of res.movedFiles) {
       expect(existsSync(join(res.quarantineDir ?? "", f))).toBe(true);
     }

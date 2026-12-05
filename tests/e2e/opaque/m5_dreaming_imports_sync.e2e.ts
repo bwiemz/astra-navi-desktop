@@ -30,6 +30,7 @@ import {
 } from "../../../src/core/sync/memorySyncBridge.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
+import { sealedConfigJsonOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
@@ -96,11 +97,7 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
     expect(health.ok).toBe(true);
 
     // M5 contract: config.json must explicitly default dreaming (tier10.nightlyHygiene) to Off and daemon dreaming.status reports localOnly: true
-    const configPath = join(env.dataDir, "config.json");
-    let rawConfig: Record<string, unknown> = {};
-    if (existsSync(configPath)) {
-      rawConfig = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-    }
+    const rawConfig = await sealedConfigJsonOnDisk(env.dataDir);
     const tier10Cfg = rawConfig["tier10"] as Record<string, unknown> | undefined;
     expect(tier10Cfg).toBeDefined();
     expect(tier10Cfg?.["nightlyHygiene"]).toBe(false);
@@ -629,13 +626,10 @@ describe("F19 — Idle Dreaming, Migration/Skill Imports, Offline & Sync", () =>
 
     expect(existsSync(join(env.dataDir, "import-staging"))).toBe(false);
 
-    const configPath = join(env.dataDir, "config.json");
-    if (existsSync(configPath)) {
-      const cfg = JSON.parse(await readFile(configPath, "utf8")) as {
-        character?: { source?: string };
-      };
-      expect(cfg.character?.source).toBe("default");
-    }
+    const cfg = (await sealedConfigJsonOnDisk(env.dataDir)) as {
+      character?: { source?: string };
+    };
+    expect(cfg.character?.source).toBe("default");
 
     await daemon.stop();
   });
