@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 /**
@@ -40,6 +40,7 @@ async function boot(root: string): Promise<AstraDaemon> {
     startIpcServer: false,
     skipBackgroundTimers: true,
     encryptionPassphrase: "zp-workspaces-outside-data-dir",
+    transientHeartbeatMs: 25,
   });
   daemons.push(daemon);
   await daemon.start();
@@ -136,10 +137,20 @@ describe("isolated workspaces, through a running AstraDaemon", () => {
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "app.conf"), "name=CanaryWorkspaceProfile");
     }
+    // An instance that is gone has not touched its folder since (a live one does, each
+    // minute): an hour ago, here.
+    const anHourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const dir of [profileDir, dead]) await utimes(join(dir, "..", ".."), anHourAgo, anHourAgo);
 
+    // Cleared once the next instance has run a little (it beats each 25 ms here).
     const next = await boot(root);
-    expect(existsSync(profileDir)).toBe(false);
-    expect(existsSync(dead)).toBe(false);
+    await vi.waitFor(
+      () => {
+        expect(existsSync(profileDir)).toBe(false);
+        expect(existsSync(dead)).toBe(false);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
     expect(existsSync(join(dataDir, "workspaces"))).toBe(false);
     // The older version's one held something written in it: moved out whole, not deleted.
     expect((await entriesUnder(cacheDir)).filter((name) => name.endsWith("app.conf"))).toEqual([

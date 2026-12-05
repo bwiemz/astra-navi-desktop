@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -57,6 +57,7 @@ async function boot(dataDir: string): Promise<AstraDaemon> {
     startIpcServer: false,
     skipBackgroundTimers: true,
     encryptionPassphrase: "zp-scratch-outside-data-dir",
+    transientHeartbeatMs: 25,
   });
   daemons.push(daemon);
   await daemon.start();
@@ -181,10 +182,20 @@ describe("files of the moment, through a running AstraDaemon", () => {
     for (const file of [crashed, dead, alive]) {
       await mkdir(join(file, ".."), { recursive: true });
       await writeFile(file, "left by a crash", "utf8");
+      // An instance that is gone has not touched its folder since (a live one does, each
+      // minute): an hour ago, here.
+      const anHourAgo = new Date(Date.now() - 60 * 60_000);
+      await utimes(join(file, "..", "..", ".."), anHourAgo, anHourAgo);
     }
+    // Cleared once the next instance has run a little (it beats each 25 ms here).
     const next = await boot(dataDir);
-    expect(existsSync(crashed)).toBe(false);
-    expect(existsSync(dead)).toBe(false);
+    await vi.waitFor(
+      () => {
+        expect(existsSync(crashed)).toBe(false);
+        expect(existsSync(dead)).toBe(false);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
     expect(existsSync(alive)).toBe(true);
     await shutDown(next);
   }, 90_000);

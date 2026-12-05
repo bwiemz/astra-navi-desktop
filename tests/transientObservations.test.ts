@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import sharp from "sharp";
@@ -30,12 +30,19 @@ async function tempDir(parent: string, prefix: string): Promise<string> {
   return dir;
 }
 
+/** As an instance's folder is once it is gone: a live one touches it each minute. */
+async function untouchedForAnHour(dir: string): Promise<void> {
+  const anHourAgo = new Date(Date.now() - 60 * 60_000);
+  await utimes(dir, anHourAgo, anHourAgo);
+}
+
 async function boot(dataDir: string): Promise<AstraDaemon> {
   const daemon = new AstraDaemon({
     dataDirOverride: dataDir,
     startIpcServer: false,
     skipBackgroundTimers: true,
     encryptionPassphrase: "screen-watch-no-disk",
+    transientHeartbeatMs: 25,
   });
   daemons.push(daemon);
   await daemon.start();
@@ -182,13 +189,18 @@ describe("ScreenWatch's pictures of the screen", () => {
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|jpe?g)$/i.test(name))).toEqual([]);
     expect(await filesUnder(runtimeDir)).toEqual([]);
 
-    // Left behind by a crash: cleared at the next start.
+    // Left behind by a crash, its instance's folder untouched since: cleared once the next
+    // instance has run a little (it beats each 25 ms here).
     await shutDown(daemon);
     const stale = join(glance.file, "..", "front-0123456789ab.png");
     await mkdir(join(stale, ".."), { recursive: true });
     await writeFile(stale, "left by a crash", "utf8");
+    await untouchedForAnHour(join(stale, "..", "..", ".."));
     await boot(dataDir);
-    expect(existsSync(stale)).toBe(false);
+    await vi.waitFor(() => expect(existsSync(stale)).toBe(false), {
+      timeout: 10_000,
+      interval: 25,
+    });
   }, 60_000);
 
   it("go to the user's cache folder, never the data folder, where there is no RAM-backed runtime folder, are deleted at once, and leftovers at the next start", async () => {
@@ -208,8 +220,9 @@ describe("ScreenWatch's pictures of the screen", () => {
     expect((await filesUnder(dataDir)).filter((name) => /\.(png|jpe?g)$/i.test(name))).toEqual([]);
     expect(await filesUnder(cacheDir)).toEqual([]);
 
-    // Left behind by a crash, there or (by an older version) in the data folder's scratch/:
-    // cleared at the next start.
+    // Left behind by a crash, there (its instance's folder untouched since: cleared once the
+    // next instance has run a little, beating each 25 ms here) or (by an older version) in the
+    // data folder's scratch/ (cleared at the next start).
     await shutDown(daemon);
     const stale = join(glance.file, "..", "front-0123456789ab.png");
     const staleOld = join(dataDir, "scratch", "front-0123456789ab.png");
@@ -217,9 +230,13 @@ describe("ScreenWatch's pictures of the screen", () => {
       await mkdir(join(file, ".."), { recursive: true });
       await writeFile(file, "left by a crash", "utf8");
     }
+    await untouchedForAnHour(join(stale, "..", "..", ".."));
     await boot(dataDir);
-    expect(existsSync(stale)).toBe(false);
     expect(existsSync(join(dataDir, "scratch"))).toBe(false);
+    await vi.waitFor(() => expect(existsSync(stale)).toBe(false), {
+      timeout: 10_000,
+      interval: 25,
+    });
   }, 60_000);
 });
 
