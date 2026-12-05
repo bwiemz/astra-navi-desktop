@@ -325,9 +325,10 @@ export function withoutSecrets(text: string): string {
     // A JSON Web Token: header.payload.signature, the header starting {" in base64.
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, HIDDEN)
     // Forty hex digits or more, except a git object named as one ("commit 8ad1566…", a ref
-    // line "<hash> refs/heads/main"), or a digest named as one ("sha256:…", "SHA-256: …").
+    // line "<hash> refs/heads/main"), or a hash named by its algorithm ("sha256:…", "SHA-256:
+    // …"). A bare "digest=" or "checksum:" may name a signature, so it is hidden.
     .replace(
-      /(?<!\b(?:commit|tree|parent|object|blob) |\b(?:sha-?(?:1|224|256|384|512)|md5|checksum|digest)[:=] ?)\b[a-f0-9]{40,}\b(?![ \t]+(?:refs\/|HEAD\b))/gi,
+      /(?<!\b(?:commit|tree|parent|object|blob) |\bsha-?(?:1|224|256|384|512)[:=] ?)\b[a-f0-9]{40,}\b(?![ \t]+(?:refs\/|HEAD\b))/gi,
       HIDDEN,
     );
   return out;
