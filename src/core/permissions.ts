@@ -31,6 +31,7 @@ import {
   DANGEROUS_REASON,
   hasShellExpansion,
   isInside,
+  isSamePath,
   isPlainWebAddress,
   isPrivatePath,
   isSensitivePath,
@@ -1137,7 +1138,8 @@ async function evaluateRuleVerdict(
           reason: SENSITIVE_REASON,
         };
       for (const file of effectiveContext.protectedFiles ?? []) {
-        if (target === (await canonical(file))) {
+        // The same file under another name (a Windows short name, another case) is still it.
+        if (isSamePath(target, file)) {
           return {
             decision: "ask",
             sensitive: visualTainted,
