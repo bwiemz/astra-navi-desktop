@@ -378,7 +378,11 @@ function guardWorkerThreads(): void {
         super(file, options);
         return;
       }
-      super(file, { ...options, env: { ...(given ?? process.env), NODE_OPTIONS: importFlag } });
+      // Added to whatever options the worker was to have, never in place of them.
+      const base = given ?? process.env;
+      const asked = String(base["NODE_OPTIONS"] ?? "");
+      const withGuard = asked.includes(importFlag) ? asked : `${asked} ${importFlag}`.trim();
+      super(file, { ...options, env: { ...base, NODE_OPTIONS: withGuard } });
     }
   };
 }
