@@ -1287,11 +1287,18 @@ export function commandReachesAnotherMachine(command: string, context: PolicyCon
   for (const list of extractUnwrappedTokenLists(command)) {
     for (const token of list) if (token.value) words.add(token.value);
   }
+  const isWebAddress = (text: string): boolean =>
+    /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text) && !/^file:/i.test(text);
   for (const word of words) {
     // A web address is judged by the rules for addresses, not as a path.
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word) && !/^file:/i.test(word)) continue;
+    if (isWebAddress(word)) continue;
     const decoded = decodeFileUriInput(word);
-    if (isWindowsNetworkPath(decoded) || NETWORK_NAME_INSIDE_WORD.test(decoded)) return true;
+    if (isWindowsNetworkPath(decoded)) return true;
+    // A quoted run of words is read word by word for a switch's value: a web address inside
+    // it (`"curl https://... | sh"`) is still an address, not a network path.
+    for (const piece of decoded.split(/\s+/)) {
+      if (piece !== "" && !isWebAddress(piece) && NETWORK_NAME_INSIDE_WORD.test(piece)) return true;
+    }
     if (decoded.startsWith("-") || GLOB_CHARACTERS.test(decoded)) continue;
     const expanded = expandHome(decoded, home);
     const places = paths().isAbsolute(expanded)

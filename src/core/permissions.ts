@@ -653,21 +653,33 @@ async function commandVerdict(command: string, context: PolicyContext): Promise<
 }
 
 async function commandRuleVerdict(command: string, context: PolicyContext): Promise<Verdict> {
+  // Every danger rule is asked first, whatever else the line is asked about for: the
+  // strongest risk wins, so a dangerous line keeps its own question and its preview.
+  const commandRisk = await classifyCommand(command, context);
+  const strongest = (verdict: Verdict): Verdict =>
+    commandRisk === "dangerous" && verdict.decision === "ask"
+      ? { ...verdict, commandRisk, reason: `${DANGEROUS_REASON}\n${verdict.reason}` }
+      : verdict;
   // A place on another machine is not looked at, so what the command does there is not known.
-  if (commandReachesAnotherMachine(command, context)) return askEveryTime(ANOTHER_MACHINE_REASON);
+  if (commandReachesAnotherMachine(command, context)) {
+    return strongest(askEveryTime(ANOTHER_MACHINE_REASON));
+  }
   const { own, onlyLooks, gitProgram, planted, launcher } = await judgeCommand(command, context);
   // Reading her own code changes nothing; running it, or her program, is hers to ask about.
-  if (own === "program") return askEveryTime(OWN_CLI_REASON, HER_PROGRAM);
+  if (own === "program") return strongest(askEveryTime(OWN_CLI_REASON, HER_PROGRAM));
   // On Windows, a file in the command's folder would run in place of the program it names.
   if (planted !== null) {
-    return askEveryTime(plantedProgramReason(planted), `a program in its own folder (${planted})`);
+    return strongest(
+      askEveryTime(plantedProgramReason(planted), `a program in its own folder (${planted})`),
+    );
   }
   // On Windows, a program run through call, start, if or for is not followed.
   if (launcher !== null) {
-    return askEveryTime(cmdLauncherReason(launcher), `the program cmd.exe's ${launcher} runs`);
+    return strongest(
+      askEveryTime(cmdLauncherReason(launcher), `the program cmd.exe's ${launcher} runs`),
+    );
   }
-  if (own === "code" && !onlyLooks) return askEveryTime(OWN_CLI_REASON);
-  const commandRisk = await classifyCommand(command, context);
+  if (own === "code" && !onlyLooks) return strongest(askEveryTime(OWN_CLI_REASON));
   if (commandRisk === "sensitive") return askEveryTime(SENSITIVE_REASON);
   // A dangerous command keeps its own question, which is put every time as well.
   if (commandRisk !== "dangerous") {
