@@ -201,8 +201,93 @@ interface ParsedLine {
 /**
  * Splits a command line into simple commands and their words. Returns null for anything
  * outside the small subset understood here.
+ *
+ * On Windows (`windows`, the system the command will run on) her commands run in cmd.exe,
+ * which reads a line by other rules than a POSIX shell: `'` is an ordinary character, a
+ * backslash escapes nothing (not even `\"`), `^` escapes the next character, `&` alone runs
+ * one command after another, and `%NAME%` and `!NAME!` are replaced as the line runs, inside
+ * double quotes too. So there the line is read both ways (`parseCmdLine`), and it is
+ * understood only when both readings give the same commands and the same words; any
+ * difference, or anything either reading cannot follow, gives null.
  */
-export function parseSimpleCommandLine(line: string): ParsedLine | null {
+export function parseSimpleCommandLine(
+  line: string,
+  windows: boolean = process.platform === "win32",
+): ParsedLine | null {
+  const posix = parsePosixSimpleLine(line);
+  if (!windows) return posix;
+  const cmd = parseCmdLine(line);
+  if (posix === null || cmd === null) return null;
+  const same =
+    posix.commands.length === cmd.commands.length &&
+    posix.commands.every((words, index) => {
+      const other = cmd.commands[index] ?? [];
+      return words.length === other.length && words.every((word, at) => word === other[at]);
+    });
+  return same ? cmd : null;
+}
+
+/**
+ * A line as cmd.exe reads it, for the small subset that changes nothing by itself: words
+ * split at spaces and tabs, double quotes grouping (taken off, as programs take them off),
+ * and the operators `&`, `&&`, `||` and `|` between commands. Null for anything else: `^`,
+ * `%` and `!` (expanded or escaped as the line runs), redirection, parentheses, a quote left
+ * open, a line break.
+ */
+export function parseCmdLine(line: string): ParsedLine | null {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  const endWord = (): void => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+  };
+  const endCommand = (): boolean => {
+    endWord();
+    if (words.length === 0) return false;
+    commands.push(words);
+    words = [];
+    return true;
+  };
+  let i = 0;
+  while (i < line.length) {
+    const char = line[i] ?? "";
+    if (char === "%" || char === "!" || char === "\n" || char === "\r") return null;
+    if (char === " " || char === "\t") {
+      endWord();
+      i += 1;
+    } else if (char === '"') {
+      const close = line.indexOf('"', i + 1);
+      if (close === -1) return null;
+      const inner = line.slice(i + 1, close);
+      // Replaced inside double quotes as well.
+      if (/[%!\r\n]/.test(inner)) return null;
+      word += inner;
+      inWord = true;
+      i = close + 1;
+    } else if (char === "&" || char === "|") {
+      const two = line.slice(i, i + 2);
+      const operator = two === "&&" || two === "||" ? two : char;
+      if (!endCommand()) return null;
+      i += operator.length;
+    } else if ("^<>()".includes(char)) {
+      return null;
+    } else {
+      word += char;
+      inWord = true;
+      i += 1;
+    }
+  }
+  endWord();
+  if (words.length > 0) commands.push(words);
+  else if (commands.length > 0) return null; // the line ended on an operator
+  return commands.length > 0 ? { commands } : null;
+}
+
+/** `parseSimpleCommandLine` by a POSIX shell's rules (with `\` a path separator on Windows). */
+function parsePosixSimpleLine(line: string): ParsedLine | null {
   const commands: string[][] = [];
   let words: string[] = [];
   let word = "";
