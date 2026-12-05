@@ -28,6 +28,7 @@ import {
 import { quarantineLockedDataDir, recoverEncryptedStoreAccess } from "../core/keyRecovery.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import {
+  holdPassphraseOutOfEnvironment,
   resolveDefaultEncryptedStoreOptions,
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
@@ -107,6 +108,9 @@ import {
   buildHardenedWebPreferences,
   isWebContentsGuarded,
 } from "./windowSecurity.ts";
+
+// Before anything starts: no command, model server or other program it starts gets her key.
+holdPassphraseOutOfEnvironment();
 
 const SCHEME = "astranavi";
 const LEGACY_SCHEME = "aichan";
