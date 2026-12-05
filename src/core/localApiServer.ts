@@ -68,6 +68,7 @@ import {
   type Memory,
 } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
+import { herPrivateDirs } from "./paths.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
 import { withPathCheckMemo } from "./pathCheckMemo.ts";
@@ -1365,7 +1366,7 @@ export function registerEcosystemSubsystem(
     return () => ({
       workspace: daemon.getWorkspaceDir(),
       home: daemon.getEnvironment()?.home,
-      privateDirs: [ctx.dataDir],
+      privateDirs: herPrivateDirs(ctx.dataDir, daemon.getWorkspaceDir()),
       handsOff: daemon.getConfigStore().value.handsOff,
       sight: daemon.getSight() ?? undefined,
       // The conversation's taint latch (SECURITY.md §5a): while she holds outside text,

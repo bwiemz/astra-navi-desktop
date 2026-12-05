@@ -19,7 +19,7 @@
  * - "sft": Qwen ChatML + character spans ready for `train/lora.py`.
  */
 import { createHash } from "node:crypto";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { loadReport } from "../evals/files.ts";
@@ -27,6 +27,11 @@ import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { detectEnvironment } from "../src/core/environment.ts";
+import {
+  assertExportTargetOutsideDataDir,
+  ExportTargetRefusedError,
+  writeExportFile,
+} from "../src/core/exportFiles.ts";
 import { createFleetTools } from "../src/core/fleetTools.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
 import { createKnowledgeTools } from "../src/core/knowledgeTools.ts";
@@ -36,7 +41,12 @@ import {
   type SpecialistDomain,
 } from "../src/core/loraAgents.ts";
 import { createNoticeTools } from "../src/core/noticeTools.ts";
-import { distilledSftFile, tracesFile, trainingPairsFile } from "../src/core/paths.ts";
+import {
+  dataDir as defaultDataDir,
+  distilledSftFile,
+  tracesFile,
+  trainingPairsFile,
+} from "../src/core/paths.ts";
 import { buildSystemPrompt, EVERY_ABILITY, FORM_TYPED } from "../src/core/persona.ts";
 import { createPhoneTools } from "../src/core/phoneTools.ts";
 import { sealedNameFor } from "../src/core/sealedFile.ts";
@@ -167,6 +177,8 @@ if (reports.length === 0 && traceFiles.length === 0 && liveFolders.length === 0)
 }
 
 const stores = new Map<string, EncryptedStore>();
+/** Her data folders: the one she uses on this machine, and each one read from here. */
+const dataFolders = new Set<string>([resolve(defaultDataDir())]);
 
 /** Her key for `folder`, found as the daemon finds it: ASTRA_NAVI_PASSPHRASE, else the OS keyring. */
 function storeFor(folder: string): EncryptedStore {
@@ -220,6 +232,7 @@ async function readTraces(path: string): Promise<TurnTrace[]> {
   const folder = isFolder ? path : dirname(path);
   const kept = tracesFile(folder);
   if (isFolder || resolve(path) === resolve(kept)) {
+    dataFolders.add(resolve(folder));
     const traceFile = new TraceFile(kept);
     if (await holdsSealed(folder, kept)) {
       await traceFile.useEncryptedStore(storeFor(folder), { readOnly: true });
@@ -231,6 +244,7 @@ async function readTraces(path: string): Promise<TurnTrace[]> {
 
 /** The pairs and examples she set aside herself while records were kept in `folder`. */
 async function readLive(folder: string): Promise<{ pairs: PreferencePair[]; sft: SftExample[] }> {
+  dataFolders.add(resolve(folder));
   const sink = new TrainingSink({
     pairsFile: trainingPairsFile(folder),
     sftFile: distilledSftFile(folder),
@@ -367,20 +381,39 @@ if (deduplicate) {
 const toJsonl = (rows: readonly unknown[]): string =>
   rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length > 0 ? "\n" : "");
 
-if (pairsOut) {
-  await writeFile(pairsOut, toJsonl(pairs), { encoding: "utf8", mode: 0o600 });
+/**
+ * Writes one file of readable examples, for this user only. Never into one of her data
+ * folders, where only sealed files are kept.
+ */
+async function writeOut(target: string, text: string): Promise<void> {
+  await writeExportFile(resolve(target), text, { dataDir: resolve(defaultDataDir()) });
 }
-if (sftOut) {
-  await writeFile(sftOut, toJsonl(finalSft), { encoding: "utf8", mode: 0o600 });
+
+// Decided for every file asked for before any is written: a target inside a data folder (the
+// one she uses on this machine, or one read from here) is refused and nothing is written.
+try {
+  for (const target of [out, pairsOut, sftOut]) {
+    if (target === null) continue;
+    for (const folder of dataFolders) {
+      await assertExportTargetOutsideDataDir(resolve(target), folder);
+    }
+  }
+} catch (error) {
+  if (!(error instanceof ExportTargetRefusedError)) throw error;
+  console.error(error.message);
+  process.exit(1);
 }
+
+if (pairsOut) await writeOut(pairsOut, toJsonl(pairs));
+if (sftOut) await writeOut(sftOut, toJsonl(finalSft));
 if (!pairsOut && !sftOut) {
   const selected = format === "pairs" ? pairs : format === "sft" ? finalSft : rawLines;
   const text = toJsonl(selected);
-  if (out) await writeFile(out, text, { encoding: "utf8", mode: 0o600 });
+  if (out) await writeOut(out, text);
   else process.stdout.write(text);
 } else if (out) {
   const selected = format === "pairs" ? pairs : format === "sft" ? finalSft : rawLines;
-  await writeFile(out, toJsonl(selected), { encoding: "utf8", mode: 0o600 });
+  await writeOut(out, toJsonl(selected));
 }
 
 console.error(

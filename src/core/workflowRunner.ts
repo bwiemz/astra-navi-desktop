@@ -32,11 +32,12 @@ import {
   WorkspaceInputEventSchema,
   WorkspaceMountSpecSchema,
 } from "./isolatedWorkspace.ts";
+import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { searchEverywhere } from "./knowledge.ts";
 import { createKnowledgeTools } from "./knowledgeTools.ts";
 import { detectMemoryPoisoning, MemoryContractError } from "./memory.ts";
 import { OPERATE_ACTIONS } from "./operateRules.ts";
-import { deckLogFile } from "./paths.ts";
+import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
   changesSomething,
   TOOLS,
@@ -1506,7 +1507,7 @@ export class WorkflowRunner {
       (() => ({
         workspace: this.workspaceDir,
         home: homedir(),
-        ...(this.dataDir ? { privateDirs: [this.dataDir] } : {}),
+        ...(this.dataDir ? { privateDirs: herPrivateDirs(this.dataDir, this.workspaceDir) } : {}),
         windows: async () => {
           if (this.checkDeps.getWindows) {
             const list = await this.checkDeps.getWindows();
@@ -2639,6 +2640,8 @@ export class WorkflowRunner {
         ? resolve(outputPath)
         : resolve(this.workspaceDir, outputPath);
       await this.assertNoSymlinkPath(targetPath, outputPath, "export");
+      // A readable bundle is never written under the data folder, where only sealed files are.
+      if (this.dataDir) await assertExportTargetOutsideDataDir(targetPath, this.dataDir);
       await mkdir(dirname(targetPath), { recursive: true });
       const flags =
         fsConstants.O_WRONLY |
@@ -2821,7 +2824,7 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
   return {
     workspace,
     home,
-    privateDirs: [daemon.getDataDir()],
+    privateDirs: herPrivateDirs(daemon.getDataDir(), daemon.getWorkspaceDir()),
     handsOff,
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,
@@ -3226,7 +3229,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
             adapter,
             antiCheatGuard,
             ownApps: ["Astra Navi"],
-            scriptDir: join(daemon.getDataDir(), "scratch"),
+            scriptDir: join(daemon.getScratchDir(), "scripts"),
             ...reach.desktopExtras,
             ...(semanticResolver ? { semanticResolver } : {}),
           })
@@ -3352,7 +3355,9 @@ export function registerWorkspaceWorkflowSubsystem(
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
     if (!workspaces) {
       workspaces = new IsolatedWorkspaceManager({
-        runtimeDir: join(dataDir, "workspaces"),
+        // Working folders are ordinary files other programs open, so they cannot be sealed:
+        // they live outside the data folder and go when the workspace or the daemon stops.
+        runtimeDir: daemon.getWorkspacesRuntimeDir(),
         workspaceDir,
         dataDir,
       });

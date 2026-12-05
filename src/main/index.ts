@@ -38,8 +38,10 @@ import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.
 import type { NoticeWatch } from "../core/notices.ts";
 import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import {
+  aiReportsDir,
   configFile,
   dataDir,
+  herPrivateDirs,
   resolveBundledRoot,
   workspaceDir,
 } from "../core/paths.ts";
@@ -47,6 +49,7 @@ import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import { collectConfigRedactionLists } from "../core/supportBundle.ts";
 import { type TurnTrace } from "../core/trace.ts";
+import { userCacheDir } from "../core/transientDirs.ts";
 import { AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -1463,7 +1466,7 @@ async function main(): Promise<void> {
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     workspaceDir: daemon.getEnvironment()?.workspace ?? workspaceDir(),
-    privateDirs: [dataDir()],
+    privateDirs: herPrivateDirs(),
     voice,
     interruptBrain,
     resizeWindow,
@@ -1503,7 +1506,7 @@ async function main(): Promise<void> {
       });
       return {
         appVersion: app.getVersion(),
-        reportsDir: join(dataDir(), "ai-reports"),
+        reportsDir: aiReportsDir(),
         brainLabel,
         inferenceScope: loc.scope,
         extraSecrets: redaction.identifiers,
@@ -1541,7 +1544,8 @@ async function main(): Promise<void> {
     removeKwinHelper = await installKwinHelper({
       appId: app.getName(),
       title: WINDOW_TITLE,
-      scriptPath: join(dataDir(), "kwin-helper.js"),
+      // A script the window manager reads: in the user's cache folder, not the data folder.
+      scriptPath: join(userCacheDir(), "kwin-helper.js"),
       margin: CORNER_MARGIN,
     });
     canResize = removeKwinHelper !== null;

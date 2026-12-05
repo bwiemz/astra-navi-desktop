@@ -240,6 +240,37 @@ describe("export-pairs --traces with her sealed records", () => {
     expect(await readdir(out)).toEqual([]);
   }, 60_000);
 
+  it("refuses to write the readable examples into her data folder, and writes none of the files asked for", async () => {
+    const dataDir = await folderWithSealedRecords();
+    const before = await snapshot(dataDir);
+    const out = await makeTempDir("astra-export-out-");
+
+    // Named by --live, by --traces as a folder, and by --traces as the records file in it.
+    const attempts: string[][] = [
+      ["--live", dataDir, "--format", "sft", "--out", join(dataDir, "sft.jsonl")],
+      ["--traces", dataDir, "--out", join(dataDir, "exports", "raw.jsonl")],
+      ["--traces", join(dataDir, "traces.jsonl"), "--out", join(dataDir, "raw.jsonl")],
+      // One of several outputs inside it: the one outside is not written either.
+      [
+        "--live",
+        dataDir,
+        "--pairs-out",
+        join(out, "pairs.jsonl"),
+        "--sft-out",
+        join(dataDir, "sft.jsonl"),
+      ],
+    ];
+    for (const args of attempts) {
+      const result = await exportPairs(args, PASSPHRASE);
+      expect(result.code, args.join(" ")).not.toBe(0);
+      expect(result.stderr).toMatch(/inside Astra Navi's data folder/);
+    }
+    expect(await snapshot(dataDir)).toEqual(before);
+    const names = await readdir(dataDir);
+    for (const name of ["sft.jsonl", "raw.jsonl", "exports"]) expect(names).not.toContain(name);
+    expect(await readdir(out)).toEqual([]);
+  }, 120_000);
+
   it("still reads a plain file of records outside her data folder, and an older plain folder", async () => {
     const elsewhere = await makeTempDir("astra-export-copy-");
     const copy = join(elsewhere, "copied-records.jsonl");

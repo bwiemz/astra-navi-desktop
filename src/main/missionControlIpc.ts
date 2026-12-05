@@ -25,6 +25,7 @@ import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
 import type { MemoryKind, MemoryStore } from "../core/memory.ts";
 import type { ApprovalDesk } from "../core/missionApproval.ts";
 import { describeWake, type MissionBoard } from "../core/missionPlan.ts";
+import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
 import type { PolicyContext } from "../core/permissions.ts";
 import type { Recall } from "../core/recall.ts";
 import {
@@ -204,6 +205,8 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   appOrigin: string;
   dataDir(): string;
   workspaceDir: string;
+  /** Where replay bundles are looked for; her exports folder when not given. */
+  replaysDir?(): string;
   recall(): Recall | null;
   brain(): Brain | null;
   runTask?(task: string, signal: AbortSignal, jobId: string): Promise<string>;
@@ -503,7 +506,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
     return (
       deps.brain()?.standingPolicy() ?? {
         workspace: deps.workspaceDir,
-        privateDirs: [deps.dataDir()],
+        privateDirs: herPrivateDirs(deps.dataDir(), deps.workspaceDir),
         handsOff: deps.config.value.handsOff,
         maySeeScreen: deps.config.value.sight.withoutAsking,
         machines: () => deps.config.value.fleet.machines,
@@ -868,7 +871,10 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         try {
           let snapshots: ReplaySnapshot[];
           if (typeof bundlePath === "string" && bundlePath.trim()) {
-            const allowedRoot = resolve(deps.dataDir(), "replays");
+            // Replay bundles are readable files: looked for in her exports folder.
+            const allowedRoot = resolve(
+              deps.replaysDir?.() ?? replaysDir(exportsDir(deps.workspaceDir)),
+            );
             const target = resolve(allowedRoot, bundlePath.trim());
             const rootReal = existsSync(allowedRoot) ? realpathSync(allowedRoot) : allowedRoot;
             const targetReal = existsSync(target) ? realpathSync(target) : target;

@@ -197,7 +197,6 @@ import {
   modelsDir,
   ordersFile,
   remindersFile,
-  scratchDir,
   workspaceDir,
 } from "../src/core/paths.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
@@ -208,6 +207,7 @@ import { ResearchDesk } from "../src/core/research.ts";
 import { ShipEars } from "../src/core/shipEars.ts";
 import { SemanticCommandCache } from "../src/core/semanticCache.ts";
 import { Sight } from "../src/core/sight.ts";
+import { openTransientDirs } from "../src/core/transientDirs.ts";
 import { extractReportTrainingData, isTeacherBrain } from "../src/core/trainingExport.ts";
 import {
   createPlanConsensusHook,
@@ -935,7 +935,11 @@ const evalVisionAdapter: PlatformAdapter = {
     activeFullscreenGame: async () => null,
   },
 };
-const sight = new Sight(join(models, "speech"), scratchDir(), {
+// Files of the moment go outside the data folder, as in the app. What a run leaves is
+// cleared by the next one.
+const transient = await openTransientDirs(dataDir());
+const scriptDir = join(transient.scratch, "scripts");
+const sight = new Sight(join(models, "speech"), join(transient.scratch, "sight"), {
   adapter: evalVisionAdapter,
   visionSidecar: observedVisionSidecar,
 });
@@ -1019,13 +1023,13 @@ const brain: Brain = new Brain({
   desktop: {
     sight,
     adapter: evalVisionAdapter,
-    scriptDir: scratchDir(),
+    scriptDir,
     ears: () => ({ heard: new ShipEars(), transcribe: () => Promise.resolve("") }),
   },
   hands: {
     hands: new Hands({ script: join(ROOT, "hands", "hands.py") }),
     sight,
-    scriptDir: scratchDir(),
+    scriptDir,
     ownApps: ["astra-navi-desktop", "ai-chan-desktop"],
   },
   phone: true,
