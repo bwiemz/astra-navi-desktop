@@ -3349,7 +3349,9 @@ export class EncryptedStore {
         (s) => s.filePath !== ":memory:" && resolve(s.filePath) === defaultDbPath,
       )
     ) {
-      tempStore = new HerStore(defaultDbPath, { encryptedStore: this });
+      // Reached from the app's main process too (recovery in Settings, the passphrase upgrade
+      // at start): a wait for another program that holds her.db leaves the thread free.
+      tempStore = await HerStore.open(defaultDbPath, { encryptedStore: this });
       storesToRotate.add(tempStore);
     }
 

@@ -565,8 +565,27 @@ export interface AstraDaemonOptions {
     /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
     transcriber?: HearingTranscriber;
   };
+  /**
+   * How starting waits for her.db while another program of hers holds it (the background
+   * service bringing it up to date, say). Unset, the thread itself waits, up to two minutes, as
+   * the `astra` command and the service do. With `yielding` (the app: `APP_HER_STORE_OPEN`), no
+   * try holds the thread for more than half a second, she says she is waiting
+   * (`uiBridge.onShowNotice`), and stopping her gives the wait up. `waitMs` replaces the two
+   * minutes (tests).
+   */
+  herStoreOpen?: { yielding?: boolean; waitMs?: number };
   uiBridge?: DaemonUiBridge;
 }
+
+/**
+ * How the app opens her.db (`AstraDaemonOptions.herStoreOpen`): it runs her in its main
+ * process, so while another program holds the file, that thread is not held waiting for it.
+ */
+export const APP_HER_STORE_OPEN = { yielding: true } as const;
+
+/** What she says while she waits for another program of hers to let go of her records. */
+export const HER_STORE_WAIT_NOTICE =
+  "Waiting for her records: another program of hers (the background service or the astra command) is using them, perhaps bringing them up to date. She starts as soon as it lets go.";
 
 /** What turns sound into words for the daemon: the Whisper model, or a test's stand-in. */
 export interface HearingTranscriber {
@@ -639,6 +658,8 @@ export class AstraDaemon {
   /** This instance's tag in the transient folders: the same across a stop and a start. */
   private readonly transientInstanceId = randomBytes(4).toString("hex");
   private transient: TransientDirs | null = null;
+  /** Aborted by a stop while a start has not yet opened her.db (`openHerStore`). */
+  private startAbandon: AbortController | null = null;
   private readonly config: ConfigStore;
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
@@ -923,16 +944,19 @@ export class AstraDaemon {
 
   /**
    * Deletes everything one connector brought in (or one item of it, with `item`) from every
-   * store and index, including notes that came from it and Recall's copies of them.
+   * store and index, including notes that came from it and Recall's copies of them. With
+   * `setAside`, every item set aside when connector ids changed, and nothing else.
    */
   async purgeConnectorData(
-    target: { kind: unknown } | { item: unknown },
+    target: { kind: unknown } | { item: unknown } | { setAside: true },
   ): Promise<ConnectorPurgeResult> {
     if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
     const result =
-      "kind" in target
-        ? await this.connectorManager.purgeConnector(target.kind)
-        : await this.connectorManager.purgeItem(target.item);
+      "setAside" in target
+        ? this.connectorManager.purgeSetAside()
+        : "kind" in target
+          ? await this.connectorManager.purgeConnector(target.kind)
+          : await this.connectorManager.purgeItem(target.item);
     this.recall?.drop(result.memoryIds);
     if (result.memoryIds.length > 0) this.brain?.markInstructionsDirty();
     return result;
@@ -3234,8 +3258,51 @@ export class AstraDaemon {
     return this.legacyLeftBehind;
   }
 
+  /**
+   * Opens her.db, waiting for another program of hers that holds it (the background service
+   * bringing it up to date, say) as `herStoreOpen` says: the thread itself waits, as the `astra`
+   * command and the service do; or, for the app, the thread is left free and she says she is
+   * waiting. A stop before or during the wait (`stopped`) leaves it unopened.
+   */
+  private async openHerStore(
+    encryptedStore: EncryptedStore,
+    stopped: AbortSignal,
+  ): Promise<HerStore> {
+    const notOpened = (): Error => {
+      const error = new Error(
+        "She was stopped while she was starting; her records were not opened.",
+      );
+      error.name = "AbortError";
+      return error;
+    };
+    if (stopped.aborted) throw notOpened();
+    const opening = this.options.herStoreOpen;
+    const options = {
+      encryptedStore,
+      ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
+    };
+    const store =
+      opening?.yielding === true
+        ? await HerStore.open(storeFile(this.dataPath), options, {
+            signal: stopped,
+            onWaiting: () => {
+              console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
+              this.showNotice(HER_STORE_WAIT_NOTICE);
+            },
+          })
+        : new HerStore(storeFile(this.dataPath), options);
+    if (stopped.aborted) {
+      store.close();
+      throw notOpened();
+    }
+    return store;
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
+    // A stop while she is still starting: her.db is then not opened (`openHerStore`).
+    const starting = new AbortController();
+    this.startAbandon = starting;
     this.startedAtMs = Date.now();
     await this.clearLegacyReadableFiles();
     // Nothing of the moment is kept under the data folder: this instance gets folders of its
@@ -3322,7 +3389,8 @@ export class AstraDaemon {
       await this.config.update({ firstMetAt: new Date().toISOString() });
     }
 
-    const store = new HerStore(storeFile(this.dataPath), { encryptedStore });
+    const store = await this.openHerStore(encryptedStore, starting.signal);
+    if (this.startAbandon === starting) this.startAbandon = null;
     this.store = store;
     this.episodicGraph = new EpisodicGraph(store);
 
@@ -5612,6 +5680,12 @@ export class AstraDaemon {
       },
       "connectors.purge": (params) => this.purgeConnectorData({ kind: params["kind"] }),
       "connectors.purgeItem": (params) => this.purgeConnectorData({ item: params["id"] }),
+      // Items set aside, sealed, when connector ids changed: how many, and deleting them all.
+      "connectors.setAside.status": () => {
+        if (!this.connectorManager) throw new Error("MemoryConnectorManager is not initialized.");
+        return { count: this.connectorManager.setAsideCount() };
+      },
+      "connectors.setAside.purge": () => this.purgeConnectorData({ setAside: true }),
       "connectors.screenTimeline.status": () => {
         return {
           enabled: Boolean(
@@ -5860,6 +5934,8 @@ export class AstraDaemon {
   private async stopWithin(timeoutMs: number): Promise<boolean> {
     if (this.stopping) return false;
     this.stopping = true;
+    // A start that has not yet opened her.db (waiting for it, say) does not open it.
+    this.startAbandon?.abort();
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
