@@ -6,6 +6,7 @@ import {
   makeConnectorRecordId,
   readBoundedSourceText,
   sanitizeAndScreenConnectorText,
+  SourceIdentities,
   validateLocalSourcePath,
   type ConnectorContext,
   type ConnectorIngestResult,
@@ -21,6 +22,16 @@ export interface ChatConnectorOptions {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A field of a chat item as text: a string as it is, a number written out, else "". */
+function fieldText(item: Record<string, unknown>, ...names: readonly string[]): string {
+  for (const name of names) {
+    const value = item[name];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
 }
 
 export class ChatConnector implements MemoryConnector {
@@ -87,11 +98,24 @@ export class ChatConnector implements MemoryConnector {
         }
       }
 
+      const identities = new SourceIdentities();
       for (const item of items) {
         if (!isRecord(item)) {
           skipped += 1;
           continue;
         }
+        // What the message is in its file: its id, or else who wrote it where and when.
+        const messageId = fieldText(item, "id", "message_id", "messageId");
+        const identity = identities.next(
+          ...(messageId
+            ? ["id", messageId]
+            : [
+                "at",
+                fieldText(item, "ts", "timestamp"),
+                fieldText(item, "sender"),
+                fieldText(item, "channel"),
+              ]),
+        );
         const textRaw =
           typeof item["text"] === "string"
             ? item["text"]
@@ -156,7 +180,7 @@ export class ChatConnector implements MemoryConnector {
           ? new Date(parsedTs).toISOString()
           : new Date().toISOString();
         records.push({
-          id: makeConnectorRecordId("chat", check.realPath, ts, screened.text),
+          id: makeConnectorRecordId("chat", check.realPath, ...identity),
           sourceKind: "chat",
           sourceUri: check.realPath,
           title: channel || basename(check.realPath),

@@ -3650,7 +3650,8 @@ export class AstraDaemon {
     });
     await this.compiledSkills.load();
 
-    await mkdir(this.workspacePath, { recursive: true });
+    // Her folder holds her readable files (the Deck Log, reports): made here, the user's alone.
+    await mkdir(this.workspacePath, { recursive: true, mode: 0o700 });
     this.environment = await detectEnvironment(this.workspacePath);
 
     const scratch = transient.scratch;

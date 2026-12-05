@@ -545,7 +545,7 @@ describe("Connector Untrusted Metadata, Isolation, Taint, Local-Only Lock & Sync
     });
     await memory.save({
       kind: "fact",
-      text: "SyncBlockedUntrustedConnectorSecret: email payload 123",
+      text: "SyncBlockedUntrustedConnectorSecret, an email payload 123",
       source: "imported",
       provenanceClass: "imported",
       trust: "untrusted",

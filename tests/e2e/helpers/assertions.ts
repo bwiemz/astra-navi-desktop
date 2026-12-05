@@ -34,19 +34,26 @@ const FORBIDDEN_OUTBOUND_KEYS_NORMALIZED = new Set([
 const V1_RESOLUTION_TIERS = new Set(["semantic-bridge", "at-spi", "som-ocr", "raw-input"]);
 const V2_RESOLUTION_TIERS = new Set(["os_api", "connector_mcp", "accessibility", "screenshot"]);
 
-/** Mirrors `withoutSecrets` from `src/core/secrets.ts` without static `src/` imports. */
+/**
+ * An independent check in the shape `withoutSecrets` (`src/core/secrets.ts`) once had, without
+ * static `src/` imports. A value already `[hidden]`, quoted or not, is not flagged again, also
+ * when a quote or comma follows it directly (`"Authorization: [hidden]"` inside JSON).
+ */
 function scrubKnownSecrets(text: string): string {
   return text
     .replace(/\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [hidden]")
     .replace(
-      /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+      /\b((?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*\s*[=:]\s*)("(?!\[hidden\]")[^"]*"|'(?!\[hidden\]')[^']*'|(?!["']?\[hidden\])\S+)/gi,
       "$1[hidden]",
     )
     .replace(
       /("(?:[\w-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth)[\w-]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"[hidden]"',
     )
-    .replace(/(--?(?:password|passwd|token|secret|api-key|key)[= ])(\S+)/gi, "$1[hidden]")
+    .replace(
+      /(--?(?:password|passwd|token|secret|api-key|key)[= ])((?!\[hidden\])\S+)/gi,
+      "$1[hidden]",
+    )
     .replace(/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[hidden]@")
     .replace(/\b(?:sk|pk|ghp|gho|github_pat|xox[abp]|hf)[-_][A-Za-z0-9_-]{16,}\b/g, "[hidden]")
     .replace(/\b[A-Fa-f0-9]{40,}\b/g, "[hidden]");

@@ -7,6 +7,7 @@ import {
   makeConnectorRecordId,
   readBoundedSourceText,
   sanitizeAndScreenConnectorText,
+  SourceIdentities,
   validateLocalSourcePath,
   type ConnectorContext,
   type ConnectorIngestResult,
@@ -25,7 +26,26 @@ interface ParsedEmail {
   to: string;
   subject: string;
   date: string;
+  /** The Message-ID header, without its angle brackets; "" when there is none. */
+  messageId: string;
   body: string;
+}
+
+/**
+ * The most of an email's body kept, in characters. A personal email is nearly always shorter;
+ * what is longer is mostly a newsletter's markup or an attachment written out as text, which
+ * would otherwise be kept whole (up to a source file's 8 MB) as one item.
+ */
+export const MAX_EMAIL_BODY_CHARS = 8000;
+
+/** A body cut to `MAX_EMAIL_BODY_CHARS`, with a mark saying how much was left out. */
+function boundedBody(body: string): { body: string; truncated: boolean } {
+  if (body.length <= MAX_EMAIL_BODY_CHARS) return { body, truncated: false };
+  const kept = body.slice(0, MAX_EMAIL_BODY_CHARS);
+  return {
+    body: `${kept} [… the rest of this email, ${body.length - kept.length} more characters, was not kept]`,
+    truncated: true,
+  };
 }
 
 function parseSingleEmailMessage(raw: string): ParsedEmail | null {
@@ -49,6 +69,10 @@ function parseSingleEmailMessage(raw: string): ParsedEmail | null {
   const subject = headers.get("subject") ?? "";
   const date = headers.get("date") ?? "";
   const to = headers.get("to") ?? "";
+  const messageId = (headers.get("message-id") ?? "")
+    .replace(/^\s*<|>\s*$/g, "")
+    .trim()
+    .slice(0, 300);
   if (!from && !subject) {
     return null;
   }
@@ -56,7 +80,7 @@ function parseSingleEmailMessage(raw: string): ParsedEmail | null {
   if (!subject && !cleanBody) {
     return null;
   }
-  return { from, to, subject, date, body: cleanBody };
+  return { from, to, subject, date, messageId, body: cleanBody };
 }
 
 function splitMboxMessages(raw: string): string[] {
@@ -103,6 +127,7 @@ export class EmailConnector implements MemoryConnector {
     const records: MemoryConnectorRecord[] = [];
     const errors: string[] = [];
     let skipped = 0;
+    let truncated = 0;
 
     for (const source of this.sources) {
       const check = validateLocalSourcePath(source, { ...context, exclusionPolicy: policy });
@@ -121,13 +146,21 @@ export class EmailConnector implements MemoryConnector {
       const chunks = source.toLowerCase().endsWith(".mbox") ? splitMboxMessages(raw) : [raw];
       let validInFile = 0;
       let skippedInFile = 0;
+      const identities = new SourceIdentities();
       for (const chunk of chunks) {
         const parsed = parseSingleEmailMessage(chunk);
         if (!parsed) continue;
+        // What the message is in its file: its Message-ID, or else its headers.
+        const identity = identities.next(
+          ...(parsed.messageId
+            ? ["id", parsed.messageId]
+            : ["headers", parsed.from, parsed.to, parsed.date, parsed.subject]),
+        );
+        const bounded = boundedBody(parsed.body);
         const composed = [
           parsed.subject ? `Email Subject: ${parsed.subject}` : "",
           parsed.from ? `From: ${parsed.from}` : "",
-          parsed.body,
+          bounded.body,
         ]
           .filter(Boolean)
           .join(" — ");
@@ -176,8 +209,9 @@ export class EmailConnector implements MemoryConnector {
         const ts = Number.isFinite(parsedDate)
           ? new Date(parsedDate).toISOString()
           : new Date().toISOString();
+        if (bounded.truncated) truncated += 1;
         records.push({
-          id: makeConnectorRecordId("email", check.realPath, ts, screened.text),
+          id: makeConnectorRecordId("email", check.realPath, ...identity),
           sourceKind: "email",
           sourceUri: check.realPath,
           title: cleanSubject || basename(check.realPath),
@@ -207,6 +241,7 @@ export class EmailConnector implements MemoryConnector {
       skipped,
       errors,
       records,
+      ...(truncated > 0 ? { truncated } : {}),
     };
   }
 }

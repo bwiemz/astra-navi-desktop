@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "node-llama-cpp";
 import { describeLinks, guarded, type ToolHost, type WebAccess } from "./agentTools.ts";
@@ -8,10 +7,12 @@ import { calculate } from "./calc.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { DataRoutingPolicyViolationError } from "./dataRoutingPolicy.ts";
 import type { EngineWorker } from "./engine.ts";
+import { writeOwnerOnlyFile } from "./exportFiles.ts";
 import { LANGUAGES, type LanguageCode } from "./languages.ts";
 import type { MemoryStore } from "./memory.ts";
 import { TOOLS } from "./permissions.ts";
 import { adaptVoiceTemplate } from "./persona.ts";
+import { withoutSecrets } from "./secrets.ts";
 
 export interface ResearchJob {
   id: string;
@@ -235,29 +236,31 @@ export class ResearchDesk {
         if (!signal.aborted) console.warn("[research] the self-check could not run:", error);
       }
       if (report.trim().length < 40) throw new Error("She could not put a report together.");
+      // The report is a readable file in her folder: a credential in the question, in what a
+      // page said, or in an address she opened is hidden; everything else is kept as written.
+      report = withoutSecrets(report);
+      const title = withoutSecrets(job.title);
 
-      await mkdir(this.deps.reportsDir, { recursive: true });
       const file = join(
         this.deps.reportsDir,
-        `${job.startedAt.slice(0, 10)}-${slug(job.title)}-${job.id}.md`,
+        `${job.startedAt.slice(0, 10)}-${slug(title)}-${job.id}.md`,
       );
       const opened = [...sources];
-      await writeFile(
+      await writeOwnerOnlyFile(
         file,
         [
-          `# ${job.title}`,
+          `# ${title}`,
           "",
-          `Researched by AI-chan on ${job.startedAt.slice(0, 10)}. Question: ${job.question}`,
+          `Researched by AI-chan on ${job.startedAt.slice(0, 10)}. Question: ${withoutSecrets(job.question)}`,
           "",
           report.trim(),
           "",
           "## Pages she opened",
           ...(opened.length > 0
-            ? opened.map((url) => `- ${url}`)
+            ? opened.map((url) => `- ${withoutSecrets(url)}`)
             : ["- None. Treat everything above as unchecked."]),
           "",
         ].join("\n"),
-        "utf8",
       );
       job.reportFile = file;
       job.summary =
