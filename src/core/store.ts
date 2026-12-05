@@ -868,8 +868,13 @@ export class HerStore {
    * keep a write from landing without an error (`RAISE(IGNORE)` on the note that an upgrade
    * is done has the upgrade run, and sign what it finds, at every start). Each is dropped
    * before anything is written; the log says how many, not their names, which are not hers.
+   * A newer version's her.db is left as it is (a newer version may make some): she refuses it
+   * just after (`bringUpToDate`), and a try that found it older may meet it newer, brought
+   * forward while that try waited.
    */
   private dropForeignTriggers(): void {
+    const layout = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"] ?? 0);
+    if (layout > LAYOUT_VERSION) return;
     const found = this.db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
       .all() as { name?: unknown }[];

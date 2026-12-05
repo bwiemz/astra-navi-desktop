@@ -2,7 +2,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { HerStore } from "../src/core/store.ts";
+import { HerStore, LAYOUT_VERSION, StoreFromTheFuture } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { makeRig, PROBE, type Rig } from "./helpers/zpDataDir.ts";
 
@@ -88,5 +88,37 @@ describe("triggers in her.db", () => {
     await again.start();
     await again.stop();
     expect(triggersIn(file)).toEqual([]);
+  }, 60_000);
+
+  it("of a newer version's her.db are left as they are: she refuses it and changes nothing", async () => {
+    const rig = await makeRig("astranavi-triggers-newer-", dirs);
+    await mkdir(rig.dataDir, { recursive: true });
+    const file = join(rig.dataDir, "her.db");
+    new HerStore(file).close();
+    // An older layout, so the first try has work to do under the write lock, which a newer
+    // version of her holds; while this one waits, that one brings the file forward, with a
+    // trigger of its own, and lets go.
+    const older = new DatabaseSync(file);
+    older.exec(`PRAGMA user_version = ${LAYOUT_VERSION - 1}`);
+    older.close();
+    const newer = new DatabaseSync(file);
+    newer.exec("BEGIN IMMEDIATE");
+    const opening = HerStore.open(
+      file,
+      {},
+      {
+        tryMs: 50,
+        pauseMs: 0,
+        onWaiting: () => {
+          newer.exec(`CREATE TRIGGER newer_versions_own AFTER INSERT ON brought_over
+            BEGIN SELECT 1; END`);
+          newer.exec(`PRAGMA user_version = ${LAYOUT_VERSION + 1}`);
+          newer.exec("COMMIT");
+          newer.close();
+        },
+      },
+    );
+    await expect(opening).rejects.toBeInstanceOf(StoreFromTheFuture);
+    expect(triggersIn(file)).toEqual(["newer_versions_own"]);
   }, 60_000);
 });
