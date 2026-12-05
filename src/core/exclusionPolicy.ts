@@ -30,6 +30,7 @@ import {
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { decodeFileUriInput, expandWindowsEnvPathPrefix, safePercentDecode } from "./riskRules.ts";
 import { memoInPathCheckScope, PureStringMemo } from "./pathCheckMemo.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -55,7 +56,22 @@ export interface ExclusionTarget {
   app?: string;
   url?: string;
   path?: string;
+  /**
+   * The path is a guess made from text (a run of words that may be a name with spaces in
+   * it), not a path anyone gave: it is compared by its name and never looked up on disk.
+   */
+  pathIsMention?: boolean;
   title?: string;
+}
+
+/**
+ * True for a path reference read out of text that holds whitespace: a run of words taken as
+ * one name in case it has spaces in it ("//docs.invalid/guide and then"). Such a guess is
+ * compared by its name and never handed to the file system; a reference without whitespace
+ * is still looked up, so a link in it is followed.
+ */
+export function isMentionedPathGuess(ref: string): boolean {
+  return /\s/.test(ref);
 }
 
 export interface ExclusionPolicyOptions {
@@ -351,6 +367,17 @@ function decodeAndNormalizePathInput(rawPath: string, home: string): string {
   return slashNorm;
 }
 
+/** Where `rawPath` is by its name alone, nothing looked up: for a guess made from text. */
+function nameOnlySync(
+  rawPath: string,
+  home: string,
+  workspace: string,
+): { logical: string; real: string } {
+  const expanded = decodeAndNormalizePathInput(rawPath, home);
+  const logical = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
+  return { logical, real: logical };
+}
+
 /** Where `rawPath` really is, symlinks followed; one walk per path in a batch of checks. */
 function canonicalSync(
   rawPath: string,
@@ -373,6 +400,12 @@ function walkCanonicalSync(
   const expanded = decodeAndNormalizePathInput(rawPath, home);
   const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(workspace, expanded);
   const rawAbs = isAbsolute(expanded) ? expanded : join(workspace, expanded);
+  // On another machine, or led there by a link: never looked up (Windows would offer that
+  // machine the account's sign-in), and compared by its name. See `isNetworkPath`.
+  const remote = nameOnAnotherMachineSync(rawAbs);
+  if (remote !== null) {
+    return { logical: abs, real: sep === "\\" ? remote.replace(/\//g, "\\") : remote };
+  }
   if (existsSync(rawAbs)) {
     try {
       return { logical: abs, real: realpathSync.native(rawAbs) };
@@ -2014,7 +2047,7 @@ export class ExclusionPolicy {
     return false;
   }
 
-  private matchesPath(rawPath: string): boolean {
+  private matchesPath(rawPath: string, byNameOnly = false): boolean {
     const trimmed = rawPath.trim();
     if (!trimmed) return false;
     const candidates = new Set<string>([trimmed]);
@@ -2032,7 +2065,9 @@ export class ExclusionPolicy {
     }
     for (const candidate of candidates) {
       const expanded = decodeAndNormalizePathInput(candidate, this.home);
-      const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
+      const { logical, real } = byNameOnly
+        ? nameOnlySync(candidate, this.home, this.workspace)
+        : canonicalSync(candidate, this.home, this.workspace);
       const normLogical = normalizePosix(logical, this.caseInsensitivePaths);
       const normReal = normalizePosix(real, this.caseInsensitivePaths);
       const pathVariants = [normLogical, normReal];
@@ -2442,7 +2477,8 @@ export class ExclusionPolicy {
   isExcluded(target: ExclusionTarget): boolean {
     if (target.app !== undefined && this.matchesApp(target.app)) return true;
     if (target.title !== undefined && this.matchesTitle(target.title)) return true;
-    if (target.path !== undefined && this.matchesPath(target.path)) return true;
+    if (target.path !== undefined && this.matchesPath(target.path, target.pathIsMention === true))
+      return true;
     if (target.url !== undefined && this.matchesUrl(target.url)) return true;
     return false;
   }
@@ -2484,7 +2520,9 @@ export class ExclusionPolicy {
       })) {
         if (isUrlField && this.isExcluded({ url: ref })) return true;
         if (!isUrlField) {
-          if (this.isExcluded({ path: ref })) return true;
+          if (this.isExcluded({ path: ref, pathIsMention: isMentionedPathGuess(ref) })) {
+            return true;
+          }
           const urlCand = extractUrlCandidateFromRef(ref);
           if (urlCand && this.isExcluded({ url: urlCand })) return true;
         }
@@ -2535,7 +2573,7 @@ export class ExclusionPolicy {
     for (const { ref, isUrlField } of extractMemoryPathRefs({ tags: memory.tags })) {
       if (isUrlField && this.isExcluded({ url: ref })) return true;
       if (!isUrlField) {
-        if (this.isExcluded({ path: ref })) return true;
+        if (this.isExcluded({ path: ref, pathIsMention: isMentionedPathGuess(ref) })) return true;
         const urlCand = extractUrlCandidateFromRef(ref);
         if (urlCand && this.isExcluded({ url: urlCand })) return true;
       }
@@ -2575,7 +2613,12 @@ export class ExclusionPolicy {
         }
       }
       for (const { ref, isUrlField } of refs) {
-        if (!isUrlField && this.isExcluded({ path: ref })) return true;
+        if (
+          !isUrlField &&
+          this.isExcluded({ path: ref, pathIsMention: isMentionedPathGuess(ref) })
+        ) {
+          return true;
+        }
       }
     }
     return false;
@@ -2657,6 +2700,11 @@ export class ExclusionPolicy {
 
 export interface PrivacySignalBuckets {
   paths: Set<string>;
+  /**
+   * Path guesses read out of text that hold whitespace (`isMentionedPathGuess`): compared by
+   * their names, never looked up. Without this set they go in with `paths`.
+   */
+  mentionedPaths?: Set<string>;
   urls: Set<string>;
   apps: Set<string>;
   titles: Set<string>;
@@ -2780,7 +2828,10 @@ export function collectPrivacySignalsFromValue(
       if (ref.isUrlField) {
         buckets.urls.add(ref.ref);
       } else {
-        buckets.paths.add(ref.ref);
+        (isMentionedPathGuess(ref.ref) && buckets.mentionedPaths
+          ? buckets.mentionedPaths
+          : buckets.paths
+        ).add(ref.ref);
         for (const secret of secretPathsReachedByGlob(ref.ref)) buckets.paths.add(secret);
         const urlCand = extractUrlCandidateFromRef(ref.ref);
         if (urlCand) buckets.urls.add(urlCand);
@@ -2931,6 +2982,15 @@ export function findExclusionPolicyViolation(
 ): { field: "path" | "url" | "app" | "title"; value: string; reason: string } | null {
   for (const p of buckets.paths) {
     if (exclusionPolicy.isExcluded({ path: p })) {
+      return {
+        field: "path",
+        value: p,
+        reason: `Excluded path cannot be disclosed to off-machine model: ${p}`,
+      };
+    }
+  }
+  for (const p of buckets.mentionedPaths ?? []) {
+    if (exclusionPolicy.isExcluded({ path: p, pathIsMention: true })) {
       return {
         field: "path",
         value: p,

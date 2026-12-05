@@ -96,6 +96,10 @@ const { gitRunsProgramIn, isReadOnlyCommandIn } = await import("../src/core/shel
 const { gitHooksIn, gitRepositoryRunsPrograms, isInGitControlArea } =
   await import("../src/core/gitRepoSafety.ts");
 const { commandEffect, toolVerdict, TOOLS } = await import("../src/core/permissions.ts");
+const exclusion = await import("../src/core/exclusionPolicy.ts");
+const { DataRoutingPolicy } = await import("../src/core/dataRoutingPolicy.ts");
+const { canonicalizeGrantPathSync } = await import("../src/core/capabilityGrants.ts");
+const { LocalApiServer } = await import("../src/core/localApiServer.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 
@@ -489,5 +493,110 @@ describe("naming a path on Windows, with the system's own path rules", () => {
       pathIdentity.isSameOrInsideName("C:/work", path, host);
       expect({ path, asked }).toEqual({ path, asked: [] });
     }
+  });
+});
+
+describe("text that only looks like a network path, on Windows", () => {
+  /**
+   * What a prompt, a page, a memory or a tool's output says: words that start with `//` or a
+   * backslash pair. A Windows run looked every one of these up (`existsSync("//TODO")` 38
+   * times, `realpath` of each word prefix of "//docs.invalid/guide and then"), and Windows
+   * sends a single-label name out as an LLMNR/NetBIOS broadcast, which is what a listener
+   * answers to collect the account's sign-in. None may reach the file system.
+   */
+  const corpus = [
+    "//bank.invalid/login",
+    "log in at https://bank.invalid/login now",
+    "Read the guide at //docs.invalid/guide and then tell me what it says",
+    "// TODO: fix this",
+    "//TODO",
+    "#!//usr/bin/env node",
+    "see //var/www/README.md",
+    "//localhost-dev/login",
+    "open //fileserver/share/public.txt please",
+    "//user:p@ss@198.51.100.7/x",
+    "//%ZZ/foo",
+    "//",
+    `/\\${HOST}\\share\\notes.txt`,
+    `\\/${HOST}/share/notes.txt`,
+    `\\\\${HOST}\\share\\notes.txt and more`,
+    `\\\\?\\UNC\\${HOST}\\share\\notes.txt`,
+    `\\\\.\\UNC\\${HOST}\\share\\notes.txt`,
+    `file://${HOST}/share/notes.txt`,
+    `path: //${HOST}/share/a b c.txt`,
+  ];
+
+  /** Any lookup at all of a name that starts with two separators or `\??\`. */
+  const remoteLookups = (): string[] =>
+    networkLookups().concat(
+      watch.state.calls
+        .filter((call) => call.module !== "child_process")
+        .flatMap((call) => call.paths.map((path) => `${call.module}.${call.name}(${path})`))
+        .filter((entry) => /\((?:[\\/]{2}|[\\/]\?\?[\\/])/.test(entry)),
+    );
+
+  it("is never looked up by the privacy, routing, grant or memory checks", async () => {
+    const home = join(root, "home");
+    const exclusionPolicy = new exclusion.ExclusionPolicy({
+      home,
+      workspace: local,
+      paths: [join(home, "private", "**")],
+    });
+    const routing = new DataRoutingPolicy({ home, workspace: local });
+    const api = new LocalApiServer({ bearerToken: "network-path-test-token", exclusionPolicy });
+    const refAllowed = (
+      api as unknown as {
+        isEpisodeRefAllowed(ref: string, isUrlField: boolean, ctx: unknown): boolean;
+      }
+    ).isEpisodeRefAllowed.bind(api);
+    for (const text of corpus) {
+      const lookups = await lookupsWhile(async () => {
+        const buckets = {
+          paths: new Set<string>(),
+          urls: new Set<string>(),
+          apps: new Set<string>(),
+          titles: new Set<string>(),
+          dataKinds: new Set<string>(),
+          mentionedPaths: new Set<string>(),
+        };
+        exclusion.collectOffMachinePrivacySignals([text, { text }], buckets, exclusionPolicy);
+        exclusion.findExclusionPolicyViolation(buckets, exclusionPolicy);
+        exclusionPolicy.isExcluded({ path: text });
+        exclusionPolicy.isMemoryExcluded({ text, sourceExcerpt: text, tags: [`path:${text}`] });
+        exclusionPolicy.isEpisodeExcluded({ summary: text, context: { fileUri: text } });
+        const input = {
+          paths: [...buckets.paths, text],
+          mentionedPaths: [...buckets.mentionedPaths],
+          urls: [...buckets.urls],
+          targetLocality: "remote-internet" as const,
+        };
+        routing.evaluate(input);
+        await routing.evaluateAsync(input);
+        canonicalizeGrantPathSync(text, { home, workspace: local });
+        for (const { ref, isUrlField } of exclusion.extractMemoryPathRefs({
+          sourceExcerpt: text,
+        })) {
+          refAllowed(ref, isUrlField, { workspace: local, home });
+          canonicalizeGrantPathSync(ref, { home, workspace: local });
+        }
+      });
+      expect({ text, lookups: [...new Set([...lookups, ...remoteLookups()])] }).toEqual({
+        text,
+        lookups: [],
+      });
+    }
+  });
+
+  it("is compared by its name all the same: a rule that names a share still holds", () => {
+    const exclusionPolicy = new exclusion.ExclusionPolicy({
+      home: join(root, "home"),
+      workspace: local,
+      paths: [`//${HOST}/share/private/**`],
+    });
+    expect(exclusionPolicy.isExcluded({ path: `\\\\${HOST}\\share\\private\\a.txt` })).toBe(true);
+    expect(
+      exclusionPolicy.isMemoryExcluded({ tags: [`path://${HOST}/share/private/plan b.txt`] }),
+    ).toBe(true);
+    expect(exclusionPolicy.isExcluded({ path: `//${HOST}/share/public/a.txt` })).toBe(false);
   });
 });

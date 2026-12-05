@@ -1664,6 +1664,8 @@ export class Brain {
           apps: new Set(turnApps),
           titles: new Set(turnTitles),
           dataKinds: new Set(turnDataKinds),
+          // Guesses read out of text: compared by name, never looked up.
+          mentionedPaths: new Set<string>(),
         };
         const stepExclusion =
           this.exclusionPolicy ??
@@ -1703,6 +1705,7 @@ export class Brain {
           });
         await policy.assertAllowedAsync({
           paths: [...stepBuckets.paths],
+          mentionedPaths: [...stepBuckets.mentionedPaths],
           apps: [...stepBuckets.apps],
           urls: [...stepBuckets.urls],
           titles: [...stepBuckets.titles],

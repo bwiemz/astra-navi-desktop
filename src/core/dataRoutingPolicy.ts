@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep } from "node:path";
 import { extractUrlCandidateFromRef, getCrossSlashAtPlusVariants } from "./exclusionPolicy.ts";
 import type { ProvenanceClass } from "./memory.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import type { PolicyContext } from "./permissions.ts";
 import {
   CANONICAL_PRIVATE_APPS,
@@ -39,6 +40,11 @@ export interface DataRoutingRule {
 
 export interface DataRoutingEvaluationInput {
   paths?: readonly string[];
+  /**
+   * Path guesses read out of text (`mentionedPaths` of the privacy signals): compared by
+   * their names only, never looked up on disk.
+   */
+  mentionedPaths?: readonly string[];
   apps?: readonly string[];
   urls?: readonly string[];
   titles?: readonly string[];
@@ -211,9 +217,22 @@ interface CanonicalAbsResult {
   symlinkLoop: boolean;
 }
 
+/**
+ * A path on another machine, or one a link leads there (`nameOnAnotherMachineSync`), named
+ * by its spelling: never looked up, since on Windows that offers the machine the account's
+ * sign-in. Null for a local path.
+ */
+function remoteResult(rawAbs: string, normalizedInput: string): CanonicalAbsResult | null {
+  const remote = nameOnAnotherMachineSync(rawAbs) ?? nameOnAnotherMachineSync(normalizedInput);
+  if (remote === null) return null;
+  return { path: sep === "\\" ? remote.replace(/\//g, "\\") : remote, symlinkLoop: false };
+}
+
 function canonicalAbsSync(rawAbs: string): CanonicalAbsResult {
   const normalizedInput =
     isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  const remote = remoteResult(rawAbs, normalizedInput);
+  if (remote !== null) return remote;
   if (existsSync(normalizedInput)) {
     try {
       return { path: realpathSync.native(normalizedInput), symlinkLoop: false };
@@ -338,6 +357,8 @@ function canonicalAbsSync(rawAbs: string): CanonicalAbsResult {
 async function canonicalAbsAsync(rawAbs: string): Promise<CanonicalAbsResult> {
   const normalizedInput =
     isAbsolute(rawAbs) || /^[A-Za-z]:[/\\]/.test(rawAbs) ? rawAbs : resolve(rawAbs);
+  const remote = remoteResult(rawAbs, normalizedInput);
+  if (remote !== null) return remote;
   try {
     return { path: await realpath(normalizedInput), symlinkLoop: false };
   } catch {
@@ -479,6 +500,32 @@ function canonicalSync(
   }
   const resolved = canonicalAbsSync(rawAbs);
   return { logical, real: resolved.path, symlinkLoop: wsLoop || resolved.symlinkLoop };
+}
+
+/** Where each guess made from text is by its name alone; nothing is looked up. */
+function namedOnlyCandidates(
+  mentions: readonly string[],
+  home: string,
+  workspace: string,
+  platform: NodeJS.Platform,
+  caseInsensitive: boolean,
+): string[] {
+  const out: string[] = [];
+  for (const raw of mentions) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    for (const variant of [trimmed, ...getCrossSlashAtPlusVariants(trimmed)]) {
+      const expanded = decodeAndNormalizePathInput(variant, home, platform);
+      const drive = platform === "win32" && /^[A-Za-z]:[/\\]/.test(expanded);
+      const logical = isAbsolute(expanded)
+        ? resolve(expanded)
+        : drive
+          ? expanded
+          : resolve(workspace, expanded);
+      out.push(normalizePosix(logical, caseInsensitive));
+    }
+  }
+  return out;
 }
 
 function normalizePosix(p: string, caseInsensitive: boolean): string {
@@ -906,11 +953,22 @@ export class DataRoutingPolicy {
         }
       }
     }
+    for (const named of this.namedOnly(input)) candidateSet.add(named);
     const effectiveInput =
       extraUrls.size > 0
         ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }
         : input;
     return this.evaluateWithCanonicalPaths([...candidateSet], effectiveInput, symlinkLoopPaths);
+  }
+
+  private namedOnly(input: DataRoutingEvaluationInput): string[] {
+    return namedOnlyCandidates(
+      input.mentionedPaths ?? [],
+      this.home,
+      this.workspace,
+      this.platform,
+      this.caseInsensitivePaths,
+    );
   }
 
   async evaluateAsync(input: DataRoutingEvaluationInput): Promise<DataRoutingDecision> {
@@ -985,6 +1043,7 @@ export class DataRoutingPolicy {
         }
       }),
     );
+    for (const named of this.namedOnly(input)) candidateSet.add(named);
     const effectiveInput =
       extraUrls.size > 0
         ? { ...input, urls: [...new Set([...(input.urls ?? []), ...extraUrls])] }

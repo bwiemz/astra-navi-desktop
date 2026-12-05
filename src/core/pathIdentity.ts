@@ -48,6 +48,25 @@ export const NODE_PATH_HOST: PathHost = {
 
 const toSlashes = (path: string): string => path.replace(/\\/g, "/");
 
+const notLookedUp = (): never => {
+  throw Object.assign(new Error("Not looked up: named by its spelling alone."), { code: "ENOENT" });
+};
+
+/**
+ * A host that answers every lookup with "nothing there", so names come from their spelling
+ * alone: for a guess read out of text, which is never handed to the file system.
+ */
+export const NAME_ONLY_HOST: PathHost = {
+  get platform(): NodeJS.Platform {
+    return process.platform;
+  },
+  path: nodePath,
+  isSymlinkSync: notLookedUp,
+  readlinkSync: notLookedUp,
+  realpathNativeSync: notLookedUp,
+  identitySync: () => null,
+};
+
 /**
  * The drive letter this account's home share is mapped to (`HOMEDRIVE`, when `HOMESHARE`
  * names a share), lower case with its colon, or null. It is the one mapped drive that can be
@@ -328,6 +347,24 @@ export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PA
     absolute = `${toSlashes(cwd).replace(/\/+$/, "")}/${absolute}`;
   }
   return isNetworkPath(followLinksSync(absolute, host), "win32");
+}
+
+/**
+ * The name `path` is compared under when looking it up would reach another machine
+ * (`leadsToAnotherMachineSync`): made from its spelling alone, links up to the share followed
+ * with `lstat` and `readlink` only, slash-separated. Null for a local path, which may be
+ * looked up. For every canonicalizer that resolves names on disk: it asks this first.
+ */
+export function nameOnAnotherMachineSync(
+  path: string,
+  host: PathHost = NODE_PATH_HOST,
+): string | null {
+  if (!leadsToAnotherMachineSync(path, host)) return null;
+  let absolute = toSlashes(path);
+  if (!isNetworkPath(absolute, "win32") && !host.path.isAbsolute(absolute)) {
+    absolute = `${toSlashes(process.cwd()).replace(/\/+$/, "")}/${absolute}`;
+  }
+  return canonicalNameSync(absolute, host);
 }
 
 const withoutTrailingSlash = (name: string): string => name.replace(/\/+$/, "") || "/";

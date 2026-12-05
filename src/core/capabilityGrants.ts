@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
 import { extractMemoryPathRefs } from "./exclusionPolicy.ts";
 import { memoInPathCheckScope } from "./pathCheckMemo.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import {
   decodeFileUriInput,
   globOverlapsStartupPersistence,
@@ -123,6 +124,12 @@ function expandHomePath(raw: string, home: string): string {
   return raw;
 }
 
+/** How a grant path is written for comparing: slash-separated, lower case on Windows. */
+function grantPathName(p: string): string {
+  const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
+}
+
 /** The real path of `absPath`, symlinks followed; one walk per path in a batch of checks. */
 function canonicalizeAbsPathSync(absPath: string): string {
   return memoInPathCheckScope("grant-canonical", absPath, () => walkCanonicalAbsPathSync(absPath));
@@ -133,6 +140,9 @@ function walkCanonicalAbsPathSync(absPath: string): string {
     const posixPath = p.split(sep).join("/").replace(/\\/g, "/").replace(/\/+$/, "") || "/";
     return process.platform === "win32" ? posixPath.toLowerCase() : posixPath;
   };
+  // On another machine, or led there by a link: never looked up (see `isNetworkPath`).
+  const remote = nameOnAnotherMachineSync(absPath);
+  if (remote !== null) return finish(remote);
   if (existsSync(absPath)) {
     try {
       return finish(realpathSync.native(absPath));
@@ -249,14 +259,22 @@ function walkCanonicalAbsPathSync(absPath: string): string {
 
 export function canonicalizeGrantPathSync(
   rawPath: string,
-  options: { home?: string; workspace?: string } = {},
+  options: {
+    home?: string;
+    workspace?: string;
+    /** A guess read out of text: named by its spelling, nothing looked up on disk. */
+    byName?: boolean;
+  } = {},
 ): string {
   const home = options.home ?? homedir();
   const workspace = options.workspace ?? process.cwd();
   const decoded = decodeFileUriInput(safePercentDecode(rawPath)).trim().replace(/\\/g, "/");
   const expanded = expandHomePath(decoded, home).replace(/\\/g, "/");
+  const canonicalize = options.byName
+    ? (absPath: string): string => grantPathName(resolve(absPath))
+    : canonicalizeAbsPathSync;
   if (isAbsolute(expanded)) {
-    return canonicalizeAbsPathSync(expanded);
+    return canonicalize(expanded);
   }
   if (process.platform !== "win32" && /^[A-Za-z]:/.test(expanded)) {
     // Windows drive-letter paths on POSIX must never resolve relative to a POSIX workspace.
@@ -264,9 +282,9 @@ export function canonicalizeGrantPathSync(
     const winNorm = win32.normalize(driveInput).replace(/\\/g, "/").replace(/\/+$/, "");
     return winNorm.replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
   }
-  const resolvedWorkspace = canonicalizeAbsPathSync(resolve(workspace));
+  const resolvedWorkspace = canonicalize(resolve(workspace));
   const base = resolvedWorkspace === "/" ? "" : resolvedWorkspace.replace(/[/\\]+$/, "");
-  return canonicalizeAbsPathSync(`${base}/${expanded}`);
+  return canonicalize(`${base}/${expanded}`);
 }
 
 function escapeRegexChar(ch: string): string {
